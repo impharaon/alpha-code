@@ -123,7 +123,7 @@ export function rescheduleAfterGap(
   anchor?: Date,
 ): { next: Date | null; missed: boolean } {
   if (planned && planned.getTime() > now.getTime()) return { next: planned, missed: false }
-  return { next: nextFire(schedule, now, anchor), missed: planned !== null }
+  return { next: planned ? now : nextFire(schedule, now, anchor), missed: planned !== null }
 }
 
 // ── 人话描述(列表「人话周期」列 + 预览卡)─────────────────────────────────────────────────────
@@ -167,21 +167,11 @@ export function describeSchedule(schedule: AutomationSchedule): string {
   }
 }
 
-/** A2(REQ-024):连败熔断判定 —— 最近 N 次**真实尝试**(skip 类不算)全为 failed/timeout。 */
-export function shouldTripBreaker(
-  history: Array<{ status: string; reasonCode?: string }> | undefined,
-  threshold: number,
-): boolean {
-  const attempts = (history ?? []).filter((r) => r.status !== "skipped-overlap" && r.status !== "skipped-cap" && r.reasonCode !== "automation-run-not-ready")
-  const recent = attempts.slice(0, threshold)
-  return recent.length >= threshold && recent.every((r) => r.status === "failed" || r.status === "timeout")
-}
-
 /** A3(REQ-025):本地 schedule → B 端 5 字段 cron;不可表达(once / 非整点超长间隔)→ null(诚实拒绝)。 */
 export function scheduleToCron(schedule: import("./automation-types").AutomationSchedule): string | null {
   if (schedule.kind === "cron") return schedule.expr
   if (schedule.kind === "interval") {
-    if (schedule.everyMinutes >= 5 && schedule.everyMinutes < 60) return `*/${schedule.everyMinutes} * * * *`
+    if (schedule.everyMinutes >= 1 && schedule.everyMinutes < 60) return `*/${schedule.everyMinutes} * * * *`
     if (schedule.everyMinutes % 60 === 0 && schedule.everyMinutes <= 24 * 60) return `0 */${schedule.everyMinutes / 60} * * *`
     return null
   }

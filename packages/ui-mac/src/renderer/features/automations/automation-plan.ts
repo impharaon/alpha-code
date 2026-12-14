@@ -1,7 +1,6 @@
 // 自动化「计划」的表单模型与运行记录的读法(#shell-automations):周期 ⇄ 「时间」一行的几个下拉、接下来几次运行、
 // 运行记录的状态与用时。纯函数,新建表单与任务详情的「设置」页共用。
 import type { AutomationRunRecord, AutomationSchedule } from "../../../shared/automation-types"
-import { AUTOMATION_DEFAULTS } from "../../../shared/automation-types"
 import { describeSchedule, nextFire, parseCron } from "../../../shared/automation-schedule"
 import type { SelectOption, Status } from "../../design-system"
 
@@ -59,7 +58,7 @@ export function scheduleFromPlan(plan: Plan): AutomationSchedule {
     case "monthly":
       return { kind: "cron", expr: `${minute} ${hour} ${plan.dom} * *` }
     case "interval":
-      return { kind: "interval", everyMinutes: Math.max(AUTOMATION_DEFAULTS.minIntervalMinutes, Math.round(plan.everyMinutes)) }
+      return { kind: "interval", everyMinutes: Math.max(1, Math.round(plan.everyMinutes)) }
     case "custom":
       return plan.custom ?? scheduleFromPlan({ ...plan, frequency: "daily" })
   }

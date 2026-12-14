@@ -750,10 +750,10 @@ describe("#1592 AC2:云端任务的手动运行如实标为「在本机试跑」
     return text(document.querySelector(".ui-tooltip"))
   }
 
-  test("本机任务「立即运行」(悬停说计入每日上限);云端任务「在本机试跑」(悬停说不改云端排程);点击都调同一个 runNow", async () => {
+  test("本机任务「立即运行」(悬停说加入队列);云端任务「在本机试跑」(悬停说不改云端排程);点击都调同一个 runNow", async () => {
     await openTask([localTask("auto-local"), cloudTask("auto-cloud", "sched_1")], "auto-local")
     expect(text(runButton())).toBe("立即运行")
-    expect(await hint()).toBe("跑一次，计入每日 24 次上限")
+    expect(await hint()).toBe("加入队列，按顺序运行")
     click(runButton())
     await flush()
 
@@ -851,12 +851,12 @@ describe("#2000 定时任务一律按自动档", () => {
 
 describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原文不上屏", () => {
   test("立即运行被拒 ⇒ 提示是码对应的人话,不是 main 的原因串", async () => {
-    runtime.queueRunNowResult({ ok: false, code: "automation-run-daily-cap", reason: "daily run cap reached (24/day)" })
+    runtime.queueRunNowResult({ ok: false, code: "automation-run-not-found", reason: "task not found" })
     await renderDetailWith(localTask("auto-cap"))
     click(query("[data-automation-run-now='auto-cap']"))
     await flush()
     await flush()
-    expect(sonnerToasts().map((toast) => toast.title)).toEqual(["今日已达 24 次上限"])
+    expect(sonnerToasts().map((toast) => toast.title)).toEqual(["任务已删除"])
     expect(document.body.textContent).not.toContain("daily run cap")
   })
 
@@ -900,7 +900,7 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
         at: "2026-12-09T04:13:45.566Z",
         status: "failed" as const,
         durationMs: 123548,
-        summary: "自动化任务不能使用「read」做这一步。",
+        summary: "「read」需要确认。请先将这项操作设为“始终允许”，或在工具设置中“启用”后再运行任务。",
         blocked: { kind: "denied" as const, reason: "refused" as const, tool: "read" },
       },
       {
@@ -927,7 +927,7 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(rows).toHaveLength(4)
     const result = (row: Element) => text(row.querySelectorAll("td")[3])
     // 结果一栏里还有失败行的「重试」。
-    expect(result(rows[0]!)).toBe("自动化任务不能使用「read」做这一步。重试")
+    expect(result(rows[0]!)).toBe("「read」需要确认。请先将这项操作设为“始终允许”，或在工具设置中“启用”后再运行任务。重试")
     expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。重试")
     expect(result(rows[2]!)).toBe("这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。重试")
     expect(result(rows[3]!)).toBe("运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。重试")
@@ -936,8 +936,6 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {
     const codes = [
       "automation-run-not-found",
-      "automation-run-busy",
-      "automation-run-daily-cap",
       "automation-parse-no-schedule",
       "automation-parse-unavailable",
       "automation-parse-blocked",
@@ -1186,7 +1184,7 @@ describe("#shell-automations 任务详情", () => {
     const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000 }
     await openTask([running], "auto-live")
     const header = query(".cp-auto-page .ui-entity")
-    expect(text(header.querySelector("h2 .ui-status"))).toMatch(/^运行中 02:1[45]$/)
+    expect(text(header.querySelector(".title-row .ui-status"))).toMatch(/^运行中 02:1[45]$/)
     expect(header.querySelector("[data-automation-run-now]")).toBeNull()
     const stop = query<HTMLButtonElement>("[data-automation-stop='auto-live']")
     expect(text(stop)).toBe("停止本次")
@@ -1504,4 +1502,20 @@ describe("#shell-automations 自动化左栏", () => {
     expect(text(query(".cp-auto-page .page-h h1"))).toBe("新建自动化")
     expect(document.querySelector("aside[aria-label='自动化'] .cs-hit[aria-current='page']"), "新建时不该高亮某条任务").toBeNull()
   })
+})
+
+
+test("项目内新建任务沿用当前目录和所选模型", async () => {
+  runtime.setComposerModel({ providerID: "codepuppy", id: "m", name: "所选模型", variants: [] })
+  runtime.queueListedTasks([])
+  disposers.push(runtime.render(() => runtime.AutomationRefusalHarness({ projectDir: "/work/current-project" }), query<HTMLElement>("#root")))
+  runtime.openPanel()
+  await flush()
+  try {
+    await typeSentence("每天 9 点检查本项目")
+    click(buttonIn(query(".cp-auto-actions"), "创建"))
+    await flush()
+    expect(runtime.saveCalls()).toHaveLength(1)
+    expect(runtime.saveCalls()[0]!.target).toEqual({ projectDir: "/work/current-project", model: "codepuppy/m" })
+  } finally { runtime.setComposerModel(null) }
 })

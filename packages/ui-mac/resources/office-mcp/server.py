@@ -99,7 +99,22 @@ def handle_message(format_name: str, workspace: Path, message: Any) -> dict[str,
     return error_response(request_id, -32601, f"method not found: {method}")
 
 
+TOOL_TITLES = {
+    "read_docx": "读取 Word 文档", "read_xlsx": "读取 Excel 表格",
+    "read_pptx": "读取 PowerPoint 演示文稿", "read_pdf": "读取 PDF 文档",
+    "excel_inspect": "检查 Excel 工作簿", "excel_objects": "管理 Excel 对象",
+    "excel_edit": "编辑 Excel 表格", "excel_recalculate": "重新计算 Excel 公式",
+}
+
+
 def tools_for(format_name: str) -> list[dict[str, Any]]:
+    return [{**item, "title": TOOL_TITLES[item["name"]], "annotations": {
+        "readOnlyHint": item["name"] not in ("excel_edit", "excel_objects", "excel_recalculate"),
+        "destructiveHint": False,
+    }} for item in format_tools(format_name)]
+
+
+def format_tools(format_name: str) -> list[dict[str, Any]]:
     path_property = {"path": {"type": "string", "description": "Absolute path inside the granted workspace"}}
     if format_name == "word":
         return [tool("read_docx", "Read paragraphs and tables from a Word document", path_property, ["path"])]

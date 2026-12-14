@@ -84,7 +84,7 @@ function projection(
     enabled,
     operation: options.operation ?? { kind: "idle" },
     readiness: observed.readiness,
-    components: [{ ...observed.readiness, componentId: `${row.packageId}#plugin`, kind: "opencode-plugin" }],
+    components: [{ ...observed.readiness, componentId: `${row.packageId}#plugin`, kind: "opencode-plugin", enabled }],
     observation: "current",
     display: projectExtensionDisplay({ installed: true, enabled, readiness: observed.readiness }),
     displayName: row.name,

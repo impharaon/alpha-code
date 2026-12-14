@@ -849,7 +849,7 @@ export async function registerPackageHooks(
       await run("PostCompact", input.sessionID, { trigger: input.trigger, ...(input.summary === undefined ? {} : { compact_summary: input.summary }) })
     },
     async beforeElicitation(event) {
-      if (await input.unattended.unattendedProfile(event.sessionID, undefined, async () => (await context.session.get({ sessionID: event.sessionID })).agent ?? "") !== undefined) return { handled: false }
+      if (await input.unattended.unattendedProfile(event.sessionID, undefined, async (sessionID) => context.session.get({ sessionID })) !== undefined) return { handled: false }
       const answer = elicitationAnswer(await run("Elicitation", event.sessionID, {
         mcp_server_name: event.server, message: event.message, mode: event.mode,
         ...(event.requestedSchema === undefined ? {} : { requested_schema: event.requestedSchema }),
@@ -859,7 +859,7 @@ export async function registerPackageHooks(
       return answer ? { handled: true, answer } : { handled: false }
     },
     async afterElicitationResult(event) {
-      if (await input.unattended.unattendedProfile(event.sessionID, undefined, async () => (await context.session.get({ sessionID: event.sessionID })).agent ?? "") !== undefined) return event.answer
+      if (await input.unattended.unattendedProfile(event.sessionID, undefined, async (sessionID) => context.session.get({ sessionID })) !== undefined) return event.answer
       return elicitationAnswer(await run("ElicitationResult", event.sessionID, {
         mcp_server_name: event.server, mode: event.mode, action: event.answer.action,
         ...(event.elicitationId === undefined ? {} : { elicitation_id: event.elicitationId }),

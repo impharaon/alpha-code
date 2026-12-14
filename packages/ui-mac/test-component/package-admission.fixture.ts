@@ -58,6 +58,11 @@ mock.module("../src/main/ext-advisory-gate", () => ({
 mock.module("../src/main/remote-catalog", () => ({
   downloadRemoteAsset: async () => ({ ok: false, reason: "unexpected remote asset download" }),
   readCachedCatalog: () => null,
+    readLocalCatalog: async () => {
+      const { evaluateCatalogPackagesForHost } = await import("../src/main/package-installability")
+      const local = catalog
+      return { entries: [], channel: "cache", version: local.version, packages: (await evaluateCatalogPackagesForHost(local)).views }
+    },
   registerPackageCatalogReadIpcHandlers: (
     register: (channel: string, handler: IpcHandler) => void,
     refresh: () => Promise<unknown>,

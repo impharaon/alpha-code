@@ -1,3 +1,4 @@
+import { PreviewImage } from "./preview-image"
 // 唯一动态预览的正文(ADR-058 决定 1～3,spec 体验约定 5～6,AC-05～AC-07)。
 //
 // 按来源分派,每次换来源整块重建(旧原生视图先释放认领、旧对象 URL 先 revoke):
@@ -79,7 +80,7 @@ export function PreviewPane(props: { store: PreviewStore }) {
             case "RichBlockSnapshot":
               return <RichSnapshotPreview source={source} store={props.store} />
             case "InlineMedia":
-              return <InlineMediaPreview source={source} />
+              return <InlineMediaPreview source={source} store={props.store} />
           }
         }}
       </Show>
@@ -157,7 +158,7 @@ function BytesView(props: { load: () => Promise<BytesResult>; name: string; stor
           media ? (
             <MediaPlayer src={src()} kind={media.kind} title={props.name} controller={(controller) => onCleanup(props.store.media.attach(controller))} />
           ) : (
-            <img class="pv-image" src={src()} alt={props.name} />
+            <PreviewImage class="pv-image" src={src()} alt={props.name} saveCopy={props.store.viewerActions().saveCopy} registerActions={props.store.registerViewerActions} openExternal={() => props.store.viewerActions().openExternal?.()} />
           )
         }
       </Match>
@@ -496,7 +497,7 @@ function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store
 
 // ───────────────────────────── 内联图片 ─────────────────────────────
 
-function InlineMediaPreview(props: { source: Source<"InlineMedia"> }) {
+function InlineMediaPreview(props: { source: Source<"InlineMedia">; store: PreviewStore }) {
   const [broken, setBroken] = createSignal(false)
   const image = props.source.mime.startsWith("image/") && props.source.url.startsWith("data:image/")
   return (
@@ -509,7 +510,7 @@ function InlineMediaPreview(props: { source: Source<"InlineMedia"> }) {
           </InlineNotice>
         }
       >
-        <img class="pv-image" src={props.source.url} alt={sourceTitle(props.source)} data-preview-inline={props.source.partID} onError={() => setBroken(true)} />
+        <PreviewImage class="pv-image" src={props.source.url} alt={sourceTitle(props.source)} inlineId={props.source.partID} onError={() => setBroken(true)} registerActions={props.store.registerViewerActions} />
       </Show>
     </DocumentPreviewFrame>
   )

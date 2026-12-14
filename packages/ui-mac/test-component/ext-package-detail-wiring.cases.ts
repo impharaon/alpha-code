@@ -735,10 +735,7 @@ async function openManagement(id: string) {
 /** #2000:管理页的账户、能力与「关于」在「设置」页(样张 #hub-stage-status)。 */
 async function openSettingsTab() {
   await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab]')).toBeInstanceOf(HTMLElement))
-  // 没有工具的包(只有技能、助手)没有页签,直接是设置。
-  const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find((node) => node.textContent === "设置")
-  if (tab) for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
-  await waitFor(() => expect(document.querySelector('[data-package-detail] [data-detail-tab="settings"]')).toBeInstanceOf(HTMLElement))
+  expect(Array.from(document.querySelectorAll('[data-package-detail] [role="tab"]')).some(node => node.textContent === "设置")).toBe(false)
 }
 
 async function removeManaged() {
@@ -1022,7 +1019,7 @@ describe("package detail production renderer path", () => {
       await installDirect(harness, "package:renderer-prerequisite")
       await extensions.setPackageState({ packageId: "package:renderer-prerequisite", state })
       await openManagement("package:renderer-prerequisite")
-      await waitFor(() => expect(document.querySelector('[data-package-detail]')?.textContent).toContain(zh["codepuppy.ext.packageAccounts"]))
+      await waitFor(() => expect(document.querySelector('[data-package-detail] [data-package-secret]')).toBeInstanceOf(HTMLElement))
       await openToken()
       fillManagementToken(secretCanary)
       expectNoCanaryAnywhere(secretCanary, consoleOutput)
@@ -1173,26 +1170,21 @@ describe("package detail production renderer path", () => {
 
   // `#1724`:管理页按类型列出每个组件的名字(账本的 hostName),不是计数;连接器没连上时说出服务名与状态;
   // 账本里的密钥需求全部列出、每项一个「必需」徽标。
-  test("#1724 the management page names every component under its kind, says an unconnected MCP service is not connected, and lists each secret need", async () => {
+  test("#1724 the management page separates connectors and one-row capabilities into the approved top-level tabs", async () => {
     const harness = await mountHarness()
-    await installDirect(harness, MIXED_BUNDLE_PACKAGE_ID)
-    await openManagement(MIXED_BUNDLE_PACKAGE_ID)
-    const ledger = installedPackages().find(pkg => pkg.manifest.id === MIXED_BUNDLE_PACKAGE_ID)!
-    const expected = (kind: string) => ledger.entries.filter(item => item.entry.kind === kind).map(item => item.hostName)
-    await waitFor(() => expect(document.querySelector('[data-package-detail] [data-package-component-group="skill"]')).toBeInstanceOf(HTMLElement))
-    for (const kind of ["agent", "skill", "command", "mcp"]) {
-      expect(expected(kind).length).toBeGreaterThan(0)
-      expect(Array.from(document.querySelectorAll(`[data-package-detail] [data-package-component-group="${kind}"] [data-package-component-name]`), node => node.textContent)).toEqual(expected(kind))
-    }
-    expect(document.querySelector("[data-package-detail]")?.textContent).not.toContain(zh["codepuppy.ext.packageComponentCount"].replace("{{count}}", String(expected("skill").length)).replace("{{kind}}", zh["codepuppy.ext.tabSkills"]))
-    const mcp = document.querySelector(`[data-package-detail] [data-package-mcp-tools="${expected("mcp")[0]}"]`)!
-    expect(mcp.textContent).toContain(expected("mcp")[0]!)
-    expect(mcp.textContent).toContain(zh["codepuppy.ext.packageToolsNotConnected"])
-    const needs = Array.from(document.querySelectorAll("[data-package-detail] [data-prerequisite-badge]"))
-    expect(needs.map(node => node.getAttribute("data-prerequisite-badge"))).toEqual(ledger.manifest.secrets.map(need => need.id))
-    for (const [index, need] of ledger.manifest.secrets.entries()) {
-      expect(needs[index]!.textContent).toContain(need.label)
-      expect(needs[index]!.textContent).toContain(zh["codepuppy.ext.packageRequired"])
+    await installDirect(harness, "package:renderer-prerequisite")
+    await openManagement("package:renderer-prerequisite")
+    const ledger = installedPackages().find(item => item.manifest.id === "package:renderer-prerequisite")!
+    const shownTabs = Array.from(document.querySelectorAll('[data-package-detail] [role="tab"]'), node => node.textContent ?? "")
+    expect(shownTabs.some(text => text === "设置")).toBe(false)
+    expect(document.querySelectorAll('[data-package-detail] [data-connector]')).toHaveLength(ledger.entries.filter(item => item.entry.kind === "mcp").length)
+    for (const [label, kinds] of [["技能", ["skill", "command"]], ["助手", ["agent"]]] as const) {
+      const expected = ledger.entries.filter(item => (kinds as readonly string[]).includes(item.entry.kind)).map(item => item.hostName)
+      if (!expected.length) continue
+      const tab = Array.from(document.querySelectorAll<HTMLElement>('[data-package-detail] [role="tab"]')).find(node => node.textContent?.startsWith(label))!
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) tab.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }))
+      await waitFor(() => expect(Array.from(document.querySelectorAll('[data-package-detail] [data-package-component-name]'), node => node.textContent)).toEqual(expected))
+      expect(document.querySelectorAll('[data-package-detail] [data-connector]')).toHaveLength(0)
     }
   })
 

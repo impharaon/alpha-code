@@ -1361,7 +1361,7 @@ export async function spawnLocalServer(
     if (writeProbes.receive(message)) return
     if (fenceRevisions.receive(message)) return
     const unattendedAck = parseUnattendedAck(message)
-    if (unattendedAck) { if (purpose === "automation") unattendedRuns.acknowledge(unattendedAck); return }
+    if (unattendedAck) { if (purpose === "interactive") unattendedRuns.acknowledge(unattendedAck); return }
     if (answerCredentialsMessage(message, credentialReplies)) return
     if (credentialPublication?.receive(message)) return
     const cacheRequest = parsePackageManagerEnvironmentRequest(message)
@@ -1529,7 +1529,7 @@ export async function spawnLocalServer(
     const client = engineClient({ url: `http://${hostname}:${port}`, username: null, password })
     detachDocuments = documents?.attach((message) => child.postMessage(message))
     pluginNotifications = watchPluginSessionNotifications(client)
-    const detachUnattended = purpose === "automation" ? unattendedRuns.attach(postCodePuppy) : undefined
+    const detachUnattended = purpose === "interactive" ? unattendedRuns.attach(postCodePuppy) : undefined
     const detachHost = options.codepuppySidecar?.attach(postCodePuppy, purpose === "interactive" ? options.generation : undefined, {
       session: async (ref) => {
         const info = await client.session.get({ sessionID: ref.sessionID })

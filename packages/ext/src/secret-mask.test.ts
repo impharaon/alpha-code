@@ -412,7 +412,6 @@ test("a protected notice read settles in an engine with its own Effect", async (
   const tool = { id: "read", name: "read", description: "read", input: { type: "object", properties: {} }, output: engine.Schema.Union([FileContent, TextPage, ListPage]), execute: async () => (inner++, { content: "unmasked" }) }
   mask.wrap({ list: () => [tool], update: (_id: string, update: (draft: typeof tool) => void) => update(tool) } as never, {
     facts: async () => ({ identity: { source: "builtin", name: "read" } }) as never,
-    profile: async () => undefined,
     protect: () => {},
   })
   // The engine adapts a promise plugin's tool to an Effect one (plugin promise adapter `executePromiseTool`).

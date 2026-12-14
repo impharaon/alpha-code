@@ -122,7 +122,7 @@ import { createModelContract, type ModelContract } from "./model-contract"
 import { visibleWorkspaces, workspaceLabel } from "./workspace-chip"
 import { byokEngineId, isByokEngineId } from "../../shared/codepuppy-model-types"
 import type { EffectiveCatalog } from "../../shared/codepuppy-model-types"
-import { composerModelFromRef, modelBrandOf, modelRefOf, withModelVariant } from "./model-picker-core"
+import { accountSummaryUsable, composerModelFromRef, modelBrandOf, modelRefOf, withModelVariant } from "./model-picker-core"
 import { BrandIcon } from "./brand-icon"
 import { accountResultState, createRetryWakeup, loadEngineModelsWithRetry, resolveAccountWithRetry } from "./model-recovery"
 import { t } from "../i18n"
@@ -1607,12 +1607,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     clearSuspendedModel()
   }
 
-  // 账户状态无法确认时 fail-closed；只有明确会员或有余额才允许代理模型。
-  const summaryUsable = (r: unknown): boolean => {
-    if (!r || typeof r !== "object" || "error" in (r as Record<string, unknown>)) return false
-    const s = r as { plan?: { status?: string }; balanceFen?: number }
-    return s.plan?.status === "active" || (s.balanceFen ?? 0) > 0
-  }
+
 
   const runModelChain = async (directory: string, sessionID: string | undefined) => {
     const seq = supersedeChain()
@@ -1785,7 +1780,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           }
           // classify 只在 readState 成功时给 ready;这里的收窄是类型层面的防御。
           if (resolved.data.status !== "ready") return { status: "superseded" as const }
-          const usable = summaryUsable(resolved.data.data)
+          const usable = accountSummaryUsable(resolved.data.data)
           setPlatformPermission(usable ? "ready" : "failed")
           if (recovering && modelChainState() === "recovering") modelRetryWakeup.wake("account-recovered")
           accountRetryWakeup.clear()
@@ -1903,7 +1898,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       // 清单还没回来时账户状态就已被取新的:链走完这一刻补上一次。
       const latest = accountSummary()
-      if (latest) reresolveAccount(summaryUsable(latest))
+      if (latest) reresolveAccount(accountSummaryUsable(latest))
     })
   }
 
@@ -1911,7 +1906,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     on(
       accountSummary,
       (next) => {
-        if (next) reresolveAccount?.(summaryUsable(next))
+        if (next) reresolveAccount?.(accountSummaryUsable(next))
       },
       { defer: true },
     ),

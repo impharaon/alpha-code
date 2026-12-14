@@ -65,6 +65,7 @@ mock.module("../src/main/ext-advisory-gate", () => ({
 mock.module("../src/main/remote-catalog", () => ({
   downloadRemoteAsset: async () => ({ ok: false, reason: "unexpected remote asset download" }),
   readCachedCatalog: () => null,
+  readLocalCatalog: async () => { throw Error("offline in this case file") },
   registerPackageCatalogReadIpcHandlers: () => {},
   refreshRemoteCatalog: async () => ({ source: "none", error: "offline in this case file" }),
 }))

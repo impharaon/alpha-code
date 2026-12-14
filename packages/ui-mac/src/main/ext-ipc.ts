@@ -59,7 +59,7 @@ import { validGitUrl, parseAgentImport } from "./ext-import-validate"
 
 import { randomUUID } from "node:crypto"
 import { pickedFiles } from "./ipc"
-import { readCachedCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
+import { readCachedCatalog, readLocalCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
 import { applyBuiltinPolicy, normalizeBuiltinPolicy, protectionInfo, readBuiltinPolicy, resetBuiltinPolicy } from "./codepuppy-builtin-policy"
 import { factoryDeniedSkills } from "../../../ext/src/factory-deny"
 import { detectExternalSources, discoverExternalCandidates, importSelectedCandidates } from "./ecosystem-import"
@@ -145,7 +145,6 @@ export function registerExtIpcHandlers(
   homeDir: string = homedir(),
   officialRuntime: { stop(): Promise<void>; refresh(): Promise<boolean> } | undefined,
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>,
-  awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
   /** #1897(ADR-055):原生云工具在 main 的执行面与就绪态(cloud-ipc,main/index.ts 接线);缺席 ⇒ not-authenticated / logged-out。 */
   cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"],
   /** DESIGN-v033-core-reliability §4.5(#1919):托管 MCP 收敛之前热替换出网放行集(server.ts,main/index.ts 接线;失败即清空)。 */
@@ -304,7 +303,6 @@ const reloads = createReloadCoordinator({
     onChange: notifyHubViewChanged,
   })
 
-const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
 
 const hostCodeDefinitions = () => packagesStoreForRead(userDataPath)?.read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
 let previousHostCodeDefinitions = hostCodeDefinitions()
@@ -333,7 +331,6 @@ setPackagesReload(scope => {
   const target = scope === "global" ? "global" as const : { directory: scope.project }
   if (hostCodeChanged) reloads.request({ origin: "host-code", scope: "global", items, reason: "host code changed" })
   else if (delta.rebuild) reloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
-  if (delta.rebuild) automationReloads.request({ origin: "ledger-commit", scope: target, items, reason: "package ledger committed" })
   notifyHubViewChanged()
 })
 
@@ -484,10 +481,10 @@ registerPackageCatalogReadIpcHandlers(
     () => refreshRemoteCatalog(userDataPath, registryChannel),
   )
 
-ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown) => {
+ipcMain.handle("ext-package-authorization", async (_event: IpcMainInvokeEvent, packageId: unknown, scopeKey: unknown) => {
     await ledgerReady
     if (typeof packageId !== "string") return { ok: false, reason: "invalid package identity" }
-    return readPackageAuthorizationV1(packageId, packageAdmissionDeps)
+    return readPackageAuthorizationV1(packageId, packageAdmissionDeps, typeof scopeKey === "string" ? scopeKey : "")
   })
 
 ipcMain.handle("ext-package-installed", (_event: IpcMainInvokeEvent, catalogId: unknown) => {
@@ -1054,8 +1051,33 @@ const inventoryQuery = createInventoryQuery({
     globalRoot: codepuppyGlobalRoot,
   })
 
+// Hub paints use the last local projection; network refresh publishes a change separately.
+let hubCatalog: Awaited<ReturnType<typeof resolveEffectiveCatalog>> | undefined
+let hubCatalogInitial: Promise<Awaited<ReturnType<typeof resolveEffectiveCatalog>>> | undefined
+let hubCatalogRefresh: Promise<void> | undefined
+let hubCatalogReadAt = 0
+const resolveHubCatalog = async () => {
+  if (!hubCatalog) {
+    hubCatalogInitial ??= readLocalCatalog(userDataPath, registryChannel).catch(() => {
+      const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+      if (!bundled) throw Error("Bundled V2 catalog verification failed")
+      return { entries: [], channel: "bundled" as const, version: bundled.catalog.version }
+    })
+    hubCatalog = await hubCatalogInitial
+  }
+  if (!hubCatalogRefresh && Date.now() - hubCatalogReadAt > 30_000) {
+    hubCatalogReadAt = Date.now()
+    hubCatalogRefresh = Promise.resolve().then(resolveEffectiveCatalog).then(next => {
+      if (JSON.stringify(next) === JSON.stringify(hubCatalog)) return
+      hubCatalog = next
+      notifyHubViewChanged()
+    }).catch(() => getLogger().warn("hub: catalog refresh failed")).finally(() => { hubCatalogRefresh = undefined })
+  }
+  return hubCatalog
+}
+
 const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
-    resolveCatalog: resolveEffectiveCatalog,
+    resolveCatalog: resolveHubCatalog,
     advisoryBlocked: () => new Set(listAdvisoryBlockedFacts(userDataPath).ids),
     seedDir: null,
     globalRoot: codepuppyGlobalRoot,
@@ -1066,7 +1088,7 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     awaitServer,
     // #1994 §4.3.1:操作只来自逐包变更;前置条件、host-code 运行态与 OAuth 终态并进同一份投影。
     operations: packageOperations,
-    packageAuthorization: (packageId) => readPackageAuthorizationV1(packageId, packageAdmissionDeps),
+    packageAuthorization: (packageId, scopeKey) => readPackageAuthorizationV1(packageId, packageAdmissionDeps, scopeKey),
     hostCodeView: (directory) => hostCodeSupervisor()?.view(directory) ?? [],
     authFailure: (key, componentId) => oauthAttempts.failure(key, componentId),
     // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
@@ -1148,18 +1170,6 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     ...(cloud ? { cloud } : {}),
   }
 const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
-const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,
-  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
-  requests: createHubRequestStages({ log: line => getLogger()?.warn(line), onChange: () => {} }),
-  reloads: automationReloads,
-  video: async request => {
-    const referencePath = request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request, engineClient(await awaitAutomation()), videoCacheRoot("automation")) : undefined
-    const { handleVideoCloudRequest } = await import("./cloud-ipc")
-    return handleVideoCloudRequest(request, referencePath, "automation")
-  },
-  videoDisconnected: async () => { const { disconnectVideoCloud } = await import("./cloud-ipc"); await disconnectVideoCloud("automation") },
-  languageStatusChanged: () => {},
-})
 
 const codepuppySidecar = {
     ...codepuppySidecarHost,
@@ -1209,9 +1219,9 @@ const installResultOf = async (outcome: unknown, operationId: string): Promise<I
     return { status: "failed", code: outcome.code === "unknown-id" || outcome.code === "not-searched" ? "unknown_entry" : outcome.code === "source-changed" ? "source_changed" : outcome.code === "consent-required" ? "denied" : outcome.code === "invalid-draft" || outcome.code === "nothing-runnable" ? "invalid_package" : "io" }
   const graph = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
   const installed = graph.ok ? graph.packageGraphs.find((item) => item.packageId === outcome.packageId) : undefined
-  const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps).catch(() => undefined)
+  const authorization = await readPackageAuthorizationV1(outcome.packageId, packageAdmissionDeps, installed?.effect?.projectPathHash ?? "").catch(() => undefined)
   const items = authorization?.ok ? authorization.items : []
-  const needsKey = items.some((item) => (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured))
+  const needsKey = items.some((item) => (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured))
   const needsLogin = items.some((item) => item.kind === "mcp-oauth" && accountSignInNeeded(item))
   return { status: "installed", packageId: outcome.packageId, scopeKey: installed?.effect?.projectPathHash ?? "", operationId, nextAction: needsKey ? "prompt_api_key" : needsLogin ? "prompt_oauth" : "none" }
 }
@@ -1241,7 +1251,7 @@ ipcMain.handle("extensions-save-credentials", productHandler(barrier(async (inpu
   const graph = ledgerGraphOf(key)
   if (!graph) return { ok: false, code: "not_found" }
   const projectDir = graph.effect?.kind === "project" ? graph.effect.projectPath : undefined
-  const authorization = await readPackageAuthorizationV1(key.packageId, packageAdmissionDeps)
+  const authorization = await readPackageAuthorizationV1(key.packageId, packageAdmissionDeps, key.scopeKey)
   const split = splitPackageCredentialValues(values, authorization.ok ? authorization.items : [])
   if (!split) return { ok: false, code: "invalid_input" }
   try {
@@ -1277,8 +1287,11 @@ ipcMain.handle("extensions-cancel-prerequisite", productHandler(async (_event: I
 ipcMain.handle("extensions-reconnect", productHandler(async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {
   const key = decodePackageScopeKey(input, ["componentId"])
   if (!key) return { ok: false, code: "invalid_input" }
-  if (!ledgerGraphOf(key)) return { ok: false, code: "not_found" }
-  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), key.packageId), undefined, { restart: true }))
+  const graph = ledgerGraphOf(key)
+  if (!graph) return { ok: false, code: "not_found" }
+  const names = [graph.root, ...graph.children].filter(node => node.kind === "mcp" && (key.componentId === undefined || node.componentId === key.componentId)).map(node => node.name)
+  if (!names.length) return { ok: false, code: "not_found" }
+  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(names, graph.effect?.projectPath, { restart: true }))
   return actionResult(key)
 }))
 
@@ -1392,9 +1405,8 @@ ipcMain.handle("extensions-diagnostics", productHandler((_event: IpcMainInvokeEv
   const reloadModelCatalog = () => {
     const request = { origin: "model-catalog" as const, scope: "global" as const, items: [], reason: "model catalog updated" }
     reloads.request(request)
-    automationReloads.request(request)
   }
-  return { ledgerReady, recordDiagnostic, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
+  return { ledgerReady, recordDiagnostic, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
 }
 
 /** #1994 R1 #4:产品窗口的主框架才算可信的调用方(与 ipc.ts 的 appRenderer 同一判据)。 */

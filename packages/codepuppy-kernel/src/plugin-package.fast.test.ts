@@ -314,7 +314,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(7)
+  expect(KERNEL_REVISION).toBe(8)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -608,4 +608,22 @@ test("an executable fragment is legal only as a whole stdio command item of a fi
   expect(result.ok ? [] : result.errors.map(error => error.code + " " + error.path)).toEqual([
     "schema /requires/kernelRevision", "schema /entries/1/command/0/0/executable", "schema /entries/1/command/0/0/executable"])
   expect(requiredKernelRevision(plain as CopiedPluginPackage)).toBeLessThan(5)
+})
+
+
+// KR8 is our additive IR contract; reuse the recorded package tree, never synthetic upstream bytes.
+test("component metadata and connector declarations require revision 8 only when populated", () => {
+  const value = manifest()
+  const sourcePath = value.entries[0]!.sourcePath
+  const entry = { kind: "mcp" as const, id: "mcp:data", sourcePath, sourceName: "data", transport: "http" as const, url: ["https://example.test/mcp"], headers: {}, oauth: false as const,
+    display: { displayName: "行情", shortDescription: "读取行情" }, defaultEnabled: false,
+    declaredTools: [{ name: "quote", title: "行情查询", description: "读取最新报价", readOnlyHint: true, destructiveHint: false }],
+  }
+  const enriched = { ...value, requires: { kernelRevision: 8 }, entries: [entry], secrets: [{ id: "token", componentId: entry.id, label: "API 令牌", description: "行情服务令牌", helpUrl: "https://example.test/token", optional: true, targets: [] }] }
+  expect(decodePluginPackageV2(enriched)).toMatchObject({ ok: true })
+  expect(requiredKernelRevision(enriched)).toBe(8)
+  expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 8 } })).toBeLessThanOrEqual(7)
+  expect(decodePluginPackageV2({ ...enriched, requires: { kernelRevision: 7 } }).ok).toBe(false)
+  expect(decodePluginPackageV2({ ...enriched, entries: [{ ...entry, declaredTools: [{ name: "quote", destructiveHint: "yes" }] }] }).ok).toBe(false)
+  for (const kernelRevision of [1, 2, 3, 4, 5, 6, 7]) expect(decodePluginPackageV2({ ...value, requires: { kernelRevision } }).ok).toBe(true)
 })

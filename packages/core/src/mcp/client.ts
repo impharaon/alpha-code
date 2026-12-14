@@ -355,6 +355,58 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   // Requests that bring their own elicitation handler, keyed by the signal each passes to the SDK.
   const callers = new WeakMap<AbortSignal, PerRequest>()
   const inFlight = new Set<PerRequest>()
+  const awaitingElicitation = new Set<PerRequest>()
+  const parked = new Set<{ request: PerRequest }>()
+  // Legacy reverse requests carry no call ID. Keep only one unparked session on the wire;
+  // calls from that session remain parallel, and an open form gives the lease back.
+  const activeLegacy = new Set<PerRequest>()
+  const waitingLegacy = new Set<{ request: PerRequest; resume: () => void; cancel: (error: Error) => void }>()
+  const wakeLegacy = () => {
+    if (activeLegacy.size) return
+    const sessionID = waitingLegacy.values().next().value?.request.sessionID
+    for (const entry of waitingLegacy) if (entry.request.sessionID === sessionID) entry.resume()
+  }
+  const leaveLegacy = (request: PerRequest) => {
+    if (activeLegacy.delete(request)) wakeLegacy()
+  }
+  const legacySessionGate = (request: PerRequest, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+    if (signal.aborted) { reject(toAbortError(signal)); return }
+    const abort = () => entry.cancel(toAbortError(signal))
+    const entry = { request, resume: () => {
+      signal.removeEventListener("abort", abort)
+      waitingLegacy.delete(entry)
+      activeLegacy.add(entry.request)
+      resolve()
+    }, cancel: (error: Error) => {
+      signal.removeEventListener("abort", abort)
+      waitingLegacy.delete(entry)
+      reject(error)
+      wakeLegacy()
+    } }
+    signal.addEventListener("abort", abort, { once: true })
+    if (!activeLegacy.size || [...activeLegacy].every(call => call.sessionID === request.sessionID)) entry.resume()
+    else waitingLegacy.add(entry)
+  })
+  const releaseRequest = (request: PerRequest) => {
+    inFlight.delete(request)
+    // Several calls of one session can park in a different order than they were sent.
+    // Transfer a parked slot if its representative call finishes before its form does.
+    const parking = [...parked].find(entry => entry.request === request)
+    awaitingElicitation.delete(request)
+    const replacement = parking && [...inFlight].find(call => call.sessionID === request.sessionID && !awaitingElicitation.has(call))
+    if (parking && replacement) {
+      parking.request = replacement
+      awaitingElicitation.add(replacement)
+      if (activeLegacy.delete(request)) activeLegacy.add(replacement)
+      else leaveLegacy(replacement)
+    }
+    for (const entry of waitingLegacy) {
+      if (entry.request !== request) continue
+      if (replacement) entry.request = replacement
+      else entry.cancel(new Error("MCP request finished"))
+    }
+    leaveLegacy(request)
+  }
   const urlOwners = new Map<string, ElicitationOwner | undefined>()
   const claim = (signal: AbortSignal, input: PerRequest) => {
     callers.set(signal, input)
@@ -442,24 +494,43 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         const origin = (ctx.mcpReq as { readonly origin?: { readonly options?: { readonly signal?: AbortSignal } } })
           .origin?.options?.signal
         const caller = origin ? callers.get(origin) : undefined
-        const sessions = new Set([...inFlight].map(call => call.sessionID))
+        const unparked = [...inFlight].filter(call => !awaitingElicitation.has(call))
+        const candidates = unparked.length ? unparked : [...inFlight]
+        const sessions = new Set(candidates.map(call => call.sessionID))
         const owner: ElicitationOwner | undefined = caller?.sessionID
           ? { sessionID: caller.sessionID }
           : sessions.size > 1 && !sessions.has(undefined)
             ? { ambiguous: true }
             : sessions.size === 1 && !sessions.has(undefined) ? { sessionID: [...sessions][0]! } : undefined
+        const owned = caller ?? (sessions.size === 1 && !sessions.has(undefined) ? candidates[0] : undefined)
+        const parking = client.getProtocolEra() !== "modern" && owned ? { request: owned } : undefined
+        if (parking) {
+          parked.add(parking)
+          awaitingElicitation.add(parking.request)
+          leaveLegacy(parking.request)
+        }
         const id = params.mode === "url" ? params.elicitationId : undefined
         if (id !== undefined) urlOwners.set(id, owner)
         const create = caller?.elicitation ?? elicitation.create
-        return runPromise(create({ server, params, signal: ctx.mcpReq.signal, owner }).pipe(
-          Effect.ensuring(Effect.sync(() => { if (id !== undefined) urlOwners.delete(id) })),
-        ))
+        return runPromise(Effect.gen(function* () {
+          const result = yield* Effect.exit(create({ server, params, signal: ctx.mcpReq.signal, owner }))
+          // Returning the reverse response resumes server execution, which may immediately ask again.
+          if (parking && inFlight.has(parking.request) && !ctx.mcpReq.signal.aborted)
+            yield* Effect.tryPromise({ try: () => legacySessionGate(parking.request, ctx.mcpReq.signal), catch: toError })
+          if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause)
+          return result.value
+        }).pipe(Effect.ensuring(Effect.sync(() => {
+          if (parking) { parked.delete(parking); awaitingElicitation.delete(parking.request) }
+          if (id !== undefined) urlOwners.delete(id)
+        }))))
       })
       client.setNotificationHandler("notifications/elicitation/complete", (notification) =>
         runPromise(elicitation.complete({ server, elicitationID: notification.params.elicitationId, owner: urlOwners.get(notification.params.elicitationId) })),
       )
     }
 
+    // The auto probe runs before Client owns the transport; retain a local process exit there too.
+    if (config.type === "local") transport.onerror = client.onerror
     yield* Effect.tryPromise({
       try: (signal) => client.connect(transport, { timeout: timeout?.startup ?? DEFAULT_STARTUP_TIMEOUT, signal }),
       catch: (error) => error,
@@ -647,6 +718,17 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       Effect.tryPromise({ try: run, catch: failure }).pipe(
         Effect.tapError((error) => Effect.logWarning(`failed to ${what}`, { server, error: safeDescription(error) })), // codepuppy(#1645)
       )
+    const withRequest = <A, E, R>(input: PerRequest, run: (request: PerRequest) => Effect.Effect<A, E, R>) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => ({ ...input })),
+        owned => Effect.gen(function* () {
+          if (!modern && elicitation && owned.sessionID !== undefined)
+            yield* Effect.tryPromise({ try: signal => legacySessionGate(owned, signal), catch: failure })
+          inFlight.add(owned)
+          return yield* run(owned)
+        }),
+        owned => Effect.sync(() => releaseRequest(owned)),
+      )
     // Listing is read-only, so a transient failure is safe to retry.
     const list = <A>(what: string, run: (signal: AbortSignal) => Promise<A>) =>
       retrying(what, Effect.tryPromise({ try: run, catch: (error) => error })).pipe(
@@ -775,16 +857,16 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           : Effect.succeed([]),
       readResource: (input) => {
         if (!advertised("resources")) return Effect.succeed(undefined)
-        return request("read MCP resource", (signal) =>
+        return withRequest(input, owned => request("read MCP resource", (signal) =>
           client.readResource(
             { uri: input.uri },
             {
-              signal: claim(signal, input),
+              signal: claim(signal, owned),
               timeout: execution,
               ...(input.refresh ? { cacheMode: "refresh" as const } : {}),
             },
           ),
-        )
+        ))
       },
       complete: (input, callerSignal) => {
         if (!advertised("completions")) return Effect.succeed(undefined)
@@ -810,14 +892,14 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           const signal = callerSignal ? AbortSignal.any([effectSignal, callerSignal]) : effectSignal
           return subscriptionChannel.subscribeMany(input.uris, signal)
         }),
-      prompt: (input) =>
+      prompt: (input) => withRequest(input, owned =>
         request("get MCP prompt", (signal) =>
           client.getPrompt(
             { name: input.name, arguments: input.args ?? {} },
-            { signal: claim(signal, input), timeout: execution },
+            { signal: claim(signal, owned), timeout: execution },
           ),
-        ),
-      callTool: (input, progress) => {
+        )),
+      callTool: (input, progress) => withRequest(input, owned => {
         const call = Effect.tryPromise({
           try: (signal) => {
             const run = (meta: Record<string, string | number>, callSignal: AbortSignal) => withCallProgress(callSignal, progress, (onprogress) => client.callTool(
@@ -827,7 +909,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                 _meta: { ...meta, ...(input.sessionID === undefined ? {} : { "ai.opencode/sessionID": input.sessionID }) },
               },
               {
-                signal: claim(callSignal, input),
+                signal: claim(callSignal, owned),
                 timeout: execution,
                 // Only asks for a progress token: progress on the response stream can keep proxies from closing it.
                 // The SDK timeout does not reset on progress; execution is the hard wall.
@@ -848,9 +930,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         })
         // A modern server rejects headers mirrored from a stale definition before running the tool,
         // so relist and retry once with the fresh definition.
-        return Effect.acquireUseRelease(
-          Effect.sync(() => { const request = { ...input }; inFlight.add(request); return request }),
-          () => call.pipe(
+        return call.pipe(
             Effect.catchIf(
               (error) => connection.modern && error instanceof ProtocolError && error.code === HEADER_MISMATCH,
               () => connection.tools().pipe(Effect.andThen(call)),
@@ -864,10 +944,8 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
             ),
             Effect.tapError((error) => Effect.logWarning("failed to call MCP tool", { server, error: safeDescription(error) })), // codepuppy(#1645)
             Effect.map(toCallToolResult),
-          ),
-          request => Effect.sync(() => { inFlight.delete(request) }),
         )
-      },
+      }),
       onClose: (callback) => {
         client.onclose = () => callback(lastError ? `Connection closed: ${lastError}` : "Connection closed")
       },
@@ -910,7 +988,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     })
   return yield* new ConnectError({
     server,
-    message: safeExplain(error), // codepuppy(#1645): body-free, it becomes the failed status
+    message: config.type === "local" && lastError && STDIO_EXIT.test(lastError) ? lastError : safeExplain(error), // codepuppy(#1645): body-free, it becomes the failed status
     answered: !repeats(error),
     ...startFailure(error, config.type === "local" && options.prepared ? { ...config, command: options.prepared.command } : config), // codepuppy(#1563)
   })
@@ -954,10 +1032,10 @@ function rejectsUnknownQuery(url: URL) {
   return url.hostname === "localhost" || url.hostname === "[::1]" || /^127(\.\d+){3}$/.test(url.hostname)
 }
 
-// Absent config is legacy: the SDK sends the plain initialize handshake with no discover probe.
+// Real connections negotiate modern first, then fall back to legacy; attached transports pin legacy.
 function negotiation(protocol: ConfigMCP.Protocol | undefined): VersionNegotiationOptions | undefined {
-  if (protocol === undefined || protocol === "legacy") return undefined
-  if (protocol === "auto") return { mode: "auto" }
+  if (protocol === "legacy") return undefined
+  if (protocol === undefined || protocol === "auto") return { mode: "auto" }
   return { mode: { pin: protocol } }
 }
 

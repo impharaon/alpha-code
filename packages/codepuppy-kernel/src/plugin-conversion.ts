@@ -3,7 +3,8 @@ import { PLUGIN_HOOK_EVENTS, pluginRelativePath, pluginText, renderPluginText, p
 import { sha256Hex } from "./sha256"
 import { parseJsonc } from "./parsers"
 import { parseMarkdown } from "./markdown"
-import { KERNEL_REVISION, containerCommand, parseImageReference, validOpenCodePluginTarget } from "./plugin-package"
+import { KERNEL_REVISION, requiredKernelRevision, validatePluginStructure, containerCommand, parseImageReference, validOpenCodePluginTarget } from "./plugin-package"
+import { entrySecretNeeds } from "./package-path-bindings"
 import { decodePluginPackageV2 } from "./decoder"
 
 export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, EntryV2, Diagnostic, PluginDefaults, PluginPackageV2, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
@@ -79,11 +80,11 @@ export async function convertPluginTree(input: Capture, identity: PluginIdentity
     const replacement = converted.replacements.get(node.path)
     return node.kind === "file" && replacement ? { ...node, bytes: replacement.length, digest: sha256(replacement) } : { ...node }
   })
-  return { ...converted, package: { ...converted.package, ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: converted.package.entries.some(entry => entry.kind === "opencode-plugin") }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) } }
+  return { ...converted, package: packageRequirement({ ...converted.package, ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: converted.package.entries.some(entry => entry.kind === "opencode-plugin") }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) }) }
 }
 
 /** Fixed control-definition files the interpreter below reads; a linked directory is never walked beyond them. */
-const LINKED_DEFINITION_FILES = ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "package.json", "SKILL.md", "mcp.json", ".mcp.json", ".app.json", "hooks/hooks.json", "monitors/monitors.json", ".lsp.json", "settings.json"]
+const LINKED_DEFINITION_FILES = [".codepuppy-plugin/connectors.json", "opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc", "plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "package.json", "SKILL.md", "mcp.json", ".mcp.json", ".app.json", "hooks/hooks.json", "monitors/monitors.json", ".lsp.json", "settings.json"]
 
 /**
  * DESIGN-local-plugin-install §4.16 link: only top-level entries are enumerated; standard entry directories and manifest-declared
@@ -143,7 +144,7 @@ async function convertLinkedPlugin(input: Extract<Capture, { materialization: "l
     // Same path order as a sorted directory walk, so a linked package's entry order does not depend on lookup order.
     const converted = pluginDefinitions(new Map([...files].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)), input.source, input.marketplaceEntry)
     const missing = converted.package.diagnostics.flatMap(item => item.code === "missing-entry" && !attempted.has(item.path) ? [item.path] : [])
-    if (!missing.length) return { ...converted, package: { ...converted.package, ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: converted.package.entries.some(entry => entry.kind === "opencode-plugin") }, materialization: "link", link: { bindingId: input.bindingId, topLevel: [...input.topLevel] } } }
+    if (!missing.length) return { ...converted, package: packageRequirement({ ...converted.package, ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: converted.package.entries.some(entry => entry.kind === "opencode-plugin") }, materialization: "link", link: { bindingId: input.bindingId, topLevel: [...input.topLevel] } }) }
     for (const path of missing) await read(path)
     for (const path of missing) attempted.add(path)
   }
@@ -299,7 +300,7 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     if (!parsed) { diagnostics.push({ path, code: "invalid-definition", message: "Markdown definition is invalid" }); continue }
     const kind = located.kind
     if (kind === "agent" && parsed.data.hooks !== undefined) scopedHooks.push({ path, value: parsed.data.hooks, scope: { kind, entryId: kind + ":" + path } })
-    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: located.sourceName, instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
+    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: located.sourceName, ...(typeof parsed.data.title === "string" ? { display: { displayName: parsed.data.title } } : {}), instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
   }
   const defaults: PluginDefaults = {}
   const hookFiles = new Set<string>()
@@ -408,14 +409,33 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   definitions.push(...dependencyDefinitions.filter(item => !definitions.some(existing => existing.name === item.name)))
   const unique = [...new Map(definitions.map((definition) => [definition.path + "#" + definition.pointer, definition])).values()]
   const winners = new Map(unique.map((definition) => [definition.name, definition]))
+  const sidecarPath = ".codepuppy-plugin/connectors.json"
+  const sidecar = files.has(sidecarPath) ? json(sidecarPath) : undefined
+  if (sidecar && (sidecar.schemaVersion !== 1 || !object(sidecar.connectors))) diagnostics.push({ path: sidecarPath, code: "invalid-definition", message: "Invalid connector metadata" })
+  const connectorMetadata = sidecar?.schemaVersion === 1 && object(sidecar.connectors) ? sidecar.connectors : {}
   const needs = optionNeeds
   const credentials = optionCredentials
   const changed = optionChanged
   for (const definition of unique) {
     const winner = winners.get(definition.name)!
     const id = "mcp:" + definition.name
+    const metadata = connectorMetadata[definition.name]
+    const auth = object(metadata) && validConnectorMetadata(metadata) && object(metadata.auth) ? metadata.auth : undefined
+    if (object(definition.value) && auth) {
+      if (auth.mode === "none" || auth.mode === "secret") definition.value.oauth = false
+      if (auth.mode === "oauth") definition.value.oauth = object(definition.value.oauth) ? definition.value.oauth : {}
+      if (auth.mode === "secret") {
+        const field = typeof auth.header === "string" ? "headers" : definition.value.type === "local" ? "environment" : "env"
+        const key = typeof auth.header === "string" ? auth.header : auth.env
+        if (typeof key === "string") {
+          if (!object(definition.value[field])) definition.value[field] = {}
+          const values = definition.value[field] as Record<string, unknown>
+          if (values[key] === undefined) values[key] = "${" + key + "}"
+        }
+      }
+    }
     const text = (value: string, pointer: string, sensitive = false) => credentialText(value, {
-      componentId: id, file: definition.path, pointer, sensitive, needs, credentials,
+      componentId: id, file: definition.path, pointer, sensitive: sensitive || Boolean(auth?.mode === "secret" && [typeof auth.header === "string" ? auth.header : auth.env].some(key => typeof key === "string" && pointer.endsWith("/" + escapePointer(key)))), needs, credentials,
       replace: (replacement) => { replacePointer(documents.get(definition.path)!, pointer, replacement); changed.add(definition.path) },
     })
     const entry = mcpEntry(definition, id, text)
@@ -432,6 +452,18 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
       else if (object(value)) for (const [key, child] of Object.entries(value)) visit(child, pointer + "/" + escapePointer(key))
     }
     visit(document, "")
+  }
+  for (const entry of entries) {
+    if (entry.kind !== "mcp") continue
+    const metadata = connectorMetadata[entry.sourceName]
+    if (metadata === undefined) continue
+    try {
+      if (!object(metadata) || !validConnectorMetadata(metadata)) throw Error("Invalid connector metadata")
+      const candidate = structuredClone(entry)
+      applyConnectorMetadata(candidate, metadata, needs, options)
+      if (!validatePluginStructure(candidate, "entry").valid) throw Error("Invalid connector metadata")
+      Object.assign(entry, candidate)
+    } catch { diagnostics.push({ path: sidecarPath, field: "/connectors/" + escapePointer(entry.sourceName), code: "invalid-definition", message: "Invalid connector metadata" }) }
   }
   const replacements = new Map<string, Uint8Array>([...changed].filter(path => files.has(path)).map((path) => [path, new TextEncoder().encode(JSON.stringify(documents.get(path), null, 2) + "\n")]))
   return {
@@ -595,10 +627,10 @@ export function convertMcpServerDefinition(input: Json, source: Source, identity
   if (!entries.length) diagnostics.push({ path: "server.json", code: "invalid-definition", message: "Registry definition has no expressible MCP connection" })
   const bytes = new TextEncoder().encode(JSON.stringify(server))
   const tree: TreeNode[] = [{ kind: "file", path: "server.json", mode: 0o644, bytes: bytes.length, digest: sha256(bytes) }]
-  return { package: { schema: "codepuppy.plugin-package.v2", ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, provider: "mcp-registry", name: packageName(sourceName),
+  return { package: packageRequirement({ schema: "codepuppy.plugin-package.v2", ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, provider: "mcp-registry", name: packageName(sourceName),
     ...(object(server) && typeof server.version === "string" ? { version: server.version } : {}),
     ...(object(server) && typeof server.description === "string" ? { description: server.description } : {}),
-    source, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree), entries, secrets: [...needs.values()], diagnostics }, replacements: new Map([["server.json", bytes]]), privateCredentials: credentials }
+    source, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree), entries, secrets: [...needs.values()], diagnostics }), replacements: new Map([["server.json", bytes]]), privateCredentials: credentials }
 }
 
 function marketplaceSource(value: unknown): MarketplaceEntry["source"] {
@@ -647,7 +679,7 @@ function declaredPaths(value: unknown, path: string, field: string, diagnostics:
 function mcpEntry(definition: { name: string; path: string; pointer: string; value: unknown }, id: string, text: (value: string, pointer: string, sensitive?: boolean) => Text): EntryV2 | undefined {
   const value = definition.value
   if (!object(value)) return
-  const base = { kind: "mcp" as const, id, sourcePath: definition.path, sourceName: definition.name, ...(typeof value.timeout === "number" && value.timeout > 0 ? { timeoutMs: value.timeout } : {}), ...((typeof value.startup_timeout_sec === "number" || typeof value.tool_timeout_sec === "number") ? { timeouts: { ...(typeof value.startup_timeout_sec === "number" ? { startupMs: value.startup_timeout_sec * 1000 } : {}), ...(typeof value.tool_timeout_sec === "number" ? { executionMs: value.tool_timeout_sec * 1000 } : {}) } } : {}), ...(object(value.timeout) ? { timeouts: { ...(typeof value.timeout.startup === "number" ? { startupMs: value.timeout.startup } : {}), ...(typeof value.timeout.execution === "number" ? { executionMs: value.timeout.execution } : {}) } } : {}) }
+  const base = { kind: "mcp" as const, id, ...((typeof value.title === "string" || typeof (value.description ?? value.note) === "string") ? { display: { ...(typeof value.title === "string" ? { displayName: value.title } : {}), ...(typeof (value.description ?? value.note) === "string" ? { shortDescription: String(value.description ?? value.note) } : {}) } } : {}), sourcePath: definition.path, sourceName: definition.name, ...(typeof value.timeout === "number" && value.timeout > 0 ? { timeoutMs: value.timeout } : {}), ...((typeof value.startup_timeout_sec === "number" || typeof value.tool_timeout_sec === "number") ? { timeouts: { ...(typeof value.startup_timeout_sec === "number" ? { startupMs: value.startup_timeout_sec * 1000 } : {}), ...(typeof value.tool_timeout_sec === "number" ? { executionMs: value.tool_timeout_sec * 1000 } : {}) } } : {}), ...(object(value.timeout) ? { timeouts: { ...(typeof value.timeout.startup === "number" ? { startupMs: value.timeout.startup } : {}), ...(typeof value.timeout.execution === "number" ? { executionMs: value.timeout.execution } : {}) } } : {}) }
   if ((value.type === "local" && Array.isArray(value.command)) || (typeof value.command === "string" && value.command && (value.type === undefined || value.type === "stdio"))) {
     if (Array.isArray(value.command) && (!value.command.length || !value.command.every((arg) => typeof arg === "string"))) return
     if (value.args !== undefined && (!Array.isArray(value.args) || !value.args.every((arg) => typeof arg === "string"))) return
@@ -895,4 +927,58 @@ export async function convertBundledPlugin(input: Capture): Promise<ConvertedPlu
   if (!result.ok) throw new Error(result.errors.map(error => error.path + ": " + error.code).join("; "))
   if (result.value.provider !== "bundled" || result.value.source.kind !== "bundled") throw new Error("Expected a bundled package")
   return { package: result.value, replacements: new Map(), privateCredentials: new Map() }
+}
+
+
+function packageRequirement(pkg: PluginPackageV2): PluginPackageV2 {
+  return { ...pkg, requires: { ...pkg.requires, kernelRevision: Math.max(7, requiredKernelRevision(pkg)) } }
+}
+
+function applyConnectorMetadata(entry: Extract<EntryV2, { kind: "mcp" }>, metadata: Record<string, unknown>, needs: Map<string, SecretNeed>, options: Record<string, import("./plugin-package").PluginOption>) {
+  if (metadata.displayName !== undefined || metadata.shortDescription !== undefined) entry.display = {
+    ...entry.display,
+    ...(metadata.displayName === undefined ? {} : { displayName: metadata.displayName as string }),
+    ...(metadata.shortDescription === undefined ? {} : { shortDescription: metadata.shortDescription as string }),
+  }
+  if (metadata.defaultEnabled !== undefined) entry.defaultEnabled = metadata.defaultEnabled as boolean
+  if (metadata.declaredTools !== undefined) entry.declaredTools = metadata.declaredTools as import("./plugin-package").DeclaredToolV2[]
+  if (object(metadata.localApp)) {
+    entry.localApp = { name: metadata.localApp.name as string, ...(metadata.localApp.bundleId === undefined ? {} : { bundleId: metadata.localApp.bundleId as string }) }
+    if (entry.transport === "stdio") {
+      if (metadata.localApp.loopbackPorts !== undefined) entry.loopbackPorts = metadata.localApp.loopbackPorts as number[]
+      if (metadata.localApp.setup !== undefined) entry.setup = metadata.localApp.setup as import("./plugin-package").ConnectorSetup
+    }
+  }
+  if (!validatePluginStructure(entry, "entry").valid) throw Error("Invalid connector metadata")
+  if (!object(metadata.auth)) return
+  const auth = metadata.auth
+  if (auth.mode === "none" && entry.transport !== "stdio") entry.oauth = false
+  if (auth.mode === "oauth" && entry.transport !== "stdio") entry.oauth = entry.oauth ? { ...entry.oauth, required: Boolean(auth.required) } : mcpLogin(entry.id, entry.sourceName, entry.url.filter((part): part is string => typeof part === "string").join(""))
+  if (auth.mode !== "secret") return
+  if (entry.transport !== "stdio") entry.oauth = false
+  const referenced = entrySecretNeeds({ secrets: [...needs.values()], options }, entry)
+  const key = typeof auth.header === "string" ? auth.header : auth.env
+  const matching = typeof key === "string" ? referenced.filter(need => need.targets.some(target => target.file === entry.sourcePath && target.pointer.endsWith("/" + escapePointer(key)))) : referenced
+  const existing = matching.length === 1 ? matching[0] : referenced.length === 1 ? referenced[0] : undefined
+  if (!existing) throw Error("Secret authentication must reference one declared credential")
+  const id = existing.id
+  const need = needs.get(id)!
+  if (auth.label !== undefined) need.label = auth.label as string
+  if (auth.description !== undefined) need.description = auth.description as string
+  if (auth.helpUrl !== undefined) need.helpUrl = auth.helpUrl as string
+  if (auth.optional !== undefined) need.optional = auth.optional as boolean
+}
+
+
+function validConnectorMetadata(value: Record<string, unknown>): boolean {
+  if (Object.keys(value).some(key => !["displayName", "shortDescription", "defaultEnabled", "auth", "localApp", "declaredTools"].includes(key))) return false
+  if ([value.displayName, value.shortDescription].some(part => part !== undefined && typeof part !== "string") || value.defaultEnabled !== undefined && typeof value.defaultEnabled !== "boolean") return false
+  if (value.localApp !== undefined && (!object(value.localApp) || Object.keys(value.localApp).some(key => !["name", "bundleId", "loopbackPorts", "setup"].includes(key)))) return false
+  if (value.auth === undefined) return true
+  if (!object(value.auth)) return false
+  const auth = value.auth
+  if (auth.mode === "none") return Object.keys(auth).every(key => key === "mode")
+  if (auth.mode === "oauth") return Object.keys(auth).every(key => ["mode", "required"].includes(key)) && (auth.required === undefined || typeof auth.required === "boolean")
+  return auth.mode === "secret" && Object.keys(auth).every(key => ["mode", "env", "header", "label", "description", "helpUrl", "optional"].includes(key)) &&
+    [auth.env, auth.header, auth.label, auth.description, auth.helpUrl].every(part => part === undefined || typeof part === "string") && (auth.optional === undefined || typeof auth.optional === "boolean")
 }

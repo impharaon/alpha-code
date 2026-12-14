@@ -1,4 +1,4 @@
-import type { EntryV2, PackagePathBinding, Text } from "./plugin-package"
+import type { EntryV2, PackagePathBinding, PluginPackageV2, Text } from "./plugin-package"
 
 /** Visit only Text slots, never arbitrary JSON options or language-server settings. */
 export function privilegedEntryBindings(entry: EntryV2): { binding: PackagePathBinding; path: string }[] {
@@ -67,3 +67,30 @@ function textExecutables(value: Text | undefined, path: string, commandItem: boo
 }
 
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
+
+
+/** Sensitive option identity comes from its source pointer, never its editable display label. */
+export function optionSecretNeed(pkg: Pick<PluginPackageV2, "secrets" | "options">, key: string) {
+  const option = pkg.options?.[key]
+  const id = typeof option?.default === "object" ? option.default.secret : undefined
+  const source = "/userConfig/" + pointer(key)
+  return pkg.secrets.find(need => need.id === id || need.componentId === "$package" && need.targets.some(target => target.pointer === source || target.pointer === source + "/default"))
+}
+
+/** A package option keeps its original storage identity even when only one connector consumes it. */
+export function entrySecretNeeds(pkg: Pick<PluginPackageV2, "secrets" | "options">, entry: EntryV2) {
+  const referenced = new Set<string>()
+  const visit = (text: Text | undefined): void => {
+    for (const part of text ?? []) {
+      if (typeof part === "string") continue
+      if ("secret" in part) referenced.add(part.secret)
+      if ("environment" in part) visit(part.environment.default)
+      if ("option" in part) {
+        const need = optionSecretNeed(pkg, part.option)
+        if (need) referenced.add(need.id)
+      }
+    }
+  }
+  for (const [, value] of entryTexts(entry)) visit(value)
+  return pkg.secrets.filter(need => need.componentId === entry.id || referenced.has(need.id))
+}

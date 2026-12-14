@@ -713,17 +713,46 @@ test("an update keeps a user-disabled component off, moves the version and turns
   expect(readFileSync(join(files.packageRoot, "skills/gamma/SKILL.md"), "utf8")).toContain("2.0.0")
 })
 
-test("an update of a package the user turned off keeps it off, including components new in that version", async () => {
+// Module layer: package enablement is a gate over the saved component choices.
+test("package toggles preserve connector choices and initial defaultEnabled", async () => {
   const f = fixture()
-  const v1 = skillPackage("package:off", "1.0.0", ["alpha"])
+  const converted = convertMcpServerDefinition(githubRegistry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, { id: "package:connector-prefs", ownership: { authored: "recorded registry fixture", curated: false, distributed: "third-party", supportTier: "community" } })
+  const first = converted.package.entries.find(entry => entry.kind === "mcp")!
+  if (first.kind !== "mcp") throw Error("Expected recorded MCP")
+  const manifest = { ...converted.package, requires: { kernelRevision: KERNEL_REVISION }, entries: [{ ...first, defaultEnabled: false }, { ...first, id: first.id + "-second", sourceName: first.sourceName + "-second" }] }
+  await installPackage(f.store, f.root, { manifest, scope: "global", readFile: async path => converted.replacements.get(path)! })
+  const choices = () => f.store.read(db => db.prepare("SELECT enabled FROM components ORDER BY entry_id").all().map(row => row.enabled))
+  expect(choices()).toEqual([0, 1])
+  await setPackageState(f.store, f.root, manifest.id, "global", false)
+  expect(choices()).toEqual([0, 1])
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!.entries.every(item => !item.enabled)).toBe(true)
+  await setPackageState(f.store, f.root, manifest.id, "global", true)
+  expect(choices()).toEqual([0, 1])
+  await setComponentState(f.store, f.root, manifest.id, "global", first.id, true)
+  await setComponentState(f.store, f.root, manifest.id, "global", first.id + "-second", false)
+  await setPackageState(f.store, f.root, manifest.id, "global", false)
+  await setPackageState(f.store, f.root, manifest.id, "global", true)
+  expect(choices()).toEqual([1, 0])
+  await upgradePreservingPreferences(f.store, f.root, { manifest: { ...manifest, entries: [...manifest.entries, { ...first, id: first.id + "-third", sourceName: first.sourceName + "-third", defaultEnabled: false }] }, scope: "global", readFile: async path => converted.replacements.get(path)! })
+  expect(choices()).toEqual([1, 0, 0])
+})
+
+test("an update while disabled preserves component choices for re-enabling the package", async () => {
+  const f = fixture()
+  const v1 = skillPackage("package:off", "1.0.0", ["alpha", "beta"])
   await installPackage(f.store, f.root, { ...v1, scope: "global", componentNames: exactComponentNames(v1.manifest), desiredState: "enabled" })
+  await setComponentState(f.store, f.root, v1.manifest.id, "global", "skill:beta", false)
   await setPackageState(f.store, f.root, v1.manifest.id, "global", false)
-  await upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:off", "2.0.0", ["alpha", "beta"]), scope: "global" })
+  await upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:off", "2.0.0", ["alpha", "beta", "gamma"]), scope: "global" })
   expect(f.store.read(db => db.prepare("SELECT desired_state FROM packages").get()?.desired_state)).toBe("disabled")
   expect(f.store.read(db => db.prepare("SELECT entry_id, enabled FROM components ORDER BY entry_id").all())).toEqual([
-    { entry_id: "skill:alpha", enabled: 0 },
+    { entry_id: "skill:alpha", enabled: 1 },
     { entry_id: "skill:beta", enabled: 0 },
+    { entry_id: "skill:gamma", enabled: 1 },
   ])
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!.entries.every(item => !item.enabled)).toBe(true)
+  await setPackageState(f.store, f.root, v1.manifest.id, "global", true)
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!.entries.map(item => [item.entry.id, item.enabled])).toEqual([["skill:alpha", true], ["skill:beta", false], ["skill:gamma", true]])
   await expect(upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:absent", "1.0.0", ["alpha"]), scope: "global" })).rejects.toThrow("not installed")
 })
 

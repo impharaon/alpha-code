@@ -33,7 +33,7 @@ export const LEDGER_KIND: Record<AccountTransaction["kind"], string> = {
   payment_credited: "充值",
   bonus_credited: "赠送",
   subscription_activated: "开通会员",
-  reservation_created: "预扣",
+  reservation_created: "预扣冻结",
   reservation_settled: "结算",
   reservation_expired: "预扣释放",
   usage_settled: "用量结算",
@@ -47,6 +47,7 @@ export const LEDGER_KIND: Record<AccountTransaction["kind"], string> = {
 
 /** 钱包域是分,额度域是点数:两种单位分开写,永不相加。 */
 export function ledgerAmount(entry: AccountTransaction) {
+  if (entry.kind === "reservation_created") return entry.domain === "wallet" ? yuan(Math.abs(entry.amount)) : `${Math.abs(entry.amount).toLocaleString("zh-CN")} 额度`
   if (entry.domain === "wallet") return yuan(entry.amount, true)
   const sign = entry.amount > 0 ? "+" : entry.amount < 0 ? "−" : ""
   return `${sign}${Math.abs(entry.amount).toLocaleString("zh-CN")} 额度`
@@ -97,6 +98,6 @@ export function ledgerRow(entry: AccountTransaction) {
     kind: entry.source ? kind : "—",
     amount: entry.domain === "wallet" ? entry.amount / 100 : entry.amount,
     amountText: ledgerAmount(entry),
-    positive: entry.amount > 0,
+    positive: entry.kind !== "reservation_created" && entry.amount > 0,
   }
 }

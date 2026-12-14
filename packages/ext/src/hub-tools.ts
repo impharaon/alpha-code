@@ -2,7 +2,6 @@ import { ONE_LOCAL_CONNECTOR_NEEDED, type CreatedPluginDraftV1 } from "../../ui-
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
-import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolIdentity } from "../../schema/src/tool-identity"
 import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, createdDraftOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
@@ -38,10 +37,6 @@ export function isTierReadOnlyTool(identity: ToolIdentity): boolean {
   if (identity.source !== "plugin") return false
   if (identity.origin === CLOUD_SERVICE_ORIGIN) return (CLOUD_READ_ONLY_TOOLS as readonly string[]).includes(identity.name)
   return ([...HUB_READ_ACTIONS, ACCESS_READ_ACTION] as readonly string[]).includes(identity.name)
-}
-export function denyHubMutationForAutomation(agent: string, action: string) {
-  if (action !== HUB_INSTALL_ACTION && action !== HUB_CREATE_ACTION) return
-  if (Object.hasOwn(AUTOMATION_PROFILES, agent)) throw Error("Permission denied: " + action)
 }
 /**
  * BR-10(DESIGN-plugin-helper-and-hub v7 §4.6「安装前确认一次」):助手发起的安装在每个交互档位都问一次,经执行闸的普通审批卡。
@@ -147,7 +142,6 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
   const directory = context.location.directory
   const viewOf = (ctx: ToolContext) => bridge.view({ directory, sessionID: ctx.sessionID, agent: ctx.agent })
   const submit = async (ref: HubInstallRequest["ref"], scope: HubInstallRequest["scope"], ctx: ToolContext, action: string, input: { loopbackPorts?: unknown; setup?: unknown; appEndpoints?: unknown }) => {
-    denyHubMutationForAutomation(ctx.agent, action)
     if (!bridge.available) return result(HUB_UNAVAILABLE, { ok: false })
     const connector = connectorOf(input)
     // BR-10:先把要装的名称与真实来源记在本次调用上(时间线卡在等待审批与拒绝之后都读它),再问一次;拒绝原样抛出、不交给 main。

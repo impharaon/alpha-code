@@ -25,11 +25,40 @@ test("引擎记下的失败带登记码前缀 ⇒ 抛出的原因是去掉前缀
   const clientWith = (message: string) =>
     ({
       session: { prompt: async () => ({}) },
-      experimental: { session: { wait: async () => ({}) } },
+      experimental: { session: { wait: async () => ({}) }, job: { list: async () => [] } },
       message: { list: async () => ({ data: [{ type: "idle", outcome: "failed", error: { type: "provider.transport", message } }] }) },
     }) as never
-  const prefixed = await promptAndWait(clientWith(withFailureCode("tcp", "Unable to connect")), { sessionID: "ses_1", text: "go" }).catch((error: Error) => error)
+  const prefixed = await promptAndWait(clientWith(withFailureCode("tcp", "Unable to connect")), { sessionID: "ses_1", text: "go" }, undefined, async () => false).catch((error: Error) => error)
   expect((prefixed as Error).message).toBe("engine turn failed: Unable to connect")
-  const plain = await promptAndWait(clientWith("cp-l5 model stub refused"), { sessionID: "ses_1", text: "go" }).catch((error: Error) => error)
+  const plain = await promptAndWait(clientWith("cp-l5 model stub refused"), { sessionID: "ses_1", text: "go" }, undefined, async () => false).catch((error: Error) => error)
   expect((plain as Error).message).toBe("engine turn failed: cp-l5 model stub refused")
+})
+
+test("云任务交付与回流结束前不读取最终回复，结束后重新等待回合", async () => {
+  const { promptAndWait } = await import("./engine-session-turn")
+  const fixture = await import("./unattended-run.messages.fixture.json")
+  // 原始捕获按 asc；生产请求最终回复时按 desc 读取。
+  const messages = fixture.default.examples.find(item => item.scenario === "default")!.messages.toReversed()
+  const entered = Promise.withResolvers<"cloud-pending">()
+  const delivery = Promise.withResolvers<boolean>()
+  let reads = 0
+  let waits = 0
+  let clouds = 0
+  const client = {
+    session: { prompt: async () => {} },
+    experimental: { session: { wait: async () => { waits++ } }, job: { list: async () => [] } },
+    message: { list: async () => { reads++; return { data: messages } } },
+  }
+  const turn = promptAndWait(client as never, { sessionID: "ses_cloud", text: "go" }, undefined, async () => {
+    if (clouds++) return false
+    entered.resolve("cloud-pending")
+    return delivery.promise
+  })
+  try {
+    expect(await Promise.race([entered.promise, turn.then(() => "returned")])).toBe("cloud-pending")
+    expect(reads).toBe(0)
+    delivery.resolve(true)
+    expect(await turn).toBe("done")
+    expect(waits).toBeGreaterThanOrEqual(2)
+  } finally { delivery.resolve(false); await turn }
 })

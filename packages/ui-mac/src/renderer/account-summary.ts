@@ -61,10 +61,12 @@ let stopWatching: (() => void) | undefined
 function watch() {
   if (stopWatching) return
   window.addEventListener("focus", refreshAccountSummaryIfStale)
+  const offRefresh = accountService.onRefresh?.(refreshAccountSummary)
   const unsubscribe = subscribeAuthState(followIdentity)
   stopWatching = () => {
     window.removeEventListener("focus", refreshAccountSummaryIfStale)
     unsubscribe()
+    offRefresh?.()
   }
 }
 

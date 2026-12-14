@@ -14,7 +14,7 @@
 // 有界重试只对调用方声明幂等(或带幂等键)的请求:502/503/504 与连接失败,恰好至多 3 次尝试。每次重试前
 // 同样比对身份代:退避期间换了账号,就以 not-authenticated 结束,不拿旧账号的令牌继续发(R1 审计 Major 1)。
 //
-// 钉住的令牌(`token` 给定):用它、不续期、不换成当前账号的令牌。对话存档另可钉身份代(`expectedEpoch`):
+// 钉住的令牌(`token` 给定):用它、不续期、不换成当前账号的令牌。认证请求另可钉身份代(`expectedEpoch`):
 // 调用方在取令牌那一刻记下身份代,发送时身份已变就一个字节都不发 —— A 账号排队的一轮绝不以 B 的 bearer 出门。
 // 日志只记网络层与错误码,不记 token、URL 查询与响应正文。
 import type { RoutePurpose } from "@codepuppy/contracts-consumer"
@@ -26,9 +26,9 @@ import { httpErrorCode } from "./platform-error-code"
 
 export type CloudAuth =
   /** `token` 给定时用它、不续期(上传同意绑定在那张令牌上);`optional` 时缺令牌照发、不带凭据。 */
-  | { tokenDomain: "platform_access"; purpose: RoutePurpose; token?: string; optional?: boolean }
+  | { tokenDomain: "platform_access"; purpose: RoutePurpose; token?: string; optional?: boolean; expectedEpoch?: number }
   | { tokenDomain: "archive_access"; token?: string; expectedEpoch?: number }
-  | { tokenDomain: "none" }
+  | { tokenDomain: "none"; expectedEpoch?: number }
 
 export type CloudSendInit = Omit<RequestInit, "signal"> & {
   /** 每次尝试各自的超时。 */
@@ -178,7 +178,7 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
     const optional = auth.tokenDomain === "platform_access" && auth.optional === true
     if (auth.tokenDomain !== "none" && !token && !optional) throw new CloudAuthError("not-authenticated")
     // 调用方钉住的身份代已经过去了:它取到的令牌属于上一个账号,一次都不发。
-    if (auth.tokenDomain === "archive_access" && auth.expectedEpoch !== undefined && auth.expectedEpoch !== epoch) {
+    if (auth.expectedEpoch !== undefined && auth.expectedEpoch !== epoch) {
       throw new CloudAuthError("not-authenticated")
     }
     const first = await attempt(target, init, token, requestId, epoch)

@@ -136,7 +136,7 @@ test("A3 abort or bridge timeout leaves main's installation pending", async () =
   expect(output).toMatchObject({ metadata: { stage: "submitted" } })
   expect(context.asserts).toEqual([])
 })
-test("A3 failed transactions return main's code; automation is still denied", async () => {
+test("A3 failed transactions return main's code", async () => {
   const context = contextWith(async () => {
     throw Error("no assert")
   })
@@ -150,12 +150,6 @@ test("A3 failed transactions return main's code; automation is still denied", as
   }).bridge
   const output = await tools(bridge, context.context).codepuppy_hub_install!.execute({ id: "cand_main" }, context.ctx)
   expect(contentOf(output)).toBe("not installed: source-changed")
-  await expect(
-    tools(bridge, context.context).codepuppy_hub_install!.execute({ id: "cand_main" }, {
-      ...context.ctx,
-      agent: "codepuppy-automation-standard",
-    } as never),
-  ).rejects.toThrow("Permission denied")
 })
 test("A3 status keeps cloud price, skill agent restrictions and unknown state honest", async () => {
   const context = contextWith(async () => {})
@@ -306,14 +300,14 @@ test("I-10 the install records the package name before its one approval ask; a d
   expect(events[0]).toEqual(["progress", { install: { name: "own-report", source: "created" }, stage: "awaiting-approval" }])
 })
 
-test("D3 automation cannot send a create request", async () => {
+test("D3 a declined install never sends a create request", async () => {
   const h = bridgeWith({ views: [view([])] })
   let writes = 0
   h.bridge.install = async () => { writes++; return { ok: true, accepted: true } }
   const context = contextWith(async () => {})
-  const tool = tools(h.bridge, context.context).codepuppy_hub_create
+  const tool = tools(h.bridge, context.context, async () => { throw Error("unattended approval declined") }).codepuppy_hub_create
   expect(tool).toBeDefined()
-  await expect(tool!.execute({ searchId: "search_main", name: "n", description: "d", files: [] }, { ...(context.ctx as object), agent: "codepuppy-automation-standard" } as never)).rejects.toThrow("Permission denied: codepuppy_hub_create")
+  await expect(tool!.execute({ searchId: "search_main", name: "n", description: "d", files: [] }, { ...(context.ctx as object), agent: "build" } as never)).rejects.toThrow("unattended approval declined")
   expect(writes).toBe(0)
 })
 

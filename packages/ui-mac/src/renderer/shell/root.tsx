@@ -17,7 +17,8 @@ import { EngineServerProvider, ServerConnection, useServer, type EngineServer } 
 import { useServerSync } from "../stores/engine-sync"
 import { useTabs } from "../stores/tabs"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
-import { Banner, Button, EmptyState, toast, Toaster } from "../design-system"
+import { Banner, Button, StartupScreen, toast, Toaster } from "../design-system"
+import brandMark from "../brand/brand-mark.png"
 import { t } from "../i18n"
 import type { AuthErrorCode } from "../../preload/types"
 import { settingsStore } from "../features/settings"
@@ -70,7 +71,37 @@ export function RootShell(props: RootShellProps) {
 }
 
 /**
- * 引擎连接门(DESIGN-v033-core-reliability §4.1):首次就绪前显示启动屏;从未就绪且连不上给重试、重启本地引擎,有别的服务器时可以换过去。
+ * 启动这一屏(0.3.7 #startup-screen):窗口启动引导与连接门的「启动中」用的是同一个画面,渲染器启动到工作台出现之间没有第二个画面。
+ * `data-engine-gate` 是测试与诊断的钩子;外层不参与布局。
+ */
+export function EngineStarting(props: { gate?: "starting" | "unreachable"; failed?: boolean; title?: string; detail?: string; actions?: JSX.Element }) {
+  return (
+    <div class="ui-root ui-engine-gate" data-engine-gate={props.gate ?? "starting"}>
+      <StartupScreen mark={brandMark} label={t("codepuppy.engine.starting")} failed={props.failed} title={props.title} detail={props.detail} actions={props.actions} />
+    </div>
+  )
+}
+
+/** 远程引擎连不上时那一行:它的地址(主机:端口);解析不了就原样。 */
+/**
+ * 「连不上引擎」那一行显示的 `主机:端口`。只切出地址里的主机段做展示(去掉协议、账号、路径、查询与默认端口),
+ * 不在这里再解析一遍网址 —— 路由与深链的解码只有清单一个主人(route-authority-ratchet)。
+ */
+function addressOf(conn: { http: { url: string } } | undefined) {
+  if (!conn) return undefined
+  const url = conn.http.url
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)
+  if (!scheme) return url
+  const authority = url.slice(scheme[0].length).split(/[/?#]/, 1)[0] ?? ""
+  const host = authority.slice(authority.lastIndexOf("@") + 1).toLowerCase()
+  const port = scheme[1]!.toLowerCase() === "https" ? ":443" : scheme[1]!.toLowerCase() === "http" ? ":80" : undefined
+  const shown = port && host.endsWith(port) ? host.slice(0, -port.length) : host
+  return shown || url
+}
+
+/**
+ * 引擎连接门(DESIGN-v033-core-reliability §4.1):首次就绪前显示启动屏;从未就绪且连不上,同一屏换成标题和一个恢复按钮 ——
+ * 看的是本机内置引擎就「重新启动」,别的引擎「重试」;有别的服务器时多一个「换到 …」(0.3.7 #startup-failed)。
  * I-A1:某服务器首次就绪之后,探活或事件流出状况都**不再卸载**工作台(路由、首页选择、草稿、终端都留着),只在上方显示非阻断横幅,
  * 文案与动作同上。只有切服务器与引擎换代的整页重载会重建工作台。
  * UX-06:「重启本地引擎」只重启引擎进程(main 的 retry-engine,与设置页、输入框状态行同一条路),不退出重开整个应用 ——
@@ -127,15 +158,41 @@ export function EngineGate(props: {
       </Show>
     </>
   )
+  const builtin = () => !!props.engine.current && ServerConnection.builtin(props.engine.current)
+  const unreachable = () => connection().phase === "unreachable"
   return (
     <Show
       when={connection().everReady}
       fallback={
-        <div class="ui-root ui-engine-gate" data-engine-gate={connection().phase === "unreachable" ? "unreachable" : "starting"}>
-          <Show when={connection().phase === "unreachable"} fallback={<EmptyState icon="loader" title="正在启动本地引擎" />}>
-            <EmptyState icon="circle-alert" title="连不上引擎" description={props.engine.current?.displayName} actions={actions()} />
-          </Show>
-        </div>
+        <EngineStarting
+          gate={unreachable() ? "unreachable" : "starting"}
+          failed={unreachable()}
+          title={builtin() ? "本地引擎未能启动" : "连不上引擎"}
+          detail={builtin() ? undefined : addressOf(props.engine.current)}
+          actions={
+            <>
+              <Show when={others()[0]}>
+                {(next) => (
+                  <Button variant="ghost" onClick={() => props.engine.choose(ServerConnection.key(next()))}>
+                    {`换到 ${next().displayName ?? next().http.url}`}
+                  </Button>
+                )}
+              </Show>
+              <Show
+                when={builtin()}
+                fallback={
+                  <Button variant="primary" icon="refresh" loading={checking()} onClick={() => void retry()}>
+                    重试
+                  </Button>
+                }
+              >
+                <Button variant="primary" icon="refresh" loading={restarting()} onClick={() => void restart()}>
+                  重新启动
+                </Button>
+              </Show>
+            </>
+          }
+        />
       }
     >
       <Show when={connection().phase === "reconnecting"}>
@@ -256,12 +313,11 @@ function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element })
   onCleanup(
     registerAutomationRunOpener((connection, sessionID) => {
       setShellMode("chat")
-      const conn = { type: "http" as const, http: { url: connection.url }, displayName: "后台自动化" }
-      const key = ServerConnection.key(conn)
+      const key = connection.serverKey as typeof server.key
       const href = hrefFor.session(key, sessionID)
       if (key === server.key) return navigate(href)
       handOffRoute(key, href)
-      server.add(conn)
+      server.setActive(key)
     }),
   )
   const route = createMemo<Route | undefined>((previous) => {

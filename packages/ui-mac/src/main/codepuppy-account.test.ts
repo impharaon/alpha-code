@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import type { RoutePurpose } from "@codepuppy/contracts-consumer"
 import type { RenewalResult } from "./codepuppy-auth"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
@@ -458,4 +458,29 @@ test("dailyUsage(7): spend splits by the billing action of its reservation; unma
   const today = aggregateDailyUsage([], page, 7, at).at(-1)!
   expect(today.spendFen).toBe(403)
   expect(today.spendBySource).toEqual({ chat: 284, web: 12, other: 107 })
+})
+
+
+test("statement holds are unsigned and never income in either billing domain", async () => {
+  const { ledgerRow } = await import("../renderer/features/account/account-format")
+  for (const domain of ["wallet", "allowance"] as const) {
+    const row = ledgerRow({ seq: 1, opId: "hold", source: "chat", kind: "reservation_created", domain, amount: 4412, createdAt: 0 })
+    expect(row.kind).toBe("预扣冻结")
+    expect(row.amountText).toBe(domain === "wallet" ? "¥44.12" : "4,412 额度")
+    expect(row.positive).toBe(false)
+  }
+})
+
+
+test("transaction reads request the statement view with the requested limit", async () => {
+  const { mainCloudHttp } = await import("./main-cloud-http")
+  const { fetchTransactions } = await import("./codepuppy-account")
+  const request = spyOn(mainCloudHttp(), "request").mockResolvedValue({ transactions: [] })
+  try {
+    await fetchTransactions(200)
+    const url = new URL(String(request.mock.calls[0]![1]))
+    expect(url.pathname).toBe("/v1/billing/transactions")
+    expect(url.searchParams.get("view")).toBe("statement")
+    expect(url.searchParams.get("limit")).toBe("200")
+  } finally { request.mockRestore() }
 })

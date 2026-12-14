@@ -18,7 +18,7 @@ export type DialogProps = {
   footer?: JSX.Element
   /** 页脚左侧的次要内容(例如「不再提示」)。 */
   footerStart?: JSX.Element
-  width?: "md" | "lg"
+  width?: "sm" | "md" | "lg"
 }
 
 export function Dialog(props: DialogProps) {
@@ -28,7 +28,7 @@ export function Dialog(props: DialogProps) {
     <KDialog open={props.open} onOpenChange={props.onOpenChange} modal>
       <KDialog.Portal>
         <div class="ui-root ui-scrim is-fixed">
-          <KDialog.Content class={["ui-dialog static", props.width === "lg" ? "is-lg" : ""].filter(Boolean).join(" ")}>
+          <KDialog.Content class={["ui-dialog static", props.width === "lg" ? "is-lg" : props.width === "sm" ? "is-sm" : ""].filter(Boolean).join(" ")}>
             <div class="ui-dialog-h">
               <div class="grow">
                 <KDialog.Title as="h3">{props.title}</KDialog.Title>

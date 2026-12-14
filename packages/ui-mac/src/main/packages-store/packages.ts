@@ -320,7 +320,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
             ? 0
             : componentStates?.has(entry.id)
               ? Number(componentStates.get(entry.id))
-              : (state?.enabled ?? 1),
+              : (state?.enabled ?? (entry.kind === "mcp" && entry.defaultEnabled === false ? 0 : 1)),
           entry.kind === "opencode-plugin" ? (prepared.runtime?.digest ?? null) : null,
           entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null,
           state?.crash_count ?? 0,
@@ -387,11 +387,10 @@ export async function upgradePreservingPreferences(store: PackagesStore, userDat
         db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg as number)
           .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
       )
-      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest)
       return {
         componentStates: new Map(manifest.entries.map((entry) => {
           const old = components.get(entry.id)
-          return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
+          return [entry.id, old?.kind === entry.kind ? old.enabled : isPackageReadyToEnable(manifest) && !(entry.kind === "mcp" && entry.defaultEnabled === false)] as const
         })),
       }
     },
@@ -471,9 +470,6 @@ export function setPackageState(
       db.prepare(
         "UPDATE packages SET desired_state = ?, updated_at = ? WHERE package_id = ? AND scope = ? AND scope_key = ?",
       ).run(enabled ? "enabled" : "disabled", new Date().toISOString(), packageId, scope.scope, scope.scopeKey)
-      db.prepare(
-        "UPDATE components SET enabled = CASE WHEN kind <> 'opencode-plugin' THEN ? ELSE ? AND EXISTS (SELECT 1 FROM grants g JOIN packages p ON p.pkg = g.pkg WHERE g.pkg = components.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key) END WHERE pkg IN (SELECT pkg FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?)",
-      ).run(Number(enabled), Number(enabled), packageId, scope.scope, scope.scopeKey)
       return { value: undefined, afterCommit: packageAfterCommit(scope) }
     },
   )

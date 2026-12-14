@@ -241,6 +241,7 @@ const api: ElectronAPI = {
   openPath: (path, app) => ipcRenderer.invoke("open-path", path, app),
   popupAppMenu: () => ipcRenderer.invoke("popup-app-menu"),
   readClipboardImage: () => ipcRenderer.invoke("read-clipboard-image"),
+  imageAction: (action, dataUrl, name) => ipcRenderer.invoke("image-action", action, dataUrl, name),
   writeClipboard: (text: string) => ipcRenderer.invoke("write-clipboard", text) as Promise<boolean>,
   pluginSessionViewed: sessionId => ipcRenderer.invoke("plugin-session-viewed", sessionId),
   pluginSessionLeave: input => ipcRenderer.invoke("plugin-session-leave", input),
@@ -319,7 +320,7 @@ const api: ElectronAPI = {
     setNativeSourceState: (intent) => ipcRenderer.invoke("ext-set-native-source-state", intent),
     installPackage: (packageId) => ipcRenderer.invoke("ext-install-package", packageId),
     setPackageState: (intent) => ipcRenderer.invoke("ext-set-package-state", intent),
-    packageAuthorization: (packageId) => ipcRenderer.invoke("ext-package-authorization", packageId),
+    packageAuthorization: (packageId, scopeKey) => ipcRenderer.invoke("ext-package-authorization", packageId, scopeKey),
     savePackageSecrets: (intent) => ipcRenderer.invoke("ext-save-package-secrets", intent),
     remoteCatalog: () => ipcRenderer.invoke("ext-remote-catalog"),
     packageDetail: (catalogId) => ipcRenderer.invoke("ext-package-detail", catalogId),
@@ -397,6 +398,11 @@ const api: ElectronAPI = {
     },
   },
   account: {
+    onRefresh: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("account-refresh", handler)
+      return () => ipcRenderer.removeListener("account-refresh", handler)
+    },
     summary: () => ipcRenderer.invoke("account-summary"),
     transactions: (limit) => ipcRenderer.invoke("account-transactions", limit),
     dailyUsage: (days) => ipcRenderer.invoke("account-daily-usage", days),

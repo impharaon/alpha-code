@@ -6,7 +6,6 @@
 // 数据经 props 注入(rows 来自 timeline-model 投影),本文件零上游 session DOM/选择器依赖,
 // CSS 只用 --a-* 令牌;卡片交互经可选 intents(缺席即降级为纯展示,fail-closed)。
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
-import { AUTOMATION_DEFAULTS } from "../../../shared/automation-types"
 import { currentLocale, t } from "../../i18n"
 import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../composer-state"
 import { userStoppedTurn } from "../session-workspace/user-stopped-turns"
@@ -563,8 +562,6 @@ const FIRST_PARTY_MODES = new Map<string, { label: Parameters<typeof t>[0]; tier
   [ASK_AGENT, { label: "codepuppy.composer.permAsk", tier: "ask" }],
   [READONLY_AGENT, { label: "codepuppy.composer.permReadonly", tier: "readonly" }],
   ["plan", { label: "codepuppy.composer.plan", tier: "plan" }],
-  [AUTOMATION_DEFAULTS.agent, { label: "codepuppy.timeline.modeAutomation", tier: "automation" }],
-  [AUTOMATION_DEFAULTS.agentStandard, { label: "codepuppy.timeline.modeAutomation", tier: "automation" }],
 ])
 
 function firstPartyMode(agent: string | undefined) {

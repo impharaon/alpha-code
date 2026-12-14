@@ -55,7 +55,7 @@ import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { isCodePuppyPolicyRequest } from "../../../schema/src/codepuppy-tool-policy"
 import type { HubBridge, HubInstallSubject } from "../hub-bridge"
-import { confirmShownInstall, denyHubMutationForAutomation, resolveHubInstallAsk, type HubInstallApproval } from "../hub-tools"
+import { confirmShownInstall, resolveHubInstallAsk, type HubInstallApproval } from "../hub-tools"
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
@@ -158,7 +158,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // asked here (same-named unverified tool).
   const installAsks = new Map<string, { decision: GateDecision; call: GateCall; install: { subject: HubInstallSubject; referenceDigest?: string } } | "asked">()
   const codeModeDenials = new Map<string, UnattendedDenial | undefined>()
-  const profile = (sessionID: string, agent?: string) => unattended.unattendedProfile(sessionID, agent, async () => (await context.session.get({ sessionID })).agent ?? "")
+  const profile = (sessionID: string, agent?: string) => unattended.unattendedProfile(sessionID, agent, async (id) => context.session.get({ sessionID: id }))
   const denied = (callID: string | undefined, denial: UnattendedDenial) => {
     if (callID && codeModeDenials.has(callID) && !codeModeDenials.get(callID)) codeModeDenials.set(callID, denial)
   }
@@ -432,7 +432,6 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // Head of the execute.before chain: a denied call reaches no other hook and no side effect.
   await context.tool.hook("execute.before", async (event) => {
     try {
-      denyHubMutationForAutomation(event.agent, event.tool)
       await decide(deps, event)
     } catch (error) {
       throw await refused(event, error)
@@ -481,13 +480,6 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // turn it into allow (`holdAsk`).
   await context.permission.hook("evaluate", async (event) => {
     const selected = await profile(event.sessionID, event.agent)
-    if (selected !== undefined) {
-      if (event.source === undefined) {
-        const facts = (await allFacts()).find((item) => item.permission === event.action)
-        if (facts) await gateWithoutToolCall(deps, event as never, facts, "build", selected)
-      }
-      return holdUnattendedDeny(event, selected, event.action, (denial) => denied(event.source?.type === "tool" ? event.source.id : undefined, denial))
-    }
     externalRead.evaluate(event)
     // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
     if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
@@ -498,13 +490,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
       await requestPackagePermission(event)
-      return holdAsk(event)
+      return selected === undefined ? holdAsk(event) : holdUnattendedDeny(event, event.action, (denial) => denied(event.source?.type === "tool" ? event.source.id : undefined, denial))
     }
     // A tool's permission action asserted without a tool call (a subtask command, review R1 #2) is decided like the
     // tool's call; a tool call's own assert already passed confirm() in execute.before.
     if (event.source === undefined) {
       const facts = (await allFacts()).find((item) => item.permission === event.action)
-      if (facts) await gateWithoutToolCall(deps, event as never, facts, "build")
+      if (facts) await gateWithoutToolCall(deps, event as never, facts, "build", selected)
     }
     const sourceFacts = (await allFacts()).find(item => item.permission === event.action || canonicalToolIdentity(item.identity) === event.action)
     if (sourceFacts) {
@@ -547,6 +539,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [])
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
+    if (selected !== undefined)
+      holdUnattendedDeny(event, event.action, (denial) => denied(event.source?.type === "tool" ? event.source.id : undefined, denial))
     if (event.effect !== "ask" || !event.metadata) return
     // The card persists "always allow" into the scope of the request's real Location, not the route the window shows.
     ;(event.metadata as Record<string, unknown>)[APPROVAL_SCOPE_KEY] = approvalScope
@@ -684,7 +678,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
       await context.tool.transform((editor) => {
         wrapForDisplay(editor as never, (callID) => displays.get(callID), network ? (tool, call, execute) => network.run(context.location.directory, tool, call, execute) : undefined)
-        secrets.wrap(editor, { facts: factsFor, profile, protect: externalRead.protect })
+        secrets.wrap(editor, { facts: factsFor, protect: externalRead.protect })
         // v7 BR-11 (AB3): after the command, before its result goes back to the engine; a decline is rethrown as raised.
         editor.update("shell", (draft: { execute: (input: unknown, context: import("@opencode/plugin/promise/tool").ToolContext) => Promise<unknown> }) => {
           if (Object.hasOwn(draft.execute, REFUSED_WRITE_WRAPPED)) return

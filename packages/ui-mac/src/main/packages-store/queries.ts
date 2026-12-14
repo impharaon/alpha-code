@@ -1,22 +1,40 @@
 import type { InstallRecordV2 } from "../../shared/installed-package-view"
 import { packageScope } from "./packages"
 import { packageInstallChannel, readInstallMetadata } from "../../shared/package-install-metadata"
-import { decodePluginPackageV2 } from "@codepuppy/kernel"
+import { pluginInstructionDefinition, decodePluginPackageV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
 import { layoutPaths } from "../user-data-layout"
 import { desktopUserDataPath } from "../user-data-path"
 import { packagesStore, packagesStoreForRead, packagesStoreDegradedReason } from "./service"
-import { PackagesStoreError } from "./index"
+import { PackagesStoreError, type PackagesStore, type Reader } from "./index"
 
 
-/** Main-only installed facts. All presentation and operations derive from the same committed rows. */
-export function installedPackages(userDataPath = desktopUserDataPath()) {
+type PackageLedgerCache = { mutation: number; dataVersion: number; rows: InstalledRow[]; graphs: Map<string, PluginPackageV2> }
+const packageLedgerCache = new WeakMap<PackagesStore, PackageLedgerCache>()
+
+/** Local commits and SQLite's external-connection version jointly own cache freshness. */
+export function installedPackages(userDataPath = desktopUserDataPath()): InstalledRow[] {
   const store = packagesStoreForRead(userDataPath)
   if (!store) return []
-  return store.read(db => db.prepare("SELECT * FROM packages ORDER BY pkg").all().map(row => {
-    const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
+  return store.read(db => {
+    const dataVersion = Number(db.prepare("PRAGMA data_version").get()?.data_version)
+    const cached = packageLedgerCache.get(store)
+    if (cached?.mutation === store.mutationVersion && cached.dataVersion === dataVersion) return cached.rows
+    const graphs = new Map<string, PluginPackageV2>()
+    const rows = readInstalledPackages(db, userDataPath, graphs)
+    packageLedgerCache.set(store, { mutation: store.mutationVersion, dataVersion, rows, graphs })
+    return rows
+  })
+}
+
+function readInstalledPackages(db: Reader, userDataPath: string, graphs: Map<string, PluginPackageV2>) {
+  return db.prepare("SELECT * FROM packages ORDER BY pkg").all().map(row => {
+    const key = `${row.package_id}\0${row.manifest_digest}\0${row.content_digest}`
+    const cached = graphs.get(key)
+    const decoded = cached ? { ok: true as const, value: cached } : decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", "Installed package definition cannot be read")
     const manifest = decoded.value
+    graphs.set(key, manifest)
     const components = db.prepare("SELECT * FROM components WHERE pkg = ?").all(row.pkg!)
     const grants = db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ? AND (capability <> 'host-code' OR source_key = ?)").all(row.pkg!, row.manifest_digest!, row.source_key!).map(item => String(item.capability))
     return { pkg: Number(row.pkg), metadata: readInstallMetadata(row.install_metadata_json), manifest, digest: String(row.manifest_digest), generation: Number(row.generation),
@@ -28,10 +46,10 @@ export function installedPackages(userDataPath = desktopUserDataPath()) {
       entries: manifest.entries.map(entry => ({ entry, hostName: String(components.find(component => component.entry_id === entry.id)?.name),
         enabled: components.find(component => component.entry_id === entry.id)?.enabled === 1 })),
     }
-  }))
+  })
 }
 
-type InstalledRow = ReturnType<typeof installedPackages>[number]
+type InstalledRow = ReturnType<typeof readInstalledPackages>[number]
 
 /** §4.5 / R8:一个已安装包的能力视图,只读账本;没有这一行、或账本读不出(`PackagesStoreError`)时为 null。 */
 export function installedPackageCapabilities(packageId: string, scope: "global" | { project: string }): InstalledPackageCapabilitiesV1 | null {
@@ -44,10 +62,14 @@ export function installedPackageCapabilities(packageId: string, scope: "global" 
   return {
     packageId,
     scope: row.scope,
-    presentation: { displayName: manifest.presentation?.displayName ?? manifest.name, ...(manifest.description ? { description: manifest.description } : {}), version: manifest.version ?? "" },
-    components: row.entries.flatMap(({ entry, hostName }) => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? [{ componentId: entry.id, kind: entry.kind, name: hostName }] : []),
+    presentation: { displayName: manifest.presentation?.displayName ?? manifest.name, ...(manifest.description ? { description: manifest.description } : {}), version: manifest.version ?? "", ...(manifest.presentation?.license ? { license: manifest.presentation.license } : {}) },
+    components: row.entries.flatMap(({ entry, hostName }) => {
+      if (entry.kind !== "skill" && entry.kind !== "agent" && entry.kind !== "command" && entry.kind !== "mcp" && entry.kind !== "cloud") return []
+      const shortDescription = entry.display?.shortDescription ?? (entry.kind === "agent" || entry.kind === "command" ? pluginInstructionDefinition(entry.instruction).description : undefined)
+      return [{ componentId: entry.id, kind: entry.kind, name: hostName, ...(entry.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(shortDescription ? { shortDescription } : {}) }]
+    }),
     cloudEntries: manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : []),
-    secretNeeds: manifest.secrets.map(need => ({ needId: need.id, label: need.label, componentId: need.componentId })),
+    secretNeeds: manifest.secrets.map(need => ({ needId: need.id, label: need.label, componentId: need.componentId, ...(need.optional === undefined ? {} : { optional: need.optional }) })),
   }
 }
 // DESIGN-v033-plugins-preview-office §4.7 / R10: origin and source follow the install channel; a catalog channel is

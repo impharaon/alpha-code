@@ -17,7 +17,6 @@ import { layoutPaths } from "./user-data-layout"
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../shared/permission-tier"
-import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import * as fs from "node:fs"
 import * as path from "node:path"
 // `#1299`(REQ-157):三个 alpha agent 的 description / prompt 是 alpha 的字,住在零依赖的
@@ -165,21 +164,6 @@ export const UPSTREAM_ONLY_PLUGINS = [
 ] as const
 
 /**
- * #1994 §4.1.2:无人值守档拒绝的自修改工具 —— 上游 `schedule/check.ts` 的 FORBIDDEN_CODE_TOOLS,换成 ext 归口后的 `codepuppy_*` 名。
- * `worktree_remove` 的动作名是 `edit`(上游 options.permission),只读档的 edit deny 已经盖住它;写入档放行 edit,它随之放行。
- */
-export const AUTOMATION_SELF_MODIFYING_TOOLS = [
-  "codepuppy_schedule_create",
-  "codepuppy_schedule_pause",
-  "codepuppy_schedule_resume",
-  "codepuppy_schedule_delete",
-  "codepuppy_session_move",
-  "codepuppy_session_rename",
-  "codepuppy_worktree_create",
-  "codepuppy_worktree_remove",
-] as const
-
-/**
  * 正式渠道下 Code Puppy 对 2.x 五个实验开关的显式取值(裁决书 OOR-1:注入层压在项目与全局之上,显式值压过用户
  * `opencode.json` 的 `experimental.*` / `all_flags`)。`todo` 打开:会话页的任务清单卡要它(编排器 2026-11-09 裁决 U1,
  * #1668 评论 6736872128,可撤回);其余四个固定关。
@@ -309,40 +293,6 @@ export function injectCodePuppyConfig(
     //   4b / 4c. 显式文件的 `skills`(出厂技能目录 + 已启用技能当前那一代 + 项目技能目录)与出厂 /init、/review 由 main 在 fork 前写、
     //       main 的监听在翻代 / 新装 / 停用时重写(engine-explicit-config.ts writeEngineConfigForFork / watchExplicitSources)。
 
-    //   5. 自动化 readonly agent(REQ-021 A1.5 / ADR-022)。无人值守执行的硬前提 = 零 ask:
-    //      permission 静态配死(V1 schema:pattern→action 对象,agent 级合并),不依赖运行时弹窗。
-    //      read 全放但 *.env* 保持 deny(密钥文件不进上下文);edit/bash/外部目录一律 deny;
-    //      question deny(无人在场没人答);doom_loop deny(异常循环直接断)。逃生:CODEPUPPY_AUTOMATION_DISABLE。
-    if (!switches.automationDisabled) {
-      config.agents = {
-        ...config.agents,
-        [AUTOMATION_DEFAULTS.agent]: {
-          description: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agent].description,
-          // REQ-055:对选择器隐藏(上游 agent 原生 hidden 字段,仅影响可见列表;调度器按名 prompt 不受影响)
-          hidden: true,
-          mode: "primary",
-          system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agent].prompt,
-          permissions: rules([
-            // #1897:只读工具的档位豁免照写;无人值守判定读的是类默认,不读档位豁免(只读档仍拒,P3)。
-            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
-            ["read", { "*": "allow", "*.env*": "deny" }],
-            ["glob", "allow"],
-            ["grep", "allow"],
-            ["webfetch", "allow"],
-            ["websearch", "allow"],
-            ["skill", "allow"],
-            ["edit", "deny"],
-            ["shell", "deny"],
-            ["external_directory", "deny"],
-            ["doom_loop", "deny"],
-            ["question", "deny"],
-            ["subagent", "deny"],
-            ...AUTOMATION_SELF_MODIFYING_TOOLS.map((tool): [string, "deny"] => [tool, "deny"]),
-          ]),
-        },
-      }
-    }
-
     //   2b. REQ-028:交互只读 agent(composer「只读」档的真载体)。与 codepuppy-automation 的差异:
     //       交互场景有人在场 → question 允许;写/执行仍静态 deny —— 「真被 deny」而非 UI 文案。
     //       委派**会**破只读:子会话只继承父**会话**的 deny(上游 agent/subagent-permissions.ts),
@@ -435,72 +385,6 @@ export function injectCodePuppyConfig(
           ["doom_loop", "ask"],
         ]),
       },
-    }
-
-    //   2c. REQ-024(自动化 A2):standard 可写档 agent。无人值守语义同 codepuppy-automation
-    //       (question/task/doom_loop deny,零 ask 硬前提);差异 = edit allow + bash 受限 allow
-    //       (破坏类命令模式 deny —— 模式黑名单**非穷尽**,不谎称安全)。定时任务一律用这个档(owner 2026-12-09)。
-    if (!switches.automationDisabled) {
-      config.agents = {
-        ...config.agents,
-        [AUTOMATION_DEFAULTS.agentStandard]: {
-          description: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agentStandard].description,
-          // REQ-055:对选择器隐藏(同 codepuppy-automation)
-          hidden: true,
-          mode: "primary",
-          system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agentStandard].prompt,
-          permissions: rules([
-            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
-            ["read", { "*": "allow", "*.env*": "deny" }],
-            ["glob", "allow"],
-            ["grep", "allow"],
-            ["webfetch", "allow"],
-            ["websearch", "allow"],
-            ["skill", "allow"],
-            ["edit", "allow"],
-            [
-              "shell",
-              {
-                "*": "allow",
-                // 破坏类直呼(codex 审计加固:绝对路径/包装器/嵌套 shell/find -delete/git clean 常见绕法补拦;
-                // 黑名单仍非穷尽 —— agent prompt 如实声明,根治=沙箱化(后续)):
-                "rm *": "deny",
-                "*/rm *": "deny",
-                "command *": "deny",
-                "exec *": "deny",
-                "env *": "deny",
-                "xargs *": "deny",
-                "sh *": "deny",
-                "bash *": "deny",
-                "zsh *": "deny",
-                "eval *": "deny",
-                "find * -delete*": "deny",
-                "find * -exec *": "deny",
-                "git clean*": "deny",
-                "git reset --hard*": "deny",
-                "sudo *": "deny",
-                "chmod *": "deny",
-                "chown *": "deny",
-                "dd *": "deny",
-                "mkfs*": "deny",
-                "shutdown*": "deny",
-                "reboot*": "deny",
-                "kill *": "deny",
-                "killall *": "deny",
-                "git push*": "deny",
-                "npm publish*": "deny",
-                "curl * | *": "deny",
-                "wget * | *": "deny",
-              },
-            ],
-            ["external_directory", "deny"],
-            ["doom_loop", "deny"],
-            ["question", "deny"],
-            ["subagent", "deny"],
-            ...AUTOMATION_SELF_MODIFYING_TOOLS.map((tool): [string, "deny"] => [tool, "deny"]),
-          ]),
-        },
-      }
     }
 
     // `#1889`: the video connector is no longer injected here; it ships in the preinstalled package:video.

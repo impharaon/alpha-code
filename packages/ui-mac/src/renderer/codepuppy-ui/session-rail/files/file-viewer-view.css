@@ -156,6 +156,22 @@
   padding: 10px 12px;
 }
 
+/* 0.3.7 #file-preview-code:代码视图铺满正文区、自己横纵滚动;#file-preview-md:Prose 自带留白,正文区负责纵向滚动。 */
+.a-fv-content[data-fill] {
+  padding: 0;
+}
+
+.a-fv-content[data-fill="code"] {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.a-fv-content[data-fill] > .a-fv-notice {
+  margin: 8px 12px;
+}
+
 .a-fv-notice {
   margin: 0 0 8px;
   padding: 6px 10px;

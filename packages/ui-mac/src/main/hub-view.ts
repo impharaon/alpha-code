@@ -35,6 +35,7 @@ import { unattendedRuns } from "./codepuppy-unattended"
 //
 // 状态词与会话无关(I4)。会话 / agent 的权限只进 ext 侧应答的 agentNote,且只对技能行。
 
+import { pluginInstructionDefinition, entrySecretNeeds, type DeclaredToolV2 } from "@codepuppy/kernel"
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { engineClient, type EngineClient } from "./engine-client"
@@ -56,6 +57,7 @@ import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
+import type { ToolPolicyInventoryToolV1 } from "../shared/tool-policy-wire"
 import type { HostCodeRuntimeView } from "../shared/host-code"
 import {
   aggregateReadiness,
@@ -73,6 +75,17 @@ import {
   type PackageOperationKind,
   type PackageScopeKey,
 } from "../shared/extension-status-projection"
+
+/** Display-only metadata: declarations never become executable schemas or permission authority. */
+export function connectorToolPresentation(declared: readonly DeclaredToolV2[] | undefined, live: readonly ToolPolicyInventoryToolV1[] | undefined, descriptions?: Readonly<Record<string, string>>): ExtensionComponentStatus["tools"] {
+  if (!live) return declared?.map(tool => ({ name: tool.name, title: tool.title, description: descriptions?.[tool.name] ?? tool.description, annotations: { readOnlyHint: tool.readOnlyHint, destructiveHint: tool.destructiveHint }, risk: tool.destructiveHint === true ? "high" : "mid" }))
+  return live.map(tool => {
+    const copy = declared?.find(item => item.name === tool.identity.name)
+    const annotations = { readOnlyHint: copy?.readOnlyHint, destructiveHint: copy?.destructiveHint, ...tool.annotations }
+    return { name: tool.identity.name, title: tool.title || copy?.title, description: descriptions?.[tool.identity.name] ?? ("description" in tool && typeof tool.description === "string" ? tool.description : copy?.description), annotations,
+      risk: copy?.destructiveHint === true || annotations.destructiveHint === true ? "high" : tool.authority.kind !== "not-asserted" && annotations.readOnlyHint === true ? "low" : "mid" }
+  })
+}
 
 /** 云表单派发的原生工具名(#1897;`CLOUD_NATIVE_TOOLS` 的一员,hub-view.test.ts 钉住)。 */
 export const CLOUD_DISPATCH_TOOL = "cloud_dispatch"
@@ -95,7 +108,7 @@ export type HubViewDeps = {
   /** #1994 §4.3.1:逐包用户 / 助手操作的唯一账本;缺席(测试宿主)= 全部 idle。重载在途**不是**卡片状态输入。 */
   operations?: ActivePackageOperations
   /** #1994 §4.3.1:包的前置条件(密钥 / 选项 / 连接器账户)与 host-code 运行态;缺席 = 无此事实。 */
-  packageAuthorization?(packageId: string): Promise<PackageAuthorizationResultV1>
+  packageAuthorization?(packageId: string, scopeKey: string): Promise<PackageAuthorizationResultV1>
   hostCodeView?(directory?: string): readonly HostCodeRuntimeView[]
   /** #1994 D-1:main 跟踪到的 OAuth 尝试终态(componentKey → 失败);缺席 = 无。 */
   authFailure?(key: PackageScopeKey, componentId: string): ConnectorAuthFailure | undefined
@@ -545,6 +558,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     const current = ++revision
     const observedAt = Date.now()
     const hostCode = deps.hostCodeView?.(directory) ?? []
+    const installed = installedPackages()
     const out: ExtensionStatusProjectionV1[] = []
     for (const graph of state.packageGraphs) {
       if (!packageAppliesAt(graph, directory)) continue
@@ -555,13 +569,25 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       const runtime = nodes.some((node) => node.kind === "plugin") ? undefined : hostCode.find((item) => item.packageId === key.packageId && item.scopeKey === key.scopeKey)
       if (query.kind && !nodes.some((node) => (node.kind === "plugin" ? "opencode-plugin" : node.kind) === query.kind) && !(runtime && query.kind === "opencode-plugin")) continue
       const enabled = packageNodeRecord(graph, graph.root, state.records)?.desiredState !== "disabled"
-      const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId).catch(() => undefined) : undefined
+      const authorization = enabled ? await deps.packageAuthorization?.(graph.packageId, key.scopeKey).catch(() => undefined) : undefined
+      const pkg = installed.find(item => item.manifest.id === key.packageId && item.scopeKey === key.scopeKey)
       let observed = true
       const components: ExtensionComponentStatus[] = []
       for (const node of nodes) {
         const cacheKey = JSON.stringify([key.packageId, key.scopeKey, node.componentId, node.manifestDigest])
-        const read = enabled ? await componentReadiness(graph, node, key, authorization, reads, hostCode, directory, project) : { readiness: NOT_APPLICABLE, observed: true }
-        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
+        const componentEnabled = enabled && packageNodeRecord(graph, node, state.records)?.desiredState !== "disabled"
+        const entry = pkg?.entries.find(item => item.hostName === node.name)?.entry
+        const read = componentEnabled ? await componentReadiness(graph, node, key, authorization, reads, hostCode, directory, project) : { readiness: NOT_APPLICABLE, observed: true }
+        const shortDescription = entry?.display?.shortDescription ?? (entry?.kind === "agent" || entry?.kind === "command" ? pluginInstructionDefinition(entry.instruction).description : undefined)
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId: node.componentId, enabled: componentEnabled, ...(entry?.display?.displayName ? { displayName: entry.display.displayName } : {}), ...(shortDescription ? { shortDescription } : {}), kind: (node.kind === "plugin" ? "opencode-plugin" : node.kind) as ExtensionComponentStatus["kind"], ...(node.kind === "mcp" ? { name: node.name } : {}) }
+        if (entry?.kind === "mcp") {
+          const needs = pkg ? entrySecretNeeds(pkg.manifest, entry) : []
+          item.authKind = entry.localApp ? "local-app" : needs.length ? "secret" : entry.transport !== "stdio" && entry.oauth !== false ? "oauth" : "none"
+          if (entry.localApp && item.connection.kind !== "connected") item.waitingAppName = entry.localApp.name
+          const inventory = componentEnabled && item.connection.kind === "connected" && (item.auth.kind === "not_required" || item.auth.kind === "authenticated") ? await reads.toolInventory() : undefined
+          const live = inventory?.ok ? inventory.inventory.services.find(service => service.source === "mcp" && service.origin === node.name)?.tools : undefined
+          item.tools = connectorToolPresentation(entry.declaredTools, live, pkg?.manifest.presentation?.locales?.zh?.toolDescriptions)
+        }
         if (read.observed) {
           lastObserved.set(cacheKey, item)
           components.push(item)
@@ -574,7 +600,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
         const componentId = `${graph.packageId}#host-code`
         const cacheKey = JSON.stringify([key.packageId, key.scopeKey, componentId, graph.envelopeDigest])
         const read = enabled ? hostCodeReadiness(runtime, { kind: "not_required" }) : { readiness: NOT_APPLICABLE, observed: true }
-        const item: ExtensionComponentStatus = { ...read.readiness, componentId, kind: "opencode-plugin" }
+        const item: ExtensionComponentStatus = { ...read.readiness, componentId, enabled, kind: "opencode-plugin" }
         if (read.observed) {
           lastObserved.set(cacheKey, item)
           components.push(item)
@@ -583,7 +609,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
           components.push(lastObserved.get(cacheKey) ?? item)
         }
       }
-      const readiness = aggregateReadiness(components)
+      const readiness = aggregateReadiness(components.filter(component => component.enabled))
       out.push({
         v: 1,
         ...key,
@@ -615,7 +641,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
   ): Promise<{ readiness: ExtensionReadiness; observed: boolean }> {
     const items = authorization?.ok ? authorization.items.filter((item) => item.componentId === node.componentId) : []
     const missingKeys = items.flatMap((item) =>
-      (item.kind === "secret" && !item.saved) || (item.kind === "option" && item.required && !item.configured) ? [{ id: item.prerequisiteId, label: item.label }] : [],
+      (item.kind === "secret" && !item.optional && !item.saved) || (item.kind === "option" && item.required && !item.configured) ? [{ id: item.prerequisiteId, label: item.label }] : [],
     )
     const oauth = items.find((item) => item.kind === "mcp-oauth")
     const failure = deps.authFailure?.(key, node.componentId)

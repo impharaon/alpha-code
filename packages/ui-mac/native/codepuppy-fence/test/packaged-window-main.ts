@@ -43,7 +43,6 @@ import {
   saveAutomation,
 } from "../../../src/main/codepuppy-automations"
 import { getPlannedFireAt, isAutomationRunning, startAutomationScheduler } from "../../../src/main/automation-scheduler"
-import { AUTOMATION_PROFILES } from "@opencode/schema/codepuppy-unattended"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
 import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
 import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
@@ -455,7 +454,7 @@ async function run() {
     schedule: { kind: "once" as const, at: new Date(Date.now() + 2000).toISOString() },
     target: {
       projectDir: directories.R5!,
-      agent: Object.entries(AUTOMATION_PROFILES).find(([, profile]) => profile === "standard")![0],
+      agent: "build",
       model: "fixture/m",
     },
     prompt: `CP-CALL ${JSON.stringify({ name: "write", args: { path: "auto-before.txt", content: "must not land" } })}`,
@@ -469,7 +468,7 @@ async function run() {
     createdAt: new Date().toISOString(),
   }
   assert(saveAutomation(task).ok, "automation fixture must validate")
-  startAutomationScheduler({ awaitServer: async () => ({ url, username: "opencode", password }) })
+  startAutomationScheduler({ awaitServer: async () => ({ url, username: "opencode", password }), syncDirectories: () => {} })
   const originalHandle = ipcMain.handle.bind(ipcMain),
     registered = new Set<string>()
   ipcMain.handle = (channel, handler) => {

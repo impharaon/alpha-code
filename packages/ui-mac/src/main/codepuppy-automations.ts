@@ -9,7 +9,6 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { randomUUID } from "node:crypto"
 import type { AutomationGlobalState, AutomationStoreErrorCode, AutomationTask } from "../shared/automation-types"
-import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import { isValidCron } from "../shared/automation-schedule"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { getLogger } from "./logging"
@@ -51,8 +50,8 @@ export function validateAutomation(task: AutomationTask): AutomationStoreRefusal
     if (typeof s.expr !== "string" || !isValidCron(s.expr)) return refuse("automation-schedule-invalid", "invalid cron expression")
   } else if (s.kind === "interval") {
     if (typeof s.everyMinutes !== "number" || !Number.isFinite(s.everyMinutes)) return refuse("automation-schedule-invalid", "invalid interval")
-    if (s.everyMinutes < AUTOMATION_DEFAULTS.minIntervalMinutes)
-      return refuse("automation-schedule-invalid", `interval must be >= ${AUTOMATION_DEFAULTS.minIntervalMinutes} minutes`)
+    if (s.everyMinutes < 1)
+      return refuse("automation-schedule-invalid", "interval must be positive minutes")
   } else if (s.kind === "once") {
     if (typeof s.at !== "string" || Number.isNaN(Date.parse(s.at))) return refuse("automation-schedule-invalid", "invalid once timestamp")
   } else {

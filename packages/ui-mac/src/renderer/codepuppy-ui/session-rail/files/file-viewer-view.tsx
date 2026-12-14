@@ -1,3 +1,4 @@
+import { PreviewImage } from "../../../features/preview/preview-image"
 /**
  * REQ-108(#244)—— 文件查看器的呈现层(已批帧:docs/design/2026-08-28-req108-rail-file-viewer)。
  *
@@ -13,24 +14,20 @@
  * 在系统中打开 / 所在目录 / 另存副本、Markdown 的源码 / 预览与原生载体的缩放都登记成查看器动作,由页签栏「⋯」呈现。
  */
 
-import { createEffect, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, Match, onCleanup, onMount, Show, Switch } from "solid-js"
 import { t } from "../../../i18n"
 import { rovingKey, rovingTabIndex } from "../../roving-focus"
 import { formatBytes } from "../../artifact-workbench/workbench-core"
-import {
-  JsonNodeView,
-  LinesView,
-  MdBlockView,
-  OfficeTextContent,
-} from "../../artifact-workbench/renderers/content-views"
+import { JsonNodeView, OfficeTextContent } from "../../artifact-workbench/renderers/content-views"
 import { XlsxWorkbookView } from "../../artifact-workbench/renderers/xlsx-view"
 import type { OfficeRejectionCategory } from "../../artifact-workbench/renderers/office-structure"
 import { parseCsvModel } from "../../artifact-workbench/renderers/csv-model"
 import { parseJsonModel } from "../../artifact-workbench/renderers/json-model"
-import { parseMarkdownModel } from "../../artifact-workbench/renderers/markdown-model"
 import { extensionOf } from "../../artifact-workbench/renderers/registry"
 import { officeSubtypeOfKind, type FileViewerRefusal } from "../../../../shared/file-viewer"
 import { NativeDocument, type NativeDocumentIO } from "../../../features/preview/native-document"
+import { MarkdownProse } from "../../../features/preview/markdown-prose"
+import { CodeView } from "../../../design-system"
 import type { RegisterViewerActions } from "../../../features/preview/preview-store"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import type { FileViewerState, ViewerFilePhase } from "./file-viewer-state"
@@ -151,55 +148,62 @@ function CenterCard(props: {
   )
 }
 
+/**
+ * 文本族内容(0.3.7 #file-preview-code / #file-preview-md):代码、Markdown 源码、纯文本与解析不了的 JSON 用 CodeView 铺满正文区、
+ * 自己横纵滚动;Markdown 预览用 Prose 阅读排版(相对路径图片走同一工作区的受控读取);JSON 树与表格照旧。
+ */
 function TextContent(props: { state: FileViewerState; phase: Extract<ViewerFilePhase, { phase: "text" }> }) {
   const name = () => props.state.current()?.name ?? ""
+  const json = createMemo(() => (props.phase.view === "json" ? parseJsonModel(props.phase.text) : undefined))
+  const code = createMemo((): { language: string | null; notice?: string } | undefined => {
+    const view = props.phase.view
+    if (view === "markdown") return props.phase.mode === "source" ? { language: "md" } : undefined
+    if (view === "code") return { language: extensionOf(name()) ?? null }
+    if (view === "json") {
+      const model = json()
+      return model && !model.ok ? { language: "json", notice: t("codepuppy.wb.jsonInvalid", { error: model.error }) } : undefined
+    }
+    if (view === "csv") return undefined
+    return { language: null }
+  })
+  const prose = () => props.phase.view === "markdown" && props.phase.mode === "preview"
   return (
-    <div class="a-fv-content" data-codepuppy-fv-text>
+    <div class="a-fv-content" data-codepuppy-fv-text data-fill={code() ? "code" : prose() ? "prose" : undefined}>
       <Show when={props.phase.excerpt}>
         <div class="a-fv-notice" role="note">
           {t("codepuppy.fileViewer.excerptNotice", { total: formatBytes(props.phase.totalBytes) })}
         </div>
       </Show>
       <Switch>
-        <Match when={props.phase.view === "markdown" && props.phase.mode === "preview"}>
-          {(() => {
-            const model = parseMarkdownModel(props.phase.text)
-            return (
-              <div class="a-wb-md" data-codepuppy-fv-markdown>
-                <Show when={model.truncated}>
+        <Match when={prose()}>
+          <div class="a-fv-md" data-codepuppy-fv-markdown>
+            <MarkdownProse
+              text={props.phase.text}
+              path={props.state.current()?.path ?? ""}
+              read={(relPath, signal) => props.state.readBytes(relPath, signal)}
+            />
+          </div>
+        </Match>
+        <Match when={code()}>
+          {(view) => (
+            <>
+              <Show when={view().notice}>
+                {(notice) => (
                   <div class="a-fv-notice" role="note">
-                    {t("codepuppy.wb.mdTruncated", { count: model.blockCount })}
+                    {notice()}
                   </div>
-                </Show>
-                <MdBlockView blocks={model.blocks} />
-              </div>
-            )
-          })()}
+                )}
+              </Show>
+              <CodeView code={props.phase.text} language={view().language} label={name()} />
+            </>
+          )}
         </Match>
-        <Match when={props.phase.view === "markdown"}>
-          <LinesView text={props.phase.text} lang="md" />
-        </Match>
-        <Match when={props.phase.view === "code"}>
-          <LinesView text={props.phase.text} lang={extensionOf(name())} />
-        </Match>
-        <Match when={props.phase.view === "json"}>
-          {(() => {
-            const model = parseJsonModel(props.phase.text)
-            if (!model.ok)
-              return (
-                <>
-                  <div class="a-fv-notice" role="note">
-                    {t("codepuppy.wb.jsonInvalid", { error: model.error })}
-                  </div>
-                  <LinesView text={props.phase.text} lang="json" />
-                </>
-              )
-            return (
-              <div class="a-wb-json">
-                <JsonNodeView node={model.root} depth={0} />
-              </div>
-            )
-          })()}
+        <Match when={json()?.ok && (json() as Extract<ReturnType<typeof parseJsonModel>, { ok: true }>)}>
+          {(model) => (
+            <div class="a-wb-json">
+              <JsonNodeView node={model().root} depth={0} />
+            </div>
+          )}
         </Match>
         <Match when={props.phase.view === "csv"}>
           {(() => {
@@ -224,15 +228,12 @@ function TextContent(props: { state: FileViewerState; phase: Extract<ViewerFileP
             )
           })()}
         </Match>
-        <Match when={true}>
-          <LinesView text={props.phase.text} lang={null} />
-        </Match>
       </Switch>
     </div>
   )
 }
 
-function ImageContent(props: { state: FileViewerState; phase: Extract<ViewerFilePhase, { phase: "image" }> }) {
+function ImageContent(props: { registerActions?: RegisterViewerActions; state: FileViewerState; phase: Extract<ViewerFilePhase, { phase: "image" }> }) {
   let url: string | null = null
   const revoke = () => {
     if (url) URL.revokeObjectURL(url)
@@ -265,7 +266,7 @@ function ImageContent(props: { state: FileViewerState; phase: Extract<ViewerFile
       }
     >
       <figure class="a-fv-image" data-codepuppy-fv-image>
-        <img src={src()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} />
+        <PreviewImage src={src()} saveCopy={() => props.state.saveCopy()} alt={props.state.current()?.name ?? ""} onError={() => setDecodeError(true)} registerActions={props.registerActions} openExternal={() => props.state.openExternal()} />
       </figure>
     </Show>
   )
@@ -510,7 +511,7 @@ export function FileViewerView(props: {
             <TextContent state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "text" }>} />
           </Match>
           <Match when={phase()?.phase === "image"}>
-            <ImageContent state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "image" }>} />
+            <ImageContent registerActions={props.registerActions} state={props.state} phase={phase() as Extract<ViewerFilePhase, { phase: "image" }>} />
           </Match>
           <Match when={phase()?.phase === "office"}>
             {(() => {

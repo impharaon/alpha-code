@@ -10,7 +10,7 @@ test("登记只认当次 seq 与 nonce,注销立即推完整名单", async () =>
   runs.attach((message) => wire.push(message))
   let ready = false
   const pending = runs
-    .register("ses_a", { agent: "codepuppy-automation-standard", promptID: "msg_a" })
+    .register("ses_a", { agent: "build", promptID: "msg_a" })
     .then((value) => {
       ready = value
       return value
@@ -22,7 +22,7 @@ test("登记只认当次 seq 与 nonce,注销立即推完整名单", async () =>
   expect(ready).toBe(false)
   runs.acknowledge(buildUnattendedAck(live.seq, live.nonce))
   expect(await pending).toBe(true)
-  expect(live.sessions).toEqual([{ sessionID: "ses_a", agent: "codepuppy-automation-standard", promptID: "msg_a" }])
+  expect(live.sessions).toEqual([{ sessionID: "ses_a", agent: "build", promptID: "msg_a" }])
   runs.unregister("ses_a")
   expect(wire.at(-1)!.sessions).toEqual([])
 })

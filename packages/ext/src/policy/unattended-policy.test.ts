@@ -1,10 +1,11 @@
+import { createCapabilityPolicyStore, capabilityRulesFile } from "../../../ui-mac/src/main/capability-policy-store"
+import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 // #1699:真实权限服务、Promise 适配器与执行链;逻辑时钟不前进,Asked 事件与结局竞争。
 import { canonicalJsonDigest } from "./store"
 import { expect } from "bun:test"
 import path from "node:path"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import {
-  AUTOMATION_PROFILES,
   UNATTENDED_DENIAL_KEY,
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
@@ -54,12 +55,12 @@ const setup = (
     const plugins = yield* Plugin.Service
     const state = createUnattendedState()
     const account = publishPolicyAccount("unattended")
-    const agent = Object.entries(AUTOMATION_PROFILES).find(([, profile]) => profile === selected)?.[0] ?? "build"
+    const agent = "build"
     const counts = { writes: 0 }
     yield* plugins.activate([
       promisePlugin("unattended-config", async (ctx: Context) => {
         await ctx.agent.transform((editor) => {
-          for (const name of [...Object.keys(AUTOMATION_PROFILES), "build"])
+          for (const name of ["build", "codepuppy-ask"])
             editor.update(name, (draft) =>
               draft.permissions.push(
                 allow,
@@ -168,28 +169,25 @@ const setup = (
         })
         .pipe(Effect.exit)
     const immediate = (operation = execute()) => Effect.raceFirst(operation, Deferred.await(asked))
-    return { session, agent, counts, execute, immediate, store, snapshot, state, asked }
+    return { session, agent, counts, execute, immediate, store, snapshot, state, asked, account }
   })
 
 for (const ask of [false, true])
-  it.effect(`标准档${ask ? "每次询问" : "默认询问"}的 MCP 工具直接执行,零 Asked`, () =>
+  it.effect(`自动档${ask ? "每次询问立即拒绝" : "普通允许照常执行"},零 Asked`, () =>
     Effect.gen(function* () {
       const host = yield* setup("standard", { ask })
       const result = yield* host.immediate()
       expect(result).not.toBe("asked")
-      expect(Exit.isSuccess(result)).toBe(true)
-      expect(host.counts.writes).toBe(1)
+      expect(Exit.isSuccess(result)).toBe(!ask)
+      expect(host.counts.writes).toBe(ask ? 0 : 1)
       const permission = yield* Permission.Service
       expect(yield* permission.list()).toEqual([])
     }),
   )
 
 for (const item of [
-  { profile: "readonly" as const, options: {}, reason: "readonly" },
-  { profile: "readonly" as const, options: { ask: true }, reason: "readonly" },
   { profile: "standard" as const, options: { disabled: true }, reason: "needs-confirmation" },
   { profile: "standard" as const, options: { changed: true }, reason: "needs-confirmation" },
-  { profile: "standard" as const, options: { agentAsk: true }, reason: "refused" },
   { profile: "none" as const, options: { ask: true }, reason: "refused" },
 ])
   it.effect(`${item.profile} ${JSON.stringify(item.options)} 立即具名拒绝,没有计时器推进或副作用`, () =>
@@ -225,14 +223,30 @@ it.effect("none 档初值 allow 被后续钩子改 ask 仍立即拒绝,无工具
 
 it.effect("Code Mode 子调用的第一条拒绝补在外层成功终态上", () =>
   Effect.gen(function* () {
-    const host = yield* setup("readonly")
+    const host = yield* setup("standard", { ask: true })
     const result = yield* host.immediate(
       host.execute("execute", { code: "return await tools.unattended.code_write({})" }),
     )
     expect(result).not.toBe("asked")
     expect(Exit.isSuccess(result)).toBe(true)
-    expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "readonly", tool: "code_write" })
+    expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "refused", tool: "mcp:unattended:code_write" })
     expect(host.counts.writes).toBe(0)
+  }),
+)
+
+it.effect("无人值守 build 的软件安装沿用已保存的始终允许，未授权命令立即拒绝", () =>
+  Effect.gen(function* () {
+    const host = yield* setup("standard")
+    const file = capabilityRulesFile(tryCodePuppyBootstrap()!.paths.userData)
+    const grants = createCapabilityPolicyStore({ file, account: () => host.account })
+    yield* Effect.promise(() => grants.add({ kind: "user", workspaceKey: "user-global" }, [{ action: "shell", resource: "npm install -g fixture-approved-package" }]))
+    const permission = yield* Permission.Service
+    for (const [command, allowed] of [["npm install -g fixture-approved-package", true], ["npm install -g fixture-unapproved-package", false]] as const) {
+      const result = yield* host.immediate(permission.assert({ sessionID: host.session.id, action: "shell", resources: [command], save: [command], metadata: {} }).pipe(Effect.exit))
+      expect(result).not.toBe("asked")
+      expect(Exit.isSuccess(result)).toBe(allowed)
+    }
+    expect(yield* permission.list()).toEqual([])
   }),
 )
 
@@ -277,7 +291,7 @@ it.effect("外来输入退出后旧快照不能重新授予自动化语义", () 
   }),
 )
 
-for (const selected of ["readonly", "standard"] as const)
+for (const selected of ["standard"] as const)
   it.effect(`${selected} 已启用的 MCP 工具照旧执行`, () =>
     Effect.gen(function* () {
       const host = yield* setup(selected)
@@ -310,7 +324,7 @@ it.effect("AC-04 配置禁止的读文件、子任务和项目外目录无计时
   }),
 )
 
-for (const selected of ["standard", "readonly", "none"] as const)
+for (const selected of ["standard", "none"] as const)
   it.effect(`${selected} 无工具调用的同类断言复用 T1,零 Asked`, () =>
     Effect.gen(function* () {
       const host = yield* setup(selected, { ask: true })
@@ -321,7 +335,7 @@ for (const selected of ["standard", "readonly", "none"] as const)
           .pipe(Effect.exit),
       )
       expect(result).not.toBe("asked")
-      expect(Exit.isSuccess(result)).toBe(selected === "standard")
+      expect(Exit.isFailure(result)).toBe(true)
       expect(host.counts.writes).toBe(0)
     }),
   )
@@ -330,7 +344,7 @@ it.effect("在册会话切换 agent 后仅按 none 拒绝,缺省 agent 也读真
   Effect.gen(function* () {
     const host = yield* setup("standard", { ask: true })
     const sessions = yield* Session.Service
-    yield* sessions.switchAgent({ sessionID: host.session.id, agent: "build" })
+    yield* sessions.switchAgent({ sessionID: host.session.id, agent: "codepuppy-ask" })
     const current = yield* sessions.get(host.session.id)
     const result = yield* host.immediate(
       host.snapshot
@@ -381,7 +395,7 @@ it.effect("T1 allow 对无工具调用的原始 ask 与直接 return 不等价",
         .pipe(Effect.exit),
     )
     expect(result).not.toBe("asked")
-    expect(Exit.isSuccess(result)).toBe(true)
+    expect(Exit.isFailure(result)).toBe(true)
     expect(host.counts.writes).toBe(0)
   }),
 )
@@ -390,7 +404,7 @@ it.effect("T1 allow 对无工具调用的原始 ask 与直接 return 不等价",
 // (embedded engine + packages/ext/dist/server.js): a policy-disabled tool came back as type "unknown" with no
 // codepuppyDisplay, where the source layout gives "tool.execution" with it.
 for (const layout of ["source", "separately bundled"] as const)
-  for (const denial of ["policy-disabled", "unattended readonly"] as const)
+  for (const denial of ["policy-disabled", "unattended switched agent"] as const)
     it.effect(`${layout} ext: the ${denial} denial reaches the engine as tool.execution with its metadata`, () =>
       Effect.gen(function* () {
         const gate = layout === "source" ? { ...sourceGate, createToolPolicyStore } : yield* Effect.promise(separatelyBundledExtPolicy)
@@ -401,7 +415,7 @@ for (const layout of ["source", "separately bundled"] as const)
         if (denial === "policy-disabled") yield* Effect.promise(() => store.setRecord({ selector: { level: "tool", canonical: "plugin::gated" }, state: "disabled" }))
         const deps = {
           protectedRoots: undefined as never,
-          profile: async () => (denial === "unattended readonly" ? ("readonly" as const) : undefined),
+          profile: async () => (denial === "unattended switched agent" ? ("none" as const) : undefined),
           denied: () => {},
           store,
           facts: async () => facts as never,
@@ -434,6 +448,6 @@ for (const layout of ["source", "separately bundled"] as const)
         const failure = Cause.squash((result as { cause: never }).cause) as InstanceType<typeof Tool.Error>
         expect(toSessionError(failure).type).toBe("tool.execution")
         expect(failure.metadata?.codepuppyDisplay).toMatchObject({ identity: facts.identity })
-        if (denial === "unattended readonly") expect(failure.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ version: 1, reason: "readonly", tool: "gated" })
+        if (denial === "unattended switched agent") expect(failure.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ version: 1, reason: "refused", tool: "gated" })
       }),
     )

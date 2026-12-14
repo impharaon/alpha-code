@@ -4,16 +4,38 @@ title: 没人在场的任务不再空等批准
 summary: 自动化任务遇到需要批准的工具时立即按权限裁决,允许的直接执行,不允许的立即说明原因,不再等 300 秒后失败
 kind: spec
 status: approved
-version: 4
+version: 5
 approved_by: owner
-approved_at: 2026-12-09
+approved_at: 2026-12-10
 owners: [owner]
-last_reviewed: 2026-12-09
+last_reviewed: 2026-12-10
 ---
 
 # SPEC-unattended-run-permissions｜没人在场的任务不再空等批准
 
 用户设好的自动化任务到点运行时没有人坐在屏幕前。现在任务一用到连接器、插件或云端工具,就弹出一个没人会点的批准请求,挂 300 秒后按拒绝处理,这一步失败。本规格让这类任务在需要批准的那一刻直接得到结论:权限允许就执行,不允许就立即停下并写明原因。
+
+## v5 现行范围（0.3.7 Slice C2）
+
+依据本轮实施交接与 owner 2026-12-10 原话：
+
+> 「2. 定时任务并入单主引擎（#4）：退役独立的第二自动化引擎进程，直接在主引擎上复用真正的 自动 档 "build" 载体运行定时任务（一次性根治目录写权限 EPERM、登录/BYOK 不同步与 45 秒出网假死，仅在任务运行期间延后需重启宿主的 JS 插件热重载），是否确认？ 确认。」
+
+本节替代下方 v4 历史记录中的双引擎、专用 agent、权限短路、目录级表单取消、成功回合拒绝投影与跳过/限额/熔断规则。
+
+- 本机任务复用主引擎和真实 `build`，保留任务模型；连接器按任务项目收敛。主引擎共享当前平台/BYOK 凭据。
+- 启动与任务新增、更新、启用时登记启用任务的项目，并授予主引擎工作区写权限；新建任务默认当前项目，缺席时用默认工作区。
+- 无人值守根会话及其 `parentID` 子会话先执行正常自动档判定，包含目录写入、工具策略、包调用与已保存的“始终允许”。只有最后仍为 `ask` 的操作在 1 秒内拒绝并给出中文放行方向。明确拒绝仍有效。
+- `.env` 读取使用同一脱敏视图；视频与出网沿用自动档。无人值守任务不提供无沙盒执行。
+- MCP 补充信息只取消本次运行及其子会话拥有的表单；并发交互会话与无法归属的 global 表单不受影响。
+- 本机触发进入 FIFO；同一任务排队期间重复触发合并。睡眠/唤醒只补当前周期一次。取消每日 24 次、最短 5 分钟与三次失败永久停用。
+- 回合成功即成功，已处理的中途拒绝不覆盖终态。等待后台 shell、子任务及已派发云任务交付/回流后结束运行。
+- 仅宿主 JS 插件热重载等待队列空闲；账号切换、手动重启或崩溃中断当前运行并留下清楚的失败记录。
+- 自动化会话不出现在主聊天列表，仍可从运行记录打开。
+
+验收证据：`unattended-policy.test.ts`、`unattended.test.ts`、`network-egress-activity.test.ts`、`unattended-run.engine.cases.ts`、`moderation-automation.cases.ts`、`automation-elicitation.test.ts`、`cloud-run-tracker.test.ts`、`automation-schedule.test.ts`、`use-projects.cases.ts`。
+
+## v4 及以前的历史依据（不作现行实现规则）
 
 ## 来源
 - 意图 [INT-upstream-upgrade-readiness](https://github.com/impharaon/alpha-work/blob/main/docs/intents/INT-upstream-upgrade-readiness.md) I-11,owner 2026-11-12 批准(U-12「对的，比如用户是全部批准的权限就应该不要询问。还需要检查就是基本上所有的都是一样的操作，还有哪些需要这样改。」)。

@@ -86,7 +86,7 @@ mock.module("./engine-client", () => ({
       },
       remove: async () => undefined,
     },
-    experimental: { session: { wait: async (_args: unknown, options?: { signal?: AbortSignal }) => engine.onWait?.(options?.signal) } },
+    experimental: { job: { list: async () => [] }, session: { wait: async (_args: unknown, options?: { signal?: AbortSignal }) => engine.onWait?.(options?.signal) } },
     message: {
       list: async () => ({
         data: [
@@ -102,7 +102,8 @@ const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOC
   "./moderation-keywords"
 )
 const { saveAutomation, getAutomation, readAutomationState, writeAutomationState } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince, stopAutomationRun } = await import("./automation-scheduler")
+mock.module("./cloud-ipc", () => ({ waitForSessionCloudRuns: async () => {} }))
+const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince, stopAutomationRun, interruptAutomationRun, waitForAutomationIdle, getPlannedFireAt } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const { unattendedRuns } = await import("./codepuppy-unattended")
 const { buildUnattendedAck } = await import("./codepuppy-sidecar-messages")
@@ -111,7 +112,8 @@ unattendedRuns.attach((message) => unattendedRuns.acknowledge(buildUnattendedAck
 const readyServer = async () => ({ url: "http://127.0.0.1:1/", username: null, password: null })
 /** 等引擎就绪的那一步;停止本次的用例把它换成一直不就绪。 */
 let serverWait: () => Promise<{ url: string; username: string | null; password: string | null }> = readyServer
-startAutomationScheduler({ awaitServer: () => serverWait() })
+const syncedDirectories: string[][] = []
+startAutomationScheduler({ awaitServer: () => serverWait(), syncDirectories: directories => { syncedDirectories.push([...directories]) } })
 
 /** 真词表 store,由一个假 fetch 喂一条真形状的响应 —— 匹配语义走生产的 shared/moderation-keywords。 */
 async function armKeywords(...words: string[]) {
@@ -196,10 +198,13 @@ test("反向:未命中的定时任务照常建会话、照常发 prompt", async 
 test("#1951 本机运行的记录写 target(local-session、自动化引擎、刚建的会话),不再写 sessionID / enginePurpose", async () => {
   await armKeywords("赌博")
   engine.created.length = 0
-  expect(saveAutomation(makeTask("target-1", "每天把测试跑一遍并写个小结")).ok).toBe(true)
+  const task = makeTask("target-1", "每天把测试跑一遍并写个小结")
+  task.target.model = "codepuppy/m"
+  expect(saveAutomation(task).ok).toBe(true)
   expect(await runAutomationNow("target-1")).toEqual({ ok: true })
+  expect(engine.created.at(-1)).toMatchObject({ agent: "build", model: { providerID: "codepuppy", id: "m" } })
   const record = getAutomation("target-1")?.lastRun
-  expect(record?.target).toEqual({ kind: "local-session", engine: "automation", sessionID: `sess-${engine.created.length}` })
+  expect(record?.target).toEqual({ kind: "local-session", engine: "interactive", sessionID: `sess-${engine.created.length}` })
   expect(record && "sessionID" in record).toBe(false)
   expect(record && "enginePurpose" in record).toBe(false)
   expect(getAutomation("target-1")?.history?.[0]).toEqual(record)
@@ -363,7 +368,7 @@ test("#1592 立即运行:任务不存在 ⇒ automation-run-not-found", async ()
   expect(await runAutomationNow("no-such-task")).toMatchObject({ ok: false, code: "automation-run-not-found" })
 })
 
-test("#1592 立即运行:今日已达上限 ⇒ automation-run-daily-cap,不再执行", async () => {
+test("#1592 立即运行:旧计数超过 24 次仍照常运行", async () => {
   resetModerationKeywordsForTests()
   engine.created.length = 0
   expect(saveAutomation(makeTask("cap-1", "每天把测试跑一遍")).ok).toBe(true)
@@ -372,8 +377,8 @@ test("#1592 立即运行:今日已达上限 ⇒ automation-run-daily-cap,不再�
   const state = readAutomationState()
   writeAutomationState({ ...state, runCount: { date: today, count: 24 } })
 
-  expect(await runAutomationNow("cap-1")).toMatchObject({ ok: false, code: "automation-run-daily-cap" })
-  expect(engine.created).toEqual([])
+  expect(await runAutomationNow("cap-1")).toEqual({ ok: true })
+  expect(engine.created).toHaveLength(1)
   writeAutomationState({ ...state, runCount: { date: today, count: 0 } })
 })
 
@@ -421,5 +426,105 @@ test("§4.4 全部暂停时重排提前返回,也照样发一次 tasks-changed",
     expect(sent).toEqual([{ channel: "automation-event", event: { type: "tasks-changed" } }])
   } finally {
     writeAutomationState(state)
+  }
+})
+
+
+test("FIFO 排队、同任务去重，热重载在当前任务后优先完成", async () => {
+  resetModerationKeywordsForTests()
+  engine.created.length = 0
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  engine.onWait = async () => { entered.resolve(); await release.promise }
+  for (const id of ["fifo-a", "fifo-b", "fifo-c"]) expect(saveAutomation({ ...makeTask(id, id), name: id }).ok).toBe(true)
+  const first = runAutomationNow("fifo-a")
+  await entered.promise
+  expect(syncedDirectories.at(-1)).toEqual([PROJECT])
+  const second = runAutomationNow("fifo-b")
+  const third = runAutomationNow("fifo-c")
+  expect(runAutomationNow("fifo-b")).toBe(second)
+  let idle = false
+  const restarting = Promise.withResolvers<void>()
+  const resumed = Promise.withResolvers<void>()
+  const waiting = waitForAutomationIdle(async () => { restarting.resolve(); await resumed.promise; idle = true })
+  expect(engine.created).toHaveLength(1)
+  expect(idle).toBe(false)
+  release.resolve()
+  await restarting.promise
+  expect(engine.created).toHaveLength(1)
+  expect(idle).toBe(false)
+  resumed.resolve()
+  try { await Promise.all([first, second, third, waiting]) }
+  finally { engine.onWait = undefined }
+  expect(engine.created.map(value => (value as { title: string }).title)).toEqual(["⏱ 自动化 · fifo-a", "⏱ 自动化 · fifo-b", "⏱ 自动化 · fifo-c"])
+  expect(idle).toBe(true)
+  expect(syncedDirectories.at(-1)).toEqual([])
+})
+
+test("主引擎重启中断运行，留失败记录并释放 FIFO", async () => {
+  resetModerationKeywordsForTests()
+  expect(saveAutomation(makeTask("engine-restart", "任务")).ok).toBe(true)
+  const entered = Promise.withResolvers<void>()
+  engine.onWait = signal => new Promise((_resolve, reject) => {
+    entered.resolve()
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+  })
+  const run = runAutomationNow("engine-restart")
+  await entered.promise
+  interruptAutomationRun()
+  try { await run }
+  finally { engine.onWait = undefined }
+  expect(getAutomation("engine-restart")!.lastRun).toMatchObject({ status: "failed", summary: "主引擎已重启，本次任务已中断。" })
+  expect(automationRunningSince("engine-restart")).toBeNull()
+})
+
+
+// Integration: real scheduler, store and timer dispatch; only the engine wait is held.
+test("once 任务运行与排队时重排不重复，完成后不再补跑", async () => {
+  resetModerationKeywordsForTests()
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  engine.onWait = async () => { entered.resolve(); await release.promise }
+  const at = Date.now()
+  const task = { ...makeTask("once-rearm", "一次"), enabled: true, createdAt: new Date(at - 60000).toISOString(), schedule: { kind: "once" as const, at: new Date(at - 1000).toISOString() } }
+  expect(saveAutomation(task).ok).toBe(true)
+  expect(saveAutomation({ ...task, id: "once-queued" }).ok).toBe(true)
+  const run = runAutomationNow(task.id)
+  await entered.promise
+  const queued = runAutomationNow("once-queued")
+  try {
+    rearmAutomations()
+    expect(getPlannedFireAt("once-queued")).toBeNull()
+    expect(getPlannedFireAt(task.id)).toBeNull()
+  } finally {
+    release.resolve()
+    await Promise.all([run, queued])
+    engine.onWait = undefined
+  }
+  rearmAutomations()
+  expect(getPlannedFireAt(task.id)).toBeNull()
+})
+
+test("重新启用和全部恢复从现在排期，只有持续启用任务补当前周期", () => {
+  const state = readAutomationState()
+  const now = Date.parse("2026-12-11T12:00:00.000Z")
+  const task = { ...makeTask("enable-again", "任务"), enabled: false, createdAt: new Date(now - 3600000).toISOString(), lastRun: { at: new Date(now - 3600000).toISOString(), status: "ok" as const }, schedule: { kind: "interval" as const, everyMinutes: 1 } }
+  setSystemTime(now)
+  try {
+    expect(saveAutomation(task).ok).toBe(true)
+    rearmAutomations()
+    expect(saveAutomation({ ...task, enabled: true }).ok).toBe(true)
+    rearmAutomations()
+    expect(getPlannedFireAt(task.id)).toBe(now + 60_000)
+    writeAutomationState({ ...state, pausedAll: true })
+    rearmAutomations()
+    writeAutomationState({ ...state, pausedAll: false })
+    rearmAutomations()
+    expect(getPlannedFireAt(task.id)).toBe(now + 60_000)
+  } finally {
+    saveAutomation({ ...task, enabled: false })
+    writeAutomationState(state)
+    rearmAutomations()
+    setSystemTime()
   }
 })

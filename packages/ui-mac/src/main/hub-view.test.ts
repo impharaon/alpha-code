@@ -317,6 +317,25 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "authenticated" } } })
   })
 
+  // Integration layer: projection uses scoped authorization; an optional credential never blocks readiness.
+  test("optional connector credentials do not block readiness and authorization reads carry the package scope", async () => {
+    let optional = true
+    let componentId = ""
+    const scopes: string[] = []
+    const w = await world("optional-key", { packageAuthorization: async (packageId, scopeKey) => {
+      scopes.push(scopeKey)
+      return { ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "optional-token", serviceName: "files", label: "访问令牌", optional, saved: false }] }
+    } })
+    const files = installedPackages().find(pkg => pkg.entries.some(item => item.hostName === "files"))!.manifest.id
+    const of = async () => (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === files)!
+    componentId = (await of()).components[0]!.componentId
+    expect(await of()).toMatchObject({ display: { state: "enabled" }, readiness: { auth: { kind: "not_required" } } })
+    optional = false
+    expect(await of()).toMatchObject({ display: { state: "needs_config" }, readiness: { auth: { kind: "needs_api_key", missingKeys: [{ id: "optional-token" }] } } })
+    expect(scopes.length).toBeGreaterThan(0)
+    expect(scopes.every(scope => scope === "")).toBe(true)
+  })
+
   // U-27: a connector that needs a key installs the same way from any source — on and shown 待配置 with 「连接」 until the key is
   // saved. A catalog install used to land 已停用, so the user had to turn the switch on as well before 「连接」 appeared.
   test("U-27 a catalog package that needs a key installs on and shows 待配置 until the key is saved", async () => {
@@ -1126,4 +1145,60 @@ describe("#1897 cloud bridge on the sidecar host", () => {
     expect(seen[1]!.connection).toBe(automation)
     expect(seen[2]!.connection).toBe(interactive)
   })
+})
+
+// Fast layer: main overlays presentation only; an unverified read-only hint never lowers the risk tag.
+test("connector declarations fill missing Hub copy and raise destructive risk without granting trust", async () => {
+  const { connectorToolPresentation } = await import("./hub-view")
+  expect(connectorToolPresentation(undefined, undefined)).toBeUndefined()
+  const declared = [{ name: "read", title: "读取文档", description: "读取文档正文", readOnlyHint: true }, { name: "delete", title: "删除文档", destructiveHint: true }]
+  expect(connectorToolPresentation(declared, undefined)).toMatchObject([{ title: "读取文档", risk: "mid" }, { title: "删除文档", risk: "high" }])
+  const live = declared.map(tool => ({ canonical: "mcp:files:" + tool.name, identity: { source: "mcp" as const, origin: "files", name: tool.name }, technicalId: tool.name, authority: { kind: "not-asserted" as const }, effective: { state: "ask" as const, action: "ask" as const, reason: { kind: "default" as const, class: "third-party-mcp" as const } }, newlyDiscovered: false }))
+  expect(connectorToolPresentation(declared, live)).toMatchObject([{ title: "读取文档", description: "读取文档正文", risk: "mid" }, { risk: "high" }])
+  expect(connectorToolPresentation(declared, [{ ...live[0]!, title: "服务端中文名", annotations: { readOnlyHint: false, destructiveHint: true } }], { read: "本地化说明" })).toMatchObject([{ title: "服务端中文名", description: "本地化说明", risk: "high" }])
+  const w = await world("component-enabled")
+  const of = async () => (await w.service.status({ directory: w.projectDir })).find(item => item.components.some(component => component.name === "files"))!
+  expect((await of()).components[0]).toMatchObject({ enabled: true })
+  const { setComponentState } = await import("./packages-store/packages")
+  const { packagesStore } = await import("./packages-store/service")
+  const pkg = installedPackages().find(item => item.entries.some(component => component.hostName === "files"))!
+  await setComponentState(packagesStore(), userData, pkg.manifest.id, "global", pkg.entries[0]!.entry.id, false)
+  expect((await of()).components[0]).toMatchObject({ enabled: false, connection: { kind: "not_applicable" } })
+})
+
+// Integration: use the recorded MCP Registry package with two connectors in the canonical ledger.
+test("enabled multi-connector packages retain missing-key readiness", async () => {
+  const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
+  const { default: registry } = await import("../../test-fixtures/plugin-helper/registry/github-registry-version.json")
+  let componentId = ""
+  const w = await world("multi-key", { packageAuthorization: async packageId => ({ ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "TOKEN", serviceName: "second", label: "Token", saved: false }] }) })
+  const converted = convertMcpServerDefinition(registry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, { id: "package:multi-key", ownership: { authored: "recorded registry fixture", curated: false, distributed: "third-party", supportTier: "community" } })
+  const first = converted.package.entries.find(entry => entry.kind === "mcp")!
+  const manifest = { ...converted.package, entries: [first, { ...first, id: "mcp:second", sourceName: "second" }] }
+  await installPackage(ledger!.store, userData, { manifest, scope: "global", readFile: async path => converted.replacements.get(path)! })
+  componentId = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === manifest.id)!.components[1]!.componentId
+  const projected = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === manifest.id)!
+  expect(projected).toMatchObject({ enabled: true, display: { state: "needs_config" }, readiness: { auth: { kind: "needs_api_key" } } })
+})
+
+// Integration: KR7 Markdown remains the source of agent/command descriptions in both host read models.
+test("instruction descriptions reach installed capabilities and status without copied display metadata", async () => {
+  const { convertPluginTree, pluginInstructionDefinition } = await import("@codepuppy/kernel")
+  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { installedPackageCapabilities } = await import("./packages-store/queries")
+  const w = await world("instruction-copy")
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture, { id: "package:instruction-copy", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  await installPackage(ledger!.store, userData, { manifest: converted.package, scope: "global", readFile: async path => converted.replacements.get(path) ?? capture.readFile(path) })
+  const capabilities = installedPackageCapabilities(converted.package.id, "global")!
+  const projected = (await w.service.status({ directory: w.projectDir })).find(item => item.packageId === converted.package.id)!
+  for (const entry of converted.package.entries) {
+    if (entry.kind !== "agent" && entry.kind !== "command") continue
+    const description = pluginInstructionDefinition(entry.instruction).description
+    expect(description).toBeTruthy()
+    expect(entry.display).toBeUndefined()
+    const component = capabilities.components.find(component => component.componentId === entry.id)!
+    expect(component.shortDescription).toBe(description)
+    expect(projected.components.find(item => item.kind === entry.kind && item.shortDescription === description)).toBeDefined()
+  }
 })

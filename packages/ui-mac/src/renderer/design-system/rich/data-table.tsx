@@ -21,6 +21,7 @@ export function DataTable<R extends Row>(props: {
   columns: ReadonlyArray<DataColumn<R>>
   rows: ReadonlyArray<R>
   rowKey: (row: R, index: number) => string
+  rowClass?: (row: R) => string | undefined
   title?: JSX.Element
   actions?: JSX.Element
   /** 给出则表头出现「导出 CSV」,参数是导出文件内容(带 BOM)与建议文件名。 */
@@ -92,7 +93,7 @@ export function DataTable<R extends Row>(props: {
                 const key = () => props.rowKey(row, index())
                 return (
                   <>
-                    <tr>
+                    <tr class={props.rowClass?.(row)}>
                       <Show when={props.expand}>
                         <td class="row-act">
                           <IconButton

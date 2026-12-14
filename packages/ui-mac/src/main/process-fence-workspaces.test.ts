@@ -564,3 +564,23 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     expect(readWorkspaceTruthOrThrow(truthPath, fs)).toEqual([])
   }))
 })
+
+
+// Integration: task eligibility uses the same directory identity and grant owner as explicit opens.
+test("disabled task directories lose grant eligibility while user-opened directories remain", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-automations-")))
+  try {
+    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath: join(root, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {} })
+    const task = { server: "sidecar", directory: "/Users/alpha/task-target" }
+    const opened = { server: "sidecar", directory: "/Users/alpha/open-target" }
+    const sidecar = { fenced: true, generationWrites: () => false, grantWrite: async () => ({ outcome: "granted" as const }) } as unknown as Parameters<typeof tracker.grantWrite>[1]
+    tracker.userOpened.register(opened)
+    tracker.setAutomationDirectories([task.directory, opened.directory])
+    expect(tracker.userOpened.has(task.server, task.directory)).toBe(false)
+    expect(await tracker.grantWrite(task, sidecar)).toEqual({ grant: "granted" })
+    tracker.setAutomationDirectories([])
+    expect(await tracker.grantWrite(task, sidecar)).toEqual({ grant: "ineligible", reason: "not-opened-by-you" })
+    expect(await tracker.grantWrite(opened, sidecar)).toEqual({ grant: "granted" })
+    expect(tracker.carriedWorkspaces()).toContain(task.directory)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

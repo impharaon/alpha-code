@@ -88,8 +88,6 @@ const LOCAL_ACTION_COPY: Record<
   Parameters<typeof t>[0]
 > = {
   "automation-run-not-found": "codepuppy.auto.runErrNotFound",
-  "automation-run-busy": "codepuppy.auto.runErrBusy",
-  "automation-run-daily-cap": "codepuppy.auto.runErrDailyCap",
   "automation-parse-no-schedule": "codepuppy.auto.parseErrNoSchedule",
   "automation-parse-unavailable": "codepuppy.auto.parseErrUnavailable",
   "automation-parse-blocked": "codepuppy.auto.parseErrBlocked",
@@ -102,5 +100,5 @@ const LOCAL_ACTION_COPY: Record<
  */
 export function automationActionCopy(code: string | undefined): string | undefined {
   if (!code || !Object.hasOwn(LOCAL_ACTION_COPY, code)) return undefined
-  return t(LOCAL_ACTION_COPY[code as keyof typeof LOCAL_ACTION_COPY], { cap: AUTOMATION_DEFAULTS.dailyRunCap })
+  return t(LOCAL_ACTION_COPY[code as keyof typeof LOCAL_ACTION_COPY])
 }

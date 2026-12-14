@@ -7,3 +7,5 @@ export { decodePluginCatalogV2, decodePlatformPayloadIndexV1 } from "./plugin-ca
 export type { PluginCatalogV2, CatalogDecodeResult, PlatformPayloadIndexV1, PlatformPayloadIndexDecodeResult } from "./plugin-catalog"
 export { CaptureError, PLUGIN_NPM_REGISTRY, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, readMarketplace, pluginInstructionDefinition, pluginToolRules, renderInstalledSkill } from "./plugin-conversion"
 export type { PluginIdentity, ConvertedPlugin } from "./plugin-conversion"
+
+export { entrySecretNeeds, optionSecretNeed } from "./package-path-bindings"

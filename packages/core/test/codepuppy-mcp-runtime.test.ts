@@ -1324,26 +1324,29 @@ for (const concurrent of [false, true]) testEffect(Layer.empty).live(`stdio pack
   }).pipe(Effect.provide(mcpLayer({ local: local({ CODEPUPPY_MCP_STARTUP_LOG: starts }, { protocol: "legacy" }) })))
 }))
 
-testEffect(Layer.empty).live("stdio cross-session elicitation only diagnoses ambiguous ownership and retains native forms", () => Effect.gen(function* () {
+testEffect(Layer.empty).live("stdio cross-session elicitation retains exact owners and native forms on one process", () => Effect.gen(function* () {
   const runtime = yield* Effect.promise(() => import("@opencode/plugin/codepuppy-package-runtime"))
   const { Session } = yield* Effect.promise(() => import("@opencode/schema/session"))
-  const seen: string[] = []
+  const before: string[] = []
+  const after: string[] = []
   const logs: string[] = []
-  const registration = runtime.registerPackageRuntime({ directory: ROOT }, packageElicitationHandlers({ beforeElicitation: async input => { seen.push(input.sessionID); return { handled: true, answer: { action: "decline" } } }, afterElicitationResult: async input => { seen.push(input.sessionID); return input.answer } }))
+  const registration = runtime.registerPackageRuntime({ directory: ROOT }, packageElicitationHandlers({ beforeElicitation: async input => { before.push(input.sessionID); return { handled: false } }, afterElicitationResult: async input => { after.push(input.sessionID); return input.answer } }))
   yield* Effect.addFinalizer(() => Effect.sync(() => registration.dispose()))
-  const starts = file("ambiguous-starts")
+  const starts = file("cross-session-starts")
   yield* Effect.gen(function* () {
     const mcp = yield* Mcp.Service
     const forms = yield* Form.Service
     yield* connected("local")
-    const calls = yield* Effect.all(["ses_stdio_left", "ses_stdio_right"].map(id => mcp.callTool({ server: "local", name: "elicit", sessionID: Session.ID.make(id), args: { waitForPeer: true } })), { concurrency: "unbounded" }).pipe(Effect.forkScoped)
+    const sessions = ["ses_stdio_left", "ses_stdio_right"]
+    const calls = yield* Effect.all(sessions.map(id => mcp.callTool({ server: "local", name: "elicit", sessionID: Session.ID.make(id) })), { concurrency: "unbounded" }).pipe(Effect.forkScoped)
     const pending = yield* until(forms.list().pipe(Effect.map(list => list.length === 2 ? list : undefined)), "two native forms")
-    expect(pending.map(form => form.sessionID)).toEqual(["global", "global"])
-    expect(seen).toHaveLength(0)
-    expect(logs.some(log => log.includes("ambiguous") && log.includes("local"))).toBe(true)
+    expect(pending.map(form => form.sessionID).toSorted()).toEqual(sessions)
+    expect(before.toSorted()).toEqual(sessions)
+    expect(after).toHaveLength(0)
+    expect(logs.some(log => log.includes("ambiguous") && log.includes("local"))).toBe(false)
     for (const form of pending) yield* forms.reply({ id: form.id, answer: { answer: "native user" } })
     expect((yield* Fiber.join(calls)).every(result => JSON.stringify(result).includes("native user"))).toBe(true)
-    expect(seen).toHaveLength(0)
+    expect(after.toSorted()).toEqual(sessions)
     expect(fs.readFileSync(starts, "utf8").split("+").length - 1).toBe(1)
   }).pipe(Effect.provide(mcpLayer({ local: local({ CODEPUPPY_MCP_STARTUP_LOG: starts }, { protocol: "legacy" }) })), Effect.provide(Logger.layer([Logger.make(entry => { logs.push(JSON.stringify(entry.message)) })], { mergeWithExisting: true })))
 }))

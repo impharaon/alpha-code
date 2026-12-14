@@ -77,7 +77,7 @@ describe("nextFire — once", () => {
   })
 })
 
-describe("rescheduleAfterGap — 错过判定(catchUpPolicy:skip)", () => {
+describe("rescheduleAfterGap — 错过判定(当前周期补跑)", () => {
   const sched = { kind: "cron", expr: "0 9 * * *" } as const
   test("planned 未到期 → 原样保留", () => {
     const planned = local(2026, 7, 5, 9, 0)
@@ -85,10 +85,10 @@ describe("rescheduleAfterGap — 错过判定(catchUpPolicy:skip)", () => {
     expect(r.missed).toBe(false)
     expect(r.next!.getTime()).toBe(planned.getTime())
   })
-  test("睡眠错过(planned 已过)→ 跳过不补,按 now 重算", () => {
+  test("睡眠错过多个周期只补当前周期一次", () => {
     const r = rescheduleAfterGap(sched, local(2026, 7, 4, 9, 0), local(2026, 7, 4, 14, 0))
     expect(r.missed).toBe(true)
-    expect(r.next!.getTime()).toBe(local(2026, 7, 5, 9, 0).getTime())
+    expect(r.next!.getTime()).toBe(local(2026, 7, 4, 14, 0).getTime())
   })
   test("planned 为空(首次装载)→ 直接算下一次,不算错过", () => {
     const r = rescheduleAfterGap(sched, null, local(2026, 7, 4, 8, 0))
@@ -109,29 +109,6 @@ describe("describeSchedule — 人话周期", () => {
   })
   test("识别不了的形状如实回落 cron 原文", () => {
     expect(describeSchedule({ kind: "cron", expr: "*/5 * * * *" })).toBe("cron */5 * * * *")
-  })
-})
-
-// ── A2(REQ-024):连败熔断判定 ──
-import { shouldTripBreaker } from "./automation-schedule"
-
-test("未开始的运行不计连败,不会截断其它真实尝试", () => {
-  const notReady = { status: "failed", reasonCode: "automation-run-not-ready" }
-  expect(shouldTripBreaker([notReady, notReady, notReady], 3)).toBe(false)
-  expect(shouldTripBreaker([notReady, { status: "failed" }, notReady, { status: "timeout" }, { status: "failed" }], 3)).toBe(true)
-  expect(shouldTripBreaker([notReady, { status: "ok" }, { status: "failed" }, { status: "failed" }], 3)).toBe(false)
-})
-
-describe("shouldTripBreaker (A2 熔断)", () => {
-  const F = { status: "failed" }, T = { status: "timeout" }, OK = { status: "ok" }, SK = { status: "skipped-overlap" }
-  test("连续 3 次 failed/timeout(skip 不算尝试)→ 触发", () => {
-    expect(shouldTripBreaker([F, T, F], 3)).toBe(true)
-    expect(shouldTripBreaker([F, SK, T, SK, F], 3)).toBe(true) // skip 夹在中间不打断连败
-  })
-  test("最近一次 ok → 不触发;尝试不足 3 次 → 不触发", () => {
-    expect(shouldTripBreaker([OK, F, F, F], 3)).toBe(false)
-    expect(shouldTripBreaker([F, F], 3)).toBe(false)
-    expect(shouldTripBreaker(undefined, 3)).toBe(false)
   })
 })
 

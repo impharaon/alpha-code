@@ -33,8 +33,8 @@ export type PackageSettingsIntentV1 = { packageId: string; secrets?: Record<stri
 
 export type PackageAuthorizationItemV1 =
   | { kind: "mcp-version"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; token: string; value: string; suggestion?: string }
-  | { kind: "option"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; type: "string" | "number" | "boolean"; description: string; required: boolean; sensitive: boolean; configured: boolean; value?: string | number | boolean }
-  | { kind: "secret"; componentId: string; prerequisiteId: string; serviceName: string; label: string; saved: boolean }
+  | { kind: "option"; componentId: string; prerequisiteId: string; serviceName: string; label: string; key: string; type: "string" | "number" | "boolean"; description: string; required: boolean; sensitive: boolean; helpUrl?: string; configured: boolean; value?: string | number | boolean }
+  | { kind: "secret"; componentId: string; prerequisiteId: string; serviceName: string; label: string; description?: string; helpUrl?: string; optional?: boolean; saved: boolean }
   /** `required`: the package declares the account needed before the connector works; otherwise the service only offers one. */
   | { kind: "mcp-oauth"; componentId: string; prerequisiteId: string; serviceName: string; label: string; required: boolean; authenticated: boolean; status: string }
   | { kind: "connection"; componentId: string; prerequisiteId: string; serviceName: string; label: string; ready: boolean }

@@ -5,9 +5,9 @@ import { parsePackageSessionMessage } from "./codepuppy-sidecar-messages"
 import { parseDirectoryAccessDescriptionInput, parseDirectoryWriteApproval } from "../shared/directory-write-approval"
 import type { createDirectoryWriteApproval } from "./directory-write-approval"
 import { execFile } from "node:child_process"
-import { stat } from "node:fs/promises"
+import { stat, writeFile } from "node:fs/promises"
 import { basename } from "node:path"
-import { app, BrowserWindow, Notification, clipboard, dialog, ipcMain, shell } from "electron"
+import { app, BrowserWindow, Notification, clipboard, dialog, ipcMain, nativeImage, shell } from "electron"
 import { registerMcpViewIpc } from "./mcp-app-ipc"
 import { cliInstaller } from "./cli-installer"
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron"
@@ -401,6 +401,16 @@ export function registerIpcHandlers(deps: Deps) {
     return { buffer, width: size.width, height: size.height }
   })
 
+  ipcMain.handle("image-action", async (_event, action: unknown, dataUrl: unknown, name: unknown) => {
+    if ((action !== "copy" && action !== "save") || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) return false
+    const image = nativeImage.createFromDataURL(dataUrl)
+    if (image.isEmpty()) return false
+    if (action === "copy") { clipboard.writeImage(image); return true }
+    const picked = await dialog.showSaveDialog({ title: "保存图片", defaultPath: basename(typeof name === "string" && name ? name : "图片").replace(/\.[^.]+$/, "") + ".png", filters: [{ name: "PNG 图片", extensions: ["png"] }] })
+    if (picked.canceled || !picked.filePath) return true
+    await writeFile(picked.filePath, image.toPNG())
+    return true
+  })
   // Write text to the system clipboard from the main process. Unlike the renderer's async Clipboard
   // API, this needs no transient user activation, so alpha actions (e.g. "复制对话") copy reliably.
   ipcMain.handle("write-clipboard", (_event, text: string) => {

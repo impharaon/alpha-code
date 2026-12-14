@@ -3,13 +3,25 @@ import { getLogger } from "./logging"
 
 const POLL_MS = 250
 
-/** 本次运行内只有一个不重叠的检查循环;global 表单仍须带项目位置取消。 */
-export function watchAutomationElicitations(client: EngineClient, directory: string) {
+/** 本次运行内只有一个不重叠的检查循环;仅处理本次运行和子会话拥有的表单。 */
+export function watchAutomationElicitations(client: EngineClient, directory: string, sessionID: string) {
   const controller = new AbortController()
   const inFlight = new Set<string>()
   let connector: string | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let active = check()
+
+  async function belongsToRun(candidate: string) {
+    const seen = new Set<string>()
+    while (candidate !== "global" && !seen.has(candidate)) {
+      if (candidate === sessionID) return true
+      seen.add(candidate)
+      const parent = await client.session.get({ sessionID: candidate }, { signal: controller.signal }).catch(() => undefined)
+      if (!parent?.parentID) return false
+      candidate = parent.parentID
+    }
+    return false
+  }
 
   async function check() {
     try {
@@ -19,7 +31,7 @@ export function watchAutomationElicitations(client: EngineClient, directory: str
         page.data
           .filter((form) => form.metadata?.kind === "mcp-elicitation")
           .map(async (form) => {
-            if (inFlight.has(form.id)) return
+            if (!await belongsToRun(form.sessionID) || controller.signal.aborted || inFlight.has(form.id)) return
             inFlight.add(form.id)
             try {
               await client.session.form.cancel(

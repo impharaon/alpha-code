@@ -140,7 +140,7 @@
 .ui-tabs-root.fill { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 /* #1994 design §4.7:页签列表右侧的动作位(预览页签的「⋯」);底线挂在整条头部上。 */
 .ui-tabs-h { flex: none; display: flex; align-items: stretch; min-width: 0; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
-.ui-tabs-h > .ui-tabs { flex: 1; min-width: 0; box-shadow: none; }
+.ui-tabs-h > .ui-tabs { flex: 1; min-width: 0; overflow: hidden; box-shadow: none; }
 .ui-tabs-acts { flex: none; display: flex; align-items: center; gap: 2px; padding-left: 4px; }
 .ui-tabs-acts:empty { display: none; }
 .ui-tabs-root.fill > [role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; }
@@ -148,6 +148,10 @@
 .ui-tab:hover { color: var(--a-text); }
 .ui-tab[aria-selected="true"] { color: var(--a-text); font-weight: var(--a-weight-medium); }
 .ui-tab[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; border-radius: 2px; background: var(--a-primary); }
+/* 可关的页签(右栏「预览」)在窄栏里先让位:标题省略,图标、角标与 × 不缩;常驻页签保持原宽(0.3.7 #file-preview-md)。 */
+.ui-tab.shrink { min-width: 0; flex: 0 1 auto; }
+.ui-tab > .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-tab > svg, .ui-tab > .x, .ui-tab > .ui-badge { flex: none; }
 .ui-tab .x { margin-left: 2px; color: var(--a-text-tertiary); border-radius: var(--a-radius-xs); }
 .ui-tab .x:hover { background: var(--a-overlay-hover); color: var(--a-text); }
 .ui-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: var(--a-radius-md); background: var(--a-bg-muted); }
@@ -927,3 +931,70 @@
 .ui-async-loading { padding: 4px 0; }
 .ui-check-group { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .ui-choice.is-disabled, .ui-radio-card.is-disabled { color: var(--a-text-disabled); cursor: not-allowed; }
+
+.ui-dialog.is-sm { width: 400px; }
+
+.ui-entity .title-row { display: flex; align-items: center; gap: 10px; }
+
+/* StartupScreen(0.3.7 样张 #startup-screen / #startup-failed):启动与引擎连接门共用的一屏。
+ * 底色与顶栏拖拽区同 AppShell,就绪后工作台原地出现;呼吸环是一圈发丝线,不发光、不报进度,减少动态时静止。 */
+.ui-startup { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--a-space-4); background: var(--a-bg-chrome); color: var(--a-text); -webkit-app-region: drag; }
+.ui-startup > .tb { position: absolute; top: 0; left: 0; right: 0; height: var(--a-topbar-h); }
+.ui-startup .mark { position: relative; width: 44px; height: 44px; flex: none; }
+.ui-startup .mark::before { content: ""; position: absolute; inset: -8px; border-radius: var(--a-radius-2xl); box-shadow: inset 0 0 0 1px var(--a-border); animation: ui-breathe 2.4s var(--a-ease) infinite; }
+.ui-startup .mark img { position: relative; display: block; width: 44px; height: 44px; border-radius: var(--a-radius-lg); box-shadow: var(--a-shadow-sm); }
+.ui-startup .lbl { margin-top: var(--a-space-1); font-size: var(--a-text-base); color: var(--a-text-secondary); letter-spacing: 0.01em; }
+.ui-startup .lbl.err { margin-top: -10px; font-family: var(--a-font-mono); font-size: var(--a-text-xs); }
+.ui-startup .title { font-size: var(--a-text-md); font-weight: var(--a-weight-semibold); color: var(--a-text); }
+.ui-startup .acts { display: flex; gap: var(--a-space-2); margin-top: var(--a-space-1); -webkit-app-region: no-drag; }
+.ui-startup.is-failed .mark::before { animation: none; box-shadow: inset 0 0 0 1px var(--a-border-faint); }
+.ui-startup.is-failed .mark img { filter: grayscale(1); opacity: 0.7; }
+@keyframes ui-breathe { 0%, 100% { transform: scale(1); opacity: 0.9; } 50% { transform: scale(1.06); opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .ui-startup .mark::before { animation: none; } }
+
+/* CodeBlock · 文件视图变体 CodeView(0.3.7 #file-preview-code):铺满、行号等宽不可选并以发丝线隔开、横滚时行号停在左侧、
+ * 右上角悬浮复制、横纵双向滚动、长行不折。行高 20px 与 CodeView 开窗用的数一致。 */
+.ui-code-file { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; background: var(--a-code-bg); }
+.ui-code-file .code-scroll { flex: 1; min-height: 0; display: flex; align-items: flex-start; overflow: auto; }
+.ui-code-file .code-scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.ui-code-file .code-scroll::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 5px; background: var(--a-border-strong); background-clip: padding-box; }
+.ui-code-file .code-scroll::-webkit-scrollbar-corner { background: transparent; }
+.ui-code.view { flex: 0 0 auto; min-width: 100%; min-height: 100%; display: flex; overflow: visible; border: 0; border-radius: 0; background: var(--a-code-bg); font-size: var(--a-text-xs); line-height: 20px; }
+.ui-code.view .gutter { position: sticky; left: 0; flex: none; padding-bottom: 24px; border-right: 1px solid var(--a-border-faint); background: var(--a-code-bg); color: var(--a-text-tertiary); text-align: right; user-select: none; font-variant-numeric: tabular-nums; }
+.ui-code.view .gutter span { display: block; height: 20px; padding: 0 10px 0 14px; }
+.ui-code.view .src { flex: 1 0 auto; margin: 0; padding-bottom: 24px; overflow: visible; font: inherit; tab-size: 4; }
+.ui-code.view .src span.l { display: block; height: 20px; padding: 0 56px 0 14px; white-space: pre; color: var(--a-text); }
+.ui-code-file .pv-float { position: absolute; top: 8px; right: 18px; display: flex; gap: 2px; padding: 2px; border-radius: var(--a-radius-md); background: color-mix(in srgb, var(--a-surface) 86%, transparent); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-border-faint); backdrop-filter: blur(8px); }
+
+/* Prose(0.3.7 #file-preview-md):文档的阅读排版 —— 标题层级、行距、GFM 表格、提示块、代码块、图片与图注。 */
+.ui-prose { max-width: 720px; margin: 0 auto; padding: 28px 32px 56px; font-size: var(--a-text-md); line-height: 1.75; color: var(--a-text); overflow-wrap: break-word; }
+.ui-prose > :first-child { margin-top: 0; }
+.ui-prose h1 { margin: 0 0 6px; font-size: 22px; font-weight: var(--a-weight-semibold); line-height: 1.35; letter-spacing: -0.01em; }
+.ui-prose h2 { margin: 28px 0 10px; padding-bottom: 6px; font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); line-height: 1.4; box-shadow: inset 0 -1px 0 var(--a-border-faint); }
+.ui-prose h3 { margin: 20px 0 6px; font-size: var(--a-text-md); font-weight: var(--a-weight-semibold); }
+.ui-prose h4, .ui-prose h5, .ui-prose h6 { margin: 16px 0 4px; font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); color: var(--a-text-secondary); }
+.ui-prose p { margin: 0 0 12px; }
+.ui-prose ul, .ui-prose ol { margin: 0 0 12px; padding-left: 22px; }
+.ui-prose li + li { margin-top: 4px; }
+.ui-prose li > p { margin: 0; }
+.ui-prose a { color: var(--a-accent); text-decoration: underline; text-underline-offset: 2px; }
+.ui-prose code { padding: 1px 5px; border-radius: var(--a-radius-xs); background: var(--a-bg-muted); font-family: var(--a-font-mono); font-size: 0.88em; }
+.ui-prose .ui-code code { padding: 0; border-radius: 0; background: none; font-size: inherit; }
+.ui-prose blockquote { margin: 4px 0 16px; padding: 2px 0 2px 14px; box-shadow: inset 2px 0 0 var(--a-border-strong); color: var(--a-text-secondary); }
+.ui-prose hr { margin: 24px 0; border: 0; border-top: 1px solid var(--a-border-faint); }
+.ui-prose .tbl { margin: 4px 0 16px; overflow-x: auto; border: 1px solid var(--a-border); border-radius: var(--a-radius-md); }
+.ui-prose table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: var(--a-text-sm); font-variant-numeric: tabular-nums; }
+.ui-prose th, .ui-prose td { padding: 7px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--a-border-faint); }
+.ui-prose th.ac, .ui-prose td.ac { text-align: center; }
+.ui-prose th.ar, .ui-prose td.ar { text-align: right; }
+.ui-prose tr:last-child td { border-bottom: 0; }
+.ui-prose th { background: var(--a-bg-subtle); font-size: var(--a-text-xs); font-weight: var(--a-weight-medium); color: var(--a-text-tertiary); white-space: nowrap; }
+.ui-prose .ui-callout { margin: 4px 0 16px; font-size: var(--a-text-sm); }
+.ui-prose .ui-callout p:last-child { margin-bottom: 0; }
+.ui-prose .ui-code { margin: 4px 0 16px; }
+.ui-prose .ui-code pre { padding: 10px 0; overflow-x: auto; }
+.ui-prose figure { margin: 4px 0 18px; }
+.ui-prose figure .img { overflow: hidden; border-radius: var(--a-radius-md); box-shadow: inset 0 0 0 1px var(--a-border); background: var(--a-paper-bg); }
+.ui-prose figure img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.ui-prose figcaption { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.ui-prose .img-off { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: var(--a-radius-sm); background: var(--a-bg-muted); color: var(--a-text-tertiary); font-size: var(--a-text-xs); }

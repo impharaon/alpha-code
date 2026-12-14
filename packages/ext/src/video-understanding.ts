@@ -12,7 +12,6 @@ import type { Info as ToolInfo, ToolEditor, ToolContext } from "@opencode/plugin
 import type { Tool } from "../../schema/src/tool"
 import { Error } from "@opencode/plugin/promise/tool"
 import { VIDEO_PROGRESS_KEY } from "../../schema/src/codepuppy-video-progress"
-import { unattendedDenialCopy } from "../../schema/src/codepuppy-unattended"
 import { videoUnderstandingResultSchema } from "@codepuppy/contracts-consumer"
 import { preparedVideo, inputs, videoToolDefinitions } from "../../ui-mac/resources/video-mcp/contracts"
 import type { VideoCall, VideoCloudRequest, VideoBridgeReply } from "../../ui-mac/src/shared/video-understanding"
@@ -46,16 +45,6 @@ export function createCloudVideoTool(deps: {
     required: [...videoUnderstandingResultSchema.required, "jobIds", "cached"],
   } as Tool.Info["output"]
   const next: Execute = async (raw, context) => {
-    if (
-      ["readonly", "standard"].includes(
-        (await deps.bridge.unattended.unattendedProfile(
-          context.sessionID,
-          context.agent,
-          async () => context.agent,
-        )) ?? "none",
-      )
-    )
-      throw new Error({ message: unattendedDenialCopy("refused", CLOUD_VIDEO_TOOL) })
     const prepareLocally = execute
     if (!deps.bridge.available || !prepareLocally) throw new Error({ message: contextText(VIDEO_UNDERSTANDING_UNAVAILABLE_ID) })
     const input = inputs.understand.parse(raw)

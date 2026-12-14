@@ -290,3 +290,10 @@ function platformAvailability(
   if (!model?.enabled || model.status === "deprecated") return { kind: "unavailable", reason: t("codepuppy.model.unavailable") }
   return { kind: "available" }
 }
+
+/** Subscription and free allowance admission are metered by the platform. */
+export function accountSummaryUsable(result: unknown): boolean {
+  if (!result || typeof result !== "object" || "error" in result) return false
+  const summary = result as { plan?: { status?: string }; balanceFen?: number }
+  return summary.plan?.status === "active" || (summary.balanceFen ?? 0) >= 0
+}

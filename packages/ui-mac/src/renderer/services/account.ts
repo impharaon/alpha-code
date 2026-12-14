@@ -7,12 +7,14 @@ export type { AccountResult, AccountSummary, AccountTransaction, AccountWindow, 
 export type { DailyUsageDay, SpendSource } from "../../shared/domain-services"
 
 export type AccountService = {
+  onRefresh(listener: () => void): () => void
   summary(): Promise<AccountResult<AccountSummary>>
   transactions(limit?: number): Promise<AccountResult<{ transactions: AccountTransaction[] }>>
   dailyUsage(days: 7): Promise<AccountResult<{ days: DailyUsageDay[] }>>
 }
 
 export const accountService: AccountService = {
+  onRefresh: (listener) => window.api.account.onRefresh?.(listener),
   summary: () => window.api.account.summary(),
   transactions: (limit) => window.api.account.transactions(limit),
   dailyUsage: (days) => window.api.account.dailyUsage(days),

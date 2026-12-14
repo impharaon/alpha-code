@@ -838,6 +838,7 @@ export type ElectronAPI = {
   /** win32 专用:弹原生应用菜单(frameless 无菜单栏的可见入口;非 win32 无 handler,调用即拒绝)。REQ-076。 */
   popupAppMenu: () => Promise<void>
   readClipboardImage: () => Promise<{ buffer: ArrayBuffer; width: number; height: number } | null>
+  imageAction: (action: "copy" | "save", dataUrl: string, name: string) => Promise<boolean>
   writeClipboard: (text: string) => Promise<boolean>
   pluginSessionViewed: (sessionId: string | undefined) => Promise<void>
   pluginSessionLeave: (input: Omit<Extract<import("../main/codepuppy-sidecar-messages").PackageSessionMessage, { action: "leave" }>, "id" | "type">) => Promise<void>
@@ -970,7 +971,7 @@ export type ElectronAPI = {
     setNativeSourceState: (intent: import("../shared/native-source-view").NativeSourceActionV1) => Promise<import("../shared/native-source-view").NativeSourceActionResultV1>
     installPackage: (packageId: string) => Promise<PackageActionResultV1>
     setPackageState: (intent: { packageId: string; state: "enabled" | "disabled" }) => Promise<PackageActionResultV1>
-    packageAuthorization: (packageId: string) => Promise<PackageAuthorizationResultV1>
+    packageAuthorization: (packageId: string, scopeKey?: string) => Promise<PackageAuthorizationResultV1>
     savePackageSecrets: (intent: import("../shared/package-admission").PackageSettingsIntentV1) => Promise<PackageActionResultV1>
     /** REQ-032:远程 catalog(main 拉取+ed25519 验签+ETag 缓存;source 指示回退层级,renderer 内置兜底)。
      *  REQ-098 #302:通道 = main 冻结环境快照(renderer 无输入权);via = 传输面,channel = 内容通道
@@ -1270,6 +1271,7 @@ export type ElectronAPI = {
   // alpha account (balance / membership / usage) read from the alpha-platform (B) account-server
   // using the main-held JWT. The renderer gets only the resolved summary, never the token.
   account: {
+    onRefresh: (cb: () => void) => () => void
     summary: () => Promise<AccountResult<AccountSummary>>
     transactions: (limit?: number) => Promise<AccountResult<{ transactions: AccountTransaction[] }>>
     /** design §4.6:近 7 日 token 与钱包花费(分),main 用 summary.usageSeries 与钱包域账本按日聚合。 */

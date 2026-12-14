@@ -38,7 +38,7 @@ export const fetchAccountSummary = (): Promise<AccountResult<AccountSummary>> =>
 
 export const fetchTransactions = (limit?: number): Promise<AccountResult<{ transactions: AccountTransaction[] }>> =>
   authedGet(
-    limit ? `${CODEPUPPY_PATHS.transactions}?limit=${limit}` : CODEPUPPY_PATHS.transactions,
+    `${CODEPUPPY_PATHS.transactions}?view=statement${limit ? `&limit=${limit}` : ""}`,
     "account.read",
     (text) => ({
       // #640: the page is append-only ledger facts (platform#101 hard cut). Carried through

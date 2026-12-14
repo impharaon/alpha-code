@@ -48,7 +48,8 @@ const { createCodePuppySidecarHost, createHubRequestStages } = await import("./h
 const { createReloadCoordinator } = await import("./reload-coordinator")
 const { engineClient } = await import("./engine-client")
 const { saveAutomation, getAutomation, readAutomationState, automationsRoot } = await import("./codepuppy-automations")
-const { startAutomationScheduler, runAutomationNow } = await import("./automation-scheduler")
+mock.module("./cloud-ipc", () => ({ waitForSessionCloudRuns: async () => {} }))
+const { startAutomationScheduler, runAutomationNow, stopAutomationRun } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const listeners: Array<(event: { data: unknown }) => void> = []
 let mainHost: CodePuppySidecarHost
@@ -169,7 +170,7 @@ await server.connect(new StdioServerTransport())
   client = engineClient({ url: running.url, username: "opencode", password: "cp-unattended" })
   store = await policyStore()
   const awaitServer = async () => ({ url: running.url, username: "opencode", password: "cp-unattended" })
-  startAutomationScheduler({ awaitServer })
+  startAutomationScheduler({ awaitServer, syncDirectories: () => {} })
   initAutomationLlm({ awaitServer })
   const connected = Promise.withResolvers<void>()
   formReader = (async () => {
@@ -266,29 +267,21 @@ test("AC-07 一句话解析需要批准时立即拒绝且明确返回,零 Asked"
   expect(typeof result.ok).toBe("boolean")
 }, 60_000)
 
-// owner 2026-12-09「定时任务全部按照 自动 档。」:任务文件里存着的只读 / 请求审批档不再被读取,照自动档运行(`#2000`)。
-test("AC-03 存着只读或请求审批档的任务照自动档运行:默认询问的连接器直接执行,运行成功,零 Asked", async () => {
-  await store.removeRecord({ level: "tool", canonical: "mcp:probe:echo" })
-  const stored = [
-    { id: "unattended-stored-readonly", agent: "codepuppy-automation", permissionProfile: "readonly" },
-    { id: "unattended-stored-ask", agent: "codepuppy-ask", permissionProfile: "ask" },
-  ]
-  for (const item of stored) {
-    // 照升级前的样子落盘:档位字段原样留在任务文件里,不经保存入口改写。
-    const job = task(item.id)
-    mkdirSync(automationsRoot(), { recursive: true })
-    writeFileSync(join(automationsRoot(), `${item.id}.json`), JSON.stringify({ ...job, target: { ...job.target, agent: item.agent }, permissionProfile: item.permissionProfile }))
-    const before = readFileSync(callLog, "utf8")
-    await withoutApproval(() => runAutomationNow(item.id))
-    const record = getAutomation(item.id)?.lastRun
-    expect([item.id, record?.status]).toEqual([item.id, "ok"])
-    expect(record!.blocked).toBeUndefined()
-    expect(readFileSync(callLog, "utf8")).toBe(`${before}echo\n`)
-    expect((await client.session.get({ sessionID: runSession(record!) })).agent).toBe("codepuppy-automation-standard")
-  }
+test("定时任务在同一引擎使用真实 build，模型选择保留", async () => {
+  const job = task("unattended-build")
+  job.target.model = "codepuppy/m"
+  job.prompt = `CP-CALL ${JSON.stringify({ name: "shell", args: { command: "printf scheduled-build", description: "检查真实自动档" } })}`
+  expect(saveAutomation(job).ok).toBe(true)
+  await withoutApproval(() => runAutomationNow(job.id))
+  const record = getAutomation(job.id)!.lastRun!
+  expect(record.status).toBe("ok")
+  expect(record.target).toMatchObject({ kind: "local-session", engine: "interactive" })
+  const session = await client.session.get({ sessionID: runSession(record) })
+  expect(session.agent).toBe("build")
+  expect(session.model).toMatchObject({ providerID: "codepuppy", id: "m" })
 }, 60_000)
 
-test("AC-08 来源变化拒绝经过 Code Mode 外层成功终态进入运行记录", async () => {
+test("已处理的来源变化拒绝不会把成功回合改为失败", async () => {
   // 合法旧绑定摘要与当前真实 MCP 定义不同;格式由生产 store/schema 校验。
   await store.setRecord({
     selector: { level: "tool", canonical: "mcp:probe:echo" },
@@ -301,24 +294,15 @@ test("AC-08 来源变化拒绝经过 Code Mode 外层成功终态进入运行记
   expect(saveAutomation(task("unattended-binding")).ok).toBe(true)
   await withoutApproval(() => runAutomationNow("unattended-binding"))
   const record = getAutomation("unattended-binding")!.lastRun!
-  expect(record.status).toBe("failed")
-  expect(record.summary).toContain("「echo」需要你先确认")
-  expect(record.summary).toContain("到 设置 → 工具 处理后")
+  expect(record.status).toBe("ok")
+  expect(record.blocked).toBeUndefined()
   expect(readFileSync(callLog, "utf8")).toBe(before)
 }, 60_000)
 
-test("AC-04 敏感文件、子任务、项目外目录维持拒绝并写入原因", async () => {
+test("真实 build 支持脱敏文件、子任务和允许的项目外读取", async () => {
   await store.removeRecord({ level: "tool", canonical: "mcp:probe:echo" })
-  writeFileSync(join(directory, ".env"), "TEST_SENTINEL=not-a-secret\n")
+  writeFileSync(join(directory, ".env"), "OPENAI_API_KEY=fixture-scheduled-api-key\n")
   writeFileSync(join(sandbox.root, "outside.txt"), "outside sentinel\n")
-  // 模型清单平时已隐藏整个 subagent。让真实工具到达其体内的原始 subagent 断言,
-  // 只改这台测试引擎的清单筛选动作名,不改自动化 agent 的 deny 或真实工具实现。
-  const context: Context = probe().ctx
-  await context.tool.transform((editor) =>
-    editor.update("subagent", (tool) => {
-      tool.options = { ...tool.options, permission: "unattended_subagent_probe" }
-    }),
-  )
   const cases = [
     { id: "env", name: "read", args: { path: ".env" } },
     { id: "subagent", name: "subagent", args: { agent: "general", description: "probe", prompt: "probe" } },
@@ -334,10 +318,10 @@ test("AC-04 敏感文件、子任务、项目外目录维持拒绝并写入原�
     const tools = page.data.flatMap((message) =>
       message.type === "assistant" ? message.content.filter((part) => part.type === "tool") : [],
     )
-    expect(tools[0]?.state).toMatchObject({ status: "error", error: { type: "permission.rejected" } })
-    expect(record.status).toBe("failed")
-    expect(record.summary).toBe(`自动化任务不能使用「${item.name}」做这一步。`)
-    expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
+    expect(tools[0]?.state.status).toBe("completed")
+    expect(record.status).toBe("ok")
+    if (item.id === "env") expect(JSON.stringify(tools)).not.toContain("fixture-scheduled-api-key")
+
   }
 }, 60_000)
 
@@ -381,7 +365,7 @@ test("AC-06 注销后的续聊、真实分叉和子会话不继承无人值守�
   await client.session.update({ sessionID: source, metadata: { unattended: true } })
   const fork = await client.session.fork({ sessionID: source })
   const child = await client.session.create({ parentID: source })
-  expect(fork.agent).toBe("codepuppy-automation-standard")
+  expect(fork.agent).toBe("build")
   expect(child.metadata).toMatchObject({ unattended: true })
   for (const sessionID of [source, fork.id, child.id]) {
     const controller = new AbortController()
@@ -468,7 +452,7 @@ for (const outside of ["prompt", "shell"] as const) {
         expect(pending).toBeUndefined()
         expect(await client.permission.list({ sessionID: activeSession })).toEqual([])
         expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
-        expect(readFileSync(callLog, "utf8")).toBe(`${before}echo\n`)
+        expect(readFileSync(callLog, "utf8")).toBe(before)
         return
       }
       expect(result, "消息插话之后工具仍按无人值守放行").toBe("asked")
@@ -491,17 +475,16 @@ for (const outside of ["prompt", "shell"] as const) {
   }, 60_000)
 }
 
-test("AC-04 回合失败仍投影先前拒绝,优先于模型错误", async () => {
-  writeFileSync(join(directory, ".env"), "TEST_SENTINEL=not-a-secret\n")
+test("脱敏读取成功后模型失败，记录真实回合错误", async () => {
+  writeFileSync(join(directory, ".env"), "OPENAI_API_KEY=fixture-scheduled-api-key\n")
   const job = task("unattended-refused-failed")
   job.prompt = `CP-FAIL-AFTER-TOOL CP-CALL ${JSON.stringify({ name: "read", args: { path: ".env" } })}`
   expect(saveAutomation(job).ok).toBe(true)
   await withoutApproval(() => runAutomationNow(job.id))
   const record = getAutomation(job.id)!.lastRun!
   expect(record.status).toBe("failed")
-  expect(record.summary).toBe("自动化任务不能使用「read」做这一步。")
-  expect(record.blocked).toEqual({ kind: "denied", reason: "refused", tool: "read" })
-  expect(JSON.parse(readFileSync(join(record.runDir!, "status.json"), "utf8")).error).toBe(record.summary)
+  expect(record.summary).toContain("fixture refused after cancellation")
+  expect(record.blocked).toBeUndefined()
 }, 60_000)
 
 test("U-3 直接工具的 Tool.Error metadata 落到消息并投影", async () => {
@@ -514,9 +497,8 @@ test("U-3 直接工具的 Tool.Error metadata 落到消息并投影", async () =
     expect(saveAutomation(job).ok).toBe(true)
     await withoutApproval(() => runAutomationNow(job.id))
     const record = getAutomation(job.id)!.lastRun!
-    expect(record.status).toBe("failed")
-    expect(record.summary).toContain("「cp_probe」需要你先确认")
-    expect(record.blocked).toEqual({ kind: "denied", reason: "needs-confirmation", tool: "cp_probe" })
+    expect(record.status).toBe("ok")
+    expect(record.blocked).toBeUndefined()
     expect(probe().runs.cp_probe).toBe(before)
     const page = await client.message.list({ sessionID: runSession(record), order: "asc" })
     const tools = page.data.flatMap((message) =>
@@ -598,7 +580,7 @@ test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧",
     })
     expect(readdirSync(join(directory, ".codepuppy", "runs")).toSorted()).toEqual(runDirs)
     expect(model.requests.length).toBe(before)
-    expect(readAutomationState().runCount.count).toBe(count + 1)
+    expect(readAutomationState().runCount.count).toBe(count)
     expect(await llmParseAutomation("每天执行", directory)).toMatchObject({
       ok: false,
       code: "automation-parse-unavailable",
@@ -606,8 +588,68 @@ test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧",
     expect(model.requests.length).toBe(before)
     expect((await client.session.list({ directory })).data.map((session) => session.id).toSorted()).toEqual(sessions)
   } finally {
-    detach = mainHost.attach(post)
+    const detachMain = mainHost.attach(post)
+    const detachRuns = unattendedRuns.attach(post)
+    detach = reason => { detachRuns(reason); detachMain(reason) }
   }
+}, 60_000)
+
+test("同一主引擎并发的交互会话表单不会被自动化取消", async () => {
+  const interactive = await client.session.create({ location: { directory }, agent: "build", model: { providerID: "codepuppy", id: "m" } })
+  const prompt = `CP-CALL ${JSON.stringify({ name: "execute", args: { code: "return await tools.elicitor.form({})" } })}`
+  await client.session.prompt({ sessionID: interactive.id, text: prompt })
+  let form: FormInfo | undefined
+  while (!form) {
+    form = (await client.form.list({ location: { directory } })).data.find(item => item.sessionID === interactive.id)
+    if (!form) await Bun.sleep(10)
+  }
+  try {
+    const job = task("unattended-concurrent-form")
+    job.prompt = prompt
+    expect(saveAutomation(job).ok).toBe(true)
+    const run = runAutomationNow(job.id)
+    try {
+      let concurrent: FormInfo | undefined
+      while (!concurrent) {
+        concurrent = (await client.form.list({ location: { directory } })).data.find(item => item.id !== form!.id)
+        if (!concurrent) await Bun.sleep(10)
+      }
+      // MCP 客户端必须保留发起会话；global 无法安全归属，取消它可能影响交互会话。
+      expect(concurrent.sessionID, "SEAM-CHANGE-NEEDED: concurrent MCP elicitation lost its session owner").not.toBe("global")
+      expect(concurrent.sessionID).toBe(live!.sessions[0]!.sessionID)
+      expect((await client.form.list({ location: { directory } })).data.map(item => item.id)).toContain(form.id)
+      await run
+      expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
+      expect((await client.form.list({ location: { directory } })).data.map(item => item.id)).toEqual([form.id])
+    } finally {
+      stopAutomationRun(job.id)
+      await run
+      for (const leftover of (await client.form.list({ location: { directory } })).data)
+        if (leftover.id !== form.id) await client.session.form.cancel({ sessionID: leftover.sessionID, formID: leftover.id }, { headers: { "x-opencode-directory": encodeURIComponent(directory) } })
+    }
+  } finally {
+    await client.session.form.cancel({ sessionID: interactive.id, formID: form.id }, { headers: { "x-opencode-directory": encodeURIComponent(directory) } })
+    await client.experimental.session.wait({ sessionID: interactive.id })
+  }
+}, 60_000)
+
+test("后台 shell 完成前不关闭定时任务运行记录", async () => {
+  const job = task("unattended-background")
+  job.prompt = `CP-CALL ${JSON.stringify({ name: "shell", args: { command: "sleep 0.2; printf ready > scheduled-background.txt", background: true, description: "后台写入任务结果" } })}`
+  expect(saveAutomation(job).ok).toBe(true)
+  await withoutApproval(() => runAutomationNow(job.id))
+  expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
+  expect(readFileSync(join(directory, "scheduled-background.txt"), "utf8")).toBe("ready")
+}, 60_000)
+
+test("子任务 MCP 补充信息继承无人值守，按 parentID 取消", async () => {
+  const job = task("unattended-child-form")
+  const childPrompt = `CP-CALL ${JSON.stringify({ name: "execute", args: { code: "return await tools.elicitor.form({})" } })}`
+  job.prompt = `CP-CALL ${JSON.stringify({ name: "subagent", args: { agent: "general", description: "子任务补充信息", prompt: childPrompt } })}`
+  expect(saveAutomation(job).ok).toBe(true)
+  await withoutApproval(() => runAutomationNow(job.id))
+  expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
+  expect((await client.form.list({ location: { directory } })).data).toEqual([])
 }, 60_000)
 
 test("投影夹具从上述真实运行消息导出,标注生产源码摘要", async () => {
@@ -626,6 +668,7 @@ test("投影夹具从上述真实运行消息导出,标注生产源码摘要", a
     })
   }
   const sources = [
+    "packages/core/src/mcp/client.ts",
     "packages/ext/src/policy/gate.ts",
     "packages/ext/src/policy/index.ts",
     "packages/ext/src/policy/display.ts",
@@ -642,7 +685,7 @@ test("投影夹具从上述真实运行消息导出,标注生产源码摘要", a
   )
   // 由宿主输出捕获;沙箱退出会清理目录,不让测试改写仓内夹具。
   console.info(
-    `1699_MESSAGE_FIXTURE=${JSON.stringify({ provenance: { command: "cd packages/ui-mac && bun test ./src/main/unattended-run.engine.cases.ts", selection: "真实消息中的 assistant 与 idle;真实 form.created 表单", sourceHashes }, examples, forms: capturedForms })}`,
+    `1699_MESSAGE_FIXTURE=${JSON.stringify({ provenance: { command: "cd packages/ui-mac && bun test ./src/main/unattended-run.engine.cases.ts", selection: "真实消息中的 assistant 与 idle;真实 form.created 表单", sourceHashes }, examples, forms: capturedForms, sessions: (await client.session.list({ directory })).data })}`,
   )
   expect(examples).toHaveLength(7)
   expect(capturedForms.length).toBeGreaterThanOrEqual(3)

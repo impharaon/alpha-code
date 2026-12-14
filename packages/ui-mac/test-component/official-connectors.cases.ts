@@ -1067,6 +1067,11 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
   mock.module("../src/main/remote-catalog", () => ({
     downloadRemoteAsset: async () => ({ ok: false, reason: "unexpected asset" }),
     readCachedCatalog: () => null,
+    readLocalCatalog: async () => {
+      const { evaluateCatalogPackagesForHost } = await import("../src/main/package-installability")
+      const local = catalogWithPackages(current.envelope)
+      return { entries: [], channel: "cache", version: local.version, packages: (await evaluateCatalogPackagesForHost(local)).views }
+    },
     registerPackageCatalogReadIpcHandlers: () => {},
     refreshRemoteCatalog: async () => ({
       source: "remote",

@@ -326,7 +326,7 @@ export function AppShell(props: AppShellProps) {
         pages={{
           chat: () => props.chat(),
           extensions: () => <ExtensionsPage server={props.server} directories={() => directoriesOf(props.projects)} />,
-          automations: () => <AutomationsPage />,
+          automations: () => <AutomationsPage projectDir={props.directory()} />,
           settings: () => (
             <SettingsPage section={settingsSectionNow()} directory={props.directory()} theme={{ colorScheme: theme.colorScheme, setColorScheme: theme.setColorScheme }} />
           ),

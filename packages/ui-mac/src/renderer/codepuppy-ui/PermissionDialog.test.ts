@@ -1130,6 +1130,18 @@ test("external directory card shows the real target and waits for the human gran
 // registered the grant for a submitter that production never ran. Through the production surface (PermissionWatcher over the
 // server sync's receipt ledger, engine port faked): the click grants the folder in main before the engine hears the reply.
 describe("folder-write card through PermissionWatcher (production wiring)", () => {
+  async function waitFor(assertion: () => void) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      await flush()
+      try {
+        assertion()
+        return
+      } catch (error) {
+        if (attempt === 99) throw error
+      }
+    }
+  }
+
   const origin = "http://127.0.0.1:47003"
   const engineRequest: PermissionV1Request = {
     id: "per_fence_w", sessionID: "ses_fence_w", permission: "external_directory", patterns: ["/outside/*"], always: ["/outside/*"],
@@ -1160,23 +1172,24 @@ describe("folder-write card through PermissionWatcher (production wiring)", () =
     watch(order)
     await flush(); await flush()
     expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside")
-    decision("allow_once").click(); await flush(); await flush()
-    expect(order).toEqual(["fence:once", "engine:once"])
+    decision("allow_once").click()
+    await waitFor(() => expect(order).toEqual(["fence:once", "engine:once"]))
   })
 
   test("「始终允许」 saves the folder rule, grants the fence write always, then the engine hears once", async () => {
     const order: string[] = []
     watch(order)
     await flush(); await flush()
-    decision("allow_always").click(); await flush(); await flush(); await flush()
-    expect(order).toEqual(["save", "fence:always", "engine:once"])
+    decision("allow_always").click()
+    await waitFor(() => expect(order).toEqual(["save", "fence:always", "engine:once"]))
   })
 
   test("「拒绝」 never grants the fence write", async () => {
     const order: string[] = []
     watch(order)
     await flush(); await flush()
-    decision("deny").click(); await flush(); await flush()
+    decision("deny").click()
+    await waitFor(() => expect(order).toContain("engine:reject"))
     expect(order).toEqual(["engine:reject"])
   })
 })

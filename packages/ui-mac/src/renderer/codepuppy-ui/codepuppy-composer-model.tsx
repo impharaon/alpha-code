@@ -13,6 +13,7 @@ import {
 import { ENGINE_FETCH_TIMEOUT_MS, nextEngineRetryDelay } from "./model-picker-logic"
 import type { ModelContract } from "./model-contract"
 import {
+  accountSummaryUsable,
   buildModelPickerRows,
   pricingStatusText,
   type AccountState,
@@ -381,7 +382,7 @@ export function ModelPickPop(props: {
     if (summaryValue.status === "failed" || !summaryValue.data) return "failed"
     const current = summaryValue.data
     if (current.plan.status === "active") return "member"
-    return current.balanceFen > 0 ? "balance" : "empty"
+    return accountSummaryUsable(current) ? "balance" : "empty"
   })
   const readyKeyStatus = () => {
     const current = keyStatus()

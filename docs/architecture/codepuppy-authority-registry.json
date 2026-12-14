@@ -99,7 +99,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/automation-elicitation.test.ts",
-          "name": "最不利轮询相位仍在虚拟 250 ms 取消表单,global 请求带项目位置"
+          "name": "最不利轮询相位仍在虚拟 250 ms 取消表单,有归属的请求带项目位置"
         }
       ]
     },
@@ -1964,7 +1964,7 @@
         },
         {
           "file": "packages/ext/src/hub-tools.test.ts",
-          "name": "A3 failed transactions return main's code; automation is still denied"
+          "name": "A3 failed transactions return main's code"
         },
         {
           "file": "packages/ui-mac/src/main/install-from-source.test.ts",
@@ -2867,7 +2867,7 @@
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
-          "name": "stdio cross-session elicitation only diagnoses ambiguous ownership and retains native forms"
+          "name": "stdio cross-session elicitation retains exact owners and native forms on one process"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",

@@ -11,7 +11,7 @@
 // identity) and its executor makes no engine permission call, so the outcome is the extension's decision.
 import { expect } from "bun:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
-import { AUTOMATION_PROFILES, type UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
+import { type UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
 import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
@@ -32,12 +32,12 @@ const call = (profile: UnattendedProfile | undefined, agentRules: Rule[], row: R
     const plugins = yield* Plugin.Service
     const state = createUnattendedState()
     publishPolicyAccount(`session-row-${crypto.randomUUID()}`)
-    const agent = Object.entries(AUTOMATION_PROFILES).find(([, selected]) => selected === profile)?.[0] ?? "build"
+    const agent = "build"
     const counts = { writes: 0 }
     yield* plugins.activate([
       promisePlugin("session-row-config", async (ctx: Context) => {
         await ctx.agent.transform((editor) => {
-          for (const name of [...Object.keys(AUTOMATION_PROFILES), "build"]) editor.update(name, (draft) => draft.permissions.push(...agentRules))
+          for (const name of ["build"]) editor.update(name, (draft) => draft.permissions.push(...agentRules))
         })
         await ctx.mcp.transform((editor) => editor.set("unattended", { type: "remote", url: "http://127.0.0.1:1/mcp" }))
       }),
@@ -123,7 +123,7 @@ const select = (agentRules: Rule[], row: Rule[]) =>
     yield* plugins.activate([
       promisePlugin("session-row-config", async (ctx: Context) => {
         await ctx.agent.transform((editor) => {
-          for (const name of [...Object.keys(AUTOMATION_PROFILES), "build"]) editor.update(name, (draft) => draft.permissions.push(...agentRules))
+          for (const name of ["build"]) editor.update(name, (draft) => draft.permissions.push(...agentRules))
         })
       }),
       promisePlugin("session-row-policy", async (ctx: Context) => {

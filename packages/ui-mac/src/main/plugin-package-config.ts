@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs"
 import { suggestPluginVersion } from "./plugin-sources"
 import { pluginOptionValue, storedPluginOption, readInstalledPluginSettings } from "../shared/installed-plugin-settings"
-import type { TreeNode } from "@codepuppy/kernel"
+import { entrySecretNeeds, optionSecretNeed, type TreeNode } from "@codepuppy/kernel"
 import type { PackageAuthorizationItemV1 } from "../shared/package-admission"
 import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages } from "./packages-store/queries"
@@ -28,8 +28,12 @@ export function pluginOptionAuthorization(root: string, graph: PackageGraphV1): 
   return Object.entries(installed.description.options ?? {}).map(([key, option]) => {
     const value = pluginOptionValue(option, storedPluginOption(settings, key))
     const configured = typeof value === "object" ? !!settings.secretRefs[value.secret] && existsSync(settings.secretRefs[value.secret]!.slice(6, -1)) : value !== undefined
-    return { kind: "option", componentId: graph.root.componentId!, prerequisiteId: graph.packageId + "#option:" + key, serviceName: graph.root.name, label: option.title,
-      key, type: option.type, description: option.description, required: option.required, sensitive: option.sensitive, configured,
+    const need = option.sensitive ? optionSecretNeed(installed.description, key) : undefined
+    const consumers = need ? installed.description.entries.filter(entry => entrySecretNeeds(installed.description, entry).some(item => item.id === need.id)) : []
+    const consumer = consumers.length === 1 ? graph.declarations?.find(item => item.hostName === installed.hostNames[consumers[0]!.id]) : undefined
+    return { kind: "option", componentId: consumer?.componentId ?? graph.root.componentId!, prerequisiteId: need?.id ?? graph.packageId + "#option:" + key, serviceName: consumer?.hostName ?? graph.root.name, label: need && need.label !== key ? need.label : option.title,
+      key, type: option.type, description: need?.description ?? option.description, required: need?.optional === true ? false : option.required, sensitive: option.sensitive, configured,
+      ...(need?.helpUrl ? { helpUrl: need.helpUrl } : {}),
       ...(!option.sensitive && value !== undefined && typeof value !== "object" ? { value } : {}),
     }
   })

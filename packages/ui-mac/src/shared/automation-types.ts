@@ -3,10 +3,8 @@
 // .codepuppy/runs/auto-<id>-<ts>/(ADR-019 schema)。跨 bundle 共享类型与默认值,载体消费 schema 权威。
 
 import {
-  AUTOMATION_PROFILES,
   elicitationCopy,
   unattendedDenialCopy,
-  type AutomationAgentID,
   type UnattendedDenial,
 } from "@opencode/schema/codepuppy-unattended"
 import { MODERATION_BLOCKED_REASON } from "./moderation-keywords"
@@ -26,7 +24,7 @@ export type AutomationRunStatus = "ok" | "failed" | "timeout" | "stopped" | "ski
  * - 云端定时运行:目标项目里 runId = jobId 的运行产物 run(结果按作业 id 落盘)。
  */
 export type AutomationRunTarget =
-  | { kind: "local-session"; engine: "automation"; sessionID: string }
+  | { kind: "local-session"; engine: "interactive"; sessionID: string }
   | { kind: "cloud-job"; jobId: string }
 
 /**
@@ -125,8 +123,6 @@ export type AutomationRunReasonCode = "automation-run-not-ready" // 调度器未
 /** [#1592] 「立即运行」被拒的本地结构码;`reason` 只进日志,界面按码出文案。 */
 export type AutomationRunNowErrorCode =
   | "automation-run-not-found" // 任务已删除
-  | "automation-run-busy" // 另一个任务在运行(全局并发 1)
-  | "automation-run-daily-cap" // 今日已达每日上限
 
 /** 「停止本次」被拒的本地结构码:这条任务此刻没有在本机运行(已跑完,或从未开始)。 */
 export type AutomationStopErrorCode = "automation-stop-not-running"
@@ -155,20 +151,9 @@ export interface AutomationGlobalState {
   uncompensated?: Record<string, boolean>
 }
 
-const automationAgents = Object.keys(AUTOMATION_PROFILES) as AutomationAgentID[]
-
 export const AUTOMATION_DEFAULTS = {
   maxDurationMin: 15,
-  dailyRunCap: 24,
   historyKeep: 30,
-  /** interval 下限(防打点风暴;cap 之外的第二道)。 */
-  minIntervalMinutes: 5,
-  /** 只读档 agent:定时任务不再用它(owner 2026-12-09),引擎注入与时间线标签仍认得这个名字。 */
-  agent: automationAgents.find((agent) => AUTOMATION_PROFILES[agent] === "readonly")!,
-  /** 自动档 agent:本机运行一律用它(owner 2026-12-09)。 */
-  agentStandard: automationAgents.find((agent) => AUTOMATION_PROFILES[agent] === "standard")!,
-  /** A2:连败熔断阈值(连续 failed/timeout 次数)。 */
-  failureBreaker: 3,
 } as const
 
 /**

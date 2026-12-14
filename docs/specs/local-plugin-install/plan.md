@@ -2025,3 +2025,38 @@ U/E 分别在 packages/ui-mac、packages/ext 下执行 `bun test --max-concurren
 - 提交：9579aae1db 记录本节并加红臂（记住臂 0/1）；随后的实现提交接通。
 - 证据：样式旅程 1 pass；三个移除臂各 0/1：`default` 不清除记住、关包不清除记住、对已开始的对话也套用。host 整文件 132 pass；ext 注册顺序等六个文件 38 pass；ext-imports 与 registry judge 14 pass；context-injection 45 pass。ext typecheck exit 0，scoped oxlint 0/0，north-star exit 0。`affected-tests --list` 的 scope line：affected tests: 39 of 759 test files。
 - 交编排器：spec BR-24/AC-28 的修订句见本节「BR/AC 变化」；宿主 artifact 与 engine 无变化。
+
+
+## 0.3.7 Slice C3b · r4
+
+- 依据/核对：IMPLEMENT r4；KR=8 四生态闭环与多连接器详情 r1 帧 @54c31bc71a / 7d11337091，沿用已批准设计，不消费 r2 频道增量。
+- Step 1：内核 IR、严格解码与生态转换；最低特征版本判定由 `requiredKernelRevision` 唯一持有，旧转换维持 KR7、新字段才 KR8。`localApp` 保留已批准 sidecar 中的名称/可选 bundleId，端口与 setup 复用既有字段。包级选项密钥保留 `$package` 存储 ID，统一 Text 引用遍历提供消费组件关联。
+- Step 2：包/组件启停、按范围鉴权、可选凭据与按需连接；沿用 SQLite、MCP 连接与 listing 属主，不新增状态枚举或第二启动器。
+- Step 3：只改 extensions 详情消费者；复用 EntityDetailHeader、Tabs、SearchInput、Select、Switch、RiskTag 与原密钥对话框，遵循 r1 五列连接器与分组工具表。
+- 证明：现有内核、packages-store、ext-ipc、详情/Hub 组件用例；门前一次所选关联集合（并发≤2）与 `bin/check --static`。并行 lane 的 preview、文件查看器及两个入口严格排除。
+- 偏离：内核 Text 关联 helper 与 tarball 修订断言是同调用链同步；历史 v1 parity 仅投影其原有字段，新增 KR8 展示字段另有具名回归。
+- 本轮安全检查点：Step 1 已提交 `047e92d354`（内核四文件 62 pass）；Step 2 的启停偏好、作用域鉴权（Hub 投影与保存写口，详情读口待 Step 3 接线）、单消费组件凭据关联已实现（main 五文件 160 pass）。来源指针而非可改的中文 label 绑定敏感选项与 `$package` need，存入同一 need ID 后可回读 configured；旧组件选择与整包 gate 分离。
+- 接缝待编排器裁决：`Mcp.Editor` 只接受 `Mcp.ServerConfig`（`packages/core/src/mcp/index.ts`），后者 schema 尚无 KR8 声明输入（ADR-047 的 S-12 接管范围只有 `RemoteConfig.transport`，插件 effect/promise MCP Editor 同用此公共类型）；既有冷启动 `DeclaredTool` 带完整 `inputSchema`，并以 `sameTool` / `listsDeclaration` 核验，而批准的 `declaredTools` 只有元数据。需要批准声明元数据进入引擎的类型通道，并确定缺少参数 schema 的声明在首次发现前如何供会话使用。未向配置夹带未知字段，未另读/重述 runtime snapshot，未借用 first-party 信任证明。按冻结接口规则暂停依赖此接缝的 Step 2 后续与 Step 3；本轮未改详情 UI 或并行 lane 文件。
+- 验证：`affected-tests --list` = `affected tests: 491 of 711 test files`；该集合首次执行 6796 pass / 6 skip / 1 fail，唯一失败为 `packaging-gate/packaging.test.ts` 的 `unsigned-package [dirty-tree]`（尚未提交本检查点）；提交后仅重跑这一个已知原因的文件。最终 Hub 投影整文件 46 pass；移除 optional 判定的控制臂 exit 1。`bin/check --static` exit 0（保留既有模块体积告警），UI typecheck exit 0 / 2283 files。没有 selector 配置变化，没有新增全 PR 必跑项。
+
+### r5 接缝裁决与接线
+
+- 核对：IMPLEMENT r5。按编排器裁决，KR8 `declaredTools` 只供 main/Hub 展示，不进入 MCP Editor，也不提供空参数 schema；沿用既有 local rememberedListings/retireLearned 生命周期，远程连接不改握手行为。
+- Step 2b：main 投影组件 enabled、中文展示与接入方式、工具元数据；未核验只读提示不降低风险，破坏性提示只抬高风险。重连按 scopeKey + componentId 选连接器；显式断开释放 demanded。同步协议默认说明为 auto。
+- Step 3：r1 已批帧不变；InstalledPackageDetail 拆到 extensions 独立模块，原入口重导出。复用既有 settings-tools 权限写口、digest/确认/失败处理，DataTable 增补分组行样式，Select 增补实际需要的 128px 触发器/弹层宽度，Dialog 增补已批 400px 尺寸，EntityDetailHeader 保留管理页标题聚焦。上述 design-system、settings-tools 与 preload 范围参数是同调用链必要接线，不增加引擎契约。
+- Step 2b 证据：projection / hub-view / package-mcp-activation / install-from-source / ext-ipc cases 五文件 154 pass；单连接器重连、未核验只读降档的移除控制各 exit 1。可选令牌缺失时省略 header/env，填写后恢复；运行时不改变命令或 URL 必需项。MCP Editor、IR 及远程握手未变。
+
+- r5 Step 3 证据：`hub-three-pages` 的 r1 四接入方式用例覆盖单个连接器的密钥 need ID、第二个 OAuth 的登录/取消/退出、独立开关、分组风险与权限；既有详情安全视图及安装后凭据变更旅程保留。旧 `设置`/头部前提行的布局断言随已批帧替换，凭据存储、错误重试、范围与无重装断言不变。浏览器单次实测（生产组件）：1280/1440 × 明/暗四种组合，权限触发器与弹层均 128px、右边缘差 0、密钥框 400px、横溢出 0、运行错误 0。
+- r5 同调用链补充：`package-install-engine-reload.cases.ts` 的旧 Settings 定位同步到连接器页，`package-capabilities` 的云表单导出供混合包保留原有能力，纯云包仍复用原表单与门控；未新增页签或权限写口。
+- r5 最终局部检查：上述详情/Hub 两宿主 102 条通过，真实 main 安装旅程 13 条通过；UI typecheck exit 0 / 2284 files。返回按钮复用 Button，设计系统旧原生控件登记 19→17（机械同步）。模块告警保留：settings-tools 继续复用单一权限控制器，不为本片复制策略写逻辑；存量详情其余页面不在本片重构。
+- r5 关联集：`affected-tests --list` scope 为 `affected tests: 499 of 711 test files`，全部执行一次为 6854 pass / 6 skip / 3 fail。两项与本轮详情迁移有关（共享标题徽标定位、技能页签定位及原有目录下架提示）已修正，两个文件定向全量复验 92 pass。其余唯一失败为未改动的 `packages/core/test/codepuppy-project-watch.test.ts`「with main's switch off, a project file publishes nothing」：20000ms 超时，报告耗时 960698.94ms；未重跑、未扩查监听器，交编排器处理运行环境/监听测试。打包两条关联检查通过。
+- r5 迁移同步补充：上述两个 renderer 现有测试仅同步共享页头与统一能力页签定位；原停止运行、技能列表、授权计划与目录缺失断言保留。原生包目录说明缺失时继续显示原有提示，不删除原有行为。未改并行 lane 的入口、预览与文件查看器。
+- r5 最后复验：迁移两文件 92 pass；详情安全视图 18 条与 Hub 84 条再次通过。安装旅程此前 13 pass，末次宿主再验超时（180000ms 限制、报告 1019089.21ms），随后测试临时目录清理 EACCES；按第二个不同用例红灯的环境处理规则，不再重跑，不将本轮报告为全绿。
+
+
+### C3b R1 审查修复收据
+
+- 核对：IMPLEMENT；依据 `6e5ed0bc671c1a2a524d4e21df61fb08b3cc3a2b` 与本轮编排器已裁定的 4 Major、5 Minor 及 KR7 简化。已核：Codex（GPT-6）；先以 `d2dbc14575` 留下红灯回归，再修复状态投影、更新开关、包级配置入口、可选密钥、审批继承文案、工具计数回退与安装结果的范围读取。
+- KR7：agent/command 描述继续由 `pluginInstructionDefinition(entry.instruction).description` 投影；仅显式 title 才写 displayName。真实 feature-dev/plugin-dev 保持 `requiredKernelRevision <= 7`，历史转换 parity 不再剥除 display。连接器 auth 保留有效性前置检查，header 优先级在注入、敏感识别及元数据应用中一致；无效侧车与原始条目逐项相等。
+- 定向验证（全部 Bun 1.4.4、`--max-concurrency 2`）：kernel `src/plugin-conversion.test.ts` 14 pass；ui-mac `src/main/{hub-view,packages-store/store,install-from-source}.test.ts` 153 pass；`test-component/hub-three-pages.cases.ts` 85 pass、`ext-package-detail-wiring.cases.ts` 18 pass、`package-account-dialog.cases.ts` 19 pass，均 exit 0。新增用例沿用模块/组件现有文件与真实 pinned fixtures，生产依赖由 literal imports 可追踪；宿主预期条数 84→85 为机械同步。按本次 brief 未运行 full suite 或 affected-tests 扫描。
+- 文档影响仅为本片验证收据；无设计/公共契约/迁移变更。范围补充：`queries.ts` 为 KR7 描述消费者、`subprocess-cases.test.ts` 为组件宿主计数，均为指定调用链所需。2026-12-12 接续验证（Codex，GPT-6）：确认仅 11 个 R1 文件修改，`git diff --check` exit 0；Bun 1.4.4 下以 `caffeinate -i` 包装复跑 `bin/check --static`，exit 1（报告总耗时 1038.1s）。类型检查及其余静态步骤通过；census 的 authority registry 5 pass，另三文件 50 pass / 1 fail，未修改的 `src/main/north-star-guard.test.ts` 中「#1668:roundtrip carve-out 已撤」用例超过 120000ms 限时（报告 1015500.69ms）。未重跑、未运行 full suite 或 affected-tests；该超时及既有模块体积告警交回编排器，不在此片扩大修复，静态门禁 exit 0 尚未取得。

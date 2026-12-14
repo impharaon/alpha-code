@@ -17,6 +17,15 @@ const HARNESS = [
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/files/file-viewer-view.tsx"),
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/files/file-viewer-view.css"),
   resolve(import.meta.dir, "./preview.css"),
+  // 0.3.7:代码视图、Markdown 阅读排版与启动这一屏。
+  resolve(import.meta.dir, "./markdown-prose.tsx"),
+  resolve(import.meta.dir, "../../design-system/components.css"),
+  resolve(import.meta.dir, "../../design-system/rich/code.tsx"),
+  resolve(import.meta.dir, "../../design-system/rich/prose.tsx"),
+  resolve(import.meta.dir, "../../design-system/spatial/startup.tsx"),
+  resolve(import.meta.dir, "../../design-system/rich/code-tokens.ts"),
+  resolve(import.meta.dir, "../../design-system/primitives/tabs.tsx"),
+  resolve(import.meta.dir, "./session-right-rail.tsx"),
   resolve(import.meta.dir, "../../codepuppy-ui/session-workspace/session-workspace.css"),
   // `?scene=terminal`:终端页签的外框、输出宿主与真终端视图。
   resolve(import.meta.dir, "../../codepuppy-ui/session-rail/terminal/terminal-rail.css"),
@@ -52,9 +61,9 @@ afterAll(async () => {
   await server?.close()
 })
 
-async function openPage(viewport = { width: 1280, height: 800 }) {
+async function openPage(viewport = { width: 1280, height: 800 }, query = "") {
   const page = await browser.newPage({ viewport, locale: "zh-CN" })
-  await page.goto(`${base}rail-preview.html`, { waitUntil: "networkidle" })
+  await page.goto(`${base}rail-preview.html${query}`, { waitUntil: "networkidle" })
   await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
   return page
 }
@@ -135,6 +144,44 @@ test("图片:显示区铺满正文区,整张图在里面居中可见", async () 
     expect(box.image.right).toBeLessThanOrEqual(body.x + body.width)
     expect(box.image.bottom).toBeLessThanOrEqual(body.y + body.height)
     expect(Math.abs(box.image.x - body.x - (body.x + body.width - box.image.right)), "图片应水平居中").toBeLessThanOrEqual(1)
+    // The real PNG fixture supplies browser-decoded pixels; native files keep their host save path.
+    await page.evaluate(() => {
+      const received: Array<{ action: string; dataUrl: string; source: string }> = []
+      const native: string[][] = []
+      Object.assign(window, { __imageActions: received, __nativeImageSaves: native })
+      window.api.workspaceFile.saveCopy = async (directory, path) => { native.push([directory, path]); return { ok: true } }
+      window.api.imageAction = async (action, dataUrl) => {
+        received.push({ action, dataUrl, source: document.querySelector<HTMLImageElement>(".a-fv-image img, .pv-image")!.src })
+        return true
+      }
+    })
+    const action = async (label: string) => {
+      await page.getByRole("button", { name: "文件操作", exact: true }).click()
+      await page.getByRole("menuitem", { name: label, exact: true }).click()
+    }
+    await action("复制图片")
+    await page.waitForFunction(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length === 1)
+    await action("保存到…")
+    expect(await page.evaluate(() => (window as unknown as { __nativeImageSaves: string[][] }).__nativeImageSaves)).toEqual([["/Users/me/orbit-web", "chart.png"]])
+    expect(await page.evaluate(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length)).toBe(1)
+    await page.evaluate(() => {
+      const received = (window as unknown as { __imageActions: Array<{ dataUrl: `data:${string}` }>; __openInlinePreview: (url: `data:${string}`) => void })
+      received.__openInlinePreview(received.__imageActions[0]!.dataUrl)
+    })
+    await page.locator(".pv-image").waitFor()
+    await action("保存到…")
+    await page.waitForFunction(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length === 2)
+    await page.evaluate(async () => {
+      const img = document.querySelector<HTMLImageElement>(".pv-image")!
+      img.src = URL.createObjectURL(await (await fetch(img.src)).blob())
+    })
+    await action("保存到…")
+    await page.waitForFunction(() => (window as unknown as { __imageActions: unknown[] }).__imageActions.length === 3)
+    const actions = await page.evaluate(() => (window as unknown as { __imageActions: Array<{ action: string; dataUrl: string; source: string }> }).__imageActions)
+    expect(actions.map(item => item.action)).toEqual(["copy", "save", "save"])
+    expect(actions.map(item => item.source.split(":")[0])).toEqual(["blob", "data", "blob"])
+    expect(actions.every(item => item.dataUrl.startsWith("data:image/png;base64,"))).toBe(true)
+
   } finally {
     await page.close()
   }
@@ -269,6 +316,362 @@ test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输�
     const after = await frame()
     expect(after.focused).toBe(false)
     expect(after.sides).toEqual(before.sides)
+  } finally {
+    await page.close()
+  }
+})
+
+// ───────────────────────── 0.3.7 #file-preview-code:代码文件 ─────────────────────────
+
+async function openText(page: Page, relPath: string, ready: string) {
+  await page.evaluate((name) => (window as unknown as { __openPreview: (relPath: string) => void }).__openPreview(name), relPath)
+  await page.locator(ready).first().waitFor()
+}
+
+test("代码:行号等宽、不可选、横滚时停在左侧;语法着色;右上角浮着复制;正文上方没有工具行", async () => {
+  const page = await openPage()
+  try {
+    await openText(page, "src/entitlement.ts", ".ui-code.view .src .l")
+    const body = await railBody(page)
+    const box = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(".code-scroll")!
+      const gutter = document.querySelector<HTMLElement>(".ui-code.view .gutter")!
+      const style = getComputedStyle(gutter)
+      const copy = document.querySelector<HTMLElement>(".pv-float button")!
+      return {
+        scroller: scroller.getBoundingClientRect().toJSON(),
+        wide: scroller.scrollWidth > scroller.clientWidth,
+        userSelect: style.userSelect,
+        numeric: style.fontVariantNumeric,
+        mono: getComputedStyle(document.querySelector(".ui-code.view .src")!).fontFamily,
+        lines: document.querySelectorAll(".ui-code.view .gutter span").length,
+        keyword: getComputedStyle(document.querySelector(".ui-code.view .src .k")!).color !== getComputedStyle(document.querySelector(".ui-code.view .src .l")!).color,
+        copy: { label: copy.getAttribute("aria-label"), rect: copy.getBoundingClientRect().toJSON() },
+      }
+    })
+    expect(box.scroller.top, "代码区上方不得多一行工具条").toBe(body.y)
+    expect(box.scroller.height).toBeCloseTo(body.height, 0)
+    expect(box.lines).toBe(52)
+    expect(box.wide, "超宽的那一行撑出横向滚动").toBe(true)
+    expect(box.userSelect).toBe("none")
+    expect(box.numeric).toContain("tabular-nums")
+    expect(box.mono).toMatch(/Mono|monospace|Menlo/)
+    expect(box.keyword, "关键字有语法色").toBe(true)
+    expect(box.copy.label).toBe("复制")
+    expect(box.copy.rect.top - box.scroller.top).toBeLessThan(16)
+    expect(box.scroller.right - box.copy.rect.right).toBeLessThan(32)
+
+    // 横滚:行号列贴着左缘不动,代码向左走。
+    // 横滚不重算行窗口:行节点一个都不增删。
+    const before = await page.evaluate(() => {
+      const mutations: number[] = []
+      new MutationObserver((records) => mutations.push(records.length)).observe(document.querySelector(".ui-code.view")!, { childList: true, subtree: true })
+      Object.assign(window, { __lineMutations: mutations })
+      return document.querySelector(".ui-code.view .src .l")!.getBoundingClientRect().left
+    })
+    await page.evaluate(() => (document.querySelector<HTMLElement>(".code-scroll")!.scrollLeft = 300))
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const after = await page.evaluate(() => ({
+      gutter: document.querySelector(".ui-code.view .gutter")!.getBoundingClientRect().left,
+      scroller: document.querySelector(".code-scroll")!.getBoundingClientRect().left,
+      code: document.querySelector(".ui-code.view .src .l")!.getBoundingClientRect().left,
+      mutations: (window as unknown as { __lineMutations: number[] }).__lineMutations.length,
+    }))
+    expect(after.gutter).toBe(after.scroller)
+    expect(after.code).toBeLessThan(before - 200)
+    expect(after.mutations, "横滚时行节点不变").toBe(0)
+
+    // 复制整份原文,按钮说「已复制」。
+    await page.evaluate(() => {
+      const copied: string[] = []
+      Object.assign(window, { __copied: copied })
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
+    })
+    await page.locator(".pv-float button").click()
+    await page.locator(".pv-float button[aria-label='已复制']").waitFor()
+    const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied)
+    expect(copied).toHaveLength(1)
+    expect(copied[0]!.split("\n")).toHaveLength(52)
+    expect(copied[0]).toContain("ENTITLEMENT_MATRIX")
+  } finally {
+    await page.close()
+  }
+})
+
+test("代码:6000 行的文件只挂视口附近的行,滚到底能看到最后一行", async () => {
+  const page = await openPage()
+  try {
+    await openText(page, "src/big.ts", ".ui-code.view .src .l")
+    const first = await page.evaluate(() => ({
+      mounted: document.querySelectorAll(".ui-code.view .src .l").length,
+      height: document.querySelector<HTMLElement>(".code-scroll")!.scrollHeight,
+      gutter: document.querySelector<HTMLElement>(".ui-code.view .gutter")!.getBoundingClientRect().width,
+      code: document.querySelector<HTMLElement>(".ui-code.view .src .l")!.getBoundingClientRect().left,
+    }))
+    expect(first.mounted, "不该一次挂上全部 6000 行").toBeLessThan(300)
+    expect(first.height).toBeGreaterThanOrEqual(6000 * 20)
+    await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(".code-scroll")!
+      scroller.scrollTop = scroller.scrollHeight
+    })
+    await page.waitForFunction(() => [...document.querySelectorAll(".ui-code.view .gutter span")].some((span) => span.textContent === "6000"))
+    const last = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>(".code-scroll")!.getBoundingClientRect()
+      const line = [...document.querySelectorAll<HTMLElement>(".ui-code.view .src .l")].find((node) => node.textContent === "export const value6000 = 6000 // line 6000")!
+      const gutter = [...document.querySelectorAll<HTMLElement>(".ui-code.view .gutter span")].find((span) => span.textContent === "6000")!
+      const rect = line.getBoundingClientRect()
+      return {
+        visible: rect.top >= scroller.top && rect.bottom <= scroller.bottom,
+        aligned: Math.abs(gutter.getBoundingClientRect().top - rect.top),
+        mounted: document.querySelectorAll(".ui-code.view .src .l").length,
+        gutter: document.querySelector<HTMLElement>(".ui-code.view .gutter")!.getBoundingClientRect().width,
+        code: rect.left,
+      }
+    })
+    expect(last.visible, "最后一行在视口里").toBe(true)
+    expect(last.aligned, "行号与代码行对齐").toBeLessThan(1)
+    expect(last.mounted).toBeLessThan(300)
+    // 多一位数字约 7px;只容亚像素的取整差。
+    expect(Math.abs(last.gutter - first.gutter), "滚过第 1000 行时行号列不变宽").toBeLessThan(0.5)
+    expect(Math.abs(last.code - first.code), "代码不横移").toBeLessThan(0.5)
+
+    // 换一份文件:回到左上角,不停在上一份的滚动位置。
+    await openText(page, "src/entitlement.ts", ".ui-code.view .src .l")
+    await page.waitForFunction(() => document.querySelectorAll(".ui-code.view .gutter span").length === 52)
+    expect(await page.evaluate(() => document.querySelector<HTMLElement>(".code-scroll")!.scrollTop)).toBe(0)
+  } finally {
+    await page.close()
+  }
+})
+
+// ───────────────────────── 0.3.7 #file-preview-md:Markdown ─────────────────────────
+
+test("Markdown:默认阅读排版(标题、表格、提示块、带复制的代码块、相对图片);远程图不发请求;链接交系统打开", async () => {
+  const page = await openPage()
+  const remote: string[] = []
+  page.on("request", (request) => {
+    if (new URL(request.url()).hostname.endsWith(".example")) remote.push(request.url())
+  })
+  try {
+    await openText(page, "docs/季度复盘.md", ".ui-prose h1")
+    await page.waitForFunction(() => document.querySelector<HTMLImageElement>("img[data-workspace-image]")?.complete === true)
+    const body = await railBody(page)
+    const doc = await page.evaluate(() => {
+      const prose = document.querySelector<HTMLElement>(".ui-prose")!
+      const image = document.querySelector<HTMLImageElement>("img[data-workspace-image]")!
+      const viewer = document.querySelector<HTMLElement>(".a-fv-body")!
+      return {
+        viewerTop: viewer.getBoundingClientRect().top,
+        h1: prose.querySelector("h1")!.textContent,
+        h2: [...prose.querySelectorAll("h2")].map((node) => node.textContent),
+        headers: [...prose.querySelectorAll("table th")].map((node) => node.textContent),
+        numeric: getComputedStyle(prose.querySelector("table")!).fontVariantNumeric,
+        align: [...prose.querySelectorAll("thead th, tbody tr:first-child td")].map((cell) => getComputedStyle(cell).textAlign),
+        callout: prose.querySelector(".ui-callout")?.textContent ?? null,
+        code: { lang: prose.querySelector(".ui-code .ui-code-h")!.textContent, copy: prose.querySelector(".ui-code .ui-code-h button")?.getAttribute("aria-label") },
+        image: { path: image.dataset.workspaceImage, scheme: image.src.split(":")[0], width: image.naturalWidth, caption: prose.querySelector("figure figcaption")!.textContent },
+        remoteImages: [...prose.querySelectorAll("img")].filter((img) => !img.src.startsWith("blob:")).length,
+        blocked: [...prose.querySelectorAll(".img-off")].map((node) => ({ text: node.textContent, inFigure: !!node.closest("figure") })),
+        figures: prose.querySelectorAll("figure").length,
+      }
+    })
+    expect(doc.viewerTop, "正文上方不得多一行工具条").toBe(body.y)
+    expect(doc.h1).toBe("季度复盘：价格带与渠道")
+    expect(doc.h2).toEqual(["各价格带销量", "怎么复现"])
+    expect(doc.headers).toEqual(["价格带", "销量（万件）", "占比"])
+    expect(doc.numeric).toContain("tabular-nums")
+    expect(doc.align, "数字列按 GFM 的 ---: 右对齐").toEqual(["left", "right", "right", "left", "right", "right"])
+    expect(doc.callout).toContain("西南门店数据截至 9 月 28 日")
+    expect(doc.callout).not.toContain("[!NOTE]")
+    expect(doc.code).toEqual({ lang: "sql", copy: "复制代码" })
+    expect(doc.image).toEqual({ path: "docs/assets/price-bands.png", scheme: "blob", width: expect.any(Number), caption: "价格带分布docs/assets/price-bands.png" })
+    expect(doc.image.width).toBeGreaterThan(0)
+    expect(doc.remoteImages, "没有指向网络的 <img>").toBe(0)
+    expect(doc.blocked, "没加载的图只留一枚说明,不画空图框、不重复图注").toEqual([{ text: "图片已阻止：追踪像素", inFigure: false }])
+    expect(doc.figures).toBe(1)
+    expect(remote, "远程图片不发任何请求").toEqual([])
+
+    // 链接不让窗口导航,交给系统打开。
+    const url = page.url()
+    await page.locator(".ui-prose a", { hasText: "数据看板" }).click()
+    expect(page.url()).toBe(url)
+    expect(await page.evaluate(() => (window as unknown as { __links: string[] }).__links)).toEqual(["https://example.com/board"])
+  } finally {
+    await page.close()
+  }
+})
+
+test("Markdown:「预览 | 源码」在页签栏「⋯」旁边,切到源码是代码视图;换文件时图片的对象 URL 被释放", async () => {
+  const page = await openPage()
+  try {
+    await page.evaluate(() => {
+      const revoked: string[] = []
+      const original = URL.revokeObjectURL.bind(URL)
+      Object.assign(window, { __revoked: revoked })
+      URL.revokeObjectURL = (url: string) => {
+        revoked.push(url)
+        original(url)
+      }
+    })
+    await openText(page, "docs/季度复盘.md", "img[data-workspace-image]")
+    const blob = await page.evaluate(() => document.querySelector<HTMLImageElement>("img[data-workspace-image]")!.src)
+    const bar = await page.evaluate(() => {
+      const group = document.querySelector<HTMLElement>(".pv-rail-root .ui-tabs-acts .ui-seg")!
+      const tablist = document.querySelector<HTMLElement>(".pv-rail-root [role='tablist']")!.getBoundingClientRect()
+      const more = document.querySelector<HTMLElement>(".pv-rail-root [aria-label='文件操作']")!.getBoundingClientRect()
+      const rect = group.getBoundingClientRect()
+      return {
+        label: group.getAttribute("aria-label"),
+        items: [...group.querySelectorAll(".ui-seg-item")].map((node) => [node.textContent, node.getAttribute("aria-pressed")]),
+        sameRow: rect.top >= tablist.top - 1 && rect.bottom <= tablist.bottom + 1,
+        leftOfMore: rect.right <= more.left,
+      }
+    })
+    expect(bar.label).toBe("显示模式")
+    expect(bar.items).toEqual([["预览", "true"], ["源码", "false"]])
+    expect(bar.sameRow, "分段控件与页签同一行").toBe(true)
+    expect(bar.leftOfMore).toBe(true)
+
+    await page.locator(".ui-tabs-acts .ui-seg-item", { hasText: "源码" }).click()
+    await page.locator(".ui-code.view .src .l").first().waitFor()
+    const source = await page.evaluate(() => ({
+      first: document.querySelector(".ui-code.view .src .l")!.textContent,
+      heading: getComputedStyle(document.querySelector(".ui-code.view .src .l .k")!).color !== getComputedStyle(document.querySelector(".ui-code.view .src .l:nth-child(3)")!).color,
+      prose: document.querySelector(".ui-prose"),
+      checked: document.querySelector(".pv-rail-root .ui-seg-item[aria-pressed='true']")!.textContent,
+    }))
+    expect(source).toEqual({ first: "# 季度复盘：价格带与渠道", heading: true, prose: null, checked: "源码" })
+    // 切走预览:那张图的对象 URL 在卸载时释放。
+    expect(await page.evaluate(() => (window as unknown as { __revoked: string[] }).__revoked)).toContain(blob)
+
+    await page.locator(".ui-tabs-acts .ui-seg-item", { hasText: "预览" }).click()
+    await page.locator("img[data-workspace-image]").waitFor()
+    const again = await page.evaluate(() => document.querySelector<HTMLImageElement>("img[data-workspace-image]")!.src)
+    await openText(page, "src/entitlement.ts", ".ui-code.view .src .l")
+    expect(await page.evaluate(() => (window as unknown as { __revoked: string[] }).__revoked)).toContain(again)
+    // 代码文件没有两种模式:分段控件不出现。
+    expect(await page.locator(".pv-rail-root .ui-tabs-acts .ui-seg").count()).toBe(0)
+  } finally {
+    await page.close()
+  }
+})
+
+test("窄右栏(400px,四个页签):长文件名的预览页签省略标题,不压到「预览 | 源码」与「⋯」上;常驻页签不缩", async () => {
+  const page = await openPage(undefined, "?review=1")
+  try {
+    const name = "2026 年第三季度各渠道价格带复盘与下季度门店扩张计划.md"
+    await openText(page, `docs/${name}`, ".ui-prose h1")
+    const bar = await page.evaluate(() => {
+      const rail = document.querySelector<HTMLElement>(".a-swk-rail-host")!.getBoundingClientRect()
+      const tablist = document.querySelector<HTMLElement>(".pv-rail-root [role='tablist']")!
+      const tabs = [...tablist.querySelectorAll<HTMLElement>(".ui-tab")]
+      const preview = tablist.querySelector<HTMLElement>(".ui-tab[data-key='preview']")!
+      const label = preview.querySelector<HTMLElement>(".ellipsis")!
+      const close = preview.querySelector<HTMLElement>(".x")!.getBoundingClientRect()
+      const seg = document.querySelector<HTMLElement>(".pv-rail-root .ui-tabs-acts .ui-seg")!.getBoundingClientRect()
+      const more = document.querySelector<HTMLElement>(".pv-rail-root [aria-label='文件操作']")!.getBoundingClientRect()
+      return {
+        railWidth: rail.width,
+        tabs: tabs.map((tab) => tab.textContent),
+        tabsRight: Math.max(tablist.getBoundingClientRect().right, ...tabs.map((tab) => tab.getBoundingClientRect().right)),
+        segLeft: seg.left,
+        segRight: seg.right,
+        moreLeft: more.left,
+        moreRight: more.right,
+        railRight: rail.right,
+        truncated: label.scrollWidth > label.clientWidth,
+        overflow: getComputedStyle(label).textOverflow,
+        closeInside: close.width > 0 && close.right <= tablist.getBoundingClientRect().right,
+        resident: tabs.filter((tab) => tab !== preview).map((tab) => {
+          const text = tab.querySelector<HTMLElement>(".ellipsis")!
+          return text.scrollWidth <= text.clientWidth
+        }),
+      }
+    })
+    expect(bar.railWidth).toBe(400)
+    expect(bar.tabs).toEqual(["审查", "文件", "终端", name])
+    expect(bar.tabsRight, "页签不越过分段控件").toBeLessThanOrEqual(bar.segLeft)
+    expect(bar.segRight).toBeLessThanOrEqual(bar.moreLeft)
+    expect(bar.moreRight).toBeLessThanOrEqual(bar.railRight)
+    expect(bar.truncated, "长文件名在页签里省略").toBe(true)
+    expect(bar.overflow).toBe("ellipsis")
+    expect(bar.closeInside, "× 仍在页签栏里看得见").toBe(true)
+    expect(bar.resident, "审查 / 文件 / 终端不被省略").toEqual([true, true, true])
+  } finally {
+    await page.close()
+  }
+})
+
+// ───────────────────────── 0.3.7 #startup-screen:启动这一屏 ─────────────────────────
+
+async function startupPage(scene: "startup" | "startup-failed") {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  await page.goto(`${base}rail-preview.html?scene=${scene}`, { waitUntil: "networkidle" })
+  await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+  await page.waitForFunction(() => document.querySelector<HTMLImageElement>(".ui-startup img")?.complete === true)
+  return page
+}
+
+const startupGeometry = (page: Page) =>
+  page.evaluate(() => {
+    const screen = document.querySelector<HTMLElement>(".ui-startup")!
+    const image = screen.querySelector<HTMLImageElement>(".mark img")!
+    const ring = getComputedStyle(screen.querySelector(".mark")!, "::before")
+    const probe = document.createElement("span")
+    probe.style.background = "var(--a-bg-chrome)"
+    screen.append(probe)
+    const chrome = getComputedStyle(probe).backgroundColor
+    probe.remove()
+    const rect = image.getBoundingClientRect()
+    const biggest = Math.max(...[...screen.querySelectorAll<HTMLElement>("*")].filter((node) => !node.classList.contains("tb")).map((node) => node.getBoundingClientRect().width))
+    return {
+      screen: screen.getBoundingClientRect().toJSON(),
+      image: { width: rect.width, height: rect.height, natural: image.naturalWidth > 0, centerX: rect.left + rect.width / 2 },
+      ring: { inset: ring.inset, animation: ring.animationName },
+      background: getComputedStyle(screen).backgroundColor,
+      chrome,
+      images: screen.querySelectorAll("img").length,
+      biggest,
+      topbar: screen.querySelector<HTMLElement>(".tb")!.getBoundingClientRect().height,
+    }
+  })
+
+test("启动页:整窗一屏、外框灰底,44×44 品牌图外一圈呼吸环,下面一句「正在启动工作台…」,没有放大的图", async () => {
+  const page = await startupPage("startup")
+  try {
+    const box = await startupGeometry(page)
+    expect(box.screen).toMatchObject({ x: 0, y: 0, width: 1280, height: 800 })
+    expect(box.background).toBe(box.chrome)
+    expect(box.image).toMatchObject({ width: 44, height: 44, natural: true })
+    expect(Math.abs(box.image.centerX - 640)).toBeLessThanOrEqual(1)
+    expect(box.ring).toEqual({ inset: "-8px", animation: "ui-breathe" })
+    expect(box.images).toBe(1)
+    expect(box.biggest, "屏里没有比呼吸环大的块").toBeLessThan(200)
+    expect(box.topbar).toBe(44)
+    expect(await page.locator(".ui-startup .lbl").textContent()).toBe("正在启动工作台…")
+    expect(await page.locator(".ui-startup button").count()).toBe(0)
+    // 减少动态:呼吸环静止。
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    expect((await startupGeometry(page)).ring.animation).toBe("none")
+  } finally {
+    await page.close()
+  }
+})
+
+test("启动失败:同一屏换成标题与恢复按钮(主按钮在右),品牌图仍是 44×44", async () => {
+  const page = await startupPage("startup-failed")
+  try {
+    const box = await startupGeometry(page)
+    expect(box.image).toMatchObject({ width: 44, height: 44 })
+    expect(box.ring.animation).toBe("none")
+    expect(await page.locator(".ui-startup").getAttribute("role")).toBe("alert")
+    expect(await page.locator(".ui-startup .title").textContent()).toBe("本地引擎未能启动")
+    expect(await page.locator(".ui-startup .lbl").count()).toBe(0)
+    const buttons = await page.evaluate(() =>
+      [...document.querySelectorAll<HTMLElement>(".ui-startup .acts button")].map((node) => ({ text: node.textContent, primary: node.classList.contains("ui-btn--primary"), left: node.getBoundingClientRect().left })),
+    )
+    expect(buttons.map((button) => [button.text, button.primary])).toEqual([["换到 Ubuntu（WSL）", false], ["重新启动", true]])
+    expect(buttons[0]!.left).toBeLessThan(buttons[1]!.left)
   } finally {
     await page.close()
   }

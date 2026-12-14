@@ -25,6 +25,7 @@ export * from "./spatial/app-shell"
 export * from "./spatial/sidebar"
 export * from "./spatial/layout"
 export * from "./spatial/surfaces"
+export * from "./spatial/startup"
 
 // Tier 3 无领域模式
 export * from "./patterns/settings"
@@ -40,6 +41,7 @@ export { compareCells, csvFileContent, downloadCsvFile, nextSort, sortRows, toCs
 export * from "./rich/chart"
 export { chartColor, compactNumber, niceScale } from "./rich/chart-geometry"
 export * from "./rich/code"
+export * from "./rich/prose"
 export { parseUnifiedDiff, tokenize, type DiffLine, type Token, type TokenClass } from "./rich/code-tokens"
 export * from "./rich/frames"
 export { clampZoom, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP } from "./rich/zoom"

@@ -80,7 +80,7 @@ type Wire = { at: number; target: string; host: string; path: string; method: st
 async function startFixture(label: string, options: { directOnly?: boolean; lookalikes?: boolean } = {}) {
   await assertEngineSandboxed(sandbox)
   for (const key of ["BASE_URL", "CLOUD_MCP_URL", "GLOBAL_DIR", "API_KEY", "MCP_TOKEN", "WEB_URL", "PLATFORM_URL", "ACCOUNT_URL", "CLOUD_URL", "MCP_URL"]) delete process.env[`CODEPUPPY_${key}`]
-  const environment = initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
   const defaults = Provider.timeouts({})
   console.log(`RELAY_EVIDENCE ${label} defaults_header_ms=${defaults.headerTimeout} defaults_chunk_ms=${defaults.chunkTimeout} fixture_provider_budget_ms=${requestBudget} retry_policy=unchanged`)
   const timeline: Array<{ at: number; event: string; [key: string]: unknown }> = []
@@ -191,7 +191,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   process.env.CODEPUPPY_API_KEY = modelKey
   const lookalikes = options.lookalikes ? { "look-suffix": `https://${new URL(preferred.platform).hostname}.evil/v1`, "look-path": `${preferred.platform}/v1x`, "look-byok": "https://byok.test/v1" } : {}
   initByokKeys(userData)
-  writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
+  writeCustomProviderTruth(layoutPaths(userData).customProviders, Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
   for (const [id, base] of Object.entries(lookalikes)) {
     expect(storeByokKey(id, `byok-${id}`).ok).toBe(true)
     dialPorts.set(new URL(base).hostname, targets.get("model-relay")!.port)

@@ -139,7 +139,7 @@ async function machine() {
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
-  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
+  writeCustomProviderTruth(layoutPaths(userData).customProviders, [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
   // DESIGN-v033-core-reliability §4.5 / R29: an installed package connector is started only by main's managed convergence and resolves its
   // token in main, so it no longer goes through the engine's pre-load pull. alpha, whose token this case follows through that pull, is the
   // user's own local connector in config.jsonc (the engine reads it through the explicit file); beta stays an installed, disabled package

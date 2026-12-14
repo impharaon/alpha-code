@@ -1,5 +1,6 @@
 import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
-import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { normalizeEngineConfigDocument, publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { parse } from "jsonc-parser"
 import { existsSync } from "node:fs"
 import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
@@ -109,6 +110,10 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
  use:async({sessionID,id})=>{try{return await (await ctx.tool.list()).find(t=>t.name==="skill").execute({id},{sessionID,agent:"build",messageID:"msg_effect",id:"call_effect",signal:new AbortController().signal,progress:async()=>{}})}catch{return {denied:true}}}
  })
 }}`)
+  // #1880: the engine loads only the first-party ext and local plugins main granted; any other fails closed without a log line.
+  // As main does, the bootstrap names the ext; the test plays main and grants its observer.
+  publishTestBootstrap({ userData, userConfig: ledger.paths.config, globalRoot: root, runtimeSnapshot: ledger.paths.runtimeSnapshot, registryChannel: "dev", extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
+  registerRuntimePluginFixture(observer)
   const file = join(ledger.paths.engine, "user-last-good.jsonc")
   const user = ledger.paths.config
   writeFileSync(user, JSON.stringify({ plugins: [ext, observer] }))

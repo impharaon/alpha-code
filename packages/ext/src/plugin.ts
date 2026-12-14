@@ -329,11 +329,11 @@ export const CodePuppyExt: Plugin.Plugin = {
 
       // ── 执行钩子(P7)────────────────────────────────────────────────────────────────────────
       await context.tool.hook("execute.before", async (event) => {
-        await computerUse.beforeExecute(event)
         // #223 R3→R5 / L5r / ADR-046 D3:web search 逃生开关 —— 抛出即拒掉这次调用(2.x 只有 execute.before 允许失败,抛出被
         // 转成 Tool.Error,只结束这一次调用)。命中面:原生 `cloud_web_search`、2.x 内置的 `websearch` 与按名字认出的第三方搜网工具。
         // 理由与边界见 web-search-kill-switch.ts。
         assertWebSearchToolAllowed(event.tool, bootstrap)
+        await computerUse.beforeExecute(event)
         // #1700 AC-04:派发项目里停用、引擎里也确实已经没有的助手 —— 引擎只会说 `Unknown agent`,这里说明它是被停用的。
         // 按最终状态判(Codex R1/1 M1):尾巴还没放上去时它还在,照常派发。
         const agent = (event.input as { agent?: unknown } | undefined)?.agent

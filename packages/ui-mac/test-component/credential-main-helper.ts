@@ -39,7 +39,10 @@ process.on("message", async (message: any) => {
     else if (message.op === "converge") {
       const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
       const { setInstallStateByKey } = await import("../src/main/ext-install-planner")
+      const { initializePackagesStore } = await import("../src/main/packages-store/service")
       process.env.CODEPUPPY_GLOBAL_DIR = message.root
+      // Main opens its package ledger at startup (index.ts) before any package action; this stand-in opens the case's ledger the same way.
+      initializePackagesStore(message.userData, path.join(message.userData, "data"), (line) => process.stderr.write(`[main] ${line}\n`))
       const written = await setInstallStateByKey({ type: "mcp", name: message.server, scope: "global", state: message.state }, { globalRoot: () => message.root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw new Error("a user connector has no catalog package") } })
       if (!written.ok) throw new Error(written.reason)
       result = await createManagedMcpConvergence({ credentialsPublished,  root: () => message.root, awaitServer: async () => message.connection, directory: () => message.directory, userDataPath: () => message.userData })([message.server])

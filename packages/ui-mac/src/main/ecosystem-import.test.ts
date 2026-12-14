@@ -381,6 +381,26 @@ describe("I-05 more import sources", () => {
     expect(new Set([commands.package.name, agents.package.name]).size).toBe(2)
   })
 
+  test("command and agent symlinks are followed only inside their own folder; one pointing outside is never read", async () => {
+    const outside = path.join(tmp, "outside")
+    write(path.join(outside, "credentials"), "aws_secret_access_key = sk-outside-123\n")
+    write(path.join(outside, "nested.md"), md("description: Outside", "sk-outside-123"))
+    const commands = path.join(project(), ".claude", "commands")
+    const agents = path.join(project(), ".claude", "agents")
+    write(path.join(commands, "real.md"), md("description: Real", "Real body."))
+    fs.symlinkSync(path.join(commands, "real.md"), path.join(commands, "alias.md"))
+    fs.symlinkSync(path.join(outside, "credentials"), path.join(commands, "helper.md"))
+    fs.symlinkSync(outside, path.join(commands, "linked"))
+    write(path.join(agents, "writer.md"), md("name: writer\ndescription: Writes", "Write."))
+    fs.symlinkSync(path.join(outside, "credentials"), path.join(agents, "leak.md"))
+    const drafts = detectExternalSources(home(), "claude", project())
+    expect(drafts.map((draft) => draft.name)).toEqual(["alias、real", "writer"])
+    for (const draft of drafts) {
+      const capture = captureOf(draft)
+      for (const node of capture.nodes) expect(text(await capture.readFile(node.path))).not.toContain("sk-outside-123")
+    }
+  })
+
   test("project scope also lists the project's own sources; a project skill wins over a same-named one in the home folder", () => {
     write(path.join(home(), ".claude", "skills", "graphify", "SKILL.md"), md("name: graphify\ndescription: g", "Home."))
     write(path.join(project(), ".claude", "skills", "graphify", "SKILL.md"), md("name: graphify\ndescription: g", "Project."))

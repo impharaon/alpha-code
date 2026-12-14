@@ -1365,3 +1365,17 @@ test("I-07 a typed GitHub address resolves to repository, revision and subdirect
     repo + "?tab=readme", repo + "/tree/main#dev", repo + "/blob/main/README.md", "http://github.com/a/b", "https://user@github.com/a/b", "https://gitlab.com/a/b"])
     expect(parseGitHubSource(text), text).toBeUndefined()
 })
+
+// I-07 R1:/tree/<ref>/<子目录> 的段是百分号编码的 —— 解码后再走同样的校验;编码过的 `..` 照样拒。
+test("I-07 percent-encoded GitHub tree segments are decoded before they are checked", async () => {
+  const { createPluginSources, parseGitHubSource } = await sourcesModule()
+  const repo = "https://github.com/anthropics/claude-plugins-official"
+  expect(parseGitHubSource(repo + "/tree/main/external_plugins/%63ontext7")).toEqual({ repository: repo, ref: "main", path: "external_plugins/context7" })
+  expect(parseGitHubSource(repo + "/tree/release%2F2026/plugins")).toEqual({ repository: repo, ref: "release/2026", path: "plugins" })
+  for (const text of [repo + "/tree/main/external_plugins/%2e%2e", repo + "/tree/main/%2E%2E/%2e%2e/%2e%2e/secrets", repo + "/tree/main/a%2F..%2Fb", repo + "/tree/%2e%2e/x", repo + "/tree/main/..", repo + "/tree/main/bad%E0%A4"])
+    expect(parseGitHubSource(text), text).toBeUndefined()
+  const sources = createPluginSources({ catalog: async () => [], fetch: (url: string) => fixtureFetch(url.replace(/\/tar\.gz\/main$/, "/tar.gz/refs/heads/main")) })
+  const typed = parseGitHubSource(repo + "/tree/main/external_plugins/%63ontext7")!
+  const capture = await sources.captureGit(typed.repository, typed.ref, typed.path)
+  expect(capture.nodes.filter(node => node.kind === "file").length).toBeGreaterThan(0)
+})

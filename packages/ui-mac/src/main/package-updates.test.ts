@@ -8,7 +8,9 @@ import type { PackageSourceV1 } from "../shared/plugin-install"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { pluginContentDigest } from "./install-from-source"
 import { createPackageUpdateChecker } from "./package-updates"
-import { createPluginSources } from "./plugin-sources"
+import { createPluginSources, parseGitHubSource } from "./plugin-sources"
+import { sourceOf } from "./package-source"
+import { validSource } from "../shared/plugin-install"
 
 // `latest` aliases are what a live registry/codeload answers; the recorded fixtures only hold pinned addresses.
 const fetchLatest = (aliases: Record<string, string>) => async (url: string | URL | Request) => {
@@ -199,4 +201,24 @@ test("a local folder marketplace entry is behind after its own plugin changed on
     expect(next.ok && next.package.name).toBe("design-notes")
     expect(next.ok && pluginContentDigest(next.package)).not.toBe(pluginContentDigest(installed.package))
   } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+// I-07 R1:从 owner/repo#stable 的多插件仓库装的条目,来源记下 stable;查更新读的是 stable,不是 HEAD。
+test("a marketplace plugin installed from a named branch keeps that branch, and checking for updates reads that branch, not HEAD", async () => {
+  const fetched: string[] = []
+  const fetch = async (url: string) => { fetched.push(url); return fixtureFetch(url.replace(/\/tar\.gz\/stable$/, "/tar.gz/refs/heads/main")) }
+  const sources = createPluginSources({ catalog: async () => [], fetch })
+  const typed = parseGitHubSource("anthropics/claude-plugins-official#stable")!
+  const prepared = await sources.prepareCapture(await sources.captureGit(typed.repository, typed.ref, typed.path))
+  if (prepared.kind !== "marketplace") throw Error("expected a marketplace")
+  const converted = await sources.convertCandidate(prepared.entries.find(entry => entry.pluginKey === "context7")!.id)
+  if (!converted.ok) throw Error("fixture must convert")
+  const source = sourceOf(converted.capture)
+  expect(source).toMatchObject({ kind: "marketplace", ref: "stable", entryName: "context7", commit: fixtureCommit })
+  expect(validSource(source)).toBe(true)
+  fetched.length = 0
+  const updates = createPackageUpdateChecker({ installed: () => [{ graph: graphOf("claude:context7", { ...source, commit: "b".repeat(40) } as PackageSourceV1), version: null }], sources: createPluginSources({ catalog: async () => [], fetch }), catalogVersion: async () => undefined })
+  expect(await updates.check()).toMatchObject([{ status: "available", latest: fixtureCommit.slice(0, 12) }])
+  expect(fetched.some(url => url.endsWith("/anthropics/claude-plugins-official/tar.gz/stable"))).toBe(true)
+  expect(fetched.some(url => url.endsWith("/tar.gz/HEAD"))).toBe(false)
 })

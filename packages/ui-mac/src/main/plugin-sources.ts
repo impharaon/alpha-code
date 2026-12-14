@@ -1174,18 +1174,26 @@ function relevance(name: string, display: string, description: string, query: st
  * I-07: a GitHub plugin address as a person pastes it — `owner/repo`, `https://github.com/owner/repo[.git]`, either with
  * `#<branch|tag|commit>`, or `…/tree/<ref>[/<subdirectory>]`. Anything else is not a GitHub address (undefined).
  */
+const REF = /^(?!-)(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/
 export function parseGitHubSource(text: string): { repository: string; ref: string; path: string } | undefined {
   const value = text.trim()
   const hash = value.indexOf("#")
   const address = hash < 0 ? value : value.slice(0, hash)
   const named = hash < 0 ? undefined : value.slice(hash + 1)
-  if (named !== undefined && !/^(?!-)(?!.*\.\.)[\w.-]+(?:\/[\w.-]+)*$/.test(named)) return
+  if (named !== undefined && !REF.test(named)) return
+  // The URL parser silently resolves dot segments, even percent-encoded ones (`…/x/%2e%2e`), so they are refused as typed.
+  if (address.split("/").some((segment) => { try { return /^\.{1,2}$/.test(decodeURIComponent(segment)) } catch { return true } })) return
   const url = URL.parse(/^[\w.-]+\/[\w.-]+$/.test(address) ? "https://github.com/" + address : address)
   if (!url || url.protocol !== "https:" || url.hostname !== "github.com" || url.username || url.password || url.port || url.search) return
-  const parts = url.pathname.split("/").filter(Boolean)
-  if (parts.length > 2 && (parts[2] !== "tree" || !parts[3] || named !== undefined)) return
-  const repository = githubRepository("https://github.com/" + parts.slice(0, 2).join("/"))
-  return repository && parts.length >= 2 ? { repository, ref: parts[3] ?? named ?? "HEAD", path: parts.slice(4).join("/") } : undefined
+  const raw = url.pathname.split("/").filter(Boolean)
+  if (raw.length > 2 && (raw[2] !== "tree" || !raw[3] || named !== undefined)) return
+  const repository = githubRepository("https://github.com/" + raw.slice(0, 2).join("/"))
+  // The ref and subdirectory segments arrive percent-encoded; decoded, they pass the same checks as typed ones (`a%2F..%2Fb` is `a/../b`).
+  const decoded = (() => { try { return raw.slice(3).map(decodeURIComponent) } catch { return undefined } })()
+  const ref = decoded?.[0] ?? named ?? "HEAD"
+  const subdirectory = decoded?.slice(1).join("/") ?? ""
+  if (!repository || raw.length < 2 || !decoded || (decoded.length && !REF.test(ref)) || (subdirectory && !relativePath(subdirectory))) return
+  return { repository, ref, path: subdirectory }
 }
 function githubRepository(value: string): string | undefined {
   const url = URL.parse(value)

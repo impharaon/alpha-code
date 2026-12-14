@@ -44,11 +44,11 @@ export function createPackageUpdateChecker(deps: {
       return latest ? { candidateId, installed: source.commit.slice(0, 12), latest: latest.slice(0, 12), changed: latest !== source.commit } : undefined
     }
     if (source.kind === "marketplace") {
-      // A marketplace entry is found again through the marketplace that lists it: the repository it was installed from,
-      // or the ecosystem's official one when the entry points at a repository of its own.
+      // A marketplace entry is found again through the marketplace that lists it: the repository it was installed from
+      // (at the branch/tag the user named, HEAD when none), or the ecosystem's official one when the entry points at a repository of its own.
       const roots = [...new Set([source.repository, MARKETPLACE_REPOSITORIES[source.ecosystem]])]
       for (const root of roots) {
-        const capture = await deps.sources.captureGit(root, "HEAD").catch(() => undefined)
+        const capture = await deps.sources.captureGit(root, root === source.repository && source.ref ? source.ref : "HEAD").catch(() => undefined)
         const prepared = capture && await deps.sources.prepareCapture(capture).catch(() => undefined)
         const entry = prepared?.kind === "marketplace" ? prepared.entries.find(item => item.pluginKey === source.entryName) : undefined
         if (entry && deps.sources.isCommandCandidate(entry.id)) {

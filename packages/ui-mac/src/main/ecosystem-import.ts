@@ -182,17 +182,18 @@ export function detectCodexPlugins(home: string): ExternalPlugin[] {
   })
 }
 
-/** `<root>` 下所有 `.md`(相对路径,子目录照 Claude 的命令名保留;跳过隐藏项与属于已装插件的文件)。 */
-function markdownFiles(root: string, skip: readonly string[], relative = "", depth = 0): string[] {
+/** `<root>` 下所有 `.md`(相对路径,子目录照 Claude 的命令名保留;跳过隐藏项与属于已装插件的文件)。
+ *  符号链接只跟到 `<root>` 的真实路径之内:指出去的(如 `helper.md -> ~/.aws/credentials`)或解析不了的不读。 */
+function markdownFiles(root: string, skip: readonly string[], within: string, relative = "", depth = 0): string[] {
   return entriesOf(path.join(root, relative)).sort((a, b) => a.name.localeCompare(b.name)).flatMap((entry) => {
     if (entry.name.startsWith(".")) return []
     const rel = relative ? relative + "/" + entry.name : entry.name
     const file = path.join(root, rel)
     try {
       const real = fs.realpathSync(file)
-      if (skip.some((dir) => real === dir || real.startsWith(dir + path.sep))) return []
+      if (!real.startsWith(within + path.sep) || skip.some((dir) => real === dir || real.startsWith(dir + path.sep))) return []
       const stat = fs.statSync(file)
-      if (stat.isDirectory()) return depth < 4 ? markdownFiles(root, skip, rel, depth + 1) : []
+      if (stat.isDirectory()) return depth < 4 ? markdownFiles(root, skip, within, rel, depth + 1) : []
       return stat.isFile() && entry.name.endsWith(".md") ? [rel] : []
     } catch {
       return []
@@ -203,7 +204,8 @@ function markdownFiles(root: string, skip: readonly string[], relative = "", dep
 /** Claude 独立的命令或助手(`<root>/.claude/commands|agents/**.md`)合成一个来源,捕获树里放在同名目录下交给共享转换器。 */
 function claudeMarkdownSource(root: string, kind: "commands" | "agents", label: string, skip: readonly string[]): ExternalSourceDraft[] {
   const dir = path.join(root, ".claude", kind)
-  const found = markdownFiles(dir, skip)
+  const within = (() => { try { return fs.realpathSync(dir) } catch { return undefined } })()
+  const found = within ? markdownFiles(dir, skip, within) : []
   if (!found.length) return []
   const files = new Map(found.map((rel) => [kind + "/" + rel, new Uint8Array(fs.readFileSync(path.join(dir, rel)))]))
   return [{ source: "claude", name: found.map((rel) => rel.slice(0, -".md".length)).join("、"), origin: { capture: memoryCapture(dir, "claude", label, files) } }]

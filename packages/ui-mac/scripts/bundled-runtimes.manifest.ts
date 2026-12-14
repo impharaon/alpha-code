@@ -5,6 +5,7 @@
 import { join } from "node:path"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../src/shared/connector-launchers-manifest.ts"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../src/shared/document-build-paths.ts"
+import { CUA_DRIVER_RESOURCE_DIR, cuaDriverRuntimeFiles } from "../src/shared/computer-use-service.ts"
 import type { DesktopTarget } from "../src/shared/desktop-target.ts"
 
 /** 本期出包的两个目标(§4.1),定义在纯类型叶 src/shared/desktop-target.ts;构建契约与资源解析都向下 type import 它。 */
@@ -16,6 +17,7 @@ export type RuntimeCheck =
   | "document-assets"
   | "office-runtime"
   | "video-runtime"
+  | "cua-runtime"
   | "engine-assets"
   | "ripgrep"
   | "fence"
@@ -57,6 +59,8 @@ export interface BundledRuntimeManifest {
 
 export const RIPGREP_BUILD_DIR = join("native", "ripgrep", "build")
 export const VIDEO_RUNTIME_BUILD_DIR = join("native", "video-runtime", "build")
+/** DESIGN-computer-use §6:随包桌面操控原生运行时(cua-driver + 两份许可),按目标分子目录。 */
+export const CUA_DRIVER_BUILD_DIR = join("native", "cua-driver", "build")
 /** 引擎原生资源(node-pty / parcel watcher / FFI .node …),electron.vite.config.ts 拷来,整棵 asar 解包。 */
 export const ENGINE_ASSETS_DIR = "out/main/chunks/assets"
 /** The sidecar's sandboxed file worker (electron.vite.config.ts nodeEntrypoints); sidecar.ts finds it next to itself. */
@@ -101,6 +105,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     build("connector-launchers", ["bun", "./scripts/build-connector-launchers.ts"]),
     build("video-runtime", ["bun", "./scripts/build-video-runtime.ts"]),
     build("video-mcp", ["bun", "./scripts/build-video-mcp.ts"]),
+    build("cua-runtime", ["bun", "./scripts/build-cua-runtime.ts"]),
     build("icons", ["bun", "./scripts/copy-icons.ts"]),
     build("metainfo", ["bun", "./scripts/copy-metainfo.ts"]),
     build("db-expected", ["bun", "./scripts/gen-db-expected.ts"]),
@@ -146,6 +151,12 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       source: join(VIDEO_RUNTIME_BUILD_DIR, launcherDir(key)), destination: "video-mcp",
       nodeModulesSubpaths: ["node_modules"], requiredFiles: ["runtime.json"], runtimeFiles: runtimeOnlyFiles,
       checks: [{ stage: "beforePack", check: "video-runtime" }, { stage: "afterPack", check: "video-runtime" }, { stage: "afterSign", check: "video-runtime" }],
+    })),
+    ...BOTH.map((key) => resource({
+      id: `cua-driver-${key}`, targets: [key], build: ["cua-runtime"],
+      source: join(CUA_DRIVER_BUILD_DIR, launcherDir(key)), destination: CUA_DRIVER_RESOURCE_DIR,
+      requiredFiles: cuaDriverRuntimeFiles(key === MAC ? "darwin" : "win32"),
+      checks: [{ stage: "beforePack", check: "cua-runtime" }, { stage: "afterPack", check: "cua-runtime" }, { stage: "afterSign", check: "cua-runtime" }],
     })),
     resource({ id: "pinned-files", source: "resources/pinned-files.json", destination: "pinned-files.json" }),
     resource({ id: "office-mcp", source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["server.py"] }),

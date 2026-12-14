@@ -11,6 +11,7 @@ import {
   runtimeFilterPatterns,
   runtimeOnlyFiles,
   selectBundledBuilds,
+  selectBundledResources,
   type BundledResource,
   type BundledRuntimeManifest,
   type DesktopTarget,
@@ -53,6 +54,18 @@ test("prebuild order follows the declared edges, each node once, for both target
     ],
   }
   expect(selectBundledBuilds({ manifest: reordered, target: mac }).map((node) => node.id)).toEqual(["c", "a", "b"])
+})
+
+// DESIGN-computer-use §6: the bundled cua-driver ships per target, from its own build node, checked at every pack stage.
+test("cua-driver: one resource per target with the executable and both licenses, checked before pack, after pack and after sign", () => {
+  for (const [target, key, executable] of [[mac, "darwin-arm64", "cua-driver"], [win, "win32-x64", "cua-driver.exe"]] as const) {
+    const cua = selectBundledResources({ manifest: bundledRuntimes, target }).filter((item) => item.destination === "cua-driver")
+    expect(cua.map((item) => item.id)).toEqual([`cua-driver-${key}`])
+    expect(cua[0]!.build).toEqual(["cua-runtime"])
+    expect([...cua[0]!.requiredFiles].sort()).toEqual(["LICENSE", "THIRD_PARTY_NOTICES.md", executable].sort())
+    expect(cua[0]!.checks).toEqual(["beforePack", "afterPack", "afterSign"].map((stage) => ({ stage, check: "cua-runtime" })))
+    expect(selectBundledBuilds({ manifest: bundledRuntimes, target }).some((node) => node.id === "cua-runtime")).toBe(true)
+  }
 })
 
 test("the graph rejects a cycle, a missing dependency and a duplicate id", () => {

@@ -151,6 +151,12 @@ export async function verifyBundledRuntimes(input: {
           console.log(`[bundled-runtimes] ${item.id}: runtime filter removed ${dropped.length} inventory entries`)
         }
         await checkVideoRuntime(root, launcherTarget)
+      } else if (check === "cua-runtime") {
+        const { checkCuaRuntime } = await import("./build-cua-runtime")
+        // 第一方声明的摘要只在包内核对(构建目录旁没有声明):afterPack 时等于未签名字节,afterSign 时等于封口后的字节。
+        const declaration = input.stage === "beforePack" ? undefined : path.join(input.resourcesDir!, "office-mcp", "tools.json")
+        const found = checkCuaRuntime(root, launcherTarget, declaration)
+        if (found.length) throw new Error(found.join("\n"))
       } else if (check === "engine-assets") {
         const { assertPackagedEngineAssets } = await import("./target-arch")
         assertPackagedEngineAssets({ resourcesDir: input.resourcesDir!, packingArch: input.target.arch })

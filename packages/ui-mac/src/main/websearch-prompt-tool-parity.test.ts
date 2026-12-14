@@ -507,22 +507,25 @@ const retiredActionsIn = (rules: readonly Rule[]) =>
 const TOOL_REFERENCE = /(?<![A-Za-z0-9_-])(?:(?:cloud|codepuppy)_|codepuppy-computer-use_)[a-z0-9_]+/g
 /**
  * 形同工具名、但逐条核实过不是工具的写法(按上下文去掉,不按名字放行 —— 同一个名字被写成「调用它」仍会被点名):
- *   · `from codepuppy_office import` —— Office 技能让脚本导入的 Python 模块(office-excel.test.ts 真导入它);
- *     它不是配置键、不是环境变量,也不是模型可调的工具。
+ *   · `from codepuppy_office import` 与 `codepuppy_office.OfficeExcel` —— Office 技能让脚本导入的 Python 模块与它的类
+ *     (office-excel.test.ts 真导入它;WORKFLOW.md 写的是后一种);它不是配置键、不是环境变量,也不是模型可调的工具。
  */
-const NOT_TOOL_FORMS: readonly RegExp[] = [/from codepuppy_office import/g]
+const NOT_TOOL_FORMS: readonly RegExp[] = [/from codepuppy_office import/g, /codepuppy_office\.OfficeExcel\b/g]
 const toolReferencesIn = (text: string) => [
   ...new Set([...NOT_TOOL_FORMS.reduce((rest, form) => rest.replace(form, ""), text).matchAll(TOOL_REFERENCE)].map((match) => match[0])),
 ]
 
-/** 随包种子里每个第一方包的每份 `SKILL.md`(从提交进库的 ZIP 逐字节核验后解出,与安装同一条读法)。 */
+/**
+ * 随包种子里每个第一方包 `skills/` 树下的每份 Markdown(从提交进库的 ZIP 逐字节核验后解出,与安装同一条读法):
+ * `SKILL.md` 之外,技能按需读的 `references/*.md`、子技能与模板正文同样会被模型读到。
+ */
 async function seedSkillTexts(): Promise<Array<[string, string]>> {
   const resources = path.resolve(import.meta.dir, "../../resources")
   const out: Array<[string, string]> = []
   for (const item of readPreinstallSeed(resources).packages) {
     const files = await seedPackageFiles(resources, item)
     for (const [file, bytes] of files)
-      if (file.endsWith("SKILL.md")) out.push([`${item.id}:${file}`, new TextDecoder().decode(bytes)])
+      if (file.startsWith("skills/") && file.endsWith(".md")) out.push([`${item.id}:${file}`, new TextDecoder().decode(bytes)])
   }
   return out
 }
@@ -587,6 +590,7 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
     const unknown = (text: string) => toolReferencesIn(text).filter((name) => !registered.has(name))
     expect(unknown("call cloud_nonexistent, then cloud_status")).toEqual(["cloud_nonexistent"])
     expect(unknown("from codepuppy_office import OfficeExcel")).toEqual([])
+    expect(unknown("`codepuppy_office.OfficeExcel` is in site-packages")).toEqual([])
     expect(unknown("call codepuppy_office to recalculate")).toEqual(["codepuppy_office"])
     expect(unknown("CODEPUPPY_CLOUD_MCP_URL and codepuppy-identity.md")).toEqual([])
     // SPEC-computer-use BR-08:连字符的随包 MCP 工具名也被点名(`codepuppy-computer-use_*` 这种通配写法不是工具)。
@@ -600,8 +604,12 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
     // #1994:hosted 工具表 = ext 的工具 + 归到 `codepuppy` 的引擎管理 / 资源工具
     const registered = await registeredTools(directory, await upstreamManagementTools())
     // SPEC-computer-use:随包桌面操控的工具在连上之前就由第一方声明交给模型(core codepuppy-first-party-mcp.ts),名字 = 服务名_工具名。
-    for (const tool of JSON.parse(fs.readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")).formats[COMPUTER_USE_DECLARATION_ID].tools as { name: string; description?: string }[])
-      registered.set(`${COMPUTER_USE_MCP_NAME}_${tool.name}`, tool.description ?? "")
+    const declared = new Map(
+      (JSON.parse(fs.readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")).formats[COMPUTER_USE_DECLARATION_ID].tools as { name: string; description?: string }[]).map(
+        (tool) => [tool.name, tool.description ?? ""] as const,
+      ),
+    )
+    for (const [name, description] of declared) registered.set(`${COMPUTER_USE_MCP_NAME}_${name}`, description)
     const tiers: Record<string, Array<[string, string]>> = { identity: [], tool_text: [], skills: [], return: [] }
     for (const [label, arrange, access] of [
       ["登出", givenLoggedOut, "logged-out"],
@@ -619,10 +627,12 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
       tiers.tool_text!.push([`TOOL_TEXT.${tool}.description`, text.description])
       for (const [arg, desc] of Object.entries(text.args)) tiers.tool_text!.push([`TOOL_TEXT.${tool}.args.${arg}`, desc])
     }
+    // 随包桌面操控工具的说明也是第 1 层:第一方声明原样交给模型。
+    for (const [name, description] of declared) tiers.tool_text!.push([`${COMPUTER_USE_DECLARATION_ID}.tools.${name}.description`, description])
     tiers.skills = await seedSkillTexts()
-    // `#2010` 切片 B:预装种子里的桌面操控技能正文在第 2 层,且点名的是随包桌面操控工具(下面逐个核对已声明)。
-    expect(tiers.skills.filter(([file, text]) => file.startsWith(`${COMPUTER_USE_PACKAGE_ID}:`) && text.includes(`${COMPUTER_USE_MCP_NAME}_`)).map(([file]) => file))
-      .toEqual([`${COMPUTER_USE_PACKAGE_ID}:skills/computer-use/SKILL.md`])
+    // `#2010` 切片 B:预装种子里的桌面操控技能正文与它按需读的 references 在第 2 层,点名的是随包桌面操控工具(下面逐个核对已声明)。
+    expect(tiers.skills.filter(([file, text]) => file.startsWith(`${COMPUTER_USE_PACKAGE_ID}:`) && text.includes(`${COMPUTER_USE_MCP_NAME}_`)).map(([file]) => file).sort())
+      .toEqual(["SKILL.md", "references/browser.md", "references/macos.md", "references/windows.md", "references/workflow.md"].map((file) => `${COMPUTER_USE_PACKAGE_ID}:skills/computer-use/${file}`))
     tiers.return!.push(["CLOUD_RUN_RETURN_TEMPLATE", CLOUD_RUN_RETURN_TEMPLATE])
     // ADR-005 第 3 层:桌面操控宿主交回模型的缺权 / 断开 / 包已关的话。
     for (const [item, text] of Object.entries(COMPUTER_USE_PERMISSION_NOTES)) tiers.return!.push([`COMPUTER_USE_PERMISSION_NOTES.${item}`, text])

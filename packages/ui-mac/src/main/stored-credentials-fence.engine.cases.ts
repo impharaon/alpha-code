@@ -319,6 +319,14 @@ if (ARM === "production")
     expect(enabled.map((result) => result.status)).toEqual([expect.stringMatching(/^(pending|connected)$/)])
     for (let i = 0; i < 200 && !dumped().some((line) => line.env.TOKEN === FAKE.beta); i++) await Bun.sleep(50)
     expect(dumped().some((line) => line.env.TOKEN === FAKE.beta)).toBe(true)
+    // SPEC-stored-credentials-fence AC-02: enabling it succeeds, so before it is stopped the engine must read it connected (read-only poll)
+    const listing = async () => ((await running!.send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>
+    let servers = await listing()
+    for (let i = 0; i < 200 && servers.find((server) => server.name === "beta")?.status.status !== "connected"; i++) {
+      await Bun.sleep(50)
+      servers = await listing()
+    }
+    expect(servers.find((server) => server.name === "beta")?.status.status, JSON.stringify(servers)).toBe("connected")
     const disabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "disabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>
     expect(disabled.every((result) => result.status !== "connected")).toBe(true)
     // DESIGN-v033-core-reliability §4.6: a pull that times out or a table main cannot read asks main to recover; none did on this path

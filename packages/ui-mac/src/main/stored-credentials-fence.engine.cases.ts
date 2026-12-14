@@ -154,7 +154,7 @@ async function machine() {
   if (ARM === "tools" || ARM === "control") allowProject(host.projectDirectory)
   // AC-03 (E10): a non-listed position in the explicit file (what a hand-edited codepuppy.jsonc gives) — main recomposes before fork
   if (ARM === "tools" || ARM === "widen" || ARM === "control") {
-    const jsonc = path.join(globalRoot, "codepuppy.jsonc")
+    const jsonc = layoutPaths(userData).config
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
     writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)

@@ -28,6 +28,7 @@ import { engineGlobalConfigDirectory } from "./engine-paths"
 import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
 import { readMcpLeafStrict } from "./ext-config"
 import { engineModelsPath, explicitConfigPath, writeFactoryConfig, type ExplicitLayer } from "./engine-explicit-config"
+import { layoutPaths } from "./user-data-layout"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
@@ -61,10 +62,13 @@ import fs from "node:fs"
 import path from "node:path"
 import readline from "node:readline"
 import { explicitSkillDirs, watchExplicitSources } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}
+import { configureUserDataPath } from ${JSON.stringify(path.join(import.meta.dir, "user-data-path.ts"))}
 import { writeConfigTextAtomic } from ${JSON.stringify(path.join(import.meta.dir, "ext-config.ts"))}
 import { receiveToolPolicyWrite } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/src/policy/store.ts"))}
 import { normalizeEngineConfigDocument } from ${JSON.stringify(path.join(import.meta.dir, "../../../core/src/config/codepuppy-document-check.ts"))}
 const input = JSON.parse(process.argv[1])
+// production main sets userData at startup (index.ts); the watcher reads custom providers under it since #1877
+configureUserDataPath(input.userData)
 const stop = watchExplicitSources({ file: input.file, userFile: input.userFile, normalize: normalizeEngineConfigDocument, root: input.root, userConfig: input.userConfig, layer: input.layer, skills: () => explicitSkillDirs(input.factoryDirs, input.root), log: (line) => process.stderr.write(line + "\\n") })
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line)
@@ -93,7 +97,7 @@ process.stdout.write(JSON.stringify({ id: 0, ok: true }) + "\\n")
 `
 
 /** The unfenced "main": spawned before the fence; production watcher + main's writes. */
-async function startMain(input: { file: string; userFile: string; root: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
+async function startMain(input: { file: string; userFile: string; root: string; userData: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
   const child = childProcess.spawn(process.execPath, ["-e", MAIN, JSON.stringify(input)], { stdio: ["pipe", "pipe", "inherit"] })
   const waiting = new Map<number, (value: { ok?: true; error?: string }) => void>()
   readline.createInterface({ input: child.stdout! }).on("line", (line) => {
@@ -184,7 +188,8 @@ async function machine(arm: Arm) {
   })
   expect(host.userData).toBe(userData)
   const bootstrap = codepuppyBootstrap()
-  const jsonc = path.join(globalRoot, "codepuppy.jsonc")
+  // #1875(0a9d9010f7):用户的能力配置从 `<环境根>/codepuppy.jsonc` 移到四层布局的 `<userData>/config.jsonc`,围栏保护的也是它
+  const jsonc = layoutPaths(userData).config
   const ws = host.projectDirectory
   const configDir = bootstrap.paths.engineConfigDirectory
   const policyTarget = { file: "", partition: { account: "", workspace: "" } }
@@ -208,7 +213,7 @@ async function machine(arm: Arm) {
     fs.mkdirSync(path.dirname(policyTarget.file), { recursive: true })
     fs.writeFileSync(policyTarget.file, JSON.stringify({ version: 1, partition: policyTarget.partition, records: [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }] }))
     main = await startMain(
-      { file: host.explicit.file, userFile: host.explicit.userFile, root: host.explicit.root, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
+      { file: host.explicit.file, userFile: host.explicit.userFile, root: host.explicit.root, userData, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
       (reply) => queueMicrotask(() => portListeners.forEach((listener) => listener({ data: reply }))),
     )
     toMain = main.port
@@ -267,6 +272,8 @@ async function machine(arm: Arm) {
     credentials = await serveCredentialsFromOutside()
     const storage = bootstrap.paths.engineStorage
     Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: storage.cacheHome, XDG_STATE_HOME: storage.stateHome, OPENCODE_CONFIG_DIR: storage.config })
+    // main's half (#1877: package ledger + explicit file under <userData>/state) before the fence, as production main does before fork
+    await host.prepare()
     const execution = await installEngineExecutionFence(profile, ws, path.join(run, "worker"))
     console.log(`CF-ENGINE ${JSON.stringify({ arm, pid: process.pid, workerPid: execution.workerPid, deny: rules.deny, sandboxRoot: sandbox.root })}`)
     return { execution, host, main, credentials, ws, jsonc, configDir, globalRoot, userData, roots, home, callLog, policyTarget, bootstrap, plan: { ...plan, profile }, log }

@@ -380,7 +380,9 @@ export function codepuppyEngine(options: HostOptions) {
 
   let installedMcp = false
   const definitions = { ...(options.mcpCallLog ? { probe: { type: "local" as const, command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } } : {}), ...options.mcp }
-  const start = async (): Promise<Running> => {
+  // main 那一半(#1877 起写 `<userData>/state` 下的包账本与引擎显式文件):生产里 main 在围栏外、fork 之前做完。
+  // 在本进程装围栏的用例(network-egress 的 peer、engine-config-fence)须在装围栏前调它;start() 再调是空操作。
+  const prepare = async () => {
     if (!installedMcp && (options.mcpCallLog || options.mcp)) {
       try { packagesStore(userData) }
       catch { await closePackagesStore(); packageStoreFixture(userData); mcpLedgerRoots.add(userData) }
@@ -392,6 +394,9 @@ export function codepuppyEngine(options: HostOptions) {
       installedMcp = true
     }
     if (fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
+  }
+  const start = async (): Promise<Running> => {
+    await prepare()
 
     for (const target of content.plugins) if (path.isAbsolute(target) && target !== ext) registerRuntimePluginFixture(target)
     await startCredentials() // T1:每一代 start 都随 start 消息带当刻的整表(围栏外 main 在场时经它)
@@ -471,7 +476,7 @@ export function codepuppyEngine(options: HostOptions) {
       ...(converged ? { converge: converged } : {}),
     }
   }
-  return { start, reinject, slot, projectDirectory: slot.projectDirectory, userData, injection, explicit, content }
+  return { prepare, start, reinject, slot, projectDirectory: slot.projectDirectory, userData, injection, explicit, content }
 }
 
 /** ext 的策略存储(数据根 / 账户 / 工作区与 registerPolicy 同一套);ext 模块在沙箱就位之后才装载。 */

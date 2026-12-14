@@ -48,6 +48,8 @@ const post = (message: unknown) => process.send?.(message)
 const host = codepuppyEngine({ sandbox, name: "network-egress", modelBaseURL: "https://model.egress.test/v1", egressProxy: process.env.HTTPS_PROXY,
   mcp: { connector: { type: "local", command: [process.execPath, connector], environment: { CONNECTOR_TRIGGER: "connector-trigger.txt", CONNECTOR_RESULTS: "connector-results.jsonl" } } } })
 await assertEngineSandboxed(sandbox)
+// main's half (package ledger + explicit file under <userData>/state) runs before the fence, as production main does before fork (#1877)
+await host.prepare()
 const credentials = await serveCredentialsFromOutside()
 let engine: Running | undefined
 process.on("message", async (value: unknown) => {

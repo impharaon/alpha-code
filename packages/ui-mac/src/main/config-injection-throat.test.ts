@@ -81,6 +81,7 @@ import { CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-
 import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
 import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { writeComputerUseRuntimeSnapshot } from "./fixtures/cua-mcp/runtime"
 import { tryCodePuppyBootstrap, codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { handOverCredentials } from "../../test-component/credential-table"
 
@@ -391,17 +392,10 @@ function givenFullStack() {
 }
 
 /** 换一份干净的 userData 与 config 起点(同一测试内多轮注入时,读到的必须是这一轮写出的文件)。 */
-/** main 已发布的运行时快照里有随包 package:computer-use、其服务条目启用(结构与 writeRuntimeSnapshot 写出的同形)。 */
+/** main 已发布的运行时快照里有随包 package:computer-use、其服务条目启用。 */
 function givenComputerUseInstalled() {
   publishMainBootstrap({ userData, factorySkillDirs })
-  const file = runtimeSnapshotPath(codepuppyBootstrap().paths.globalRoot)
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const entry = { id: "mcp:codepuppy-computer-use", kind: "mcp", sourcePath: "README.md", sourceName: "codepuppy-computer-use", transport: "stdio",
-    command: [[{ binding: "bundledNode" }], [{ binding: "appResources" }, "/cua-mcp/server.js"], [{ binding: "projectDir" }]], environment: {} }
-  fs.writeFileSync(file, JSON.stringify({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{
-    packageId: "package:computer-use", name: "computer-use", provider: "bundled", scope: "global", packageRoot: path.join(userData, "pkg"), pluginData: userData,
-    manifestDigest: `sha256:${"a".repeat(64)}`, hostCode: false, entries: [{ entry, hostName: "codepuppy-computer-use", enabled: true, tripped: false }],
-    secrets: [], options: {}, secretRefs: {}, grants: [] }] }))
+  writeComputerUseRuntimeSnapshot(runtimeSnapshotPath(codepuppyBootstrap().paths.globalRoot), userData)
 }
 
 function freshRound() {

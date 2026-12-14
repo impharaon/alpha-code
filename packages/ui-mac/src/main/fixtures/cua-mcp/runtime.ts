@@ -22,3 +22,17 @@ export function writeCuaRuntimeFixture(resources: string, target: "darwin-arm64"
   writeFileSync(declaration, JSON.stringify(manifest))
   return directory
 }
+
+/**
+ * main's published runtime snapshot with the bundled package:computer-use installed and its service entry enabled, in the shape
+ * writeRuntimeSnapshot writes (the reader validates structure only). `file` is runtimeSnapshotPath(<globalRoot>).
+ */
+export function writeComputerUseRuntimeSnapshot(file: string, root: string) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const entry = { id: "mcp:codepuppy-computer-use", kind: "mcp", sourcePath: "README.md", sourceName: "codepuppy-computer-use", transport: "stdio",
+    command: [[{ binding: "bundledNode" }], [{ binding: "appResources" }, "/cua-mcp/server.js"], [{ binding: "projectDir" }]], environment: {} }
+  writeFileSync(file, JSON.stringify({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{
+    packageId: "package:computer-use", name: "computer-use", provider: "bundled", scope: "global", packageRoot: path.join(root, "pkg"), pluginData: root,
+    manifestDigest: `sha256:${"a".repeat(64)}`, hostCode: false, entries: [{ entry, hostName: "codepuppy-computer-use", enabled: true, tripped: false }],
+    secrets: [], options: {}, secretRefs: {}, grants: [] }] }))
+}

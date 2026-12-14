@@ -101,6 +101,9 @@ import { packageVersionFromRecordsV1 } from "./packages-store/queries"
 
 import { projectScopeIdentity } from "./packages-store/queries"
 import { createNativeSources } from "./native-sources"
+import { decodeHubEntityRef, packageEntityDetail } from "./hub-entity-detail"
+import type { HubEntityDetailResultV1 } from "../shared/hub-entity-detail"
+import { desktopUserDataPath } from "./user-data-path"
 import type { NativeSourceRowsResultV1 } from "../shared/native-source-view"
 
 
@@ -354,6 +357,7 @@ const nativeSources = createNativeSources({
     },
     pending: (directory) => reloads.pendingFor(directory ?? codepuppyUserWorkspaceDir()) !== undefined,
     defaultDirectory: () => codepuppyUserWorkspaceDir(),
+    ownRoots: () => [desktopUserDataPath()],
     requestReload: (reason, kind) => void reloads.request({ origin: kind === "plugin" ? "host-code" : "native-source", scope: "global", items: [], reason }),
     log: (line) => getLogger()?.warn(line),
   })
@@ -409,6 +413,22 @@ ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.listNativeSources, async (_event: Ipc
       return { ok: true, rows: await nativeSources.rows(project?.projectDir) }
     } catch (error) {
       getLogger().error(`[d6-native-sources] native source bindings unreadable: ${error instanceof Error ? error.message : String(error)}`)
+      return { ok: false, reason: "unreadable" }
+    }
+  })
+
+// 0.3.7 r2:定制中心单个技能 / 助手详情(只读)。包里的条目读包账本;本机条目只读此刻列表里看得见的那条绑定。
+ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.entityDetail, async (_event: IpcMainInvokeEvent, ref: unknown): Promise<HubEntityDetailResultV1> => {
+    await ledgerReady
+    const decoded = decodeHubEntityRef(ref)
+    if (!decoded) return { ok: false, reason: "not-found" }
+    try {
+      if (decoded.source === "package") return packageEntityDetail(decoded, installedPackages())
+      const project = decoded.projectDir === undefined ? undefined : resolveProjectEntry(decoded.projectDir)
+      if (project && !project.ok) return { ok: false, reason: "not-found" }
+      return await nativeSources.detail({ ...decoded, ...(project ? { projectDir: project.projectDir } : {}) })
+    } catch (error) {
+      getLogger().error(`[hub-entity-detail] unreadable: ${error instanceof Error ? error.message : String(error)}`)
       return { ok: false, reason: "unreadable" }
     }
   })

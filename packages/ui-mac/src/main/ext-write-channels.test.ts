@@ -7,7 +7,7 @@ test("package write channels name every supported main-owned operation", () => {
 
 test("read channels retain source preparation, installed state and hub queries", () => {
   expect(HUB_READ_CHANNELS).toEqual({ hubView: "ext-hub-view", hubRequest: "ext-hub-request", sourcesSearch: "ext-sources-search" })
-  expect(LOCAL_PACKAGE_READ_CHANNELS).toEqual({ preparePluginSource: "ext-prepare-plugin-source", listInstalledPackages: "ext-installed-packages", listNativeSources: "ext-native-sources", checkPackageUpdates: "ext-check-package-updates", preflightPackageSource: "ext-preflight-package-source" })
+  expect(LOCAL_PACKAGE_READ_CHANNELS).toEqual({ preparePluginSource: "ext-prepare-plugin-source", listInstalledPackages: "ext-installed-packages", listNativeSources: "ext-native-sources", checkPackageUpdates: "ext-check-package-updates", preflightPackageSource: "ext-preflight-package-source", entityDetail: "ext-entity-detail" })
 })
 
 test("read and write channel names are distinct", () => {

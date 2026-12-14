@@ -2016,6 +2016,7 @@ async function nativeFixture(input: { consent?: "granted" | "awaiting-consent" |
     consent: () => input.consent ?? "granted",
     pending: () => false,
     defaultDirectory: () => "/work/any",
+    ownRoots: () => [path.join(root, "user-data")],
     requestReload: (reason) => void reloads.push(reason),
     log: () => {},
   })

@@ -5,6 +5,8 @@
 // 生效与否仍由引擎下一代视图决定。
 import { nativeFileBlocked, nativeFileKey, NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource } from "../../../schema/src/codepuppy-project-config"
 import { nativeDirectoryLabel, nativeSourceScope, type NativeSourceActionResultV1, type NativeSourceRowV1 } from "../shared/native-source-view"
+import type { HubEntityDetailResultV1, HubEntityRefV1 } from "../shared/hub-entity-detail"
+import { nativeEntityDetail, nativeMarkdownHeader } from "./hub-entity-detail"
 import { realpathSync } from "node:fs"
 import { basename, dirname } from "node:path"
 import { readNativeSources, setNativeSourceState, syncNativeSources, type NativeSourceSyncWrite } from "./packages-store/native-sources"
@@ -20,6 +22,8 @@ export function createNativeSources(deps: {
   pending: (directory: string | undefined) => boolean
   /** 没打开项目时读引擎说明用的 Location(Code Puppy 的用户工作区)。 */
   defaultDirectory: () => string
+  /** Code Puppy 自己写的目录(桌面数据根,含引擎全局配置目录 engine-global):那里的文件不是用户的本机条目,旧版本落过账的绑定也不列。 */
+  ownRoots: () => readonly string[]
   requestReload: (reason: string, kind: NativeFileRef["kind"]) => void
   log: (line: string) => void
 }) {
@@ -42,7 +46,8 @@ export function createNativeSources(deps: {
           : row.kind === "agent" ? lists.agents.find((item) => item.id === row.entry || item.name === row.entry)
             : row.kind === "command" ? lists.commands.find((item) => item.name === row.entry)
               : undefined
-      const description = text(found)
+      // 引擎列表没给(条目关着、或被技能装载点拿掉)⇒ 从文件头补一句用途,不让卡片只写类型名。
+      const description = text(found) ?? (row.kind === "plugin" || row.kind === "mcp" ? undefined : nativeMarkdownHeader(row.file).description)
       if (description) described.set(nativeFileKey(row), description)
     }
   }
@@ -67,9 +72,11 @@ export function createNativeSources(deps: {
       if (!pending) changed.clear()
       const context = { home: deps.home, ...(directory ? { project: directory } : {}) }
       const consent = directory ? deps.consent(directory) : "granted"
+      const own = deps.ownRoots().map(canonical)
       const rows = bindings.flatMap((binding): NativeSourceRowV1[] => {
         const id = nativeFileKey(binding)
         const file = canonical(binding.file)
+        if (own.some((root) => file === root || file.startsWith(root.endsWith("/") ? root : root + "/"))) return []
         const scope = nativeSourceScope(file, context)
         const directories = [...(seen.get(id) ?? [])]
         const seenAsGlobal = directories.some((seenAt) => nativeSourceScope(file, { home: deps.home, project: seenAt }) === "global")
@@ -92,6 +99,11 @@ export function createNativeSources(deps: {
         const description = described.get(nativeFileKey(row))
         return description ? { ...row, description } : row
       })
+    },
+    /** 详情:只读一条此刻在列表里看得见的绑定(按它的身份核对),不接受任意路径。 */
+    async detail(ref: Extract<HubEntityRefV1, { source: "native" }>): Promise<HubEntityDetailResultV1> {
+      const row = (await this.rows(ref.projectDir)).find((item) => item.file === ref.file && item.kind === ref.kind && item.entry === ref.entry)
+      return row ? nativeEntityDetail(row) : { ok: false, reason: "not-found" }
     },
     async setState(intent: unknown): Promise<NativeSourceActionResultV1> {
       const action = decodeAction(intent)

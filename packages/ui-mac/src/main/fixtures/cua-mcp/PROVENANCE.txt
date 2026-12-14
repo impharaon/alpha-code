@@ -1,0 +1,12 @@
+wire-samples.json — tool results in cua-driver's MCP wire shape, for cua-daemon-host tests only.
+
+Source: trycua/cua tag cua-driver-rs-v0.73.7 (commit fb3fb6b9a05ac64c9a3775e226814aab2718a0c9).
+  · error envelope {content, isError, structuredContent.code | structuredContent.refusal.code} and the code
+    list: libs/cua-driver/rust/crates/cua-driver-core/src/server.rs:198-210 and its observation_tests (:1760-1775);
+  · check_permissions structured keys {accessibility, screen_recording, screen_recording_capturable}:
+    libs/cua-driver/rust/crates/platform-macos/src/tools/check_permissions.rs:610-614; text lines mirror :545-560.
+The PR tests never run the real driver (it can raise macOS privacy dialogs); the real tools/call path is checked
+once on the packaged app (docs/specs/computer-use/plan.md proof table).
+
+fake-cua-driver.ts — a stand-in executable for process lifecycle only (argv, environment, stdin liveness, exits).
+It answers tool calls only with the samples above.

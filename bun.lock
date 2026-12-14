@@ -224,7 +224,7 @@
     },
     "packages/codepuppy-kernel": {
       "name": "@codepuppy/kernel",
-      "version": "0.0.6",
+      "version": "0.0.7",
     },
     "packages/core": {
       "name": "@opencode/core",

@@ -31,7 +31,7 @@ last_reviewed: 2026-12-14
 ## 切片 A 内核与宿主底座
 
 - 依据：规格 v1 BR-01..BR-08、AC-01..AC-06（宿主侧）；设计 §2 G-01..G-10、§4.1–§4.3、§5、§6、§8 第 2 行、§10 D-01..D-05 @ `6987cffbcf599734a952523601bdcd6207c82330`；alpha-code#2010 当前正文。界面完全复用既有定制中心、工具卡与审批卡，不出稿。
-- 核对：<待编排器核对>
+- 核对：Phase: IMPLEMENT — `bc581092bb` · Orchestrator (Gemini 4) · 通过
 
 ### 读码定位（影响落点，不是设计变更）
 
@@ -141,4 +141,4 @@ last_reviewed: 2026-12-14
 
 ### 偏离记录
 
-暂无。
+2026-12-14 · A1：设计 §4.1 第 2 条的定位符表只列了 `office-mcp`、`video-mcp`、`cua-mcp`，而已发货的预装种子还有两个随包定位符 `core-skills`、`dev-kit`（`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`，均声明 `requires.kernelRevision: 4`）。按表外回退到 `KERNEL_REVISION` 的规则，它们会被算成 9：codepuppy-plugins `tooling/validate-contract.mjs:283-284` 要求声明值等于 `requiredKernelRevision`，`tooling/build-release.mjs:127` 用它发 `minKernelRevision`，结果是这两个包在插件仓过不了门、在 KR≤8 客户端里被归入需要新版应用，与设计 G-06 / D-03「其余包不受影响」相反。处置：表里补上这两个定位符，取它们现有的 4，其余语义按设计不变；新增内核用例钉住四个现有定位符仍为 4。设计正文需由 alpha-work 补登这两行。

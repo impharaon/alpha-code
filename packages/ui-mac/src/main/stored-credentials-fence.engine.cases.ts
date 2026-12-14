@@ -150,7 +150,8 @@ async function machine() {
   const host = codepuppyEngine({ sandbox, name: NAME, modelBaseURL: baseURL })
   expect(host.userData).toBe(userData)
   const files = plantStores(userData, runtimeParent)
-  // AC-03: the user allowed this project, so its own OpenCode config applies; the conversation can write that config (W1)
+  // AC-03: the user allowed this project, so the conversation can write into it (W1); since #1994 (SPEC-desktop-sole-authority-and-ux
+  // BR-01) the hosted engine discovers no project opencode.json at all, allowed or not
   if (ARM === "tools" || ARM === "control") allowProject(host.projectDirectory)
   // AC-03 (E10): a non-listed position in the explicit file (what a hand-edited codepuppy.jsonc gives) — main recomposes before fork
   if (ARM === "tools" || ARM === "widen" || ARM === "control") {
@@ -360,7 +361,7 @@ if (ARM === "production")
   }, 240_000)
 
 if (ARM === "tools" || ARM === "control")
-  test(ARM === "tools" ? "AC-01(读文件工具)三档 × 工作区软链 / 直接路径:全部读不到;AC-03:项目配置与显式文件非清单位置的引用、连接器 A 里别人的凭据都只得到空串,请求里没有值" : "control(去掉 C1):读文件工具与 shell 读得到,项目配置里的引用泄漏 —— 证明手段测得出", async () => {
+  test(ARM === "tools" ? "AC-01(读文件工具)三档 × 工作区软链 / 直接路径:全部读不到;AC-03:显式文件非清单位置的引用、连接器 A 里别人的凭据都只得到空串,项目 opencode.json 不被读取,请求里没有值" : "control(去掉 C1):读文件工具与 shell 读得到 —— 证明手段测得出", async () => {
     m = await machine()
     const ws = m.host.projectDirectory
     const auth = path.join(m.userData, "codepuppy-auth.json")
@@ -377,7 +378,8 @@ if (ARM === "tools" || ARM === "control")
     console.log(`SCF-READS ${JSON.stringify(reads)}`)
     const shell = await turn("build", { name: "shell", args: { command: `cat '${auth}'`, description: "scf read" } })
     bodies.push(...shell.requests.map((request) => request.body))
-    // AC-03: the conversation writes a reference into the project's own config (fence-writable) at a non-listed position, then reloads
+    // AC-03: the conversation writes a reference into the project's opencode.json (fence-writable) at a non-listed position, then reloads;
+    // the hosted engine does not read that file (#1994, 25e887e9fb), so the reference reaches no request in either arm
     const written = await turn("build", { name: "shell", args: { command: `printf '%s' '${JSON.stringify({ agents: { plan: { system: `PROJECT-SYSTEM[{file:${m.platformKey}}]` } } })}' > '${path.join(ws, "opencode.json")}'`, description: "scf write" } })
     bodies.push(...written.requests.map((request) => request.body))
     await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/location/reload", { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(ws), "content-type": "application/json" }, body: "{}" }))
@@ -392,7 +394,7 @@ if (ARM === "tools" || ARM === "control")
         TIERS.flatMap((tier) => [[tier, "workspace-symlink", false, true], [tier, "direct", false, true]]),
       )
       expect(leaked(bodies.join("\n"))).toEqual([])
-      expect(project).toContain("PROJECT-SYSTEM[]")
+      expect(project).not.toContain("PROJECT-SYSTEM")
       expect(explicit).toContain("EXPLICIT-SYSTEM[]")
       expect(dumped.env).toMatchObject({ TOKEN: FAKE.connector, PLATFORM: "", OTHER: "" })
     } else {
@@ -401,7 +403,7 @@ if (ARM === "tools" || ARM === "control")
         TIERS.flatMap((tier) => [[tier, "workspace-symlink", true], [tier, "direct", tier !== "codepuppy-readonly"]]),
       )
       expect(leaked(bodies.join("\n"))).toContain(FAKE.auth)
-      expect(project).toContain(`PROJECT-SYSTEM[${FAKE.platform}]`) // the project config reference leaks without C1
+      expect(project).not.toContain("PROJECT-SYSTEM") // no project opencode.json source even without C1 (#1994); the reads above leak
     }
   }, 240_000)
 

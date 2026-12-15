@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
 import type { MenuItemConstructorOptions } from "electron"
 import { join } from "node:path"
 import { DESKTOP_NATIVE_ENGLISH, type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole, type DesktopNativeKey } from "../shared/desktop-menu-contract"
+import { DESKTOP_NATIVE_TRANSLATIONS } from "../shared/desktop-native-translations"
 
 import { codepuppyDesktopMenu } from "../shared/desktop-menu-policy"
 import { UPDATER_ENABLED } from "./constants"
@@ -105,59 +106,10 @@ function showAboutDialog() {
   })
 }
 
-// UX-10 / I-22:系统菜单的标题与条目一律写中文(main 无 i18n,同「数据」菜单);「检查更新」的结果由窗口里的中文更新条就地给出。
-// 帮助菜单的文档与论坛仍指向上游站点,名字照实写「OpenCode 文档」。
-const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = {
-  "desktop.menu.app": "Code Puppy",
-  "desktop.menu.file": "文件",
-  "desktop.menu.edit": "编辑",
-  "desktop.menu.view": "显示",
-  "desktop.menu.go": "前往",
-  "desktop.menu.window": "窗口",
-  "desktop.menu.help": "帮助",
-  "desktop.menu.checkForUpdates": "检查更新…",
-  "desktop.menu.settings": "设置…",
-  "desktop.menu.reloadWebview": "重新载入页面",
-  "desktop.menu.restart": "重新启动",
-  "desktop.menu.exportLogs": "导出日志…",
-  "desktop.menu.newSession": "新对话",
-  "desktop.menu.openProject": "打开项目…",
-  "desktop.menu.newWindow": "新建窗口",
-  "desktop.menu.closeWindow": "关闭窗口",
-  "desktop.menu.undo": "撤销",
-  "desktop.menu.redo": "重做",
-  "desktop.menu.cut": "剪切",
-  "desktop.menu.copy": "复制",
-  "desktop.menu.paste": "粘贴",
-  "desktop.menu.delete": "删除",
-  "desktop.menu.selectAll": "全选",
-  "desktop.menu.toggleSidebar": "显示 / 隐藏侧边栏",
-  "desktop.menu.toggleTerminal": "显示 / 隐藏终端",
-  "desktop.menu.toggleFileTree": "显示 / 隐藏文件树",
-  "desktop.menu.reload": "重新载入",
-  "desktop.menu.toggleDeveloperTools": "开发者工具",
-  "desktop.menu.actualSize": "实际大小",
-  "desktop.menu.zoomIn": "放大",
-  "desktop.menu.zoomOut": "缩小",
-  "desktop.menu.toggleFullScreen": "进入 / 退出全屏",
-  "desktop.menu.back": "后退",
-  "desktop.menu.forward": "前进",
-  "desktop.menu.previousSession": "上一个对话",
-  "desktop.menu.nextSession": "下一个对话",
-  "desktop.menu.previousProject": "上一个项目",
-  "desktop.menu.nextProject": "下一个项目",
-  "desktop.menu.minimize": "最小化",
-  "desktop.menu.maximize": "最大化",
-  "desktop.menu.documentation": "OpenCode 文档",
-  "desktop.menu.supportForum": "支持论坛",
-  "desktop.menu.shareFeedback": "提交建议",
-  "desktop.menu.reportBug": "报告问题",
-}
-
-/** 系统菜单里一个 labelKey 的展示名:中文表优先,缺一条才回落上游英文表。 */
-export function nativeLabel(key: DesktopNativeKey): string {
-  return NATIVE_CHINESE[key] ?? DESKTOP_NATIVE_ENGLISH[key]
-}
+// UX-10 / I-22:系统菜单一律写中文,取 shared 的中文译文表(渲染进程同一份)。只改写三条:App 菜单不写上游品牌、
+// 「检查更新…」用 UX-10 定的写法、「重新载入页面」不带英文 Webview;缺一条才回落上游英文表(main 无 i18n,同「数据」菜单)。
+const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = { ...DESKTOP_NATIVE_TRANSLATIONS.zh, "desktop.menu.app": "Code Puppy", "desktop.menu.checkForUpdates": "检查更新…", "desktop.menu.reloadWebview": "重新载入页面" }
+export const nativeLabel = (key: DesktopNativeKey): string => NATIVE_CHINESE[key] ?? DESKTOP_NATIVE_ENGLISH[key]
 
 function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlatform): MenuItemConstructorOptions {
   if (entry.type === "separator") return { type: "separator" }
@@ -193,14 +145,8 @@ function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlat
 // `app.name` 是 Electron 应用名(main/index.ts 的 APP_NAMES:Code Puppy / Code Puppy Beta / Code Puppy Dev),
 // 它同时决定 macOS 钥匙串条目名 "<应用名> Safe Storage",只能随钥匙串改名迁移一起改(#1571),不为菜单文案动。
 // 身份名与显示名是两个旋钮,这里只拧显示名那个:给这三个角色显式 label,渠道后缀不进菜单。
-// I-22:Electron 角色的缺省文案是英文;没有 labelKey 的角色在这里写中文,带 labelKey 的(撤销 / 拷贝 / 缩放 …)取中文表。
-const ROLE_LABELS: Partial<Record<DesktopMenuRole, string>> = {
-  about: "关于 Code Puppy",
-  hide: "隐藏 Code Puppy",
-  hideOthers: "隐藏其他",
-  unhide: "全部显示",
-  quit: "退出 Code Puppy",
-}
+// I-22:Electron 角色的缺省文案是英文;没有 labelKey 的角色在这里写中文,带 labelKey 的(撤销 / 复制 / 缩放 …)取中文表。
+const ROLE_LABELS: Partial<Record<DesktopMenuRole, string>> = { about: "关于 Code Puppy", hide: "隐藏 Code Puppy", hideOthers: "隐藏其他", unhide: "全部显示", quit: "退出 Code Puppy" }
 
 function roleItem(role: DesktopMenuRole, labelKey?: DesktopNativeKey): MenuItemConstructorOptions {
   const item: MenuItemConstructorOptions = { role: role as NonNullable<MenuItemConstructorOptions["role"]> }

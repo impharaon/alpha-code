@@ -9,7 +9,11 @@
     "cron_period_s": 300,
     "stream_grace_s": 180,
     "settle_delivery_timeout_ms": 10000,
-    "settle_queue_batch_timeout_s": 10
+    "settle_queue_batch_timeout_s": 10,
+    "catalog_cache_ttl_ms": 30000,
+    "catalog_unknown_refresh_cooldown_ms": 5000,
+    "route_circuit_breaker": { "window_ms": 1800000, "consecutive_violations": 3, "window_violations": 5 },
+    "subscription_prices_fen": { "lite": 9800, "pro": 29800, "max": 59600 }
   },
   "auth": { "platform_access_clock_tolerance_s": 60, "mcp_access_clock_tolerance_s": 0, "upload_consent_clock_tolerance_s": 5 },
   "timeouts": {

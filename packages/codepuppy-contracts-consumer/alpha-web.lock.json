@@ -1,10 +1,10 @@
 {
   "repo": "impharaon/alpha-web",
-  "commit": "c57db7a2eb79ab4fd3033c8bebb840a3131e7bc1",
+  "commit": "c5c1869ce1cf2590a5596eadce95a7144f082efa",
   "files": [
     {
       "path": "contracts/web-identity/fixtures/consumers/alpha-code/endpoint-discovery.json",
-      "sha256": "ca909496e5bc867e8f1bd8ceaec3c666728579e0104897d8e644ba22eda6a415"
+      "sha256": "5d2dcb1cacb6b01ed402fcc1289950790cd7f33a63e5d3d96cd3f8ab8b28500e"
     },
     {
       "path": "contracts/web-account/fixtures/consumers/alpha-code/account-summary.json",

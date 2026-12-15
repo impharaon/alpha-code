@@ -31,11 +31,11 @@ The current `alpha-web` authorization-code and refresh-token responses include:
 {
   "endpoints": {
     "schema_version": 1,
-    "web": "https://alphacodeone.com",
-    "platform": "https://alpha-gateway.tidelabs.click",
-    "account": "https://account.alphacodeone.com",
-    "cloud": "https://alpha-cloud.tidelabs.click",
-    "mcp": "https://alpha-cloud.tidelabs.click/mcp"
+    "web": "https://codepuppy.cn",
+    "platform": "https://gateway.codepuppy.cn",
+    "account": "https://account.codepuppy.cn",
+    "cloud": "https://cloud.codepuppy.cn",
+    "mcp": "https://cloud.codepuppy.cn/mcp"
   }
 }
 ```
@@ -64,7 +64,7 @@ hatches: `CODEPUPPY_WEB_URL`, `CODEPUPPY_PLATFORM_URL`, `CODEPUPPY_ACCOUNT_URL`,
 `CODEPUPPY_CLOUD_URL`, and `CODEPUPPY_MCP_URL`.
 
 The desktop-facing account endpoint above is distinct from the service-to-
-service `ACCOUNT_URL=https://account.tidelabs.click` committed in Code Puppy platform
+service `ACCOUNT_URL=https://account-edge.codepuppy.cn` committed in Code Puppy platform
 Wrangler configuration. Do not exchange these hostnames without deployment and
 authentication evidence.
 

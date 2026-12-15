@@ -26,8 +26,9 @@ describe("CODEPUPPY_ENDPOINTS", () => {
     // "no tidelabs, workers.dev only". Since B PR #20 the gateway/cloud DO have custom domains
     // (alpha-gateway/alpha-cloud.tidelabs.click, live-probed /health+/v1/models 200 on 2026-07-08) and
     // workers.dev is the DEPRECATED host (mainland DNS poisoning) kept online only for old clients.
-    expect(CODEPUPPY_ENDPOINTS.platform).toBe("https://alpha-gateway.tidelabs.click")
-    expect(CODEPUPPY_ENDPOINTS.cloud).toBe("https://alpha-cloud.tidelabs.click")
+    // alpha-work#326: the registry pinned at alpha-platform@47af5a3 moves gateway/cloud to *.codepuppy.cn.
+    expect(CODEPUPPY_ENDPOINTS.platform).toBe("https://gateway.codepuppy.cn")
+    expect(CODEPUPPY_ENDPOINTS.cloud).toBe("https://cloud.codepuppy.cn")
     for (const url of [CODEPUPPY_ENDPOINTS.platform, CODEPUPPY_ENDPOINTS.cloud]) {
       expect(url).not.toContain("api.tidelabs.click") // the known-bad host must never come back
       expect(url).not.toContain("workers.dev") // and neither should the deprecated default

@@ -1161,10 +1161,12 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
       variants: effort(["低", "low"], ["中", "medium"], ["高", "high"]),
       evidence: `${CFG} minimax-m3.1-flash route:OR minimal…max 受理、none → 400「Reasoning is mandatory」;所以没有「关」档,三档取 low / medium / high`,
     },
-    "codepuppy:minimax-m3": {
-      leg: "openrouter:minimax/minimax-m3(唯一腿)",
+    // alpha-work#326 重锁 alpha-platform@47af5a3:平台 #655(61c1fa2)把 minimax-m3 下架、换成 minimax-m4(m3 写进 aliases)。
+    // 读数取自同一提交里平台自己的记录(该 route 的 reasoningWire,2026-12-05 实打),本票不重打。
+    "codepuppy:minimax-m4": {
+      leg: "openrouter:minimax/minimax-m4(唯一腿)",
       variants: effort(["低", "low"], ["中", "medium"], ["高", "high"]),
-      evidence: `${CFG} minimax-m3 route:OR bogus-value → 400,none → reasoning 0,七值受理;三档取其中的 low / medium / high`,
+      evidence: `alpha-platform@47af5a3 docs/verification/2026-12-05-models-minimax-m4/summary-cells.txt:OR minimal…max 受理、bogus-value → 400、none → 400「Reasoning is mandatory」;所以没有「关」档,三档取 low / medium / high`,
     },
     "codepuppy:kimi-k3.1-pro": {
       leg: "openrouter:moonshotai/kimi-k3.1-pro(唯一腿)",

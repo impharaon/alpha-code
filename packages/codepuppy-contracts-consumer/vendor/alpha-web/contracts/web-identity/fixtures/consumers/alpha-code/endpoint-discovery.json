@@ -5,9 +5,9 @@
   "value": {
     "schema_version": 1,
     "web": "https://codepuppy.cn",
-    "platform": "https://alpha-gateway.tidelabs.click",
+    "platform": "https://gateway.codepuppy.cn",
     "account": "https://account.codepuppy.cn",
-    "cloud": "https://alpha-cloud.tidelabs.click",
-    "mcp": "https://alpha-cloud.tidelabs.click/mcp"
+    "cloud": "https://cloud.codepuppy.cn",
+    "mcp": "https://cloud.codepuppy.cn/mcp"
   }
 }

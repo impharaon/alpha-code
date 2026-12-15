@@ -91,12 +91,12 @@ test("successful index and pinned archive bytes are reused within the applicatio
   const two = await sources.captureCandidate(id)
   expect(one.ok && two.ok && one.capture === two.capture).toBe(true)
   // §4.7:每份清单先请求一次转发入口(本夹具不答)再取原地址;两次搜索之间索引与归档都复用,所以原地址仍是 5 次、转发各 1 次。
-  expect(requests.filter((url) => !url.startsWith("https://alpha-github-hk.tidelabs.click/"))).toHaveLength(5)
-  expect(requests.filter((url) => url.startsWith("https://alpha-github-hk.tidelabs.click/")).sort()).toEqual([
+  expect(requests.filter((url) => !url.startsWith("https://github-hk.codepuppy.cn/"))).toHaveLength(5)
+  expect(requests.filter((url) => url.startsWith("https://github-hk.codepuppy.cn/")).sort()).toEqual([
     RELAY_CLAUDE, RELAY_CODEX,
-    "https://alpha-github-hk.tidelabs.click/codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
-    "https://alpha-github-hk.tidelabs.click/mcp-registry/v0.1/servers?search=playwright&version=latest",
-    "https://alpha-github-hk.tidelabs.click/npmjs/-/v1/search?text=playwright%20keywords%3Aopencode-plugin&size=250&from=0",
+    "https://github-hk.codepuppy.cn/codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
+    "https://github-hk.codepuppy.cn/mcp-registry/v0.1/servers?search=playwright&version=latest",
+    "https://github-hk.codepuppy.cn/npmjs/-/v1/search?text=playwright%20keywords%3Aopencode-plugin&size=250&from=0",
   ].sort())
   expect(requests.every((url) => !url.includes("api.github.com"))).toBe(true)
 })
@@ -800,8 +800,8 @@ test("R14 A10 install preparation reuses one catalog lookup inside its request w
 // DESIGN-domestic-cloud-connectivity §4.7(切片二)、§8 E-5:Claude、Codex 两份市场清单先经香港 GitHub 转发入口(§4.5 白名单最后两行),
 // 转发那一次最多 10 s,任何失败都改取原 raw 地址;两次都失败才报该来源失败,SourceStatusV1 形状不变。转发入口的字节就是同一份清单,
 // 所以桩把转发地址映射回录制好的 raw 字节;时间只经假时钟推进。
-const RELAY_CLAUDE = "https://alpha-github-hk.tidelabs.click/raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"
-const RELAY_CODEX = "https://alpha-github-hk.tidelabs.click/raw/openai/plugins/main/.agents/plugins/marketplace.json"
+const RELAY_CLAUDE = "https://github-hk.codepuppy.cn/raw/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"
+const RELAY_CODEX = "https://github-hk.codepuppy.cn/raw/openai/plugins/main/.agents/plugins/marketplace.json"
 const RAW_CLAUDE = "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json"
 const RAW_CODEX = "https://raw.githubusercontent.com/openai/plugins/main/.agents/plugins/marketplace.json"
 const relayToRaw = (address: string) => address === RELAY_CLAUDE ? RAW_CLAUDE : address === RELAY_CODEX ? RAW_CODEX : undefined
@@ -820,7 +820,7 @@ test("§4.7 E-5 转发入口答清单:两个来源经转发成功,不请求原 r
   expect(result.sources.find((source) => source.source === "claude-marketplace")).toMatchObject({ status: "ok", matched: 1 })
   expect(result.sources.find((source) => source.source === "codex-marketplace")).toMatchObject({ status: "ok" })
   expect((await sourcesModule()).allPluginSourcesSucceeded(result.sources)).toBe(true)
-  expect(requested.filter((address) => address.startsWith("https://alpha-github-hk.tidelabs.click/raw/")).sort()).toEqual([RELAY_CLAUDE, RELAY_CODEX])
+  expect(requested.filter((address) => address.startsWith("https://github-hk.codepuppy.cn/raw/")).sort()).toEqual([RELAY_CLAUDE, RELAY_CODEX])
   expect(requested.some((address) => address.startsWith("https://raw.githubusercontent.com/"))).toBe(false)
 })
 
@@ -1129,7 +1129,7 @@ test("four marketplaces relay searches, details and allowlisted archives before 
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => {
     requested.push(url)
     const parsed = new URL(url)
-    if (parsed.hostname !== "alpha-github-hk.tidelabs.click") throw new Error("origin must not be needed")
+    if (parsed.hostname !== "github-hk.codepuppy.cn") throw new Error("origin must not be needed")
     const original = parsed.pathname.startsWith("/raw/") ? "https://raw.githubusercontent.com" + parsed.pathname.slice(4)
       : parsed.pathname.startsWith("/codeload/") ? "https://codeload.github.com" + parsed.pathname.slice(9)
       : parsed.pathname.startsWith("/npmjs/") ? "https://registry.npmjs.org" + parsed.pathname.slice(6)
@@ -1151,7 +1151,7 @@ test.each([429, 503])("all marketplace relay failures fall back once to origin (
   const requested: string[] = []
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async url => {
     requested.push(url)
-    if (new URL(url).hostname === "alpha-github-hk.tidelabs.click") return new Response("unavailable", { status, headers: { "retry-after": "3600" } })
+    if (new URL(url).hostname === "github-hk.codepuppy.cn") return new Response("unavailable", { status, headers: { "retry-after": "3600" } })
     return fixtureFetch(url)
   } })
   const result = await sources.searchSources("skills")
@@ -1159,7 +1159,7 @@ test.each([429, 503])("all marketplace relay failures fall back once to origin (
   const candidate = result.candidates.find(candidate => candidate.upstream.npm === npm.name)!
   expect(await sources.captureCandidate(candidate.id)).toMatchObject({ ok: true })
   expect(requested.filter(url => url === npm.tarballUrl)).toHaveLength(1)
-  expect(requested.filter(url => url === "https://alpha-github-hk.tidelabs.click/npmjs" + new URL(npm.tarballUrl).pathname)).toHaveLength(1)
+  expect(requested.filter(url => url === "https://github-hk.codepuppy.cn/npmjs" + new URL(npm.tarballUrl).pathname)).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.npmjs.org/-/v1/search?"))).toHaveLength(1)
   expect(requested.filter(url => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?"))).toHaveLength(1)
 })

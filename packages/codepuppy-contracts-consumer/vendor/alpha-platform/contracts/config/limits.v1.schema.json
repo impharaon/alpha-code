@@ -80,6 +80,68 @@
           "type": "integer",
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
+        },
+        "catalog_cache_ttl_ms": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "catalog_unknown_refresh_cooldown_ms": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "route_circuit_breaker": {
+          "type": "object",
+          "properties": {
+            "window_ms": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "consecutive_violations": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "window_violations": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "window_ms",
+            "consecutive_violations",
+            "window_violations"
+          ],
+          "additionalProperties": false
+        },
+        "subscription_prices_fen": {
+          "type": "object",
+          "properties": {
+            "lite": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "pro": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "max": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "lite",
+            "pro",
+            "max"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -90,7 +152,11 @@
         "cron_period_s",
         "stream_grace_s",
         "settle_delivery_timeout_ms",
-        "settle_queue_batch_timeout_s"
+        "settle_queue_batch_timeout_s",
+        "catalog_cache_ttl_ms",
+        "catalog_unknown_refresh_cooldown_ms",
+        "route_circuit_breaker",
+        "subscription_prices_fen"
       ],
       "additionalProperties": false
     },

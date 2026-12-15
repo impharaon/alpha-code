@@ -29,7 +29,7 @@ describe("immutable Alpha contract pin", () => {
   test("the platform lock resolves to the exact immutable alpha-platform commit", async () => {
     const lock = await Bun.file(resolve(root, "alpha-platform.lock.json")).json()
     expect(lock.repo).toBe("impharaon/alpha-platform")
-    expect(lock.commit).toBe("f54a3ee2ed91c8260670e4da7121fc47b3735afd")
+    expect(lock.commit).toBe("47af5a3e69b2100b2aa7abf336f1d6e3d5a8aec9")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 

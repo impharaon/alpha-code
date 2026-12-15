@@ -352,16 +352,16 @@
         }
       },
       {
-        "id": "minimax-m3",
+        "id": "minimax-m4",
         "object": "model",
         "provider": "openrouter",
         "min_plan": "free",
         "pricing_multiplier": {
-          "input": 2,
-          "output": 2
+          "input": 2.7,
+          "output": 2.6
         },
         "display": {
-          "name": "MiniMax M3",
+          "name": "MiniMax M4",
           "brand": "minimax",
           "reasoning": true,
           "variants": {

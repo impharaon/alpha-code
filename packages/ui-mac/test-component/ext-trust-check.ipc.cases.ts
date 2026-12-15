@@ -4,7 +4,8 @@
 //   · 决定只落 main 的 SQLite 账本并发布到只读运行期快照,项目里的文件一个字节都不动;
 //   · 没有可执行扩展不弹;「允许」没勾知情框不落盘;拒绝也记、之后不弹;
 //   · S11 决定绑定规范项目路径；确认框开着期间目录被换掉 ⇒ 这次决定不落到新目录上;
-//   · 确认框的外观与文案:除了删掉「存于本项目 .codepuppy/prefs.json」那个括号,一个字都不变。
+//   · 确认框的外观与文案:除了删掉「存于本项目 .codepuppy/prefs.json」那个括号,一个字都不变;
+//   · I-47:只有本机项目技能的项目,在定制中心卡上点「允许」⇒ 同一个确认框列出这些条目并记下决定(打开会话时仍不弹)。
 // 由 src/main/subprocess-cases.test.ts 起独立子进程跑(要先 mock 掉 electron 再 import 真的 ext-ipc)。
 
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
@@ -71,6 +72,7 @@ mock.module("../src/main/remote-catalog", () => ({
 }))
 
 const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
+const { buildNativeFileSync } = await import("../src/main/codepuppy-sidecar-messages")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 const { projectTrustIdentity, readProjectTrustEntry } = await import("../src/main/project-trust-truth")
 const { initializePackagesStore, closePackagesStore } = await import("../src/main/packages-store/service")
@@ -81,7 +83,7 @@ delete process.env.CODEPUPPY_GLOBAL_DIR
 initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
 let viewCalls = 0
 let readView: (directory: string) => Promise<ProjectConfigView | undefined> = async (directory) => ({ directory, trusted: false, complete: true, points: { config: "done" }, withheld: [] })
-registerExtIpcHandlers(userData, "dev", async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }), home, undefined, (directory) => { viewCalls++; return readView(directory) })
+const registered = registerExtIpcHandlers(userData, "dev", async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }), home, undefined, (directory) => { viewCalls++; return readView(directory) })
 
 afterAll(async () => { await closePackagesStore(); rmSync(tmp, { recursive: true, force: true }) })
 
@@ -106,8 +108,8 @@ function makeProject(options: { plugin?: boolean; dir?: string; jsonc?: unknown 
   return realpathSync(dir)
 }
 
-const trustCheck = async (directory: string) =>
-  (await handlers.get("ext-trust-check")!({ sender: { id: 1 } }, directory)) as { prompted: boolean; granted: boolean; persistError?: string; reason?: string; incomplete?: boolean }
+const trustCheck = async (directory: string, origin?: string) =>
+  (await handlers.get("ext-trust-check")!({ sender: { id: 1 } }, directory, origin)) as { prompted: boolean; granted: boolean; persistError?: string; reason?: string; incomplete?: boolean }
 const recorded = (directory: string) => {
   return readProjectTrustEntry(projectTrustIdentity(directory)!, () => {})
 }
@@ -318,4 +320,53 @@ test("审查9:视图请求沿用会话路由的符号链接拼写,仍按规范�
   readView = async () => withItems(directory, [])
   expect(await trustCheck(other)).toEqual({ prompted: false, granted: false, incomplete: true })
   expect(recorded(other)).toBeUndefined()
+})
+
+// I-47:ext 每代把发现的本机文件来源交给 main(生产消息与生产 receive);定制中心的本机条目读同一份绑定。
+let syncId = 0
+const syncNative = (directory: string, sources: { file: string; kind: "skill" | "agent" | "command"; entry: string; active: boolean }[]) =>
+  new Promise<unknown>((resolve) => {
+    registered.codepuppySidecar.receive(buildNativeFileSync({ id: ++syncId, directory, sources }), resolve, async () => ({ error: "unavailable" }), async () => ({ ok: false, error: "unavailable" }))
+  })
+const nativeRows = async (directory: string) =>
+  ((await handlers.get("ext-native-sources")!({ sender: { id: 1 } }, directory)) as { ok: true; rows: { entry: string; consent?: string }[] }).rows
+
+test("I-47 只有本机项目技能、命令、助手的项目:卡上点「允许」⇒ 同一个确认框列出它们、记下决定,条目不再等待同意;打开会话时仍不弹", async () => {
+  const dir = makeProject({ plugin: false })
+  const root = join(dir, ".codepuppy")
+  mkdirSync(join(root, "commands"), { recursive: true })
+  writeFileSync(join(root, "commands", "ship.md"), "---\ndescription: d\n---\nTEXT")
+  mkdirSync(join(root, "agents"), { recursive: true })
+  writeFileSync(join(root, "agents", "writer.md"), "---\ndescription: d\n---\nTEXT")
+  await syncNative(dir, [
+    { file: join(root, "skills", "notes", "SKILL.md"), kind: "skill", entry: "notes", active: true },
+    { file: join(root, "commands", "ship.md"), kind: "command", entry: "ship", active: true },
+    { file: join(root, "agents", "writer.md"), kind: "agent", entry: "writer", active: true },
+  ])
+  expect((await nativeRows(dir)).map((row) => [row.entry, row.consent])).toEqual([["notes", "awaiting-consent"], ["ship", "awaiting-consent"], ["writer", "awaiting-consent"]])
+  // 打开会话时只问可执行物(规格 AC-05:只有技能的项目不弹框)
+  expect(await trustCheck(dir)).toEqual({ prompted: false, granted: false })
+  expect(shown).toEqual([])
+  answer = { response: 0, checkboxChecked: true }
+  expect(await trustCheck(dir, "hub-allow")).toEqual({ prompted: true, granted: true })
+  expect(shown).toHaveLength(1)
+  // 没有可执行物:文案只说这些条目与这次决定的后果,不说「可执行扩展」,也不说「技能不受影响」。
+  expect(shown[0]).toEqual({
+    type: "question",
+    title: "项目自带扩展加载确认(首次)",
+    message: "允许这个项目自带的扩展?",
+    detail:
+      "此项目带有以下扩展:\n· 技能:notes\n· 命令:/ship\n· 助手:writer\n\n" +
+      "允许后它们在这个项目里照常可用;这个项目以后带上的连接器、插件等会运行程序的扩展,也按这次的决定加载。\n\n" +
+      "本决定按项目记录一次,之后不再重复询问。",
+    buttons: ["允许", "不允许"],
+    defaultId: 1,
+    cancelId: 1,
+    checkboxLabel: "我了解这个项目以后带上的程序也会按此决定在本机运行",
+    checkboxChecked: false,
+  })
+  expect(recorded(dir)).toMatchObject({ version: 1, granted: true })
+  expect((await nativeRows(dir)).map((row) => row.consent)).toEqual([undefined, undefined, undefined])
+  expect(await trustCheck(dir, "hub-allow")).toEqual({ prompted: false, granted: true })
+  expect(shown).toHaveLength(1)
 })

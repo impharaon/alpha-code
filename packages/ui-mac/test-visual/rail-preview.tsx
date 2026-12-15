@@ -3,6 +3,7 @@
 // NativeDocument + NativeSlot)与它们自己导入的 CSS;只桩 IPC。原生视图(网页 / PDF / Office)画在 main 的
 // WebContentsView 上,所以它占的位置只看朝 main 去的那条边:每次 nativeView.place 的放置都记在 window.__placements。
 // 文件字节来自仓库里的真实样本(Office 结构闸要读真 OOXML)。
+import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
@@ -71,10 +72,21 @@ const TEXT: Record<string, string> = {
 const directory = "/Users/me/orbit-web"
 const identity = { serverKey: "sidecar", directory, sessionID: "ses_1" }
 
-type Harness = { __placements: NativePlacement[]; __links: string[]; __openPreview: (relPath: string) => void; __openInlinePreview: (url: `data:${string}`) => void; __harnessReady: boolean }
+type Harness = {
+  __placements: NativePlacement[]
+  __links: string[]
+  /** `?scene=terminal`:终端交给 PTY 的尺寸与键入(生产视图的 onSize / onInput)。 */
+  __ptySizes: Array<{ cols: number; rows: number }>
+  __ptyInput: string[]
+  __openPreview: (relPath: string) => void
+  __openInlinePreview: (url: `data:${string}`) => void
+  __harnessReady: boolean
+}
 const harness = window as unknown as Harness
 harness.__placements = []
 harness.__links = []
+harness.__ptySizes = []
+harness.__ptyInput = []
 
 const reads = new Map<string, Uint8Array>()
 let nextRead = 0
@@ -126,19 +138,26 @@ Object.defineProperty(window, "api", {
 })
 
 // `?scene=terminal`:终端页签挂一个真终端视图(生产 createEngineOutput + createTerminalView,Ghostty WASM 真画布),
-// 写一行提示符;没有 PTY,输入不去任何地方。脚条与 owner 0.3.5 截图同:运行中 · zsh · 沙箱开启。
+// 写一行提示符;没有 PTY,交给它的尺寸与键入记在 window.__ptySizes / __ptyInput。聚焦请求与生产同形(打开终端页签时请求、
+// 视图就绪后交焦点并撤销)。脚条与 owner 0.3.5 截图同:运行中 · zsh · 沙箱开启。
 const terminalScene = new URLSearchParams(location.search).get("scene") === "terminal"
 // `?review=1`:会话右栏(生产 SessionRightRail)多一个「审查」页签,四个页签同排在默认 400px 宽里,量窄栏的页签栏。
 const reviewTab = new URLSearchParams(location.search).has("review")
 const views = new Map<string, TerminalView>()
+const [focusRequest, setFocusRequest] = createSignal<string>()
 const terminalSessions = {
   all: () => [{ id: "pty_1", title: "Terminal 1", titleNumber: 1 }],
-  focusRequest: () => undefined,
-  cancelFocus: () => {},
+  focusRequest,
+  cancelFocus: () => setFocusRequest(undefined),
   view(id: string) {
     let view = views.get(id)
     if (!view) {
-      view = createTerminalView({ onInput: () => {}, onSize: () => {}, openLink: () => {}, passthrough: () => false })
+      view = createTerminalView({
+        onInput: (data) => void harness.__ptyInput.push(data),
+        onSize: (cols, rows) => void harness.__ptySizes.push({ cols, rows }),
+        openLink: () => {},
+        passthrough: () => false,
+      })
       view.write("Last login: Tue Dec  8 21:36:02 on ttys001\r\nuser@mac project % ")
       views.set(id, view)
     }
@@ -153,8 +172,8 @@ const terminalChannel: CodePuppyTerminalEngineChannel = {
   open: () => {},
   close: () => {},
   create: () => {},
-  requestFocus: () => {},
-  cancelFocus: () => {},
+  requestFocus: (id) => setFocusRequest(id),
+  cancelFocus: () => setFocusRequest(undefined),
   footStatus: () => ({ running: true, shell: "zsh" }),
   EngineOutput: createEngineOutput(terminalSessions),
 }

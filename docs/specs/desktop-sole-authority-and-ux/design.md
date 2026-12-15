@@ -194,6 +194,8 @@ type ImportSelectedCandidates = (input: {
 
 仅用户请求后读 Claude 插件/外部 MCP；复用 `detectClaudePlugins/detectExternalMcp` 的适配能力，但删除后者的上游配置扫描分支。参数严格解码、去重，空选择返回成功空集合且无重载。不隐式导入 Claude 文件中的秘密；声明的 credentials 进入同一凭据引导。
 
+候选来源（I-05）：Claude Code = 用户级已装插件、`~/.claude.json` 的 MCP、`~/.claude/commands`、`~/.claude/agents`、`~/.claude/skills`；Codex = `~/.codex/config.toml` 中启用的已装插件（内容取自 `~/.codex/plugins/cache`）与 `[mcp_servers.*]`（`enabled = false` 跳过）、`~/.agents/skills`、`~/.codex/skills`。MCP、命令、助手各合成一棵只含该段内容的捕获树，经同一个共享转换器转换，字面凭据转成密钥需求。作用域为项目时另列该项目里的同类来源（`.claude/skills|commands|agents`、`.mcp.json`、`.codex/config.toml`、`.agents/skills`），同名技能项目优先。
+
 批次先解析/准备、复用包准入与 host-code 授权，不额外重复确认；再一个 packages.db 事务提交所有选中包并发布一个 revision，afterCommit 合并一次定向收敛/必要重载。任一准备失败不提交部分列表；返回 source_changed 后保留抽屉选择供刷新，无新增到期限制。凭据引导逐目标复用 §4.3，不把全部已装包设为 busy。
 
 #### 4.2.2 RuntimeSnapshotCache / SnapshotIndex

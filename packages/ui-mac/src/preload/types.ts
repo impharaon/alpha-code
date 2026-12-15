@@ -1156,8 +1156,9 @@ export type ElectronAPI = {
       intent: UninstallKeyIntent,
       genId: string,
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
-    /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
-    trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
+    /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。
+     *  `hub-allow`(I-47)= 用户在定制中心卡上点了「允许」:没有可执行物时,同一个确认框问项目里等待同意的本机条目。 */
+    trustCheck: (directory: string, origin?: "hub-allow") => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
     /** ADR-030(#372):收回的 project 受管安装 —— 残留只读检测(项目打开位点另有 loud 日志)。
      *  unknown 店 / orphan agent 面 = 只报告;cleanBlockers = 账本失据,清理会整单拒。 */
     projectResidualsCheck: (projectDir: string) => Promise<

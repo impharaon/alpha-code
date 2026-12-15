@@ -33,13 +33,13 @@ describe("alpha-web endpoint-discovery consumer fixture", () => {
     expect(published.expect).toBe("valid")
 
     // alpha-web#283 的 6154104 顺带带进了 #166 的品牌域名切换(web / account → codepuppy.cn);
-    // platform / cloud / mcp 的域名迁移归 alpha-platform#556,不在本 pin 里。
+    // alpha-work#326 的 c5c1869 再把 platform / cloud / mcp 切到 *.codepuppy.cn。
     expect(decodeEndpointDiscovery(published.value)).toEqual({
       web: "https://codepuppy.cn",
-      platform: "https://alpha-gateway.tidelabs.click",
+      platform: "https://gateway.codepuppy.cn",
       account: "https://account.codepuppy.cn",
-      cloud: "https://alpha-cloud.tidelabs.click",
-      mcp: "https://alpha-cloud.tidelabs.click/mcp",
+      cloud: "https://cloud.codepuppy.cn",
+      mcp: "https://cloud.codepuppy.cn/mcp",
     })
   })
 

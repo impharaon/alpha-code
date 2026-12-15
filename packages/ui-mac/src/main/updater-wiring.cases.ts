@@ -17,7 +17,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ReleaseManifestV1 } from "./release-manifest"
 
-const RELAY = "alpha-github-hk.tidelabs.click"
+const RELAY = "github-hk.codepuppy.cn"
 const feeds: { provider: string; owner: string; repo: string; host: string }[] = []
 let failingHosts = new Set<string>()
 let host: string | undefined

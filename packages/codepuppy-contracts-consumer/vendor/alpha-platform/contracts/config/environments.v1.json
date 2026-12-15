@@ -1,26 +1,26 @@
 {
   "schema_version": 1,
   "githubOwner": "impharaon",
-  "githubContentRelayHost": "alpha-github-hk.tidelabs.click",
+  "githubContentRelayHost": "github-hk.codepuppy.cn",
   "regionRouting": { "dialCodeEditions": { "86": "cn" }, "otherEdition": "intl" },
   "environments": {
     "prod": {
-      "issuer": "https://auth.tidelabs.click",
+      "issuer": "https://auth.codepuppy.cn",
       "direct": {
         "web": "https://codepuppy.cn",
-        "platform": "https://alpha-gateway.tidelabs.click",
+        "platform": "https://gateway.codepuppy.cn",
         "account": "https://account.codepuppy.cn",
-        "cloud": "https://alpha-cloud.tidelabs.click",
-        "mcp": "https://alpha-cloud.tidelabs.click/mcp"
+        "cloud": "https://cloud.codepuppy.cn",
+        "mcp": "https://cloud.codepuppy.cn/mcp"
       },
       "relay": {
-        "platform": "https://alpha-gateway-hk.tidelabs.click",
-        "cloud": "https://alpha-cloud-hk.tidelabs.click",
-        "mcp": "https://alpha-cloud-hk.tidelabs.click/mcp"
+        "platform": "https://gateway-hk.codepuppy.cn",
+        "cloud": "https://cloud-hk.codepuppy.cn",
+        "mcp": "https://cloud-hk.codepuppy.cn/mcp"
       },
       "routeMode": { "cn": "relay", "intl": "direct" },
-      "serviceEndpoints": { "account": "https://account.tidelabs.click" },
-      "edgeHosts": { "cloudflare": ["auth.tidelabs.click"], "nginx": ["codepuppy.cn", "www.codepuppy.cn"] }
+      "serviceEndpoints": { "account": "https://account-edge.codepuppy.cn" },
+      "edgeHosts": { "cloudflare": ["auth.codepuppy.cn"], "nginx": ["codepuppy.cn", "www.codepuppy.cn"] }
     }
   }
 }

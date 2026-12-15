@@ -698,8 +698,11 @@ function mcpEntry(definition: { name: string; path: string; pointer: string; val
     }
   }
   if (typeof value.url !== "string" || !value.url || (value.type !== undefined && value.type !== "http" && value.type !== "sse" && value.type !== "remote" && value.type !== "streamable-http" && value.type !== "streamable_http")) return
-  if (value.headers !== undefined && !stringMap(value.headers)) return
-  const headers = Object.fromEntries(Object.entries(stringMap(value.headers) ? value.headers : {}).map(([key, part]) => [key, text(part, definition.pointer + "/headers/" + escapePointer(key), /authorization|token|secret|api[_-]?key|cookie/i.test(key))]))
+  // Codex config.toml names the static header table http_headers.
+  const headerField = value.headers === undefined && value.http_headers !== undefined ? "http_headers" : "headers"
+  const staticHeaders = value[headerField]
+  if (staticHeaders !== undefined && !stringMap(staticHeaders)) return
+  const headers = Object.fromEntries(Object.entries(stringMap(staticHeaders) ? staticHeaders : {}).map(([key, part]) => [key, text(part, definition.pointer + "/" + headerField + "/" + escapePointer(key), /authorization|token|secret|api[_-]?key|cookie/i.test(key))]))
   if (stringMap(value.env_http_headers)) for (const [header, name] of Object.entries(value.env_http_headers)) headers[header] = [{ environment: { name } }]
   if (typeof value.bearer_token_env_var === "string" && !Object.keys(headers).some(key => key.toLowerCase() === "authorization")) headers.Authorization = ["Bearer ", { environment: { name: value.bearer_token_env_var } }]
   const oauth = object(value.oauth) ? value.oauth : undefined

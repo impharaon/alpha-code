@@ -9,7 +9,7 @@ import { describe, expect, test } from "bun:test"
 import { createUpdaterController, feedHostBackend } from "./updater-controller"
 import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "./codepuppy-environment"
 
-const RELAY = "alpha-github-hk.tidelabs.click"
+const RELAY = "github-hk.codepuppy.cn"
 const DIRECT = "github.com"
 
 type HostScript = { check: "fail" | { version: string }; download: "fail" | "ok" }

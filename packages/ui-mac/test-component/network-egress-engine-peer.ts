@@ -67,17 +67,37 @@ await assertEngineSandboxed(sandbox)
 await host.prepare()
 const credentials = await serveCredentialsFromOutside()
 let engine: Running | undefined
+// This process is both the engine and its stand-in main, and the fence lets it reach only the egress proxy on loopback. Production
+// main converges managed connectors from outside the fence, so here main's requests to this engine go in-process; every other
+// request keeps the real fetch.
+const outbound = globalThis.fetch
+globalThis.fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : String(input))
+  return engine && url.origin === new URL(engine.url).origin ? Promise.resolve(engine.fetch(new Request(input, init))) : outbound(input, init)
+}, outbound)
+/**
+ * Main converges the engine's managed connectors when it connects (DESIGN-v033-core-reliability §4.4); this one waits for it.
+ * A local connector then runs only once used (#2000 item 21: after its first listing it stops until a use), so the connector is
+ * used once by an explicit connect, as the user's 重连 does, and keeps running while idle.
+ */
+const started = async () => {
+  const running = (engine = await host.start())
+  await running.converge?.(["connector"])
+  const connected = await running.send("POST", "/api/experimental/mcp/connector/connect")
+  if (connected.status >= 300) throw new Error(`connector connect: ${JSON.stringify(connected)}`)
+  return running
+}
 process.on("message", async (value: unknown) => {
   const command = value as { type: string; id: number; method: string; route: string; body?: unknown; fence: { profile: string; addonPath: string } }
   if (command.type.startsWith("codepuppy.network.")) { listeners.forEach((listener) => listener({ data: value })); return }
   try {
     if (command.type === "fixture.start") {
       const applied = applyProcessFence(command.fence, { insideDir: host.projectDirectory, outsideDir: process.env.EGRESS_OUTSIDE! })
-      engine = await host.start()
-      post({ type: "fixture.ready", pid: process.pid, url: engine.url, authorization: engine.authorization, applied })
+      const running = await started()
+      post({ type: "fixture.ready", pid: process.pid, url: running.url, authorization: running.authorization, applied })
       return
     }
-    if (command.type === "fixture.restart") { await engine!.close(); engine = await host.start(); post({ type: "fixture.reply", id: command.id, value: { url: engine.url, authorization: engine.authorization } }); return }
+    if (command.type === "fixture.restart") { await engine!.close(); const running = await started(); post({ type: "fixture.reply", id: command.id, value: { url: running.url, authorization: running.authorization } }); return }
     if (command.type === "fixture.call") { post({ type: "fixture.reply", id: command.id, value: await engine!.send(command.method, command.route, command.body) }); return }
     if (command.type === "fixture.stop") { await engine?.close(); credentials.stop(); process.exit(0) }
   } catch (error) {

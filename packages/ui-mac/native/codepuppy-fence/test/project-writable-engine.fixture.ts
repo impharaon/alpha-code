@@ -7,6 +7,7 @@ import { engineSandbox, assertEngineSandboxed } from "../../../test-component/en
 import { codepuppyEngine, type Running } from "../../../test-component/codepuppy-engine"
 import { installEngineExecutionFence } from "../../../test-component/engine-execution-fence"
 import { buildWriteProbeReply, parseWriteProbeCommand } from "../../../src/main/workspace-write-probe"
+import { initializePackagesStore } from "../../../src/main/packages-store/service"
 import { parseFenceRevision } from "../../../src/shared/execution-wire"
 
 const root = process.env.CODEPUPPY_WRITABLE_ENGINE_ROOT!
@@ -60,6 +61,9 @@ process.on("message", async (value: unknown) => {
   starting = (async () => {
     await assertEngineSandboxed(sandbox)
     if (!fence) throw new Error("fixture refuses an unfenced start")
+    // Production main opens the package ledger before the first engine fork (index.ts), publishing the runtime snapshot ext
+    // reads the MCP allow set from (#1994, 25e887e9fb); without it ext's I-11 rule stops every non-project MCP server.
+    initializePackagesStore(host.userData, join(host.userData, "data"), (line) => console.warn(line))
     execution = await installEngineExecutionFence(fence.profile, A, join(root, "worker"))
     engine = await host.start()
     send({ type: "fixture.ready", pid: process.pid, url: engine.url, authorization: engine.authorization, database: join(root, "engine.db") })

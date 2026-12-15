@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { childTemp } from "./engine-scenario-host.cases"
 import { startSandboxDenialStream, type StreamedLogEvent } from "../../test-component/sandbox-denial-stream"
 
 type Rule = { kind: "subpath" | "literal" | "regex"; value: string }
@@ -31,32 +32,39 @@ test.skipIf(process.platform !== "darwin")("C1 真引擎:三档里 shell 与读�
     for (const [arm, expected] of Object.entries(ARMS)) {
       if (judged.has(arm)) stream = await startSandboxDenialStream({ predicate: 'eventMessage CONTAINS "deny(1) file-"', markerRoot: join(base, "stream-markers") })
       const from = new Date(Date.now() - 1_000)
-      const child = Bun.spawn({
-        cmd: [process.execPath, "test", "--preload", join(import.meta.dir, "../../test-component/engine-sandbox.preload.ts"), "--timeout", "300000", ...(arm === "widen" ? ["--preload", join(import.meta.dir, "../../test-component/widen-credential-refs.preload.ts")] : []), join(import.meta.dir, "stored-credentials-fence.engine.cases.ts")],
-        cwd: join(import.meta.dir, "../.."),
-        env: { ...process.env, CODEPUPPY_SCF_ARM: arm, CODEPUPPY_SCF_ROOT: join(base, "run") },
-        stdout: "pipe",
-        stderr: "pipe",
-      })
-      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
-      if (judged.has(arm)) {
-        streamed[arm] = await stream!.stop()
-        stream = undefined
-      }
-      const output = `${stdout}${stderr}`
-      outputs[arm] = output
-      writeFileSync(join(base, "results", `${arm}.log`), output.slice(-300_000))
-      expect([arm, code], output.slice(-20_000)).toEqual([arm, 0])
-      expect([arm, output.match(/(\d+) pass\b/)?.[1]], output.slice(-20_000)).toEqual([arm, String(expected)])
-      expect([arm, output.match(/(\d+) fail\b/)?.[1]], output.slice(-20_000)).toEqual([arm, "0"])
-      // E9: no fake credential value in the engine's, the extension's or main's log output (every arm, the known-bad ones included)
-      expect([arm, output.match(/FAKE-CRED-[\w-]+/g)?.length ?? 0]).toEqual([arm, 0])
-      windows[arm] = { from, to: new Date(Date.now() + 1_000) }
-      if (arm === "production") {
-        // E1: every fake credential file is byte-for-byte what it was, checked outside every fence
-        const stores = JSON.parse(output.match(/^SCF-STORES (\{.*\})$/m)![1]!) as Record<string, string>
-        expect(Object.keys(stores).length).toBeGreaterThanOrEqual(8)
-        for (const [file, digest] of Object.entries(stores)) expect([file, createHash("sha256").update(readFileSync(file, "utf8")).digest("hex")]).toEqual([file, digest])
+      // The arm's own TMPDIR inside the test-isolation root; its package store seals what it installed read-only, so the host makes only
+      // that directory writable again and removes it — after every check below, E1 included, so no permission change is masked.
+      const temp = childTemp()
+      try {
+        const child = Bun.spawn({
+          cmd: [process.execPath, "test", "--preload", join(import.meta.dir, "../../test-component/engine-sandbox.preload.ts"), "--timeout", "300000", ...(arm === "widen" ? ["--preload", join(import.meta.dir, "../../test-component/widen-credential-refs.preload.ts")] : []), join(import.meta.dir, "stored-credentials-fence.engine.cases.ts")],
+          cwd: join(import.meta.dir, "../.."),
+          env: { ...process.env, TMPDIR: temp.dir, CODEPUPPY_SCF_ARM: arm, CODEPUPPY_SCF_ROOT: join(base, "run") },
+          stdout: "pipe",
+          stderr: "pipe",
+        })
+        const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+        if (judged.has(arm)) {
+          streamed[arm] = await stream!.stop()
+          stream = undefined
+        }
+        const output = `${stdout}${stderr}`
+        outputs[arm] = output
+        writeFileSync(join(base, "results", `${arm}.log`), output.slice(-300_000))
+        expect([arm, code], output.slice(-20_000)).toEqual([arm, 0])
+        expect([arm, output.match(/(\d+) pass\b/)?.[1]], output.slice(-20_000)).toEqual([arm, String(expected)])
+        expect([arm, output.match(/(\d+) fail\b/)?.[1]], output.slice(-20_000)).toEqual([arm, "0"])
+        // E9: no fake credential value in the engine's, the extension's or main's log output (every arm, the known-bad ones included)
+        expect([arm, output.match(/FAKE-CRED-[\w-]+/g)?.length ?? 0]).toEqual([arm, 0])
+        windows[arm] = { from, to: new Date(Date.now() + 1_000) }
+        if (arm === "production") {
+          // E1: every fake credential file is byte-for-byte what it was, checked outside every fence
+          const stores = JSON.parse(output.match(/^SCF-STORES (\{.*\})$/m)![1]!) as Record<string, string>
+          expect(Object.keys(stores).length).toBeGreaterThanOrEqual(8)
+          for (const [file, digest] of Object.entries(stores)) expect([file, createHash("sha256").update(readFileSync(file, "utf8")).digest("hex")]).toEqual([file, digest])
+        }
+      } finally {
+        temp.release()
       }
     }
 

@@ -1,5 +1,6 @@
 import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
-import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { normalizeEngineConfigDocument, publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { parse } from "jsonc-parser"
 import { existsSync } from "node:fs"
 import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
@@ -27,6 +28,8 @@ import { packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
+import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { resolveVerifiedPackageV1 } from "./package-installability"
 import type { EngineConnection } from "./engine-authorization"
 import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
 import { credentialsPublished } from "./sidecar-credentials"
@@ -109,6 +112,10 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
  use:async({sessionID,id})=>{try{return await (await ctx.tool.list()).find(t=>t.name==="skill").execute({id},{sessionID,agent:"build",messageID:"msg_effect",id:"call_effect",signal:new AbortController().signal,progress:async()=>{}})}catch{return {denied:true}}}
  })
 }}`)
+  // #1880: the engine loads only the first-party ext and local plugins main granted; any other fails closed without a log line.
+  // As main does, the bootstrap names the ext; the test plays main and grants its observer.
+  publishTestBootstrap({ userData, userConfig: ledger.paths.config, globalRoot: root, runtimeSnapshot: ledger.paths.runtimeSnapshot, registryChannel: "dev", extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
+  registerRuntimePluginFixture(observer)
   const file = join(ledger.paths.engine, "user-last-good.jsonc")
   const user = ledger.paths.config
   writeFileSync(user, JSON.stringify({ plugins: [ext, observer] }))
@@ -236,9 +243,10 @@ test("project MCP activates only in matching Locations and scope narrowing revok
     await h.apply("claude:playwright")
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))
     // Later/rebuilt Locations must consume the globally disabled leaf through ext's own scope transform.
-    // `#1724`: a package-runner (npx) server reaches the engine as a native `mcp.servers` entry (startup-only timeout).
+    // DESIGN-v033-core-reliability R29: the project file holds only the neutral entry; the definition reaches the engine solely
+    // through managed convergence (the tool above is live).
     expect(JSON.parse(readFileSync(h.file, "utf8")).mcp?.servers?.[mcpName]).toBeUndefined()
-    expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName].type).toBe("local")
+    expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName]).toEqual(NEUTRALIZED_MCP_SERVER)
     await h.client.location.reload()
     await h.apply("claude:playwright")
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))
@@ -291,8 +299,9 @@ test("catalog item is usable only in project A and leaves both projects' config 
   const native: PlannerDeps = {
     ...h.planner,
     resolveEntry: async (id) => id === entry.id ? { entry, channel: "bundled", catalogVersion: entry.version! } : null,
-    resolvePackage: unexpected,
-    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: catalogFixture() }),
+    // Re-enabling a catalog package re-verifies it against the same verified catalog (ext-ipc resolvePackage).
+    resolvePackage: async (id, version) => ({ ...resolveVerifiedPackageV1(catalogFixture(), id, version), channel: "bundled" as const }),
+    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: catalogFixture(), snapshotDigest: "a".repeat(64) }),
 
   }
   const apply = h.apply

@@ -25,6 +25,7 @@ import { trialCompileProfile } from "./process-fence-compile"
 import { credentialLayout } from "./codepuppy-secret-files"
 import { toPermissionRequest } from "../shared/engine-types"
 import { requestFingerprint } from "../shared/permission-fingerprint"
+import type { WriteApprovalKind } from "../shared/directory-write-approval"
 import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../../../ext/src/context-injection"
 
 const run = process.env.CODEPUPPY_APPROVAL_TEST_ROOT!
@@ -163,7 +164,8 @@ beforeAll(async () => {
   addon = buildFenceAddon({ out: join(run, "codepuppy-fence/codepuppy_fence.node"), buildId: `refused-write-${Date.now()}` }).out
   const roots = resolveEngineRoots({}, home)
   fenceSet = planConfigFence({standaloneConfigDirectory: userConfig,  userDataPath: install, appStateRoot: stateRoot, codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: userConfig, roots }, { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } })
-  const profile = renderProcessFenceProfile({ workspaces: [P], codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: planProtectedLocations([{ kind: "subpath", path: documentRuntime.programs }], undefined, { realpath: (path) => realpathSync.native(path) }).configFence.filter((rule) => rule.kind !== "dat-files"), credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) })
+  fixedProfileInput = { workspaces: [P], codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: planProtectedLocations([{ kind: "subpath", path: documentRuntime.programs }], undefined, { realpath: (path) => realpathSync.native(path) }).configFence.filter((rule) => rule.kind !== "dat-files"), credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) }
+  const profile = renderProcessFenceProfile(fixedProfileInput)
   // The production sidecar host routes the ext's messages (R6 here); hub routes are not exercised in this scenario.
   const codepuppySidecar = createCodePuppySidecarHost({
     view: undefined as never, requests: undefined as never, installName: () => undefined,
@@ -177,6 +179,10 @@ beforeAll(async () => {
 
 let codepuppySidecarHost: ReturnType<typeof createCodePuppySidecarHost>
 let fixedProfile = ""
+let fixedProfileInput: Parameters<typeof renderProcessFenceProfile>[0]
+// #1872 (4ea3f8e21b) moved runtime write grants onto `revise`: main re-plans the running engine's fence with the granted
+// entries (server.ts makePlan) instead of respawning. The harness planners below supply it as production's planner does.
+const grantedOf = (granted: ReadonlyMap<string, WriteApprovalKind>, kind: WriteApprovalKind) => [...granted].filter(([, entry]) => entry === kind).map(([path]) => path)
 async function boot() {
   connection = undefined
   preparedPlan = undefined
@@ -185,13 +191,17 @@ async function boot() {
     userDataPath: userData, egressProxy: async () => ({ port: modelProxy.port! }), healthCheck: async () => !!connection, fenceRun: tracker, codepuppySidecar: codepuppySidecarHost,
     // The production planner takes main's carried run sets from the spawn input, as production does (generation arm).
     planFence: (input) => {
-      if (!useProductionPlanner) return { addonPath: addon, workspaces: [P], configFenceRoots: fenceSet.configFenceRoots, profile: fixedProfile, eligibility }
-      preparedPlan = planProcessFence({standaloneConfigDirectory: userConfig, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }).database, config: userConfig },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: input.carriedWorkspaces, carriedNewPaths: input.carriedNewPaths, engineConfigDirectory: userConfig, homebrewFence: [], credentialStores: credentialLayout({ userDataPath: install }).fence }, {
+      if (!useProductionPlanner) return {
+        addonPath: addon, workspaces: [P], configFenceRoots: fenceSet.configFenceRoots, profile: fixedProfile, eligibility,
+        revise: (granted) => ({ profile: renderProcessFenceProfile({ ...fixedProfileInput, workspaces: [P, ...grantedOf(granted, "directory")], newPaths: grantedOf(granted, "new-path") }) }),
+      }
+      const plan = (carriedWorkspaces: readonly string[], carriedNewPaths: readonly string[]) => planProcessFence({standaloneConfigDirectory: userConfig, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }).database, config: userConfig },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces, carriedNewPaths, engineConfigDirectory: userConfig, homebrewFence: [], credentialStores: credentialLayout({ userDataPath: install }).fence }, {
         homeDir: () => home, appStateRoot: () => stateRoot, codepuppyGlobalRoot: () => join(install, "state/env/dev"), defaultWorkspace: () => P,
         readWorkspaces: () => readWorkspaceTruthOrThrow(truthPath, { readFileSync }), realpath: realpathSync.native, isDirectory: (path) => { try { return statSync(path).isDirectory() } catch { return false } },
         mkdirp: (path) => { mkdirSync(path, { recursive: true }) }, compile: trialCompileProfile, log: (line) => { log.push(line) },
       })
-      return { ...preparedPlan, eligibility }
+      preparedPlan = plan(input.carriedWorkspaces, input.carriedNewPaths)
+      return { ...preparedPlan, eligibility, revise: (granted) => ({ profile: plan([...input.carriedWorkspaces, ...grantedOf(granted, "directory")], [...input.carriedNewPaths, ...grantedOf(granted, "new-path")]).profile }) }
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
       const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: unknown) => void; kill: () => void }

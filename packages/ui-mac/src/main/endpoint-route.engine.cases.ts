@@ -59,6 +59,7 @@ mock.module("./network-egress-proxy", () => ({ startEgressPolicyProxy: async (de
 } }))
 const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
 const { initEndpoints, currentRoute, relayConfigured, noteRelayFailureSignal } = await import("./codepuppy-endpoints")
+const { setMainOutboundFetch } = await import("./main-outbound")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
 const { syncSecretFiles } = await import("./codepuppy-secret-files")
@@ -79,7 +80,7 @@ type Wire = { at: number; target: string; host: string; path: string; method: st
 async function startFixture(label: string, options: { directOnly?: boolean; lookalikes?: boolean } = {}) {
   await assertEngineSandboxed(sandbox)
   for (const key of ["BASE_URL", "CLOUD_MCP_URL", "GLOBAL_DIR", "API_KEY", "MCP_TOKEN", "WEB_URL", "PLATFORM_URL", "ACCOUNT_URL", "CLOUD_URL", "MCP_URL"]) delete process.env[`CODEPUPPY_${key}`]
-  const environment = initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
   const defaults = Provider.timeouts({})
   console.log(`RELAY_EVIDENCE ${label} defaults_header_ms=${defaults.headerTimeout} defaults_chunk_ms=${defaults.chunkTimeout} fixture_provider_budget_ms=${requestBudget} retry_policy=unchanged`)
   const timeline: Array<{ at: number; event: string; [key: string]: unknown }> = []
@@ -168,6 +169,16 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     // dial maps fixture hosts to loopback; no production hostname reaches DNS.
     return originalFetch(input, { ...init, proxy: `http://127.0.0.1:${proxy!.port}`, tls: { rejectUnauthorized: false } })
   }) as typeof fetch
+  // Main's health probe takes main's own transport (production: Electron's net), never the engine's policy proxy, which since
+  // #1897 refuses the cloud host. Only the fixture's host-to-loopback mapping is shared.
+  setMainOutboundFetch((async (input: Request | string | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    const port = dialPorts.get(url.hostname)
+    if (!port) throw new Error("nonfixture network refused")
+    if (url.pathname === "/health") probes++
+    log("main.fetch.start", { host: url.hostname, path: url.pathname })
+    return originalFetch(`https://127.0.0.1:${port}${url.pathname}${url.search}`, { ...init, tls: { rejectUnauthorized: false } })
+  }) as typeof fetch)
   fs.mkdirSync(userData)
   fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify({ v: 1 }))
   writeLayerFile(layoutPaths(userData).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(options.directOnly ? {} : preferred) }))
@@ -180,7 +191,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   process.env.CODEPUPPY_API_KEY = modelKey
   const lookalikes = options.lookalikes ? { "look-suffix": `https://${new URL(preferred.platform).hostname}.evil/v1`, "look-path": `${preferred.platform}/v1x`, "look-byok": "https://byok.test/v1" } : {}
   initByokKeys(userData)
-  writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
+  writeCustomProviderTruth(layoutPaths(userData).customProviders, Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
   for (const [id, base] of Object.entries(lookalikes)) {
     expect(storeByokKey(id, `byok-${id}`).ok).toBe(true)
     dialPorts.set(new URL(base).hostname, targets.get("model-relay")!.port)
@@ -337,7 +348,7 @@ test("E5 running engine confines credentials to the intended host and path on bo
       expect(calls.length).toBeGreaterThan(0)
       expect(calls.every((item) => item.credential === "byok")).toBe(true)
     }
-    expect(f.wire.filter((item) => item.credential === "model").every((item) => item.host === "model-relay.test" || item.host === new URL(CODEPUPPY_ENDPOINTS.platform).hostname)).toBe(true)
+    expect(f.wire.filter((item) => item.credential === "model").every((item) => item.host === new URL(preferred.platform).hostname || item.host === new URL(CODEPUPPY_ENDPOINTS.platform).hostname)).toBe(true)
   } finally { await f.close() }
 }, 30_000)
 

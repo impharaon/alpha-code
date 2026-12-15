@@ -17,7 +17,7 @@ const GROUPS = {
     "real IPC previews/cancels without secrets, installs both recipes, stops before cleanup and retries failed uninstall",
   ],
   recipes: [
-    "closed recipe and capability reject altered endpoint, argv, secret, auth and unknown recipe before installation",
+    "closed V2 recipes reject altered endpoint, argv, secret, auth and unknown recipe",
     "encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and full cleanup preserve SQLite",
     "missing/ref-injected secrets, non-SQLite DSN, unavailable encryption and symlinked resources fail closed",
     "deleted registered workspace does not block either recipe at installation",

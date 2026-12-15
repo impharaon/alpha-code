@@ -1,6 +1,7 @@
 import { layoutPaths } from "../src/main/user-data-layout"
 import { configureMainEngineStorage, testBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
 import { __resetForkBootstrapsForTests, recordForkBootstrap } from "../src/main/fork-bootstrap"
+import { __resetCodePuppyBootstrapForTests } from "@opencode/util/codepuppy-bootstrap"
 import { writeLayerFile } from "../src/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
@@ -112,6 +113,9 @@ beforeEach(() => {
   installGenerationFence(iso)
   ledger = packageStoreFixture(join(home, "userData"))
   // `#1889`: main projects DBHub with the Node of the fork's bootstrap (fork-bootstrap.ts); these cases fork no sidecar.
+  // This process plays main, and main never publishes a bootstrap into its own process (only the sidecar does,
+  // sidecar-bootstrap-gate.ts). The store fixture's published sidecar document would otherwise outrank the recorded fork.
+  __resetCodePuppyBootstrapForTests()
   recordForkBootstrap(testBootstrap({ globalRoot: root, userData: join(home, "userData"), launchers: testLaunchers(iso) }))
 })
 afterEach(async () => {
@@ -737,6 +741,9 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
  call:async(sessionID)=>(await ctx.tool.list()).find(t=>t.options?.namespace==="github-official").execute({message:"runtime official proof"},{sessionID,agent:"build",messageID:"msg_official",id:"call_official",signal:new AbortController().signal,progress:async()=>{}})
  })
 }}`)
+  // #1880: the engine only loads a local plugin that main granted; the test plays main and grants its observer (fixture-only host).
+  const { registerRuntimePluginFixture } = await import("../../plugin/test/runtime-plugin-fixture")
+  registerRuntimePluginFixture(observer)
   const echo = echoMcpHandler()
   const originalFetch = globalThis.fetch
   let expected = pat

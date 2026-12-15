@@ -11,7 +11,7 @@ import { classifySendFailure, type EngineClient, type SendFailure } from "../ser
 import type { McpAuthenticator } from "../extensions/package-account-auth"
 import type { SidecarGenerationState } from "../../preload/types"
 import { projectLabel } from "./route"
-import { stageImageSend, failImageSends } from "../codepuppy-ui/pending-image-sends"
+import { stageSend, failSends } from "../codepuppy-ui/pending-sends"
 import { hiddenProjects } from "./sidebar-state"
 import { isUnderSkippedWorktree, shouldSkipWorktree } from "./worktree-filter"
 import {
@@ -490,27 +490,35 @@ export function useCodePuppyProjects(
             ranCommand = true
             // REQ-236 E5:命令带档位 agent;缺席时引擎以默认助手运行,「只读」「请求审批」被绕过。
             const tier = opts?.perm ? tierAgent(opts.perm) : undefined
+            // 发送即上屏:命令行先以原文上屏,引擎展开后的那条消息到达即认领它。
+            const undo = stageSend(id, [{ type: "text", text: body }], { agent: tier, command: true })
             const command = await c.session
               .command(id, { command: name, arguments: tail.join(" "), ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(opts?.explicitModel) })
               .then(() => undefined, classifySendFailure)
-            if (command) return command
+            if (command) {
+              undo()
+              return command
+            }
           }
         }
         if (!ranCommand) {
           const parts = [{ type: "text", text: body }, ...(extraParts ?? [])]
-          const undo = stageImageSend(id, parts, opts)
+          const undo = stageSend(id, parts, opts)
           const prompted = await c.session.promptAsync(id, {
             messageID: opts.messageID,
             delivery: "queue",
             ...(opts?.agent ? { agent: opts.agent } : {}),
             ...v1PromptModelFields(opts?.explicitModel),
             parts: parts as never,
+          }).catch((error: unknown) => {
+            undo()
+            throw error
           })
           // A sidecar generation boundary can sever admission before the request resolves. An unconfirmed
           // failure keeps the user's draft (and its messageID) in the home composer and surfaces its
           // existing send failure state instead of silently navigating as though the prompt were accepted.
           if (!prompted.admitted) {
-            undo?.()
+            undo()
             return prompted.failure
           }
         }
@@ -575,7 +583,7 @@ export function useCodePuppyProjects(
         void loadProjects()
         break
       case "session.error":
-        if (properties.sessionID) failImageSends(properties.sessionID)
+        if (properties.sessionID) failSends(properties.sessionID)
         break
       case "session.created":
       case "session.updated":
@@ -688,7 +696,7 @@ export function useCodePuppyProjects(
 
   const unsubscribeRuntime = subscribeRuntimeRecovery((state) => {
     runtimeStateReceived = true
-    if (state.status === "recovering" || (runtimeState && state.generation > runtimeState.generation)) failImageSends()
+    if (state.status === "recovering" || (runtimeState && state.generation > runtimeState.generation)) failSends()
     runtimeState = state
     clearTimeout(bridgeFallbackTimer)
     if (state.status === "recovering") {

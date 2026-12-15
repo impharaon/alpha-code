@@ -176,7 +176,7 @@ Bun.plugin({
 })
 
 const { CodePuppyComposerRuntime } = await import("../src/renderer/codepuppy-ui/codepuppy-composer")
-const { failImageSends, stageImageSend } = await import("../src/renderer/codepuppy-ui/pending-image-sends")
+const { failSends: failImageSends, stageSend: stageImageSend } = await import("../src/renderer/codepuppy-ui/pending-sends")
 const { CodePuppySessionTimeline } = await import("../src/renderer/codepuppy-ui/session-timeline/session-timeline")
 const {
   composerModel,
@@ -357,6 +357,7 @@ beforeEach(() => {
   imageFailure = undefined
   sessionGone = false
   failImageSends()
+  localStorage.clear() // #2018 未发送草稿的本机留存不跨用例。
   Object.assign(record, { prompts: [], writes: [], createdSessions: [], refused: 0, commands: [], startChatOpts: [], seq: 0 })
   engine = fakeEngine(routes(() => engine))
   engine.state.sessions = [sessionInfo()]
@@ -644,7 +645,8 @@ test("#1642 AC1/AC2 已有会话发送图片先显示,两条真实消息与 part
   expect(messagesOf(engine)).toHaveLength(2) // UI-only: no fabricated engine record.
   expect(host.querySelector("[data-codepuppy-timeline-empty]")).toBeNull()
   expect(host.querySelector(".a-comp-stop")).toBeNull()
-  expect(host.querySelector("[data-codepuppy-timeline-row=process]")).toBeNull()
+  // #2018:刚发出的最后一回合从按下那一刻就在跑(活跃工作过程);更早的回合不被点亮。
+  expect([...host.querySelectorAll("[data-codepuppy-timeline-row=process]")].map((row) => row.getAttribute("data-active"))).toEqual(["true"])
   for (const [index, prompt] of record.prompts.entries()) {
     // 引擎落成的那条:照 2.x 存储(正文 + 引擎补了 mime 的图片)经生产投影,先消息、后 parts。
     const stored = userMessage(`msg_z${index}`, String(prompt.body.text), 2000 + index, storedFiles(prompt.body.files))
@@ -667,6 +669,80 @@ test("#1642 AC1/AC2 已有会话发送图片先显示,两条真实消息与 part
   publish(sync, userMessage("msg_old", "已有历史", 1), "message")
   await flush()
   expect(host.textContent).toContain("第三张图")
+})
+
+test("#2018 AC-01 已有会话发纯文字:按下发送那一刻(请求还没发出)气泡与新的活跃回合已在屏上;引擎回流同一 id 后不重复", async () => {
+  seedHistory()
+  const host = mountSessionSurface(() => false)
+  await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
+  await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+  await send(host, "session", "纯文字跟进")
+  // 同步断言:click 之后一次 await 都没有 —— 发送请求还没出门。
+  expect(record.prompts).toHaveLength(0)
+  expect([...host.querySelectorAll(".a-tl-user")].map((row) => row.textContent?.includes("纯文字跟进"))).toEqual([false, true])
+  expect([...host.querySelectorAll("[data-codepuppy-timeline-row=process]")].map((row) => row.getAttribute("data-active"))).toEqual(["true"])
+  await waitFor(() => expect(host.textContent).toContain("回复第 2 条"))
+  expect(record.prompts).toHaveLength(1)
+  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(2)
+  expect(host.textContent?.split("纯文字跟进")).toHaveLength(2)
+  expect(host.querySelector("[data-codepuppy-timeline-row=process][data-active=true]")).toBeNull()
+})
+
+test("#2018 AC-01 文字发送请求被拒:临时气泡撤回,草稿留在输入框", async () => {
+  imageFailure = "response"
+  const host = mountSessionSurface(() => false)
+  await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+  await send(host, "session", "会失败的文字")
+  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)
+  await waitFor(() => expect(record.prompts).toHaveLength(1))
+  await waitFor(() => expect(host.querySelectorAll(".a-tl-user")).toHaveLength(0))
+  expect(host.querySelector("[data-codepuppy-timeline-row=process]")).toBeNull()
+  expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe("会失败的文字")
+})
+
+test("#2018 AC-01 会话在跑时发出的消息进排队区:时间线末尾不另造气泡,正在跑的回合不被熄掉", async () => {
+  seedHistory()
+  const host = mountSessionSurface(() => true)
+  await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
+  await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+  await waitFor(() => expect(host.querySelector(".a-comp-stop")).not.toBeNull())
+  const textarea = surfaceOf(host, "session").querySelector("textarea")!
+  textarea.value = "排队的话"
+  textarea.dispatchEvent(new InputEvent("input", { bubbles: true, data: "排队的话" }))
+  await flush()
+  textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)
+  await waitFor(() => expect(record.prompts).toHaveLength(1))
+})
+
+test("#2018 I-18 未发送的草稿跨重挂(窗口重载)留存,按下发送即清除", async () => {
+  const mountComposer = () =>
+    mountInEngine(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "session", projects, directory: () => DIRECTORY, sessionID: () => SESSION_ID, serverKey: () => "sidecar", command,
+        modelContract: readyContract(), sessionDock: { running: () => false, approvalPending: () => false },
+      }),
+    ).host
+  let host = mountComposer()
+  const textarea = surfaceOf(host, "session").querySelector("textarea")!
+  textarea.value = "写到一半"
+  textarea.dispatchEvent(new InputEvent("input", { bubbles: true, data: "写到一半" }))
+  await flush()
+  // 重载 = 整棵树没了、再挂一个新实例(内存里的暂存都不在)。
+  disposers.splice(0).forEach((dispose) => dispose())
+  document.body.replaceChildren()
+  host = mountComposer()
+  await waitFor(() => expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe("写到一半"))
+  await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+  holdImagePrompts = true
+  await send(host, "session", "写到一半")
+  expect(localStorage.getItem("codepuppy.composer.drafts") ?? "").not.toContain("写到一半")
+  await waitFor(() => expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe(""))
+  disposers.splice(0).forEach((dispose) => dispose())
+  document.body.replaceChildren()
+  host = mountComposer()
+  await flush()
+  expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe("")
 })
 
 // Same projected envelopes; only publication order changes (message.updated before parts).

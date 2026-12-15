@@ -63,7 +63,8 @@ import { pathHitsPopover } from "./popover-hit"
 import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
 import { pushToast } from "./Toast"
-import { stageImageSend } from "./pending-image-sends"
+import { stageSend } from "./pending-sends"
+import { persistComposerDraft, persistedComposerDraft } from "./composer-draft-persist"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
@@ -995,6 +996,8 @@ export type CodePuppyComposerProps = {
 // (removeAttachment 按 id 过滤,撞了会一次删掉两个)。id 只对内,不进请求。
 let attachmentSeq = 0
 const nextAttachmentId = () => `att-${++attachmentSeq}`
+// I-18:「新对话」草稿的本机留存只在本次启动第一个挂上的首页 / 新对话页输入框里取回一次。
+let homeDraftRestored = false
 
 type ReadState<T> = { status: "ready"; data: T } | { status: "error" }
 const readState = <T,>(promise: Promise<T>): Promise<ReadState<T>> =>
@@ -1351,6 +1354,28 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   onCleanup(() => {
     if (composerScopeHeld) releaseComposerScope()
   })
+
+  /* INT-desktop I-18:未发送的草稿文字跨窗口重载 / 应用重启留存(只留文字,见 composer-draft-persist)。
+     会话页按会话身份键;首页与新对话页共用一份「新对话」草稿,且只在本次启动第一次挂上时取回(多个新对话
+     页签不互相灌字)。第一次看到某份草稿而输入框是空的:取回,不写 —— 不拿空串冲掉还活着的另一个页签的留存。 */
+  const draftPersistKey = () => (props.mode === "home" ? "new" : composerScopeKey())
+  let persistedKey: string | null | undefined
+  createEffect(
+    on([draftPersistKey, text] as const, ([key, value]) => {
+      if (!key) return
+      if (key !== persistedKey) {
+        persistedKey = key
+        const restorable = props.mode !== "home" || !homeDraftRestored
+        if (props.mode === "home") homeDraftRestored = true
+        if (!value) {
+          const saved = restorable ? persistedComposerDraft(key) : undefined
+          if (saved) setText(saved)
+          return
+        }
+      }
+      persistComposerDraft(key, value)
+    }),
+  )
 
   const permissionHistoryReady = () => props.sessionDock?.messagesReady?.() ?? (!props.sessionDock?.messages || props.sessionDock.messages() !== undefined)
   createEffect(() => {
@@ -1963,7 +1988,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     )
   })
   // 自带 Key 那份不进输入框:随包清单本身可用,只在选择器的自带 Key 分组头提示(AC5)。
-  const catalogSlotFailure = createMemo(() => (platformAppliedAt() === null ? catalogFailure().platform : null))
+  // `#2017`:启动短退避补试还没用完(`retrying`)时不抢先报错。
+  const catalogSlotFailure = createMemo(() => {
+    const failure = catalogFailure().platform
+    return platformAppliedAt() === null && failure && !failure.retrying ? failure : null
+  })
 
   onMount(() => {
     const unsubscribeCatalog = window.api.models.subscribeCatalog(() => setModelRetryEpoch(value => value + 1))
@@ -2177,6 +2206,29 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const submissionGeneration = runtimeGenerationEpoch
     const interrupted = () => submissionGeneration !== runtimeGenerationEpoch
     submittedText = text() // 已提交文本快照(在途未编辑判据)
+    // 会话页的这次提交身份在这里定下(内容与落点不变再发 = 同一 messageID,`#1918`)。
+    const sessionSubmission =
+      props.mode === "session" && submittedSessionID
+        ? promptSubmission(pendingSubmission, {
+            directory: dir,
+            sessionID: submittedSessionID,
+            snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+          })
+        : undefined
+    // 发送即上屏(0 ms):会话空闲时这一条就是新回合 —— 按下这一刻进时间线,任何一条没确认受理的出口都撤回它(finally)。
+    // 会话在跑时它进排队区(那里自己显示),不在时间线末尾另造一条,也不熄掉正在跑的回合。
+    let unstage =
+      sessionSubmission && submittedSessionID && !props.sessionDock?.running()
+        ? stageSend(submittedSessionID, req.parts, {
+            messageID: sessionSubmission.messageID,
+            agent: req.agent,
+            model: req.model,
+            command: !!routeSlash(body),
+          })
+        : undefined
+    // I-18:按下发送即清掉本机留存的草稿;没确认受理时在 finally 写回。
+    const persistKey = draftPersistKey()
+    if (persistKey) persistComposerDraft(persistKey, "")
     setSending(true)
     try {
       // REQ-160 AC2(`#1353`):发给引擎之前,先在本机对着已同步的违规关键词表查一遍。
@@ -2292,6 +2344,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             pushToast({ kind: "error", title: t("codepuppy.composer.commandFailed") })
             return
           }
+          unstage = undefined
           // REQ-125 C7:send 当下捕获命令来源(上游不保留);assistant messageID 用于时间线对齐。
           // E3/E4:来源只读 `/command` 响应里注册方声明的 `source`(基线 §6/T3 禁从名字反推);
           // 声明缺席/非法 → 不带 source,chip 回通用形。
@@ -2332,12 +2385,13 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 插入 = 下一步边界就带进正在进行的回答。客户端不按自己猜的忙闲改投递:空闲时两种都由引擎在空闲边界立即取走
       // (引擎的判据,core session.prompt 受理后 wake,空闲边界先取 steer 再取 queue)。
       // `#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
-      const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
-        directory: dir,
-        sessionID: sid,
-        snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
-      }))
-      const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
+      const submission = (pendingSubmission =
+        sessionSubmission ??
+        promptSubmission(pendingSubmission, {
+          directory: dir,
+          sessionID: sid,
+          snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+        }))
       const sent = await c.session.promptAsync(sid, {
         messageID: submission.messageID,
         delivery: settingsStore().value()?.general.followup ?? "queue",
@@ -2346,10 +2400,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         ...v1PromptModelFields(submittedExplicitModel),
       })
       if (!sent.admitted) {
-        undo?.()
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
+      unstage = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
       if (!ownDraft()) return
@@ -2363,9 +2417,12 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     } catch {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
     } finally {
+      unstage?.()
       if (ownDraft()) {
         setSending(false)
         submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
+        // 没发出去(文字还留在输入框):写回本机留存;发出去了文字已清空,这里写的是空串 = 不留。
+        if (persistKey && persistKey === draftPersistKey()) persistComposerDraft(persistKey, text())
       }
     }
   }

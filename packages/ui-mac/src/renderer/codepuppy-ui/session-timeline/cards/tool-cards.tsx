@@ -183,9 +183,13 @@ export function provenanceLocationText(location: ToolProvenanceLocation): string
   return t("codepuppy.timeline.locationUnknown")
 }
 
-/** `#1576` 步骤行尾的位置:「内置」步骤不写(本机不标;旧记录缺位置时由列表底部一句代替)。 */
+/**
+ * `#1576` 步骤行尾的位置:只写离开这台电脑的(云端 / 远端主机)。本机与位置未知不写 —— 在本机跑是默认,
+ * 「位置未知」只是噪音;来源与位置的完整说法在步骤详情底部。
+ */
 export function stepLocationText(provenance: ToolProvenance): string | undefined {
-  return provenance.source === "builtin" ? undefined : provenanceLocationText(provenance.location)
+  const location = provenance.location
+  return location.kind === "cloud" || location.kind === "remote" ? provenanceLocationText(location) : undefined
 }
 
 function chevron() {

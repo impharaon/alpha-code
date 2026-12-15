@@ -580,8 +580,8 @@ function ToolEnd(props: {
     return liveWaitedMs(liveSinceOf({ kind: "tool", key: "", parts: [part] }, part), live.now())
   }
   const failed = () => props.parts.filter((part) => part.state.status === "error").length
-  const running = () => props.parts.some((part) => part.state.status === "running")
-  const pending = () => !running() && props.parts.some((part) => part.state.status === "pending")
+  // 还没开跑的调用(pending)与正在跑的同一副样子:「等待运行」只闪一下、不是要用户做什么;真在等批准时由 waiting 说「等待批准」。
+  const running = () => props.parts.some((part) => part.state.status === "running" || part.state.status === "pending")
   const longest = () => {
     let max: number | undefined
     for (const part of props.parts) {
@@ -616,7 +616,6 @@ function ToolEnd(props: {
               </Show>
               <Show when={!props.group && props.line?.progress}>{(text) => <span data-codepuppy-step-progress>{text()}</span>}</Show>
             </Show>
-            <Show when={pending()}>{t("codepuppy.timeline.toolPending")}</Show>
           </>
         }
       >

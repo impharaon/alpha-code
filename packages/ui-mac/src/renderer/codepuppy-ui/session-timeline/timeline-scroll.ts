@@ -1,7 +1,8 @@
 // REQ-125 C5 — 滚动锚定的纯逻辑面(视图只做 DOM 读写,判定全部在这里,bun 可测)。
 //
 // 三个合同:
-//   · 跟随流式:仅当用户本就贴底(距底 ≤ slack)时,内容增长后才自动贴底;
+//   · 跟随流式(意图驱动):贴底之后一直跟着内容走 —— 流式长高、代码块 / 卡片一帧长出几百像素、折叠展开都不会
+//     让视图离开底部;只有用户主动往上翻(滚轮 / 触摸 / 键盘向上 / 拖滚动条离开底部)才停止跟随,回到底部附近即恢复;
 //   · 向上翻历史:滚动接近顶部且还有更早分页且不在加载中 → 触发 loadOlder;
 //   · prepend 补偿(连续锚定):prepend 开始即锁定首个可见行元素+视口偏移,settling
 //     期间凡内容高度变化就重算并再应用锚偏移差 —— 底部流式增高不进入补偿计算;
@@ -22,6 +23,39 @@ export function isAtBottom(
   slack = FOLLOW_SLACK_PX,
 ) {
   return distanceFromBottom(scrollTop, clientHeight, scrollHeight) <= slack
+}
+
+/** 用户的滚动手势:往上 / 往下(滚轮、键盘),或方向由位移决定的拖动(触摸、滚动条)。 */
+export type ScrollIntent = "up" | "down" | "drag"
+
+export function wheelIntent(deltaY: number): ScrollIntent | undefined {
+  return deltaY < 0 ? "up" : deltaY > 0 ? "down" : undefined
+}
+
+export function keyIntent(key: string, shiftKey: boolean): ScrollIntent | undefined {
+  if (key === "PageUp" || key === "Home" || key === "ArrowUp" || (key === " " && shiftKey)) return "up"
+  if (key === "PageDown" || key === "End" || key === "ArrowDown" || key === " ") return "down"
+  return undefined
+}
+
+/**
+ * 一次滚动事件之后还跟不跟底:
+ *   · 用户往上翻(滚轮 / 键盘向上,只要离开了最底;拖动把视图往上带出 slack)⇒ 不跟;
+ *   · 回到底部附近(≤ slack)⇒ 跟;
+ *   · 其余 —— 内容长高、折叠展开、我们自己写的滚动位置 —— 维持原状(没有手势就不改变跟随)。
+ */
+export function followAfterScroll(input: {
+  following: boolean
+  intent: ScrollIntent | undefined
+  movedUp: boolean
+  distance: number
+  slack?: number
+}): boolean {
+  const slack = input.slack ?? FOLLOW_SLACK_PX
+  if (input.intent === "up" && input.distance > 1) return false
+  if (input.intent === "drag" && input.movedUp && input.distance > slack) return false
+  if (input.distance <= slack) return true
+  return input.following
 }
 
 export function shouldLoadOlder(input: {

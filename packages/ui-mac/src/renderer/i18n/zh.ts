@@ -1855,7 +1855,7 @@ export const dict = {
   "codepuppy.timeline.loadOlderFailed": "更早的消息加载失败",
   // `#1588` AC5(批准稿 #user-meta):自动化任务的档名(其余四档复用输入框的档名)。
   "codepuppy.timeline.modeAutomation": "自动化任务",
-  "codepuppy.timeline.jumpLatest": "回到最新",
+  "codepuppy.timeline.jumpLatest": "回到底部",
   "codepuppy.timeline.truncated": "内容过长，已截断展示",
   "codepuppy.timeline.toolPending": "等待运行",
   "codepuppy.timeline.toolRunning": "运行中",

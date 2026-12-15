@@ -33,7 +33,17 @@ import {
   type TimelineSegment,
   type TimelineTurnWait,
 } from "./timeline-model"
-import { anchorDelta, createPrependCoordinator, isAtBottom, shouldLoadOlder } from "./timeline-scroll"
+import {
+  anchorDelta,
+  createPrependCoordinator,
+  distanceFromBottom,
+  followAfterScroll,
+  keyIntent,
+  shouldLoadOlder,
+  wheelIntent,
+  type ScrollIntent,
+} from "./timeline-scroll"
+import { Button } from "../../design-system"
 import "./session-timeline.css"
 
 // ── Major-1:Markdown 引擎窗口化 ─────────────────────────────────────────────
@@ -122,16 +132,43 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
   let scrollRef: HTMLDivElement | undefined
   let columnRef: HTMLDivElement | undefined
   const prepend = createPrependCoordinator()
-  const [atBottom, setAtBottom] = createSignal(true)
+  // 跟随底部(意图驱动,见 timeline-scroll):内容怎么长都跟着,只有用户主动往上翻才停。
+  const [following, setFollowing] = createSignal(true)
   // `#1588` AC2:往上翻加载更早消息失败 —— 那一行说失败并给「重试」;换代复位。
   const [olderFailed, setOlderFailed] = createSignal(false)
   // `#1473`:工作过程的开合住在视图级(按回合 / 步骤键),行对象换代不重置用户的选择。
   const processOpen = createProcessOpenState()
 
+  // 上一次看到的滚动位置(判断这次滚动是不是往上)与用户最近的滚动手势。
+  let lastTop = 0
+  let intent: { kind: ScrollIntent; until: number } | undefined
+  let dragging = false
+  const INTENT_WINDOW_MS = 400
+  const noteIntent = (kind: ScrollIntent | undefined) => {
+    if (kind) intent = { kind, until: Date.now() + INTENT_WINDOW_MS }
+  }
+  const currentIntent = (): ScrollIntent | undefined =>
+    dragging ? "drag" : intent && Date.now() <= intent.until ? intent.kind : undefined
+  const endDrag = () => {
+    if (!dragging) return
+    dragging = false
+    noteIntent("drag") // 松手后的惯性滚动仍算这次拖动。
+  }
+
   const scrollToEnd = () => {
     if (!scrollRef) return
     scrollRef.scrollTop = scrollRef.scrollHeight
-    setAtBottom(true)
+    lastTop = scrollRef.scrollTop
+    setFollowing(true)
+  }
+
+  // 「回到底部」:平滑回到最新并重新跟随。
+  const jumpToBottom = () => {
+    if (!scrollRef) return
+    intent = undefined
+    if (typeof scrollRef.scrollTo !== "function") return scrollToEnd()
+    setFollowing(true)
+    scrollRef.scrollTo({ top: scrollRef.scrollHeight, behavior: "smooth" })
   }
 
   // `#1970`:离开对话时对话槽 `display: none`,滚动容器没有布局盒 —— 宽高与每个矩形都是 0,算出来的锚、位移、
@@ -267,7 +304,17 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
         settling.quiet = 0
       }
     }
-    setAtBottom(isAtBottom(el.scrollTop, el.clientHeight, el.scrollHeight))
+    const top = el.scrollTop
+    const movedUp = top < lastTop - 0.5
+    lastTop = top
+    setFollowing(
+      followAfterScroll({
+        following: following(),
+        intent: currentIntent(),
+        movedUp,
+        distance: distanceFromBottom(top, el.clientHeight, el.scrollHeight),
+      }),
+    )
     // 失败后不随滚动自动再试:由那一行的「重试」重新发起(不在顶部反复撞同一个失败)。
     if (
       !olderFailed() &&
@@ -282,7 +329,7 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
       () => `${props.epoch}|${props.ready}`,
       () => {
         if (!props.ready) return
-        setAtBottom(true)
+        setFollowing(true)
         schedule(scrollToEnd)
       },
     ),
@@ -309,14 +356,22 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
   // 贴底跟随按「当前 epoch」判定 in-flight(I8 minor):A 会话的滞后加载不得阻塞
   // B 会话的贴底跟随。
   onMount(() => {
+    window.addEventListener("pointerup", endDrag)
+    window.addEventListener("touchend", endDrag)
+    onCleanup(() => {
+      window.removeEventListener("pointerup", endDrag)
+      window.removeEventListener("touchend", endDrag)
+    })
     if (typeof ResizeObserver === "undefined" || !columnRef) return
     const observer = new ResizeObserver(() => {
       // settling 在隐藏时只记下欠一次补偿(见 applySettling);其余高度变化隐藏时不处理。
       if (applySettling()) return
       if (hidden()) return
-      if (!prepend.busy(props.epoch) && atBottom()) scrollToEnd()
+      if (!prepend.busy(props.epoch) && following()) scrollToEnd()
     })
     observer.observe(columnRef)
+    // 视口本身变矮(输入框长高、停靠区多了卡片)也要把最后一行留在输入框之上。
+    if (scrollRef) observer.observe(scrollRef)
     onCleanup(() => observer.disconnect())
   })
 
@@ -331,6 +386,17 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
             aria-label={t("codepuppy.session.timelineHost")}
             tabindex="0"
             onScroll={handleScroll}
+            onWheel={(event) => noteIntent(wheelIntent(event.deltaY))}
+            onKeyDown={(event) => {
+              const target = event.target as HTMLElement
+              if (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA") return
+              noteIntent(keyIntent(event.key, event.shiftKey))
+            }}
+            // 按在滚动容器自己身上(滚动条)或手指触屏:拖动,方向由位移决定。
+            onPointerDown={(event) => {
+              dragging = event.target === event.currentTarget
+            }}
+            onTouchStart={() => (dragging = true)}
           >
             <div class="a-tl-column" ref={columnRef}>
               <Show when={props.rows.length > 0 && (props.history.more || props.history.loading)}>
@@ -402,12 +468,10 @@ export function SessionTimelineView(props: SessionTimelineViewProps) {
           </svg>
         </div>
       </Show>
-      <Show when={!atBottom()}>
-        <button type="button" class="a-tl-jump" aria-label={t("codepuppy.timeline.jumpLatest")} onClick={scrollToEnd}>
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M12 5v14M5 12l7 7 7-7" />
-          </svg>
-        </button>
+      <Show when={!following()}>
+        <Button class="a-tl-jump" size="sm" pill icon="chevron-down" onClick={jumpToBottom}>
+          {t("codepuppy.timeline.jumpLatest")}
+        </Button>
       </Show>
     </div>
   )

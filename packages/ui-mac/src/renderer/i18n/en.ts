@@ -1878,7 +1878,7 @@ export const dict = {
   "codepuppy.timeline.retry": "Retry",
   "codepuppy.timeline.loadOlderFailed": "Couldn't load earlier messages",
   "codepuppy.timeline.modeAutomation": "Automation",
-  "codepuppy.timeline.jumpLatest": "Jump to latest",
+  "codepuppy.timeline.jumpLatest": "Back to bottom",
   "codepuppy.timeline.truncated": "Content too large, truncated",
   "codepuppy.timeline.toolPending": "Pending",
   "codepuppy.timeline.toolRunning": "Running",

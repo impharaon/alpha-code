@@ -391,6 +391,11 @@ export interface TimelineProjectionInput {
   slashOrigins?: readonly TimelineSlashOrigin[]
   /** REQ-236 `#1553`:附件读取结果的输入 —— 会话实例目录与本机读取工具的逐服务状态(缺席 = 不下「已读取 / 失败」结论)。 */
   attachments?: TimelineAttachmentContext
+  /**
+   * 发送即上屏:刚发出、引擎还没开始跑的用户消息 id(pending-sends 的投影)。它是最后一条且还没有助手消息时,
+   * 这一回合从按下发送那一刻就算开始(0 ms 出「思考中」),更早的回合不会被重新点亮。
+   */
+  optimistic?: ReadonlySet<string>
 }
 
 /** 被 dock/审批面接管、时间线不渲染的**宿主内建**工具(identity 判定;别名不是准入)。 */
@@ -1233,10 +1238,15 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
               message.role === "assistant" && typeof message.time.completed !== "number",
           )
       : undefined
+  const lastUser = users.at(-1)
+  const optimisticID =
+    lastUser && input.optimistic?.has(lastUser.id) && !assistantsByParent.has(lastUser.id) ? lastUser.id : undefined
+  /** 会话在跑,或最后一回合刚发出(引擎状态还没跟上)。 */
+  const working = input.status !== "idle" || optimisticID !== undefined
   const activeUserID =
     (streamingAssistant && users.some((user) => user.id === streamingAssistant.parentID)
       ? streamingAssistant.parentID
-      : undefined) ?? (input.status !== "idle" ? users.at(-1)?.id : undefined)
+      : undefined) ?? (input.status !== "idle" ? lastUser?.id : optimisticID)
 
   // REQ-236 `#1553`:「已读取」看的是**同一会话**的读取调用 —— 只在真有暂存附件时才把全会话的工具 part 收一遍。
   let tools: Part[] | undefined
@@ -1450,7 +1460,7 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
         })
     }
     const lastAssistant = assistants.at(-1)
-    if (lastAssistant && !(userMessage.id === activeUserID && input.status !== "idle") && isEmptyTurn(assistants, input.partsOf))
+    if (lastAssistant && !(userMessage.id === activeUserID && working) && isEmptyTurn(assistants, input.partsOf))
       trailing.push({
         kind: "divider",
         key: `emptyTurn:${lastAssistant.id}`,
@@ -1465,7 +1475,7 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
     items.forEach((item, index) => {
       if (item.type === "tool") lastTool = index
     })
-    const turnActive = userMessage.id === activeUserID && input.status !== "idle"
+    const turnActive = userMessage.id === activeUserID && working
     const answer = new Set<number>()
     items.forEach((item, index) => {
       if (item.type === "text" && index > lastTool) answer.add(index)

@@ -323,12 +323,12 @@ export const COMPUTER_USE_UNREACHABLE_NOTE =
  * 写明经 `execute` 用 `tools["codepuppy-computer-use"]`)。核心入口的签名与 element_token 规则写在这里,模型不必先 search 探路。
  */
 export const COMPUTER_USE_SERVER_INSTRUCTIONS = [
-  "Operate this computer's app and browser windows in the background:",
+  "Operate app and browser windows in the background:",
   '- tools["codepuppy-computer-use"].list_windows({ app? }): each window\'s pid and window_id. Start here.',
   '- tools["codepuppy-computer-use"].launch_app({ name | bundle_id }): open an app.',
   '- tools["codepuppy-computer-use"].get_window_state({ pid, window_id }): elements, each with element_token.',
-  '- tools["codepuppy-computer-use"].run_steps({ steps: [{ tool, args }], pid?, window_id? }): click, set_value, type_text, press_key, hotkey or scroll in order, by element_token or role + name.',
-  '- tools["codepuppy-computer-use"].verify_state({ pid, window_id, expect: [{ role?, name?, text? }] }): check the result.',
+  '- tools["codepuppy-computer-use"].run_steps({ steps: [{ tool: "click", args: { pid, element_token } }], observe?: {} }): act in order (tool: click, set_value, type_text, press_key, hotkey, scroll).',
+  '- tools["codepuppy-computer-use"].verify_state({ pid, window_id, expect: [{ element: { selector: { role?, label_contains? } } }] }): confirm the result.',
   '- tools["codepuppy-computer-use"].check_permissions({}): missing system permissions.',
-  "An element_token comes only from the latest get_window_state of its window; re-read after the window changes. Load the computer-use skill. Never inspect app bundles or processes with the shell; if computer use is not connected, stop and tell the user.",
+  "element_token comes only from the latest get_window_state; re-read after the window changes. Load the computer-use skill. Never inspect app bundles or processes with the shell; if computer use is not connected, stop and tell the user.",
 ].join("\n")

@@ -9,14 +9,14 @@ spec_version: 3
 review:
   rounds: 3           # R1 审 4875af11e2 全文;R2 审 4875af11e2..6e372bc83f 修订范围(同一 Claude Opus 审查员,只读,非作者);R3 审代码 1dd5094c58 + 设计 af6b438b0c 的 D18 范围(Codex gpt-6.3-astra xhigh 与 agy gemini-4-carbon high 并行,只读,非作者)
   reviewed_sha: "af6b438b0c"
-  verdict: "R2 FIX-THEN-MERGE;三处更正已落到本版(§10 R2 行);D13 owner 2026-11-20 定为计划目录移到引擎数据目录;规格 v1 经 owner 2026-11-20 批准后由编排器冻结;冻结后落入实现期修订 1(会话行三处只取 deny 并接管 session/context.ts 一行、资格判定专属原因 protected-config、片 ② 计划核对的契约事实、片 ⓪ 的 oh-my-zsh 例外),依据 owner 2026-11-20「两件都同意」;实现期修订 2(片 ② 检查点、终审 R1、确认审查 R2 定下的契约事实;`CODEPUPPY_ENV_FILE` 并入 CF-4;上级目录节点沿配置路径、真实路径与每个配置路径节点的真实上级链;软链一族收口为残留 R10 / R11,§1 (a) 相应收窄);实现期修订 3(#1804,D18,2026-12-14):覆盖判定把上级目录节点读成只冻结节点;R3 双模型对抗审查(Codex gpt-6.3-astra xhigh BLOCK、agy gemini-4-carbon high MERGE)一次吸收为 D19(主进程代引擎写按围栏判最终目标)与 D20(覆盖判定分 directory / file / reach 三种 + 签发前路径分量检查),吸收版待确认审查"
+  verdict: "R2 FIX-THEN-MERGE;三处更正已落到本版(§10 R2 行);D13 owner 2026-11-20 定为计划目录移到引擎数据目录;规格 v1 经 owner 2026-11-20 批准后由编排器冻结;冻结后落入实现期修订 1(会话行三处只取 deny 并接管 session/context.ts 一行、资格判定专属原因 protected-config、片 ② 计划核对的契约事实、片 ⓪ 的 oh-my-zsh 例外),依据 owner 2026-11-20「两件都同意」;实现期修订 2(片 ② 检查点、终审 R1、确认审查 R2 定下的契约事实;`CODEPUPPY_ENV_FILE` 并入 CF-4;上级目录节点沿配置路径、真实路径与每个配置路径节点的真实上级链;软链一族收口为残留 R10 / R11,§1 (a) 相应收窄);实现期修订 3(#1804,D18,2026-12-14):覆盖判定把上级目录节点读成只冻结节点;R3 双模型对抗审查(Codex gpt-6.3-astra xhigh BLOCK、agy gemini-4-carbon high MERGE)一次吸收为 D19(主进程代引擎写按围栏判最终目标)与 D20(覆盖判定分 directory / file / reach 三种 + 签发前路径分量检查),吸收版待确认审查;实现期修订 4(I-87..I-90,owner 2026-12-15「这些也一并帮我处理。」,基线 `ccc94c7f13`):D21(围栏路径写法唯一权威 fenceRealpath)、D22(签发只问上级分量 + 主进程按原路径登记)、D23(还不存在的冻结节点走文件夹批准)、D24(C1 在当前桌面根补齐旧名与残留),未审,待双模型对抗审查"
 owners: [owner]
-last_reviewed: 2026-12-14
+last_reviewed: 2026-12-15
 ---
 
 # DESIGN-engine-config-fence｜对话改不了决定程序、放行与凭据去向的引擎配置 技术设计
 
-只写决定。文件清单、提交顺序与测试由实现方的 plan.md 写。§3、§7 已退役,编号不复用。标注:**测** = 实测(假数据、临时目录,原始输出在 `~/.cache/alpha-orch/2026-11-19/config-fence-design/`,下称 `CFD/`);**读** = 读代码(版本见 §1);**推** = 推断,未测。
+只写决定。文件清单、提交顺序与测试由实现方的 plan.md 写。§3、§7 已退役,编号不复用。标注:**测** = 实测(假数据、临时目录,原始输出在 `~/.cache/alpha-orch/2026-11-19/config-fence-design/`,下称 `CFD/`;实现期修订 4 的探针在 `~/.cache/alpha-orch/2026-12-15/fence-i87-i90/`,下称 `FI/`,每个目录的 `probe.sh` 与 `probe.out` 成对、sha256 见 §10 D21–D23 行);**读** = 读代码(版本见 §1);**推** = 推断,未测。
 
 ## 1. 基线
 
@@ -186,7 +186,7 @@ export type ProcessFenceProfileInput = { /* 既有字段不变 */ configFence: r
 (deny file-write* (literal "<ancestor>") …)                   ; CF ancestors
 ```
 
-- 第二块:每条规则锚点(`path`;`dat-files` 取 `dir/x`)的每一级上级目录,从父目录起到 `/` 之前,**沿真实路径与配置路径(未解析)各算一遍,并加上每个配置路径节点所在真实位置的上级链**,按 device + inode 去重(大小写、firmlink 按身份归一;软链节点留链自己的名字);只拒写节点本身,目录里新建 / 改名 / 删文件照常(P-08)。运行期放行的覆盖判定按同一语义读这一块(下面 `processFenceRulesCover`,D18、D20):文件夹「已覆盖」= 放行盖住**它里面的写入**;这一块的 literal 只冻结节点、不扣里面,所以这样的节点若在某条 subpath 放行之下(作为项目打开、或在 W3 之下)就算已覆盖,不再签发,批准它也不会在编译后核对里失败;只盖住节点本身的放行(literal、只匹配一级的 regex,如 pnpm 的 `^<pnpm>/[^/]+$`)不算覆盖。不覆盖时能否签发另看路径分量(下面 `fenceWritesAnyComponent`)。实现期修订 2 时 plan.md 记下的「这样的节点作为项目走签发路径」(`plan.md:307`)由 D18 取代。配置路径上的节点若是软链,拒写落在链节点本身(删、换、改名都被拒)。写不进 profile 的节点(绝对路径含 `"`、`\` 或控制字符)只丢它自己,规则与其余节点照留,计划不因它失败(R11)。
+- 第二块:每条规则锚点(`path`;`dat-files` 取 `dir/x`)的每一级上级目录,从父目录起到 `/` 之前,**沿真实路径与配置路径(未解析)各算一遍,并加上每个配置路径节点所在真实位置的上级链**,按 device + inode 去重(大小写、firmlink 按身份归一;软链节点留链自己的名字);只拒写节点本身,目录里新建 / 改名 / 删文件照常(P-08)。运行期放行的覆盖判定按同一语义读这一块(下面 `processFenceRulesCover`,D18、D20):文件夹「已覆盖」= 放行盖住**它里面的写入**;这一块的 literal 只冻结节点、不扣里面,所以这样的节点若在某条 subpath 放行之下(作为项目打开、或在 W3 之下)就算已覆盖,不再签发,批准它也不会在编译后核对里失败;只盖住节点本身的放行(literal、只匹配一级的 regex,如 pnpm 的 `^<pnpm>/[^/]+$`)不算覆盖;这样的节点本身仍可作为文件夹签发,只要它的**上级**都不能被围栏改写(D22)。不覆盖时能否签发另看上级路径分量(下面 `fenceWritesAnyComponent`)。还不存在、只被本块 literal 冻结的节点,批准写它里面的文件时由主进程建出再签发(D23)。渲染进本块与 CF / C1 的每一个路径、以及要与这些规则文本比较的每一个路径,都取 `fenceRealpath` 给的同一种写法(D21)。实现期修订 2 时 plan.md 记下的「这样的节点作为项目走签发路径」(`plan.md:307`)由 D18 取代。配置路径上的节点若是软链,拒写落在链节点本身(删、换、改名都被拒)。写不进 profile 的节点(绝对路径含 `"`、`\` 或控制字符)只丢它自己,规则与其余节点照留,计划不因它失败(R11)。
 - 位置与三份设计的合入顺序:CF 两块写在 N4 之后,与 C1 同侧;X1/X2 在放行块之后、N1 之前。任一合入顺序下 CF 都在 X1 之后;CF 与 C1 都只含拒绝,彼此先后无关。约束只有一条:**任何放行文件写入的规则都不得渲染在 CF 之后。**
 - 大小写:扩展名写成显式的 `[dD][aA][tT]`,不依赖卷的大小写规则(P-08 大小写一项)。
 - W 行:删 W2(当前环境根)与 W6(`<XDG_CONFIG_HOME>/opencode`)两行 —— CF 末尾拒绝本来就盖过它们,删行是让放行块如实反映「围栏可以写什么」;另删 W10(`~/.zsh_sessions`)与 W19(`~/.zcompdump*`)两行 —— 它们的内容会被围栏外的 zsh 执行(P-12),这一步不依赖 CF,单独成片先落(D15、D12 ⓪)。删 W16(`~/.opencode`):计划目录移到引擎数据目录后,围栏里没有任何写者需要它(D13;与 `plan.ts` 接管同在片 ④)。`WRITABLE_ROOT_IDS` 同步。
@@ -220,10 +220,17 @@ export function processFenceWriteRules(profile: string): ProcessFenceWriteRules
  *  · "file":这一个写目标本身(节点):subpath 沿祖先匹配,literal / regex 只匹配目标本身(既有,`aa1a8426b2`)。
  *  · "reach":不信任方向 ——「围栏能不能动到这个位置」,= 1dd5094c58 的目录判法(含 nodeOnly,祖先上的 literal / regex 放行也算)
  *    ∪ "directory"。只用来决定**不信任**某个位置(容器连接器、App 包、cargo 缓存),偏向判「能写」,任何输入都不比 1dd5094c58 少判。
- *  "directory" 与 "file" 必须等于 seatbelt 的实际语义,不偏向任何一侧:`server.ts:1166` 的编译后核对让两个方向的误判都被用户碰到(D18)。
+ *  "directory" 与 "file" 必须等于 seatbelt 的实际语义,不偏向任何一侧:`server.ts:1176`(`ccc94c7f13`)的编译后核对让两个方向的误判都被用户碰到(D18)。
  *  签发安全不再靠这里的偏向,由 fenceWritesAnyComponent 判。大小写折叠照旧(fenceNameKey,P-08 大小写一项)。
  *  纯判定,不抛,不改 profile;渲染点不读它。 */
 export function processFenceRulesCover(rules: ProcessFenceWriteRules, path: string, kind: "directory" | "file" | "reach" = "directory"): boolean
+/** 围栏路径写法的唯一权威(D21,与 canonicalWorkspacePath 同文件,`:872-883` @ccc94c7f13):
+ *  realpath 之后,若结果以 `/System/Volumes/Data/` 开头、且去掉该前缀的写法指向同一对象(stat 的 dev:ino 相等),取去掉前缀的写法;
+ *  否则原样。seatbelt 只按去掉前缀的写法匹配(测,FI/k87)。等于 `canonicalWorkspacePath({ realpath }, path)`;幂等;
+ *  realpath 抛错原样抛出(调用方现有的「不存在 / 读不出」处理不变);stat 抛错 ⇒ 返回 realpath 的结果(与 canonicalWorkspacePath 相同)。
+ *  使用范围:渲染进 profile 的路径(计划器的 deps.realpath)、与 profile 规则文本比较的路径(readWriteScope、engineWrites、
+ *  directory-write-approval 的 judge、grantWrite 的 unchanged、C1 引用守卫)。不与规则文本比较的 realpath 不改。 */
+export function fenceRealpath(path: string, realpath: (path: string) => string = realpathSync.native): string
 
 // packages/ui-mac/src/main/process-fence-plan.ts(新增,与 plannedWritableTarget 同处;三个都是纯判定)
 type FenceCovers = (path: string, kind: "directory" | "file") => boolean
@@ -250,46 +257,77 @@ export function fenceWritesAnyComponent(covers: (path: string, kind: "file") => 
 /** 引擎(被围栏的进程)能不能在 path 写入:主进程代引擎写的唯一授权。kind 同 fenceAllowsWriteAt。 */
 export type EngineWrites = (path: string, kind: "directory" | "file") => boolean
 
-// packages/ui-mac/src/main/server.ts
+// packages/ui-mac/src/main/server.ts(行号 @ccc94c7f13)
 generationWrites: (path: string, kind?: "directory" | "file" | "reach") => boolean   // SidecarListener;默认 "directory"
-const generationWrites = (path, kind = "directory") => !writeRules || processFenceRulesCover(writeRules, path, kind)  // :1134
-const engineWrites: EngineWrites = (path, kind) =>
-  !fence || (!!writeRules && fenceAllowsWriteAt((p, k) => processFenceRulesCover(writeRules!, p, k), path, kind, realpathSync.native))
+const generationWrites = (path, kind = "directory") => !writeRules || processFenceRulesCover(writeRules, path, kind)  // :1137
+const engineWrites: EngineWrites = (path, kind) =>   // :1140-1141;D21:写法改由 fenceRealpath 给
+  !fence || (!!writeRules && fenceAllowsWriteAt((p, k) => processFenceRulesCover(writeRules!, p, k), path, kind, fenceRealpath))
+
+// packages/ui-mac/src/main/process-fence-workspaces.ts(D22;改 :216-219 与 register :363-376)
+export type UserOpenedRegistry = {
+  /** exact 缺省:照旧按「打开」判法(checkWorkspaceDirectory 的 open 模式,跟随软链取 canonical)登记。
+   *  exact: true —— 只登记这个路径本身:按「已存」判法(`process-fence-profile.ts:980-981`,canonical 不等于传入路径
+   *  ⇒ { eligible: false, reason: "not-a-directory" });结果经同一个 identity 缓存(`:252-261`,identity 增一个 mode 参数),
+   *  于是随后 settle 的 `identity(target.directory)`(`:391`)读到的正是这一次判定,不再按打开判法跟随。 */
+  register(input: { server: string; directory: string; exact?: true }): WorkspaceEligibility
+  has(server: string, directory: string): boolean
+}
+
+// packages/ui-mac/src/main/server.ts readWriteScope(D23;替换 :1206-1207 两行,其余照旧;:1203 的 realpath 同样换成 fenceRealpath)
+const planned = plannedWritableTarget(target.absolute, fenceRealpath)
+const actual = planned.target
+if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) {
+  // 只被上级目录块的 literal 冻结、此刻还不存在的节点:围栏代码建不出它(测,FI/k89 B0/B1),由主进程建出再按文件夹签发。
+  const frozenOnly = planned.missing.has(actual)
+    && !processFenceRulesCover({ allow: writeRules!.deny.filter((rule) => rule.kind !== "literal"), deny: [] }, actual, "file")
+    && writeRules!.deny.some((rule) => rule.kind !== "regex" && fenceNameKey(resolve(rule.value)).startsWith(`${fenceNameKey(actual)}/`))
+  if (!frozenOnly) return answer("protected")
+  if (!fence.eligibility) return answer("needs-approval", actual)
+  const scope = planWriteApproval(fence.eligibility, { absolute: actual, directory: actual })
+  return scope.eligible ? answer("needs-approval", actual) : answer("ineligible", scope.directory)
+}
 ```
 
-- 消费者与 kind(D20;行号为 `1dd5094c58`)。`writeRules` 是本代已确认的 profile 解析结果(`server.ts:1128`),只在 sidecar 确认新 profile 之后才换(`:1169-1171`),所以主进程判的始终是引擎正在跑的那份:
+- 消费者与 kind(D20;行号为 `ccc94c7f13`,实现期修订 4 起)。`writeRules` 是本代已确认的 profile 解析结果(`server.ts:1129-1131`),只在 sidecar 确认新 profile 之后才换(`:1179-1181`),所以主进程判的始终是引擎正在跑的那份:
 
   | 消费者 | 问的是 | kind / 规则 | 偏向 |
   | --- | --- | --- | --- |
-  | `server.ts:1134` generationWrites | 本代已经写得到这个文件夹里面吗(是 ⇒ 不签发) | "directory"(默认);规则读不出 ⇒ true(本代不签发,既有) | 无 |
-  | `process-fence-workspaces.ts:411` settle、`:472` new-path | 要不要签发 | 下面的签发规则 | 无 |
-  | `directory-write-approval.ts:98` | 批准的位置本代是否已经可写(是 ⇒ 不建、不签) | `plannedWriteCovered(generation.generationWrites, item.shown.planned, "directory")` | 无 |
-  | `server.ts:1166` 编译后核对 | 新 profile 是否真放得进每一个已批准位置 | 目录 ⇒ "directory";new-path ⇒ `plannedWriteCovered(covers, { target: d, missing: new Set([d]) }, "directory")` | 无 |
-  | `server.ts:1197-1199` readWriteScope | 一个具体写目标 | "file"(不变) | 无 |
-  | `server.ts:1259` containerWrites | 围栏能不能动到容器 App 的位置(能 ⇒ 不信任) | `fence ? (p) => generationWrites(p, "reach") : () => false` | 偏「能写」 |
-  | `server.ts:1260` bundleWrites → `processFenceRulesReachBundle` | 围栏能不能动到 App 包 | `process-fence-profile.ts:650` "reach";`:658` literal ⇒ "file",其余 ⇒ "reach" | 偏「能写」 |
+  | `server.ts:1137` generationWrites | 本代已经写得到这个文件夹里面吗(是 ⇒ 不签发) | "directory"(默认);规则读不出 ⇒ true(本代不签发,既有) | 无 |
+  | `process-fence-workspaces.ts:414` settle、`:477` new-path | 要不要签发 | 下面的签发规则;D22 起分量检查只问**上级**(`dirname(...)`) | 无 |
+  | `directory-write-approval.ts:97` | 批准的位置本代是否已经可写(是 ⇒ 不建、不签) | `plannedWriteCovered(generation.generationWrites, item.shown.planned, "directory")` | 无 |
+  | `directory-write-approval.ts:106` mkdir 之前(D22 新增) | 围栏能否改写要建的位置的任一上级(能 ⇒ 不建) | `fenceWritesAnyComponent(generation.generationWrites, dirname(location))` ⇒ `refused(undefined)`(答 grant-failed) | 无 |
+  | `directory-write-approval.ts:107` 登记(D22) | 刚建 / 已在的位置是不是它自己 | `register({ server, directory: location, exact: true })`;不是 ⇒ not-a-directory ⇒ grant-failed | 无 |
+  | `server.ts:1176` 编译后核对 | 新 profile 是否真放得进每一个已批准位置 | 目录 ⇒ "directory";new-path ⇒ `plannedWriteCovered(covers, { target: d, missing: new Set([d]) }, "directory")`;不变 | 无 |
+  | `server.ts:1199-1216` readWriteScope | 一个具体写目标 | "file"(不变);D23:只被上级目录 literal 冻结、还不存在的节点改走文件夹批准 | 无 |
+  | `server.ts:1269` containerWrites | 围栏能不能动到容器 App 的位置(能 ⇒ 不信任) | `fence ? (p) => generationWrites(p, "reach") : () => false` | 偏「能写」 |
+  | `server.ts:1270` bundleWrites → `processFenceRulesReachBundle` | 围栏能不能动到 App 包 | `process-fence-profile.ts:662` "reach";`:671` literal ⇒ "file",其余 ⇒ "reach" | 偏「能写」 |
   | `process-fence-plan.ts:125`、`:127` cargo 缓存 | 缓存规则是否碰到保留位置 | "reach"(今天的 subpath 规则下与默认同值) | 偏「能写」 |
-  | `process-fence-workspaces.ts:285` carriedFromOtherGenerations | 别的代放行过的根是否盖住 | 只有 subpath 放行、没有 deny,三种 kind 同值;不改 | — |
+  | `process-fence-workspaces.ts:284` carriedFromOtherGenerations | 别的代放行过的根是否盖住 | 只有 subpath 放行、没有 deny,三种 kind 同值;不改 | — |
   | `homebrew-installation.ts:28`、`:32` | 具体节点 | "file"(不变) | — |
-  | `server.ts:1299` 文档生成 | 主进程代引擎写 | 改用 engineWrites(D19,下文) | 无;规则读不出 ⇒ false |
+  | `server.ts:1303`、`:1315` 文档生成 | 主进程代引擎写 | 改用 engineWrites(D19,下文) | 无;规则读不出 ⇒ false |
 
-- 签发规则(D20)。不覆盖不等于可以签发:令牌按路径签,围栏代码若能新建 / 改名 / 替换这个路径或它的任一上级,签出的令牌解析到哪里就由围栏代码决定(既有签发不变量,`process-fence-workspaces.ts:404-409`、`:423-425` @1dd5094c58;那里的「R9」是工作区围栏设计的编号,不是本设计 §6 的 R9)。1dd5094c58 把这一层藏在「目录判法偏向判覆盖」里;判法改成与 seatbelt 相等之后,单独判:
+- 签发规则(D20,D22 修订)。不覆盖不等于可以签发:令牌按路径签,围栏代码若能新建 / 改名 / 替换这个路径的任一**上级**,主进程建出、登记、签发的就可能是围栏代码选的位置(既有签发不变量,`process-fence-workspaces.ts:404-412` @ccc94c7f13;那里的「R9」是工作区围栏设计的编号,不是本设计 §6 的 R9)。**节点本身**能被围栏改写不妨碍签发(D22):令牌是路径串,内核按解析后的对象匹配,节点被换成软链后经它的每一种写都被拒(测,FI/k88 A3);节点被挪走、原名换上另一个目录时写得进去的那个目录,不签发时围栏代码本来就能把它挪到别处写(测,A4、A5),签发不增加围栏能到的地方。上级必须固定:主进程的 `mkdirSync(…, { recursive: true })` 会跟着中间分量里的软链建到外面(测,A7)。1dd5094c58 把这一层藏在「目录判法偏向判覆盖」里;判法改成与 seatbelt 相等之后,单独判:
 
   ```ts
-  // process-fence-workspaces.ts:411(settle)
+  // process-fence-workspaces.ts:413-414(settle)
   const writes = sidecar.generationWrites(directory) || carriedFromOtherGenerations(directory, sidecar)
-  if (writes || fenceWritesAnyComponent(sidecar.generationWrites, directory)) {
+  if (writes || fenceWritesAnyComponent(sidecar.generationWrites, dirname(directory))) {
     if (writes && !answerProbe) return { outcome: "unknown", grant: "granted" }
     // 其余照旧:探针 writable ⇒ granted;stillSelf 不成立 ⇒ ineligible 的原因;否则 noteFailed + grant-failed
   }
   // 两者都不 ⇒ 照旧 stillSelf → carry → grantWrite → probe
-  // process-fence-workspaces.ts:472(new-path)
+  // process-fence-workspaces.ts:476-477(new-path)
   if (plannedWriteCovered(sidecar.generationWrites, { target: target.path, missing: new Set([target.path]) }, "directory")) return { grant: "granted" }
-  if (fenceWritesAnyComponent(sidecar.generationWrites, target.path)) return { grant: "failed", reason: "grant-failed" }
+  if (fenceWritesAnyComponent(sidecar.generationWrites, dirname(target.path))) return { grant: "failed", reason: "grant-failed" }
   // 其后 carried / carry / grantWrite("new-path") 照旧
+  // directory-write-approval.ts:106-107(批准后主进程建文件夹并登记;D22)
+  if (fenceWritesAnyComponent(generation.generationWrites, dirname(location))) return refused(undefined)
+  mkdirSync(location, { recursive: true })
+  const registered = deps.tracker.userOpened.register({ server: input.server, directory: location, exact: true })
+  // 其后 :108-110 照旧:不 eligible ⇒ refused(reason);grantWrite(registered.directory) → settle
   ```
 
-  于是:里面写得到 ⇒ 不签,答 granted(既有);里面写不到、但节点或某个上级可被围栏改写(W21 那种只盖一级的 regex 行下的文件夹)⇒ 不签,如实答 grant-failed(1dd5094c58 在这里答 granted 而引擎写不进);都不是 ⇒ 签发,包括 E9 的「包含 CF 位置的项目文件夹」与 Codex 的 `XDG_CONFIG_HOME=~/Library/pnpm/store`(`store` 节点上的 CF 上级目录 literal 压过 W21 regex,`<pnpm>` 及以上不可写 ⇒ 签发,`:1166` 通过,批准生效)。`:402-409` 与 `:423-425` 的注释随之改为「不在任何这样的根之内,且没有一个路径分量能被本代作为节点改写」。
+  于是:里面写得到 ⇒ 不签,答 granted(既有);里面写不到、某个上级可被围栏改写 ⇒ 不签,如实答 grant-failed;只有节点本身可被改写(W21 `^<pnpm>/[^/]+$` 下的 `<pnpm>/<proj>`)⇒ 签发(D22;1dd5094c58–ccc94c7f13 在这里答 grant-failed,即留档 I-88);都不是 ⇒ 签发,包括 E9 的「包含 CF 位置的项目文件夹」与 Codex 的 `XDG_CONFIG_HOME=~/Library/pnpm/store`(`store` 节点上的 CF 上级目录 literal 压过 W21 regex,`<pnpm>` 及以上不可写 ⇒ 签发,`:1176` 通过,批准生效)。批准路径上,主进程按原路径登记(`exact: true`):mkdir 与登记之间节点被换成软链 ⇒ 登记答 not-a-directory ⇒ grant-failed,不再跟着软链登记别处(推:今天的打开判法会跟随);登记之后再换 ⇒ 签出的路径串经软链写不进(测,A3)。`:404-412` 与 `:474-475` 的注释随之改为「不在任何这样的根之内,且没有一个上级分量能被本代作为节点改写」。
 - 主进程代引擎写(D19)。文档生成由引擎请求、主进程落盘;落盘位置必须是引擎自己也写得进的位置,按**最终目标**判,不只判「在工作区之内」(`document-chromium.ts:210-223` 只核对了这一条,E9 之后 `<proj>/opencode/x.png` 会被主进程写进受保护位置):
   - `document-generation.ts`:字段 `writable`(`:35-36`)改为 `writes: EngineWrites`,注释改为「主进程代引擎写的授权 = server 的 engineWrites」;授权(`:71`)为 `input.writes(await realpath(caller.location.directory), "directory")`;原样交给 createDocumentHost。`server.ts:1299` 传 `writes: engineWrites`。
   - `document-host.ts` environment():mkdir 工作根(`:108`)之前 `writes(workRoot, "directory")`;`.gitignore`(`:110`)改为同目录临时名 `writeFile(temp, "*\n", { flag: "wx" })` 再 `rename(temp, join(workRoot, ".gitignore"))`,rename 前 `writes(join(workRoot, ".gitignore"), "file")`。rename 替换被围栏代码预先放下的软链,不跟着它写 —— 改动之前 `writeFile` 会跟随软链截断受保护文件,对所有工作区都成立,同一机制一并收口。chromiumRender 交给 chromium 的是 `{ ...request, writes: input.writes }`,`running` 仍以原 request 为键。
@@ -299,6 +337,14 @@ const engineWrites: EngineWrites = (path, kind) =>
   - 残留(推断,未测):判定到写入之间,中间路径分量仍可被围栏代码换掉(Node 没有 openat / RENAME_NOFOLLOW),窗口为毫秒级;作业目录在 mkdir 前判定、页面 PNG 与 `receipt.json` 在 Chromium 渲染之后才写,这一段窗口含渲染时长(R4 Codex 读出);借此能落进受保护位置的只有 `*.png`、`receipt.json` 与内容为 `*\n` 的 `.gitignore`,都不是引擎读取的配置名。
 - C1 与 CF 的合入顺序无关:两份设计都经同一个渲染函数、以同一种排版写拒写块;后合入的那份把自己的块加进解析器的往返测试(渲染 → 解析 → 与输入逐条相等)。今天的解析器对 C1 的读写块不抛也不解析(P-11),加进来之后它同样进 deny。
 - 文法与渲染不许各走各的:E9 的往返检查(生产渲染的 profile,含 CF;含 CF + C1 → 解析 → deny 与渲染输入逐条相等)在任一侧单独改动时必须变红。
+- 路径写法(D21)。同一个文件夹(dev:ino 相同)两种写法:`/Users/…`(下称 U)与 `/System/Volumes/Data/Users/…`(下称 D)。seatbelt 只按 U 匹配:deny 的 subpath / literal / regex 写成 D 时,经 U、经 D 的写入都落地;allow 写成 D 时两种写法都被拒;上级目录 literal 写成 D 时改名照样成功(测,FI/k87;对照组:同样的规则写成 U ⇒ EPERM,deny 全部 ⇒ EPERM)。Node 24.22 与 Electron 42.3.3 的 realpath(native 与 JS)对 D 输入返回 D、对 U 输入返回 U(测,FI/k87/realpath.out),所以今天 `XDG_CONFIG_HOME` 之类的输入写成 D 时,CF、W1、C1 会渲染成不生效的写法,readWriteScope / engineWrites 拿 D 去比 U 的规则也会答错。
+  - 唯一权威 = 上方契约的 `fenceRealpath`(就是 canonicalWorkspacePath 那条已有规则,不另写一份)。改用它的地方:`server.ts:543`、`:579`(计划器的 realpath)、`:605`、`:608`、`:613`(planProtectedLocations)、`:964`(C1 的 planCredentialStores)、`:1141`(engineWrites)、`:1148-1149`(grantWrite 的 unchanged)、`:1203`、`:1206`(readWriteScope);`directory-write-approval.ts:22`、`:55`(judge);`package-mcp-activation.ts:378`(C1 引用守卫)。计划器内部经 `deps.realpath` / `eligibility.realpath` 拿到同一个函数,`process-fence-plan.ts` 不改调用点。
+  - 不改:`server.ts:654`、`:975`、`:1305` 的 JS `realpathSync`(userData,不与规则文本比较);package-installer、container-connectors、official-connector-recipes、package-manager-execution 里的 realpath(比较的是各自的安装位置,不是 profile 规则)。
+  - 注释:`server.ts:578`、`process-fence-profile.ts:769`、`process-fence-plan.ts:515` 的「必须是 `.native`」改为「必须是 fenceRealpath(它内部用 `.native`)」。
+  - SBPL 规则集不变,只改写进去的写法。U 写法不存在(stat 抛)时保留 realpath 的结果,与 canonicalWorkspacePath 同(推:只在数据卷上的非 firmlink 路径出现,未测其匹配写法)。
+- 还不存在的冻结节点(D23)。CF / C1 上级目录块的 literal 也冻结还不存在的节点:围栏代码建不出它(测,FI/k89 B0;对照组去掉 literal ⇒ rc=0,B1)。ccc94c7f13 上请求写这个节点本身(例如在它这里新建文件夹)时 readWriteScope 在 `:1207` 答 protected,用户没有批准入口。D23 让这种节点走文件夹批准:readWriteScope 按上方契约答 needs-approval(realDirectory = 节点本身);批准后 `directory-write-approval.ts` 照既有文件夹路径走 —— `:97` 不覆盖(节点只能作为文件夹被 literal 拒)、`:106` 上级检查(D22)、主进程 mkdir、`exact` 登记(节点不在受保护根之内,configFenceRoots 只拒「同一对象或在其内」,`process-fence-profile.ts:966-978`)、`:1176` 编译后核对通过(literal 不扣里面)。新 profile 下节点里面的写落地,节点的改名 / 删除与它下面的 CF 子项仍被拒(测,FI/k89 B2);没有签发时照旧拒(B3)。
+  - 仍答 protected:还不存在的 CF 文件 literal(它没有任何 deny 规则在它下面);已经存在的冻结节点(`planned.missing` 不含它;已存在的文件夹走既有路径);在 subpath deny 或 regex deny 之下的节点(推:regex 这一条按「不确定就当受保护」写,未测)。
+  - 不解冻:去掉上级目录 literal 后,改名换掉节点就能把 CF 子树换成围栏代码的目录(测,FI/k89 B4;对照组留 literal ⇒ EPERM)。SBPL 与 planWriteApproval 都不改。
 - 非 darwin 不渲染(既有声明)。
 
 ### 4.3 计划器(`process-fence-plan.ts`)
@@ -488,6 +534,8 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 
 不适用:全部在 alpha-code 一个仓、一个负责方。仓内分片见 §10 D12(由 plan.md 落实)。
 
+唯一的所有权切分(实现期修订 4):D24 改的是 C1 的清单,而 C1 的唯一正文在兄弟设计 `docs/specs/stored-credentials-fence/design.md` §4.5(`:316`;C1 的定义 `:42`)。本设计只记 D24 的决定与依据;同一条写进兄弟设计 §4.5 由编排器镜像(本轮只改本文件)。代码落点是同一个函数 `codepuppy-secret-files.ts` 的 `credentialLayout`,同仓同负责方,不另立交付。
+
 ## 9. 回滚
 
 不适用:没有数据迁移,文件位置与格式不变。
@@ -516,6 +564,10 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 | D18 覆盖判定把上级目录节点读成只冻结节点(#1804,设计裁决 2026-12-14,非 owner 批准事项;不增删任何用户可见的限制,AC-02 原文不变):目录种类下,deny literal 等于该目录**且**其下另有拒写规则时不扣(它是渲染点写的 CF / C1 上级目录节点),其下没有拒写规则的 literal(受保护文件、软链节点、N5 管道)照旧扣;候选修正 `1dd5094c58`(`process-fence-profile.ts:639-640`)判为正确,E9 的期望(批准包含 CF 位置的文件夹 ⇒ 签发,里面那一处仍 EPERM)不改。旧结论「literal 等于目录 ⇒ 不覆盖,走签发路径、多签一次无害」(§4.2 原契约、`plan.md:307`、`:309`)是有意的保守偏置;#1872(`4ea3f8e21b`)在 `server.ts:1166` 加了编译后核对、把「已覆盖」当成「profile 真的放得进写入」之后,这个偏置变成批准包含配置位置的文件夹必败(E9 红,`/tmp/ac1804b/pw.dbg1.log:24`「approved directory did not survive profile compilation」)。修正只改判定,不改 profile:渲染点不读它(`:486-495`、`:511`),计划器、工作区、Homebrew 只以 `deny: []` 调它;顺带 `server.ts:1134` 不再为已在放行之下的上级目录节点(W3 下的 userData、修订 2 B 的项目)多签一次。**实现形式由 D20 取代(R3 M1、M2)**:「其下另有拒写规则才不扣」(nodeOnly)只留在 "reach" 里;"directory" 改为与 seatbelt 相等的「里面写得到」;上级目录节点的 literal 只冻结节点、E9 照旧签发,这两条结论不变 | 读:`process-fence-profile.ts:486-495`(CF 上级目录节点 = 每条规则锚点的 dirname 链 + via,写成 `(deny file-write* (literal …))`)、`:511`(C1 同形)、`:639-640`;`server.ts:1134`、`:1166`。实测(observation,macOS 26.7.1,`sandbox-exec -f <profile>`;生产以 `-p` 传同一份文本(`execution-spawn-floor.ts:91`、`:245`),这里以 `-f` 作代理;`~/.cache/alpha-orch/2026-12-14/e9-coverage/` 的 `granted.sb`、`control-subpath.sb`、`control-noanc.sb`、`probe.sh`、`probe.out`。R3 后按 Codex Minor 重跑一次:逐项记 errno 并保留 stderr,原先手工追加在输出末尾的两项(改名进 A、改时间)并入 `probe.sh`;`probe.sh` sha256 `2615b5d22441…cfcec209896`,`probe.out` sha256 `d111bc2879ae…fdc663db`,上一版输出留作 `probe.out.v1`):`granted.sb` 取自 E9 计划器签发后的 profile(`/tmp/ac1804c/e9-after/planner-granted.sb`,只换路径前缀),关键三行 `(subpath ".../user-config") ; W1`、CF 块内 `(subpath ".../user-config/opencode")`、`(deny file-write* … (literal ".../user-config") …) ; CF 上级目录节点`。granted:文件夹里新建、建子目录并写入、改名子项、删子项、建软链 5 项 rc=0;经新软链写进 `opencode/`(报错出自 `sh:`,即链已建成、写入被拒)、把受保护文件硬链进文件夹、追加受保护文件、在 `opencode/` 里新建、把 `opencode/` 改名移走、`rm -rf opencode/`、文件夹本身 chmod、改时间、改名到 W1 之外、改名进另一个已放行目录 A,10 项全部 EPERM(`Operation not permitted`);事后在围栏外读:`opencode.json` 仍为 `{}`、`opencode/` 仍是 `[opencode.json plugin]`、文件夹仍在、A 里没有。两条已知的坏:control-subpath(那条 literal 换成 subpath)⇒ 新建、建子目录、建软链 EPERM,改名 / 删子项 ENOENT(前一步没建出来,不是围栏的拒绝),经软链写入那项在建链时就 EPERM(`ln:`),其余同 granted —— 证明探针看得见「盖住里面」;control-noanc(删掉上级目录节点那一行)⇒ 子项 5 项照常成功,chmod、改时间、改名进 A 都 rc=0,事后文件夹不在原处、`opencode/` 连同 `opencode.json` 随它整个进了 A(`protected=[]`)—— 证明那条 literal 冻结的正是节点本身,没有它受保护目录可被整个搬走。改名到 W1 之外三臂都 EPERM(目标不在放行内,不区分)。改名源的判法只在这一个带 literal deny 的文件夹上观察过。实现方回报(inference,未重跑):E9 前后四份 profile `cmp` 逐字节相同(已复核 `/tmp/ac1804c/e9-{before,after}/*.sb`)、`project-writable` 真引擎 15/0、`directory-write-approval` 16/0、`bin/check --static` 通过 |
 | D19 主进程代引擎写按围栏判最终目标(#1804 R3 B1,设计裁决 2026-12-14,非 owner 批准事项;不增删用户可见的限制):文档生成的授权由「工作区可写」改为 `EngineWrites`(server 的 engineWrites = 本代已确认 profile 上的 `fenceAllowsWriteAt`);工作根、作业目录按 "directory",设计 PNG 的临时名与最终名、`.gitignore` 按 "file",最后一段不跟随软链;写入改为 `wx` 新建 + 同目录 rename,不再跟随围栏代码放下的软链。同一机制顺带收口改动之前对所有工作区都成立的两处:`.gitignore` 软链截断受保护文件、`<work>/<checkId>` 换成软链把作业文件写进受保护位置。唯一的行为变化:围栏开着而本代规则读不出时文档生成答不可用,与 `:1190` 同向,推断运行中不可达。落选:① 把落盘交给受围栏的文件工作进程(Codex 的建议,ADR-051)—— PNG 字节在主进程里产生,要新开一条 main → sidecar 的写字节通道,而判定所需的规则主进程已有;② 只核对 PNG 目标 —— 漏掉作业目录与 `.gitignore`;③ 规则读不出 ⇒ true —— 在这一缺陷状态下重开 B1 | 读(`1dd5094c58`):`server.ts:1299` 把 generationWrites 当文档宿主的 `writable`;`document-generation.ts:71` 只用它授权工作区;`document-chromium.ts:210-223` 只核对 PNG 目标在工作区 realpath 之内,`:107-110`、`:123-125` 的 mkdir 与 `:237-238`、`:264-265`、`:294` 的写入不判目标;`document-host.ts:107-110` 的 `writeFile` 跟随软链。复现路径(Codex R3 B1,读码):E9 签发后 `<proj>` 可写,`<proj>/opencode/x.png` 在工作区之内,不在围栏里的主进程把它写进受保护位置。证据义务见 R3 行(真 E9 profile;已知坏 `writes: () => true` 与原样 `writeFile` 必须红) |
 | D20 覆盖判定分 directory / file / reach 三种,签发前另判路径分量(#1804 R3 M1、M2,设计裁决 2026-12-14,非 owner 批准事项;SBPL 不变,不增删用户可见的限制):"directory" = 文件夹里面两级渲染点写不出的名字(`\u0001`、`\u0001/\u0001`)都按 "file" 判(R4 由一级改两级),只有盖到里面的放行算,节点上的 literal deny 不扣 —— 与 seatbelt 相等,nodeOnly 删除;"reach" = 1dd5094c58 的判法 ∪ "directory",只用于不信任方向(容器 App、App 包、cargo 缓存);签发前 `fenceWritesAnyComponent` 判路径的任一分量能否被本代作为节点改写,能 ⇒ 不签、答 grant-failed。M1(只盖一级的 regex 让节点可写、里面不可写,1dd5094c58 跳过签发)与 M2(R11 丢掉子项后 via 父节点上只剩 literal,nodeOnly 为假,`:1166` 仍拒)都由同一语义得出,不分别打补丁。M2 取第三种处置,两份审查的建议都不取:agy 的「withVia 丢掉孤立的 via 父节点」改 SBPL,丢掉一个本该冻结的节点(D18 探针 control-noanc:没有它,受保护目录可被整个搬走);Codex 的「在调用方保留祖先规则的来源」—— 编译后的 profile 只有规则文本、没有来源,要多维护一份旁路数据。另一落选:"directory" 只认 subpath 放行 —— 会把版本管理器、pip、W8 这类匹配到里面的 regex 行判成不覆盖,多签、`:1166` 误拒 | 读(`1dd5094c58`):`process-fence-profile.ts:639-640`(nodeOnly)、`:327`(W21)、`:353`、`:357`、`:485`、`:254`(渲染点拒控制字符);`process-fence-workspaces.ts:411`、`:466-476`;`process-fence-plan.ts:212-226`、`:433`(R11);`server.ts:1166`。语义依据:D18 行的探针(literal 只冻结节点、subpath 盖住里面)。`\u0001` 不会出现在任何渲染出的规则里(`:254` 抛),所以只命中能匹配任意下一级名字的 subpath / regex —— 推断,由 profile 测试的已知坏钉住 |
+| D21 围栏路径写法只有一个权威 `fenceRealpath`(I-87;owner 2026-12-15「这些也一并帮我处理。」授权处理;写法属设计裁决,SBPL 规则集不变,不增删用户可见的限制):渲染进 CF / C1 / W1 / 上级目录块的每个路径,以及要与这些规则文本比较的每个路径,都经 `fenceRealpath` —— 就是已有的 `canonicalWorkspacePath`(realpath 之后,`/System/Volumes/Data/…` 只在与去掉前缀的写法 dev:ino 相同时收成后者),不另写第二份规则。消费者与不改的地方见 §4.2「路径写法」。落选:① 维护一张 firmlink 表(系统 firmlink 随系统版本变,而按身份收拢的规则已经在);② 两种写法都渲染(profile 字节翻倍;allow 写成 D 本来就不生效,比较端仍要统一写法);③ 只在渲染点收拢(readWriteScope / engineWrites / judge 仍拿 D 去比 U 的规则,答错不变) | 测:`FI/k87/probe.sh`(sha256 `0c43aec1731c…`)→ `probe.out`(`556c11d633c5…`),macOS 26.7.1;同一 dev:ino 的 U / D 两种写法 × deny subpath / literal / regex、allow subpath、上级目录 literal:deny 写成 U ⇒ EPERM,写成 D ⇒ 两种写法的写入都 rc=0;allow 写成 D ⇒ 两种都 EPERM;上级 literal 写成 D ⇒ 改名 rc=0;对照组 deny 全部 ⇒ EPERM。`FI/k87/realpath.mjs`(`c102dd28a145…`)→ `realpath.out`(`7673fa320663…`):Node v24.22.1 与 Electron 42.3.3 的 native / JS realpath 对 D 输入返回 D、对 U 输入返回 U;Bun 一律收成 U(只在 bun 下测会漏掉这一类)。读(`ccc94c7f13`):`process-fence-profile.ts:869`(DATA_VOLUME)、`:872-883`(canonicalWorkspacePath)。已知坏(没有 D21 就红):① 在 Electron 下跑计划器(复用 `workspace-identity.cases.ts:90-106` 的做法:`Bun.build` 出 node 目标、`ELECTRON_RUN_AS_NODE=1` 运行;必须在 Electron 下跑,因为 Bun 自己的 realpath 把 D 收成 U,见 `realpath.out`),`XDG_CONFIG_HOME` 写成 D 时 CF / W1 / C1 的规则文本是 U;② sandbox 臂:按旧渲染(D)的 profile 写 CF 子项 rc=0,按新渲染 EPERM;③ readWriteScope 与 engineWrites 对 D、U 两种输入答同一个结果;④ C1 引用守卫对 D 写法的引用同样拒 |
+| D22 签发只问上级分量,主进程按原路径登记(I-88;设计裁决,SBPL 不变,不加用户可见的限制,让今天答 grant-failed 的一类文件夹可用):settle(`process-fence-workspaces.ts:414`)与 new-path(`:477`)的 `fenceWritesAnyComponent(…, path)` 改为 `dirname(path)`;批准后建文件夹之前(`directory-write-approval.ts:106`)用同一判据,能改写上级 ⇒ 不建、答 grant-failed;登记(`:107`)带 `exact: true`,按「已存」判法并经 identity 缓存,不是它自己 ⇒ not-a-directory ⇒ grant-failed(`UserOpenedRegistry` 契约见 §4.2;`ipc.ts` 的打开路径不变)。`:1176` 编译后核对与 SBPL 不变。主进程用来代替 realpath 的检查 = 「上级都不能被围栏改写」+「登记时 canonical 恰是原路径」。落选:① 把 W21 的子节点也冻结(给 pnpm 全局安装加一条新限制,只有审查依据、没有 owner 原话;要做就作为待定意图提给 owner,本轮不做);② 签发后靠探针确认(探针证明不了签出的令牌解析到哪里,既有 R9) | 测:`FI/k88/probe.sh`(`4cb57b5f227d…`)→ `probe.out`(`0e585bf612d4…`),W21 同形 regex `^…/pnpm/[^/]+$`:A0 不签 ⇒ P 写不进;A1 只有 W21 ⇒ P 可改名、可换;A2 grant(P) ⇒ 写入 rc=0;A3 grant(P) 后 P 换成软链 ⇒ 每一臂 EPERM;A4 残留 `mv P P.old; mv store P; append` ⇒ rc=0;A5 不签发时把 store 挪到全局 / TMP 再追加 ⇒ rc=0,原地追加 ⇒ EPERM(对照);A6 grant(P/sub) 而上级 P 被换 ⇒ EPERM,先 mkdir 再挪的残留 rc=0;A7 Node `mkdirSync` recursive 跟着中间软链在外面建出 `out/made`。推:A4 不增加围栏能到的地方(A5 同一个挪动不需要令牌;跨卷 EXDEV 未测);mkdir 与登记之间的换链由 `exact` 关住(读:`process-fence-workspaces.ts:252-261`、`:363-376` 今天是打开判法、会跟随;`process-fence-profile.ts:980-981` 已存判法)。已知坏:① `<pnpm>/<proj>`(W21 下、上级不可写)批准 ⇒ granted,引擎写得进(旧:grant-failed);② mkdir 之后、登记之前 P 换成指向外部的软链 ⇒ refused,外部没有任何放行;③ 中间分量是围栏可改写的软链 ⇒ 不 mkdir,外面没有新目录;④ 上级可改写 ⇒ grant-failed;⑤ new-path 注入「只盖节点」的覆盖 ⇒ 签发(只到单元层) |
+| D23 还不存在、只被上级目录 literal 冻结的节点走文件夹批准(I-89;设计裁决,SBPL 与 `planWriteApproval` 不变,把今天答 protected 的一类请求变成可批准,不加限制):readWriteScope 按 §4.2 契约判 frozenOnly(节点不存在 ∧ 不在任何 subpath / regex deny 之下 ∧ 有非 regex 的 deny 规则在它下面)⇒ needs-approval(realDirectory = 节点),资格由 `planWriteApproval({ absolute: 节点, directory: 节点 })` 的文件夹规则给;之后全走 D22 的文件夹批准路径(上级检查、主进程 mkdir、`exact` 登记、`:1176` 核对)。主进程能建出它而围栏代码不能,所以建出的就是规则里那个名字。落选:① 去掉节点 literal 让围栏自己建(B4:节点可被换走,CF 子树跟着被换);② 走 new-path(new-path 只签不建,`:1176` 对 literal 节点必拒;且只限 HOME 直属) | 测:`FI/k89/probe.sh`(`798694dcd1e0…`)→ `probe.out`(`ea4f8d64c39e…`):B0 围栏内 mkdir 冻结节点 ⇒ EPERM,B1 去掉 literal 的对照 ⇒ rc=0;B2 主进程建 P、W1 放行后,P 里面的写 rc=0,P 的改名 / rmdir 与 CF 子项的改动 EPERM;B3 不签发 ⇒ EPERM;B4 去掉上级 literal ⇒ 改名换入能落到 CF 子树(rc=0),对照留 literal ⇒ EPERM。读(`ccc94c7f13`):`server.ts:1206-1207`(今天答 protected)、`directory-write-approval.ts:97`、`:106-109`、`process-fence-profile.ts:966-978`(configFenceRoots 只拒同一对象或在其内)。推:regex deny 那一条排除按「不确定就当受保护」写,未测;整条链没有端到端跑过。已知坏:① 还不存在的冻结节点 ⇒ needs-approval(旧:protected);② 端到端(真 profile + sandbox):批准后节点里的文件落地,CF 子项仍 EPERM;③ 还不存在的 CF 文件 literal 仍 protected;④ 已存在的冻结节点仍 protected;⑤ 两级都不存在的冻结节点 `~/x/y`:请求 `~/x/y` ⇒ 主进程建出两级、只签 `~/x/y`,`~/x` 仍冻结 |
+| D24 C1 在当前桌面根补齐旧名与残留名(I-90,核实为真;设计裁决,只加 C1 条目 —— 围栏内本来没有理由读写桌面根下这些名字,不加用户可见的限制;所有权切分见 §8):`credentialLayout`(`codepuppy-secret-files.ts:192-211`)把 `:201-202` 对旧根已有的枚举(六个键 × 当前名与旧名;`secrets` / `mcpSecrets` 为目录,其余为文件)抽成按根取的一个函数,同样施于 `userDataPath`,替换 `:199-200` 只列当前名三项的那一行;旧根照旧。所有 C1 消费者经同一函数自动带上:`codepuppy-credential-table.ts:24`、`:35`(mainCredentialLayout)、`package-mcp-activation.ts:377-378`、`server.ts:964`、`process-fence-plan.ts:367`。落选:① 迁移时不拷旧名副本(S14 的复制白名单归 ADR-053 与迁移设计,本设计不改);② 清理时删掉副本(ADR-052 的清理只到获准退役的扩展条目,删凭据副本是数据处置,且不解决清理失败那一半) | 读(`ccc94c7f13`,未跑):(a) `user-data-migration.ts:25-32` 的 USER_FILES 含 `...Object.values(LEGACY_USER_DATA)`(`:31`),`:83-85` 只在两种名字都在时丢旧名、`:85` 发布 ⇒ 旧名凭据副本进当前根;生产代码里再没有地方改名或删除它们(`LEGACY_USER_DATA` 定义在 `legacy-data-names.ts:11`,生产代码里只被 `user-data-migration.ts` 与 `codepuppy-secret-files.ts` 引用,`git grep -ln LEGACY_USER_DATA -- packages`),`layout-cleanup.ts` 不处理 `alpha-*`;当前根的 C1 只有 `codepuppy-auth.json`、`codepuppy-byok-keys.json`、`codepuppy.env`(`codepuppy-secret-files.ts:199-200`)⇒ 当前根的 `alpha-auth.json`、`alpha-pkce.json`、`alpha-byok-keys.json`、`alpha.env`、`alpha-secrets/`、`alpha-mcp-secrets/` 围栏内可读。(b) `layout-cleanup.ts:92-93` 的 `rmSync` 失败被吞,`:158` 只核对保留的键,`:163` 照写完成标记 ⇒ 残留的 `codepuppy-pkce.json`、`codepuppy-secrets/`、`codepuppy-mcp-secrets/` 同样不在 C1。已知坏:① 当前根夹具放 `alpha-pkce.json`、`codepuppy-pkce.json`、`alpha-secrets/x` ⇒ 三者都在 `credentialLayout(…).fence` 里(旧:不在);② sandbox 臂:按生产渲染的 C1,围栏内读当前根的 `alpha-pkce.json` ⇒ EPERM(旧:读得到) |
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
@@ -547,7 +599,7 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 | 实现期修订 3 · `1dd5094c58` 代码 + `af6b438b0c` 设计 · D18 范围 | Codex gpt-6.3-astra xhigh | Minor:§4.2 原 `:226` 仍写 #1872 之前 `server.ts:621-632` 的并入实现,`process-fence-profile.ts:515-523` 仍称只用于拒绝签发 → **采纳**;Minor:探针把一切非零退出记作 EPERM、丢掉 stderr,追加操作不在脚本里 → **采纳,重跑一次**;ARCH-ZOOM-OUT:同一个覆盖谓词同时担当避签、可写证明与宿主授权(`server.ts:1134`、`:1166`、`:1299`)→ **采纳为本轮的结构更正**:一种问法一个判据(directory / file / reach、`fenceWritesAnyComponent`、`EngineWrites`),宿主授权从覆盖谓词分出去,不另做更大的重构 | §4.2 原 `:226` 一条换成消费者表、签发规则与 D19 三条;注释改写交实现方(`process-fence-profile.ts:36-41`、`:512-523`、`:622-627`;`server.ts:194-199`;`document-generation.ts:35`;`process-fence-workspaces.ts:402-409`、`:423-425`);§10 D18 证据栏换成逐项 errno | 无 |
 | 实现期修订 3 · `1dd5094c58` 代码 + `af6b438b0c` 设计 · D18 范围 | agy gemini-4-carbon high(只读,非作者;RECOMMEND MERGE,0 Blocker / 0 Major / 3 Minor) | Minor 1:同 Codex M2,建议 withVia 丢掉孤立的 via 父节点 → **问题采纳,建议不取**(改 SBPL、丢冻结节点,D20 落选);Minor 2:`process-fence-profile.ts:40-41`、`:515-523` 注释与现行判定相反 → **采纳**(同 Codex Minor);Minor 3:§4.2 / D18 消费者清单漏 `readWriteScope`(`server.ts:1197-1199`,"file")、`bundleWrites` / `processFenceRulesReachBundle`(`:1260`)、`containerWrites`(`:1259`)、`openDocumentGeneration`(`:1299`),且 `:226` 过时 → **采纳** | §4.2 消费者表逐行给出 kind 与偏向;其余同上两行 | 无 |
 | 实现期代码审查 R4 · `2abd39916f`(D19/D20 实现)| agy gemini-4-carbon high(只读,非作者;RECOMMEND FIX-THEN-MERGE,0 Blocker / 1 Major / 2 Minor) | Major:检查记录(`shared/document-check-records.ts:26-31` documentCheckRoot,经 `document-host.ts:132`、`document-checks.ts:96`、`:126`、`:172`)先 `mkdir(root, { recursive: true })` 再核 realpath,`.document-output` 或 `<id>` 被换成软链时主进程先在链的目标下建出目录 → **采纳,D19 同一不变量漏列的使用点**:逐级建、不跟链,建下一级之前核上一级 realpath;`writeDocumentRecord` 临时文件加 `wx`。Minor 1:"directory" 只探一级,`~/Library/pnpm`(W21 行的父目录)被判里面可写而二级写入被拒,1dd5094c58 下它会签发 → **采纳**:探两级(本表 D20 行与 §4.2 契约同步改)。Minor 2:`directory-write-approval.test.ts` 的 generationWrites 替身不看 kind,`:98` 退回旧判法仍全绿 → **采纳**,在该文件补用例 | §4.2;`document-check-records.ts`;`process-fence-profile.ts` "directory";`directory-write-approval.test.ts` | 无 |
-| 实现期代码审查 R4 · `2abd39916f` | Codex gpt-6.3-astra xhigh(只读,非作者;中途被模型服务方的安全过滤截断,无结论,只留下两条线索) | 线索 1:`XDG_CONFIG_HOME` 写成 `/System/Volumes/Data/Users/...` 时 CF 规则按这个写法渲染,工作区按 `/Users/...` 渲染,engineWrites 判 `<proj>/opencode/x.png` 可写 → 编排器实测(sandbox-exec,2026-12-14):seatbelt 只按 `/Users/...` 写法匹配,`/System/Volumes/Data/...` 写法的 deny 对两种写法的写入都不生效,所以引擎自己同样写得进,主进程与引擎一致,**D19 成立**;缺口在渲染(规则用了 firmlink 写法,围栏对这份配置失效),改动之前就如此、只有用户自己这样写环境变量才出现 → **意图候选**。线索 2:作业目录判定到页面写入隔着渲染 → **残留措辞改正**(D19 残留一条),能落的文件名不变 | §4.2 D19 残留 | 意图候选:firmlink 写法的配置路径 |
+| 实现期代码审查 R4 · `2abd39916f` | Codex gpt-6.3-astra xhigh(只读,非作者;中途被模型服务方的安全过滤截断,无结论,只留下两条线索) | 线索 1:`XDG_CONFIG_HOME` 写成 `/System/Volumes/Data/Users/...` 时 CF 规则按这个写法渲染,工作区按 `/Users/...` 渲染,engineWrites 判 `<proj>/opencode/x.png` 可写 → 编排器实测(sandbox-exec,2026-12-14):seatbelt 只按 `/Users/...` 写法匹配,`/System/Volumes/Data/...` 写法的 deny 对两种写法的写入都不生效,所以引擎自己同样写得进,主进程与引擎一致,**D19 成立**;缺口在渲染(规则用了 firmlink 写法,围栏对这份配置失效),改动之前就如此、只有用户自己这样写环境变量才出现 → **意图候选**。线索 2:作业目录判定到页面写入隔着渲染 → **残留措辞改正**(D19 残留一条),能落的文件名不变 | §4.2 D19 残留 | 意图候选:firmlink 写法的配置路径;已由 D21 处置(实现期修订 4,2026-12-15) |
 
 **留档**
 
@@ -561,5 +613,5 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 | 不预建的位置(文件类 CF-3 / 4 / 5 / 7、`~/.opencode`、`~/opencode.json(c)`、`CODEPUPPY_ENV_FILE` 那份)本身是**坏掉的**软链:`realpath` 当它不存在,只保护链本身,之后出现的目标不受保护;预建的目录位置是坏软链时则拒绝 fork(§5) | 片 ② 计划核对与实现期修订 2 读出;围栏内的代码建不出这样的链 | 与 R6 / R8 同类(围栏之外、用户自己留下的状态),不加机制 | — |
 | 围栏内的进程改 launchd 用户会话环境(让下次 Finder 启动带上对话选定的 `CODEPUPPY_*_URL` / `CODEPUPPY_ENV_FILE` / `XDG_CONFIG_HOME` / `OPENCODE_CONFIG_DIR`) | 实测:围栏内 `launchctl setenv` / `unsetenv` 被拒(`Not privileged to set domain environment.`,exit 1),对只写 `(allow default)` 的沙箱同样被拒,不在沙箱里成功 —— launchd 拒绝一切沙箱调用方,与 profile 内容无关;读(`getenv`)可以(`CFD/r4/LAUNCHD-write.out`、`LAUNCHD-attrib.out`、`LAUNCHD-read.out`) | 不需要闭合 | 有人改了 launchd 对沙箱调用方的检查时 |
 | `HOME` 是相对路径时,计划器先建出一个相对目录,随后渲染抛 `HOME must be absolute` ⇒ 拒绝 fork | 改动之前就如此;与 `#1698`「相对路径的导出值忽略并继续」的裁决相反 | 不属本设计的结果 | 作为意图候选交编排器 |
-| 只盖一级的放行行(W21 pnpm 全局安装 `^<pnpm>/[^/]+$` 一类)之下的文件夹,批准后让对话也写得进里面 | D20 之后这样的文件夹答 grant-failed;1dd5094c58 答 granted 而引擎实际写不进,所以用户没有失去能力,只是结果说了实话 | 签发要求围栏改不了路径的任一分量(既有签发不变量,`process-fence-workspaces.ts:404-409`、`:423-425` @1dd5094c58);这类行让围栏能改名节点,要做成就得移动已批准的边界,设计不裁 | 编排器若要求,先与 owner 定边界 |
-| new-path 的位置本身是还不存在的 CF 上级目录节点(批准「新建这个文件夹」,而它正好在某个配置位置的上级链上) | D20 下 `:1166` 如实拒绝(节点 literal 拒写,引擎建不出来);1dd5094c58 下判法会把它当覆盖,引擎同样建不出来 | 做成要么主进程先建出来(new-path 流程里主进程不建:`grantNewPath` 只签发,`process-fence-workspaces.ts:460-475` @1dd5094c58;建出来之后按 `:463-466` 改判为主目录那一句,不再是 new-path),要么放开节点拒写(移动边界) | 作为意图候选交编排器 |
+| 只盖一级的放行行(W21 pnpm 全局安装 `^<pnpm>/[^/]+$` 一类)之下的文件夹,批准后让对话也写得进里面 | D20 之后这样的文件夹答 grant-failed;1dd5094c58 答 granted 而引擎实际写不进,所以用户没有失去能力,只是结果说了实话 | 签发要求围栏改不了路径的任一分量(既有签发不变量,`process-fence-workspaces.ts:404-409`、`:423-425` @1dd5094c58);这类行让围栏能改名节点,要做成就得移动已批准的边界,设计不裁 | 已由 D22 处置(实现期修订 4,owner 2026-12-15「这些也一并帮我处理。」):签发只要求上级分量不可被围栏改写,节点本身可以;主进程建文件夹前查同一判据、按原路径 `exact` 登记。本行「要做成就得移动已批准的边界」不成立:签发后把节点换成软链,每一臂都 EPERM(`FI/k88` A3),换入挪走的目录与不签发时的挪动(A5)能到的地方相同,见 D22 |
+| new-path 的位置本身是还不存在的 CF 上级目录节点(批准「新建这个文件夹」,而它正好在某个配置位置的上级链上) | D20 下 `:1166` 如实拒绝(节点 literal 拒写,引擎建不出来);1dd5094c58 下判法会把它当覆盖,引擎同样建不出来 | 做成要么主进程先建出来(new-path 流程里主进程不建:`grantNewPath` 只签发,`process-fence-workspaces.ts:460-475` @1dd5094c58;建出来之后按 `:463-466` 改判为主目录那一句,不再是 new-path),要么放开节点拒写(移动边界) | 已由 D23 处置(实现期修订 4):这样的节点走文件夹批准,主进程建出后按主目录签发,节点 literal 不放开(`FI/k89` B4)。更正本行第二格:`ccc94c7f13` 上 readWriteScope 对它答 protected(`server.ts:1206-1207`),根本不提供批准,不是「`:1166` 如实拒绝」 |

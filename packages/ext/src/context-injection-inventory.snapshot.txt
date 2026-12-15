@@ -16,12 +16,13 @@ command.review.template                                          text      comma
 instruction.codepuppy-behavior                                   text      instruction             3532    8192   43%
 instruction.codepuppy-identity                                   text      instruction              568    1280   44%
 instruction.codepuppy-identity+cloudReady                        text      instruction              787    1280   61%
-instruction.codepuppy-identity+cloudReady+computerUse            text      instruction              972    1280   76%
-instruction.codepuppy-identity+computerUse                       text      instruction              753    1280   59%
+instruction.codepuppy-identity+cloudReady+computerUse            text      instruction             1049    1280   82%
+instruction.codepuppy-identity+computerUse                       text      instruction              830    1280   65%
 instruction.codepuppy-identity+websearch                         text      instruction              724    1280   57%
 instruction.codepuppy-identity+websearch+cloudReady              text      instruction              963    1280   75%
-instruction.codepuppy-identity+websearch+cloudReady+computerUse  text      instruction             1148    1280   90%
-instruction.codepuppy-identity+websearch+computerUse             text      instruction              909    1280   71%
+instruction.codepuppy-identity+websearch+cloudReady+computerUse  text      instruction             1225    1280   96%
+instruction.codepuppy-identity+websearch+computerUse             text      instruction              986    1280   77%
+mcp-instructions.computer-use                                    text      system                  1007    1024   98%
 network.egress.notice.non-public.result                          text      tool-failure             137    1024   13%
 network.egress.notice.non-public.system                          text      system                   137    1024   13%
 network.egress.notice.timed-out.result                           text      tool-failure             144    1024   14%
@@ -33,13 +34,15 @@ network.egress.notice.user-denied.system                         text      syste
 network.egress.notice.waiting.result                             text      tool-failure             159    1024   16%
 network.egress.notice.waiting.system                             text      system                   159    1024   16%
 rehome.codepuppy.namespace-description                           text      tool-description         150    1024   15%
+sandbox.operation-refused                                        text      tool-failure             177    1024   17%
 sandbox.write-approved-retry                                     text      tool-failure             178    1024   17%
 sandbox.write-refused                                            text      tool-failure             171    1024   17%
 tool-failure.computer-use.disabled                               text      tool-failure             121    1024   12%
-tool-failure.computer-use.interrupted                            text      tool-failure             221    1024   22%
-tool-failure.computer-use.permission.accessibility               text      tool-failure             327    1024   32%
-tool-failure.computer-use.permission.screen-recording            text      tool-failure             336    1024   33%
-tool-failure.computer-use.permission.unknown                     text      tool-failure             220    1024   21%
+tool-failure.computer-use.interrupted                            text      tool-failure             245    1024   24%
+tool-failure.computer-use.permission.accessibility               text      tool-failure             355    1024   35%
+tool-failure.computer-use.permission.screen-recording            text      tool-failure             364    1024   36%
+tool-failure.computer-use.permission.unknown                     text      tool-failure             248    1024   24%
+tool-failure.computer-use.unreachable                            text      tool-failure             329    1024   32%
 tool-failure.nothing-produced                                    text      tool-failure             201    1024   20%
 tool.cloud_account_status.args.task                              text      tool-arg-description      37    1024    4%
 tool.cloud_account_status.description                            text      tool-description         208    1024   20%
@@ -165,7 +168,7 @@ rebrand.identity-meta                                            rebrand   syste
 rebrand.identity-trinity                                         rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                            rebrand   system                    33     512    6%
 rebrand.worktree-hint                                            rebrand   system                   245     512   48%
-fragments: 165; injected bytes: 43998; declared limits total: 217088
+fragments: 168; injected bytes: 45927; declared limits total: 220160
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)

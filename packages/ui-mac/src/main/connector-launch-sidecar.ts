@@ -27,7 +27,7 @@ import {
 import type { LocalReach } from "./execution-spawn-floor"
 import type { EntryV2, Text } from "@codepuppy/kernel"
 import type { ExtensionRuntimeSnapshotV1 } from "../shared/extension-runtime-snapshot"
-import { packageMcpDefinition } from "../shared/plugin-mcp-config"
+import { packageMcpDefinition, WORKSPACE_SLOT } from "../shared/plugin-mcp-config"
 import type { McpConfigLeafV1 } from "../shared/plugin-install"
 import { generationBootstrap } from "./fork-bootstrap"
 import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
@@ -52,7 +52,8 @@ const fits = (declared: string, requested: string | undefined) =>
  * the installed package's (a `${pluginRoot}` script is that package's file); only the entry's own secret and option values take
  * the engine's resolved value (ruling S4: an app connector that also needs a key keeps its reach). A same-named definition that
  * replaced the command or environment (a user's or project's `mcp.servers` leaf) is not the entry's own. A global package's
- * project directory is main's user data in the config file and the session's directory when activated; either is its own.
+ * project directory is main's user data in the config file and the session's directory when activated; either is its own. A
+ * global bundled package's `{workspace}` slot is its own as the slot or as the session's directory, bound or filled at spawn (#2018).
  */
 function launchesAsDeclared(pkg: InstalledPackage, entry: StdioEntry, hostName: string, identity: { directory: string }, requested: ConnectorLaunchRequest): boolean {
   const bootstrap = generationBootstrap()
@@ -70,7 +71,7 @@ function launchesAsDeclared(pkg: InstalledPackage, entry: StdioEntry, hostName: 
     return (
       declared.type === "local" &&
       declared.command.length === requested.command.length &&
-      declared.command.every((word, index) => fits(word, requested.command[index])) &&
+      declared.command.every((word, index) => fits(word, requested.command[index]) || (word === WORKSPACE_SLOT && requested.command[index] === identity.directory)) &&
       Object.entries(declared.environment ?? {}).every(([key, value]) => fits(value, requested.environment[key]))
     )
   })

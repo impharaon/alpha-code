@@ -83,7 +83,7 @@ export function buildCodePuppyIdentity(caps: CodePuppyCapabilities = {}, cloudTo
 
   if (caps.computerUse)
     capLines.push(
-      "- Computer use is on: `codepuppy-computer-use_*` tools read and operate this computer's app and browser windows in the background; start with `codepuppy-computer-use_get_window_state`.",
+      '- Computer use is on: call `tools["codepuppy-computer-use"].<tool>(…)` inside `execute` to read and operate app and browser windows in the background. Load the `computer-use` skill, then start read-only with `tools["codepuppy-computer-use"].list_windows({})`.',
     )
 
   if (capLines.length) out.push("", "## Capabilities available this session", ...capLines)

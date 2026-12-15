@@ -8,7 +8,7 @@ import net from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { bundleCuaMcpServer, writeCuaToolsSchema } from "../../scripts/build-cua-mcp"
-import type { RawCuaTool } from "../shared/computer-use-service"
+import { COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../shared/computer-use-service"
 
 const raw = JSON.parse(readFileSync(path.join(import.meta.dir, "fixtures", "cua-mcp", "describe-darwin.json"), "utf8")).tools as RawCuaTool[]
 const cleanup: Array<() => Promise<void> | void> = []
@@ -67,6 +67,8 @@ describe("bridge server", () => {
     expect(listed.flatMap((tool) => propertyKeys(tool.inputSchema)).filter((key) => key.endsWith("_out_file"))).toEqual([])
     expect(client.getServerCapabilities()?.tools).toBeDefined()
     expect(JSON.stringify(client.getServerCapabilities())).not.toContain("skills")
+    // #2018: the handshake carries the Code Mode entries the engine renders into <mcp_instructions>.
+    expect(client.getInstructions()).toBe(COMPUTER_USE_SERVER_INSTRUCTIONS)
     expect(host.connections()).toBe(0)
   })
 
@@ -113,9 +115,18 @@ describe("bridge server", () => {
     expect((await client.callTool({ name: "hotkey", arguments: {} })).content).toEqual(answers.hotkey!.content)
   })
 
-  test("without the launch grant the server still lists tools, and a call says it is not connected", async () => {
+  // #2018: not connected (no launch grant, or the host does not answer) stops the model and sends the user to the
+  // Customization Center; it never invites probing app bundles or processes with the shell.
+  test("without the launch grant, or with a host that does not answer, a call returns the stop note", async () => {
+    const unreachable = { isError: true, content: [{ type: "text", text: COMPUTER_USE_UNREACHABLE_NOTE }], structuredContent: { code: "host_unreachable" } }
     const { client } = await connect(undefined)
     expect((await client.listTools()).tools.length).toBeGreaterThan(0)
-    expect(await client.callTool({ name: "list_windows", arguments: {} })).toMatchObject({ isError: true })
+    expect(await client.callTool({ name: "list_windows", arguments: {} })).toMatchObject(unreachable)
+    const deadDir = mkdtempSync(path.join("/tmp", "cua-dead-"))
+    cleanup.push(() => rmSync(deadDir, { recursive: true, force: true }))
+    const dead = await connect({ endpoint: `unix://${path.join(deadDir, "h.sock")}` })
+    expect(await dead.client.callTool({ name: "list_windows", arguments: {} })).toMatchObject(unreachable)
+    expect(COMPUTER_USE_UNREACHABLE_NOTE).toContain("定制中心查看「桌面操控」")
+    expect(COMPUTER_USE_UNREACHABLE_NOTE).toMatch(/不要用 shell 查看 \.app 应用包、系统进程/)
   })
 })

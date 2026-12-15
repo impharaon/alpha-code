@@ -31,7 +31,7 @@ const UPSTREAMS = [
     // #1897: the sync `POST /v1/tools/image_generate` result (`ImageGenerationResultV1`, one `art_tool_`
     // artifact) and the `/mcp` tool list with `image_generate`; the async image pipeline is retired.
     repo: "impharaon/alpha-platform",
-    commit: "f54a3ee2ed91c8260670e4da7121fc47b3735afd",
+    commit: "47af5a3e69b2100b2aa7abf336f1d6e3d5a8aec9",
     lock: "alpha-platform.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",
@@ -93,7 +93,7 @@ const UPSTREAMS = [
     // summary vectors are consumed by the shipped decoder (codepuppy-web-contract-fixtures.test.ts); #1895 adds
     // the chat-archive request/response schemas and the catalog-channels trust/metadata/snapshot schemas.
     repo: "impharaon/alpha-web",
-    commit: "c57db7a2eb79ab4fd3033c8bebb840a3131e7bc1",
+    commit: "c5c1869ce1cf2590a5596eadce95a7144f082efa",
     lock: "alpha-web.lock.json",
     vendor: "vendor/alpha-web",
     sourceEnv: "CODEPUPPY_WEB_CONTRACT_SOURCE",

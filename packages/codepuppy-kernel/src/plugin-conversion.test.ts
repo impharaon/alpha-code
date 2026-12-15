@@ -329,3 +329,29 @@ test("invalid connector auth metadata leaves the original OAuth and credential f
     expect(converted.package.diagnostics).toContainEqual(expect.objectContaining({ field: "/connectors/" + name, code: "invalid-definition" }))
   }
 })
+
+// I-05: Codex plugins keep skills in .agents/skills; a manifest may move commands/agents; Codex MCP config names static headers http_headers.
+test("Codex .agents/skills, declared command/agent paths and Codex http_headers convert through the shared converter", async () => {
+  const skill = "---\nname: lint\ndescription: Lint the tree\n---\nRun the linter.\n"
+  const codex = await convertPluginTree(await captureStandardFixture("codex:temporal", { ".agents/skills/lint/SKILL.md": skill }), identity)
+  expect(codex.package.entries).toContainEqual(expect.objectContaining({ kind: "skill", sourcePath: ".agents/skills/lint/SKILL.md", sourceName: "lint" }))
+
+  const captured = await captureStandardFixture("claude:feature-dev")
+  const read = async (path: string) => new TextDecoder().decode(await captured.readFile(path))
+  const command = await read("commands/feature-dev.md")
+  const agent = await read("agents/code-reviewer.md")
+  const declared = { ...JSON.parse(await read(".claude-plugin/plugin.json")), commands: ["./extra/ship.md", "./more-commands"], agents: "./roles" }
+  const moved = await convertPluginTree(await captureStandardFixture("claude:feature-dev", { ".claude-plugin/plugin.json": JSON.stringify(declared), "extra/ship.md": command, "more-commands/git/commit.md": command, "roles/editor.md": agent }), identity)
+  const names = moved.package.entries.flatMap(entry => entry.kind === "command" || entry.kind === "agent" ? [entry.kind + ":" + entry.sourceName] : [])
+  expect(names).toEqual(expect.arrayContaining(["command:feature-dev", "command:ship", "command:git/commit", "agent:code-reviewer", "agent:editor"]))
+  expect(decodePluginPackageV2(moved.package)).toMatchObject({ ok: true })
+
+  // Shape of a real ~/.codex/config.toml [mcp_servers.<name>] table, already parsed from TOML (literal values are test values).
+  const mcp = new TextEncoder().encode(JSON.stringify({ mcpServers: { tide: { url: "https://mcp.example.com/mcp", http_headers: { Authorization: "Bearer sk-live-456", "X-Team": "core" } } } }))
+  const config: Capture = { source: { kind: "folder", locator: "/home/.codex/config.toml", ecosystem: "codex", entryName: "codex-mcp" }, materialization: "copy", nodes: [{ kind: "file", path: ".mcp.json", mode: 0o600, bytes: mcp.length, digest: `sha256:${sha256Hex(mcp)}` }], readFile: async () => mcp }
+  const headers = await convertPluginTree(config, identity)
+  expect(headers.package.entries).toMatchObject([{ kind: "mcp", sourceName: "tide", transport: "http", headers: { Authorization: ["Bearer ", { secret: expect.any(String) }], "X-Team": ["core"] } }])
+  expect(headers.package.secrets.map(need => need.label)).toEqual(["Authorization"])
+  expect(new TextDecoder().decode(headers.replacements.get(".mcp.json"))).not.toContain("sk-live-456")
+  expect(new TextDecoder().decode(headers.privateCredentials.values().next().value)).toBe("sk-live-456")
+})

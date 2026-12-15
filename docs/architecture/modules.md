@@ -50,7 +50,7 @@ review_after: 2027-05-09
 | `packages/stats/` | 上游统计工具 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/stats/) |
 | `packages/storybook/` | 上游 UI 展示 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 767de0de2eecf33b2b76ac18a03e22a52395d9d1:packages/storybook/package.json` |
 | `packages/tui/` | 上游终端界面 | `core`, `plugin`, `ui` | 见架构约束 | [入口](../../packages/tui/package.json) |
-| `packages/ui-mac/` | Code Puppy Electron 宿主、桌面 IPC 和产品界面；`resources/video-mcp/` 为独立 Node 本机媒体服务，组件与身份消费启动器 authority；`scripts/build-video-runtime.ts` / `build-video-components.ts` 拥有随包两平台 native/helper 与 codec/source 产物，`pinned-files.json` 是运行期固定文件数据；`src/main/codepuppy-video-cloud.ts` 拥有平台视频在途恢复、范围拆分及结果缓存，二进制上传复用 `codepuppy-upload.ts` 的同意状态；`src/shared/project-artifact-path.ts` 拥有产物路径/命名，`project-directory-identity.ts` 拥有 ext 与媒体服务复用的只读项目身份 | `codepuppy-contracts-consumer`；本机服务仅消费共享路径与准备后的组件，不能依赖 main | 渲染进程不得直接依赖 main 私有模块 | [入口](../../packages/ui-mac/package.json) |
+| `packages/ui-mac/` | Code Puppy Electron 宿主、桌面 IPC 和产品界面；`resources/video-mcp/` 为独立 Node 本机媒体服务，组件与身份消费启动器 authority；`scripts/build-video-runtime.ts` / `build-video-components.ts` 拥有随包两平台 native/helper 与 codec/source 产物，`pinned-files.json` 是运行期固定文件数据；`src/main/codepuppy-video-cloud.ts` 拥有平台视频在途恢复、范围拆分及结果缓存，二进制上传复用 `codepuppy-upload.ts` 的同意状态；`src/shared/project-artifact-path.ts` 拥有产物路径/命名，`project-directory-identity.ts` 拥有 ext 与媒体服务复用的只读项目身份；桌面操控：`src/shared/computer-use-service.ts` 是工具分类、宿主协议与模型可见提示的唯一声明，`scripts/build-cua-runtime.ts` 拥有随包 `cua-driver` 的钉住获取、打包核对与签名封口（`native/cua-driver/build/`），`resources/cua-mcp/` 为引擎拉起的桥接服务（只答静态清单、调用转给 main），`src/main/cua-daemon-host.ts` 在 main 托管驱动进程与启动令牌 | `codepuppy-contracts-consumer`；本机服务仅消费共享路径与准备后的组件，不能依赖 main | 渲染进程不得直接依赖 main 私有模块 | [入口](../../packages/ui-mac/package.json) |
 | `packages/ui/` | 上游共用 UI 组件 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/ui/package.json) |
 | `packages/web/` | 上游 Web 应用 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/web/package.json) |
 | `bin` | 本地辅助入口 | 见入口 | 见架构约束 | [入口](../../bin/) |
@@ -138,7 +138,7 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 
 `schema/src/codepuppy-runtime-plugins.ts` 持有无服务依赖的准入数据与检查点 DTO；`plugin/src/codepuppy-runtime-plugins.ts` 持有跨 bundle 共享的准入端口、作用域投影和 Core 政策回调。Core 三处接管只连接现有模块生命周期，`codepuppy-project-gate.ts` 在 deny 文档后追加内存目标；sidecar 在扩展预载前绑定端口和解析守卫，ext 项目扇出在同一检查点链上拒绝链接逃逸。
 
-- 独立自动化引擎：[`automation-engine.ts`](../../packages/ui-mac/src/main/automation-engine.ts) 按需启动固定用途进程；[`server.ts`](../../packages/ui-mac/src/main/server.ts) 隔离用途状态、数据库与显式配置，凭据和 MCP 代理向在场进程多播。自动化历史通过专用连接读取。
+- 自动化：[`automation-scheduler.ts`](../../packages/ui-mac/src/main/automation-scheduler.ts) 定时触发，本机任务 FIFO 串行跑在主引擎上（#2007 起不再按需起独立自动化引擎）；[`server.ts`](../../packages/ui-mac/src/main/server.ts) 隔离用途状态、数据库与显式配置，凭据和 MCP 代理向在场进程多播。自动化历史通过专用连接读取。
 
 
 `host-code-supervisor.ts` 是 main 中宿主代码检查点、心跳与持久隔离的唯一所有者。现场故障和计划停止覆盖 importing / active / healthy；应用重开只处理 importing / active。隔离提交后至多恢复一个交互代，干净代再次失败进入现有恢复入口；显式 retry 重新核验来源授权与项目信任。电源暂停与恢复宽限由 main 的 powerMonitor 驱动，sidecar 只发消息，不开包账本。原生链接的包状态与发现绑定在同一事务内同步。

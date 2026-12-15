@@ -504,17 +504,17 @@
         }
       },
       {
-        "id": "minimax-m3",
+        "id": "minimax-m4",
         "object": "model",
         "provider": "minimax",
         "min_plan": "free",
         "pricing_multiplier": {
-          "input": 2,
-          "output": 2
+          "input": 2.7,
+          "output": 2.6
         },
         "limits": {
-          "context_window": 1048576,
-          "max_output_tokens": 512000
+          "context_window": 1000000,
+          "max_output_tokens": 262144
         },
         "capabilities": {
           "reasoning": true,
@@ -523,7 +523,7 @@
           "web_search": false
         },
         "display": {
-          "name": "MiniMax M3",
+          "name": "MiniMax M4",
           "brand": "minimax",
           "reasoning": true,
           "variants": {
@@ -550,7 +550,7 @@
         },
         "limits": {
           "context_window": 1048576,
-          "max_output_tokens": 943718
+          "max_output_tokens": 693000
         },
         "capabilities": {
           "reasoning": true,

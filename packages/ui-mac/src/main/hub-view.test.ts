@@ -866,6 +866,27 @@ test("plugin SessionEnd requester awaits the real receiver reply and rejects a d
   await expect(pending).rejects.toThrow("runtime-failed")
 })
 
+test("a deleted or archived session reaches the session-close listener once each, without a session read", async () => {
+  const { watchPluginSessionNotifications } = await import("./plugin-session-lifecycle")
+  const closed: string[] = []
+  let reads = 0
+  const client = {
+    event: {
+      subscribe: ({ signal }: { signal: AbortSignal }) => (async function* () {
+        yield { id: "evt_1", type: "session.deleted", data: { sessionID: "ses_deleted" } }
+        yield { id: "evt_2", type: "session.archived", data: { sessionID: "ses_archived" } }
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
+      })(),
+    },
+    session: { get: async () => ((reads += 1), {}) },
+  }
+  const watcher = watchPluginSessionNotifications(client as never, async (sessionId) => void closed.push(sessionId))
+  for (let i = 0; i < 50 && closed.length < 2; i += 1) await Bun.sleep(5)
+  await watcher.stop()
+  expect(closed).toEqual(["ses_deleted", "ses_archived"])
+  expect(reads).toBe(0)
+})
+
 test("main settles every actually viewed Session before stopping without inventing a Session", async () => {
   const { createPluginSessionRequester, notePluginSessionViewed, endViewedPluginSessions } = await import("./plugin-session-lifecycle")
   const sent: Array<{ id: number; sessionId: string }> = []

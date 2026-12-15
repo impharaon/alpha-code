@@ -20,6 +20,7 @@ import { loadPackageManagerNative, packageManagerHelperPath } from "./package-ma
 import { createAppBundles } from "./app-bundles"
 import { createAppEndpoints, loadListeningProcesses, mainStateHome } from "./app-endpoints"
 import { createContainerConnectors, electronPinFetch } from "./container-connectors"
+import { currentCuaDaemonHost } from "./cua-daemon-host"
 import type { HomebrewInstallation } from "./homebrew-installation"
 import { readHomebrewInstallations, homebrewFenceLocations } from "./homebrew-installation"
 import { engineAuthorization } from "./engine-authorization"
@@ -1278,6 +1279,12 @@ export async function spawnLocalServer(
         proxyPort: egressProxyPort,
         appEndpoints,
         containers: containerConnectors(),
+        // DESIGN-computer-use §4.2: the bridge's one-launch grant on main's constant endpoint (none before the host listens).
+        cuaHostGrant: () => {
+          const host = currentCuaDaemonHost()
+          if (!host) throw new Error("computer use is not running in this app")
+          return host.grant()
+        },
         post: (message, transfer) => (transfer ? child.postMessage(message, transfer as Electron.MessagePortMain[]) : child.postMessage(message)),
       })
     : undefined
@@ -1528,7 +1535,8 @@ export async function spawnLocalServer(
   if (!exited) {
     const client = engineClient({ url: `http://${hostname}:${port}`, username: null, password })
     detachDocuments = documents?.attach((message) => child.postMessage(message))
-    pluginNotifications = watchPluginSessionNotifications(client)
+    // SPEC-computer-use §5:删除 / 归档的会话立即结束它的桌面操控代理(不等五分钟空闲回收)。
+    pluginNotifications = watchPluginSessionNotifications(client, (sessionId) => currentCuaDaemonHost()?.releaseSession(sessionId))
     const detachUnattended = purpose === "interactive" ? unattendedRuns.attach(postCodePuppy) : undefined
     const detachHost = options.codepuppySidecar?.attach(postCodePuppy, purpose === "interactive" ? options.generation : undefined, {
       session: async (ref) => {

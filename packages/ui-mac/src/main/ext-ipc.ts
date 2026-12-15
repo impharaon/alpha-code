@@ -18,7 +18,7 @@ import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { engineClient } from "./engine-client"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { projectExecutableRows } from "./codepuppy-ext-trust"
+import { projectExecutableRows, projectNativeRows, projectTrustDialogCopy } from "./codepuppy-ext-trust"
 
 
 // Extension Hub IPC handlers (main process). Mirrors ipc.ts's ipcMain.handle pattern. Three thin
@@ -116,7 +116,7 @@ import { accountSignInNeeded } from "../shared/package-admission"
 
 import { createPackageUpdateChecker } from "./package-updates"
 import { missingPackagePrograms } from "./package-preflight"
-import { candidateRuntime, createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
+import { candidateRuntime, createPluginSources, installedPackageIdentity, parseGitHubSource, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
 import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource, installedConnectorDeclaration } from "./install-from-source"
@@ -589,7 +589,7 @@ ipcMain.handle("ext-list-installs", async (_event: IpcMainInvokeEvent, projectDi
     return view
   })
 
-ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory: unknown) => projectIpcHandler(
+ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory: unknown, origin?: unknown) => projectIpcHandler(
     homeDir,
     (reason) => ({ prompted: false, granted: false, reason }),
     async (event: IpcMainInvokeEvent, project) => {
@@ -639,25 +639,14 @@ ipcMain.handle("ext-trust-check", (event: IpcMainInvokeEvent, requestedDirectory
       getLogger().log(`[req060-trust] project config view incomplete: ${directory}`)
       return { prompted: false, granted: false, incomplete: true }
     }
-    const rows = [...projectExecutableRows(exec, view.withheld), ...installedPackages().filter(pkg => pkg.scope !== "global" && pkg.scope.project === directory).flatMap(pkg => pkg.entries.filter(item => ["mcp", "hook", "lsp", "monitor", "opencode-plugin"].includes(item.entry.kind)).map(item => item.entry.sourceName))]
+    const executable = [...projectExecutableRows(exec, view.withheld), ...installedPackages().filter(pkg => pkg.scope !== "global" && pkg.scope.project === directory).flatMap(pkg => pkg.entries.filter(item => ["mcp", "hook", "lsp", "monitor", "opencode-plugin"].includes(item.entry.kind)).map(item => item.entry.sourceName))]
+    // I-47:打开会话时只问可执行物(只有技能的项目不弹框);用户在定制中心卡上点「允许」时,项目里等待同意的本机条目也由同一个框问一次。
+    const rows = executable.length || origin !== "hub-allow" ? executable
+      : projectNativeRows(await nativeSources.rows(directory).catch((error: unknown) => (getLogger().warn(`[req060-trust] native source bindings unreadable: ${String(error)}`), [])))
     if (!rows.length) return { prompted: false, granted: false }
-    const items = rows.join("\n")
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
-    const opts = {
-      type: "warning" as const,
-      title: "项目自带扩展加载确认(首次)",
-      message: "此项目自带可执行扩展,是否允许加载?",
-      detail:
-        `发现以下可执行扩展:\n${items}\n\n` +
-        "允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目,请选择「仅文本扩展」——\n" +
-        "技能 / Agent / 命令等文本类扩展不受影响,仍正常生效。\n\n" +
-        "本决定按项目记录一次,之后不再重复询问。",
-      buttons: ["允许加载", "仅文本扩展(不加载)"],
-      defaultId: 1,
-      cancelId: 1,
-      checkboxLabel: "我了解这会在本机运行该项目提供的代码",
-      checkboxChecked: false,
-    }
+    const { type, message, detail, buttons, checkboxLabel } = projectTrustDialogCopy(rows.join("\n"), executable.length > 0)
+    const opts = { type, title: "项目自带扩展加载确认(首次)", message, detail, buttons, defaultId: 1, cancelId: 1, checkboxLabel, checkboxChecked: false }
     const res = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts)
     const granted = res.response === 0 && res.checkboxChecked
     // 「允许」但未勾知情确认 = 未决(不落盘,下次再弹)——落 denied 会把手滑变成永久拒绝。
@@ -804,8 +793,9 @@ const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceR
     if (raw.kind !== "git" || typeof raw.url !== "string" || !Object.keys(raw).every(key => key === "kind" || key === "url"))
       return { ok: false, detail: "Invalid source selection" }
     try {
-      const url = new URL(raw.url)
-      if (url.hostname !== "github.com") {
+      const github = parseGitHubSource(raw.url)
+      if (github) return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureGit(github.repository, github.ref, github.path)) }
+      if (URL.parse(raw.url)?.hostname !== "github.com") {
         if (!validGitUrl(raw.url)) return { ok: false, detail: "This address is not a supported Git repository" }
         const cloned = await cloneSkillGitToTmp(raw.url)
         if (!cloned.ok) return { ok: false, detail: sourceFailureDetail(new Error(cloned.reason), "Git source preparation failed: the source could not be read as a plugin package or marketplace") }
@@ -817,12 +807,7 @@ const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceR
           return { ok: true, prepared: await pluginSources.prepareCapture({ ...folder, source: { kind: "git", locator: raw.url as string, repository: raw.url as string, commit, pluginPath: "" } }) }
         } finally { cloned.cleanup() }
       }
-      const parts = url.pathname.replace(/\/$/, "").split("/").filter(Boolean)
-      if (url.protocol !== "https:" || url.hostname !== "github.com" || url.username || url.password || url.search || url.hash || parts.length < 2 || (parts.length > 2 && (parts[2] !== "tree" || !parts[3])))
-        return { ok: false, detail: "This address is not a supported Git repository" }
-      const repository = "https://github.com/" + parts.slice(0, 2).join("/").replace(/\.git$/, "")
-      const capture = await pluginSources.captureGit(repository, parts[3] ?? "HEAD", parts.slice(4).join("/"))
-      return { ok: true, prepared: await pluginSources.prepareCapture(capture) }
+      return { ok: false, detail: "This address is not a supported Git repository" }
     } catch (error) {
       return { ok: false, detail: sourceFailureDetail(error, "Git source preparation failed: the source could not be read as a plugin package or marketplace") }
     }
@@ -1353,7 +1338,7 @@ ipcMain.handle("extensions-discover-external-candidates", productHandler(async (
   const scope = isRecord(input) ? decodeExtensionScope(input.scope) : undefined
   if (!source || !scope) return []
   const scopeKey = scope.kind === "project" ? scopeKeyOf(scope.directory) : ""
-  const candidates = await discoverExternalCandidates(detectExternalSources(homedir(), source), {
+  const candidates = await discoverExternalCandidates(detectExternalSources(homedir(), source, scope.kind === "project" ? scope.directory : undefined), {
     prepare: async (origin) => {
       const prepared = await pluginSources.prepareCapture("dir" in origin ? await pluginSources.captureFolder(origin.dir) : origin.capture)
       if (prepared.kind !== "package") return

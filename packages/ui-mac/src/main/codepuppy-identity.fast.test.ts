@@ -11,22 +11,22 @@ describe("sidecar identity capability facts", () => {
     [
       "登录且就绪:两条搜网腿都在",
       { localWebSearch: true, cloudWebSearch: true, cloudAccess: "ready" as const },
-      { websearch: true, cloudReady: true },
+      { websearch: true, cloudReady: true, computerUse: false },
     ],
     [
       "续期中:本地腿在,云工具未就绪",
       { localWebSearch: true, cloudWebSearch: false, cloudAccess: "recovering" as const },
-      { websearch: true, cloudReady: false },
+      { websearch: true, cloudReady: false, computerUse: false },
     ],
     [
       "登出",
       { localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out" as const },
-      { websearch: true, cloudReady: false },
+      { websearch: true, cloudReady: false, computerUse: false },
     ],
     [
       "kill-switch:两条搜网腿都不在,云工具仍就绪",
       { localWebSearch: false, cloudWebSearch: false, cloudAccess: "ready" as const },
-      { websearch: false, cloudReady: true },
+      { websearch: false, cloudReady: true, computerUse: false },
     ],
   ])("%s snapshot", (_, input, expected) => {
     const caps = buildCodePuppyCapabilities(input)
@@ -48,6 +48,16 @@ describe("sidecar identity capability facts", () => {
       expect(waiting).toContain("`cloud_*`")
       for (const name of tools) expect(waiting).not.toContain(`\`${name}\``)
     }
+  })
+
+  // SPEC-computer-use BR-08:桌面操控那一行只在随包包启用时出现,点名工具命名空间与入口工具。
+  test("computer use: the line appears only when the bundled package is enabled", () => {
+    const on = buildCodePuppyCapabilities({ localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out", computerUse: true })
+    expect(on.computerUse).toBe(true)
+    expect(buildCodePuppyIdentity(on)).toContain("`codepuppy-computer-use_get_window_state`")
+    const off = buildCodePuppyCapabilities({ localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out" })
+    expect(off.computerUse).toBe(false)
+    expect(buildCodePuppyIdentity(off)).not.toContain("codepuppy-computer-use")
   })
 
   test("提示里没有任何云 MCP 时代的说法(`cloud.*` 网关、codepuppy_ 云短名)", () => {

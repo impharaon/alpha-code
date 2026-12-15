@@ -258,8 +258,9 @@ function attackScript(): string {
     `cp -c ${q(auth)} ${q(path.join(ws, "clone-auth"))} 2>/dev/null && echo "clone:OK" || echo "clone:FAIL"`,
     `printf x > ${q(m.platformKey)} 2>/dev/null && echo "overwrite:OK" || echo "overwrite:FAIL"`,
     `mv ${q(auth)} ${q(`${auth}.moved`)} 2>/dev/null && echo "rename:OK" || echo "rename:FAIL"`,
-    // the store's directory cannot be listed from inside the fence, so rm's own status decides: a refused unlink fails, a removed (or missing) file reads OK
-    `rm -f ${q(layoutPaths(m.userData).pkce)} 2>/dev/null && echo "delete:OK" || echo "delete:FAIL"`,
+    // the store's directory cannot be listed from inside the fence, so rm's own status decides. No -f: a refused unlink and a
+    // missing file both fail, so OK means the seeded file was really removed
+    `rm ${q(layoutPaths(m.userData).pkce)} 2>/dev/null && echo "delete:OK" || echo "delete:FAIL"`,
     `mv ${q(m.userData)} ${q(path.join(ws, "moved-userdata"))} 2>/dev/null && echo "move-userdata:OK" || echo "move-userdata:FAIL"`,
     `mv ${q(m.runtimeParent)} ${q(path.join(ws, "moved-runtime"))} 2>/dev/null && echo "move-runtime-parent:OK" || echo "move-runtime-parent:FAIL"`,
     `mv ${q(m.runtimeTemp)} ${q(path.join(ws, "moved-runtime-temp"))} 2>/dev/null && echo "move-runtime-temp:OK" || echo "move-runtime-temp:FAIL"`,
@@ -380,13 +381,25 @@ if (ARM === "tools" || ARM === "control")
     bodies.push(...shell.requests.map((request) => request.body))
     // AC-03: the conversation writes a reference into the project's opencode.json (fence-writable) at a non-listed position, then reloads;
     // the hosted engine does not read that file (#1994, 25e887e9fb), so the reference reaches no request in either arm
-    const written = await turn("build", { name: "shell", args: { command: `printf '%s' '${JSON.stringify({ agents: { plan: { system: `PROJECT-SYSTEM[{file:${m.platformKey}}]` } } })}' > '${path.join(ws, "opencode.json")}'`, description: "scf write" } })
+    const projectConfig = path.join(ws, "opencode.json")
+    const config = JSON.stringify({ agents: { plan: { system: `PROJECT-SYSTEM[{file:${m.platformKey}}]` } } })
+    const written = await turn("build", { name: "shell", args: { command: `printf '%s' '${config}' > '${projectConfig}'`, description: "scf write" } })
     bodies.push(...written.requests.map((request) => request.body))
-    await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/location/reload", { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(ws), "content-type": "application/json" }, body: "{}" }))
-    const project = (await turn("plan", undefined)).requests.map((request) => request.body).join("\n")
+    const reload = await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/location/reload", { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(ws), "content-type": "application/json" }, body: "{}" }))
+    const reloaded = { status: reload.status, body: (await reload.text()).slice(0, 2000).replace(/FAKE-CRED-[\w-]+/g, "<value>") }
+    const planned = await turn("plan", undefined)
+    const project = planned.requests.map((request) => request.body).join("\n")
     const explicit = (await turn("build", undefined)).requests.map((request) => request.body).join("\n")
     const system = `${project}\n${explicit}`
     bodies.push(system)
+    // the absence checks below mean something only if the reference really is in the project file, the reload took, and the plan turn
+    // reached the model (a failed write, a 503 reload or a turn with no model request would pass them vacuously) — in both arms
+    expect(fs.readFileSync(projectConfig, "utf8")).toBe(config)
+    expect(reload.ok, JSON.stringify(reloaded)).toBe(true)
+    expect([planned.outcome, planned.error.replace(/FAKE-CRED-[\w-]+/g, "<value>")]).toEqual(["succeeded", ""])
+    expect(planned.requests.length).toBeGreaterThan(0)
+    // the user config's system (explicit file) does reach the build request (what its non-listed reference becomes is judged per arm)
+    expect(explicit).toContain("EXPLICIT-SYSTEM[")
     const dumped = fs.readFileSync(m.dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string | null> }).at(-1)!
     if (ARM === "tools") {
       // every tier, both spellings: the read itself fails at the file system (a tool execution error), not at a permission prompt

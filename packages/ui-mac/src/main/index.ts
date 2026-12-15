@@ -7,7 +7,11 @@ import { HOST_CODE_TIMING } from "../shared/host-code"
 import { sessionGrantRegistry } from "./ext-session-grants"
 import type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wire"
 import { cleanupLegacyLayout } from "./layout-cleanup"
-import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
+import { initializePackagesStore, closePackagesStore, onPackagesCommitted, packagesStore } from "./packages-store/service"
+import { createCuaDaemonHost, cuaRuntimeDirectory, currentCuaDaemonHost, installCuaDaemonHost } from "./cua-daemon-host"
+import { CUA_DRIVER_RESOURCE_DIR, computerUseEnabled, cuaDriverExecutable } from "../shared/computer-use-service"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { defaultDesktopResourceSource, forkDesktopResources } from "./fork-desktop-resources"
 import { layoutPaths } from "./user-data-layout"
 // DESIGN-desktop-ux-standardization §4.6(U-06,Slice 3C):活动、记忆、会话检查、运行环境四个领域服务。
 import { connectMcpTaskActivity, registerActivityIpc } from "./activity-ipc"
@@ -39,7 +43,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell, systemPreferences } from "electron"
 
 import { Deferred, Effect } from "effect"
 import contextMenu from "electron-context-menu"
@@ -644,6 +648,25 @@ const main = Effect.gen(function* () {
   catch (cause) {
     logger.error(`扩展记录无法读取: ${cause instanceof Error ? cause.message : String(cause)}`)
   }
+  // DESIGN-computer-use §4.2 / §5: the computer-use host only listens here; no driver process starts before a tool call.
+  if (process.platform === "darwin" || process.platform === "win32") {
+    const platform = process.platform
+    const cuaHost = createCuaDaemonHost({
+      platform,
+      executable: join(forkDesktopResources(defaultDesktopResourceSource({ packaged: app.isPackaged })).resourcesRoot, CUA_DRIVER_RESOURCE_DIR, cuaDriverExecutable(platform)),
+      runtimeDir: cuaRuntimeDirectory(layoutPaths(app.getPath("userData")).connectorRuntime),
+      bundleId: appId,
+      enabled: () => computerUseEnabled(readRuntimeSnapshot(codepuppyGlobalRoot())),
+      permissions: {
+        registerAccessibility: () => void systemPreferences.isTrustedAccessibilityClient(true),
+        openSettings: (item) => void shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${item === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture"}`),
+      },
+      log: (message, extra) => logger.warn(message, extra),
+    })
+    installCuaDaemonHost(cuaHost)
+    void cuaHost.start().catch((error) => logger.error("computer-use host could not listen", { error: String(error) }))
+    onPackagesCommitted(() => void cuaHost.packagesChanged())
+  }
   try {
     const circuit = createHostCodeSupervisor({ store: packagesStore(), userDataPath: app.getPath("userData"),
       changed: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("ext-hub-view-changed") },
@@ -747,7 +770,7 @@ const main = Effect.gen(function* () {
     if (quitReady) return
     event.preventDefault()
     // DESIGN-connector-local-reach §4.4: connector containers this main started go with it (bounded; leftovers are swept next start).
-    quitCleanup ??= stopSidecars().then(releaseOwnedContainers).then(() => { quitReady = true; app.quit() }, (error) => {
+    quitCleanup ??= stopSidecars().then(() => Promise.all([releaseOwnedContainers(), currentCuaDaemonHost()?.stop()])).then(() => { quitReady = true; app.quit() }, (error) => {
       writeLog("utility", "application child cleanup failed", { error: String(error) }, "error")
       quitCleanup = undefined
     })
@@ -775,7 +798,7 @@ const main = Effect.gen(function* () {
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
-      void stopSidecars().finally(() => app.exit(0))
+      void Promise.allSettled([stopSidecars(), currentCuaDaemonHost()?.stop()]).finally(() => app.exit(0))
     })
   }
 

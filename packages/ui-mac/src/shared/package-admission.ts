@@ -11,6 +11,7 @@ export type PackageSourceV1 =
       kind: "marketplace"
       ecosystem: "claude" | "codex"
       repository: string
+      ref?: string
       commit: string
       path: string
       entryName: string

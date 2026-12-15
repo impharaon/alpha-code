@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
-import { KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, containerCommand, decodePluginPackageV2, installedExecutables, installedPackageTree, parseImageReference, pinContainerImages, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validConnectorApp, validConnectorSetup, validPluginTree } from "./index"
+import { BUNDLED_LOCATOR_KERNEL_REVISION, KERNEL_REVISION, TARGET_PLATFORMS, canonicalJson, canonicalJsonBytes, containerCommand, decodePluginPackageV2, installedExecutables, installedPackageTree, parseImageReference, pinContainerImages, pluginTreeDigest, requiredKernelRevision, renderPluginText, sha256Hex, targetPlatformOf, validConnectorApp, validConnectorSetup, validPluginTree } from "./index"
 import type { CopiedPluginPackage, TreeNode } from "./index"
 import { manifest, nativeFile, nativeManifest } from "../test/fixture"
 import samples from "../test/official-cloud-samples.json"
@@ -252,7 +252,8 @@ test.each(["bundledNode", "bundledOfficePython", "appResources", "firstPartyCach
   const value = manifest()
   const bound = { ...value, entries: [{ ...value.entries[0]!, instruction: [{ environment: { name: "RUNTIME", default: [{ binding }] } }] }] }
   const firstParty = { ...bound, ownership: { ...bound.ownership, supportTier: "first-party" as const } }
-  const bundled = { ...firstParty, provider: "bundled" as const, source: { kind: "bundled" as const, locator: "sample" } }
+  // A shipped locator (KR 4): the binding alone sets the requirement; an unnamed locator would need the current kernel.
+  const bundled = { ...firstParty, provider: "bundled" as const, source: { kind: "bundled" as const, locator: "office-mcp" } }
   expect(decodePluginPackageV2(bundled).ok).toBe(true)
   expect(requiredKernelRevision(bundled)).toBe(4)
   expect(renderPluginText([{ binding }], { pluginRoot: "/plugin", projectDir: "/project", [binding]: "/runtime" })).toBe("/runtime")
@@ -314,7 +315,7 @@ test("revision and ownership inspect Text slots across entry kinds without inter
 
 test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
   const value = manifest()
-  expect(KERNEL_REVISION).toBe(8)
+  expect(KERNEL_REVISION).toBe(9)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
   const dbhub = dbhubV2
@@ -626,4 +627,20 @@ test("component metadata and connector declarations require revision 8 only when
   expect(decodePluginPackageV2({ ...enriched, requires: { kernelRevision: 7 } }).ok).toBe(false)
   expect(decodePluginPackageV2({ ...enriched, entries: [{ ...entry, declaredTools: [{ name: "quote", destructiveHint: "yes" }] }] }).ok).toBe(false)
   for (const kernelRevision of [1, 2, 3, 4, 5, 6, 7]) expect(decodePluginPackageV2({ ...value, requires: { kernelRevision } }).ok).toBe(true)
+})
+
+// KR 9 (DESIGN-computer-use §4.1): a bundled package needs the revision whose app ships its locator; the four existing preinstalled
+// locators keep the revision their seed manifests declare (packages/ui-mac/resources/catalog-v2/preinstall-seed.json), so
+// codepuppy-plugins' requires === requiredKernelRevision gate and older apps' catalogs see them unchanged.
+test("bundled locator table: cua-mcp needs 9, the shipped locators keep 4, an unnamed locator needs this kernel", () => {
+  const localized = { ...manifest(), requires: { kernelRevision: 4 }, presentation: { locales: { en: { displayName: "Docs", description: "Read documents" } } } }
+  expect(requiredKernelRevision(localized)).toBe(4)
+  const bundled = (locator: string) => ({ ...localized, provider: "bundled" as const, source: { kind: "bundled" as const, locator } })
+  expect(requiredKernelRevision(bundled("cua-mcp"))).toBe(9)
+  for (const locator of ["core-skills", "dev-kit", "office-mcp", "video-mcp"]) expect(requiredKernelRevision(bundled(locator))).toBe(4)
+  expect(requiredKernelRevision(bundled("plugins/unknown"))).toBe(KERNEL_REVISION)
+  // The table can only raise a requirement: features above the locator's revision still decide.
+  expect(requiredKernelRevision({ ...bundled("office-mcp"), materialization: "copy", tree: [], treeDigest: pluginTreeDigest([]), platformTrees: {} } as CopiedPluginPackage)).toBe(5)
+  expect(Object.keys(BUNDLED_LOCATOR_KERNEL_REVISION).sort()).toEqual(["core-skills", "cua-mcp", "dev-kit", "office-mcp", "video-mcp"])
+  expect(requiredKernelRevision({ ...localized, provider: "bundled" as const, source: { kind: "folder", locator: "cua-mcp" } } as never)).toBe(4)
 })

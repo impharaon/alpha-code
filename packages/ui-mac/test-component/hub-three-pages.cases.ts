@@ -268,7 +268,7 @@ Object.defineProperty(window, "api", {
       },
       hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
       // 项目同意:与打开项目时同一个确认,main 记下这一项目的决定(这里直接答「允许了」)。
-      trustCheck: async (directory: string) => { calls.trustCheck.push(directory); return { prompted: true, granted: true } },
+      trustCheck: async (directory: string, origin?: string) => { calls.trustCheck.push(`${directory}#${origin}`); return { prompted: true, granted: true } },
       // 技能 / 助手详情:生产的 main 读法(严格解码 + 包账本条目),这里只替换账本那一跳。
       entityDetail: async (ref: unknown) => {
         calls.entityDetail.push(ref)
@@ -1862,6 +1862,23 @@ test("R14 B6 Git import failure shows the localised copy and the reason the sour
  }finally{Object.assign(window.api.ext,{preparePluginSource:previous})}
 })
 
+// I-07:来源读到了、安装却失败 —— 照样说出安装器报的原因,不只一句「未能安装,请重试」。
+test("I-07 a Git import whose install fails shows the reason the installer reported", async () => {
+ reset();mount()
+ const previous={preparePluginSource:window.api.ext.preparePluginSource,installFromSource:window.api.ext.installFromSource}
+ const prepared={kind:"package",candidateId:"cand_i07",displayName:"context7"}
+ const failures=[async()=>({ok:false,code:"source-unreachable",detail:"Source returned HTTP 503"}),async()=>{throw new Error("Error invoking remote method 'ext-install-from-source': Error: disk is full")}]
+ try{
+  for(const [index,install] of failures.entries()){
+   Object.assign(window.api.ext,{preparePluginSource:async()=>({ok:true,prepared}),installFromSource:install})
+   if(index===0){await openMenu(q("[data-more='add']"));click(q("[data-menu-item='git']"))}
+   const input=q<HTMLInputElement>('[role="dialog"] input')!;input.value="anthropics/claude-plugins-official";input.dispatchEvent(new Event("input",{bubbles:true}))
+   click(qa('[role="dialog"] .a-dialog-footer button')[1]!)
+   await waitFor(()=>expect(q('[role="dialog"]')?.textContent).toContain(index===0?"原因：Source returned HTTP 503":"原因：disk is full"))
+  }
+ }finally{Object.assign(window.api.ext,previous)}
+})
+
 test("R14 B12 a non-search catalog plus installs directly without the unreviewed default-off wall", async () => {
  reset();mount("connectors")
  await waitFor(()=>expect(q('[data-entry="mcp:fetch"] button')).toBeInstanceOf(HTMLButtonElement))
@@ -2159,7 +2176,7 @@ test("native project rows show consent words and the manage page writes the full
       expect(q("[data-more]", projectRow()!)).toBeNull()
       expect(q("[data-native-allow]", projectRow()!)?.textContent).toBe("允许")
       click(q("[data-native-allow]", projectRow()!))
-      await waitFor(() => expect(calls.trustCheck).toEqual([project]))
+      await waitFor(() => expect(calls.trustCheck).toEqual([`${project}#hub-allow`]))
       await waitFor(() => expect(calls.reloadRequest).toEqual([expect.objectContaining({ reason: "project trusted" })]))
     } else {
       // 已拒绝的项目:开关照常可拨,状态仍是项目同意那一词

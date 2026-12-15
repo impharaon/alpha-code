@@ -1,0 +1,24 @@
+wire-samples.json — tool results in cua-driver's MCP wire shape, for cua-daemon-host tests only.
+
+Source: trycua/cua tag cua-driver-rs-v0.73.7 (commit fb3fb6b9a05ac64c9a3775e226814aab2718a0c9).
+  · error envelope {content, isError, structuredContent.code | structuredContent.refusal.code} and the code
+    list: libs/cua-driver/rust/crates/cua-driver-core/src/server.rs:198-210 and its observation_tests (:1760-1775);
+  · check_permissions structured keys {accessibility, screen_recording, screen_recording_capturable}:
+    libs/cua-driver/rust/crates/platform-macos/src/tools/check_permissions.rs:610-614; text lines mirror :545-560.
+The PR tests never run the real driver (it can raise macOS privacy dialogs); the real tools/call path is checked
+once on the packaged app (docs/specs/computer-use/plan.md proof table).
+
+fake-cua-driver.ts — a stand-in executable for process lifecycle only (argv, environment, stdin liveness, exits).
+It answers tool calls only with the samples above.
+
+describe-darwin.json — one real export of the bundled driver's tool definitions (DESIGN-computer-use §4.3), used by the
+classification, bridge-server and declaration tests.
+  · driver: cua-driver-rs 0.73.7 darwin-arm64 archive sha256 6606a4c3fc9915f704f72d930ec4282851ebf0478a9ae786371d180e96e3f417,
+    extracted cua-driver (universal) sha256 3bca0ed6c628c17e58d0d4fdb14b9a73defdc573994da4aac02513b80e773b05;
+  · produced 2026-12-14 by scripts/build-cua-mcp.ts exportCuaTools: `cua-driver list-tools` then `cua-driver describe <name>`
+    (upstream's no-runtime inspection, prepare_desktop_environment false), managed zero-telemetry / zero-update-check
+    environment with a throwaway state directory; $HOME/.cua-driver absent before and after;
+  · 63 tools; screenshot_out_file on get_window_state and get_desktop_state; include_screenshot on get_window_state,
+    get_browser_state and verify_state; check_for_update, install_extension, parse_visual_regions and install_ffmpeg present
+    (blocked; 59 exposed).
+Regenerate after a driver bump with the same function and re-run the classification tests.

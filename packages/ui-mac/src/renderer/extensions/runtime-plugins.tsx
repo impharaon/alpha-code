@@ -12,7 +12,7 @@ import { Dialog } from "../codepuppy-ui/Dialog"
 import { extIpc } from "./ext-ipc"
 import { setExtHubOpen, setHubSection } from "./ext-hub-state"
 import { useExtensionStatus } from "./extension-status-client"
-import { extensionStatusWord } from "./extension-status-word"
+import { extensionStatusWord, type ExtensionStatusWord } from "./extension-status-word"
 import { runExtensionProblemAction } from "./extension-problem-action"
 import { Button as DsButton, InlineNotice } from "../design-system"
 import "../codepuppy-ui/banner.css"
@@ -332,9 +332,11 @@ export function RuntimePluginRow(props: {
  * #2000(冻结稿 `2026-12-07-1994-ux-convergence/frames.html#hub-stage-status` 的「对话 · 问题提醒」一列):
  * 这个会话所在文件夹里要处理的连接器,一条一句话 + 一个动作,词与动作只取 `extension-status-word.ts` 那一张表;
  * 处理好了(投影不再是问题)这一条自己消失。启动异常(已隔离)由下面的隔离横幅说,这里不重复。
- * 「需要登录」不在这里(owner 2026-12-09):没用到它的会话不该被它打扰;定制中心与顶栏「问题」照旧列它,
- * 助手真用到它时,那一步的结果上带「登录」(`tool-cards.tsx` 的 `ConnectorSignIn`)。
+ * 「需要登录」「登录失败」不在这里(owner 2026-12-09;I-30 同一条规则):没用到它的会话不该被它打扰;定制中心与顶栏「问题」
+ * 照旧列它,助手真用到它时,那一步的结果上带「登录」(`tool-cards.tsx` 的 `ConnectorSignIn`,按引擎报的要登录状态)。
  */
+const SIGN_IN_STATES: ReadonlySet<ExtensionStatusWord["state"]> = new Set(["needs_auth", "auth_failed"])
+
 export function ExtensionProblemNotices(props: { directory?: string }) {
   const status = useExtensionStatus(() => props.directory)
   const [running, setRunning] = createSignal<string>()
@@ -342,7 +344,7 @@ export function ExtensionProblemNotices(props: { directory?: string }) {
     status.projections().flatMap((item) => {
       if (item.display.state === "startup_isolated") return []
       const word = extensionStatusWord(item)
-      return word?.problem && word.state !== "needs_auth" ? [{ item, word, problem: word.problem, key: `${item.packageId}\0${item.scopeKey}` }] : []
+      return word?.problem && !SIGN_IN_STATES.has(word.state) ? [{ item, word, problem: word.problem, key: `${item.packageId}\0${item.scopeKey}` }] : []
     }),
   )
   return (

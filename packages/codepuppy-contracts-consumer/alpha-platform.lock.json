@@ -1,10 +1,10 @@
 {
   "repo": "impharaon/alpha-platform",
-  "commit": "f54a3ee2ed91c8260670e4da7121fc47b3735afd",
+  "commit": "47af5a3e69b2100b2aa7abf336f1d6e3d5a8aec9",
   "files": [
     {
       "path": "contracts/v1/alpha-wire-contracts.schema.json",
-      "sha256": "a4db5bfc711a3f3636836c8aba401f502548df03ed80442de713a40691faabff"
+      "sha256": "60a03e91adfb1443d62fd1ae22b090215ab2ab8f792645276f4fba8b8faff15d"
     },
     {
       "path": "contracts/v1/artifact-descriptor.schema.json",
@@ -20,7 +20,7 @@
     },
     {
       "path": "contracts/config/environments.v1.json",
-      "sha256": "42e36def065efc32e180ea4054254d7143ecb59f6721e661d737d3094b3666df"
+      "sha256": "fb00284d3c6a96e2610fcea3a7ba014a5ca0feff6718ba47b092ef0198658651"
     },
     {
       "path": "contracts/config/environments.v1.schema.json",
@@ -28,11 +28,11 @@
     },
     {
       "path": "contracts/config/limits.v1.json",
-      "sha256": "f4e136231ea670bb6fec7679d89b47895fbfca0e145a27a5f89290f496f200a0"
+      "sha256": "a450f9875d07f1075bf9ca78df8880f50f091ef786b63f87f7aaebc07c20f059"
     },
     {
       "path": "contracts/config/limits.v1.schema.json",
-      "sha256": "bcf3e3a2a0d8c73415292281ce230fe3f3c89a7b48896ead566f1506a347a358"
+      "sha256": "007f21a2b8339191aeecad5763a1de5eb4c9fac5a6a4285513baf0e11c4c2116"
     },
     {
       "path": "contracts/v1/fixtures/producer/artifact-list.json",
@@ -160,11 +160,11 @@
     },
     {
       "path": "contracts/v4/fixtures/producer/model-catalog.json",
-      "sha256": "bb0ce6920f084dd69de14f611bd5c1e703107f49c9e0fd9ed84aec807f7b4024"
+      "sha256": "aaa55ef643b549d30734c10c0cbfb05073c9304bb81a44f73c1dcf471f5413e4"
     },
     {
       "path": "contracts/v4/fixtures/invalid/v3-shaped-catalog.json",
-      "sha256": "166851f657c3d5f0edc358da6d5962ee70cc72c6e0ab6d1a91f612ca78515736"
+      "sha256": "383e55340f1fc5068de048438e52c093d173b625843f3d37b4d01616fb536598"
     },
     {
       "path": "contracts/v2/byok-catalog.schema.json",
@@ -172,7 +172,7 @@
     },
     {
       "path": "contracts/v2/fixtures/producer/byok-catalog.json",
-      "sha256": "0f3486da582d2edea9b0a7483b30e54c2c4db875bf4fbabc46e5d1640a4f789e"
+      "sha256": "e5c1c9758f7edc3c215ab8bdf728810951ee8c59957ad3ac7f979a891d22c13f"
     },
     {
       "path": "packages/gateway/test/fixtures/mcp-legacy-tools-list.json",

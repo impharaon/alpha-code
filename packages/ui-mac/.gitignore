@@ -36,3 +36,7 @@ resources/ripgrep/
 # Generated pinned npm/fonts/Chinese templates.
 native/document-assets/build/
 native/document-assets/build.staging/
+# DESIGN-computer-use §6:随包 cua-driver(构建期下载校验)与桥接服务产物,经 extraResources 进包。
+native/cua-driver/build/
+native/cua-driver/build.staging/
+dist-cua-mcp/

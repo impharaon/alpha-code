@@ -663,6 +663,24 @@ test("I-07 a Git source that cannot be read reports the status it failed with, n
  }finally{fetchSpy.mockRestore()}
 })
 
+test("I-07 a GitHub owner/repo shorthand and a #branch prepare from that revision of the repository", async () => {
+ const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const fetched:string[]=[]
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(url=>{fetched.push(String(url));return fixtureFetch(String(url).replace(/\/tar\.gz\/(HEAD|main)$/,"/tar.gz/refs/heads/main"))}))
+ try{
+  const prepare=(url:string)=>handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url}) as Promise<import("../src/main/plugin-sources").PreparePluginSourceResultV1>
+  expect(await prepare("anthropics/claude-plugins-official")).toMatchObject({ok:true,prepared:{kind:"marketplace"}})
+  expect(fetched.some(url=>url.endsWith("/anthropics/claude-plugins-official/tar.gz/HEAD"))).toBe(true)
+  fetched.length=0
+  expect(await prepare("https://github.com/anthropics/claude-plugins-official/tree/main/external_plugins/context7")).toMatchObject({ok:true,prepared:{kind:"package",displayName:"context7"}})
+  expect(fetched.some(url=>url.endsWith("/anthropics/claude-plugins-official/tar.gz/main"))).toBe(true)
+  fetched.length=0
+  expect(await prepare("anthropics/claude-plugins-official#main")).toMatchObject({ok:true,prepared:{kind:"marketplace"}})
+  expect(fetched.some(url=>url.endsWith("/anthropics/claude-plugins-official/tar.gz/main"))).toBe(true)
+  expect(await prepare("anthropics")).toEqual({ok:false,detail:"This address is not a supported Git repository"})
+ }finally{fetchSpy.mockRestore()}
+})
+
 test("R14 source progress is sent only to its correlated renderer request", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))

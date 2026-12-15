@@ -1,0 +1,30 @@
+{
+  "permission_required": {
+    "content": [{ "type": "text", "text": "A permission is still pending." }],
+    "isError": true,
+    "structuredContent": { "code": "permission_required", "detail": "private detail" }
+  },
+  "accessibility_permission_denied": {
+    "content": [{ "type": "text", "text": "Accessibility is not granted." }],
+    "isError": true,
+    "structuredContent": { "code": "accessibility_permission_denied", "detail": "private detail" }
+  },
+  "background_unavailable": {
+    "content": [{ "type": "text", "text": "private prose" }],
+    "isError": true,
+    "structuredContent": { "code": "background_unavailable", "detail": "private detail" }
+  },
+  "authorization_refusal": {
+    "content": [{ "type": "text", "text": "private prose" }],
+    "isError": true,
+    "structuredContent": { "refusal": { "code": "permission_denied" } }
+  },
+  "check_permissions_missing_accessibility": {
+    "content": [{ "type": "text", "text": "❌ Accessibility: NOT granted.\n✅ Screen Recording: granted." }],
+    "structuredContent": { "accessibility": false, "screen_recording": true, "screen_recording_capturable": null }
+  },
+  "check_permissions_all_granted": {
+    "content": [{ "type": "text", "text": "✅ Accessibility: granted.\n✅ Screen Recording: granted." }],
+    "structuredContent": { "accessibility": true, "screen_recording": true, "screen_recording_capturable": null }
+  }
+}

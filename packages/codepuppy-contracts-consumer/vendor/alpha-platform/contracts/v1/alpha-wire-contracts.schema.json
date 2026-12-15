@@ -73,6 +73,12 @@
       "$ref": "#/$defs/ReservationResultV1"
     },
     {
+      "$ref": "#/$defs/ReservationExtensionRequestV1"
+    },
+    {
+      "$ref": "#/$defs/ReservationExtensionResultV1"
+    },
+    {
       "$ref": "#/$defs/PreauthCheckRequestV1"
     },
     {
@@ -83,6 +89,18 @@
     },
     {
       "$ref": "#/$defs/PriceSnapshotV1"
+    },
+    {
+      "$ref": "#/$defs/AdminCatalogPublishRequestV1"
+    },
+    {
+      "$ref": "#/$defs/AdminCatalogPublishResponseV1"
+    },
+    {
+      "$ref": "#/$defs/InternalRuntimeCatalogResponseV1"
+    },
+    {
+      "$ref": "#/$defs/AccountHealthResponseV1"
     },
     {
       "$ref": "#/$defs/SettlementRequestV1"
@@ -2539,6 +2557,11 @@
             "maxLength": 64
           }
         },
+        "input_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
         "requested_max_tokens": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -2726,19 +2749,177 @@
           ],
           "additionalProperties": false
         },
-        "route_providers": {
+        "admitted_routes": {
+          "minItems": 1,
           "maxItems": 8,
           "type": "array",
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 64
+            "type": "object",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "max_out_tokens": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "held_out_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "provider",
+              "max_out_tokens",
+              "held_out_tokens"
+            ],
+            "additionalProperties": false
           }
+        },
+        "catalog_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
         "schema_version",
         "ok"
+      ],
+      "additionalProperties": false
+    },
+    "ReservationExtensionRequestV1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "number",
+          "const": 1
+        },
+        "tenant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "action_id": {
+          "type": "string",
+          "enum": [
+            "tool.video_understand",
+            "tool.document_generate",
+            "tool.image_generate",
+            "model.invoke.chat",
+            "model.invoke.messages",
+            "tool.web_search",
+            "tool.web_fetch",
+            "tool.vision",
+            "tool.decide"
+          ]
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "reservation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "upstream_provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "upstream_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "extension_seq": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000
+        },
+        "held_out_tokens": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "schema_version",
+        "tenant_id",
+        "action_id",
+        "model_id",
+        "reservation_id",
+        "upstream_provider",
+        "upstream_model",
+        "extension_seq",
+        "held_out_tokens"
+      ],
+      "additionalProperties": false
+    },
+    "ReservationExtensionResultV1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "number",
+          "const": 1
+        },
+        "held_out_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "video_request_invalid",
+            "unsupported_model",
+            "video_invalid",
+            "video_mime_mismatch",
+            "video_input_exceeds_upstream",
+            "video_backend_unavailable",
+            "provider_timeout",
+            "provider_rate_limited",
+            "provider_unavailable",
+            "provider_bad_response",
+            "content_refused",
+            "document_request_invalid",
+            "document_backend_unavailable",
+            "document_quality_evidence_invalid",
+            "document_quality_package_invalid",
+            "document_quality_render_invalid",
+            "document_quality_content_mismatch",
+            "document_quality_review_rejected",
+            "document_data_invalid",
+            "image_request_invalid",
+            "image_backend_unavailable",
+            "image_upstream_failed",
+            "image_safety_rejected",
+            "image_region_rejected",
+            "image_artifact_failed",
+            "pipeline_output_empty",
+            "job_max_iter_exceeded",
+            "job_max_tokens_exceeded",
+            "account_allowance_exhausted",
+            "account_wallet_insufficient",
+            "route_usage_stopped",
+            "account_suspended",
+            "account_admission_rate_exceeded"
+          ]
+        },
+        "idempotent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_version",
+        "held_out_tokens",
+        "idempotent"
       ],
       "additionalProperties": false
     },
@@ -2803,6 +2984,11 @@
                 "input_sha256"
               ],
               "additionalProperties": false
+            },
+            "input_bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           },
           "required": [
@@ -3806,7 +3992,15 @@
         },
         "formula_version": {
           "type": "string",
-          "const": "rev11"
+          "enum": [
+            "rev11",
+            "rev12"
+          ]
+        },
+        "input_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         },
         "action_id": {
           "type": "string",
@@ -4040,6 +4234,50 @@
               "bound_usd": {
                 "type": "number",
                 "minimum": 0
+              },
+              "input_bound_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "prompt_overhead_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "held_out_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "incremental": {
+                "type": "boolean"
+              },
+              "after_caller_gone": {
+                "type": "string",
+                "enum": [
+                  "close",
+                  "drain"
+                ]
+              },
+              "stop_margin_tokens": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -4053,7 +4291,13 @@
               "n_iter",
               "server_tool_caps",
               "multimodal",
-              "bound_usd"
+              "bound_usd",
+              "input_bound_tokens",
+              "prompt_overhead_tokens",
+              "held_out_tokens",
+              "incremental",
+              "after_caller_gone",
+              "stop_margin_tokens"
             ],
             "additionalProperties": false
           }
@@ -4174,6 +4418,26 @@
                   "type": "null"
                 }
               ]
+            },
+            "limit5h_credits": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "limit7d_credits": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "subscription_active": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -4186,6 +4450,11 @@
             "window7_id"
           ],
           "additionalProperties": false
+        },
+        "catalog_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -4200,6 +4469,236 @@
         "routes",
         "hold_fen",
         "allocation"
+      ],
+      "additionalProperties": false
+    },
+    "AdminCatalogPublishRequestV1": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "publish"
+            },
+            "models_config": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            },
+            "byok_catalog": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            },
+            "source_git_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{7,40}$"
+            },
+            "published_by": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "mode",
+            "models_config",
+            "byok_catalog",
+            "published_by"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "rollback"
+            },
+            "target_catalog_version": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            "published_by": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "note": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "mode",
+            "target_catalog_version",
+            "published_by",
+            "note"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AdminCatalogPublishResponseV1": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "noop": {
+          "type": "boolean"
+        },
+        "catalog_version": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "previous_catalog_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "bundle_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "byok_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "byok_catalog_version": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "model_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "published_at": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "ok",
+        "noop",
+        "catalog_version",
+        "previous_catalog_version",
+        "bundle_sha256",
+        "byok_sha256",
+        "byok_catalog_version",
+        "model_count",
+        "published_at"
+      ],
+      "additionalProperties": false
+    },
+    "InternalRuntimeCatalogResponseV1": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "number",
+          "const": 1
+        },
+        "catalog_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "bundle_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "published_at": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "models_config": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        },
+        "byok_catalog": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "schema_version",
+        "catalog_version",
+        "bundle_sha256",
+        "published_at",
+        "models_config",
+        "byok_catalog"
+      ],
+      "additionalProperties": false
+    },
+    "AccountHealthResponseV1": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean",
+          "const": true
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1
+        },
+        "deploy_provenance": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "catalog_version": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "unreviewed_suspended_routes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "unreviewed_protocol_violations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "ok",
+        "service",
+        "deploy_provenance",
+        "catalog_version",
+        "unreviewed_suspended_routes",
+        "unreviewed_protocol_violations"
       ],
       "additionalProperties": false
     },
@@ -4375,7 +4874,9 @@
           "enum": [
             "authoritative",
             "absent_upstream",
+            "absent_stream_interrupted",
             "absent_client_disconnect",
+            "absent_hold_end",
             "void"
           ]
         },
@@ -4395,6 +4896,11 @@
                 "authoritative",
                 "estimated"
               ]
+            },
+            "stop_margin_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           },
           "required": [
@@ -4471,6 +4977,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "is_deferred_fallback": {
+          "type": "boolean"
         }
       },
       "required": [

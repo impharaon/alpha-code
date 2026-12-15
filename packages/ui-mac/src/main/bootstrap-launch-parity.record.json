@@ -185,6 +185,11 @@
               "effect": "ask"
             },
             {
+              "action": "mcp:codepuppy-computer-use:*",
+              "resource": "*",
+              "effect": "deny"
+            },
+            {
               "action": "plugin:*:codepuppy_hub_search",
               "resource": "*",
               "effect": "allow"
@@ -211,6 +216,101 @@
             },
             {
               "action": "plugin:codepuppy-cloud:cloud_status",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:check_permissions",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:debug_window_info",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_accessibility_tree",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_agent_cursor_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_browser_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_config",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_cursor_position",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_desktop_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_guide",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_recording_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_screen_size",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_session",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_window_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:health_report",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_apps",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_sessions",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_windows",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:verify_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:zoom",
               "resource": "*",
               "effect": "allow"
             },
@@ -242,6 +342,101 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:check_permissions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:debug_window_info",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_accessibility_tree",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_agent_cursor_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_browser_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_config",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_cursor_position",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_desktop_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_guide",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_recording_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_screen_size",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_session",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_window_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:health_report",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_apps",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_sessions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_windows",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:verify_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:zoom",
               "effect": "allow"
             }
           ]
@@ -284,6 +479,101 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:check_permissions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:debug_window_info",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_accessibility_tree",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_agent_cursor_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_browser_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_config",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_cursor_position",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_desktop_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_guide",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_recording_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_screen_size",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_session",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_window_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:health_report",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_apps",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_sessions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_windows",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:verify_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:zoom",
               "effect": "allow"
             },
             {
@@ -345,6 +635,101 @@
               "action": "plugin:codepuppy-cloud:cloud_status",
               "resource": "*",
               "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:check_permissions",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:debug_window_info",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_accessibility_tree",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_agent_cursor_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_browser_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_config",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_cursor_position",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_desktop_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_guide",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_recording_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_screen_size",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_session",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:get_window_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:health_report",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_apps",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_sessions",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:list_windows",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:verify_state",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "mcp:codepuppy-computer-use:zoom",
+              "resource": "*",
+              "effect": "allow"
             }
           ]
         },
@@ -386,6 +771,101 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:check_permissions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:debug_window_info",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_accessibility_tree",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_agent_cursor_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_browser_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_config",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_cursor_position",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_desktop_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_guide",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_recording_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_screen_size",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_session",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:get_window_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:health_report",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_apps",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_sessions",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:list_windows",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:verify_state",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "mcp:codepuppy-computer-use:zoom",
               "effect": "allow"
             },
             {

@@ -64,6 +64,16 @@ dual-licensed under the MIT License and the Unlicense; you may use it under the
 terms of either. Its license texts (COPYING, LICENSE-MIT, UNLICENSE) ship
 alongside it in ripgrep/.
 
+--------------------------------------------------------------------------------
+Bundled Cua Driver (computer use)
+--------------------------------------------------------------------------------
+The "cua-driver" executable bundled under cua-driver/ is Cua Driver 0.73.7
+(https://github.com/trycua/cua), Copyright (c) 2025 Cua AI, Inc., licensed under
+the MIT License. Only the MIT-licensed core runtime ships; the optional
+cua-perception extension is neither bundled nor downloaded. Its license text
+(LICENSE) and third-party notices (THIRD_PARTY_NOTICES.md) ship alongside it in
+cua-driver/.
+
 Third-party components
 --------------------------------------------------------------------------------
 Other bundled components (Electron, SolidJS, and the dependencies declared in the

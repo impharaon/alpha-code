@@ -155,12 +155,18 @@ const getBase = (appId: string): Configuration => ({
     gatekeeperAssess: false,
     entitlements: "resources/entitlements.plist",
     entitlementsInherit: "resources/entitlements.plist",
+    // DESIGN-computer-use §6: what the system shows when computer use first needs Accessibility or Automation.
+    extendInfo: {
+      NSAccessibilityUsageDescription: "Code Puppy 需要「辅助功能」权限,才能在你让它操作电脑时读取并点按应用窗口里的内容。",
+      NSAppleEventsUsageDescription: "Code Puppy 需要控制这个应用,才能在你让它操作浏览器或应用时完成点击和输入。",
+    },
     // This helper must retain its strict signature without Electron JIT/injection entitlements.
     signIgnore: [`/codepuppy-fence/${PACKAGE_MANAGER_HELPER}$`],
     identity: shouldSign ? (process.env.CODEPUPPY_SIGN_IDENTITY ?? undefined) : "-",
     sign: async (options) => {
       const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
       const { connectorNodeSigningOptions, finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
+      const { cuaDriverSigningOptions, finalizeCuaSignatures } = await import("./scripts/build-cua-runtime")
       // Resolve through the declared electron-builder dependency; retain its
       // signer, identity, entitlements, retry policy and child-before-parent order.
       const require = createRequire(import.meta.url)
@@ -172,9 +178,13 @@ const getBase = (appId: string): Configuration => ({
           if (path.resolve(file) === path.resolve(options.app)) {
             finalizeLauncherSignatures(path.join(options.app, "Contents/Resources"))
             finalizeVideoSignatures(path.join(options.app, "Contents/Resources"))
+            finalizeCuaSignatures(path.join(options.app, "Contents/Resources"), "darwin")
           }
           const node = connectorNodeSigningOptions(file, options.app, path.join(packageDir, "resources/connector-node-entitlements.plist"))
           if (node) return { ...options.optionsForFile?.(file), ...node }
+          // DESIGN-computer-use §6: the bundled cua-driver carries only Apple Events (browser/app automation), not the host's set.
+          const cua = cuaDriverSigningOptions(file, options.app, path.join(packageDir, "resources/cua-driver-entitlements.plist"))
+          if (cua) return { ...options.optionsForFile?.(file), ...cua }
           return options.optionsForFile?.(file) ?? {}
         },
       })
@@ -229,8 +239,10 @@ const getBase = (appId: string): Configuration => ({
       // Windows has no parent resource seal: refresh the inventories here; on macOS the sign callback does it before the outer seal.
       const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
       const { finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
+      const { finalizeCuaSignatures } = await import("./scripts/build-cua-runtime")
       finalizeLauncherSignatures(resourcesDir)
       finalizeVideoSignatures(resourcesDir)
+      finalizeCuaSignatures(resourcesDir, "win32")
     }
     await verifyBundledRuntimes({ manifest: bundledRuntimes, target, stage: "afterSign", packageDir, resourcesDir })
   },

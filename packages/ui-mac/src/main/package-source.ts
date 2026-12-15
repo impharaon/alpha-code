@@ -15,10 +15,9 @@ export function sourceOf(capture: { source: SourceV2 }, publisher?: import("./pl
   if (source.kind === "bundled") return { kind: "catalog" }
   if (source.kind === "created") return { kind: "created" }
   if (source.kind === "folder") return { kind: "local-folder", path: source.locator }
-  if (source.kind === "git") {
-    const ref = URL.canParse(source.locator) && new URL(source.locator).hash ? decodeURIComponent(new URL(source.locator).hash.slice(1)) : undefined
-    return { kind: "git", repository: source.repository ?? source.locator, ...(ref ? { ref } : {}), commit: source.commit!, path: source.pluginPath ?? "" }
-  }
+  // The branch/tag the user named rides on the locator (`<repository>#<ref>`); a bare commit or HEAD names none.
+  const ref = URL.canParse(source.locator) && new URL(source.locator).hash ? decodeURIComponent(new URL(source.locator).hash.slice(1)) : undefined
+  if (source.kind === "git") return { kind: "git", repository: source.repository ?? source.locator, ...(ref ? { ref } : {}), commit: source.commit!, path: source.pluginPath ?? "" }
   if (source.kind === "mcp-registry")
     return { kind: "mcp-registry", serverName: source.serverName!, version: source.version!, publisher: publisher! }
   if (source.kind === "npm")
@@ -33,6 +32,7 @@ export function sourceOf(capture: { source: SourceV2 }, publisher?: import("./pl
     kind: "marketplace",
     ecosystem: source.ecosystem === "codex" ? "codex" : "claude",
     repository: source.repository!,
+    ...(ref ? { ref } : {}),
     commit: source.commit!,
     path: source.pluginPath ?? "",
     entryName: source.entryName ?? source.pluginPath?.split("/").at(-1) ?? "plugin",

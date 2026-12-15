@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs"
 import type { PinnedFileId } from "../../../util/src/codepuppy-pinned-files"
 import { isDeepStrictEqual } from "node:util"
-import { connectorDiagnosticTranscript, isConnectorLaunchFailure, isManagedFirstPartyBinding, parseConnectorLaunchSidecarMessage, type AppEndpointsV1, type ConnectorAppRef, type ContainerStartV1, type ContainerStartedV1, type ConnectorEgressEvidence, type ConnectorLaunchApi, type ConnectorLaunchMainMessage, type LauncherEnvironment, type LaunchIdentity, type ManagedFirstPartyBinding, type PinnedFileDelivery, type PinnedPreparationProgress, type PinnedFileProgress, type PinnedFileReply, type RuntimeDependencyFacts } from "../../../util/src/codepuppy-connector-launch"
+import { connectorDiagnosticTranscript, isConnectorLaunchFailure, isManagedFirstPartyBinding, parseConnectorLaunchSidecarMessage, type AppEndpointsV1, type ConnectorAppRef, type ContainerStartV1, type ContainerStartedV1, type ConnectorEgressEvidence, type CuaHostGrantV1, type ConnectorLaunchApi, type ConnectorLaunchMainMessage, type LauncherEnvironment, type LaunchIdentity, type ManagedFirstPartyBinding, type PinnedFileDelivery, type PinnedPreparationProgress, type PinnedFileProgress, type PinnedFileReply, type RuntimeDependencyFacts } from "../../../util/src/codepuppy-connector-launch"
 import { createPinnedFileAuthority, readPinnedFiles } from "./pinned-files"
 import { sanitizeTransportError } from "./codepuppy-artifact-download"
 
@@ -83,6 +83,8 @@ export function createConnectorLaunchMainBridge(input: {
   /** §4.4 (container-connectors.ts): starts this attempt's container; `port` is the sidecar's end of its channel. */
   containerStart?: (identity: LaunchIdentity, start: ContainerStartV1) => Promise<{ started: ContainerStartedV1; port: unknown }>
   containerRelease?: (identity: LaunchIdentity) => void
+  /** DESIGN-computer-use §4.2: the computer-use host's endpoint and a token for this bridge launch. Absent: no grant. */
+  cuaHostGrant?: (identity: LaunchIdentity) => CuaHostGrantV1 & { revoke(): void }
   /** `transfer` carries a container's channel port with its reply (utilityProcess.postMessage). */
   post: (message: ConnectorLaunchMainMessage, transfer?: unknown[]) => void
 }) {
@@ -99,6 +101,16 @@ export function createConnectorLaunchMainBridge(input: {
     }
   }
   const unavailable = { ok: false as const, error: "unavailable" as const }
+  /** Each bridge launch's token, until the sidecar reports that launch ended (or this generation goes). */
+  const cuaGrants = new Map<string, () => void>()
+  const attemptKey = (identity: LaunchIdentity) => JSON.stringify([identity.directory, identity.server, identity.attempt])
+  const grantCua = async (identity: LaunchIdentity): Promise<CuaHostGrantV1> => {
+    if (!input.cuaHostGrant) throw new Error("computer use is unavailable")
+    const { revoke, ...grant } = input.cuaHostGrant(identity)
+    cuaGrants.get(attemptKey(identity))?.()
+    cuaGrants.set(attemptKey(identity), revoke)
+    return grant
+  }
   return {
     receive(value: unknown): boolean {
       const message = parseConnectorLaunchSidecarMessage(value)
@@ -115,6 +127,11 @@ export function createConnectorLaunchMainBridge(input: {
       }
       if (message.type === "codepuppy.connector-launch.container-release") {
         input.containerRelease?.(message.identity)
+        return true
+      }
+      if (message.type === "codepuppy.connector-launch.cua-host-revoke") {
+        cuaGrants.get(attemptKey(message.identity))?.()
+        cuaGrants.delete(attemptKey(message.identity))
         return true
       }
       if (message.type === "codepuppy.connector-launch.diagnostic.result") {
@@ -146,7 +163,9 @@ export function createConnectorLaunchMainBridge(input: {
             ? input.runtimeDependencies(request.identity)
             : request.operation === "app-endpoints"
               ? input.appEndpoints?.(request.identity, request.app) ?? Promise.reject(new Error("app endpoints are unavailable"))
-              : input.beginEgress(request.identity)
+              : request.operation === "cua-host-grant"
+                ? grantCua(request.identity)
+                : input.beginEgress(request.identity)
       void answer.then(
         (result) => send({ type: "codepuppy.connector-launch.reply", id: message.id, sidecarGeneration: input.sidecarGeneration, ok: true, value: result }),
         (error) => send({ type: "codepuppy.connector-launch.reply", id: message.id, sidecarGeneration: input.sidecarGeneration, ok: false, detail: sanitizeTransportError(error instanceof Error ? error.message : String(error)) }),
@@ -166,6 +185,8 @@ export function createConnectorLaunchMainBridge(input: {
     },
     dispose() {
       stopped = true
+      for (const revoke of cuaGrants.values()) revoke()
+      cuaGrants.clear()
       for (const waiter of diagnostics.values()) waiter.settle(unavailable)
       diagnostics.clear()
     },

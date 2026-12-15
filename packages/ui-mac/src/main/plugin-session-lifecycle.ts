@@ -79,8 +79,14 @@ export function createPluginSessionRequester(post: (message: PackageSessionMessa
 }
 
 
-/** Consume original native identities once; OS notification settings do not control package events. */
-export function watchPluginSessionNotifications(client: Pick<EngineClient, "event"> & { session: Pick<EngineClient["session"], "get"> }) {
+/**
+ * Consume original native identities once; OS notification settings do not control package events.
+ * `sessionClosed` hears every deleted or archived session (the computer-use host ends that session's driver proxy at once).
+ */
+export function watchPluginSessionNotifications(
+  client: Pick<EngineClient, "event"> & { session: Pick<EngineClient["session"], "get"> },
+  sessionClosed?: (sessionId: string) => Promise<void> | void,
+) {
   const controller = new AbortController()
   const generation = current
   const active = new Set<Promise<void>>()
@@ -89,6 +95,13 @@ export function watchPluginSessionNotifications(client: Pick<EngineClient, "even
       if (event.type === "server.connected") continue
       if (event.type === "session.deleted" || event.type === "session.archived") {
         generation?.clearSessionNotices(event.data.sessionID)
+        if (sessionClosed) {
+          const closed = Promise.resolve()
+            .then(() => sessionClosed(event.data.sessionID))
+            .catch(error => console.warn("runtime-failed: session close listener", String(error)))
+          active.add(closed)
+          void closed.finally(() => { active.delete(closed) })
+        }
         continue
       }
       if (event.type === "form.created" && event.data.form.metadata?.kind !== "mcp-elicitation") continue

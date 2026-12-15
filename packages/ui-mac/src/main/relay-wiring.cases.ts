@@ -106,7 +106,7 @@ test("W1 the next generation consumes freshly assigned preferred addresses in eg
 test("W2 the production CONNECT proxy tunnels the platform host and refuses the cloud control plane (#1897)", async () => {
   expect(await connect("gateway-two.test")).toStartWith("HTTP/1.1 200")
   expect(await connect("cloud-two.test")).toStartWith("HTTP/1.1 403")
-  expect(isEgressAuthorizedForSidecar("alpha-cloud.tidelabs.click", 443)).toBe(false)
+  expect(isEgressAuthorizedForSidecar("cloud.codepuppy.cn", 443)).toBe(false)
 })
 
 test("W3 real dial-failed logs trigger a coalesced probe only for the registered relay hosts", async () => {

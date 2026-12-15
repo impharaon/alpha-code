@@ -216,7 +216,7 @@ beforeAll(async () => {
   void (async () => { for await (const chunk of child.stderr as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk) })()
   void (async () => { for await (const chunk of child.stdout as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk) })()
   await preparation
-  // #1877 起测试引擎的全局根是 `<userData>/state/engine`,不再是 `<base>/env/<env>`;与 main 一样先发布启动文档(带渠道),
+  // #1877(44009144d9)起测试引擎的全局根是 `<userData>/state/engine`,不再是 `<base>/env/<env>`;与 main 一样先发布启动文档(带渠道),
   // environmentFromMutableRoot 才按它给出状态根 —— 否则返回 undefined。
   publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData, registryChannel: "dev" })
   const base = environmentFromMutableRoot(prepared.globalRoot)!

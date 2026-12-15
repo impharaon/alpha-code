@@ -29,11 +29,11 @@ export function createMenu(deps: Deps) {
   // 随上游叶退役的命令必须显式处置(承接或退休),退休项在那里剔除,渲染进程的运行时闸门按同一份
   // 发布面逐个要求「真注册且可触发」。平台可见性过滤已在策略里做过,这里不再重复。
   const template: MenuItemConstructorOptions[] = codepuppyDesktopMenu(target).map((menu) => {
-    if (menu.role) return roleItem(menu.role)
-    // 上游 e11dbd020 起菜单项只带 labelKey;英文表就是上游此前内联的那些字面量。渲染进程的
+    if (menu.role) return roleItem(menu.role, menu.labelKey)
+    // 上游 e11dbd020 起菜单项只带 labelKey;展示名取 NATIVE_CHINESE(I-22),缺一条才回落上游英文表。渲染进程的
     // onNativeTranslations → 主进程 bundle 那条本地化通道本次未接(main 无 i18n,ADR-022 先例)。
     return {
-      label: DESKTOP_NATIVE_ENGLISH[menu.labelKey],
+      label: nativeLabel(menu.labelKey),
       submenu: menu.items?.map((entry) => nativeItem(entry, deps, target)),
     }
   })
@@ -105,15 +105,66 @@ function showAboutDialog() {
   })
 }
 
-// UX-10:「检查更新」的结果由窗口里的中文更新条就地给出,菜单项本身也写中文(main 无 i18n,同「数据」菜单)。
-const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = { "desktop.menu.checkForUpdates": "检查更新…" }
+// UX-10 / I-22:系统菜单的标题与条目一律写中文(main 无 i18n,同「数据」菜单);「检查更新」的结果由窗口里的中文更新条就地给出。
+// 帮助菜单的文档与论坛仍指向上游站点,名字照实写「OpenCode 文档」。
+const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = {
+  "desktop.menu.app": "Code Puppy",
+  "desktop.menu.file": "文件",
+  "desktop.menu.edit": "编辑",
+  "desktop.menu.view": "显示",
+  "desktop.menu.go": "前往",
+  "desktop.menu.window": "窗口",
+  "desktop.menu.help": "帮助",
+  "desktop.menu.checkForUpdates": "检查更新…",
+  "desktop.menu.settings": "设置…",
+  "desktop.menu.reloadWebview": "重新载入页面",
+  "desktop.menu.restart": "重新启动",
+  "desktop.menu.exportLogs": "导出日志…",
+  "desktop.menu.newSession": "新对话",
+  "desktop.menu.openProject": "打开项目…",
+  "desktop.menu.newWindow": "新建窗口",
+  "desktop.menu.closeWindow": "关闭窗口",
+  "desktop.menu.undo": "撤销",
+  "desktop.menu.redo": "重做",
+  "desktop.menu.cut": "剪切",
+  "desktop.menu.copy": "复制",
+  "desktop.menu.paste": "粘贴",
+  "desktop.menu.delete": "删除",
+  "desktop.menu.selectAll": "全选",
+  "desktop.menu.toggleSidebar": "显示 / 隐藏侧边栏",
+  "desktop.menu.toggleTerminal": "显示 / 隐藏终端",
+  "desktop.menu.toggleFileTree": "显示 / 隐藏文件树",
+  "desktop.menu.reload": "重新载入",
+  "desktop.menu.toggleDeveloperTools": "开发者工具",
+  "desktop.menu.actualSize": "实际大小",
+  "desktop.menu.zoomIn": "放大",
+  "desktop.menu.zoomOut": "缩小",
+  "desktop.menu.toggleFullScreen": "进入 / 退出全屏",
+  "desktop.menu.back": "后退",
+  "desktop.menu.forward": "前进",
+  "desktop.menu.previousSession": "上一个对话",
+  "desktop.menu.nextSession": "下一个对话",
+  "desktop.menu.previousProject": "上一个项目",
+  "desktop.menu.nextProject": "下一个项目",
+  "desktop.menu.minimize": "最小化",
+  "desktop.menu.maximize": "最大化",
+  "desktop.menu.documentation": "OpenCode 文档",
+  "desktop.menu.supportForum": "支持论坛",
+  "desktop.menu.shareFeedback": "提交建议",
+  "desktop.menu.reportBug": "报告问题",
+}
+
+/** 系统菜单里一个 labelKey 的展示名:中文表优先,缺一条才回落上游英文表。 */
+export function nativeLabel(key: DesktopNativeKey): string {
+  return NATIVE_CHINESE[key] ?? DESKTOP_NATIVE_ENGLISH[key]
+}
 
 function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlatform): MenuItemConstructorOptions {
   if (entry.type === "separator") return { type: "separator" }
-  if (entry.role) return roleItem(entry.role)
+  if (entry.role) return roleItem(entry.role, entry.labelKey)
 
   const item: MenuItemConstructorOptions = {
-    label: entry.labelKey ? (NATIVE_CHINESE[entry.labelKey] ?? DESKTOP_NATIVE_ENGLISH[entry.labelKey]) : undefined,
+    label: entry.labelKey ? nativeLabel(entry.labelKey) : undefined,
     accelerator: entry.accelerator?.[target],
     enabled: entry.enabled === "updater" ? UPDATER_ENABLED : undefined,
   }
@@ -142,16 +193,18 @@ function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlat
 // `app.name` 是 Electron 应用名(main/index.ts 的 APP_NAMES:Code Puppy / Code Puppy Beta / Code Puppy Dev),
 // 它同时决定 macOS 钥匙串条目名 "<应用名> Safe Storage",只能随钥匙串改名迁移一起改(#1571),不为菜单文案动。
 // 身份名与显示名是两个旋钮,这里只拧显示名那个:给这三个角色显式 label,渠道后缀不进菜单。
-// 其余角色(hideOthers / unhide / close / undo …)的默认文案不含应用名,不给 label,保留系统本地化。
+// I-22:Electron 角色的缺省文案是英文;没有 labelKey 的角色在这里写中文,带 labelKey 的(撤销 / 拷贝 / 缩放 …)取中文表。
 const ROLE_LABELS: Partial<Record<DesktopMenuRole, string>> = {
-  about: "About Code Puppy",
-  hide: "Hide Code Puppy",
-  quit: "Quit Code Puppy",
+  about: "关于 Code Puppy",
+  hide: "隐藏 Code Puppy",
+  hideOthers: "隐藏其他",
+  unhide: "全部显示",
+  quit: "退出 Code Puppy",
 }
 
-function roleItem(role: DesktopMenuRole): MenuItemConstructorOptions {
+function roleItem(role: DesktopMenuRole, labelKey?: DesktopNativeKey): MenuItemConstructorOptions {
   const item: MenuItemConstructorOptions = { role: role as NonNullable<MenuItemConstructorOptions["role"]> }
-  const label = ROLE_LABELS[role]
+  const label = ROLE_LABELS[role] ?? (labelKey ? nativeLabel(labelKey) : undefined)
   if (label) item.label = label
   return item
 }

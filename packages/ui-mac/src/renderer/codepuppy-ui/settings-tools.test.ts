@@ -739,6 +739,68 @@ describe("#1994 工具与网络:作用域切换、搜索与已允许的文件夹
     expect(q("[data-tools-row='builtin::read']")).not.toBeNull()
   })
 
+  // I-26(#2018 B3):引擎与 Code Puppy 自带、以前只显示内部名的工具写中文名;第三方插件与连接器里同名的工具照原名显示。
+  // 反向验证:去掉 settings-tools.tsx 的 INTERNAL_TOOL_TITLES 查找 ⇒ 前四行回到 session_rename / worktree_list / execute / cloud_web_search,转红。
+  test("引擎与 Code Puppy 自带工具写中文名,按中文名与原名都搜得到;第三方同名工具照原名", async () => {
+    const services: Service[] = [
+      {
+        source: "builtin",
+        origin: "",
+        class: "builtin",
+        authority: { kind: "not-asserted" },
+        bindingDigest: DIGEST_A,
+        tools: ["session_rename", "worktree_list", "execute"].map((name) =>
+          tool({ canonical: `builtin::${name}`, name, source: "builtin", origin: "", effective: { state: "enabled", action: "allow", reason: { kind: "default", class: "builtin" } } }),
+        ),
+      },
+      {
+        source: "plugin",
+        origin: "codepuppy-cloud",
+        class: "codepuppy-cloud",
+        authority: { kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: DIGEST_A },
+        bindingDigest: DIGEST_A,
+        tools: [
+          tool({
+            canonical: "plugin:codepuppy-cloud:cloud_web_search",
+            name: "cloud_web_search",
+            source: "plugin",
+            origin: "codepuppy-cloud",
+            authority: { kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: DIGEST_A },
+          }),
+        ],
+      },
+      {
+        source: "plugin",
+        origin: "team-scripts",
+        class: "plugin",
+        authority: { kind: "not-asserted" },
+        bindingDigest: DIGEST_A,
+        tools: [tool({ canonical: "plugin:team-scripts:schedule_create", name: "schedule_create", source: "plugin", origin: "team-scripts" })],
+      },
+      {
+        source: "mcp",
+        origin: "context7",
+        class: "third-party-mcp",
+        authority: { kind: "not-asserted" },
+        bindingDigest: DIGEST_B,
+        tools: [tool({ canonical: "mcp:context7:execute", name: "execute", source: "mcp", origin: "context7", bindingDigest: DIGEST_B })],
+      },
+    ]
+    await openTools(api({}, inventory({ services })), DIRECTORY, true)
+    const title = (canonical: string) => text(row(canonical).querySelector(".t")).trim()
+    expect(title("builtin::session_rename")).toBe("重命名对话")
+    expect(title("builtin::worktree_list")).toBe("列出工作树")
+    expect(title("builtin::execute")).toBe("代码模式")
+    expect(title("plugin:codepuppy-cloud:cloud_web_search")).toBe("云端搜索网页")
+    expect(title("plugin:team-scripts:schedule_create")).toBe("schedule_create")
+    expect(title("mcp:context7:execute")).toBe("execute")
+    const rows = () => [...document.querySelectorAll("[data-tools-row]")].map((element) => element.getAttribute("data-tools-row"))
+    await search("工作树")
+    expect(rows()).toEqual(["builtin::worktree_list"])
+    await search("session_rename")
+    expect(rows()).toEqual(["builtin::session_rename"])
+  })
+
   test("已允许的文件夹与命令:类型、内容(不露通配与原始动作名)、范围;移除写回同一作用域的同一条规则", async () => {
     const { surfaceApi } = scopedApi([
       { scope: PROJECT_SCOPE, rules: [{ action: "bash", resource: "pnpm test *", effect: "allow", at: "2026-12-05T08:00:00.000Z" }] },

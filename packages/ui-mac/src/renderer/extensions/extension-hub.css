@@ -1981,6 +1981,10 @@
 }
 
 /* Approved r1 extension package: EntityDetailHeader, one Tabs bar, SettingGroup connector/capability rows. */
+/* #2018 B3:设计系统的 .ui-entity .sub 是一行横排,说明与元信息并排时挤成一团。定制中心的详情(技能、助手、连接器、扩展包)
+   一律两行:说明独占第一行,元信息另起一行并可折行。只限定制中心详情容器,自动化详情的单行状态条不受影响。 */
+.codepuppy-ext-detail .ui-entity .sub { flex-direction: column; align-items: flex-start; gap: 0; }
+.codepuppy-ext-detail .ui-entity .sum { max-width: 72ch; }
 .package-detail .ui-entity .sum { color: var(--a-text-secondary); }
 .package-detail .ui-entity .meta { display: flex; flex-wrap: wrap; margin-top: 6px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
 .package-detail .meta > span + span::before { content: "·"; margin: 0 8px; color: var(--a-text-disabled); }

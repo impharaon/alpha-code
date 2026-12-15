@@ -16,3 +16,8 @@ codepuppy-computer-use declaration regenerated the same way (59 exposed tools; c
 2026-12-14 (#2010 r3): resources/cua-mcp/server.ts now appends a `[code: …]` text line to a driver refusal whose structured code
 no text block carries; dist-cua-mcp rebuilt with build-cua-mcp.ts and the codepuppy-computer-use declaration regenerated the same
 way (only the cua-mcp/server.js digest changed; tools-schema.json and the cua-driver digest are unchanged).
+2026-12-15 (#2018): resources/cua-mcp/server.ts now hands the Code Mode entry instructions over in its handshake and returns the
+computer-use stop note when the host cannot be reached; dist-cua-mcp/server.js rebuilt with build-cua-mcp.ts bundleCuaMcpServer() and only
+the cua-mcp/server.js digest updated (tools-schema.json and the cua-driver digest are unchanged).
+2026-12-15 (#2018 r2): the handshake instructions' verify_state and run_steps examples now use only keys their inputSchemas declare;
+dist-cua-mcp/server.js rebuilt with bundleCuaMcpServer() and only the cua-mcp/server.js digest updated.

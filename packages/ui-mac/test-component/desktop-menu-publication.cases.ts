@@ -17,7 +17,7 @@
 // "alpha-code"。所以「label 缺省」等价于「用户看见旧名」,判据同样落在真模板上。
 
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { DESKTOP_MENU, DESKTOP_NATIVE_ENGLISH, desktopMenuVisible, type DesktopMenu, type DesktopMenuPlatform } from "../src/shared/desktop-menu-contract"
+import { DESKTOP_MENU, desktopMenuVisible, type DesktopMenu, type DesktopMenuPlatform } from "../src/shared/desktop-menu-contract"
 import { RETIRED_MENU_COMMANDS, codepuppyDesktopMenu, publishedMenuCommands } from "../src/shared/desktop-menu-policy"
 
 type NativeItem = {
@@ -48,7 +48,7 @@ mock.module("electron", () => ({
 // 只有 `command` 项是本票的命题,所以把这条边掐掉。本文件从不点 action 项。
 mock.module("../src/main/desktop-menu-actions", () => ({ runDesktopMenuAction: () => {} }))
 
-const { createMenu } = await import("../src/main/menu")
+const { createMenu, nativeLabel } = await import("../src/main/menu")
 
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!
 afterEach(() => Object.defineProperty(process, "platform", platformDescriptor))
@@ -68,8 +68,8 @@ function buildFor(platform: DesktopMenuPlatform) {
   return { template, clickAndCollect }
 }
 
-/** pin e11dbd020 起上游模型只带 labelKey;`main/menu.ts` 用同一张英文表落成展示名。 */
-const menuTitle = (menu: DesktopMenu) => DESKTOP_NATIVE_ENGLISH[menu.labelKey]
+/** pin e11dbd020 起上游模型只带 labelKey;`main/menu.ts` 用同一个 nativeLabel(中文表优先,I-22)落成展示名。 */
+const menuTitle = (menu: DesktopMenu) => nativeLabel(menu.labelKey)
 
 /** 模型侧命令项(所属菜单 + label + command),用来在原生模板里按 label 找到同一条并真的点它。 */
 function modelCommands(platform: DesktopMenuPlatform) {
@@ -79,7 +79,7 @@ function modelCommands(platform: DesktopMenuPlatform) {
       if (entry.type === "item" && entry.command)
         out.push({
           menu: menuTitle(menu),
-          label: entry.labelKey ? DESKTOP_NATIVE_ENGLISH[entry.labelKey] : "",
+          label: entry.labelKey ? nativeLabel(entry.labelKey) : "",
           command: entry.command,
         })
     }
@@ -205,9 +205,9 @@ test("UX-10 macOS App 菜单的「检查更新…」写中文", () => {
 // 期望值是**独立字面量**,不 import 生产常量 —— 否则改错生产值时测试跟着一起改错、自洽全绿。
 describe("REQ-139(#1178):App 菜单三个角色显示的是展示名,不是身份名", () => {
   const EXPECTED: Record<string, string> = {
-    about: "About Code Puppy",
-    hide: "Hide Code Puppy",
-    quit: "Quit Code Puppy",
+    about: "关于 Code Puppy",
+    hide: "隐藏 Code Puppy",
+    quit: "退出 Code Puppy",
   }
 
   test("macos:真模板里 about / hide / quit 各带显式 label,逐字为展示名且不含身份名 alpha-code", () => {
@@ -227,4 +227,25 @@ describe("REQ-139(#1178):App 菜单三个角色显示的是展示名,不是身�
     for (const [role, label] of Object.entries(found))
       expect(label ?? "", `角色 ${role} 的 label 漏了身份名`).not.toContain("alpha-code")
   })
+})
+
+// I-22(#2018 B3):系统菜单的标题与条目一律写中文。Electron 角色在 label 缺省时用英文缺省文案(Undo / Hide Others …),
+// 所以判据落在真模板上逐条看 label:去掉品牌名「Code Puppy」与「OpenCode」、文件名「NOTICE」后不许再有拉丁字母。
+// 期望是「没有英文」而不是逐字比对中文表 —— 中文表写错一个字不该红,漏一条(回落英文 / label 缺省)必须红。
+test("I-22 macOS / Windows 系统菜单的标题与每一条都写中文,没有英文缺省文案", () => {
+  for (const platform of ["macos", "windows"] as const) {
+    const { template } = buildFor(platform)
+    const english: string[] = []
+    const check = (item: NativeItem, where: string) => {
+      if (item.type === "separator") return
+      const label = (item.label ?? "").replace(/Code Puppy|OpenCode|NOTICE/g, "")
+      if (!item.label || /[A-Za-z]/.test(label)) english.push(`${where}${item.label ?? `<${item.role} 缺省>`}`)
+    }
+    for (const menu of template) {
+      check(menu, `${platform}:`)
+      for (const item of menu.submenu ?? []) check(item, `${platform}:${menu.label} → `)
+    }
+    expect(template.length).toBeGreaterThan(3)
+    expect(english, "系统菜单里还有英文").toEqual([])
+  }
 })

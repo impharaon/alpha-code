@@ -122,6 +122,8 @@
 .ui-select.is-open { box-shadow: inset 0 0 0 1px var(--a-ring), 0 0 0 3px var(--a-overlay-active); }
 .ui-pop { position: absolute; z-index: var(--a-z-dropdown); min-width: 180px; padding: 4px; border-radius: var(--a-radius-lg); background: var(--a-surface-raised); box-shadow: var(--a-shadow-overlay), inset 0 0 0 1px var(--a-border); color: var(--a-text); font-size: var(--a-text-base); }
 .ui-pop.static { position: relative; z-index: auto; }
+/* 浮层外框自身被聚焦时(打开即聚焦容器)不出焦点环、不吞投影;焦点环只给浮层里的可交互项(#2018 B3)。 */
+.ui-root .ui-pop:focus, .ui-root .ui-pop:focus-visible, .ui-pop.ui-root:focus, .ui-pop.ui-root:focus-visible { outline: none !important; box-shadow: var(--a-shadow-overlay), inset 0 0 0 1px var(--a-border) !important; }
 .ui-option { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: var(--a-radius-sm); cursor: pointer; white-space: nowrap; }
 .ui-option:hover, .ui-option.is-active { background: var(--a-overlay-hover); }
 .ui-option .ck { margin-left: auto; color: var(--a-text); }

@@ -15,3 +15,29 @@
 .ui-engine-reconnect { position: fixed; top: 44px; left: 50%; transform: translateX(-50%); z-index: var(--a-z-dropdown); max-width: min(640px, calc(100vw - 32px)); -webkit-app-region: no-drag; }
 /* 会话面包屑的挂点(单一顶栏 #574):对话页打开着会话时,工作区把「项目 / 标题 / 状态」挂进来。 */
 .ui-app-shell .tb-title-host:not([hidden]) { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* 窄栏头像弹层(#2018 B3,样张 docs/design/2026-12-15-account-popover-classic):身份栏 + 账户现值卡 + 双按钮 + 动作行 + 单行外观切换 + 版本号。只用令牌。 */
+.ui-popover.ui-acct-pop { width: 288px; padding: 6px; }
+.ui-acct-pop .ui-pop-sep { margin: 6px -6px; }
+.ui-acct-head { display: flex; align-items: center; gap: 10px; padding: 8px 8px 10px; }
+.ui-acct-head .avatar { width: 32px; height: 32px; font-size: var(--a-text-sm); }
+.ui-acct-id { flex: 1; min-width: 0; }
+.ui-acct-name { font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); color: var(--a-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.ui-acct-sub { font-size: var(--a-text-xs); color: var(--a-text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ui-acct-card { margin: 0 4px 8px; padding: 10px 12px; border-radius: var(--a-radius-md); background: var(--a-surface); box-shadow: inset 0 0 0 1px var(--a-border); }
+.ui-acct-card .ui-kvlist { column-gap: 12px; row-gap: 8px; font-size: var(--a-text-sm); align-items: center; }
+.ui-acct-card .ui-kvlist dd { justify-self: end; text-align: right; color: var(--a-text); font-weight: var(--a-weight-medium); }
+.ui-acct-quota { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.ui-acct-quota-meta { display: inline-flex; align-items: center; gap: 6px; font-size: var(--a-text-xs); }
+.ui-acct-quota-meta .faint { font-weight: var(--a-weight-normal); }
+.ui-acct-quota .ui-meter { width: 108px; }
+.ui-acct-quota .ui-meter-bar { height: 4px; border-radius: var(--a-radius-full); }
+.ui-acct-cta { display: flex; gap: 8px; margin: 0 4px 8px; }
+.ui-acct-cta > .ui-btn { flex: 1; }
+.ui-acct-pop .ui-acct-row { width: 100%; height: 30px; justify-content: flex-start; gap: 8px; padding: 0 8px; color: var(--a-text); font-size: var(--a-text-base); font-weight: var(--a-weight-normal); }
+.ui-acct-pop .ui-acct-row > .ic { color: var(--a-text-secondary); }
+.ui-acct-pop .ui-acct-row.ui-btn--danger-ghost, .ui-acct-pop .ui-acct-row.ui-btn--danger-ghost > .ic { color: var(--a-error-on-subtle); }
+.ui-acct-pop .ui-acct-row .grow { text-align: left; }
+.ui-acct-row-static { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 2px 8px; color: var(--a-text); }
+.ui-acct-row-static > .lead { color: var(--a-text-secondary); }
+.ui-acct-pop .ui-acct-ver { width: 100%; justify-content: center; color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; font-weight: var(--a-weight-normal); }
+.ui-acct-pop .ui-acct-ver:hover { color: var(--a-text-secondary); }

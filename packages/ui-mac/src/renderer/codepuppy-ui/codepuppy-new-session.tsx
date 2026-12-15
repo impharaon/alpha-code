@@ -16,6 +16,8 @@ import { useSearchParams } from "@solidjs/router"
 import { useTabs } from "../stores/tabs"
 import { type CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { CodePuppyComposer, ComposerTrayShell } from "./codepuppy-composer"
+import { HomeSendPreview } from "./home-send-preview"
+import type { PendingSendPreview } from "./pending-sends"
 import { createDefaultWorkspaceDir } from "./default-workspace"
 import { newSessionDraftStash } from "./new-session-draft-stash"
 import { CodePuppyWorkspaceChip, visibleWorkspaces } from "./workspace-chip"
@@ -74,6 +76,8 @@ export function CodePuppyNewSession(props: {
   const wsReadonly = useWorkspaceWritable(props.serverKey, activeWs)
   const [wsOpen, setWsOpen] = createSignal(false)
   const [attachmentReadPending, setAttachmentReadPending] = createSignal(false)
+  // `#2018`:首发在路上(按下发送 → 晋升进会话页)时刚发出的那条;没晋升成就撤回。
+  const [sending, setSending] = createSignal<PendingSendPreview>()
 
   // deep link `?prompt=` 只预填一次:挂载时取值即从 URL 清除,reload 不重复消费(REQ-086 AC#4)。
   const initialPrompt = untrack(() => {
@@ -133,7 +137,9 @@ export function CodePuppyNewSession(props: {
             />
           </Show>
           <ConfigBrokenBanner />
-          <h1 class="a-home-greet">{t("codepuppy.newSession.heading")}</h1>
+          <Show when={sending()} fallback={<h1 class="a-home-greet">{t("codepuppy.newSession.heading")}</h1>}>
+            {(preview) => <HomeSendPreview preview={preview()} />}
+          </Show>
 
           {/* THE shared composer(与首页/会话页同一组件,REQ-055);draft 提交 = 创建会话后
               经 seam promoteDraft 晋升(tab 交换、持久草稿清理、导航均由 upstream wrapper 承担)。 */}
@@ -169,6 +175,7 @@ export function CodePuppyNewSession(props: {
                   newSessionDraftStash.prune(liveDraftIds())
                 }}
                 onAttachmentReadPending={setAttachmentReadPending}
+                onHomeSending={(preview) => setSending(preview)}
                 workspaceChip={workspaceChip()}
                 onSubmitted={(id) => {
                   // 已经发出去了,没有回访可言:晋升前清掉这条 draft 的暂存。

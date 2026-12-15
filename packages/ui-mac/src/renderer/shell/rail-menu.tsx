@@ -1,14 +1,16 @@
-// 窄栏底部的头像菜单:账户段(登录态、计费方式、会员 / 余额 / 今日用量、「账户与用量」、登录 / 退出)、浅深色快速切换、
-// 检查更新、帮助与反馈;以及「已就绪,重启安装」状态条(#1911 3A,spec 设置能力保留表「账户弹层快捷项与更新」)。
+// 窄栏底部的头像弹层(#2018 B3,样张 docs/design/2026-12-15-account-popover-classic):身份栏(头像、账户名、计费方式、会员徽标)、
+// 账户现值卡(会员 / 7 天额度、余额、今日用量、近 14 天走势)与订阅 / 充值两个按钮,再是「账户与用量」「设置」、单行外观三段切换、
+// 检查更新、帮助与反馈,最底下「退出登录」与可点击复制的版本号;以及「已就绪,重启安装」状态条(#1911 3A)。
 // 更新状态的呈现沿用 updater-state-surface 的唯一映射。账户段与设置「账户与用量」读同一份登录态与同一份账户现值(#1934)。
 import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import type { AccountSummary, AuthState } from "../../preload/types"
 import type { UpdaterState } from "../../shared/updater-types"
 import type { ColorScheme } from "../../shared/theme-contract"
-import { Avatar, Button, DropdownMenu, IconButton, type IconName, type MenuEntry } from "../design-system"
+import { Avatar, Badge, Button, Icon, IconButton, KbdCombo, KeyValueList, Popover, QuotaMeter, SegmentedControl, Sparkline, toast, type IconName, type KeyValue } from "../design-system"
 import { subscribeAuthState } from "../auth-recovery"
 import { accountIdentityKey, accountSummary, markAccountSummaryStale, refreshAccountSummary } from "../account-summary"
 import { accountIdentity } from "../services/account"
+import { formatBuildIdentity, runtimesService, type BuildIdentity } from "../services/runtimes"
 import { FREE_ALLOWANCE_TEXT, accountDisplayName, accountInitial, compactTokens, remainingCredits, resetText, yuan } from "../features/account"
 import { updaterSurfaceFor } from "../sidebar/updater-state-surface"
 import { t } from "../i18n"
@@ -36,56 +38,71 @@ export function windowRailMenuApi(): RailMenuApi {
   }
 }
 
-const SCHEMES: ReadonlyArray<{ value: ColorScheme; label: string; icon: IconName }> = [
-  { value: "light", label: "浅色", icon: "sun" },
-  { value: "dark", label: "深色", icon: "moon" },
-  { value: "system", label: "跟随系统", icon: "monitor" },
+const SCHEMES: ReadonlyArray<{ value: ColorScheme; label: string }> = [
+  { value: "light", label: "浅色" },
+  { value: "dark", label: "深色" },
+  { value: "system", label: "系统" },
 ]
+
+/** 近 14 天走势只取最后 14 个点;少于两个点画不出走势,这一行不出。 */
+const SPARK_DAYS = 14
 
 /** 头像上的字:与设置「账户与用量」同一个(账户名的第一个字;没有名字 —— 含未登录、尚未读到 —— 写「我」)。 */
 export function avatarInitials(auth: AuthState | undefined): string {
   return accountInitial(auth)
 }
 
-/** 账户段第一行与头像的读屏名:尚未读到 / 未登录 / 账户名(邮箱或打码手机号,#2000;都没有写「已登录」,不当未登录)。 */
+/** 身份栏第一行与头像的读屏名:尚未读到 / 未登录 / 账户名(邮箱或打码手机号,#2000;都没有写「已登录」,不当未登录)。 */
 function accountLabel(auth: AuthState | undefined): string {
   if (!auth) return "正在读取账户…"
   if (auth.status !== "logged-in") return "未登录"
   return accountDisplayName(auth) ?? "已登录"
 }
 
-export type AccountMenuActions = {
-  login: () => void
-  logout: () => void
-  /** 设置「账户与用量」。 */
-  openAccount: () => void
-  /** 订阅页(没有会员时)。 */
-  openPlans: () => void
+/** 身份栏第二行:已登录写计费方式;未登录说登录后有什么;尚未读到不写。 */
+function accountSubline(auth: AuthState | undefined): string | undefined {
+  if (!auth) return undefined
+  if (auth.status !== "logged-in") return "登录后同步平台额度与云能力"
+  return auth.mode === "platform" ? "平台计费" : "自带密钥"
 }
 
-/**
- * 头像菜单的账户段(#1934)。尚未读到登录态只写「正在读取账户…」,不出登录 / 退出;未登录只给「登录」;
- * 已登录写邮箱与计费方式,账户现值在时分三类写会员、余额、今日用量,再给「账户与用量」与「退出登录」。
- */
-export function accountMenuEntries(auth: AuthState | undefined, summary: AccountSummary | null, actions: AccountMenuActions, now: number = Date.now()): MenuEntry[] {
-  if (!auth) return [{ kind: "label", label: accountLabel(auth) }]
-  if (auth.status !== "logged-in") return [{ kind: "label", label: accountLabel(auth) }, { label: "登录", icon: "user", onSelect: actions.login }]
+/** 账户现值卡的各行(#1934 三类分开写;I-24 只写 7 天额度,没有会员时说每月有免费额度、不写数额)。 */
+function summaryItems(summary: AccountSummary, now: number): KeyValue[] {
+  const plan = summary.plan
+  const series = summary.usageSeries.slice(-SPARK_DAYS).map((point) => point.tokens)
+  const membership: KeyValue =
+    plan.status === "active"
+      ? {
+          label: "7 天额度",
+          value: (
+            <span class="ui-acct-quota">
+              <span class="ui-acct-quota-meta">
+                <span>{remainingCredits(plan.window7d)}</span>
+                <span class="faint">{resetText(plan.window7d.resetsInMin, now)}</span>
+              </span>
+              <QuotaMeter variant="track" label="7 天额度" used={plan.window7d.usedCredits} total={plan.window7d.limitCredits} />
+            </span>
+          ),
+        }
+      : { label: "会员", value: FREE_ALLOWANCE_TEXT }
   return [
-    { kind: "label", label: accountLabel(auth) },
-    { kind: "label", label: auth.mode === "platform" ? "平台计费" : "自带密钥" },
-    ...(summary ? summaryEntries(summary, actions, now) : []),
-    { label: "账户与用量", icon: "gauge", onSelect: actions.openAccount },
-    { label: "退出登录", icon: "log-out", onSelect: actions.logout },
+    membership,
+    { label: "余额", value: yuan(summary.balanceFen) },
+    { label: "今日用量", value: compactTokens(summary.usage.todayTokens) },
+    ...(series.length > 1
+      ? [{ label: `近 ${series.length} 天`, value: <Sparkline values={series} width={96} height={20} label={`近 ${series.length} 天用量:${series.map(compactTokens).join("、")}`} /> }]
+      : []),
   ]
 }
 
-function summaryEntries(summary: AccountSummary, actions: AccountMenuActions, now: number): MenuEntry[] {
-  const plan = summary.plan
-  const membership: MenuEntry[] =
-    plan.status === "active"
-      ? [{ kind: "label", label: `${plan.name} · 7 天 ${remainingCredits(plan.window7d)} · ${resetText(plan.window7d.resetsInMin, now)}` }]
-      : [{ kind: "label", label: FREE_ALLOWANCE_TEXT }, { label: "查看套餐", icon: "arrow-up-right", onSelect: actions.openPlans }]
-  return [...membership, { kind: "label", label: `余额 ${yuan(summary.balanceFen)}` }, { kind: "label", label: `今日用量 ${compactTokens(summary.usage.todayTokens)}` }]
+/** 弹层里的一行动作(全宽、图标在左;只用设计系统的按钮)。 */
+function ActionRow(props: { icon: IconName; label: string; danger?: boolean; shortcut?: string; onSelect: () => void }) {
+  return (
+    <Button variant={props.danger ? "danger-ghost" : "ghost"} size="sm" icon={props.icon} class="ui-acct-row" onClick={() => props.onSelect()}>
+      <span class="grow">{props.label}</span>
+      <Show when={props.shortcut}>{(combo) => <KbdCombo combo={combo()} />}</Show>
+    </Button>
+  )
 }
 
 export function RailAccountMenu(props: {
@@ -97,50 +114,129 @@ export function RailAccountMenu(props: {
   // 第一次拿到登录态之前是 undefined —— 「尚未读到」不是「未登录」(#1934)。
   const [auth, setAuth] = createSignal<AuthState | undefined>()
   onCleanup(subscribeAuthState(setAuth))
-  const actions: AccountMenuActions = {
-    login: () => props.api.login(),
-    logout: () => props.api.logout(),
-    openAccount: () => openSettingsSection("account"),
-    openPlans: () => {
-      // 付款回来不到 30 秒,回到窗口也一定重取。
+  const [open, setOpen] = createSignal(false)
+  const [identity, setIdentity] = createSignal<BuildIdentity>()
+  const [copied, setCopied] = createSignal(false)
+  const signedIn = () => auth()?.status === "logged-in"
+  const memberPlan = () => {
+    const plan = accountSummary()?.plan
+    return plan?.status === "active" ? plan : undefined
+  }
+  const onOpenChange = (next: boolean) => {
+    setOpen(next)
+    if (!next) return
+    // 打开时取新账户现值(已登录才有可取的);版本号只取一次。
+    if (accountIdentityKey(auth()) !== undefined) refreshAccountSummary()
+    // 取不到(主进程没有这条通道或出错)就不显示版本号这一行。
+    if (!identity()) void Promise.resolve().then(runtimesService.buildIdentity).then(setIdentity, () => undefined)
+  }
+  // 点了就收起弹层再做事;外观切换与复制版本号留在弹层里。
+  const choose = (action: () => void) => () => {
+    setOpen(false)
+    action()
+  }
+  // 付款回来不到 30 秒,回到窗口也一定重取。
+  const billing = (page: () => unknown) =>
+    choose(() => {
       markAccountSummaryStale()
-      void accountIdentity.openPlans()
-    },
-  }
-  // 打开菜单时取新账户现值(已登录才有可取的)。
-  const refreshOnOpen = (open: boolean) => {
-    if (open && accountIdentityKey(auth()) !== undefined) refreshAccountSummary()
-  }
-  // 选中时调的函数只建一次:菜单开着时账户现值回来、条目重算,没变的项才是「同一项」,节点与键盘焦点留在原处。
-  const schemes = SCHEMES.map((scheme) => ({ ...scheme, select: () => props.setColorScheme(scheme.value) }))
-  const openSettings = () => props.onOpenSettings()
-  const checkUpdates = () => props.api.checkUpdates()
-  const openHelp = () => props.api.openLink(FEEDBACK_URL)
-  const entries = (): MenuEntry[] => [
-    ...accountMenuEntries(auth(), accountSummary(), actions),
-    { kind: "separator" },
-    ...schemes.map(
-      (scheme): MenuEntry => ({
-        // 当前选中的方案打勾,其余显示各自图标。
-        label: scheme.label,
-        icon: scheme.value === props.colorScheme() ? "check" : scheme.icon,
-        onSelect: scheme.select,
-      }),
-    ),
-    { kind: "separator" },
-    { label: "设置", icon: "settings", shortcut: "Mod+,", onSelect: openSettings },
-    { label: "检查更新", icon: "refresh", onSelect: checkUpdates },
-    { label: "帮助与反馈", icon: "circle-help", onSelect: openHelp },
-  ]
+      void page()
+    })
+  const openPlans = billing(accountIdentity.openPlans)
+  const openRecharge = billing(accountIdentity.openRecharge)
+  const copyVersion = (value: BuildIdentity) =>
+    void navigator.clipboard.writeText(formatBuildIdentity(value)).then(
+      () => {
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      },
+      () => toast.error("没能复制"),
+    )
   return (
-    <DropdownMenu
+    <Popover
       label="账户与偏好"
       triggerClass="rail-btn"
-      placement="bottom-start"
+      placement="right-end"
+      contentClass="ui-acct-pop"
+      open={open()}
+      onOpenChange={onOpenChange}
       trigger={<Avatar initials={avatarInitials(auth())} label={accountLabel(auth())} />}
-      entries={entries()}
-      onOpenChange={refreshOnOpen}
-    />
+    >
+      <div class="ui-acct-head">
+        <Avatar initials={avatarInitials(auth())} label={accountLabel(auth())} />
+        <div class="ui-acct-id">
+          <div class="ui-acct-name">{accountLabel(auth())}</div>
+          <Show when={accountSubline(auth())}>{(line) => <div class="ui-acct-sub">{line()}</div>}</Show>
+        </div>
+        <Show when={signedIn() && accountSummary()}>
+          <Show when={memberPlan()} fallback={<Badge>未开通会员</Badge>}>
+            {(plan) => <Badge tone="ink">{plan().name}</Badge>}
+          </Show>
+        </Show>
+      </div>
+      <Show when={auth() && !signedIn()}>
+        <div class="ui-acct-cta">
+          <Button variant="primary" size="sm" icon="user" onClick={choose(() => props.api.login())}>
+            登录 / 注册
+          </Button>
+        </div>
+      </Show>
+      <Show when={signedIn() && accountSummary()}>
+        {(summary) => (
+          <>
+            <div class="ui-acct-card">
+              <KeyValueList items={summaryItems(summary(), Date.now())} />
+            </div>
+            <div class="ui-acct-cta">
+              <Show
+                when={memberPlan()}
+                fallback={
+                  <>
+                    <Button variant="primary" size="sm" icon="arrow-up-right" onClick={openPlans}>
+                      查看套餐
+                    </Button>
+                    <Button variant="secondary" size="sm" icon="plus" onClick={openRecharge}>
+                      充值
+                    </Button>
+                  </>
+                }
+              >
+                <Button variant="secondary" size="sm" icon="plus" onClick={openRecharge}>
+                  充值
+                </Button>
+                <Button variant="secondary" size="sm" icon="arrow-up-right" onClick={openPlans}>
+                  管理订阅
+                </Button>
+              </Show>
+            </div>
+          </>
+        )}
+      </Show>
+      <div class="ui-pop-sep" role="separator" />
+      <Show when={signedIn()}>
+        <ActionRow icon="gauge" label="账户与用量" onSelect={choose(() => openSettingsSection("account"))} />
+      </Show>
+      <ActionRow icon="settings" label="设置" shortcut="Mod+," onSelect={choose(() => props.onOpenSettings())} />
+      <div class="ui-acct-row-static">
+        <Icon name="sun" size={14} class="lead" />
+        <span class="grow">外观</span>
+        <SegmentedControl label="外观" size="sm" value={props.colorScheme()} onChange={(scheme) => props.setColorScheme(scheme)} items={SCHEMES} />
+      </div>
+      <ActionRow icon="refresh" label="检查更新" onSelect={choose(() => props.api.checkUpdates())} />
+      <ActionRow icon="circle-help" label="帮助与反馈" onSelect={choose(() => props.api.openLink(FEEDBACK_URL))} />
+      <Show when={signedIn() || identity()}>
+        <div class="ui-pop-sep" role="separator" />
+      </Show>
+      <Show when={signedIn()}>
+        <ActionRow icon="log-out" label="退出登录" danger onSelect={choose(() => props.api.logout())} />
+      </Show>
+      <Show when={identity()}>
+        {(value) => (
+          <Button variant="ghost" size="xs" class="ui-acct-ver" onClick={() => copyVersion(value())}>
+            {copied() ? "已复制" : `版本 ${value().version}`}
+          </Button>
+        )}
+      </Show>
+    </Popover>
   )
 }
 

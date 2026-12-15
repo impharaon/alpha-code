@@ -118,9 +118,56 @@ export const builtinToolTitle = (name: string): string | undefined => {
 }
 const builtinTool = (tool: ToolPolicyInventoryToolV1) =>
   tool.identity.source === "builtin" && Object.hasOwn(BUILTIN_TOOLS, tool.identity.name) ? BUILTIN_TOOLS[tool.identity.name] : undefined
+
+/**
+ * I-26(#2018 B3):引擎与 Code Puppy 自带、还没有词条的工具,按内部名给中文名(词条表归另一条车道,这里直接写中文)。
+ * 只认引擎内建 / 宿主工具与 Code Puppy 自己证明过来源的插件工具(云能力、随包扩展);第三方连接器与插件里同名的工具照原名显示。
+ */
+const INTERNAL_TOOL_TITLES: Readonly<Record<string, string>> = {
+  execute: "代码模式",
+  session_rename: "重命名对话",
+  session_move: "移动对话",
+  worktree_create: "新建工作树",
+  worktree_list: "列出工作树",
+  worktree_remove: "删除工作树",
+  artifact_create: "新建产物",
+  artifact_read: "读取产物",
+  artifact_update: "更新产物",
+  artifact_delete: "删除产物",
+  schedule: "定时任务",
+  schedule_create: "新建定时任务",
+  schedule_list: "列出定时任务",
+  schedule_pause: "暂停定时任务",
+  schedule_resume: "恢复定时任务",
+  schedule_delete: "删除定时任务",
+  experimental_image_generate: "生成图片",
+  codepuppy_reload: "重新载入扩展",
+  codepuppy_document: "读写办公文档",
+  codepuppy_access: "查看云端可用状态",
+  codepuppy_diagnostics: "扩展诊断",
+  codepuppy_hub_search: "搜索定制中心",
+  codepuppy_hub_install: "从定制中心安装",
+  codepuppy_hub_create: "创建扩展",
+  codepuppy_hub_status: "查看扩展状态",
+  cloud_web_search: "云端搜索网页",
+  cloud_web_fetch: "云端读取网页",
+  cloud_vision: "云端识图",
+  cloud_image_generate: "云端生成图片",
+  cloud_video_understand: "云端理解视频",
+  cloud_decide: "云端决策",
+  cloud_account_status: "云端账户状态",
+  cloud_dispatch: "派发云端任务",
+  cloud_status: "云端任务状态",
+  cloud_cancel: "取消云端任务",
+}
+const internalToolTitle = (tool: ToolPolicyInventoryToolV1) => {
+  const { source, name } = tool.identity
+  const ours = source === "builtin" || source === "builtin-v2" || source === "host" || (source === "plugin" && tool.authority.kind !== "not-asserted")
+  return ours && Object.hasOwn(INTERNAL_TOOL_TITLES, name) ? INTERNAL_TOOL_TITLES[name] : undefined
+}
 const toolTitle = (tool: ToolPolicyInventoryToolV1) => {
   const known = builtinTool(tool)
-  return known ? t(known.key) : tool.identity.name
+  return known ? t(known.key) : (internalToolTitle(tool) ?? tool.identity.name)
 }
 
 /** 9 型 reason 逐型文案(exhaustive switch:resolver 加第 10 型,这里当场红)。 */

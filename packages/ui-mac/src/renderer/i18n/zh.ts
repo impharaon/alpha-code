@@ -1469,7 +1469,7 @@ export const dict = {
   // #1557(批准稿 2026-10-30-req236-model-status §二/§五):清单刷新失败的提示跟着使用点走,不再是全局横幅。
   "codepuppy.model.catalogUnavailable": "平台模型清单暂时取不到",
   "codepuppy.model.catalogGroupUnavailable": "暂时取不到",
-  "codepuppy.model.catalogStale": "模型清单更新失败，正在使用 {{time}} 同步的版本",
+  "codepuppy.model.catalogStale": "当前使用 {{time}} 同步的清单",
   "codepuppy.model.catalogReasonNetwork": "网络连接失败",
   "codepuppy.model.catalogReasonServer": "服务器出错",
   "codepuppy.model.catalogReasonUpdate": "需要更新 Code Puppy",
@@ -1855,7 +1855,7 @@ export const dict = {
   "codepuppy.timeline.loadOlderFailed": "更早的消息加载失败",
   // `#1588` AC5(批准稿 #user-meta):自动化任务的档名(其余四档复用输入框的档名)。
   "codepuppy.timeline.modeAutomation": "自动化任务",
-  "codepuppy.timeline.jumpLatest": "回到最新",
+  "codepuppy.timeline.jumpLatest": "回到底部",
   "codepuppy.timeline.truncated": "内容过长，已截断展示",
   "codepuppy.timeline.toolPending": "等待运行",
   "codepuppy.timeline.toolRunning": "运行中",

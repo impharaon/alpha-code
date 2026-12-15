@@ -7,7 +7,7 @@ import { createServer, type ViteDevServer } from "vite"
 
 // DESIGN-v033-shell-layout-a11y §4.10(#1940):定制中心「本机文件」行的目录小字。挂的是 test-visual/pages.tsx 的 hub-native
 // 场景(生产页面外框 + 生产 CSS + 生产 Tooltip);截断与横滚只有真浏览器量得出来。
-const HARNESS = [resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/pages.tsx"), resolve(import.meta.dir, "./extension-hub.tsx")]
+const HARNESS = [resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/pages.tsx"), resolve(import.meta.dir, "./extension-hub.tsx"), resolve(import.meta.dir, "./extension-hub.css")]
 let browser: Browser
 let server: ViteDevServer
 let base: string
@@ -75,6 +75,44 @@ for (const width of [1280, 900]) {
       expect(long.map((row) => [row.tagTruncated, row.tagEllipsis])).toEqual([[true, "ellipsis"], [true, "ellipsis"]])
       const short = layout.rows.find((row) => row.entry === "notify-on-finish")!
       expect({ tagTruncated: short.tagTruncated, nameTruncated: short.nameWidth < short.nameNatural - 0.5 }).toEqual({ tagTruncated: false, nameTruncated: false })
+    } finally {
+      await page.close()
+    }
+  })
+}
+
+// #2018 B3:定制中心详情头(技能、助手、连接器、扩展包都是 EntityDetailHeader)—— 说明独占第一行,元信息在它下面另起一行,
+// 右侧开关不挤压它们。反向验证:删掉 extension-hub.css 里 `.codepuppy-ext-detail .ui-entity .sub` 那一条 ⇒ 说明与元信息回到同一行,转红。
+for (const width of [1280, 900]) {
+  test(`#2018 定制中心详情头(视口 ${width}):说明在第一行,元信息在说明下面另起一行,都在开关左边`, async () => {
+    const page = await browser.newPage({ viewport: { width, height: 800 }, locale: "zh-CN" })
+    try {
+      await page.goto(`${base}pages.html?scene=hub-entity-header`, { waitUntil: "networkidle" })
+      await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+      await page.locator("[data-entity-summary]").waitFor()
+      await page.evaluate(() => document.fonts.ready)
+      const read = await page.evaluate(() => {
+        const box = (el: Element | null) => {
+          const r = el!.getBoundingClientRect()
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width }
+        }
+        const header = document.querySelector(".codepuppy-ext-detail .ui-entity")!
+        const sum = header.querySelector(".sum")!
+        return {
+          sub: box(header.querySelector(".sub")),
+          sum: box(sum),
+          sumNatural: (sum as HTMLElement).scrollWidth,
+          meta: box(header.querySelector(".meta")),
+          items: [...header.querySelectorAll(".meta > span")].map((span) => box(span)),
+          acts: box(header.querySelector(".acts")),
+        }
+      })
+      expect(read.meta.top, "元信息没在说明下面另起一行").toBeGreaterThanOrEqual(read.sum.bottom - 0.5)
+      expect(Math.abs(read.meta.left - read.sum.left), "元信息没和说明左对齐").toBeLessThanOrEqual(1)
+      expect(read.sum.right, "说明伸进了右侧开关").toBeLessThanOrEqual(read.acts.left)
+      expect(read.meta.right, "元信息伸进了右侧开关").toBeLessThanOrEqual(read.acts.left)
+      // 元信息每一项都留在这一列里(放不下时整项折到下一行,不伸出去)。
+      for (const item of read.items) expect(item.right, "元信息有一项伸出了这一列").toBeLessThanOrEqual(read.sub.right + 0.5)
     } finally {
       await page.close()
     }

@@ -8,7 +8,8 @@ import net from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { bundleCuaMcpServer, writeCuaToolsSchema } from "../../scripts/build-cua-mcp"
-import type { RawCuaTool } from "../shared/computer-use-service"
+import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../shared/computer-use-service"
 
 const raw = JSON.parse(readFileSync(path.join(import.meta.dir, "fixtures", "cua-mcp", "describe-darwin.json"), "utf8")).tools as RawCuaTool[]
 const cleanup: Array<() => Promise<void> | void> = []
@@ -67,6 +68,8 @@ describe("bridge server", () => {
     expect(listed.flatMap((tool) => propertyKeys(tool.inputSchema)).filter((key) => key.endsWith("_out_file"))).toEqual([])
     expect(client.getServerCapabilities()?.tools).toBeDefined()
     expect(JSON.stringify(client.getServerCapabilities())).not.toContain("skills")
+    // #2018: the handshake carries the Code Mode entries the engine renders into <mcp_instructions>.
+    expect(client.getInstructions()).toBe(COMPUTER_USE_SERVER_INSTRUCTIONS)
     expect(host.connections()).toBe(0)
   })
 
@@ -113,9 +116,108 @@ describe("bridge server", () => {
     expect((await client.callTool({ name: "hotkey", arguments: {} })).content).toEqual(answers.hotkey!.content)
   })
 
-  test("without the launch grant the server still lists tools, and a call says it is not connected", async () => {
+  // #2018: not connected (no launch grant, or the host does not answer) stops the model and sends the user to the
+  // Customization Center; it never invites probing app bundles or processes with the shell.
+  test("without the launch grant, or with a host that does not answer, a call returns the stop note", async () => {
+    const unreachable = { isError: true, content: [{ type: "text", text: COMPUTER_USE_UNREACHABLE_NOTE }], structuredContent: { code: "host_unreachable" } }
     const { client } = await connect(undefined)
     expect((await client.listTools()).tools.length).toBeGreaterThan(0)
-    expect(await client.callTool({ name: "list_windows", arguments: {} })).toMatchObject({ isError: true })
+    expect(await client.callTool({ name: "list_windows", arguments: {} })).toMatchObject(unreachable)
+    const deadDir = mkdtempSync(path.join("/tmp", "cua-dead-"))
+    cleanup.push(() => rmSync(deadDir, { recursive: true, force: true }))
+    const dead = await connect({ endpoint: `unix://${path.join(deadDir, "h.sock")}` })
+    expect(await dead.client.callTool({ name: "list_windows", arguments: {} })).toMatchObject(unreachable)
+    expect(COMPUTER_USE_UNREACHABLE_NOTE).toContain("定制中心查看「桌面操控」")
+    expect(COMPUTER_USE_UNREACHABLE_NOTE).toMatch(/不要用 shell 查看 \.app 应用包、系统进程/)
+  })
+})
+
+// #2018 R1: every signature example in the handshake instructions must be callable as written — each key (nested too) is one the
+// declared inputSchema has (they are all `additionalProperties: false`), and each required key is shown. A run_steps step's `args`
+// are "as in a direct call" of the step's `tool`, so they are checked against that tool's schema.
+type Shape = { kind: "object"; keys: Map<string, Shape> } | { kind: "array"; item: Shape } | { kind: "leaf"; literal?: string }
+type JsonSchema = { properties?: Record<string, JsonSchema>; items?: JsonSchema; required?: string[] }
+
+/** The instructions' signature notation: `{ a, b?, c | d, e: { f }, g: [{ h }], tool: "click" }`. */
+function parseShape(text: string): Shape {
+  let at = 0
+  const space = () => { while (/\s/.test(text[at] ?? "")) at++ }
+  const fail = (what: string): never => { throw new Error(`signature: ${what} at ${at} in ${text}`) }
+  const value = (): Shape => {
+    space()
+    if (text[at] === "{") {
+      at++
+      const keys = new Map<string, Shape>()
+      for (;;) {
+        space()
+        if (text[at] === "}") { at++; return { kind: "object", keys } }
+        const names: string[] = []
+        for (;;) {
+          space()
+          const name = /^\w+/.exec(text.slice(at))?.[0] ?? fail("key expected")
+          names.push(name)
+          at += name.length
+          if (text[at] === "?") at++
+          space()
+          if (text[at] !== "|") break
+          at++
+        }
+        let shape: Shape = { kind: "leaf" }
+        if (text[at] === ":") { at++; shape = value() }
+        for (const name of names) keys.set(name, shape)
+        space()
+        if (text[at] === ",") at++
+      }
+    }
+    if (text[at] === "[") {
+      at++
+      const item = value()
+      space()
+      if (text[at] !== "]") fail("] expected")
+      at++
+      return { kind: "array", item }
+    }
+    const literal = /^"([^"]*)"/.exec(text.slice(at)) ?? fail("value expected")
+    at += literal[0].length
+    return { kind: "leaf", literal: literal[1] }
+  }
+  const shape = value()
+  space()
+  if (at !== text.length) fail("trailing text")
+  return shape
+}
+
+function undeclared(shape: Shape, schema: JsonSchema, tools: Map<string, JsonSchema>, where: string): string[] {
+  if (shape.kind === "array") return schema.items ? undeclared(shape.item, schema.items, tools, `${where}[]`) : [`${where}: not an array`]
+  if (shape.kind !== "object") return []
+  const step = shape.keys.get("tool")
+  const missing = (schema.required ?? []).filter((key) => !shape.keys.has(key)).map((key) => `${where}.${key} (required, not shown)`)
+  return [...missing, ...[...shape.keys].flatMap(([key, child]) => {
+    const declared = schema.properties?.[key]
+    if (!declared) return [`${where}.${key}`]
+    if (key === "args" && step?.kind === "leaf" && step.literal) {
+      const tool = tools.get(step.literal)
+      return tool ? undeclared(child, tool, tools, `${where}.args(${step.literal})`) : [`${where}.tool: unknown ${step.literal}`]
+    }
+    return undeclared(child, declared, tools, `${where}.${key}`)
+  })]
+}
+
+describe("handshake instructions", () => {
+  const declared = JSON.parse(readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")).formats[COMPUTER_USE_DECLARATION_ID].tools as { name: string; inputSchema: JsonSchema }[]
+  const tools = new Map(declared.map((tool) => [tool.name, tool.inputSchema]))
+  const check = (name: string, signature: string) => undeclared(parseShape(signature), tools.get(name)!, tools, name)
+
+  test("first prove the judge: the old verify_state shape, by-name keys in a direct click's args and a missing required key are named", () => {
+    expect(check("verify_state", "{ pid, window_id, expect: [{ role?, name?, text? }] }")).toEqual(["verify_state.expect[].role", "verify_state.expect[].name", "verify_state.expect[].text"])
+    expect(check("run_steps", '{ steps: [{ tool: "click", args: { role, name } }] }')).toEqual(["run_steps.steps[].args(click).role", "run_steps.steps[].args(click).name"])
+    expect(check("get_window_state", "{ window_id }")).toEqual(["get_window_state.pid (required, not shown)"])
+  })
+
+  test("each core entry's signature uses only keys its tools.json inputSchema declares, and shows every required key", () => {
+    const signatures = [...COMPUTER_USE_SERVER_INSTRUCTIONS.matchAll(/tools\["codepuppy-computer-use"\]\.(\w+)\((\{.*?\})\):/g)].map((match) => [match[1]!, match[2]!] as const)
+    expect(signatures.map(([name]) => name)).toEqual(["list_windows", "launch_app", "get_window_state", "run_steps", "verify_state", "check_permissions"])
+    for (const [name, signature] of signatures) expect({ name, undeclared: check(name, signature) }).toEqual({ name, undeclared: [] })
+    expect(Buffer.byteLength(COMPUTER_USE_SERVER_INSTRUCTIONS)).toBeLessThanOrEqual(1024)
   })
 })

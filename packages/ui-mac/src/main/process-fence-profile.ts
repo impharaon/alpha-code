@@ -41,7 +41,7 @@
 // **不**签发),以及主进程代引擎写之前的最终目标判定(server.ts 的 engineWrites,DESIGN-engine-config-fence D19,只会多拒)。
 
 import { createHash } from "node:crypto"
-import { statSync } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
 import { FENCE_TEMP_ROOTS } from "../../../util/src/codepuppy-fence-temp-roots"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
@@ -766,7 +766,7 @@ export type WorkspaceUnionInput = {
    */
   configFenceRoots: () => readonly string[]
   /**
-   * `#1390`:路径归一(生产 = `fs.realpathSync.native`)。**必须是 native**:Electron 内嵌 node(实测 v24.15.0,
+   * `#1390`:路径归一(生产 = `fenceRealpath`,它内部用 `fs.realpathSync.native`;D21)。**必须是 native**:Electron 内嵌 node(实测 v24.15.0,
    * electron 42.3.3)与 node 22 的 JS 实现 `fs.realpathSync` 只解软链、**不归一大小写**,`LIBRARY/application support`
    * 原样返回;`.native` 走 libc realpath(3),在 APFS 上给出盘上的真实大小写。bun 的两种都归一,所以只在 bun 里测
    * 测不出这个差别 —— 生产接线不许换成 JS 版。抛出(ENOENT 等)⇒ 不合格,不退回词法路径放行。
@@ -880,6 +880,16 @@ export function canonicalWorkspacePath(input: Pick<WorkspaceDirectoryInput, "rea
   } catch {
     return directory // The other spelling does not exist: nothing to collapse.
   }
+}
+
+/**
+ * D21: the one spelling of every path rendered into the profile or compared with its rule text — `canonicalWorkspacePath`
+ * over `realpath` (seatbelt matches only the plain spelling of a firmlinked path; Electron's realpath keeps the Data-volume
+ * one). Idempotent; realpath errors propagate; a stat error keeps the realpath result. Callers that already resolved the
+ * path pass `(x) => x` and only the spelling changes.
+ */
+export function fenceRealpath(path: string, realpath: (path: string) => string = realpathSync.native): string {
+  return canonicalWorkspacePath({ realpath }, path)
 }
 
 /**

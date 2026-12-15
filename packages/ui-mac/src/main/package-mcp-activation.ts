@@ -15,7 +15,7 @@ import { collectMcpFileRefPaths } from "./codepuppy-mcp-secrets"
 import { pluginEnvironment } from "./plugin-package-data"
 import { Schema } from "effect"
 import { ToolIdentity } from "@opencode/schema/tool-identity"
-import { readFileSync, existsSync, realpathSync, statSync } from "node:fs"
+import { readFileSync, existsSync, statSync } from "node:fs"
 import { resolveConnectorLeaf, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { readPackageAllowSet } from "../../../ext/src/gen-skill-paths"
 import { managedMcpAllowedHere } from "../../../ext/src/package-scope"
@@ -34,6 +34,7 @@ import { credentialLayout, credentialFileIdentities, readCredentialTable, readRe
 import { officialRuntimeParent } from "./official-connector-recipes"
 import { officialAvailabilityPublished, settleOfficialConnectorCredential } from "./official-connector-resources"
 import { credentialReferenceGuard, planCredentialStores } from "./process-fence-plan"
+import { fenceRealpath } from "./process-fence-profile"
 
 export type PackageMcpActivationV1 = { directory: string; name: string; status: string; detail?: string }
 
@@ -375,7 +376,7 @@ export function connectorCredentials(deps: Pick<ManagedMcpConvergenceDeps, "root
     runtimeParent = undefined // no official runtime storage point here (design §4.5: the entry is simply not given)
   }
   const stores = credentialLayout({ userDataPath: deps.userDataPath(), ...(runtimeParent ? { officialRuntimeParent: runtimeParent } : {}) })
-  const realpath = (p: string) => realpathSync.native(p)
+  const realpath = (p: string) => fenceRealpath(p)
   const identities = new Set<string>()
   credentialFileIdentities(stores, identities, deps.log)
   const table: CodePuppyCredentials = readCredentialTable(stores.tables, deps.log, identities)

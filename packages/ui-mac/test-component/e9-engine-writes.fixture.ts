@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { EngineWrites } from "../src/main/document-chromium"
 import { fenceAllowsWriteAt } from "../src/main/process-fence-plan"
-import { processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile } from "../src/main/process-fence-profile"
+import { fenceRealpath, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile } from "../src/main/process-fence-profile"
 
 export function e9EngineWrites(project: string): {
   writes: EngineWrites
@@ -30,5 +30,5 @@ export function e9EngineWrites(project: string): {
     }),
   )
   const covers = (path: string, kind: "directory" | "file") => processFenceRulesCover(rules, path, kind)
-  return { writes: (path, kind) => fenceAllowsWriteAt(covers, path, kind, realpathSync.native), covers, protectedDir, aux }
+  return { writes: (path, kind) => fenceAllowsWriteAt(covers, path, kind, (p) => fenceRealpath(p)), covers, protectedDir, aux }
 }

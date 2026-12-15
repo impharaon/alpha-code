@@ -512,7 +512,7 @@ export type PlanProcessFenceDeps = {
   codepuppyGlobalRoot: () => string
   /** `#1390`:应用状态根 `<appData>/codepuppy-state`(冻结环境快照的 casBaseRoot);来自 store 的候选与它相关即排除。 */
   appStateRoot: () => string
-  /** `#1390`:路径归一,生产必须是 `fs.realpathSync.native`(理由见 process-fence-profile.ts WorkspaceUnionInput.realpath)。 */
+  /** `#1390`:路径归一,生产必须是 `fenceRealpath`(它内部用 `.native`;理由见 process-fence-profile.ts WorkspaceUnionInput.realpath;D21)。 */
   realpath: (p: string) => string
   /** `~/code-puppy`,已 ensure(ensureUserWorkspaceDir 返回 null 时给 codepuppyUserWorkspaceDir 让并集判它不存在)。 */
   defaultWorkspace: () => string
@@ -547,6 +547,11 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
   ]) {
     deps.mkdirp(dir)
   }
+  // D21 (§4.3 render spelling): the W3–W5 / W8 rows render the one spelling the rest of the profile uses; taken after the pre-create
+  // so every path exists. Only the render gets them — `plan.roots` keeps the original values for the downstream that finds directories by them.
+  const renderRoots = { ...roots, home: deps.realpath(roots.home), dataHome: deps.realpath(roots.dataHome), cacheHome: deps.realpath(roots.cacheHome) }
+  const renderUserData = deps.realpath(input.userDataPath)
+  const renderState = deps.realpath(stateHome)
   const appStateRoot = deps.appStateRoot()
   const fenceSet = planConfigFence(
     { userDataPath: input.userDataPath, appStateRoot, codepuppyGlobalRoot, engineConfigDirectory: input.engineConfigDirectory, standaloneConfigDirectory: input.standaloneConfigDirectory, roots, ...(input.envFile ? { envFile: input.envFile } : {}) },
@@ -596,7 +601,7 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
   const userInstallation = realPathWithin(join(home, "Library", "Application Support", "LibreOffice", "4"), deps.realpath)
   const unixListen = [{ kind: "libreoffice-single-instance" as const, uid: process.getuid!(), userInstallations: [userInstallation] }]
   const trimmed = trimUntilCompiles(
-    { workspaces: union.selected, newPaths, homebrewFence: input.homebrewFence, userWritableLocations: input.userWritableLocations, packageManagerCaches: input.packageManagerCaches, codepuppyGlobalRoot, userDataPath: input.userDataPath, roots, stateHome, egressProxyPort: input.egressProxyPort, configFence: fenceSet.configFence, credentialStores: credentialRules, unixListen },
+    { workspaces: union.selected, newPaths, homebrewFence: input.homebrewFence, userWritableLocations: input.userWritableLocations, packageManagerCaches: input.packageManagerCaches, codepuppyGlobalRoot, userDataPath: renderUserData, roots: renderRoots, stateHome: renderState, egressProxyPort: input.egressProxyPort, configFence: fenceSet.configFence, credentialStores: credentialRules, unixListen },
     deps.compile,
   )
   const addonPath = resolveFenceAddonPath(input.addon)

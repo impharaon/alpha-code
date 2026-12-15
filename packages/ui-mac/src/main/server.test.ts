@@ -1636,6 +1636,53 @@ test("external write scope resolves the real directory on disk and marks folders
   }
 })
 
+// DESIGN-engine-config-fence D21 (I-87; §10 known-bad ③ ④): Electron's realpath keeps the Data-volume spelling of a firmlinked
+// path (FI/k87 realpath.out) and seatbelt matches only the plain one (FI/k87 probe.out). A target in either spelling gets the
+// same scope answer, and a container location in the fence-writable area counts as writable in either spelling. Bun collapses
+// spellings itself, so realpathSync.native answers as Electron does here (test-component/electron-realpath.ts).
+test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume gets the same scope answer as its plain spelling (D21)", async () => {
+  const { fenceRealpath, renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { containerFenceWritable } = await import("./server")
+  const { statSync } = await import("node:fs")
+  const { DATA_VOLUME, withElectronRealpath } = await import("../../test-component/electron-realpath")
+  const base = join(import.meta.dir, "../../node_modules/.cache")
+  mkdirSync(base, { recursive: true })
+  const root = realpathSync.native(mkdtempSync(join(base, "write-scope-spelling-")))
+  const [home, state, project, outside, vault] = ["home", "state", "project", "outside", "vault"].map((name) => join(root, name)) as [string, string, string, string, string]
+  for (const directory of [home, state, project, outside, vault]) mkdirSync(directory, { recursive: true })
+  writeFileSync(join(project, "protected"), "keep")
+  // A container location is a socket that exists (its identity is what collapses the spelling); a regular file stands in for it.
+  for (const directory of [project, outside]) writeFileSync(join(directory, "docker.sock"), "")
+  const profile = renderProcessFenceProfile({ roots: { home, configHome: join(home, ".config"), dataHome: join(home, ".local/share"), cacheHome: join(home, ".cache") }, workspaces: [project], userWritableLocations: [], userDataPath: join(root, "data"), stateHome: join(root, "state-home"), codepuppyGlobalRoot: join(root, "global"), egressProxyPort: 4443, configFence: [{ kind: "literal", path: join(project, "protected") }], homebrewFence: [], credentialStores: [{ kind: "subpath", path: vault }] })
+  const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: (path: string) => fenceRealpath(path), isDirectory: (path: string) => statSync(path).isDirectory() }
+  creditDanglingSweepForSpawn()
+  const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile, eligibility }), fork: fakeFork })
+  try {
+    await result.health.wait
+    const plain = [join(project, "file"), join(project, "protected"), join(vault, "key"), join(outside, "file")]
+    const spelled = plain.map((path) => `${DATA_VOLUME}${path}`)
+    const { first, second, containers } = await withElectronRealpath(async () => ({
+      first: await result.listener.readWriteScope({ access: "write", targets: plain.map((absolute) => ({ absolute, directory: parse(absolute).dir })) }),
+      second: await result.listener.readWriteScope({ access: "write", targets: spelled.map((absolute) => ({ absolute, directory: parse(absolute).dir })) }),
+      containers: [join(project, "docker.sock"), join(outside, "docker.sock")].flatMap((path) => [path, `${DATA_VOLUME}${path}`]).map((path) => containerFenceWritable(path)),
+    }))
+    const answers = (reply: typeof first) => (reply as { targets: { outcome: string; realDirectory: string; kind: string }[] }).targets.map(({ outcome, realDirectory, kind }) => ({ outcome, realDirectory, kind }))
+    expect(answers(first)).toEqual([
+      { outcome: "writable", realDirectory: project, kind: "directory" },
+      { outcome: "protected", realDirectory: project, kind: "directory" },
+      { outcome: "protected", realDirectory: vault, kind: "directory" },
+      { outcome: "needs-approval", realDirectory: outside, kind: "directory" },
+    ])
+    // ④ `:1269`: a container location inside the workspace is fence-writable in both spellings; outside it in neither.
+    expect(containers).toEqual([true, true, false, false])
+    // ③ `:1203` / `:1206`: the Data-volume spelling gets the plain spelling's answer, in the plain spelling.
+    expect(answers(second)).toEqual(answers(first))
+  } finally {
+    await result.listener.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // Profile revisions become writable only after the replacement file worker's readiness acknowledgement.
 test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equivalent names and grants no scope until the worker acknowledges", async () => {
   const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")

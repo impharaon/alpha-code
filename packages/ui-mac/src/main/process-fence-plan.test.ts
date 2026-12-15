@@ -419,7 +419,8 @@ test.skipIf(process.platform !== "darwin")("writable location truth stays fenced
   withLocationDisk((disk) => {
     const project = join(disk.root, "project")
     const userData = join(disk.root, "userData")
-    mkdirSync(project)
+    // userData exists before any plan in production (Electron's userData; the spawn realpaths it), and the render takes its real path (D21).
+    for (const directory of [project, userData]) mkdirSync(directory)
     const bound = planWritableLocations({ candidates: [{ sourcePath: join(disk.home, ".bun", "bin"), kind: "directory" }], truthPath: disk.truthPath, eligibility: disk.eligibility })
     expect(bound.locations).toHaveLength(1)
     const before = readFileSync(disk.truthPath, "utf8")
@@ -467,7 +468,7 @@ test.skipIf(process.platform !== "darwin")("carried new paths in HOME are render
   withLocationDisk((disk) => {
     const { home, root } = disk
     const project = join(root, "project"), outside = join(root, "outside"), userData = join(root, "userData")
-    for (const directory of [project, outside, join(home, "made-dir"), join(home, "sub")]) mkdirSync(directory)
+    for (const directory of [project, outside, userData, join(home, "made-dir"), join(home, "sub")]) mkdirSync(directory)
     writeFileSync(join(home, "made.txt"), "x")
     // Approved as `note.txt` / NFC `café.txt`, created as `NOTE.TXT` / NFD (code review R1 #2).
     writeFileSync(join(home, "NOTE.TXT"), "x"); writeFileSync(join(home, "cafe\u0301.txt"), "x")

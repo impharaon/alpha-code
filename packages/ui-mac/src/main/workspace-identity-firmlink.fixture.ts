@@ -18,6 +18,8 @@ let issues = 0
 const runtime = await tracker.probeWrite({ server: "sidecar", directory: alternate }, {
   fenced: true, grantWrite: async () => { issues++; return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "denied" }), generationWrites: () => false,
 } as unknown as Parameters<typeof tracker.probeWrite>[1])
+// userData exists before any plan in production; the render takes its real path (D21).
+mkdirSync(join(root, "install"), { recursive: true })
 const planned = await planProcessFence({ engineStorage: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home, userDataPath: join(root, "install") }), standaloneConfigDirectory: join(home, ".config", "opencode"), userDataPath: join(root, "install"), sidecarEnv: {}, egressProxyPort: 59999, addon: { packaged: true, resourcesPath: root, moduleDir: root, exists: () => true }, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config", "opencode"), homebrewFence: [], credentialStores: credentialLayout({ userDataPath: join(root, "install") }).fence }, {
   homeDir: () => home, appStateRoot: () => state, codepuppyGlobalRoot: () => join(state, "env/dev"), defaultWorkspace: () => A,
   readWorkspaces: () => [alternate], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), mkdirp: (path) => void mkdirSync(path, { recursive: true }), compile: () => ({ ok: true }), log: () => {},

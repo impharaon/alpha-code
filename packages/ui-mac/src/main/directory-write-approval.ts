@@ -1,11 +1,11 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs"
+import { mkdirSync, statSync } from "node:fs"
 import { dirname } from "node:path"
 import { randomUUID } from "node:crypto"
 import type { PermissionRequest } from "../shared/engine-types"
 import { canonicalJson, requestFingerprint } from "../shared/permission-fingerprint"
 import { directoryAccessMetadata, type DirectoryAccessDescriptionInput, type DirectoryAccessDescription, type DirectoryAccessTarget, type DirectoryWriteApproval, type DirectoryWriteApprovalResult, type WriteApprovalKind } from "../shared/directory-write-approval"
 import { plannedWritableTarget, plannedWriteCovered, planWriteApproval } from "./process-fence-plan"
-import { LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { fenceRealpath, LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
 import type { SidecarListener } from "./server"
 
@@ -19,7 +19,7 @@ export function createDirectoryWriteApproval(deps: {
   const snapshots = new Map<string, Snapshot>()
   const decisions = new Map<string, { identity: string; generation: SidecarListener | null; pending: Promise<DirectoryWriteApprovalResult> }>()
   const describe = (target: string) => {
-    const planned = plannedWritableTarget(target, realpathSync.native)
+    const planned = plannedWritableTarget(target, (p) => fenceRealpath(p))
     let ancestor = planned.target
     while (planned.missing.has(ancestor)) ancestor = dirname(ancestor)
     const stat = statSync(ancestor, { bigint: true })
@@ -52,7 +52,7 @@ export function createDirectoryWriteApproval(deps: {
       for (const [id, snapshot] of snapshots) if (snapshot.renderer === renderer && snapshot.input.requestID === input.requestID) snapshots.delete(id)
       const resolved = input.targets.map((target) => {
         const { kind, shown } = judge(target)
-        const file = plannedWritableTarget(target.absolute, realpathSync.native)
+        const file = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p))
         return { target: { ...target, realDirectory: shown.planned.target, realTarget: file.target, dev: shown.anchor.dev, ino: shown.anchor.ino }, anchor: shown.anchor, kind }
       })
       const description = { snapshotID: randomUUID(), targets: resolved.map((item) => item.target) }

@@ -8,7 +8,14 @@ import { createServer, type ViteDevServer } from "vite"
 // #shell-chat 窄轨与 #topbar-activity 顶栏在真浏览器里的样子:挂 test-visual/pages.tsx 的 shell-rail 场景 —— 生产
 // 设计系统 AppShell + 外壳模式表(SHELL_MODULES)+ 头像菜单 + 顶栏「问题 N」,生产 CSS。设置在窄轨底部、紧挨头像上方;
 // 「自动化」右上角是红色个数;「问题 N」是警示色徽标。v0.3.4:设置排在第四个(顶部),问题是灰色幽灵按钮。
-const HARNESS = [resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/pages.tsx")]
+// 场景与被量的源码写成字面路径:改它们时 affected-tests 会选中本文件。
+const HARNESS = [
+  resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"),
+  resolve(import.meta.dir, "../../../test-visual/pages.tsx"),
+  resolve(import.meta.dir, "./rail-menu.tsx"),
+  resolve(import.meta.dir, "./shell.css"),
+  resolve(import.meta.dir, "../design-system/components.css"),
+]
 let browser: Browser
 let server: ViteDevServer
 let base: string

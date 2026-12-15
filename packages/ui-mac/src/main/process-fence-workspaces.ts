@@ -41,7 +41,7 @@ import { dirname, isAbsolute, resolve } from "node:path"
 import type { AppEnvironment } from "./codepuppy-environment"
 import { checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
-import { planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
+import { fenceWritesAnyComponent, plannedWriteCovered, planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
 import type { SidecarListener } from "./server"
 import type { WorkspaceWritableChanged, WorkspaceWriteProbeFact, WorkspaceWriteProbeRequest, WorkspaceWriteProbeResult } from "./workspace-write-probe"
 
@@ -403,13 +403,16 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
     const probe = async (): Promise<WorkspaceWriteProbeFact> => answerProbe ? await sidecar.probeWrite(target.directory) : { outcome: "unknown" }
     // Does it need a grant? Decided from main's own knowledge, never from the fenced probe (R9). Inside a root this
     // generation already writes (its rendered profile, or a grant of this generation), or one an earlier generation
-    // of this run could write (a survivor keeps that sandbox, R3) ⇒ never issue: fenced code may be able to rename
-    // that path's components, so a probe there proves nothing about what an issue would resolve. If the W1 cap
-    // dropped such a carried directory, this answers grant-failed; there is no further mechanism for that case.
-    // The probe only reports writability. Not writable ⇒ no token exists; stillSelf only names the reason (a rebound
-    // path keeps its precise sentence), otherwise grant-failed.
-    if (sidecar.generationWrites(directory) || carriedFromOtherGenerations(directory, sidecar)) {
-      if (!answerProbe) return { outcome: "unknown", grant: "granted" }
+    // of this run could write (a survivor keeps that sandbox, R3) ⇒ never issue. Not inside, but this generation can
+    // create, rename or replace the folder or one of its ancestors as a node (a row that covers one level only, W21;
+    // DESIGN-engine-config-fence D20) ⇒ never issue either: a token is issued by path, and fenced code would decide
+    // where it resolves. A probe there proves nothing about what an issue would resolve. If the W1 cap dropped such a
+    // carried directory, this answers grant-failed; there is no further mechanism for that case. The probe only reports
+    // writability. Not writable ⇒ no token exists; stillSelf only names the reason (a rebound path keeps its precise
+    // sentence), otherwise grant-failed.
+    const writes = sidecar.generationWrites(directory) || carriedFromOtherGenerations(directory, sidecar)
+    if (writes || fenceWritesAnyComponent(sidecar.generationWrites, directory)) {
+      if (writes && !answerProbe) return { outcome: "unknown", grant: "granted" }
       const fact = await probe()
       if (fact.outcome === "writable") {
         if (failed.get(sidecar)?.delete(directory)) input.onWritableChanged({ server: target.server, directory })
@@ -420,9 +423,8 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
       noteFailed(sidecar, directory)
       return { ...fact, grant: "failed", reason: "grant-failed" }
     }
-    // Outside every such root, none of its ancestors can be created, removed or renamed by fenced code (an ancestor
-    // whose parent were writable would put the directory itself inside that root), so stillSelf followed by the issue
-    // cannot be raced. server.ts's post-issue realpath comparison stays as an assertion only.
+    // Not inside any such root, and no path component can be rewritten as a node by this generation (checked above), so
+    // stillSelf followed by the issue cannot be raced. server.ts's post-issue realpath comparison stays as an assertion only.
     const valid = stillSelf(directory)
     if (!valid.eligible) return { ...await probe(), grant: "ineligible", reason: ineligibleReason(valid.reason) }
     carry(directory, sidecar) // an attempt may already have produced a consumed token in this generation
@@ -469,7 +471,10 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
       // The same issue rule as settle: what this generation writes, or another generation of this run could, is never issued.
       // Only this generation's own coverage is granted; a path only history covers (its profile does not carry it, e.g.
       // trimmed by the byte wall) cannot be written here — grant-failed (design v7 §5; code review R1 #3).
-      if (sidecar.generationWrites(target.path)) return { grant: "granted" }
+      // Not there yet: covered means the node can be made and written inside (D20). Any component this generation can rewrite
+      // as a node ⇒ not issued, as in settle.
+      if (plannedWriteCovered(sidecar.generationWrites, { target: target.path, missing: new Set([target.path]) }, "directory")) return { grant: "granted" }
+      if (fenceWritesAnyComponent(sidecar.generationWrites, target.path)) return { grant: "failed", reason: "grant-failed" }
       if (carriedFromOtherGenerations(target.path, sidecar)) return { grant: "failed", reason: "grant-failed" }
       carry(target.path, sidecar, "new-path") // an attempt may already have produced a consumed token in this generation
       const result = await sidecar.grantWrite(target.path, "new-path")

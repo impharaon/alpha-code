@@ -122,9 +122,9 @@ export function planPackageManagerCaches(input: PackageManagerLocationInput & { 
     if (cache?.manager === "cargo") {
       const rule = { ...cache.rule, value: target }
       try {
-        if (reservedUnresolved || reserved.some((path) => processFenceRulesCover({ allow: [rule], deny: [] }, path)) ||
+        if (reservedUnresolved || reserved.some((path) => processFenceRulesCover({ allow: [rule], deny: [] }, path, "reach")) ||
           cargoInstalls.filter((entry) => entry.kind === "subpath").some((entry) =>
-            [entry.value, plannedWritableTarget(entry.value, input.eligibility.realpath).target].some((value) => processFenceRulesCover({ allow: [{ ...entry, value }], deny: [] }, target))))
+            [entry.value, plannedWritableTarget(entry.value, input.eligibility.realpath).target].some((value) => processFenceRulesCover({ allow: [{ ...entry, value }], deny: [] }, target, "reach"))))
           excluded.add(candidate.sourcePath)
       } catch { excluded.add(candidate.sourcePath) }
       continue
@@ -224,6 +224,37 @@ export function plannedWritableTarget(source: string, realpath: WorkspaceDirecto
       return { target, missing: parent.missing }
     }
     throw new Error("writable location target is an unresolved symlink")
+  }
+}
+
+type FenceCovers = (path: string, kind: "directory" | "file") => boolean
+
+/** A location that does not exist yet (plannedWritableTarget's answer): every node to create must be writable as a node, the target as `kind`. */
+export function plannedWriteCovered(covers: FenceCovers, planned: { target: string; missing: ReadonlySet<string> }, kind: "directory" | "file"): boolean {
+  return [...planned.missing].every((node) => covers(node, "file")) && covers(planned.target, kind)
+}
+
+/**
+ * Whether the fenced engine could write at `path` — the check main runs before writing on the engine's behalf (DESIGN-engine-config-fence
+ * D19). Resolved through the deepest existing parent's realpath. "directory": the folder at `path`, created where missing, and writes
+ * inside it. "file": the node named `path`; its last segment is not followed (a rename lands on that name, never on a link's target).
+ * A resolution that throws (a broken link, any other errno) ⇒ false.
+ */
+export function fenceAllowsWriteAt(covers: FenceCovers, path: string, kind: "directory" | "file", realpath: (path: string) => string): boolean {
+  try {
+    if (kind === "directory") return plannedWriteCovered(covers, plannedWritableTarget(path, realpath), "directory")
+    const parent = plannedWritableTarget(dirname(path), realpath)
+    return plannedWriteCovered(covers, { target: join(parent.target, basename(path)), missing: parent.missing }, "file")
+  } catch {
+    return false
+  }
+}
+
+/** Signing safety (D20): whether this generation's fence can create, rename or replace `path` or any of its ancestors — the node, not its contents. */
+export function fenceWritesAnyComponent(covers: (path: string, kind: "file") => boolean, path: string): boolean {
+  for (let node = resolve(path); ; node = dirname(node)) {
+    if (covers(node, "file")) return true
+    if (dirname(node) === node) return false
   }
 }
 

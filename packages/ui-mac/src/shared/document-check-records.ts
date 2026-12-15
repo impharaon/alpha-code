@@ -16,19 +16,25 @@ export const documentLocationKey = (location: DocumentCaller["location"]) =>
   JSON.stringify([location.directory, location.workspaceID ?? null])
 export async function writeDocumentRecord(path: string, value: unknown) {
   const temporary = path + "." + randomUUID() + ".tmp"
-  await writeFile(temporary, JSON.stringify(value))
+  await writeFile(temporary, JSON.stringify(value), { flag: "wx" })
   await rename(temporary, path)
+}
+/** One level, never through a link (#1804 D19): a name left as a link is EEXIST, and its realpath is not itself. */
+async function ownedDirectory(parent: string, name: string) {
+  const path = join(parent, name)
+  await mkdir(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error
+  })
+  if ((await realpath(path)) !== path) throw Error("document record escaped its workspace")
+  return path
 }
 export function documentRecordId(id: string) {
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw Error("invalid document record identity")
   return id
 }
 export async function documentCheckRoot(caller: DocumentCaller, id: string) {
-  const directory = await realpath(caller.location.directory)
-  const root = join(directory, DOCUMENT_WORK_DIR, documentRecordId(id))
-  await mkdir(root, { recursive: true })
-  if ((await realpath(root)) !== root) throw Error("document record escaped its workspace")
-  return root
+  const name = documentRecordId(id)
+  return ownedDirectory(await ownedDirectory(await realpath(caller.location.directory), DOCUMENT_WORK_DIR), name)
 }
 export type DocumentCheckIdentity = {
   caller: DocumentCaller

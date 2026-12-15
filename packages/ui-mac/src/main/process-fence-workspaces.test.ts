@@ -19,7 +19,7 @@ import {
   writeWorkspaceTruth,
 } from "./process-fence-workspaces"
 import { environmentMutableRoot } from "./codepuppy-environment"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./process-fence-profile"
+import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, processFenceWriteRules, renderProcessFenceProfile, resolvePackageManagerLocations } from "./process-fence-profile"
 import { createDeepLinkQueue } from "./deep-link-queue"
 import { relativeImportClosure } from "./process-fence-write-sites"
 import { createTabsState, TABS_STORAGE } from "../renderer/stores/tabs"
@@ -583,4 +583,106 @@ test("disabled task directories lose grant eligibility while user-opened directo
     expect(await tracker.grantWrite(opened, sidecar)).toEqual({ grant: "granted" })
     expect(tracker.carriedWorkspaces()).toContain(task.directory)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+
+// DESIGN-engine-config-fence D20 (R3 M1): a folder right under a row that covers one level only (W21, pnpm's `^<pnpm>/[^/]+$`)
+// can be created, renamed or replaced as a node by this generation, so a token issued by path could be made to resolve
+// anywhere — it is never signed and answers grant-failed. A folder whose node a CF ancestor literal freezes (XDG_CONFIG_HOME
+// inside it) is signed and survives server.ts's post-compile check. Real rendered profile; generationWrites as server.ts wires it.
+describe("signing under a one-level writable row (D20)", () => {
+  const home = "/Users/alpha"
+  const pnpm = `${home}/Library/pnpm`
+  const project = join(pnpm, "proj")
+  const store = join(pnpm, "store")
+  const config = join(store, "opencode")
+  const userData = `${home}/Library/Application Support/ai.codepuppy.desktop`
+  const roots = { home, dataHome: `${home}/.local/share`, cacheHome: `${home}/.cache`, configHome: store }
+  const pnpmRows = resolvePackageManagerLocations({ platform: "darwin", home, userDataPath: userData, configHome: store, appData: `${home}/Library/Application Support`, localAppData: `${home}/Library/Caches`, goInstallBin: null, xdgCacheHome: null, bunInstall: null })
+    .writable.filter((entry) => entry.manager === "pnpm" && entry.purpose === "global-install").map((entry) => entry.rule)
+  const rulesFor = (workspaces: string[], newPaths: string[] = []) => processFenceWriteRules(renderProcessFenceProfile({
+    workspaces, newPaths, codepuppyGlobalRoot: `${STATE_ROOT}/env/dev`, userDataPath: userData, stateHome: userData, roots, egressProxyPort: 4443,
+    configFence: [{ kind: "subpath", path: config }], homebrewFence: [], credentialStores: [], userWritableLocations: pnpmRows,
+  }))
+  const generation = (issued: [string, string | undefined][]) => {
+    const rules = rulesFor([])
+    return {
+      fenced: true,
+      generationWrites: (path: string, kind: "directory" | "file" | "reach" = "directory") => processFenceRulesCover(rules, path, kind),
+      grantWrite: async (path: string, kind?: string) => { issued.push([path, kind]); return { outcome: "granted" as const } },
+      probeWrite: async () => ({ outcome: "unknown" as const }),
+    }
+  }
+
+  test("<pnpm>/proj ⇒ grant-failed and nothing is issued; <pnpm>/store ⇒ issued and covered by the revised profile", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-d20-")))
+    try {
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, eligibility: { ...eligibilityFixture.eligibility, configFenceRoots: () => [config] }, truthPath: join(root, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {} })
+      const issued: [string, string | undefined][] = []
+      const sidecar = generation(issued) as unknown as Parameters<typeof tracker.grantWrite>[1]
+      const writes = (sidecar as unknown as ReturnType<typeof generation>).generationWrites
+      for (const directory of [project, store]) expect(tracker.userOpened.register({ server: "sidecar", directory }).eligible, directory).toBe(true)
+      // Premises: the W21 row lets this generation replace <pnpm>/proj as a node but not write inside it; the CF ancestor literal
+      // freezes <pnpm>/store as a node, and nothing covers inside it.
+      expect([writes(project, "file"), writes(project, "directory"), writes(store, "file"), writes(store, "directory")]).toEqual([true, false, false, false])
+      expect(await tracker.grantWrite({ server: "sidecar", directory: project }, sidecar)).toEqual({ grant: "failed", reason: "grant-failed" })
+      expect(await tracker.probeWrite({ server: "sidecar", directory: project }, sidecar)).toEqual({ outcome: "unknown", grant: "failed", reason: "grant-failed" })
+      expect(issued).toEqual([])
+      expect(await tracker.grantWrite({ server: "sidecar", directory: store }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[store, undefined]])
+      // server.ts's post-compile check: the profile revised with the grant covers inside the folder; the CF location inside stays refused.
+      const revised = rulesFor([store])
+      expect(processFenceRulesCover(revised, store, "directory")).toBe(true)
+      expect(processFenceRulesCover(revised, config, "directory")).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // PNPM_HOME itself (R4). The W21 row makes every name one level under it writable, so a one-level probe would call its
+  // contents writable and answer granted without signing; "directory" asks two levels deep, so it is signed as before E9.
+  test("~/Library/pnpm itself ⇒ not covered inside, no component rewritable ⇒ issued", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-d20-")))
+    try {
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, eligibility: { ...eligibilityFixture.eligibility, configFenceRoots: () => [config] }, truthPath: join(root, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {} })
+      const issued: [string, string | undefined][] = []
+      const sidecar = generation(issued) as unknown as Parameters<typeof tracker.grantWrite>[1]
+      const writes = (sidecar as unknown as ReturnType<typeof generation>).generationWrites
+      expect(tracker.userOpened.register({ server: "sidecar", directory: pnpm }).eligible).toBe(true)
+      expect([writes(pnpm, "file"), writes(join(pnpm, "x"), "file"), writes(pnpm, "directory")]).toEqual([false, true, false])
+      expect(await tracker.grantWrite({ server: "sidecar", directory: pnpm }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[pnpm, undefined]])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // A path that does not exist yet (real disk: a new path is judged against what is on disk). Nothing of this generation covers
+  // it or any of its components ⇒ issued as a new path; the profile revised with it lets the engine create the node and write
+  // inside it (server.ts's post-compile check for a new path).
+  test("a new path in HOME under the same profile ⇒ issued; the revised profile makes the node and writes inside it", async () => {
+    // Not under the temp directory: /private/var/folders is always writable (W12), so a path there would be covered already.
+    const parent = resolve(import.meta.dir, "../../../../node_modules/.cache/project-writable")
+    mkdirSync(parent, { recursive: true })
+    const root = realpathSync(mkdtempSync(join(parent, "fence-d20-new-")))
+    try {
+      const realHome = join(root, "home"), state = join(root, "state")
+      for (const directory of [realHome, state]) mkdirSync(directory)
+      const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {}, eligibility: {
+        homeDir: realHome, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory(),
+      } })
+      const issued: [string, string | undefined][] = []
+      const rules = rulesFor([])
+      const sidecar = { fenced: true, generationWrites: (path: string, kind: "directory" | "file" | "reach" = "directory") => processFenceRulesCover(rules, path, kind), grantWrite: async (path: string, kind?: string) => { issued.push([path, kind]); return { outcome: "granted" as const } } } as unknown as Parameters<typeof tracker.grantNewPath>[1]
+      const fresh = join(realHome, "new-folder")
+      expect([processFenceRulesCover(rules, fresh, "file"), processFenceRulesCover(rules, fresh, "directory")]).toEqual([false, false])
+      expect(await tracker.grantNewPath({ server: "sidecar", path: fresh }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[fresh, "new-path"]])
+      const revised = rulesFor([], [fresh])
+      expect([processFenceRulesCover(revised, fresh, "file"), processFenceRulesCover(revised, fresh, "directory")]).toEqual([true, true])
+      expect(readdirSync(realHome)).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

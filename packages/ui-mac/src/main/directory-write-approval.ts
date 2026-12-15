@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto"
 import type { PermissionRequest } from "../shared/engine-types"
 import { canonicalJson, requestFingerprint } from "../shared/permission-fingerprint"
 import { directoryAccessMetadata, type DirectoryAccessDescriptionInput, type DirectoryAccessDescription, type DirectoryAccessTarget, type DirectoryWriteApproval, type DirectoryWriteApprovalResult, type WriteApprovalKind } from "../shared/directory-write-approval"
-import { plannedWritableTarget, planWriteApproval } from "./process-fence-plan"
+import { plannedWritableTarget, plannedWriteCovered, planWriteApproval } from "./process-fence-plan"
 import { LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
 import type { SidecarListener } from "./server"
@@ -95,7 +95,7 @@ export function createDirectoryWriteApproval(deps: {
         const refused = (reason: string | undefined): DirectoryWriteApprovalResult => ({ outcome: "failed", reason: reason === "home-or-app-state" || reason === "protected-config" ? reason : "grant-failed" })
         for (const item of prepared) {
           const location = item.shown.planned.target
-          if (generation.generationWrites(location)) continue
+          if (plannedWriteCovered(generation.generationWrites, item.shown.planned, "directory")) continue
           const ended = await stale()
           if (ended) return ended
           if (item.kind === "new-path") {

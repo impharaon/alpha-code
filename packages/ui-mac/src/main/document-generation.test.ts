@@ -63,7 +63,7 @@ test("one generation answers the ext host, shows its preparation as one launch r
       return { result: { ok: true, path: join(root, "fixture.dmg"), via: "cache" } }
     },
     extract: async ({ destination }) => { const file = join(destination, "LibreOffice/Contents/MacOS/soffice"); mkdirSync(join(file, ".."), { recursive: true }); writeFileSync(file, "extracted candidate") },
-    writable: (directory) => directory === workspace,
+    writes: (path) => path === workspace || path.startsWith(`${workspace}/`),
     launches,
     chromium: async () => { throw Error("not an HTML case") },
   })
@@ -129,7 +129,7 @@ test("an unpack failure gives the row's assistant entry the real diagnostic of t
     node: async () => process.execPath,
     ensureFile: async (_id, _signal, progress) => { progress(1, 1); return { result: { ok: true, path: join(root, "fixture.dmg"), via: "cache" } } },
     extract: async () => { throw Error("hdiutil: attach failed - image not recognized") },
-    writable: (directory) => directory === workspace,
+    writes: (path) => path === workspace || path.startsWith(`${workspace}/`),
     launches,
     chromium: async () => { throw Error("not an HTML case") },
   })
@@ -179,7 +179,7 @@ test("the document environment names a missing or turned-off Office documents pl
     diagnosticsRoot: join(root, "connector-runtime"),
     node: async () => process.execPath,
     ensureFile: async () => ({ result: { ok: false, error: "network" }, failure: { kind: "connect", detail: "not reached" } }),
-    writable: (directory) => directory === workspace,
+    writes: (path) => path === workspace || path.startsWith(`${workspace}/`),
     launches,
     chromium: async () => { throw Error("not an HTML case") },
   })

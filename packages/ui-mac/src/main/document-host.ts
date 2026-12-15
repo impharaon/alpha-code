@@ -1,4 +1,5 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { mkdir, realpath, rename, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
 import {
   DOCUMENT_WORK_DIR,
@@ -15,7 +16,7 @@ import type { createDocumentRuntime } from "./document-runtime"
 import { createDocumentChecks } from "./document-checks"
 import { readDocumentCheck } from "../shared/document-check-records"
 import { resolveDocumentArtifact } from "../shared/workspace-file"
-import type { documentChromium } from "./document-chromium"
+import type { documentChromium, EngineWrites } from "./document-chromium"
 
 /**
  * Every user message of the caller's session, oldest first, through the projected message route (design §4.2 r6 R2-1): the
@@ -86,6 +87,8 @@ export function createDocumentHost(input: {
   authorize: (caller: DocumentCaller) => Promise<void> | void
   resources: () => Promise<Omit<DocumentEnvironment, "renderState" | "workRoot" | "pythonEnvironment">>
   chromium: typeof documentChromium
+  /** Where the main process may write on the engine's behalf (server's engineWrites, D19). */
+  writes: EngineWrites
   runtime: ReturnType<typeof createDocumentRuntime>
   documentRuntimeRoot: string
   /** This generation's engine connection, for the session message route. */
@@ -105,9 +108,15 @@ export function createDocumentHost(input: {
       await input.authorize(caller)
       const directory = await realpath(caller.location.directory)
       const workRoot = join(directory, DOCUMENT_WORK_DIR)
+      if (!input.writes(workRoot, "directory")) throw Error("document work root is a protected location")
       await mkdir(workRoot, { recursive: true })
       if ((await realpath(workRoot)) !== workRoot) throw Error("document work root is not owned by this workspace")
-      await writeFile(join(workRoot, ".gitignore"), "*\n")
+      // A new file renamed over the name: a symlink left at .gitignore is replaced, never followed (D19).
+      const ignore = join(workRoot, ".gitignore")
+      if (!input.writes(ignore, "file")) throw Error("document work root is a protected location")
+      const temporary = join(workRoot, `.gitignore.${randomUUID()}`)
+      await writeFile(temporary, "*\n", { flag: "wx" })
+      await rename(temporary, ignore)
       callers.add(key(caller))
       const renderState = input.runtime.query(caller.location)
       return {
@@ -141,7 +150,7 @@ export function createDocumentHost(input: {
       const controller = new AbortController()
       running.set(request, controller)
       try {
-        return await input.chromium(request, controller.signal)
+        return await input.chromium({ ...request, writes: input.writes }, controller.signal)
       } finally {
         running.delete(request)
       }

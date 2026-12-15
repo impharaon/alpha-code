@@ -24,6 +24,9 @@ export function createDocumentChecks(input: {
   root: string
   runtime: Pick<ReturnType<typeof createDocumentRuntime>, "subscribe" | "pythonEnvironment" | "query">
 }) {
+  // Never through a link (#1804 D19): the runtime root is checked before `checks` is made in it.
+  mkdirSync(input.root, { recursive: true })
+  if (realpathSync(input.root) !== input.root) throw Error("document check storage escaped its runtime")
   const root = join(input.root, "checks")
   mkdirSync(root, { recursive: true })
   if (realpathSync(root) !== root) throw Error("document check storage escaped its runtime")

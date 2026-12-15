@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, spyOn } from "bun:test"
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type {
@@ -17,6 +17,7 @@ import { createDocumentRuntime } from "./document-runtime"
 import { createDocumentChecks } from "./document-checks"
 import { SessionMessage } from "../../../schema/src/session-message"
 import { createDocumentHost } from "./document-host"
+import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
 import { createDocumentMainBridge } from "./document-host-bridge"
 import { createDocumentHostBridge } from "../../../ext/src/document-host-bridge"
 import { createHubBridge, type HubPort } from "../../../ext/src/hub-bridge"
@@ -87,7 +88,7 @@ describe("document host", () => {
         resources: async () => f.resources,
         runtime: f.runtime,
         chromium: async () => { throw Error("not an HTML case") },
-        documentRuntimeRoot: join(f.root, "runtime"),
+        writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
         engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }),
       })
       const templatePath = join(f.root, "docs/company.pptx")
@@ -119,7 +120,7 @@ describe("document host", () => {
     const f = fixture()
     const route = sessionMessagesRoute({ first: { data: [{ id: "msg_2229b30ea001RSZ3sHRfP9uM2M", time: { created: 1795876925699 }, text, type: "user" }], cursor: { previous: null, next: null } } })
     try {
-      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
+      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, writes: () => true, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
       const templatePath = join(f.root, name)
       expect(await value.host.userFiles({ caller: f.caller, templatePath })).toEqual(named ? [{ via: "message-path", messageID: "msg_2229b30ea001RSZ3sHRfP9uM2M", path: templatePath }] : [])
     } finally {
@@ -133,7 +134,7 @@ describe("document host", () => {
     const f = fixture()
     const route = sessionMessagesRoute({ first: { data: "not a list", cursor: { previous: null, next: null } } as never }, status)
     try {
-      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
+      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, writes: () => true, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
       await expect(value.host.userFiles({ caller: f.caller })).rejects.toThrow(reason)
     } finally {
       route.stop()
@@ -150,7 +151,7 @@ describe("document host", () => {
       chromium: async () => {
         throw Error("should not create a carrier")
       },
-      documentRuntimeRoot: join(f.root, "runtime"),
+      writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
     })
     await expect(
       value.host.environment({ ...f.caller, location: { directory: join(f.root, "unauthorized") } }),
@@ -168,6 +169,72 @@ describe("document host", () => {
         sourceSha256: "a".repeat(64),
       }),
     ).rejects.toThrow("caller")
+  })
+  // #1804 D19: a .gitignore left as a symlink to a protected file is replaced by a new file, never followed into its target.
+  test("environment replaces a .gitignore symlink to a protected file and leaves the protected file unchanged (real E9 profile)", async () => {
+    const f = fixture()
+    const e = e9EngineWrites(f.root)
+    roots.push(e.aux)
+    mkdirSync(e.protectedDir)
+    const protectedFile = join(e.protectedDir, "opencode.json")
+    writeFileSync(protectedFile, '{"plugin":["keep"]}')
+    mkdirSync(join(f.root, ".document-output"))
+    symlinkSync(protectedFile, join(f.root, ".document-output", ".gitignore"))
+    const value = createDocumentHost({
+      authorize: () => {},
+      resources: async () => f.resources,
+      runtime: f.runtime,
+      chromium: async () => {
+        throw Error("should not create a carrier")
+      },
+      writes: e.writes, documentRuntimeRoot: join(f.root, "runtime"),
+    })
+    const environment = await value.host.environment(f.caller)
+    expect(readFileSync(protectedFile, "utf8")).toBe('{"plugin":["keep"]}')
+    expect(lstatSync(join(environment.workRoot, ".gitignore")).isSymbolicLink()).toBe(false)
+    expect(readFileSync(join(environment.workRoot, ".gitignore"), "utf8")).toBe("*\n")
+  })
+  // #1804 R4 (D19): check records are created one level at a time; a link left at .document-output or <id> is refused, never followed.
+  test("check records refuse a .document-output or check directory left as a link outside the workspace and create nothing there", async () => {
+    const f = fixture()
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "document-records-outside-")))
+    roots.push(outside)
+    const value = createDocumentHost({
+      authorize: () => {},
+      resources: async () => f.resources,
+      runtime: f.runtime,
+      chromium: async () => {
+        throw Error("should not create a carrier")
+      },
+      writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
+    })
+    const { workRoot } = await value.host.environment(f.caller)
+    const render = (checkId: string) =>
+      value.host.chromiumRender({ caller: f.caller, checkId, revision: 0, request: { kind: "html", path: join(f.root, "page.html") }, sourceSha256: "a".repeat(64) })
+    symlinkSync(outside, join(workRoot, "linked"))
+    await expect(render("linked")).rejects.toThrow("document record escaped its workspace")
+    rmSync(workRoot, { recursive: true })
+    symlinkSync(outside, workRoot)
+    await expect(render("fresh")).rejects.toThrow("document record escaped its workspace")
+    expect(readdirSync(outside)).toEqual([])
+  })
+  test("check storage refuses a runtime root left as a link and creates nothing at its target", () => {
+    const f = fixture()
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "document-checks-outside-")))
+    roots.push(outside)
+    symlinkSync(outside, join(f.root, "runtime"))
+    expect(() =>
+      createDocumentHost({
+        authorize: () => {},
+        resources: async () => f.resources,
+        runtime: f.runtime,
+        chromium: async () => {
+          throw Error("should not create a carrier")
+        },
+        writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
+      }),
+    ).toThrow("document check storage escaped its runtime")
+    expect(readdirSync(outside)).toEqual([])
   })
   test("existing ID bridge validates generation, dispatches environment and cancels only the active Chromium request", async () => {
     const f = fixture()
@@ -266,7 +333,7 @@ async function pendingFixture() {
     subscribeRuntimeVerify: () => async () => {},
     subscribe(listener: (state: DocumentRuntimeState, sequence: number) => void) { listeners.add(listener); listener(state, 1); return () => { listeners.delete(listener) } },
   }
-  const options = { authorize: () => {}, resources: async () => f.resources, runtime: runtime as never, chromium: async (): Promise<RenderResult> => { throw Error("not an HTML case") }, documentRuntimeRoot: join(f.root, "runtime") }
+  const options = { authorize: () => {}, resources: async () => f.resources, runtime: runtime as never, chromium: async (): Promise<RenderResult> => { throw Error("not an HTML case") }, writes: () => true, documentRuntimeRoot: join(f.root, "runtime") }
   const main = createDocumentHost(options)
   const source = join(import.meta.dir, "fixtures/document-assets/templates/chinese-report.docx")
   const target = join(f.root, "report.docx")

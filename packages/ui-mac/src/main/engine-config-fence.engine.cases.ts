@@ -284,7 +284,7 @@ async function machine(arm: Arm) {
     expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, sandbox.root), sandbox.root).toBe(true)
     if (arm !== "control")
       for (const file of [explicitConfigPath(userData), jsonc, path.join(configDir, "opencode.json"), policyFilePath(defaultPolicyBaseDir(path.join(roots.dataHome, "opencode")), { account: "a", workspace: "w" })])
-        expect(processFenceRulesCover(rules, file), file).toBe(false)
+        expect(processFenceRulesCover(rules, file, "file"), file).toBe(false)
     fs.writeFileSync(path.join(run, "profile.sb"), profile)
     // SPEC-stored-credentials-fence: C1 refuses this process its own credential stores once fenced — main (outside the fence) answers the pulls
     credentials = await serveCredentialsFromOutside()

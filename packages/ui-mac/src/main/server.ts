@@ -94,7 +94,7 @@ import type { CodePuppySidecarOutbound } from "./codepuppy-sidecar-messages"
 import { consumeDanglingSweepCredit } from "./dangling-sweep-latch"
 // REQ-159 `#1321`:进程围栏计划 —— fork 之前渲染 + 试编译可写集、解析原生模块路径,经 StartCommand 交给
 // sidecar 在 import 引擎之前 apply。计划做不出来 = 拒绝 fork(fail-closed,原因可读),不静默无围栏。
-import { planCredentialStores, plannedWritableTarget, planPackageManagerCaches, planUserWritableLocations, planProtectedLocations, planProcessFence, planWriteApproval, type ProcessFencePlan, type WriteApprovalKind } from "./process-fence-plan"
+import { fenceAllowsWriteAt, planCredentialStores, plannedWritableTarget, plannedWriteCovered, planPackageManagerCaches, planUserWritableLocations, planProtectedLocations, planProcessFence, planWriteApproval, type ProcessFencePlan, type WriteApprovalKind } from "./process-fence-plan"
 import { configureCommandSourceFence } from "./plugin-command-source"
 import { trialCompileProfile } from "./process-fence-compile"
 import type { ProcessFenceStartInput } from "./process-fence-apply"
@@ -130,6 +130,7 @@ import { DOCUMENT_RUNTIME_LAUNCH_SERVER } from "../../../util/src/codepuppy-docu
 import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connector-egress-attribution"
 
 import { openDocumentGeneration } from "./document-generation"
+import type { EngineWrites } from "./document-chromium"
 import { documentBootstrap } from "./document-resources"
 import type { SidecarControlPort, StartCommand } from "./sidecar-protocol"
 import { phaseTimelineFields, type SidecarReadyMessage } from "./sidecar-ready-message"
@@ -193,11 +194,12 @@ export type SidecarListener = {
    */
   grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<WorkspaceWriteGrantResult>
   /**
-   * Whether this generation's sandbox already writes `directory` (or an ancestor) by main's own knowledge: the
-   * rules of the last profile main rendered and the sidecar acknowledged. String
-   * containment only — never the fenced probe, never the candidate's filesystem state. True ⇒ never issue.
+   * Whether this generation's sandbox already writes at `path`, by main's own knowledge: the rules of the last profile main
+   * rendered and the sidecar acknowledged (processFenceRulesCover), never the fenced probe. `kind` is the question asked
+   * (DESIGN-engine-config-fence D20): "directory" (default) — writes inside the folder land; "file" — the node itself;
+   * "reach" — whether the fence could touch it at all (distrust only). Rules unreadable ⇒ true (never issue).
    */
-  generationWrites: (directory: string) => boolean
+  generationWrites: (path: string, kind?: "directory" | "file" | "reach") => boolean
 }
 
 export const SIDECAR_SERVICE_NAME = "opencode server"
@@ -1132,7 +1134,11 @@ export async function spawnLocalServer(
   }
   // A scope is active only after the new file worker is ready and the sidecar acknowledged its profile.
   const inFlight = (path: string) => [...granting].find(([pending]) => fenceNameKey(pending) === fenceNameKey(path))?.[1]
-  const generationWrites: SidecarListener["generationWrites"] = (directory) => !writeRules || processFenceRulesCover(writeRules, directory)
+  const generationWrites: SidecarListener["generationWrites"] = (path, kind = "directory") => !writeRules || processFenceRulesCover(writeRules, path, kind)
+  // D19: main writes on the engine's behalf (document generation) only where the fenced engine itself could, judged at the final
+  // target. No fence ⇒ nothing is fenced; a fence whose rules this generation cannot read ⇒ nothing (same answer as readWriteScope).
+  const engineWrites: EngineWrites = (path, kind) =>
+    !fence || (!!writeRules && fenceAllowsWriteAt((p, k) => processFenceRulesCover(writeRules!, p, k), path, kind, realpathSync.native))
   const grantWrite: SidecarListener["grantWrite"] = (directory, kind = "directory") => {
     if (exited || !child.pid) return Promise.resolve({ outcome: "failed", detail: "engine not running" })
     if (!fence) return Promise.resolve({ outcome: "failed", detail: "engine has no fence" })
@@ -1164,7 +1170,10 @@ export async function spawnLocalServer(
         const granted = new Map([...grantedDirectories, [directory, kind]])
         const next = fence.revise(granted)
         const rules = processFenceWriteRules(next.profile)
-        if ([...granted.keys()].some((directory) => !processFenceRulesCover(rules, directory))) return { outcome: "failed", detail: "approved directory did not survive profile compilation" }
+        // D20: a directory is covered inside; a new path is not there yet, so it must be writable as a node and inside once made.
+        const covers = (path: string, kind: "directory" | "file") => processFenceRulesCover(rules, path, kind)
+        if ([...granted].some(([path, kind]) => !(kind === "new-path" ? plannedWriteCovered(covers, { target: path, missing: new Set([path]) }, "directory") : covers(path, "directory"))))
+          return { outcome: "failed", detail: "approved directory did not survive profile compilation" }
         if (!unchanged()) return { outcome: "failed", detail: "workspace path changed" }
         const result = await fenceRevisions.request({ type: "fence-revision", revision: ++fenceRevision, profile: next.profile, granted: [...granted.keys()] })
         if (result.type === "fence-revision-ack" && !exited) {
@@ -1257,7 +1266,7 @@ export async function spawnLocalServer(
   )
   // DESIGN-connector-local-reach §4.4: app endpoints are read with this generation's fence writability; containers belong to main.
   // Without a fence no process is fenced, so nothing is fence-writable; with one, its write rules decide (unreadable ⇒ all).
-  containerWrites = fence ? generationWrites : () => false
+  containerWrites = fence ? (path) => generationWrites(path, "reach") : () => false
   bundleWrites = fence ? (bundle) => !writeRules || processFenceRulesReachBundle(writeRules, bundle) : () => false
   containerAddon = fence?.addonPath ?? containerAddon
   const listening = (() => {
@@ -1303,7 +1312,7 @@ export async function spawnLocalServer(
         diagnosticsRoot: launcher?.environment.runtimeRoot ?? layoutPaths(options.userDataPath).connectorRuntime,
         node: () => (launcher ? launcher.resolveAssets().then((assets) => assets.node) : Promise.reject(new Error("this build has no bundled connector launchers"))),
         ensureFile: (id, signal, progress) => spawned.files.ensureFile(id, signal, progress),
-        writable: (directory) => generationWrites(directory),
+        writes: engineWrites,
         // The same engine serverReady hands out (EngineConnection); the document host is composed per generation here.
         engine: async () => ({ url: `http://${hostname}:${port}`, username: "opencode", password }),
         launches,

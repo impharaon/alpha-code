@@ -10,6 +10,8 @@ import { useNavigate } from "@solidjs/router"
 import { type CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { hrefFor } from "../../shared/route-manifest"
 import { CodePuppyComposer } from "./codepuppy-composer"
+import { HomeSendPreview } from "./home-send-preview"
+import type { PendingSendPreview } from "./pending-sends"
 import { HomeRightPanel } from "./home-right-panel"
 import { noteHomeComposerUnmountDraft } from "./home-draft-discard-notice"
 import { launchDraftPending } from "./launch-draft-handoff"
@@ -60,6 +62,8 @@ export function CodePuppyHome(props: {
     windowWorkspace.chooseHome(directory && serverKey ? { serverKey, directory } : undefined)
   }
   const [wsOpen, setWsOpen] = createSignal(false)
+  // `#2018`:首发在路上(按下发送 → 跳进会话页)时刚发出的那条;没跳成就撤回。
+  const [sending, setSending] = createSignal<PendingSendPreview>()
 
   // REQ-071/ADR-025(2026-07-28 修订):未显式选择 ⇒ **默认对话目录 `~/Alpha` 权威**。原先是
   // 「第一个项目优先、默认目录兜底」,即新对话的落点由一个用户从未选过的历史值决定 —— owner
@@ -127,7 +131,9 @@ export function CodePuppyHome(props: {
             />
           </Show>
           <ConfigBrokenBanner />
-          <h1 class="a-home-greet">{t("codepuppy.newSession.heading")}</h1>
+          <Show when={sending()} fallback={<h1 class="a-home-greet">{t("codepuppy.newSession.heading")}</h1>}>
+            {(preview) => <HomeSendPreview preview={preview()} />}
+          </Show>
 
           {/* ── THE shared composer(与会话页同一组件,REQ-055)──────────────
               #1056:冷启动那一拍例外 —— 侧栏的启动效应必然把路由换到 `/new-session`
@@ -149,6 +155,7 @@ export function CodePuppyHome(props: {
               // 未发送内容」交给 notice 模块,身份切换那一拍据此弹一句说明(导航等卸载不误报,
               // 判据见 home-draft-discard-notice.ts)。
               onDraftSnapshot={noteHomeComposerUnmountDraft}
+              onHomeSending={(preview) => setSending(preview)}
               // 界面优化 BR-04:项目选择器搬进输入框下的托盘(同一个受控组件、同一组条目)。
               workspaceChip={
                 <CodePuppyWorkspaceChip
@@ -181,7 +188,7 @@ export function CodePuppyHome(props: {
                 // `startChat` 用的 client 同源于 `initializationData(sidecar)` 的那个 url:
                 // client 不在时 `startChat` 返回 undefined,`onSubmitted` 根本不会被调),
                 // 真到了这里也只说明身份不成立 —— 那时随便跳一个 server 就是在制造上面那个事故。
-                if (!submitted.serverKey) return
+                if (!submitted.serverKey) return void setSending(undefined)
                 navigate(hrefFor.session(submitted.serverKey, id))
               }}
             />

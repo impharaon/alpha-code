@@ -19,6 +19,7 @@ import { Arch } from "electron-builder"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
 import { PACKAGE_MANAGER_HELPER } from "./package-manager-helper"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
+import { writeCuaRuntimeFixture } from "./fixtures/cua-mcp/runtime"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
 import { EXECUTION_FILE_WORKER } from "../../scripts/bundled-runtimes.manifest"
 
@@ -462,12 +463,14 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   if (process.platform === "darwin") buildPackageManagerHelper(path.join(resources, "codepuppy-fence", PACKAGE_MANAGER_HELPER))
   // #1882: the other files the bundled-runtime manifest requires at afterPack; their own checks are covered elsewhere.
   fs.writeFileSync(path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), thin(opts.arch))
-  for (const file of ["office-runtime/bin/python3", "video-mcp/server.js", "video-mcp/speech-worker.js", "office-mcp/tools.json", "office-mcp/server.py", "codepuppy-ext/server.js", "codepuppy-ext/bundled-tools.json"]) {
+  for (const file of ["office-runtime/bin/python3", "video-mcp/server.js", "video-mcp/speech-worker.js", "office-mcp/tools.json", "office-mcp/server.py", "codepuppy-ext/server.js", "codepuppy-ext/bundled-tools.json", "cua-mcp/server.js", "cua-mcp/tools-schema.json"]) {
     fs.mkdirSync(path.dirname(path.join(resources, file)), { recursive: true })
     fs.writeFileSync(path.join(resources, file), "")
   }
   await writeVideoRuntimeFixture(path.join(resources, "video-mcp"), "darwin-arm64")
   await writeVideoRuntimeFixture(path.join(dir, "app/resources/video-mcp"), "win32-x64")
+  writeCuaRuntimeFixture(resources, "darwin-arm64")
+  writeCuaRuntimeFixture(path.join(dir, "app/resources"), "win32-x64")
   return { resources, appOutDir: path.join(dir, "app") }
 }
 

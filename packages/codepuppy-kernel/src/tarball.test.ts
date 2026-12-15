@@ -22,7 +22,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
     expect(await Bun.file(join(directory, "second/kernel-pin.json")).text()).toBe(firstPin)
     const pin: KernelDistributionPin = JSON.parse(firstPin)
     expect(pin).toEqual({
-      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 8,
+      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 9,
       alphaCodeCommit: Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: import.meta.dir }).stdout.toString().trim(),
       tarballFile, tarballSha256: "sha256:" + sha256Hex(await Bun.file(first).bytes()),
     })
@@ -49,7 +49,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       import { createHash } from "node:crypto";
       import { readFileSync } from "node:fs";
       import { KERNEL_REVISION, requiredKernelRevision, decodePluginPackageV2, sha256Hex, canonicalJsonBytes, decodePluginCatalogV2, convertBundledPlugin, convertPluginTree, targetPlatformOf, installedPackageTree, decodePlatformPayloadIndexV1 } from "./package/dist/index.js";
-      assert.equal(KERNEL_REVISION, 8);
+      assert.equal(KERNEL_REVISION, 9);
       assert.equal(targetPlatformOf("win32", "arm64"), "win32-arm64");
       assert.equal(typeof installedPackageTree, "function");
       assert.equal(typeof decodePlatformPayloadIndexV1, "function");
@@ -65,6 +65,9 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       const localized = { ...presented, presentation: { locales: { en: { displayName: "Documents", description: "Read documents" } } } };
       assert.equal(requiredKernelRevision(localized), 4);
       assert.equal(decodePluginPackageV2(localized).ok, true);
+      const bundled = (locator) => ({ ...localized, provider: "bundled", source: { kind: "bundled", locator } });
+      assert.equal(requiredKernelRevision(bundled("cua-mcp")), 9);
+      assert.equal(requiredKernelRevision(bundled("office-mcp")), 4);
       assert.equal(converted.package.entries[0].sourceName, "frontend-design");
       const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "1", generatedAt: "2026-11-30T00:00:00Z", kernelRevision: KERNEL_REVISION, packages: [{ id: "skill:sample", minKernelRevision: converted.package.requires.kernelRevision, manifest: converted.package }] });
       assert.equal(result.ok, true);

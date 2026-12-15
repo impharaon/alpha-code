@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -5,6 +6,7 @@ import {
   createPinnedFileRequester,
   isAppEndpoints,
   isConnectorLaunchDiagnostic,
+  isCuaHostGrant,
   isRuntimeDependencyFacts,
   parseConnectorLaunchMainMessage,
   type AppEndpointsV1,
@@ -28,6 +30,8 @@ import type { ExtensionRuntimeSnapshotV1 } from "../shared/extension-runtime-sna
 import { packageMcpDefinition } from "../shared/plugin-mcp-config"
 import type { McpConfigLeafV1 } from "../shared/plugin-install"
 import { generationBootstrap } from "./fork-bootstrap"
+import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import { COMPUTER_USE_MCP_NAME, COMPUTER_USE_PACKAGE_ID } from "../shared/computer-use-service"
 
 type StdioEntry = Extract<EntryV2, { kind: "mcp"; transport: "stdio" }>
 type InstalledPackage = ExtensionRuntimeSnapshotV1["packages"][number]
@@ -70,6 +74,20 @@ function launchesAsDeclared(pkg: InstalledPackage, entry: StdioEntry, hostName: 
       Object.entries(declared.environment ?? {}).every(([key, value]) => fits(value, requested.environment[key]))
     )
   })
+}
+
+/**
+ * DESIGN-computer-use §4.2: the launch is the bundled computer-use bridge — the installed `package:computer-use` entry, launched as
+ * it declares, and its command, environment and protected files match this generation's first-party declaration (the same check
+ * that mints its identity in the engine). Only that launch receives the host's endpoint and token.
+ */
+/** One reader for the process, so fileSha256 hashes each protected file once per version (#2000 F7). */
+const readProtected = (file: string) => readFileSync(file)
+function computerUseBridge(pkg: InstalledPackage, entry: StdioEntry, requested: ConnectorLaunchRequest, launchers: LauncherEnvironment): boolean {
+  if (pkg.provider !== "bundled" || pkg.packageId !== COMPUTER_USE_PACKAGE_ID || entry.sourceName !== COMPUTER_USE_MCP_NAME) return false
+  const manifest = generationBootstrap()?.paths.officeMcpManifest
+  const binding = declaredFirstPartyBinding(COMPUTER_USE_MCP_NAME, { type: "local", command: requested.command, environment: requested.environment }, manifest, readProtected, undefined, launchers)
+  return binding !== undefined && requested.command.some((word) => /[\\/]cua-mcp[\\/]server\.js$/.test(word))
 }
 
 /**
@@ -233,6 +251,18 @@ export function createConnectorLaunchSidecarHost(input: {
             const installed = installedLocalEntry(snapshot(), identity)
             const entry = installed?.entry
             if (!installed || !entry || entry.container || !launchesAsDeclared(installed.pkg, entry, identity.server, identity, requested)) return { environment, revoke() {} }
+            if (computerUseBridge(installed.pkg, entry, requested, input.launchers)) {
+              const value = await request({ operation: "cua-host-grant", identity })
+              if (!isCuaHostGrant(value)) throw new Error("invalid computer-use grant")
+              const grant = value.unixSockets.length ? floor?.(launch[0], launch.slice(1), { loopbackPorts: [], unixSockets: value.unixSockets }) : undefined
+              return {
+                environment: { ...grant?.environment, ...environment, CODEPUPPY_CUA_ENDPOINT: value.endpoint, CODEPUPPY_CUA_TOKEN: value.token },
+                revoke: () => {
+                  grant?.revoke()
+                  notify({ type: "codepuppy.connector-launch.cua-host-revoke", sidecarGeneration: input.sidecarGeneration, identity })
+                },
+              }
+            }
             const endpoints = entry.appEndpoints ? await appEndpoints(identity, entry.appEndpoints.bundleId) : undefined
             if (entry.appEndpoints && endpoints) bridges.set(serverKey(identity), { identity, bundleId: entry.appEndpoints.bundleId, endpoints })
             else bridges.delete(serverKey(identity))

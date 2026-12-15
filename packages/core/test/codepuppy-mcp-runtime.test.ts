@@ -60,7 +60,7 @@ const { McpConnection } = await import("@opencode/core/mcp/connection")
 const { Environment } = await import("@opencode/core/environment/index")
 const { classifyStartFailure } = await import("@opencode/core/mcp/codepuppy-startup")
 const { McpPool } = await import("@opencode/core/mcp/pool")
-const { declaredListedTools, declaredFirstPartyTools, expandFirstPartyCommand, commandMatchesTemplate, listsDeclaration } = await import("@opencode/core/mcp/codepuppy-first-party-mcp")
+const { declaredListedTools, declaredFirstPartyBinding, declaredFirstPartyTools, expandFirstPartyCommand, commandMatchesTemplate, listsDeclaration } = await import("@opencode/core/mcp/codepuppy-first-party-mcp")
 const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodePuppyBootstrap, tryCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { parseFailureCode } = await import("@opencode/schema/codepuppy-net-failure")
 const { Server: McpServer, WebStandardStreamableHTTPServerTransport } = await import("@modelcontextprotocol/server")
@@ -1174,6 +1174,32 @@ describe("#1565: the shipped Office manifest and server", () => {
         expect(() => expandFirstPartyCommand(bad, resources, launchers, "stable")).toThrow()
         expect(commandMatchesTemplate(bad, bad, resources, launchers, "stable")).toBe(false)
       }
+    }
+  }))
+
+  // DESIGN-computer-use §4.1:桌面操控的三段模板(Node 槽 + 资源里的桥接服务 + 工作区槽)与三份受保护文件(桥接服务、它的工具
+  // 清单、随包 cua-driver)。通用匹配器不需要为它改;任何一份受保护字节变了、多一个环境变量、换一个 Node,都不再是第一方。
+  testEffect(Layer.empty).effect("computer use: the three-slot template binds the host Node and the three protected files", () => Effect.sync(() => {
+    const files: Record<string, string> = { "cua-mcp/server.js": "bridge", "cua-mcp/tools-schema.json": "{}", "cua-driver/cua-driver": "driver" }
+    for (const [file, body] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(resources, file)), { recursive: true }); fs.writeFileSync(path.join(resources, file), body) }
+    const sha = (file: string) => createHash("sha256").update(fs.readFileSync(path.join(resources, file))).digest("hex")
+    const tools = [{ name: "get_window_state", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }]
+    const declaration = { command: ["{codepuppyNode}", "{codepuppyResources}/cua-mcp/server.js", "{workspace}"], environment: {}, cwd: null, codeSha256: Object.fromEntries(Object.keys(files).map((file) => [file, sha(file)])), tools }
+    const cuaManifest = path.join(resources, "office-mcp", "computer-use.json")
+    fs.writeFileSync(cuaManifest, JSON.stringify({ formats: { "codepuppy-computer-use": declaration } }))
+    const node = path.join(resources, "connector-launchers/node/bin/node")
+    const launchers: LauncherEnvironment = { platform: "darwin-arm64", pinSet: "a".repeat(64), uv: "/runtime/uv", uvx: "/runtime/uvx", node, npmCli: "/runtime/npm.js", npxCli: "/runtime/npx.js", runtimeRoot: path.join(ROOT, "runtime"), pythonFileId: "python/darwin-arm64/3.12.16-20261124", packageManagerEnv: {}, environment: {}, firstPartyCacheRoots: {} }
+    const command = expandFirstPartyCommand(declaration.command, resources, launchers, "codepuppy-computer-use")
+    expect(command).toEqual([node, path.join(resources, "cua-mcp/server.js"), "{workspace}"])
+    const bound = declaredFirstPartyBinding("codepuppy-computer-use", { type: "local", command, environment: {} }, cuaManifest, fs.readFileSync, undefined, launchers)
+    expect(bound?.declaration.tools).toEqual(tools)
+    expect(bound?.office).toBe(false)
+    expect(declaredFirstPartyBinding("codepuppy-computer-use", { type: "local", command: [...command.slice(0, 2), "/work/a"], environment: {} }, cuaManifest, fs.readFileSync, undefined, launchers)).toBeDefined()
+    expect(declaredFirstPartyBinding("codepuppy-computer-use", { type: "local", command: ["/usr/local/bin/node", ...command.slice(1)], environment: {} }, cuaManifest, fs.readFileSync, undefined, launchers)).toBeUndefined()
+    expect(declaredFirstPartyBinding("codepuppy-computer-use", { type: "local", command, environment: { NODE_OPTIONS: "--inspect" } }, cuaManifest, fs.readFileSync, undefined, launchers)).toBeUndefined()
+    for (const file of Object.keys(files)) {
+      const read = (target: string) => (target === path.join(resources, file) ? Buffer.from("tampered") : fs.readFileSync(target))
+      expect(declaredFirstPartyBinding("codepuppy-computer-use", { type: "local", command, environment: {} }, cuaManifest, read, undefined, launchers), file).toBeUndefined()
     }
   }))
 

@@ -14,6 +14,7 @@ import { PluginMcpBindingError, appPathBindings, bindPluginMcp, packageMcpDefini
 import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "./office-advisories"
 import { VIDEO_DECLARATION_ID, VIDEO_SERVICE_COMMAND } from "./video-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, cuaDriverExecutable } from "./computer-use-service"
 
 type RuntimePackage = ExtensionRuntimeSnapshotV1["packages"][number]
 type StdioEntry = Extract<EntryV2, { kind: "mcp"; transport: "stdio" }>
@@ -109,6 +110,10 @@ test("every bundled first-party MCP in the preinstall seed binds to its declarat
   const formats = {
     ...Object.fromEntries(CODEPUPPY_OFFICE_CONNECTORS.map((connector) => [connector.format, { command: codepuppyOfficeInstallCommand(connector.format), environment: {}, cwd: null, codeSha256: officeCode, tools: [] }])),
     [VIDEO_DECLARATION_ID]: { command: [...VIDEO_SERVICE_COMMAND], environment: {}, cwd: null, codeSha256: { "video-mcp/server.js": stub("video-mcp/server.js") }, tools: [] },
+    [COMPUTER_USE_DECLARATION_ID]: {
+      command: [...COMPUTER_USE_SERVICE_COMMAND], environment: {}, cwd: null, tools: [],
+      codeSha256: Object.fromEntries(["cua-mcp/server.js", "cua-mcp/tools-schema.json", `cua-driver/${cuaDriverExecutable(process.platform === "win32" ? "win32" : "darwin")}`].map((member) => [member, stub(member)])),
+    },
   }
   const manifestPath = join(resources, "office-mcp", "tools.json")
   writeFileSync(manifestPath, JSON.stringify({ formats }))
@@ -118,7 +123,7 @@ test("every bundled first-party MCP in the preinstall seed binds to its declarat
   const bundled = seed.packages
     .filter((pkg) => pkg.manifest.provider === "bundled")
     .flatMap((pkg) => pkg.manifest.entries.filter((entry): entry is Extract<EntryV2, { kind: "mcp" }> => entry.kind === "mcp").map((entry) => ({ pkg, entry })))
-  expect(bundled.map(({ entry }) => entry.sourceName).sort()).toEqual(["codepuppy-excel", "codepuppy-pdf", "codepuppy-powerpoint", "codepuppy-video", "codepuppy-word"])
+  expect(bundled.map(({ entry }) => entry.sourceName).sort()).toEqual(["codepuppy-computer-use", "codepuppy-excel", "codepuppy-pdf", "codepuppy-powerpoint", "codepuppy-video", "codepuppy-word"])
   for (const { pkg, entry } of bundled) {
     const bound = bindPluginMcp({
       description: { entries: pkg.manifest.entries, options: pkg.manifest.options },

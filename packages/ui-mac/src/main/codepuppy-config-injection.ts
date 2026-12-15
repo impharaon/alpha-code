@@ -38,6 +38,7 @@ import type { ChannelName } from "./catalog-channels"
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
 import { engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
 import { TIER_READ_ONLY_RESOURCES } from "../../../ext/src/hub-tools"
+import { COMPUTER_USE_MCP_NAME } from "../shared/computer-use-service"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is
 // MERGED with the user's global/project config — it does NOT replace it (opencode config.ts
@@ -323,6 +324,9 @@ export function injectCodePuppyConfig(
             ["subagent", { "*": "deny", [READONLY_AGENT]: "allow" }],
             ["mcp:*", "ask"],
             ["plugin:*", "ask"],
+            // SPEC-computer-use BR-04 / D-05:随包桌面操控在只读档默认整组封死(动作、剪贴板、浏览器页面与将来新增的工具都落在这里,
+            // 身份轴 deny 折成硬上限,压过会话里此前的批准);下面的 readOnlyAllow 只把纯只读观察与自检逐条放回来。
+            [`mcp:${COMPUTER_USE_MCP_NAME}:*`, "deny"],
             // BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读查找与状态工具不问;安装仍每档都问(hubInstallAsk)。
             // #1897(AC-09):`codepuppy_access` 与免费的云状态查询同一张名单;付费云工具仍每次询问。
             ...readOnlyAllow,

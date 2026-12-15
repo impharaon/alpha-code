@@ -38,6 +38,9 @@ import { Config as ConfigSchema } from "@opencode/schema/config"
 import { Permission } from "@opencode/schema/permission"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
+import { catalogRules } from "../../../ext/src/policy/catalog"
+import { evaluate } from "../../../ext/src/policy/gate"
+import { COMPUTER_USE_MCP_NAME } from "../shared/computer-use-service"
 import {
   ECOSYSTEM_COMPATIBILITY_PLUGIN,
   ENGINE_EXPERIMENTAL_FLAGS,
@@ -793,4 +796,52 @@ test("unsandboxed agent permits interactive external and env access, retains doo
   expect(allows(rules, "doom_loop")).toBe("ask")
   expect(allows(rules, "tool-policy-default")).toBe("allow")
   expect(config.agents?.["codepuppy-unsandboxed"]?.system).toBeUndefined()
+})
+
+// SPEC-computer-use BR-04 / AC-03(DESIGN §4.3 / D-05):三档对桌面操控工具的最终结论,按引擎的求值次序算 —— 引擎底座(`*` allow)
+// → 注入的档位规则 → ext 的 catalogRules 追加的规则,对身份动作取最后一条命中(gate.ts 的 evaluate 即引擎 Permission.evaluate)。
+// 随包工具带 codepuppy-bundled 权威;同名服务键的冒名工具(不是随包第一方)拿不到任何为它写的免问。
+describe("computer use across the three interactive tiers", () => {
+  const BASE = { action: "*", resource: "*", effect: "allow" as const }
+  const bundled = { kind: "codepuppy-bundled" as const, bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
+  const facts = (name: string, authority: { kind: string } = bundled, origin: string = COMPUTER_USE_MCP_NAME) => ({
+    technicalId: `${origin}_${name}`, permission: `${origin}_${name}`,
+    identity: { source: "mcp" as const, origin, name }, authority, bindingDigest: `sha256:${"c".repeat(64)}`,
+  })
+  const snapshot = (records: unknown[] = []) => ({ managed: { status: "ok", ruleset: [], sources: [] }, user: { status: "ok", records }, revision: "r1" }) as never
+  const outcome = (agent: string, tool: ReturnType<typeof facts>, records: unknown[] = []) => {
+    // The catalog reads the agent's rules as the engine built them (catalog.ts `configured`): the base `*` allow first, then the tier.
+    const configured = [BASE, ...((inject().config.agents?.[agent]?.permissions ?? []) as Rule[])]
+    const rules = [...configured, ...catalogRules(configured as never, [tool as never], snapshot(records))]
+    return evaluate(`mcp:${tool.identity.origin}:${tool.identity.name}`, "*", rules as never).effect
+  }
+
+  test("read-only: observation runs without a card; actions, the clipboard and page are refused even after an earlier enable", () => {
+    expect(outcome("codepuppy-readonly", facts("get_window_state"))).toBe("allow")
+    expect(outcome("codepuppy-readonly", facts("list_apps"))).toBe("allow")
+    for (const name of ["click", "type_text", "clipboard_read", "clipboard_write", "run_steps", "page"]) expect(outcome("codepuppy-readonly", facts(name))).toBe("deny")
+    // The user had enabled click in Settings (an earlier approval): the tier's identity deny is a ceiling over it.
+    const enabled = [{ selector: { level: "tool", canonical: `mcp:${COMPUTER_USE_MCP_NAME}:click` }, state: "enabled", bindingDigest: `sha256:${"c".repeat(64)}` }]
+    expect(outcome("codepuppy-readonly", facts("click"), enabled)).toBe("deny")
+  })
+
+  test("ask: observation runs without a card, actions and page ask; all-approved runs everything", () => {
+    expect(outcome("codepuppy-ask", facts("get_window_state"))).toBe("allow")
+    for (const name of ["click", "clipboard_read", "page"]) expect(outcome("codepuppy-ask", facts(name))).toBe("ask")
+    for (const name of ["get_window_state", "click", "clipboard_read", "page"]) expect(outcome("codepuppy-unsandboxed", facts(name))).toBe("allow")
+  })
+
+  test("a server that only borrows the bundled name is an ordinary third-party MCP in every tier, even after an enable", () => {
+    const spoof = (name: string) => facts(name, { kind: "not-asserted" })
+    const other = (name: string) => facts(name, { kind: "not-asserted" }, "someone-else")
+    // The premise: the bundled read tool itself runs without a card in read-only and ask.
+    for (const agent of ["codepuppy-readonly", "codepuppy-ask"]) expect(outcome(agent, facts("get_window_state"))).toBe("allow")
+    const enabled = [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }]
+    for (const name of ["get_window_state", "list_apps", "click", "page"])
+      for (const records of [[], enabled])
+        for (const [agent, expected] of [["codepuppy-readonly", "ask"], ["codepuppy-ask", records.length ? "allow" : "ask"], ["codepuppy-unsandboxed", "allow"]] as const) {
+          expect(outcome(agent, other(name), records), `${agent} ${name} third-party`).toBe(expected)
+          expect(outcome(agent, spoof(name), records), `${agent} ${name} borrowed name`).toBe(expected)
+        }
+  })
 })

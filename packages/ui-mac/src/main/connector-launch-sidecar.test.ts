@@ -1,7 +1,7 @@
 // Integration layer: the sidecar's ConnectorLaunchHost and main's bridge over one paired port (structured clone on every hop),
 // with the real connector-launch state and dependency reader. No Electron, engine or network.
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { connectorDiagnosticTranscript, type LauncherEnvironment, type LaunchSnapshot } from "../../../util/src/codepuppy-connector-launch"
@@ -11,6 +11,9 @@ import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 import type { LocalReach } from "./execution-spawn-floor"
 import { createConnectorLaunchState } from "./connector-launch-state"
 import { connectorRuntimeDependencyReader } from "./connector-runtime-dependencies"
+import { createHash } from "node:crypto"
+import { __resetForkBootstrapsForTests, recordForkBootstrap } from "./fork-bootstrap"
+import { COMPUTER_USE_SERVICE_COMMAND } from "../shared/computer-use-service"
 
 const roots: string[] = []
 afterEach(() => {
@@ -312,4 +315,54 @@ test("a container launch is checked against the installed entry before main star
   fail = { kind: "download", detail: "pull failed at https://registry.example/v2/x?token=abc" }
   await expect(p.sidecar.host.container!({ ...identity, attempt: "attempt-3" }, requested)).rejects.toEqual({ kind: "download", detail: "pull failed at https://registry.example/v2/x?[redacted]" })
   mainPort!.close()
+})
+
+// DESIGN-computer-use §4.2: only the bundled computer-use bridge — the installed package:computer-use entry, launched as it
+// declares, matching this generation's first-party declaration and protected files — receives the host's endpoint and token;
+// on Darwin the fence lets it reach that one socket and nothing else. Main revokes the token when the launch ends.
+test("computer use: the verified bridge launch gets the host endpoint and token; anything else gets only the state directory", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cua-reach-"))); roots.push(root)
+  const resources = join(root, "Resources")
+  const files: Record<string, string> = { "cua-mcp/server.js": "bridge", "cua-mcp/tools-schema.json": "{\"tools\":[]}", "cua-driver/cua-driver": "driver" }
+  for (const [file, body] of Object.entries(files)) { mkdirSync(dirname(join(resources, file)), { recursive: true }); writeFileSync(join(resources, file), body) }
+  const manifest = join(resources, "office-mcp", "tools.json")
+  mkdirSync(dirname(manifest), { recursive: true })
+  const sha = (body: string) => createHash("sha256").update(body).digest("hex")
+  writeFileSync(manifest, JSON.stringify({ formats: { "codepuppy-computer-use": { command: COMPUTER_USE_SERVICE_COMMAND, environment: {}, cwd: null, codeSha256: Object.fromEntries(Object.entries(files).map(([file, body]) => [file, sha(body)])), tools: [] } } }))
+  let revoked = 0
+  const socket = "/tmp/cp-cua-test/h.sock"
+  const granted: unknown[] = []
+  const { launchers, sidecar } = pair({ cuaHostGrant: (identity) => { granted.push(identity); return { endpoint: `unix://${socket}`, token: "a".repeat(64), unixSockets: [socket], revoke: () => void revoked++ } } }, "4", {
+    snapshot: () => current as never,
+    floor: (_command, _args, reach) => { reaches.push(reach); return { environment: { G: "1" }, revoke() {} } },
+  })
+  recordForkBootstrap({ purpose: "interactive", paths: { userData: root, officeMcpManifest: manifest }, launchers } as never)
+  const reaches: LocalReach[] = []
+  const entry = { id: "mcp:codepuppy-computer-use", kind: "mcp", transport: "stdio", sourcePath: "README.md", sourceName: "codepuppy-computer-use",
+    command: [[{ binding: "bundledNode" }], [{ binding: "appResources" }, "/cua-mcp/server.js"], [{ binding: "projectDir" }]], environment: {} }
+  const bundled = (patch: Record<string, unknown> = {}) => ({ v: 1, revision: 1, projectTrust: [], enabledSkillDirs: [], packages: [{ ...installedPackage, packageId: "package:computer-use", provider: "bundled", name: "computer-use", scope: "global", ...patch, entries: [{ entry, hostName: "codepuppy-computer-use", enabled: true, tripped: false }] }] })
+  let current: unknown = bundled()
+  const server = { directory: "/work/a", server: "codepuppy-computer-use", attempt: "7" }
+  const requested = { command: [launchers.node, join(resources, "cua-mcp/server.js"), "{workspace}"], environment: {} }
+  const launch = [launchers.node, join(resources, "cua-mcp/server.js"), "/work/a"] as const
+  try {
+    const result = await sidecar.host.reach!(server, requested, launch)
+    expect(result!.environment).toEqual({ G: "1", XDG_STATE_HOME: STATE_HOME, CODEPUPPY_CUA_ENDPOINT: `unix://${socket}`, CODEPUPPY_CUA_TOKEN: "a".repeat(64) })
+    expect(reaches).toEqual([{ loopbackPorts: [], unixSockets: [socket] }])
+    expect(granted).toEqual([server])
+    result!.revoke()
+    await tick(); await tick()
+    expect(revoked).toBe(1)
+    const stateOnly = { environment: { XDG_STATE_HOME: STATE_HOME }, revoke: expect.any(Function) }
+    // Another package, or a third-party one named like it, is not the bridge.
+    for (const snapshot of [bundled({ packageId: "mcp-registry:codepuppy-computer-use", provider: "mcp-registry" }), bundled({ packageId: "package:other" })]) {
+      current = snapshot
+      expect(await sidecar.host.reach!(server, requested, launch)).toEqual(stateOnly)
+    }
+    // A protected file that changed since the declaration was written is not the bundled bridge any more.
+    current = bundled()
+    appendFileSync(join(resources, "cua-mcp/server.js"), "tampered")
+    expect(await sidecar.host.reach!(server, requested, launch)).toEqual(stateOnly)
+    expect(granted).toHaveLength(1)
+  } finally { __resetForkBootstrapsForTests() }
 })

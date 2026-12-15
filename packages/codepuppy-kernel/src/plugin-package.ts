@@ -212,7 +212,18 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 8
+export const KERNEL_REVISION = 9
+/**
+ * KR 9 (DESIGN-computer-use §4.1): the lowest kernel revision whose desktop app ships each bundled locator in its resources.
+ * A bundled package needs at least its locator's revision; a locator the table does not name needs this kernel's own revision.
+ */
+export const BUNDLED_LOCATOR_KERNEL_REVISION: Readonly<Record<string, number>> = {
+  "core-skills": 4,
+  "dev-kit": 4,
+  "office-mcp": 4,
+  "video-mcp": 4,
+  "cua-mcp": 9,
+}
 /** Desktop targets for native code (I-37: no darwin-x64). */
 export const TARGET_PLATFORMS = ["darwin-arm64", "win32-x64", "win32-arm64"] as const
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number]
@@ -293,6 +304,11 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  const bundled = pkg.source.kind === "bundled" ? (Object.hasOwn(BUNDLED_LOCATOR_KERNEL_REVISION, pkg.source.locator) ? BUNDLED_LOCATOR_KERNEL_REVISION[pkg.source.locator]! : KERNEL_REVISION) : 1
+  return Math.max(bundled, featureKernelRevision(pkg))
+}
+
+function featureKernelRevision(pkg: PluginPackageV2): number {
   if (pkg.secrets.some(need => need.description !== undefined || need.helpUrl !== undefined || need.optional !== undefined) || pkg.entries.some(entry =>
     entry.kind !== "skill" && entry.display !== undefined || entry.kind === "mcp" && (entry.defaultEnabled !== undefined || entry.declaredTools !== undefined || entry.localApp !== undefined))) return 8
   if (pkg.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio" && (entry.appEndpoints !== undefined || entry.container !== undefined))) return 7

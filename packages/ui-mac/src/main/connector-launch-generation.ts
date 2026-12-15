@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { isLaunchSnapshot, type AppEndpointsV1, type ConnectorAppRef, type ConnectorLaunchMainMessage, type ContainerStartV1, type ContainerStartedV1, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
+import { isLaunchSnapshot, type AppEndpointsV1, type ConnectorAppRef, type ConnectorLaunchMainMessage, type ContainerStartV1, type ContainerStartedV1, type CuaHostGrantV1, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { connectorSecretNeed } from "./connector-secret-needs"
 import { beginConnectorEgressAttempt, endConnectorEgressAttempt } from "./connector-egress-attribution"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
@@ -85,6 +85,8 @@ export function openConnectorLaunchMain(input: {
     startContainer(identity: LaunchIdentity, start: ContainerStartV1, proxyEnvironment: Record<string, string>): Promise<{ started: ContainerStartedV1; port: unknown }>
     release(identity: LaunchIdentity): void
   }
+  /** DESIGN-computer-use §4.2: the computer-use host's grant for one bridge launch (cua-daemon-host.ts). */
+  cuaHostGrant?: (identity: LaunchIdentity) => CuaHostGrantV1 & { revoke(): void }
   post: (message: ConnectorLaunchMainMessage, transfer?: unknown[]) => void
 }) {
   const attributed = new Map<string, LaunchIdentity>()
@@ -120,6 +122,7 @@ export function openConnectorLaunchMain(input: {
           containerRelease: (identity: LaunchIdentity) => input.containers!.release(identity),
         }
       : {}),
+    ...(input.cuaHostGrant ? { cuaHostGrant: input.cuaHostGrant } : {}),
     post: input.post,
   })
   return {

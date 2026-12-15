@@ -509,11 +509,17 @@ export type ConnectorLaunchHostRequest =
   | { operation: "app-endpoints"; identity: LaunchIdentity; app: ConnectorAppRef }
   /** Answered with ContainerStartedV1 and one transferred MessagePort, the container's channel. */
   | { operation: "container-start"; identity: LaunchIdentity; start: ContainerStartV1 }
+  /** DESIGN-computer-use §4.2: answered with CuaHostGrantV1 for the verified computer-use bridge launch. */
+  | { operation: "cua-host-grant"; identity: LaunchIdentity }
+/** The computer-use host's constant endpoint and this launch's token; Darwin also names the socket the fence must allow. */
+export type CuaHostGrantV1 = { endpoint: string; token: string; unixSockets: string[] }
 export type ConnectorLaunchSidecarMessage =
   | { type: "codepuppy.connector-launch.changed"; snapshot: LaunchSnapshot }
   | { type: "codepuppy.connector-launch.request"; id: number; sidecarGeneration: string; request: ConnectorLaunchHostRequest }
   | { type: "codepuppy.connector-launch.end-egress"; sidecarGeneration: string; identity: LaunchIdentity }
   | { type: "codepuppy.connector-launch.container-release"; sidecarGeneration: string; identity: LaunchIdentity }
+  /** The bridge launch ended: its computer-use token stops working. */
+  | { type: "codepuppy.connector-launch.cua-host-revoke"; sidecarGeneration: string; identity: LaunchIdentity }
   | { type: "codepuppy.connector-launch.diagnostic.result"; id: number; sidecarGeneration: string; result: Awaited<ReturnType<ConnectorLaunchApi["diagnostic"]>> }
 export type ConnectorLaunchMainMessage =
   | { type: "codepuppy.connector-launch.reply"; id: number; sidecarGeneration: string; ok: true; value: unknown }
@@ -529,7 +535,7 @@ export function parseConnectorLaunchSidecarMessage(value: unknown): ConnectorLau
   if (!record(value) || typeof value.type !== "string" || !value.type.startsWith("codepuppy.connector-launch.")) return undefined
   if (value.type === "codepuppy.connector-launch.changed") return isLaunchSnapshot(value.snapshot) ? { type: value.type, snapshot: value.snapshot } : undefined
   if (typeof value.sidecarGeneration !== "string") return undefined
-  if (value.type === "codepuppy.connector-launch.end-egress" || value.type === "codepuppy.connector-launch.container-release")
+  if (value.type === "codepuppy.connector-launch.end-egress" || value.type === "codepuppy.connector-launch.container-release" || value.type === "codepuppy.connector-launch.cua-host-revoke")
     return isLaunchIdentity(value.identity) ? { type: value.type, sidecarGeneration: value.sidecarGeneration, identity: value.identity } : undefined
   if (!requestId(value.id)) return undefined
   if (value.type === "codepuppy.connector-launch.request") {
@@ -537,7 +543,7 @@ export function parseConnectorLaunchSidecarMessage(value: unknown): ConnectorLau
     if (!record(request)) return undefined
     if (request.operation === "resolve-assets" && Object.keys(request).length === 1)
       return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: "resolve-assets" } }
-    if ((request.operation === "runtime-dependencies" || request.operation === "begin-egress") && Object.keys(request).length === 2 && isLaunchIdentity(request.identity))
+    if ((request.operation === "runtime-dependencies" || request.operation === "begin-egress" || request.operation === "cua-host-grant") && Object.keys(request).length === 2 && isLaunchIdentity(request.identity))
       return { type: value.type, id: value.id, sidecarGeneration: value.sidecarGeneration, request: { operation: request.operation, identity: request.identity } }
     if (request.operation === "app-endpoints" && Object.keys(request).length === 3 && isLaunchIdentity(request.identity) &&
       record(request.app) && Object.keys(request.app).length === 1 && typeof request.app.bundleId === "string")
@@ -581,6 +587,11 @@ export function isConnectorLaunchDiagnostic(value: unknown): value is ConnectorL
 export function isContainerStart(value: unknown): value is ContainerStartV1 {
   return record(value) && Object.keys(value).length === 3 && typeof value.image === "string" && strings(value.args) &&
     record(value.environment) && Object.values(value.environment).every((item) => typeof item === "string")
+}
+
+export function isCuaHostGrant(value: unknown): value is CuaHostGrantV1 {
+  return record(value) && Object.keys(value).length === 3 && typeof value.endpoint === "string" && /^(unix:\/\/\/|tcp:\/\/127\.0\.0\.1:\d+$)/.test(value.endpoint) &&
+    typeof value.token === "string" && /^[0-9a-f]{64}$/.test(value.token) && strings(value.unixSockets) && (value.unixSockets as string[]).every((item) => path.isAbsolute(item))
 }
 
 export function isAppEndpoints(value: unknown): value is AppEndpointsV1 {

@@ -1032,7 +1032,7 @@ describe("③e instructions 通路:登记形状 + 判官 + 跨包前提", () => 
     expect(explainInstructionBody(contextText("agent.general.prompt")).ok).toBe(false)
     expect(explainInstructionBody("").ok).toBe(false)
     expect(identityCapsFromId("agent.general.prompt")).toBeUndefined()
-    expect(identityCapsFromId(`${IDENTITY_FRAGMENT_ID}+cloudReady`)).toEqual({ websearch: false, cloudReady: true })
+    expect(identityCapsFromId(`${IDENTITY_FRAGMENT_ID}+cloudReady`)).toEqual({ websearch: false, cloudReady: true, computerUse: false })
     // `#1897`:就绪态的名单不在这里另写 —— 与 identityCloudTools 不同的名单(多一个、少一个)都不解释
     const ready = { websearch: true, cloudReady: true }
     expect(explainInstructionBody(buildCodePuppyIdentity(ready, identityCloudTools(ready))).ok).toBe(true)

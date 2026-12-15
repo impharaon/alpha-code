@@ -490,8 +490,8 @@ export function useCodePuppyProjects(
             ranCommand = true
             // REQ-236 E5:命令带档位 agent;缺席时引擎以默认助手运行,「只读」「请求审批」被绕过。
             const tier = opts?.perm ? tierAgent(opts.perm) : undefined
-            // 发送即上屏:命令行先以原文上屏,引擎展开后的那条消息到达即认领它。
-            const undo = stageSend(id, [{ type: "text", text: body }], { agent: tier, command: true })
+            // 发送即上屏:命令行先以原文上屏,引擎展开后的那条消息到达即认领它(messageID 只用来接上首页的那条与计时)。
+            const undo = stageSend(id, [{ type: "text", text: body }], { messageID: opts.messageID, agent: tier, command: true })
             const command = await c.session
               .command(id, { command: name, arguments: tail.join(" "), ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(opts?.explicitModel) })
               .then(() => undefined, classifySendFailure)

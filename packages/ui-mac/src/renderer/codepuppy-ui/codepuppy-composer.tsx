@@ -63,7 +63,7 @@ import { pathHitsPopover } from "./popover-hit"
 import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
 import { pushToast } from "./Toast"
-import { stageSend } from "./pending-sends"
+import { previewSend, stageSend, type PendingSendPreview } from "./pending-sends"
 import { persistComposerDraft, persistedComposerDraft } from "./composer-draft-persist"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { promptSubmission, type PromptSubmission } from "../services/engine-client"
@@ -960,6 +960,9 @@ export type CodePuppyComposerProps = {
   onNeedWorkspace?: () => void
   /** home:创建+首发成功后的跳转。第二参 = **提交那一刻**的落点快照(见 `ComposerSubmission`)。 */
   onSubmitted?: (sessionID: string, submitted: ComposerSubmission) => void
+  /** `#2018` home:首发即上屏 —— 按下发送那一刻交出刚发出的那条(宿主页让问候语让位、显示它与「思考中」);
+   *  没走到 `onSubmitted` 就结束(被拦、被打断、没受理)时交回 undefined。走到了不撤:跳进会话页由那边接手。 */
+  onHomeSending?: (preview: PendingSendPreview | undefined) => void
   /** REQ-086:一次性预填文本(deep link `?prompt=`),仅初始化时注入,不覆盖用户后续输入。 */
   initialText?: string
   /** REQ-126:与 `initialText` 同期一次性注入的 mention / 附件(新对话页切目录重挂后的还原)。 */
@@ -2206,26 +2209,30 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const submissionGeneration = runtimeGenerationEpoch
     const interrupted = () => submissionGeneration !== runtimeGenerationEpoch
     submittedText = text() // 已提交文本快照(在途未编辑判据)
-    // 会话页的这次提交身份在这里定下(内容与落点不变再发 = 同一 messageID,`#1918`)。
-    const sessionSubmission =
-      props.mode === "session" && submittedSessionID
-        ? promptSubmission(pendingSubmission, {
-            directory: dir,
-            sessionID: submittedSessionID,
-            snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
-          })
+    // REQ-085(#259):服务器与目录都不变才复用上一次的孤儿 session——换了任一个等于放弃它,老实重建。
+    const reuseSessionID =
+      props.mode === "home" &&
+      homePendingSession &&
+      homePendingSession.serverKey === submittedServerKey &&
+      homePendingSession.directory === dir
+        ? homePendingSession.sessionID
         : undefined
+    // 这次提交的身份在按下这一刻定下(内容与落点不变再发 = 同一 messageID,`#1918`),首页与会话页同一份。
+    const submission = promptSubmission(pendingSubmission, {
+      directory: dir,
+      sessionID: props.mode === "home" ? reuseSessionID : submittedSessionID,
+      snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
+    })
+    const sendOptions = { messageID: submission.messageID, agent: req.agent, model: req.model }
     // 发送即上屏(0 ms):会话空闲时这一条就是新回合 —— 按下这一刻进时间线,任何一条没确认受理的出口都撤回它(finally)。
     // 会话在跑时它进排队区(那里自己显示),不在时间线末尾另造一条,也不熄掉正在跑的回合。
     let unstage =
-      sessionSubmission && submittedSessionID && !props.sessionDock?.running()
-        ? stageSend(submittedSessionID, req.parts, {
-            messageID: sessionSubmission.messageID,
-            agent: req.agent,
-            model: req.model,
-            command: !!routeSlash(body),
-          })
+      props.mode === "session" && submittedSessionID && !props.sessionDock?.running()
+        ? stageSend(submittedSessionID, req.parts, { ...sendOptions, command: !!routeSlash(body) })
         : undefined
+    // 首页 / 新对话首发:会话还没建,刚发出的那条先交给宿主页;建好会话后 startChat 以同一 messageID 接手。
+    let homePreview = props.mode === "home" && !!props.onHomeSending
+    if (homePreview) props.onHomeSending?.(previewSend(req.parts, sendOptions))
     // I-18:按下发送即清掉本机留存的草稿;没确认受理时在 finally 写回。
     const persistKey = draftPersistKey()
     if (persistKey) persistComposerDraft(persistKey, "")
@@ -2260,16 +2267,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       await whenSettled(submittedServerKey, dir)
       if (interrupted()) return
       if (props.mode === "home") {
-        // REQ-085(#259):服务器与目录都不变才复用上一次的孤儿 session——换了任一个等于放弃它,老实重建。
-        const reuseSessionID =
-          homePendingSession && homePendingSession.serverKey === submittedServerKey && homePendingSession.directory === dir
-            ? homePendingSession.sessionID
-            : undefined
-        const submission = (pendingSubmission = promptSubmission(pendingSubmission, {
-          directory: dir,
-          sessionID: reuseSessionID,
-          snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
-        }))
+        pendingSubmission = submission
         const started = await props.projects.startChat(dir, body, req.parts.slice(1), {
           messageID: submission.messageID,
           model: req.model,
@@ -2318,6 +2316,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         setAttachments([])
         // #894:落点快照与上面的 `seedKey` 取自**同一份**提交时快照 —— 登记用哪把钥匙,就跳到
         // 哪个 server。两处若各读各的,首页开的档位会记在 A 而人被送到 B。
+        homePreview = false // 跳进会话页,刚发出的那条由会话时间线接手(同一 messageID),不撤。
         props.onSubmitted?.(id, { serverKey: submittedServerKey, directory: dir })
         return
       }
@@ -2385,13 +2384,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 插入 = 下一步边界就带进正在进行的回答。客户端不按自己猜的忙闲改投递:空闲时两种都由引擎在空闲边界立即取走
       // (引擎的判据,core session.prompt 受理后 wake,空闲边界先取 steer 再取 queue)。
       // `#1918`:草稿只在引擎确认受理(含歧义失败后的只读对账确认)之后清除。
-      const submission = (pendingSubmission =
-        sessionSubmission ??
-        promptSubmission(pendingSubmission, {
-          directory: dir,
-          sessionID: sid,
-          snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
-        }))
+      pendingSubmission = submission
       const sent = await c.session.promptAsync(sid, {
         messageID: submission.messageID,
         delivery: settingsStore().value()?.general.followup ?? "queue",
@@ -2418,6 +2411,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
     } finally {
       unstage?.()
+      if (homePreview) props.onHomeSending?.(undefined)
       if (ownDraft()) {
         setSending(false)
         submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获

@@ -1552,6 +1552,73 @@ describe("#894 首页提交后的导航:落地的是真正创建会话的那个 
   })
 })
 
+describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚发出的那条与「思考中」就在屏上", () => {
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(".a-comp-send")!
+  async function typeAndSend(host: HTMLElement, text: string) {
+    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    type(textarea(host)!, text)
+    for (let i = 0; i < 60 && sendButton(host).disabled; i++) await flush()
+    expect(sendButton(host).disabled).toBe(false)
+    sendButton(host).click()
+  }
+  const preview = (host: HTMLElement) => host.querySelector("[data-codepuppy-home-sending]")
+  const greeting = (host: HTMLElement) => host.querySelector("h1.a-home-greet")
+
+  test("新对话页:click 之后还没建会话,问候语已换成那条与活跃工作过程;晋升进会话页时不闪回问候语", async () => {
+    const gate = gateStartChat()
+    const page = mountDisposable(() => createComponent(DraftLeaf, { projects: projectsApi([project("alpha-code", "/ws/a")]) }))
+    await typeAndSend(page.host, "首发这一句")
+    // 同步断言:click 之后一次 await 都没有 —— startChat 还没被调用。
+    expect(startChatCalls).toHaveLength(0)
+    expect(preview(page.host)?.querySelector(".a-tl-user")?.textContent).toContain("首发这一句")
+    expect(preview(page.host)?.querySelector("[data-codepuppy-timeline-row=process]")?.getAttribute("data-active")).toBe("true")
+    expect(greeting(page.host)).toBeNull()
+    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    expect(startChatCalls).toHaveLength(1)
+    gate.release()
+    for (let i = 0; i < 30 && promoteCalls.length === 0; i++) await flush()
+    expect(promoteCalls).toHaveLength(1)
+    expect(preview(page.host)).not.toBeNull()
+    expect(greeting(page.host)).toBeNull()
+    page.dispose()
+  })
+
+  test("首页:首发没被受理 ⇒ 那条撤回、问候语回来、草稿留在输入框;原样再发用同一个 messageID 并跳进会话", async () => {
+    const base = projectsApi([project("alpha-code", "/ws/a")])
+    let refuse = true
+    const api: CodePuppyProjectsApi = {
+      ...base,
+      startChat: async (...args: Parameters<CodePuppyProjectsApi["startChat"]>) => {
+        const result = await base.startChat(...args)
+        return refuse ? { kind: "definite" as const, error: "selection-failed" as const } : result
+      },
+    }
+    const gate = gateStartChat()
+    const home = mountDisposable(() => createComponent(CodePuppyHome, { projects: api, serverKey: () => STORE_SERVER_KEY }))
+    await typeAndSend(home.host, "会失败的首发")
+    expect(preview(home.host)?.querySelector(".a-tl-user")?.textContent).toContain("会失败的首发")
+    expect(greeting(home.host)).toBeNull()
+    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    gate.release()
+    for (let i = 0; i < 30 && preview(home.host); i++) await flush()
+    expect(preview(home.host)).toBeNull()
+    expect(greeting(home.host)).not.toBeNull()
+    expect(textarea(home.host)!.value).toBe("会失败的首发")
+    expect(navigateCalls).toEqual([])
+
+    startChatGate = undefined
+    refuse = false
+    for (let i = 0; i < 60 && sendButton(home.host).disabled; i++) await flush()
+    sendButton(home.host).click()
+    expect(preview(home.host)?.querySelector(".a-tl-user")?.textContent).toContain("会失败的首发")
+    for (let i = 0; i < 30 && navigateCalls.length === 0; i++) await flush()
+    expect(navigateCalls).toHaveLength(1)
+    expect(startChatOptions).toHaveLength(2)
+    expect(startChatOptions[1]!.messageID).toBe(startChatOptions[0]!.messageID)
+    home.dispose()
+  })
+})
+
 /* ── #925 审计 Major:draft 的生产者不止 codepuppy-sidebar 一个 ────────────────────────────
    上游 Titlebar 的「+ 新标签」/ mod+t(packages/codepuppy-app/src/components/titlebar.tsx `openNewTab`,
    五个分支)建的 draft 带的是 active(或兜底)server;而新对话页发第一条恒经

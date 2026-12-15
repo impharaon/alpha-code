@@ -14,32 +14,50 @@ import { pushToast } from "./Toast"
 // 认领之后、引擎还没开始跑(状态仍 idle 且这一回合还没有助手消息)的那一小段,回合仍按「已开始」投影(`optimistic`),
 // 「思考中」不会闪掉再回来。
 type Pending = { message: UserMessage; parts: Part[]; after?: string; command: boolean }
+export type PendingSendPreview = { message: UserMessage; parts: Part[] }
+type SendOptions = { messageID?: string; agent?: string; model?: ModelRef }
 const [pending, setPending] = createSignal<Record<string, Pending[]>>({})
 const observed = new Map<string, Set<string>>()
 const awaitingStart = new Map<string, Set<string>>()
+// 首页 / 新对话首发:还没有会话时先上屏的那条(previewSend)记下按下发送的时刻;建好会话后同一 messageID 的
+// stageSend 沿用它 —— 跳进会话页时气泡不换、「思考中」的计时不归零。
+const startedAt = new Map<string, number>()
 let sequence = 0
 
-export function stageSend(
-  sessionID: string,
-  parts: unknown[],
-  options: { messageID?: string; agent?: string; model?: ModelRef; command?: boolean } = {},
-) {
+function optimisticSend(sessionID: string, parts: unknown[], options: SendOptions): PendingSendPreview {
   const input = parts as Part[] // 调用方交的是发出去的 prompt parts,引擎还没分配 id。
   const id = options.messageID ?? `pending-send-${++sequence}`
   const model = v1PromptModelFields(options.model) as { model?: UserMessage["model"] }
-  const item: Pending = {
-    after: [...(observed.get(sessionID) ?? [])].sort().at(-1),
-    command: options.command ?? false,
+  const created = startedAt.get(id) ?? Date.now()
+  startedAt.delete(id)
+  return {
     message: {
       id,
       sessionID,
       role: "user",
-      time: { created: Date.now() },
+      time: { created },
       agent: options.agent ?? "",
       model: model.model ?? { providerID: "", modelID: "" },
     },
     parts: input.map((part, index) => ({ ...part, id: `${id}-${index}`, sessionID, messageID: id })),
   }
+}
+
+/** 首页 / 新对话首发:会话还没建,只给宿主页一份临时投影(不进任何会话的待认领表)。 */
+export function previewSend(parts: unknown[], options: SendOptions & { messageID: string }): PendingSendPreview {
+  startedAt.delete(options.messageID) // 失败后原样重发:从这一次按下重新计时。
+  const preview = optimisticSend("", parts, options)
+  startedAt.set(options.messageID, preview.message.time.created)
+  return preview
+}
+
+export function stageSend(sessionID: string, parts: unknown[], options: SendOptions & { command?: boolean } = {}) {
+  const item: Pending = {
+    after: [...(observed.get(sessionID) ?? [])].sort().at(-1),
+    command: options.command ?? false,
+    ...optimisticSend(sessionID, parts, options),
+  }
+  const id = item.message.id
   // 同一 messageID 原样重发(未确认受理后的重试)只留一条。
   setPending((all) => ({ ...all, [sessionID]: [...(all[sessionID] ?? []).filter((entry) => entry.message.id !== id), item] }))
   return () => void setPending((all) => ({ ...all, [sessionID]: (all[sessionID] ?? []).filter((entry) => entry !== item) }))

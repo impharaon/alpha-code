@@ -9,7 +9,7 @@ spec_version: 3
 review:
   rounds: 2           # R1 审 4875af11e2 全文;R2 审 4875af11e2..6e372bc83f 修订范围(同一 Claude Opus 审查员,只读,非作者)
   reviewed_sha: "6e372bc83f"
-  verdict: "R2 FIX-THEN-MERGE;三处更正已落到本版(§10 R2 行);D13 owner 2026-11-20 定为计划目录移到引擎数据目录;规格 v1 经 owner 2026-11-20 批准后由编排器冻结;冻结后落入实现期修订 1(会话行三处只取 deny 并接管 session/context.ts 一行、资格判定专属原因 protected-config、片 ② 计划核对的契约事实、片 ⓪ 的 oh-my-zsh 例外),依据 owner 2026-11-20「两件都同意」;实现期修订 2(片 ② 检查点、终审 R1、确认审查 R2 定下的契约事实;`CODEPUPPY_ENV_FILE` 并入 CF-4;上级目录节点沿配置路径、真实路径与每个配置路径节点的真实上级链;软链一族收口为残留 R10 / R11,§1 (a) 相应收窄)"
+  verdict: "R2 FIX-THEN-MERGE;三处更正已落到本版(§10 R2 行);D13 owner 2026-11-20 定为计划目录移到引擎数据目录;规格 v1 经 owner 2026-11-20 批准后由编排器冻结;冻结后落入实现期修订 1(会话行三处只取 deny 并接管 session/context.ts 一行、资格判定专属原因 protected-config、片 ② 计划核对的契约事实、片 ⓪ 的 oh-my-zsh 例外),依据 owner 2026-11-20「两件都同意」;实现期修订 2(片 ② 检查点、终审 R1、确认审查 R2 定下的契约事实;`CODEPUPPY_ENV_FILE` 并入 CF-4;上级目录节点沿配置路径、真实路径与每个配置路径节点的真实上级链;软链一族收口为残留 R10 / R11,§1 (a) 相应收窄);实现期修订 3(#1804,D18,2026-12-14):覆盖判定把上级目录节点读成只冻结节点,本次修订范围待独立审查"
 owners: [owner]
 last_reviewed: 2026-11-20
 ---
@@ -186,7 +186,7 @@ export type ProcessFenceProfileInput = { /* 既有字段不变 */ configFence: r
 (deny file-write* (literal "<ancestor>") …)                   ; CF ancestors
 ```
 
-- 第二块:每条规则锚点(`path`;`dat-files` 取 `dir/x`)的每一级上级目录,从父目录起到 `/` 之前,**沿真实路径与配置路径(未解析)各算一遍,并加上每个配置路径节点所在真实位置的上级链**,按 device + inode 去重(大小写、firmlink 按身份归一;软链节点留链自己的名字);只拒写节点本身,目录里新建 / 改名 / 删文件照常(P-08)。配置路径上的节点若是软链,拒写落在链节点本身(删、换、改名都被拒)。写不进 profile 的节点(绝对路径含 `"`、`\` 或控制字符)只丢它自己,规则与其余节点照留,计划不因它失败(R11)。
+- 第二块:每条规则锚点(`path`;`dat-files` 取 `dir/x`)的每一级上级目录,从父目录起到 `/` 之前,**沿真实路径与配置路径(未解析)各算一遍,并加上每个配置路径节点所在真实位置的上级链**,按 device + inode 去重(大小写、firmlink 按身份归一;软链节点留链自己的名字);只拒写节点本身,目录里新建 / 改名 / 删文件照常(P-08)。运行期放行的覆盖判定按同一语义读这一块(下面 `processFenceRulesCover`,D18):这样的节点若在某条放行之下(作为项目打开、或在 W3 之下)就算已覆盖,不再签发,批准它也不会在编译后核对里失败;实现期修订 2 时 plan.md 记下的「这样的节点作为项目走签发路径」(`plan.md:307`)由 D18 取代。配置路径上的节点若是软链,拒写落在链节点本身(删、换、改名都被拒)。写不进 profile 的节点(绝对路径含 `"`、`\` 或控制字符)只丢它自己,规则与其余节点照留,计划不因它失败(R11)。
 - 位置与三份设计的合入顺序:CF 两块写在 N4 之后,与 C1 同侧;X1/X2 在放行块之后、N1 之前。任一合入顺序下 CF 都在 X1 之后;CF 与 C1 都只含拒绝,彼此先后无关。约束只有一条:**任何放行文件写入的规则都不得渲染在 CF 之后。**
 - 大小写:扩展名写成显式的 `[dD][aA][tT]`,不依赖卷的大小写规则(P-08 大小写一项)。
 - W 行:删 W2(当前环境根)与 W6(`<XDG_CONFIG_HOME>/opencode`)两行 —— CF 末尾拒绝本来就盖过它们,删行是让放行块如实反映「围栏可以写什么」;另删 W10(`~/.zsh_sessions`)与 W19(`~/.zcompdump*`)两行 —— 它们的内容会被围栏外的 zsh 执行(P-12),这一步不依赖 CF,单独成片先落(D15、D12 ⓪)。删 W16(`~/.opencode`):计划目录移到引擎数据目录后,围栏里没有任何写者需要它(D13;与 `plan.ts` 接管同在片 ④)。`WRITABLE_ROOT_IDS` 同步。
@@ -207,9 +207,20 @@ export type ProcessFenceWriteRules = { allow: ProcessFenceWriteRule[]; deny: Pro
  *    (`(allow file* …)`、`(deny file* …)`)同样抛 —— 渲染点从不写这种形状。
  *  C1 按兄弟设计的渲染(stored-credentials-fence §4.5,同一种收尾写法)落在这条规则里,无需另立文法。 */
 export function processFenceWriteRules(profile: string): ProcessFenceWriteRules
-/** 已覆盖 = 某条 allow 盖住 directory 或其祖先,且没有 deny 盖住它:subpath / regex 盖住 directory 或其祖先、literal 等于 directory。
- *  大小写折叠照旧(折叠只会让 deny 多盖,结果是多签一次;X1 盖不过 CF,多签不放开任何位置)。 */
-export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory: string): boolean
+/** 已覆盖(kind = "directory",默认)= 这个文件夹里的写入在这份规则下落得了地:
+ *  · 某条 allow 盖住 directory 或其祖先(subpath / literal 等于、regex 命中);
+ *  · 且没有 deny 盖住它:subpath / regex 盖住 directory 或其祖先;literal 等于 directory 时看 directory 之下
+ *    (按 fenceNameKey 前缀,regex 取其锚定字面前缀)有没有别的拒写规则 ——
+ *    有 ⇒ 它是渲染点写的上级目录节点(CF ancestors / C1 上级目录块)。seatbelt 的 literal 只匹配节点本身,
+ *         只挡这个文件夹被改名 / 移走 / 删除 / chmod / 改时间,不挡里面的新建 / 改名 / 删文件 ⇒ 不扣(D18);
+ *    没有 ⇒ 受保护文件、软链节点、N5 管道这类 literal,照旧扣。
+ *  kind = "file" 判这一个写目标本身:只有 subpath 沿祖先匹配,literal / regex 只匹配目标本身(既有,`aa1a8426b2`)。
+ *  大小写折叠照旧,与 APFS 和 seatbelt 的同名判定一致(P-08 大小写一项)。
+ *  纯判定,不抛,不改 profile:计划器只以 `deny: []` 调它,渲染点不读它。决定性的消费者是 `server.ts:1134` 的 generationWrites
+ *  (已覆盖 ⇒ 不签发)与 `server.ts:1166` 的编译后核对(每个已批准目录都必须已覆盖,否则这次放行失败,#1872)。
+ *  有了后者,两个方向的误判都会被用户碰到:误判「不覆盖」⇒ 批准过的文件夹放行失败(E9);误判「覆盖」⇒ 不签发而写不进。
+ *  所以判据必须等于 seatbelt 的实际语义,不再偏向任何一侧。 */
+export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory: string, kind: "directory" | "file" = "directory"): boolean
 ```
 
 - `server.ts:621-632`:`writeRules` 换成上面的结构,`generationWrites` 传 `{ allow: [...writeRules.allow, ...本代已放行 / 放行中目录], deny: writeRules.deny }`;解析失败的既有处理(记一行、整代不签发)不变。另一个调用方 `process-fence-workspaces.ts:238`(别的代带过来的放行)传 `{ allow: <那组>, deny: [] }` —— CF 之内的文件夹在那之前已被资格判定拦下(§4.3)。
@@ -425,10 +436,11 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 | D11 改动之前留下的内容、硬链别名与仍在运行的旧代脱离进程不在保证内;不做 inode 重建、不审计旧内容 | P-08 `HL-KF.out`;同一窗口里对话本可直接写入任意内容,只关别名不能让那段时间留下的状态变可信;无迁移(用户级原则 6)。与 sibling D9 同向。**编排器确认(2026-11-20)**:接受,不做 inode 重建、不审计旧内容 |
 | D12 体量 L;五片,各自留下可用产品:⓪ 删 W10、W19 两行(独立,先落,D15);① L1–L3(引擎两个已接管文件 + 新接管 `session/context.ts:136` 一行 + `packages/ext/src/policy/index.ts` 的 `ruleset()` 返回点过滤);② CF(暂不含 CF-9、CF-11)+ W2 / W6 删行 + 放行解析器认得拒写块、覆盖判定扣掉拒写、资格判定拦 CF 之内 + 计划器预建 + 主进程写 / 删显式文件、模型底表、种子与监听 + 登记簿 —— 必须一次合入,否则 sidecar 的写入会被拒、本代运行期放行会被停;③ 工具策略写消息 + `mutate` 串行 + 把 CF-11 加进 CF;④(在 ② 之后)`plan.ts` 接管与其登记(§4.8)+ CF-9 为整个 `~/.opencode` + 删 W16 —— 三者同一片,已有 `~/.opencode/plan` 的机器在旧路径不可写的同一刻拿到新路径;单独成片是为了让 ② 不夹带上游接管、保持原子 | 依赖关系见 §4;P-11、P-12、P-14 |
 | D13 **owner 定(2026-11-20)**:计划目录移到引擎数据目录 `<XDG_DATA_HOME>/opencode/plan`(`path.join(global.data, "plan")`),接管 `packages/core/src/plugin/plan.ts` 的这一个路径值(§4.8);CF-9 为整个 `~/.opencode`,删 W16,谁都不建 `~/.opencode`(ADR-019 对计划助手也成立)。owner 原话(回复编排器的三选一,A = 改存到引擎数据目录):「我建议 A：改存到引擎数据目录」—— 同时是这次新增上游接管的同意。落选:允许围栏内只以目录形式建出 `~/.opencode` —— 预备好的目录树可改名或克隆进来(`DOT.out` f、g);主进程预建 `~/.opencode/plan` —— 与 ADR-019 owner 裁决冲突;不许建也不搬 —— 在没有 `~/.opencode` 的机器上拿掉计划文件这项能力 | P-08 `vnode-type` 一项、P-13、P-14;`DOT.out`、`DOT3.out`;ADR-019(2026-07-07);R1 第 4 项 |
-| D14 运行期放行与 CF 共存:解析器只认渲染点写出的两种拒写表头与三种条目、按括号配平定块尾,读成 deny;已覆盖 = 在某条 allow 下且不在任何 deny 下;CF 的目录位置并入 `checkWorkspaceDirectory` 的受保护关系,只拦同一或在内,原因取专属值 `protected-config`(排在既有 HOME / 状态根判定之后),界面一句「这个文件夹是 Code Puppy 或引擎存放配置的位置，对话里不能写入。」(规格 v1) | P-11;`PARSER.out`、`ATT-KF2-X1-*.out`;R1 第 1 项 |
+| D14 运行期放行与 CF 共存:解析器只认渲染点写出的两种拒写表头与三种条目、按括号配平定块尾,读成 deny;已覆盖 = 在某条 allow 下且不在任何 deny 下(上级目录节点的 literal 只冻结节点,不扣,D18);CF 的目录位置并入 `checkWorkspaceDirectory` 的受保护关系,只拦同一或在内,原因取专属值 `protected-config`(排在既有 HOME / 状态根判定之后),界面一句「这个文件夹是 Code Puppy 或引擎存放配置的位置，对话里不能写入。」(规格 v1) | P-11;`PARSER.out`、`ATT-KF2-X1-*.out`;R1 第 1 项 |
 | D15 删 W10、W19:二者的内容会被围栏外的 zsh 执行,删行后围栏内写入 EPERM;应用终端输出不变,唯一例外是 oh-my-zsh 形状的启动多一行 `rm: … Operation not permitted`(owner 2026-11-20「两件都同意」:保留修复,规格写明例外);W8(历史,只读进历史列表)保留 | P-12;`CFD/r1/run/Z.out`、`Z-pty-*.norm`;`18c897b7d7` `process-fence-zsh-startup.test.ts`;R1 第 3 项 |
 | D16 会话行「只取 deny」落在会话行的每一处读取:引擎 `configured()`(既有 L2)、会话上下文 `session/context.ts:136`(新接管一行,owner 2026-11-20「两件都同意」即同意)、ext `ruleset()`(返回点过滤,交互与无人值守同一处);`schedule/check.ts:301` 在固定关闭的实验开关后面,不改。当时的退路(只在 ext 里补,Code Mode 目录里仍可能列出被拒的工具)不再需要 | P-06(实现期追加三条);`CFD/r3/SESSION-ROW.out`、`SNAPSHOT-ROW.out`;实现期返还 2026-11-20 |
 | D17 软链一族到此收口(编排器裁决,片 ② 确认审查 R2):冻结的是配置路径的每个节点、真实路径的每个节点与每个配置路径节点的真实上级链;只出现在软链目标文字里的软链目录记为 R10(闭合 = INT-safety I-27 的逐段解析),写不进 profile 的路径节点记为 R11(丢节点、记一行,不拒绝 fork);§1 (a) 按此收窄,使其按原文成立 | 片 ② 终审 / R2;`impl-fence-slice2/evidence/` 的 `final3-red-*.log`、`r2-r11-red.log` |
+| D18 覆盖判定把上级目录节点读成只冻结节点(#1804,设计裁决 2026-12-14,非 owner 批准事项;不增删任何用户可见的限制,AC-02 原文不变):目录种类下,deny literal 等于该目录**且**其下另有拒写规则时不扣(它是渲染点写的 CF / C1 上级目录节点),其下没有拒写规则的 literal(受保护文件、软链节点、N5 管道)照旧扣;候选修正 `1dd5094c58`(`process-fence-profile.ts:639-640`)判为正确,E9 的期望(批准包含 CF 位置的文件夹 ⇒ 签发,里面那一处仍 EPERM)不改。旧结论「literal 等于目录 ⇒ 不覆盖,走签发路径、多签一次无害」(§4.2 原契约、`plan.md:307`、`:309`)是有意的保守偏置;#1872(`4ea3f8e21b`)在 `server.ts:1166` 加了编译后核对、把「已覆盖」当成「profile 真的放得进写入」之后,这个偏置变成批准包含配置位置的文件夹必败(E9 红,`/tmp/ac1804b/pw.dbg1.log:24`「approved directory did not survive profile compilation」)。修正只改判定,不改 profile:渲染点不读它(`:486-495`、`:511`),计划器、工作区、Homebrew 只以 `deny: []` 调它;顺带 `server.ts:1134` 不再为已在放行之下的上级目录节点(W3 下的 userData、修订 2 B 的项目)多签一次 | 读:`process-fence-profile.ts:486-495`(CF 上级目录节点 = 每条规则锚点的 dirname 链 + via,写成 `(deny file-write* (literal …))`)、`:511`(C1 同形)、`:639-640`;`server.ts:1134`、`:1166`。实测(observation,`sandbox-exec`,macOS 26.7.1;`~/.cache/alpha-orch/2026-12-14/e9-coverage/` 的 `granted.sb`、`control-subpath.sb`、`control-noanc.sb`、`probe.sh`、`probe.out`):`granted.sb` 取自 E9 计划器签发后的 profile(`/tmp/ac1804c/e9-after/planner-granted.sb`,只换路径前缀),关键三行 `(subpath ".../user-config") ; W1`、CF 块内 `(subpath ".../user-config/opencode")`、`(deny file-write* … (literal ".../user-config") …) ; CF 上级目录节点`;文件夹里新建 / 建子目录并写入 / 改名 / 删除 / 建软链都成功,`opencode/` 下新建、追加、经新软链写入、硬链出来、整目录改名移走、`rm -rf` 都 EPERM,文件夹本身 chmod / 改时间 / 改名(含移进另一个已放行目录)都 EPERM。两条已知的坏:literal 换成 subpath ⇒ 文件夹里的写入全部 EPERM(证明探针看得见「盖住下面」);删掉上级目录节点那一行 ⇒ 文件夹 chmod、改时间、连同 `opencode/` 整个改名移走都成功(证明那条 literal 冻结的正是节点本身)。实现方回报(inference,未重跑):E9 前后四份 profile `cmp` 逐字节相同(已复核 `/tmp/ac1804c/e9-{before,after}/*.sb`)、`project-writable` 真引擎 15/0、`directory-write-approval` 16/0、`bin/check --static` 通过 |
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |

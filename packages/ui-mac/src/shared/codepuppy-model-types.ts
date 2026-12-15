@@ -207,6 +207,8 @@ export type CatalogRefreshFailure = {
   retrying?: boolean
 }
 
+export type CatalogFailureMeta = Pick<CatalogRefreshFailure, "manual" | "retrying">
+
 /** REQ-237 `#1556`(方案 §2.1 / I10):两份目录的刷新结局**各自**保存 —— 一份成功只清它自己那一格,
  *  另一份的失败仍可见。`codepuppy-catalog-health` invoke 与 `codepuppy-catalog-failure` 推送都发这个汇总。 */
 export type CatalogRefreshHealth = { platform: CatalogRefreshFailure | null; byok: CatalogRefreshFailure | null }

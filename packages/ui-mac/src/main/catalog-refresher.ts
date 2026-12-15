@@ -1,23 +1,13 @@
-// REQ-237 `#1555`(方案 docs/design/req236-catalog-and-model.md §2.1 / §2.10)—— 远程模型目录的**唯一**刷新入口。MAIN-ONLY。
-//
-// 此前有三个散落的刷新点:启动(fire-and-forget)、**每次** sidecar 换代前 `await syncLiveAllowlist`
-// (每 10 分钟的令牌续期都先白等远端目录,owner 机实测 23 次平均 4.0s、6 次等满 8s)、零调用的
-// `models-platform-live` IPC。现在只有这里一个入口,它:
-//
+// REQ-237 `#1555`(方案 docs/design/req236-catalog-and-model.md §2.1 / §2.10)—— 远程模型目录的**唯一**刷新入口。MAIN-ONLY。它:
 //   - 同步返回、永不抛错、永不被 respawn / 发送 / 启动 await —— 目录请求挂死也挡不住任何一次 fork;
-//   - 只在四个触发点发起:boot、身份**真的**变化(续期每次都会触发 onChanged,标签不变 = 纯续期,不拉)、
-//     每 30 分钟、manual;首试 8s、超时后 1s 补试一次(在 syncLiveAllowlist 里,计入同一轮),之后等下一个触发点;
-//   - 冷启动时存着的令牌已过期(App 关了超过一个续期周期就是这样):boot 那一轮先不发 —— 网关对坏 bearer
-//     回退默认 edition(alpha-platform worker.ts `GET /v1/models` 的 optional auth),拉回来的是别人的清单,而
-//     纯续期不再重拉,它会一直钉到下一个触发点。改为等开机续期落定:续期结束(成功或失败)都会走 onChanged
-//     → requestCatalogRefresh("identity-change"),那时用当刻的令牌补发这一轮;续期失败就照旧按过期令牌拉,不饿死。
-//   - 单飞:同一时刻至多一轮在途。在途时到来的触发并入在途那一轮;只有身份变化例外 —— 在途那一轮带的是旧身份,
-//     它的结果由 syncLiveAllowlist 的序号 + 身份仲裁丢弃(不写盘、不改 health),本模块在它落定后立刻补一轮。
+//   - 只在四个触发点发起:boot、身份**真的**变化(标签不变 = 纯续期,不拉)、每 30 分钟、manual;首试超时 1s 后补试一次;
+//   - 冷启动令牌已过期:boot 那一轮先不发(网关对坏 bearer 回退默认 edition,纯续期又不重拉,错清单会钉住),等开机
+//     续期落定(成功或失败都走 onChanged → "identity-change")后用当刻的令牌补发;续期失败也照发,不饿死。
+//   - 单飞:在途时到来的触发并入在途那一轮;身份变化例外 —— 旧身份那一轮的结果由 syncLiveAllowlist 丢弃,落定后立刻补一轮。
 //
-// `#1556`(方案 §2.1 / §2.3):两份文档 —— 平台目录 V3(`/v1/models`,有登录态就带 bearer)与 BYOK 预置目录 v1
-// (`/v1/byok-catalog`,**从不带凭据**)。每份文档各自单飞;BYOK 文档与身份无关,所以纯身份变化不拉它、冷启动也
-// 不等续期。BYOK 文档经 adoptByokCatalog(本文件,纯函数)按方案 §2.3 规则 1–5 采纳;拉取失败、校验失败、未登录
-// 都不写 LKG,已有条目从不因失败减少(I5)。两份的刷新结局按文档分别记(codepuppy-catalog-health.ts,I10)。
+// `#1556`(方案 §2.1 / §2.3):两份文档各自单飞 —— 平台目录(`/v1/models`,有登录态就带 bearer)与 BYOK 预置目录
+// (`/v1/byok-catalog`,**从不带凭据**,与身份无关:纯身份变化不拉、冷启动不等续期)。BYOK 经 adoptByokCatalog 按
+// §2.3 规则 1–5 采纳;失败都不写 LKG,条目从不因失败减少(I5)。两份结局按文档分别记(codepuppy-catalog-health.ts,I10)。
 //
 // 刷新器只写「已下载」(LKG);fork 前钉成「已应用」的是 spawnLocalServer → pinAppliedCatalog(codepuppy-live-allowlist.ts)。
 import { app } from "electron"
@@ -37,8 +27,7 @@ export type CatalogRefreshReason = "boot" | "identity-change" | "interval" | "ma
 export type DownloadedCatalogChange = { platformChanged: boolean; byokChanged: boolean }
 
 const INTERVAL_MS = 30 * 60_000
-// `#2017`:boot / 身份变化那一轮遇到可自愈失败(isTransientCatalogFailure)按这张表补试;补试期间上报 `retrying`,
-// 渲染层不报错。任何新一轮(manual / interval / boot / 身份变化)都取消挂着的补试;在途时点了 manual ⇒ 结局按手动报。
+// `#2017`:boot / 身份变化那一轮的可自愈失败按表补试(结局带 `retrying`),新一轮取消补试;在途时点 manual ⇒ 结局带 `manual`。
 const DEFAULT_STARTUP_BACKOFF_MS = [3_000, 10_000, 30_000] as const
 let backoffDelays: readonly number[] = DEFAULT_STARTUP_BACKOFF_MS
 let backoffTimer: ReturnType<typeof setTimeout> | undefined
@@ -106,14 +95,11 @@ export function requestCatalogRefresh(reason: CatalogRefreshReason): void {
 
 function runRound(reason: CatalogRefreshReason, attempt = 0) {
   clearTimeout(backoffTimer)
-  backoffTimer = undefined
   inFlight = true
   manualJoined = reason === "manual"
   const startup = reason === "boot" || reason === "identity-change"
-  const meta = (code: string) => ({
-    manual: manualJoined,
-    retrying: startup && !manualJoined && attempt < backoffDelays.length && isTransientCatalogFailure(code),
-  })
+  const retrying = (code: string) => startup && !manualJoined && attempt < backoffDelays.length && isTransientCatalogFailure(code)
+  const meta = (code: string) => ({ ...(manualJoined && { manual: true }), ...(retrying(code) && { retrying: true }) })
   let failedCode: string | undefined
   const userDataPath = app.getPath("userData")
   const before = readCatalogSnapshot(userDataPath)?.fetchedAt
@@ -127,18 +113,15 @@ function runRound(reason: CatalogRefreshReason, attempt = 0) {
       if (rerunForIdentity) {
         rerunForIdentity = false
         runRound("identity-change")
-      } else if (failedCode !== undefined && meta(failedCode).retrying) {
-        backoffTimer = setTimeout(() => !inFlight && runRound(reason, attempt + 1), backoffDelays[attempt])
-        backoffTimer.unref?.()
+      } else if (failedCode !== undefined && retrying(failedCode)) {
+        ;(backoffTimer = setTimeout(() => !inFlight && runRound(reason, attempt + 1), backoffDelays[attempt])).unref?.()
       }
     })
 }
 
-/** 测试用:换补试间隔表(不传 = 默认表),并取消挂着的补试。 */
 export function configureCatalogBackoffForTest(delaysMs: readonly number[] = DEFAULT_STARTUP_BACKOFF_MS) {
   backoffDelays = delaysMs
   clearTimeout(backoffTimer)
-  backoffTimer = undefined
 }
 
 // ── BYOK 预置目录(`#1556`)───────────────────────────────────────────────────────────────────────

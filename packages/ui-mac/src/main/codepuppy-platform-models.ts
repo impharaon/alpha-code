@@ -16,14 +16,11 @@
 // 单飞、永不被 respawn 或启动 await(`#1555`)。picker 的 models-catalog 读取不刷新。
 //
 // REQ-109 #595(owner 裁决 2026-07-24):**BYOK 段不再受平台任何干预**(V3 已删 `byok_providers`)。
-// `#1556` 起 BYOK 目录是另一份文档(catalog-refresher.ts 拉取采纳,本机已应用副本见 codepuppy-live-allowlist.ts),
-// 从不按账户 / edition 收窄。失败域也随之隔离:平台目录契约不兼容经 reportContractFailure 独立上报
-// (renderer Banner 的 a-contract-failure 面),**不得**再让 models-catalog IPC 整体失败 ——
-// 那会连本地 BYOK 一起阵亡。契约:docs/contracts/byok-availability.md。
+// `#1556` 起 BYOK 目录是另一份文档(catalog-refresher.ts),从不按账户 / edition 收窄。平台目录契约不兼容经
+// reportContractFailure 独立上报,**不得**让 models-catalog IPC 整体失败(会连本地 BYOK 一起阵亡)。契约:docs/contracts/byok-availability.md。
 //
-// #1084(#987 CHOICE=A / DECIDE #1078):syncLiveAllowlist 的**每一条**出路都经 reportCatalogRefresh
-// 落到用户可观察出口(codepuppy-catalog-health → renderer Banner)。此前分类码只到函数返回值为止,
-// 三个刷新入口没有一个消费它 —— 「失败处理」写得再好,用户永远看不到。`#1556`:只写「platform」那一格。
+// #1084(#987 CHOICE=A / DECIDE #1078):syncLiveAllowlist 的**每一条**出路都经 reportCatalogRefresh 落到用户可观察出口
+// (codepuppy-catalog-health,只写「platform」那一格);`meta` 由刷新器给出手动 / 补试中标记(`#2017`)。
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { httpErrorCode } from "./platform-error-code"
 import { ContractIncompatibleError, decodeJsonContract, isContractIncompatibleError } from "@codepuppy/contracts-consumer"
@@ -34,7 +31,7 @@ import { classifyNetFailure, type NetFailure } from "@opencode/schema/codepuppy-
 import { getLogger } from "./logging"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import type { CloudResult, PlatformLiveModel } from "../preload/types"
-import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
+import type { CatalogFailureMeta, EffectiveCatalog } from "../shared/codepuppy-model-types"
 import { getModelCatalog } from "./codepuppy-models"
 import {
   type CatalogSnapshot,
@@ -135,30 +132,24 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
   }
 }
 
-/** 一轮刷新:拉网关目录并同步到本地 catalog LKG(成功才写;失败保留 last-known,fail-open),返回本轮
- *  最后一次拉取的结果。唯一调用方是 catalog-refresher.ts(单飞)。首试最多 8 秒;timeout 约 1 秒后补试
- *  一次(补试也最多 8 秒),补试计入本轮 —— 返回的 Promise 覆盖整轮,刷新器据此保证同一时刻至多一个
- *  在途请求。新刷新或账号身份变化使旧轮失效,包括旧轮的写盘与契约/目录 health 上报。 */
+/** 一轮刷新:拉网关目录,成功才写本地 catalog LKG(失败保留 last-known),返回本轮最后一次拉取的结果。唯一调用方是
+ *  catalog-refresher.ts(单飞)。首试最多 8 秒,timeout 约 1 秒后补试一次并计入本轮(返回的 Promise 覆盖整轮)。
+ *  新刷新或账号身份变化使旧轮失效,包括旧轮的写盘与契约/目录 health 上报。 */
 let syncedThisSession = false
-export async function syncLiveAllowlist(
-  userDataPath: string,
-  meta: (code: string) => { manual?: boolean; retrying?: boolean } = () => ({}),
-): Promise<PlatformModelsResult> {
+export async function syncLiveAllowlist(userDataPath: string, meta: (code: string) => CatalogFailureMeta = () => ({})): Promise<PlatformModelsResult> {
   const sequence = ++refreshSequence
   const identity = getAuthIdentityTag()
   const current = () => sequence === refreshSequence && identity === getAuthIdentityTag()
   const refresh = async (attempt: number) => {
     const r = await fetchModels(attempt)
     if (!current()) return r
-    // #1084(#987 CHOICE=A):刷新结局在**这里**落到用户可观察出口 —— 刷新器的每个触发点共用本函数,
-    // 所以调用点吞不掉分类码。成功走到末尾清空出口;下面每一条提前返回都必须先上报,否则那条路径又变回静默。
+    // #1084:成功走到末尾清空出口;下面每一条提前返回都必须先上报,否则那条路径又变回静默。
     if ("error" in r) {
       reportCatalogRefresh("platform", r.error, meta(r.error))
       return r
     }
     try {
-      // writeCatalogSnapshot 再校验一次同一份判据后才落盘 —— 写侧与读侧共用一个校验函数,
-      // 「什么算有效缓存」在本仓只有一份定义。
+      // writeCatalogSnapshot 再校验一次同一份判据后才落盘(写侧与读侧共用一个校验函数)。
       const written = writeCatalogSnapshot(userDataPath, {
         fetchedAt: new Date().toISOString(),
         edition: r.edition,

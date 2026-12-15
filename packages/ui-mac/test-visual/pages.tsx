@@ -86,7 +86,7 @@ const catalog = {
 const keys = Object.fromEntries(
   catalog.byokProviders.map((p) => [p.id, { configured: p.id === "deepseek", source: p.id === "deepseek" ? "keychain" : "none" }]),
 ) as ProviderKeyStatus
-const summary = { balanceFen: 0, walletUsedFen: 0, plan: null, usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 }, usageSeries: [] } as unknown as AccountSummary
+const summary = { balanceFen: 0, walletUsedFen: 0, plan: { id: "none", status: "none" }, usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 }, usageSeries: [] } as unknown as AccountSummary
 const signedOut = scene === "onboarding"
 installPreloadStub({
   catalog,

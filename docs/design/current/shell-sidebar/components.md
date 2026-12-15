@@ -4,7 +4,7 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-11-12
+last_reviewed: 2026-12-15
 review_after: 2027-01-16
 ---
 
@@ -33,5 +33,5 @@ review_after: 2027-01-16
 | 首页(标题、托盘)与首页右栏(文件 / 终端) | `#home-right-panel`(活稿 `#direction-2026-11` 节) | [`2026-11-18-ui-refresh/`](../../2026-11-18-ui-refresh/frame.html) | 2026-11-18 | —(待开票) | — | `codepuppy-ui/codepuppy-new-session.tsx` · `home.css` · `session-rail/files/*` · `session-rail/terminal/*` | 设计定稿 |
 | 无项目空状态 | `#home-empty`(活稿 `#direction-2026-11` 节) | [`2026-11-18-ui-refresh/`](../../2026-11-18-ui-refresh/frame.html) | 2026-11-18 | —(待开票) | — | `renderer/sidebar/codepuppy-sidebar.tsx`(`.codepuppy-sidebar-empty-projects`) | 设计定稿 |
 | 深色层次 | `#home-dark`(活稿 `#direction-2026-11` 节) | [`2026-11-18-ui-refresh/`](../../2026-11-18-ui-refresh/frame.html) | 2026-11-18 | —(待开票) | — | `codepuppy-ui/tokens.css`(三个主题块) | 设计定稿 |
-| 账户菜单(从窄轨头像展开) | `#account-menu`(活稿 `#direction-2026-11` 节) | [`2026-11-18-ui-refresh/`](../../2026-11-18-ui-refresh/frame.html) | 2026-11-18 | —(待开票) | — | `renderer/sidebar/codepuppy-sidebar.tsx` · `sidebar/account-popover.css` | 设计定稿 |
+| 账户菜单(从窄轨头像展开的 288px 卡片式弹层:身份栏 + 账户现值卡 + 订阅 / 充值 + 动作行 + 单行外观切换 + 退出登录 + 可复制版本号;浮层外框不出焦点环) | `#account-menu`(活稿 `#direction-2026-11` 节;帧 [`frames/account-menu.html`](frames/account-menu.html)) | [`2026-12-15-account-popover-classic/`](../../2026-12-15-account-popover-classic/frame.html)(取代 [`2026-11-18-ui-refresh/`](../../2026-11-18-ui-refresh/frame.html) 的扁平菜单) | 2026-12-15 | ac#2018 | — | `packages/ui-mac/src/renderer/shell/rail-menu.tsx`(`RailAccountMenu`)· 样式 `shell/shell.css`(`.ui-acct-*`)· `design-system/components.css`(`.ui-pop` 外框焦点) | 已实现,待合并 |
 | 有界滚动(三种侧栏的条目区、设置页内容、侧拉抽屉正文各自纵向滚到底;标题 / 筛选 / 底栏不动) | `#shell-scroll-and-clean-preview` | [`2026-12-07-1994-ux-convergence/`](../../2026-12-07-1994-ux-convergence/frames.html#shell-scroll-and-clean-preview) | 2026-12-07 | ac#1994 | — | `design-system/components.css`(`.cs-body` · `.page` · `.ui-sheet-b` 纵向滚动;`.main` · `.cs` 补 `min-height:0`) | 已实现,待合并 |

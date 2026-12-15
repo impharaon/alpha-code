@@ -1805,9 +1805,8 @@ describe("窄栏更新状态条(REQ-147)", () => {
     trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
     click(trigger)
     await flush(10)
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node).startsWith("检查更新"))
-    expect(item, "菜单里没有「检查更新」").toBeDefined()
-    item!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    const item = [...document.querySelectorAll(".ui-acct-pop button")].find((node) => text(node).startsWith("检查更新"))
+    expect(item, "头像弹层里没有「检查更新」").toBeDefined()
     click(item)
     await flush(10)
     expect(shell.calls.check).toBe(1)
@@ -1940,11 +1939,12 @@ describe("窄栏更新状态条(REQ-147)", () => {
   })
 })
 
-// #1934(DESIGN-v033-shell-layout-a11y §4.13):头像菜单的账户段与设置「账户与用量」读同一份登录态与同一份账户现值。
+// #1934(DESIGN-v033-shell-layout-a11y §4.13):头像弹层的账户段与设置「账户与用量」读同一份登录态与同一份账户现值。
 // 尚未读到登录态不当未登录;已登录没邮箱写「已登录」;摘要三类分开;登出 / 换号之后不再显示上一个账号的数。
-// 反向验证(实测):把菜单的登录态初值改回 `{ status: "logged-out" }` ⇒「尚未读到」转红;去掉 DropdownMenu 的打开回调 ⇒
-// 「打开菜单就取」转红;「查看套餐」不先标记过期 ⇒「回到窗口一定重取」转红。
-describe("头像菜单的账户段(#1934)", () => {
+// #2018 B3:弹层改成经典卡片式(身份栏 + 现值卡 + 订阅 / 充值 + 动作行 + 外观三段 + 退出登录 + 版本号),0.3.8 的链路一条不少。
+// 反向验证(实测):把弹层的登录态初值改回 `{ status: "logged-out" }` ⇒「尚未读到」转红;去掉 Popover 的打开回调 ⇒
+// 「打开弹层就取」转红;「查看套餐 / 充值」不先标记过期 ⇒「回到窗口一定重取」转红。
+describe("头像弹层的账户段(#1934 · #2018)", () => {
   type AuthState = import("../src/preload/types").AuthState
   type AccountSummary = import("../src/preload/types").AccountSummary
 
@@ -1957,13 +1957,14 @@ describe("头像菜单的账户段(#1934)", () => {
     usage: { todayTokens: 12_345, weekTokens: 0, tasksThisMonth: 0 },
     usageSeries: [],
   }
+  const IDENTITY = { version: "0.3.9", channel: "prod", commit: "abc1234", date: "2026-12-15", origin: "release", os: "macOS 15.3", arch: "arm64", engine: "2.2.5" }
 
-  /** main 那一侧:登录态(首读可以先压住,模拟「尚未读到」)、账户摘要、订阅页。 */
+  /** main 那一侧:登录态(首读可以先压住,模拟「尚未读到」)、账户摘要、订阅 / 充值页、构建标识。 */
   function accountMain(first: AuthState | undefined, summary: AccountSummary = activeSummary) {
     let current = first
     let push: (state: AuthState) => void = () => {}
     let releaseFirst: ((state: AuthState) => void) | undefined
-    const seen = { summary: 0, billing: [] as string[], login: 0, logout: 0 }
+    const seen = { summary: 0, billing: [] as string[], login: 0, logout: 0, links: [] as string[], checks: 0, schemes: [] as string[], settings: 0 }
     ;(window as unknown as { api: unknown }).api = {
       automations: NO_AUTOMATIONS,
       auth: {
@@ -1973,6 +1974,7 @@ describe("头像菜单的账户段(#1934)", () => {
       },
       account: { summary: async () => (seen.summary++, summary) },
       cloud: { openBillingPage: async (page: string) => void seen.billing.push(page) },
+      buildIdentity: async () => IDENTITY,
     }
     return {
       seen,
@@ -1986,40 +1988,46 @@ describe("头像菜单的账户段(#1934)", () => {
     }
   }
 
-  async function mountMenu(seen: { login: number; logout: number }) {
+  async function mountMenu(seen: ReturnType<typeof accountMain>["seen"]) {
     const shell = await import("../src/renderer/shell/index")
     mount(() =>
       shell.RailAccountMenu({
         api: {
           login: () => void seen.login++,
           logout: () => void seen.logout++,
-          openLink() {},
-          checkUpdates() {},
+          openLink: (url) => void seen.links.push(url),
+          checkUpdates: () => void seen.checks++,
           installUpdate() {},
           subscribeUpdater: () => () => {},
         },
         colorScheme: () => "light",
-        setColorScheme() {},
-        onOpenSettings() {},
+        setColorScheme: (scheme) => void seen.schemes.push(scheme),
+        onOpenSettings: () => void seen.settings++,
       }),
     )
     await flush(30)
     return shell
   }
 
+  // happy-dom 没有动画事件,关上的 Kobalte 弹层可能带 data-closed 留在 DOM 里;只看打开着的那一个。
+  const panel = () => document.querySelector(".ui-acct-pop:not([data-closed])")
   const openMenu = async () => {
     const trigger = host.querySelector('[aria-label="账户与偏好"]')
-    expect(trigger, "头像菜单未挂载").not.toBeNull()
+    expect(trigger, "头像弹层未挂载").not.toBeNull()
     trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
     click(trigger)
     await flush(30)
+    expect(panel(), "点头像没有展开弹层").not.toBeNull()
   }
-  /** 菜单里按顺序出现的标签与条目文字。 */
-  const menuLines = () => [...document.querySelectorAll(".ui-pop-label, [role='menuitem']")].map((node) => text(node))
+  /** 弹层里按顺序出现的文字:身份栏(名字、第二行、徽标)、现值卡每行「名称 值」、每个按钮。 */
+  const menuLines = () =>
+    [...(panel()?.querySelectorAll(".ui-acct-name, .ui-acct-sub, .ui-acct-head .ui-badge, .ui-acct-card dt, button") ?? [])].map((node) =>
+      node.tagName === "DT" ? `${text(node)} ${text(node.nextElementSibling)}` : text(node),
+    )
+  const buttonOf = (label: string) => [...(panel()?.querySelectorAll("button") ?? [])].find((node) => text(node) === label) as HTMLElement | undefined
   const chooseItem = async (label: string) => {
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node) === label)
-    expect(item, `菜单里没有「${label}」`).toBeDefined()
-    item!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    const item = buttonOf(label)
+    expect(item, `弹层里没有「${label}」`).toBeDefined()
     click(item)
     await flush(30)
   }
@@ -2033,22 +2041,25 @@ describe("头像菜单的账户段(#1934)", () => {
     accountState.resetAccountSummaryForTests()
   })
 
-  test("尚未读到登录态时写「正在读取账户…」,既不出登录也不出退出;读到未登录后只给「登录」", async () => {
+  test("尚未读到登录态时写「正在读取账户…」,既不出登录也不出退出;读到未登录后只给「登录 / 注册」", async () => {
     const main = accountMain(undefined)
     await mountMenu(main.seen)
     await openMenu()
     expect(menuLines()).toContain("正在读取账户…")
-    for (const absent of ["未登录", "登录", "退出登录"]) expect(menuLines()).not.toContain(absent)
+    for (const absent of ["未登录", "登录 / 注册", "退出登录", "账户与用量"]) expect(menuLines()).not.toContain(absent)
 
     await main.set(loggedOut)
     expect(menuLines()).toContain("未登录")
-    expect(menuLines()).toContain("登录")
+    expect(menuLines()).toContain("登录后同步平台额度与云能力")
+    expect(menuLines()).toContain("登录 / 注册")
     expect(menuLines()).not.toContain("退出登录")
-    await chooseItem("登录")
+    expect(menuLines()).not.toContain("账户与用量")
+    await chooseItem("登录 / 注册")
     expect(main.seen.login).toBe(1)
+    expect(panel(), "点了登录弹层应收起").toBeNull()
   })
 
-  test("已登录没有邮箱:写「已登录」与计费方式;打开菜单就取账户现值,会员、余额、今日用量分开写;「账户与用量」进设置的账户一节", async () => {
+  test("已登录没有邮箱:写「已登录」与计费方式;打开弹层就取账户现值,会员徽标、7 天额度、余额、今日用量分开写;「账户与用量」进设置的账户一节", async () => {
     const main = accountMain(signedIn)
     const shell = await mountMenu(main.seen)
     expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
@@ -2060,44 +2071,103 @@ describe("头像菜单的账户段(#1934)", () => {
     const lines = menuLines()
     expect(lines[0]).toBe("已登录")
     expect(lines).toContain("平台计费")
+    expect(lines).toContain("专业版")
     expect(lines).not.toContain("未登录")
-    expect(lines).not.toContain("登录")
+    expect(lines).not.toContain("登录 / 注册")
     expect(lines).toContain("退出登录")
-    expect(lines.some((line) => line.startsWith("专业版 · 7 天 剩余 62 额度 · ") && line.endsWith("重置"))).toBe(true)
-    // I-24:平台仍给 window5h,菜单不再写 5 小时额度。
+    expect(lines.some((line) => line.startsWith("7 天额度 剩余 62 额度 ") && line.endsWith("重置"))).toBe(true)
+    // 额度条按已用画(读屏读百分比)。
+    expect(panel()!.querySelector("[role='meter']")?.getAttribute("aria-valuenow")).toBe("38")
+    // I-24:平台仍给 window5h,弹层不写 5 小时额度。
     expect(lines.join("\n")).not.toMatch(/5 ?小时/)
     expect(lines.join("\n")).not.toContain("免费额度")
     expect(lines).toContain("余额 ¥1,284.50")
     // #2000:界面上不写「token」,用量按万写。
     expect(lines).toContain("今日用量 1.2 万")
     expect(lines.join("\n")).not.toMatch(/token|词元/i)
+    // 会员给「充值」与「管理订阅」,不给「查看套餐」;没有走势数据不画近 14 天。
     expect(lines).not.toContain("查看套餐")
+    expect(lines).toContain("充值")
+    expect(lines).toContain("管理订阅")
+    expect(lines.some((line) => line.startsWith("近 "))).toBe(false)
 
     await chooseItem("账户与用量")
     expect(shell.shellMode()).toBe("settings")
     expect(shell.settingsSectionNow()).toBe("account")
+    expect(panel(), "点了「账户与用量」弹层应收起").toBeNull()
     shell.setShellMode("chat")
   })
 
-  test("没有会员给「查看套餐」:先标记过期再打开订阅页,回到窗口一定重取", async () => {
-    const main = accountMain(signedIn, { ...activeSummary, plan: { id: "none", status: "none" } })
+  test("没有会员:徽标写「未开通会员」,给「查看套餐」与「充值」;两者都先标记过期再打开钱包页,回到窗口一定重取", async () => {
+    const series = Array.from({ length: 20 }, (_, i) => ({ date: `2026-12-${String(i + 1).padStart(2, "0")}`, tokens: (i + 1) * 10_000 }))
+    const main = accountMain(signedIn, { ...activeSummary, plan: { id: "none", status: "none" }, usageSeries: series })
     await mountMenu(main.seen)
     await openMenu()
-    expect(menuLines()).toContain("余额 ¥1,284.50")
-    // I-24:免费用户只说明每月有免费额度,不写数额;紧挨着「查看套餐」。
     const lines = menuLines()
-    expect(lines[lines.indexOf("查看套餐") - 1]).toBe("免费用户每月有免费额度")
+    expect(lines).toContain("未开通会员")
+    expect(lines).toContain("余额 ¥1,284.50")
+    // I-24:免费用户只说明每月有免费额度,不写数额。
+    expect(lines).toContain("会员 免费用户每月有免费额度")
     expect(lines.filter((line) => line.includes("免费额度") && /\d/.test(line))).toEqual([])
+    expect(lines).not.toContain("管理订阅")
+    // 近 14 天走势只取最后 14 个点。
+    expect(lines.some((line) => line.startsWith("近 14 天"))).toBe(true)
+    expect(panel()!.querySelector(".ui-spark")?.getAttribute("aria-label")).toContain("7.0 万")
+
     await chooseItem("查看套餐")
     expect(main.seen.billing).toEqual(["subscription"])
-    const beforeFocus = main.seen.summary
+    let beforeFocus = main.seen.summary
+    window.dispatchEvent(new Event("focus"))
+    await flush(30)
+    expect(main.seen.summary).toBe(beforeFocus + 1)
+
+    await openMenu()
+    await chooseItem("充值")
+    expect(main.seen.billing).toEqual(["subscription", "recharge"])
+    beforeFocus = main.seen.summary
     window.dispatchEvent(new Event("focus"))
     await flush(30)
     expect(main.seen.summary).toBe(beforeFocus + 1)
   })
 
-  // R1 审计:菜单开着时账户现值才回来,整份条目重建 ⇒ 键盘焦点所在的「退出登录」节点被拆掉,焦点掉到 body,回车不起作用。
-  test("用键盘打开菜单、焦点移到「退出登录」之后账户现值才回来:焦点仍在同一个节点上,回车照样退出", async () => {
+  test("设置、外观三段、检查更新、帮助与反馈各走自己的入口;版本号点一下复制完整构建标识并写「已复制」", async () => {
+    const main = accountMain(loggedOut)
+    const copied: string[] = []
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (value: string) => void copied.push(value) } })
+    try {
+      await mountMenu(main.seen)
+      await openMenu()
+      expect(buttonOf("版本 0.3.9"), "弹层底部没有版本号").toBeDefined()
+      // 外观:当前方案是浅色,点「深色」只切方案、弹层不收起。
+      const segment = [...panel()!.querySelectorAll(".ui-seg-item")].map((node) => text(node))
+      expect(segment).toEqual(["浅色", "深色", "系统"])
+      await chooseItem("深色")
+      expect(main.seen.schemes).toEqual(["dark"])
+      expect(panel(), "切外观不该收起弹层").not.toBeNull()
+
+      await chooseItem("版本 0.3.9")
+      const { formatBuildIdentity } = await import("../src/shared/build-identity")
+      expect(copied).toEqual([formatBuildIdentity(IDENTITY)])
+      expect(buttonOf("已复制"), "复制后没有写「已复制」").toBeDefined()
+      expect(panel(), "复制版本号不该收起弹层").not.toBeNull()
+
+      await chooseItem("帮助与反馈")
+      expect(main.seen.links).toEqual(["https://codepuppy.cn/feedback"])
+      await openMenu()
+      await chooseItem("检查更新")
+      expect(main.seen.checks).toBe(1)
+      await openMenu()
+      await chooseItem("设置")
+      expect(main.seen.settings).toBe(1)
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard
+    }
+  })
+
+  // R1 审计:弹层开着时账户现值才回来 ⇒ 键盘焦点所在的「退出登录」节点不能被拆掉重建(焦点会掉到 body)。
+  test("弹层开着、焦点在「退出登录」上之后账户现值才回来:焦点仍在同一个节点上,照样退出", async () => {
     const main = accountMain(signedIn)
     const replies: Array<(summary: AccountSummary) => void> = []
     ;(window as unknown as { api: { account: { summary: () => Promise<AccountSummary> } } }).api.account.summary = () => {
@@ -2105,31 +2175,26 @@ describe("头像菜单的账户段(#1934)", () => {
       return new Promise<AccountSummary>((resolve) => replies.push(resolve))
     }
     await mountMenu(main.seen)
-    const trigger = host.querySelector('[aria-label="账户与偏好"]') as HTMLElement
-    trigger.focus()
-    key(trigger, "Enter")
-    await flush(30)
-    expect(replies.length, "打开菜单应发出一次取值").toBe(1)
-    expect(text(document.activeElement)).toBe("账户与用量")
-    key(document.activeElement, "ArrowDown")
-    await flush(30)
-    const logout = document.activeElement as HTMLElement
-    expect(text(logout)).toBe("退出登录")
+    await openMenu()
+    expect(replies.length, "打开弹层应发出一次取值").toBe(1)
+    const logout = buttonOf("退出登录")!
+    logout.focus()
+    expect(document.activeElement).toBe(logout)
 
     replies[0]!(activeSummary)
     await flush(30)
     expect(menuLines()).toContain("余额 ¥1,284.50")
     expect(logout.isConnected, "「退出登录」的节点被拆掉重建了").toBe(true)
-    expect(document.activeElement, "焦点掉出了菜单").toBe(logout)
+    expect(document.activeElement, "焦点掉出了弹层").toBe(logout)
 
-    key(document.activeElement, "Enter")
+    click(logout)
     await flush(30)
     expect(main.seen.logout).toBe(1)
   })
 
   // #2000:手机号登录没有邮箱 ⇒ 名字写打码手机号、头像写它的第一个字(与设置「账户与用量」同一个写法)。
-  // 已登录的旧会话是续期时才拿到手机号的:那一次推送必须送达菜单,否则要重新登录才看得到。
-  test("#2000 手机号登录没有邮箱:续期带来打码手机号后,头像与账户段写它", async () => {
+  // 已登录的旧会话是续期时才拿到手机号的:那一次推送必须送达弹层,否则要重新登录才看得到。
+  test("#2000 手机号登录没有邮箱:续期带来打码手机号后,头像与身份栏写它", async () => {
     const main = accountMain(signedIn)
     await mountMenu(main.seen)
     expect(host.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe("已登录")
@@ -2141,7 +2206,7 @@ describe("头像菜单的账户段(#1934)", () => {
     expect(menuLines()[0]).toBe("138****0002")
   })
 
-  test("换号、登出之后菜单不再显示上一个账号的数", async () => {
+  test("换号、登出之后弹层不再显示上一个账号的数", async () => {
     const accountA: AuthState = { ...signedIn, account: { email: "a@example.com" } }
     const main = accountMain(accountA)
     await mountMenu(main.seen)
@@ -2156,7 +2221,7 @@ describe("头像菜单的账户段(#1934)", () => {
 
     await main.set(loggedOut)
     expect(menuLines()).toContain("未登录")
-    expect(menuLines().some((line) => line.startsWith("余额") || line.startsWith("今日") || line.startsWith("专业版"))).toBe(false)
+    expect(menuLines().some((line) => line.startsWith("余额") || line.startsWith("今日") || line === "专业版")).toBe(false)
   })
 })
 

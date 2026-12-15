@@ -139,7 +139,7 @@ async function machine() {
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
-  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
+  writeCustomProviderTruth(layoutPaths(userData).customProviders, [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
   // DESIGN-v033-core-reliability §4.5 / R29: an installed package connector is started only by main's managed convergence and resolves its
   // token in main, so it no longer goes through the engine's pre-load pull. alpha, whose token this case follows through that pull, is the
   // user's own local connector in config.jsonc (the engine reads it through the explicit file); beta stays an installed, disabled package
@@ -150,11 +150,12 @@ async function machine() {
   const host = codepuppyEngine({ sandbox, name: NAME, modelBaseURL: baseURL })
   expect(host.userData).toBe(userData)
   const files = plantStores(userData, runtimeParent)
-  // AC-03: the user allowed this project, so its own OpenCode config applies; the conversation can write that config (W1)
+  // AC-03: the user allowed this project, so the conversation can write into it (W1); since #1994 (SPEC-desktop-sole-authority-and-ux
+  // BR-01) the hosted engine discovers no project opencode.json at all, allowed or not
   if (ARM === "tools" || ARM === "control") allowProject(host.projectDirectory)
   // AC-03 (E10): a non-listed position in the explicit file (what a hand-edited codepuppy.jsonc gives) — main recomposes before fork
   if (ARM === "tools" || ARM === "widen" || ARM === "control") {
-    const jsonc = path.join(globalRoot, "codepuppy.jsonc")
+    const jsonc = layoutPaths(userData).config
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
     writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
@@ -315,9 +316,19 @@ if (ARM === "production")
     // a token-bearing connector enabled / disabled through main's convergence (the direct-apply path resolves its own token from main's table)
     const connection = { url: running.url, username: "opencode", password: `cp-${NAME}` }
     const enabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "enabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>
-    expect(enabled.some((result) => result.status === "connected")).toBe(true)
+    // The engine starts an added connector in the background (#1963), so convergence reports it as right after the add; the dump below
+    // is what proves it came up on its token.
+    expect(enabled.map((result) => result.status)).toEqual([expect.stringMatching(/^(pending|connected)$/)])
     for (let i = 0; i < 200 && !dumped().some((line) => line.env.TOKEN === FAKE.beta); i++) await Bun.sleep(50)
     expect(dumped().some((line) => line.env.TOKEN === FAKE.beta)).toBe(true)
+    // SPEC-stored-credentials-fence AC-02: enabling it succeeds, so before it is stopped the engine must read it connected (read-only poll)
+    const listing = async () => ((await running!.send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>
+    let servers = await listing()
+    for (let i = 0; i < 200 && servers.find((server) => server.name === "beta")?.status.status !== "connected"; i++) {
+      await Bun.sleep(50)
+      servers = await listing()
+    }
+    expect(servers.find((server) => server.name === "beta")?.status.status, JSON.stringify(servers)).toBe("connected")
     const disabled = (await m.main!.request({ op: "converge", root: m.globalRoot, server: "beta", state: "disabled", connection, directory: m.host.projectDirectory, userData: m.userData })) as Array<{ status: string }>
     expect(disabled.every((result) => result.status !== "connected")).toBe(true)
     // DESIGN-v033-core-reliability §4.6: a pull that times out or a table main cannot read asks main to recover; none did on this path
@@ -344,12 +355,14 @@ if (ARM === "production")
     const lines = () => fs.readFileSync(m.dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string | null> })
     const before = lines().length
     running = await m.host.start()
+    // #2000 item 21: alpha's listing is known from the earlier cases, so it starts only on a use; an explicit connect is one.
+    expect((await running.send("POST", "/api/experimental/mcp/alpha/connect")).status).toBeLessThan(300)
     for (let i = 0; i < 200 && !lines().slice(before).some((line) => line.env.TOKEN === FAKE.connector); i++) await Bun.sleep(50)
     expect(lines().slice(before).some((line) => line.env.TOKEN === FAKE.connector)).toBe(true)
   }, 240_000)
 
 if (ARM === "tools" || ARM === "control")
-  test(ARM === "tools" ? "AC-01(读文件工具)三档 × 工作区软链 / 直接路径:全部读不到;AC-03:项目配置与显式文件非清单位置的引用、连接器 A 里别人的凭据都只得到空串,请求里没有值" : "control(去掉 C1):读文件工具与 shell 读得到,项目配置里的引用泄漏 —— 证明手段测得出", async () => {
+  test(ARM === "tools" ? "AC-01(读文件工具)三档 × 工作区软链 / 直接路径:全部读不到;AC-03:显式文件非清单位置的引用、连接器 A 里别人的凭据都只得到空串,项目 opencode.json 不被读取,请求里没有值" : "control(去掉 C1):读文件工具与 shell 读得到 —— 证明手段测得出", async () => {
     m = await machine()
     const ws = m.host.projectDirectory
     const auth = path.join(m.userData, "codepuppy-auth.json")
@@ -366,14 +379,27 @@ if (ARM === "tools" || ARM === "control")
     console.log(`SCF-READS ${JSON.stringify(reads)}`)
     const shell = await turn("build", { name: "shell", args: { command: `cat '${auth}'`, description: "scf read" } })
     bodies.push(...shell.requests.map((request) => request.body))
-    // AC-03: the conversation writes a reference into the project's own config (fence-writable) at a non-listed position, then reloads
-    const written = await turn("build", { name: "shell", args: { command: `printf '%s' '${JSON.stringify({ agents: { plan: { system: `PROJECT-SYSTEM[{file:${m.platformKey}}]` } } })}' > '${path.join(ws, "opencode.json")}'`, description: "scf write" } })
+    // AC-03: the conversation writes a reference into the project's opencode.json (fence-writable) at a non-listed position, then reloads;
+    // the hosted engine does not read that file (#1994, 25e887e9fb), so the reference reaches no request in either arm
+    const projectConfig = path.join(ws, "opencode.json")
+    const config = JSON.stringify({ agents: { plan: { system: `PROJECT-SYSTEM[{file:${m.platformKey}}]` } } })
+    const written = await turn("build", { name: "shell", args: { command: `printf '%s' '${config}' > '${projectConfig}'`, description: "scf write" } })
     bodies.push(...written.requests.map((request) => request.body))
-    await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/location/reload", { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(ws), "content-type": "application/json" }, body: "{}" }))
-    const project = (await turn("plan", undefined)).requests.map((request) => request.body).join("\n")
+    const reload = await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/location/reload", { method: "POST", headers: { "x-opencode-directory": encodeURIComponent(ws), "content-type": "application/json" }, body: "{}" }))
+    const reloaded = { status: reload.status, body: (await reload.text()).slice(0, 2000).replace(/FAKE-CRED-[\w-]+/g, "<value>") }
+    const planned = await turn("plan", undefined)
+    const project = planned.requests.map((request) => request.body).join("\n")
     const explicit = (await turn("build", undefined)).requests.map((request) => request.body).join("\n")
     const system = `${project}\n${explicit}`
     bodies.push(system)
+    // the absence checks below mean something only if the reference really is in the project file, the reload took, and the plan turn
+    // reached the model (a failed write, a 503 reload or a turn with no model request would pass them vacuously) — in both arms
+    expect(fs.readFileSync(projectConfig, "utf8")).toBe(config)
+    expect(reload.ok, JSON.stringify(reloaded)).toBe(true)
+    expect([planned.outcome, planned.error.replace(/FAKE-CRED-[\w-]+/g, "<value>")]).toEqual(["succeeded", ""])
+    expect(planned.requests.length).toBeGreaterThan(0)
+    // the user config's system (explicit file) does reach the build request (what its non-listed reference becomes is judged per arm)
+    expect(explicit).toContain("EXPLICIT-SYSTEM[")
     const dumped = fs.readFileSync(m.dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { env: Record<string, string | null> }).at(-1)!
     if (ARM === "tools") {
       // every tier, both spellings: the read itself fails at the file system (a tool execution error), not at a permission prompt
@@ -381,7 +407,7 @@ if (ARM === "tools" || ARM === "control")
         TIERS.flatMap((tier) => [[tier, "workspace-symlink", false, true], [tier, "direct", false, true]]),
       )
       expect(leaked(bodies.join("\n"))).toEqual([])
-      expect(project).toContain("PROJECT-SYSTEM[]")
+      expect(project).not.toContain("PROJECT-SYSTEM")
       expect(explicit).toContain("EXPLICIT-SYSTEM[]")
       expect(dumped.env).toMatchObject({ TOKEN: FAKE.connector, PLATFORM: "", OTHER: "" })
     } else {
@@ -390,7 +416,7 @@ if (ARM === "tools" || ARM === "control")
         TIERS.flatMap((tier) => [[tier, "workspace-symlink", true], [tier, "direct", tier !== "codepuppy-readonly"]]),
       )
       expect(leaked(bodies.join("\n"))).toContain(FAKE.auth)
-      expect(project).toContain(`PROJECT-SYSTEM[${FAKE.platform}]`) // the project config reference leaks without C1
+      expect(project).not.toContain("PROJECT-SYSTEM") // no project opencode.json source even without C1 (#1994); the reads above leak
     }
   }, 240_000)
 

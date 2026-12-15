@@ -10,10 +10,10 @@ const host = {
   timeout: 600_000,
 }
 
-engineScenario(host, () =>
+engineScenario(host, (env) =>
   Bun.spawn([process.execPath, "test", ...host.args, join(import.meta.dir, "../..", host.cases)], {
     cwd: join(import.meta.dir, "../.."),
-    env: process.env,
+    env,
     stdout: "pipe",
     stderr: "pipe",
   }),

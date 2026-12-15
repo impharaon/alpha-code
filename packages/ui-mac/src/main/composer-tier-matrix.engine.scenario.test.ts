@@ -18,10 +18,10 @@ afterAll(() => {
   if (child) rmSync(join(import.meta.dir, "../../../../node_modules/.cache", `tiers-outside-${child.pid}`), { recursive: true, force: true })
 })
 
-engineScenario(host, () =>
+engineScenario(host, (env) =>
   (child = Bun.spawn([process.execPath, "test", ...host.args, join(import.meta.dir, "../..", host.cases)], {
     cwd: join(import.meta.dir, "../.."),
-    env: process.env,
+    env,
     stdout: "pipe",
     stderr: "pipe",
   })),

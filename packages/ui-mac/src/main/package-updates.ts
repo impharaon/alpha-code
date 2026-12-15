@@ -26,23 +26,29 @@ export function createPackageUpdateChecker(deps: {
       const result = await deps.sources.convertCandidate(candidateId)
       return result.ok ? result : undefined
     }
+    // A Git or folder source that lists several plugins in a marketplace manifest: the installed entry is the one whose
+    // plugin key gives the package ID (`local:<key>`, as capturedPluginIdentity names it).
+    const entryOf = (prepared: Awaited<ReturnType<Sources["prepareCapture"]>>) =>
+      prepared.kind === "package" ? prepared.candidateId : prepared.entries.find(item => "local:" + item.pluginKey.toLowerCase().replace(/[^a-z0-9._-]/g, "-") === graph.packageId)?.id
     if (source.kind === "npm" || source.kind === "mcp-registry") {
       const release = await deps.sources.latestRelease(source.kind === "npm" ? { kind: "npm", name: source.name } : { kind: "mcp-registry", serverName: source.serverName })
       const installed = source.version
       return { candidateId: release.candidateId, installed, latest: release.version, changed: release.version !== installed }
     }
     if (source.kind === "git") {
-      const prepared = await deps.sources.prepareCapture(await deps.sources.captureGit(source.repository, source.ref ?? "HEAD", source.path))
-      if (prepared.kind !== "package") return
-      const latest = (await converted(prepared.candidateId))?.capture.source.commit
-      return latest ? { candidateId: prepared.candidateId, installed: source.commit.slice(0, 12), latest: latest.slice(0, 12), changed: latest !== source.commit } : undefined
+      const capture = await deps.sources.captureGit(source.repository, source.ref ?? "HEAD", source.path)
+      const candidateId = entryOf(await deps.sources.prepareCapture(capture))
+      if (!candidateId) return
+      // A command entry is compared by the archive's commit; its locator never runs during a check.
+      const latest = deps.sources.isCommandCandidate(candidateId) ? capture.source.commit : (await converted(candidateId))?.capture.source.commit
+      return latest ? { candidateId, installed: source.commit.slice(0, 12), latest: latest.slice(0, 12), changed: latest !== source.commit } : undefined
     }
     if (source.kind === "marketplace") {
-      // A marketplace entry is found again through the marketplace that lists it: the repository it was installed from,
-      // or the ecosystem's official one when the entry points at a repository of its own.
+      // A marketplace entry is found again through the marketplace that lists it: the repository it was installed from
+      // (at the branch/tag the user named, HEAD when none), or the ecosystem's official one when the entry points at a repository of its own.
       const roots = [...new Set([source.repository, MARKETPLACE_REPOSITORIES[source.ecosystem]])]
       for (const root of roots) {
-        const capture = await deps.sources.captureGit(root, "HEAD").catch(() => undefined)
+        const capture = await deps.sources.captureGit(root, root === source.repository && source.ref ? source.ref : "HEAD").catch(() => undefined)
         const prepared = capture && await deps.sources.prepareCapture(capture).catch(() => undefined)
         const entry = prepared?.kind === "marketplace" ? prepared.entries.find(item => item.pluginKey === source.entryName) : undefined
         if (entry && deps.sources.isCommandCandidate(entry.id)) {
@@ -57,9 +63,8 @@ export function createPackageUpdateChecker(deps: {
     }
     // A local folder: the same path captured again; changed content is a different content digest.
     if (!source.path) return
-    const prepared = await deps.sources.prepareCapture(await deps.sources.captureFolder(source.path))
     // DESIGN-v033-plugins-preview-office §4.7: a folder marketplace entry is found again by its stable plugin key, not its display name.
-    const candidateId = prepared.kind === "package" ? prepared.candidateId : prepared.entries.find(item => "local:" + item.pluginKey.toLowerCase().replace(/[^a-z0-9._-]/g, "-") === graph.packageId)?.id
+    const candidateId = entryOf(await deps.sources.prepareCapture(await deps.sources.captureFolder(source.path)))
     if (candidateId && deps.sources.isCommandCandidate(candidateId)) return null
     const latest = candidateId && (await converted(candidateId))
     if (!candidateId || !latest) return

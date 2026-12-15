@@ -448,6 +448,29 @@ test("A2 same pinned source with changed real bytes updates its package instead 
   expect(after.ok && after.records.map((record) => record.desiredState)).toEqual(["enabled", "enabled"])
 }))
 
+// I-05: the import drawer's standalone Claude commands and agents are packages with no skill; they reach the engine on the hot path too.
+test("I-05 imported Claude commands and agents install from the drawer's captures and are listed for the engine without a reload", () => installerHarness(async (h) => {
+  const { detectExternalSources } = await import("./ecosystem-import")
+  const home = join(h.temporary, "home")
+  mkdirSync(join(home, ".claude", "commands", "frontend"), { recursive: true })
+  mkdirSync(join(home, ".claude", "agents"), { recursive: true })
+  writeFileSync(join(home, ".claude", "commands", "frontend", "component.md"), "---\ndescription: Make a component\n---\nMake a component.\n")
+  writeFileSync(join(home, ".claude", "agents", "writer.md"), "---\nname: writer\ndescription: Writes docs\n---\nWrite.\n")
+  const installed: unknown[] = []
+  for (const [index, draft] of detectExternalSources(home, "claude").entries()) {
+    if (!("capture" in draft.origin)) throw Error("expected a captured source")
+    const prepared = await h.sources.prepareCapture(draft.origin.capture)
+    if (prepared.kind !== "package") throw Error("expected one package")
+    const result = await h.install(h.request(prepared.candidateId, "request_i05_markdown_" + index))
+    if (!result.ok) throw Error(result.detail)
+    installed.push(...result.installed.map((item) => item.kind + ":" + item.sourceName))
+  }
+  expect(installed).toEqual(["command:frontend/component", "agent:writer"])
+  const snapshot = readRuntimeSnapshot(layoutPaths(h.temporary).engine)
+  expect(snapshot?.packages.flatMap((pkg) => pkg.entries.flatMap((item) => item.hostName && (item.entry.kind === "command" || item.entry.kind === "agent") ? [item.entry.kind] : [])).sort()).toEqual(["agent", "command"])
+  expect(h.reloads).toEqual([])
+}))
+
 function ownDraft(searchId: string, name = "own-report") {
   return { searchId, name, description: "My report format", files: [{ path: "skills/report/SKILL.md", text: "---\nname: report\ndescription: My report format\n---\nApply my report format.\n" }] }
 }

@@ -340,6 +340,109 @@ test("终端:有键盘焦点时外框换成焦点色,焦点离开就恢复;输�
   }
 })
 
+type TerminalHarness = { __ptySizes: Array<{ cols: number; rows: number }>; __ptyInput: string[] }
+
+/** 打开终端页签,等真画布出来、首个尺寸交给 PTY 并合并稳定。 */
+async function openTerminal(page: Page) {
+  await page.goto(`${base}rail-preview.html?scene=terminal`, { waitUntil: "networkidle" })
+  await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+  await page.getByRole("tab", { name: /终端/ }).click()
+  await page.locator("[data-codepuppy-terminal-output] canvas").waitFor()
+  await page.waitForTimeout(600)
+}
+
+const lastPtySize = (page: Page) => page.evaluate(() => (window as unknown as TerminalHarness).__ptySizes.at(-1))
+const railWidth = (page: Page) => page.evaluate(() => document.querySelector<HTMLElement>(".a-swk-rail-host")!.getBoundingClientRect().width)
+/** 一列多宽:画布宽 ÷ 列数(14px 等宽字约 8.4px)。 */
+const cellWidth = (page: Page, cols: number) => page.evaluate((cols) => document.querySelector("[data-codepuppy-terminal-output] canvas")!.getBoundingClientRect().width / cols, cols)
+
+/** 画布上提示符那一行(第一行)里最亮像素的亮度:画出来是浅色字;黑屏时整行都是深底(约 10)。 */
+async function promptBrightness(page: Page) {
+  const rect = await page.evaluate(() => {
+    const canvas = document.querySelector("[data-codepuppy-terminal-output] canvas")
+    const r = canvas?.getBoundingClientRect()
+    return r && r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: Math.min(r.width, 360), height: 18 } : undefined
+  })
+  if (!rect) return 0
+  const shot = (await page.screenshot({ clip: rect })).toString("base64")
+  return page.evaluate(async (src) => {
+    const image = new Image()
+    image.src = `data:image/png;base64,${src}`
+    await image.decode()
+    const canvas = document.createElement("canvas")
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext("2d")!
+    context.drawImage(image, 0, 0)
+    const { data } = context.getImageData(0, 0, image.width, image.height)
+    let max = 0
+    for (let i = 0; i < data.length; i += 4) max = Math.max(max, 0.2126 * data[i]! + 0.7152 * data[i + 1]! + 0.0722 * data[i + 2]!)
+    return Math.round(max)
+  }, shot)
+}
+
+// INT-desktop I-16:终端面板改宽后,终端里的列数(stty size)停在原来的值,内容不重排。
+// 右栏拖窄 / 拖宽(键盘一步 16px)后,终端按新宽度重算列数并把新尺寸交给 PTY;行数不变。
+// (场景里右栏上限是 900 − 480 = 420px,默认宽已贴近上限,所以先拖窄再拖回。)
+test("I-16 终端:右栏改窄、改宽后列数跟着变,新尺寸交给 PTY", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await openTerminal(page)
+    const before = await lastPtySize(page)
+    expect(before && before.cols > 10, "首个尺寸没交给 PTY —— 本次测量作废").toBe(true)
+    const cell = await cellWidth(page, before!.cols)
+    const wide = await railWidth(page)
+    await page.locator(".a-swk-rail-grip").focus()
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight")
+    await page.waitForTimeout(600)
+    const shrunk = wide - (await railWidth(page))
+    expect(shrunk, "右栏没变窄 —— 本次测量作废").toBeGreaterThanOrEqual(48)
+    const narrower = await lastPtySize(page)
+    expect(before!.cols - narrower!.cols, `右栏窄了 ${shrunk}px(约 ${Math.floor(shrunk / cell)} 列),列数 ${before!.cols} → ${narrower!.cols}`).toBeGreaterThanOrEqual(Math.floor(shrunk / cell) - 1)
+    expect(narrower!.rows).toBe(before!.rows)
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowLeft")
+    await page.waitForTimeout(600)
+    expect(await lastPtySize(page), "拖回原宽后列数没回到原来的值").toEqual(before)
+  } finally {
+    await page.close()
+  }
+}, 20_000)
+
+// INT-desktop I-17:从「审查」切回「终端」时黑屏,而且敲键没反应(要切换对话再回来才恢复)。
+// 右栏切到别的页签时终端正文被卸下(视图元素搬走),切回来:画面还在(提示符可见)、键盘直接打进终端;
+// 不在终端页签时改了右栏宽度,切回来按新宽度重算列数(隐藏期间量不出尺寸,不交 0 × 0)。
+test("I-17 终端:切到别的页签再切回来,画面还在、键盘直接能输入;隐藏期间改的宽度切回来生效", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await openTerminal(page)
+    expect(await promptBrightness(page), "第一次打开终端就没画出提示符 —— 本次测量作废").toBeGreaterThan(100)
+    const before = await lastPtySize(page)
+    const cell = await cellWidth(page, before!.cols)
+    const wide = await railWidth(page)
+
+    await page.getByRole("tab", { name: /文件/ }).click()
+    await page.locator("[data-codepuppy-terminal-output] canvas").waitFor({ state: "detached" })
+    await page.locator(".a-swk-rail-grip").focus()
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight")
+    await page.waitForTimeout(300)
+    const shrunk = wide - (await railWidth(page))
+    expect(shrunk, "右栏没变窄 —— 本次测量作废").toBeGreaterThanOrEqual(48)
+
+    await page.getByRole("tab", { name: /终端/ }).click()
+    await page.locator("[data-codepuppy-terminal-output] canvas").waitFor()
+    await page.waitForTimeout(600)
+    expect(await promptBrightness(page), "切回终端后黑屏(提示符不见了)").toBeGreaterThan(100)
+    const sizes = await page.evaluate(() => (window as unknown as TerminalHarness).__ptySizes)
+    expect(sizes.every((size) => size.cols > 2 && size.rows > 1), `交给 PTY 的尺寸里有隐藏时量出的空尺寸:${JSON.stringify(sizes)}`).toBe(true)
+    expect(before!.cols - sizes.at(-1)!.cols, `隐藏期间右栏窄了 ${shrunk}px,切回来列数 ${before!.cols} → ${sizes.at(-1)!.cols}`).toBeGreaterThanOrEqual(Math.floor(shrunk / cell) - 1)
+
+    await page.keyboard.type("ls")
+    expect(await page.evaluate(() => (window as unknown as TerminalHarness).__ptyInput.join("")), "切回终端后键入没进终端").toBe("ls")
+  } finally {
+    await page.close()
+  }
+}, 20_000)
+
 // ───────────────────────── 0.3.7 #file-preview-code:代码文件 ─────────────────────────
 
 async function openText(page: Page, relPath: string, ready: string) {

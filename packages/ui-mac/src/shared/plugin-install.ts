@@ -35,7 +35,7 @@ export type McpConfigLeafV1 =
   | { type: "remote"; transport?: "http" | "sse"; url: string; headers?: Record<string, string>; timeout?: number; timeouts?: McpTimeouts; oauth?: false | { clientId?: string; clientSecret?: string; scope?: string; redirectUri?: string } }
 export type PackageSourceV1 =
   | { kind: "catalog" }
-  | { kind: "marketplace"; ecosystem: "claude" | "codex"; repository: string; commit: string; path: string; entryName: string }
+  | { kind: "marketplace"; ecosystem: "claude" | "codex"; repository: string; ref?: string; commit: string; path: string; entryName: string }
   | { kind: "mcp-registry"; serverName: string; version: string; publisher: { kind: "github"; account: string } | { kind: "domain"; domain: string } }
   | { kind: "npm"; ecosystem: "opencode"; name: string; version: string; integrity: string }
   | { kind: "created" }
@@ -129,7 +129,7 @@ export function validSource(input: unknown): input is PackageSourceV1 {
   if (input.kind === "catalog" || input.kind === "created") return exact(input, ["kind"])
   if (input.kind === "local-folder") return exact(input, ["kind", "path"]) && (input.path === undefined || nonempty(input.path))
   if (input.kind === "git") return exact(input, ["kind", "repository", "ref", "commit", "path"]) && nonempty(input.repository) && (input.ref === undefined || nonempty(input.ref)) && nonempty(input.commit) && typeof input.path === "string"
-  if (input.kind === "marketplace") return exact(input, ["kind", "ecosystem", "repository", "commit", "path", "entryName"]) && (input.ecosystem === "claude" || input.ecosystem === "codex") && nonempty(input.repository) && nonempty(input.commit) && typeof input.path === "string" && nonempty(input.entryName)
+  if (input.kind === "marketplace") return exact(input, ["kind", "ecosystem", "repository", "ref", "commit", "path", "entryName"]) && (input.ecosystem === "claude" || input.ecosystem === "codex") && nonempty(input.repository) && (input.ref === undefined || nonempty(input.ref)) && nonempty(input.commit) && typeof input.path === "string" && nonempty(input.entryName)
   if (input.kind === "npm") return exact(input, ["kind", "ecosystem", "name", "version", "integrity"]) && input.ecosystem === "opencode" && nonempty(input.name) && nonempty(input.version) && nonempty(input.integrity)
   return input.kind === "mcp-registry" && exact(input, ["kind", "serverName", "version", "publisher"]) && nonempty(input.serverName) && nonempty(input.version) && record(input.publisher) && (input.publisher.kind === "github" ? exact(input.publisher, ["kind", "account"]) && nonempty(input.publisher.account) : input.publisher.kind === "domain" && exact(input.publisher, ["kind", "domain"]) && nonempty(input.publisher.domain))
 }

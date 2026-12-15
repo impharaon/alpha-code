@@ -1346,3 +1346,36 @@ test("DESIGN-connector-local-reach: an unpinnable image draws no card; Docker's 
   expect(none.docker).toBeUndefined()
   expect(states).toBe(1)
 })
+
+// I-07:粘贴的 GitHub 地址 —— owner/repo 简写、#分支/标签/提交、/tree/<分支>/<子目录> 都认得;别的写法不认,交给其他 Git 托管或报错。
+test("I-07 a typed GitHub address resolves to repository, revision and subdirectory", async () => {
+  const { parseGitHubSource } = await sourcesModule()
+  const repo = "https://github.com/anthropics/claude-plugins-official"
+  for (const [text, expected] of [
+    ["anthropics/claude-plugins-official", { repository: repo, ref: "HEAD", path: "" }],
+    [" anthropics/claude-plugins-official#main ", { repository: repo, ref: "main", path: "" }],
+    ["anthropics/claude-plugins-official#v1.2.0", { repository: repo, ref: "v1.2.0", path: "" }],
+    [repo, { repository: repo, ref: "HEAD", path: "" }],
+    [repo + ".git#release/2026", { repository: repo, ref: "release/2026", path: "" }],
+    [repo + "/", { repository: repo, ref: "HEAD", path: "" }],
+    [repo + "/tree/main", { repository: repo, ref: "main", path: "" }],
+    [repo + "/tree/" + fixtureCommit + "/external_plugins/context7", { repository: repo, ref: fixtureCommit, path: "external_plugins/context7" }],
+  ] as const) expect(parseGitHubSource(text), text).toEqual(expected)
+  for (const text of ["anthropics", "a/b/c", "anthropics/claude-plugins-official#", "anthropics/claude-plugins-official#../x", "anthropics/claude-plugins-official#-x",
+    repo + "?tab=readme", repo + "/tree/main#dev", repo + "/blob/main/README.md", "http://github.com/a/b", "https://user@github.com/a/b", "https://gitlab.com/a/b"])
+    expect(parseGitHubSource(text), text).toBeUndefined()
+})
+
+// I-07 R1:/tree/<ref>/<子目录> 的段是百分号编码的 —— 解码后再走同样的校验;编码过的 `..` 照样拒。
+test("I-07 percent-encoded GitHub tree segments are decoded before they are checked", async () => {
+  const { createPluginSources, parseGitHubSource } = await sourcesModule()
+  const repo = "https://github.com/anthropics/claude-plugins-official"
+  expect(parseGitHubSource(repo + "/tree/main/external_plugins/%63ontext7")).toEqual({ repository: repo, ref: "main", path: "external_plugins/context7" })
+  expect(parseGitHubSource(repo + "/tree/release%2F2026/plugins")).toEqual({ repository: repo, ref: "release/2026", path: "plugins" })
+  for (const text of [repo + "/tree/main/external_plugins/%2e%2e", repo + "/tree/main/%2E%2E/%2e%2e/%2e%2e/secrets", repo + "/tree/main/a%2F..%2Fb", repo + "/tree/%2e%2e/x", repo + "/tree/main/..", repo + "/tree/main/bad%E0%A4"])
+    expect(parseGitHubSource(text), text).toBeUndefined()
+  const sources = createPluginSources({ catalog: async () => [], fetch: (url: string) => fixtureFetch(url.replace(/\/tar\.gz\/main$/, "/tar.gz/refs/heads/main")) })
+  const typed = parseGitHubSource(repo + "/tree/main/external_plugins/%63ontext7")!
+  const capture = await sources.captureGit(typed.repository, typed.ref, typed.path)
+  expect(capture.nodes.filter(node => node.kind === "file").length).toBeGreaterThan(0)
+})

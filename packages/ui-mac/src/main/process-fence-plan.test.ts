@@ -557,14 +557,20 @@ describeDarwin("planProcessFence", () => {
     const plan = planProcessFence(h.input, h.deps)
     const tail = plan.profile.slice(plan.profile.indexOf("(deny file-read* file-write*\n")).trimEnd().split("\n")
     expect(tail[0]).toBe("(deny file-read* file-write*")
-    expect(tail.slice(1, 8).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
+    expect(tail.slice(1, 17).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
       `(subpath "${USER_DATA}/credentials"`, `(subpath "${USER_DATA}/Crashpad"`,
       `(subpath "${USER_DATA}/state/migrations"`,
-      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/codepuppy-byok-keys.json"`, `(literal "${USER_DATA}/codepuppy.env"`,
+      // D24: every current and historical credential name in the current desktop root
+      `(subpath "${USER_DATA}/codepuppy-secrets"`, `(subpath "${USER_DATA}/alpha-secrets"`,
+      `(subpath "${USER_DATA}/codepuppy-mcp-secrets"`, `(subpath "${USER_DATA}/alpha-mcp-secrets"`,
+      `(literal "${USER_DATA}/codepuppy.env"`, `(literal "${USER_DATA}/alpha.env"`,
+      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/alpha-auth.json"`,
+      `(literal "${USER_DATA}/codepuppy-pkce.json"`, `(literal "${USER_DATA}/alpha-pkce.json"`,
+      `(literal "${USER_DATA}/codepuppy-byok-keys.json"`, `(literal "${USER_DATA}/alpha-byok-keys.json"`,
       `(subpath "${OFFICIAL_RUNTIME}"`,
     ])
-    expect(tail[8]!.startsWith("(deny file-write* ")).toBe(true)
-    expect(h.logs.some((l) => /credentialStores=7 rules/.test(l))).toBe(true)
+    expect(tail[17]!.startsWith("(deny file-write* ")).toBe(true)
+    expect(h.logs.some((l) => /credentialStores=16 rules/.test(l))).toBe(true)
   })
 
   test("正向:并集 = 默认 → recent → tab 栏;父目录 W4/W5 与受保护目录预建;addonPath 解析到 extraResources;日志一行账", () => {

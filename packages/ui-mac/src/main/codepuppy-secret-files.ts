@@ -189,6 +189,16 @@ export type CredentialLayout = {
   tables: Array<{ path: string; table: "secrets" | "connector-by-server" | "connector-by-run" | "package-by-key" }>
 }
 
+/**
+ * DESIGN-engine-config-fence §10 D24: every credential name a desktop root can hold — six keys, each under its current and its
+ * historical name (the two secret folders as directories, the rest as files). The same enumeration serves the current desktop
+ * root (a skipped or failed R1 rename, or a stray copy, leaves these in it) and the old root.
+ */
+function rootCredentialNames(root: string): CredentialLayout["fence"] {
+  return (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
+    [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(root, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const })))
+}
+
 export function credentialLayout(input: { userDataPath: string; officialRuntimeParent?: string; legacyUserDataPath?: string }): CredentialLayout {
   const paths = layoutPaths(input.userDataPath)
   return {
@@ -196,10 +206,8 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
       { path: paths.credentials, kind: "dir" },
       { path: paths.crashpad, kind: "dir" },
       { path: paths.migrations, kind: "dir" },
-      // A skipped or failed R1 rename leaves these sources in the new desktop root.
-      ...(["auth", "byokKeys", "envFile"] as const).map(key => ({ path: path.join(input.userDataPath, USER_DATA_LAYOUT[key]), kind: "file" as const })),
-      ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
-        [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const }))) : []),
+      ...rootCredentialNames(input.userDataPath),
+      ...(input.legacyUserDataPath ? rootCredentialNames(input.legacyUserDataPath) : []),
       ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const }] : []),
     ],
     tables: [

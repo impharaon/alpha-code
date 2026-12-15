@@ -38,9 +38,10 @@ describe("planCredentialStores", () => {
       { kind: "subpath", path: elsewhere },
       { kind: "subpath", path: path.join(userData, "Crashpad") },
       { kind: "subpath", path: path.join(userData, "state/migrations") },
-      { kind: "literal", path: path.join(userData, "codepuppy-auth.json") },
-      { kind: "literal", path: path.join(userData, "codepuppy-byok-keys.json") },
-      { kind: "literal", path: path.join(userData, "codepuppy.env") },
+      ...[["subpath", "codepuppy-secrets"], ["subpath", "alpha-secrets"], ["subpath", "codepuppy-mcp-secrets"], ["subpath", "alpha-mcp-secrets"],
+        ["literal", "codepuppy.env"], ["literal", "alpha.env"], ["literal", "codepuppy-auth.json"], ["literal", "alpha-auth.json"],
+        ["literal", "codepuppy-pkce.json"], ["literal", "alpha-pkce.json"], ["literal", "codepuppy-byok-keys.json"], ["literal", "alpha-byok-keys.json"]]
+        .map(([kind, name]) => ({ kind, path: path.join(userData, name!) })),
     ])
   })
 
@@ -113,4 +114,34 @@ test("current and historical legacy sensitive stores are protected without impor
   }
   expect(Object.keys(table).some(file => file.startsWith(legacy + path.sep))).toBe(false)
   expect(rules).toContainEqual({ kind: "subpath", path: path.join(userData, "state/migrations") })
+})
+
+// D24 ① (engine-config-fence §10): the current desktop root gets the same six keys × current and historical names as the old root.
+// A user-data migration publishes alpha-* copies there; a cleanup that failed leaves codepuppy-pkce.json / codepuppy-*secrets behind.
+test("D24 ①: historical and leftover credential names in the current desktop root are deny-only C1 stores, never imported", () => {
+  const files = [
+    ...["codepuppy-secrets", "codepuppy-mcp-secrets", "alpha-secrets", "alpha-mcp-secrets"].map(name => {
+      fs.mkdirSync(path.join(userData, name))
+      return { name, kind: "subpath" as const, file: path.join(userData, name, "x") }
+    }),
+    ...["codepuppy.env", "codepuppy-auth.json", "codepuppy-pkce.json", "codepuppy-byok-keys.json", "alpha.env", "alpha-auth.json", "alpha-pkce.json", "alpha-byok-keys.json"].map(name => ({ name, kind: "literal" as const, file: path.join(userData, name) })),
+  ]
+  for (const { file } of files) fs.writeFileSync(file, "FAKE-current-root-copy")
+  const stores = credentialLayout({ userDataPath: userData })
+  const rules = planCredentialStores(stores.fence, { realpath })
+  const identities = new Set<string>()
+  credentialFileIdentities(stores, identities)
+  const guard = credentialReferenceGuard(rules, identities, { realpath, stat, readRegular: readRegularFileNoFollow })
+  const table = readCredentialTable(stores.tables)
+  // The three names the ticket reproduces, then all twelve.
+  for (const name of ["alpha-pkce.json", "codepuppy-pkce.json", "alpha-secrets"]) expect(stores.fence.map(store => store.path)).toContain(path.join(userData, name))
+  for (const { name, kind, file } of files) {
+    expect(stores.fence, name).toContainEqual({ path: path.join(userData, name), kind: kind === "subpath" ? "dir" : "file" })
+    expect(rules, name).toContainEqual({ kind, path: path.join(userData, name) })
+    expect(guard.isStoreTarget(file), file).toBe(true)
+    expect(table).not.toHaveProperty(file)
+  }
+  // An ordinary file beside them is not a store (the rule is by name, not the whole root).
+  fs.writeFileSync(path.join(userData, "settings.json"), "{}")
+  expect(guard.isStoreTarget(path.join(userData, "settings.json"))).toBe(false)
 })

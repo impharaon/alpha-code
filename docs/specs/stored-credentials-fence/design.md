@@ -339,6 +339,8 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
 - 非 darwin 没有围栏(既有声明),表与拉取照样生效,C1 不渲染。
 - 写盘登记簿:`codepuppy-secret-files.ts` 那九行的根从 `W3` 改为 `main-only`(P-16)。
 
+**同步记录(2026-12-15,不是本设计的新决定)**:[DESIGN-engine-config-fence](../engine-config-fence/design.md) §10 D24(I-90)补齐当前桌面根 `<R>` 在 C1 里的名字。`credentialLayout` 对 `<R>` 与对旧桌面根用同一份枚举:六个键(`secrets`、`mcpSecrets`、`envFile`、`auth`、`pkce`、`byokKeys`)各取当前名与旧名 —— 两个密钥目录(`codepuppy-secrets`、`alpha-secrets`、`codepuppy-mcp-secrets`、`alpha-mcp-secrets`)按 `subpath`,其余八个文件按 `literal`;它取代上面块里 `<R>` 只列当前名的那几行,于是用户数据迁移带进 `<R>` 的旧名副本(`alpha-auth.json`、`alpha-pkce.json`、`alpha-byok-keys.json`、`alpha.env`、`alpha-secrets/`、`alpha-mcp-secrets/`)和清理没删掉的当前名残留同样拒读拒写,上级目录照第二块禁写。旧桌面根的枚举不变;所有 C1 消费者经同一函数自动带上。只加 C1 条目,不加用户可见的限制。
+
 ### 配置
 
 无新增配置键、无新开关。10 秒的拉取等待上限是代码常量。

@@ -82,7 +82,7 @@ export function prepareUserDataMigration(input: UserDataMigrationInput): UserDat
   // Both spellings may exist in an old root. Preserve the historical bytes in staging, publish the current one.
   const current = new Set(journal.manifest.map(file => file.path.split(sep)[0]))
   const shadowed = new Set<string>(Object.entries(LEGACY_USER_DATA).filter(([key, old]) => current.has(old) && current.has(USER_DATA_LAYOUT[key as keyof typeof LEGACY_USER_DATA])).map(([, old]) => old))
-  publishMigrationFiles(staging, input.userData, journal.manifest.filter(file => !shadowed.has(file.path.split(sep)[0])))
+  publishMigrationFiles(staging, input.userData, journal.manifest.filter(file => !shadowed.has(file.path.split(sep)[0])), directory)
   journal.phase = "1a-published"
   writeMigrationJson(journalPath, journal)
   return { journal, outcome: "copied" }

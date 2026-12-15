@@ -951,3 +951,33 @@ test("I-58: the prepared LibreOffice runtime, a version or platform not prepared
   expect(readFileSync(join(moved, "Contents", "Resources", "fonts", "truetype", "NotoSansSC-Regular.otf"), "utf8")).toBe("assistant font")
   expect(readFileSync(join(moved, "Contents", "Resources", "edit.txt"), "utf8")).toBe("x")
 })
+
+// DESIGN-engine-config-fence §10 D24 ②: a historical credential name left in the current desktop root (a skipped or failed R1
+// rename, or a stray copy) is a C1 store like the same name in the old root. Under the production-rendered profile reading it
+// fails with EPERM, while a plain file beside it reads. Known bad — the same machine rendered with that name missing from the
+// current-root list (ccc94c7f13 named three current names only) ⇒ the leftover reads.
+test("D24 ②: alpha-pkce.json left in the current desktop root cannot be read under the production profile; a plain file beside it reads; known bad — rendered without that name, it reads", () => {
+  const t = tree("current-root-names")
+  const leftover = join(t.userData, "alpha-pkce.json"), plain = join(t.userData, "plain.txt")
+  writeFileSync(leftover, '{"verifier":"fixture-not-a-secret"}\n')
+  writeFileSync(plain, "plain\n")
+  const read = (profile: string) =>
+    fenced(profile, ["/bin/sh", "-c", `cat '${leftover}' && echo LEFTOVER-READ || echo LEFTOVER-REFUSED\ncat '${plain}' && echo PLAIN-READ || echo PLAIN-REFUSED`], t.ws).out
+  const production = planFor(t)
+  const refused = read(production.profile)
+  expect(refused).not.toContain("fixture-not-a-secret")
+  expect(refused).toContain("Operation not permitted")
+  expect(refused).toContain("LEFTOVER-REFUSED")
+  expect(refused).toContain("plain\nPLAIN-READ")
+  expect(production.profile).toContain(`(literal "${realpathSync(leftover)}")`)
+  // known bad: the production renderer fed the same layout minus that one name
+  const without = renderProcessFenceProfile({
+    ...production.roots, roots: production.roots, workspaces: production.workspaces, newPaths: production.newPaths,
+    egressProxyPort: 59999, homebrewFence: [], configFence: production.configFence,
+    credentialStores: planCredentialStores(credentialLayout({ userDataPath: t.userData }).fence.filter((store) => store.path !== leftover), { realpath: realpathSync.native }),
+  })
+  expect(without).not.toContain(`(literal "${realpathSync(leftover)}")`)
+  const landed = read(without)
+  expect(landed).toContain("fixture-not-a-secret")
+  expect(landed).toContain("LEFTOVER-READ")
+})

@@ -519,7 +519,7 @@ function renderCredentialFence(rules: readonly CredentialStoreRule[]): string[] 
 // 正在放行的目录。不看 sidecar 的探针,也不看候选目录此刻在盘上的样子。放行块之后的拒写块(受保护配置集与它的上级目录块;
 // DESIGN-stored-credentials-fence 的 C1 两块同一种排版)读成 deny。覆盖判定分三种问法(DESIGN-engine-config-fence §4.2、D20):
 // "directory" / "file" 等于 seatbelt 的实际语义、不偏向任何一侧(编译后核对让两个方向的误判都被用户碰到);"reach" 只用于不信任方向,
-// 偏向判「能写」。签发安全不靠这里的偏向:路径的任一分量能被本代作为节点改写就不签(process-fence-plan.ts 的 fenceWritesAnyComponent)。
+// 偏向判「能写」。签发安全不靠这里的偏向:路径的任一上级分量能被本代或本运行里别的代作为节点改写就不签(process-fence-workspaces.ts 的 ancestorsRewritable,D22)。
 // 解析不认识的写法一律抛,调用方按「覆盖」处理(本代不签发)。
 
 export type ProcessFenceWriteRule = { kind: "subpath" | "literal" | "regex"; value: string }

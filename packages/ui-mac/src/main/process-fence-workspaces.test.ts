@@ -553,6 +553,46 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     }
   })
 
+  // DESIGN-engine-config-fence D22 ⑤ (I-88): a new path whose node alone this generation can rewrite (no ancestor) is issued —
+  // the rule is written for this path; only an ancestor that can be rewritten stops it, as in settle.
+  test("D22 ⑤: grantNewPath issues a new path whose node alone this generation covers; a covered ancestor is still refused", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-new-path-node-")))
+    try {
+      const home = join(root, "home"), state = join(root, "state")
+      for (const directory of [home, state]) mkdirSync(directory)
+      const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
+      const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), eligibility, store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
+      const issued: [string, string | undefined][] = []
+      const node = join(home, "node-only")
+      let covers = (path: string, kind = "directory") => path === node && kind === "file"
+      const sidecar = { fenced: true, generationWrites: (path: string, kind?: string) => covers(path, kind), grantWrite: async (path: string, kind?: string) => { issued.push([path, kind]); return { outcome: "granted" as const } } } as unknown as Parameters<typeof tracker.grantNewPath>[1]
+      expect(await tracker.grantNewPath({ server: "sidecar", path: node }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[node, "new-path"]])
+      // Control: the same injection one level up (HOME as a node) is an ancestor ⇒ not issued.
+      const other = join(home, "other")
+      covers = (path, kind = "directory") => path === home && kind === "file"
+      expect(await tracker.grantNewPath({ server: "sidecar", path: other }, sidecar)).toEqual({ grant: "failed", reason: "grant-failed" })
+      expect(issued).toEqual([[node, "new-path"]])
+      expect(readdirSync(home)).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // D22 (I-88): the approval path registers the folder it created as itself (exact ⇒ the stored rule): a link is not followed.
+  // The default open keeps following links (R12, unchanged).
+  test("D22: register exact refuses a link (not-a-directory) and registers the folder itself; the open rule still follows the link", () => withTemp((dir) => {
+    const home = join(dir, "home"), state = join(dir, "state"), outside = join(dir, "outside"), folder = join(home, "folder"), link = join(home, "link")
+    for (const directory of [home, state, outside, folder]) mkdirSync(directory)
+    symlinkSync(outside, link)
+    const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
+    const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), eligibility, store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
+    expect(tracker.userOpened.register({ server: "sidecar", directory: link, exact: true })).toEqual({ eligible: false, reason: "not-a-directory" })
+    expect(tracker.userOpened.has("sidecar", outside)).toBe(false)
+    expect(tracker.userOpened.register({ server: "sidecar", directory: folder, exact: true })).toEqual({ eligible: true, server: "sidecar", directory: folder })
+    expect(tracker.userOpened.register({ server: "sidecar", directory: link })).toEqual({ eligible: true, server: "sidecar", directory: outside })
+  }))
+
   test("检疫仍挡真源重播;用户具体打开可登记,不会把恢复本身误算成打开", () => withTemp((dir) => {
     const truthPath = join(dir, "truth.json")
     writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
@@ -586,10 +626,12 @@ test("disabled task directories lose grant eligibility while user-opened directo
 })
 
 
-// DESIGN-engine-config-fence D20 (R3 M1): a folder right under a row that covers one level only (W21, pnpm's `^<pnpm>/[^/]+$`)
-// can be created, renamed or replaced as a node by this generation, so a token issued by path could be made to resolve
-// anywhere — it is never signed and answers grant-failed. A folder whose node a CF ancestor literal freezes (XDG_CONFIG_HOME
-// inside it) is signed and survives server.ts's post-compile check. Real rendered profile; generationWrites as server.ts wires it.
+// DESIGN-engine-config-fence D20 (R3 M1), revised by D22 (I-88): a folder right under a row that covers one level only (W21,
+// pnpm's `^<pnpm>/[^/]+$`) can be created, renamed or replaced as a node by this generation, but none of its ancestors can: the
+// rule is written for this path, and the node swapped for a link afterwards is refused on every write (FI/k88 A3), so it is
+// signed. A folder below it has an ancestor fenced code can rewrite ⇒ never signed, grant-failed. A folder whose node a CF
+// ancestor literal freezes (XDG_CONFIG_HOME inside it) is signed and survives server.ts's post-compile check. Real rendered
+// profile; generationWrites as server.ts wires it.
 describe("signing under a one-level writable row (D20)", () => {
   const home = "/Users/alpha"
   const pnpm = `${home}/Library/pnpm`
@@ -614,24 +656,28 @@ describe("signing under a one-level writable row (D20)", () => {
     }
   }
 
-  test("<pnpm>/proj ⇒ grant-failed and nothing is issued; <pnpm>/store ⇒ issued and covered by the revised profile", async () => {
+  test("<pnpm>/proj ⇒ issued (only its node is rewritable, D22); <pnpm>/proj/sub ⇒ grant-failed; <pnpm>/store ⇒ issued; the revised profile covers inside", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-d20-")))
     try {
       const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, eligibility: { ...eligibilityFixture.eligibility, configFenceRoots: () => [config] }, truthPath: join(root, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {} })
       const issued: [string, string | undefined][] = []
       const sidecar = generation(issued) as unknown as Parameters<typeof tracker.grantWrite>[1]
       const writes = (sidecar as unknown as ReturnType<typeof generation>).generationWrites
-      for (const directory of [project, store]) expect(tracker.userOpened.register({ server: "sidecar", directory }).eligible, directory).toBe(true)
+      const below = join(project, "sub")
+      for (const directory of [project, below, store]) expect(tracker.userOpened.register({ server: "sidecar", directory }).eligible, directory).toBe(true)
       // Premises: the W21 row lets this generation replace <pnpm>/proj as a node but not write inside it; the CF ancestor literal
       // freezes <pnpm>/store as a node, and nothing covers inside it.
       expect([writes(project, "file"), writes(project, "directory"), writes(store, "file"), writes(store, "directory")]).toEqual([true, false, false, false])
-      expect(await tracker.grantWrite({ server: "sidecar", directory: project }, sidecar)).toEqual({ grant: "failed", reason: "grant-failed" })
-      expect(await tracker.probeWrite({ server: "sidecar", directory: project }, sidecar)).toEqual({ outcome: "unknown", grant: "failed", reason: "grant-failed" })
-      expect(issued).toEqual([])
+      // D22 ①: no ancestor of <pnpm>/proj is rewritable as a node ⇒ signed (ccc94c7f13: grant-failed).
+      expect(await tracker.grantWrite({ server: "sidecar", directory: project }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[project, undefined]])
+      // D22 ④ at the unit layer: its parent <pnpm>/proj is rewritable as a node ⇒ never signed.
+      expect(await tracker.grantWrite({ server: "sidecar", directory: below }, sidecar)).toEqual({ grant: "failed", reason: "grant-failed" })
       expect(await tracker.grantWrite({ server: "sidecar", directory: store }, sidecar)).toEqual({ grant: "granted" })
-      expect(issued).toEqual([[store, undefined]])
-      // server.ts's post-compile check: the profile revised with the grant covers inside the folder; the CF location inside stays refused.
-      const revised = rulesFor([store])
+      expect(issued).toEqual([[project, undefined], [store, undefined]])
+      // server.ts's post-compile check: the profile revised with the grants covers inside both folders; the CF location inside stays refused.
+      const revised = rulesFor([project, store])
+      expect(processFenceRulesCover(revised, project, "directory")).toBe(true)
       expect(processFenceRulesCover(revised, store, "directory")).toBe(true)
       expect(processFenceRulesCover(revised, config, "directory")).toBe(false)
     } finally {

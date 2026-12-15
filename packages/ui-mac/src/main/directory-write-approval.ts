@@ -11,7 +11,7 @@ import type { SidecarListener } from "./server"
 
 export function createDirectoryWriteApproval(deps: {
   eligibility: WorkspaceDirectoryInput
-  tracker: Pick<FenceWorkspaceTracker, "userOpened" | "grantWrite" | "grantNewPath">
+  tracker: Pick<FenceWorkspaceTracker, "userOpened" | "grantWrite" | "grantNewPath" | "ancestorsRewritable">
   sidecar: () => SidecarListener | null
   current: (sessionID: string, requestID: string) => Promise<PermissionRequest | undefined>
 }) {
@@ -104,8 +104,11 @@ export function createDirectoryWriteApproval(deps: {
             if (result.grant !== "granted") return refused(result.reason)
             continue
           }
+          // D22: main creates the folder only while no ancestor can be rewritten by fenced code (mkdir would follow a link put
+          // there), and registers that very path (exact: a link put in its place meanwhile is not-a-directory, never followed).
+          if (deps.tracker.ancestorsRewritable(location, generation)) return refused(undefined)
           mkdirSync(location, { recursive: true })
-          const registered = deps.tracker.userOpened.register({ server: input.server, directory: location })
+          const registered = deps.tracker.userOpened.register({ server: input.server, directory: location, exact: true })
           if (!registered.eligible) return refused(registered.reason)
           const result = await deps.tracker.grantWrite({ server: input.server, directory: registered.directory }, generation)
           if (result.grant !== "granted") return refused(result.reason)

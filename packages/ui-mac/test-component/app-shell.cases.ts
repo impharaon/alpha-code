@@ -2019,12 +2019,14 @@ describe("头像弹层的账户段(#1934 · #2018)", () => {
     await flush(30)
     expect(panel(), "点头像没有展开弹层").not.toBeNull()
   }
+  /** 按钮上写的字:动作行只取名字那一段(「设置」后面的 ⌘, 键帽不算)。 */
+  const buttonLabel = (node: Element) => text(node.querySelector(".grow") ?? node)
   /** 弹层里按顺序出现的文字:身份栏(名字、第二行、徽标)、现值卡每行「名称 值」、每个按钮。 */
   const menuLines = () =>
     [...(panel()?.querySelectorAll(".ui-acct-name, .ui-acct-sub, .ui-acct-head .ui-badge, .ui-acct-card dt, button") ?? [])].map((node) =>
-      node.tagName === "DT" ? `${text(node)} ${text(node.nextElementSibling)}` : text(node),
+      node.tagName === "DT" ? `${text(node)} ${text(node.nextElementSibling)}` : node.tagName === "BUTTON" ? buttonLabel(node) : text(node),
     )
-  const buttonOf = (label: string) => [...(panel()?.querySelectorAll("button") ?? [])].find((node) => text(node) === label) as HTMLElement | undefined
+  const buttonOf = (label: string) => [...(panel()?.querySelectorAll("button") ?? [])].find((node) => buttonLabel(node) === label) as HTMLElement | undefined
   const chooseItem = async (label: string) => {
     const item = buttonOf(label)
     expect(item, `弹层里没有「${label}」`).toBeDefined()
@@ -2075,7 +2077,8 @@ describe("头像弹层的账户段(#1934 · #2018)", () => {
     expect(lines).not.toContain("未登录")
     expect(lines).not.toContain("登录 / 注册")
     expect(lines).toContain("退出登录")
-    expect(lines.some((line) => line.startsWith("7 天额度 剩余 62 额度 ") && line.endsWith("重置"))).toBe(true)
+    // 剩余与重置时间是相邻的两段(间距由样式给),文字里紧挨着。
+    expect(lines.some((line) => line.startsWith("7 天额度 剩余 62 额度") && line.endsWith("重置"))).toBe(true)
     // 额度条按已用画(读屏读百分比)。
     expect(panel()!.querySelector("[role='meter']")?.getAttribute("aria-valuenow")).toBe("38")
     // I-24:平台仍给 window5h,弹层不写 5 小时额度。

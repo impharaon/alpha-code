@@ -145,10 +145,10 @@ test("后台活动:胶囊写 N 项进行中,弹层三列行,长标题不挤走�
   }
 }, 60_000)
 
-// #2018 B3 #account-menu(样张 docs/design/2026-12-15-account-popover-classic):头像弹层是 288 宽的卡片式面板,在窄轨右侧展开;
+// #2018 B3 #account-menu(样张 docs/design/2026-12-15-account-popover-classic):头像弹层是 288 宽的卡片式面板,从头像向右展开;
 // 面板外框自身被聚焦时不出焦点环(以前是整框亮黄),焦点环只给面板里的按钮。
 // 反向验证:去掉 components.css 里 `.ui-pop` 外框的焦点规则 ⇒「外框不出焦点环」转红;去掉 `contentClass="ui-acct-pop"` ⇒ 宽度转红。
-test("头像弹层:288 宽卡片在窄轨右侧展开,外框被聚焦不出焦点环,里面的按钮照常有焦点环", async () => {
+test("头像弹层:288 宽卡片从头像向右展开,外框被聚焦不出焦点环,里面的按钮照常有焦点环", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
   try {
     await page.goto(`${base}pages.html?scene=shell-rail`, { waitUntil: "networkidle" })
@@ -158,9 +158,9 @@ test("头像弹层:288 宽卡片在窄轨右侧展开,外框被聚焦不出焦�
     await page.keyboard.press("Enter")
     await page.locator(".ui-acct-pop").waitFor()
     // 键盘进入面板后,再把焦点交给面板外框本身(打开即聚焦容器的那一种)。
-    const read = await page.evaluate(() => {
+    const read = await page.evaluate(async () => {
       const panel = document.querySelector(".ui-acct-pop") as HTMLElement
-      const rail = document.querySelector(".rail")!.getBoundingClientRect()
+      const avatar = document.querySelector(".rail [aria-label='账户与偏好']")!.getBoundingClientRect()
       const probe = document.createElement("span")
       probe.style.boxShadow = "var(--a-focus)"
       panel.append(probe)
@@ -168,19 +168,22 @@ test("头像弹层:288 宽卡片在窄轨右侧展开,外框被聚焦不出焦�
       probe.remove()
       if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1")
       panel.focus()
+      await Promise.all(panel.getAnimations().map((animation) => animation.finished))
       const box = panel.getBoundingClientRect()
       const style = getComputedStyle(panel)
-      return { width: box.width, left: box.left, railRight: rail.right, outline: style.outlineStyle, shadow: style.boxShadow, ring, focused: document.activeElement === panel }
+      return { width: box.width, left: box.left, avatarRight: avatar.right, outline: style.outlineStyle, shadow: style.boxShadow, ring, focused: document.activeElement === panel }
     })
     expect(read.width, "头像弹层不是样张的 288 宽").toBeCloseTo(288, 0)
-    expect(read.left, "头像弹层压在窄轨上,没在右侧展开").toBeGreaterThanOrEqual(read.railRight)
+    expect(read.left, "头像弹层没在头像右侧展开").toBeGreaterThanOrEqual(read.avatarRight)
     expect(read.focused).toBe(true)
     expect(read.outline, "面板外框出了浏览器焦点框").toBe("none")
     expect(read.shadow.includes(read.ring), "面板外框出了焦点环").toBe(false)
     // 回到键盘:Tab 到面板里的按钮,按钮自己有焦点环。
     await page.keyboard.press("Tab")
-    const inner = await page.evaluate(() => {
+    const inner = await page.evaluate(async () => {
       const active = document.activeElement as HTMLElement
+      // 按钮的 box-shadow 带过渡:等过渡跑完再读,否则读到的是起点(透明)。
+      await Promise.all(active.getAnimations().map((animation) => animation.finished))
       const probe = document.createElement("span")
       probe.style.boxShadow = "var(--a-focus)"
       active.append(probe)

@@ -624,8 +624,9 @@ const CONTENTS_PROBE = "\u0001"
 
 /**
  * 「本代围栏写得到吗」的唯一判据;kind 选问哪一种写(DESIGN-engine-config-fence §4.2、D20):
- * · "directory"(默认):这个已存在、已 realpath 的文件夹**里面**的写入落得了地 —— 等于把它下面一个渲染点写不出的名字按 "file" 问。
- *   subpath 放行、能匹配到下一级以下的 regex 放行算;literal 放行与只匹配一级的 regex(W21)只让节点可写,不算;节点上的 literal
+ * · "directory"(默认):这个已存在、已 realpath 的文件夹**里面**(任意深度)的写入落得了地 —— 等于把它下面两级渲染点写不出的名字
+ *   (`\u0001`、`\u0001/\u0001`)都按 "file" 问(R4:只问一级时,只匹配一级的 regex 行的父目录,如 W21 的 `~/Library/pnpm`,会被误判)。
+ *   subpath 放行、能匹配到下一级以下任意深度的 regex 放行算;literal 放行与只匹配一级的 regex(W21)只让那一级可写,不算;节点上的 literal
  *   deny(CF / C1 上级目录节点、R11 剩下的 via 父节点)只冻结节点,不扣;subpath deny、匹配到里面的 regex deny 照旧扣。还不存在的位置
  *   用 process-fence-plan.ts 的 plannedWriteCovered。
  * · "file":这一个写目标本身(节点):subpath 沿祖先匹配,literal / regex 只匹配目标本身。
@@ -636,7 +637,7 @@ const CONTENTS_PROBE = "\u0001"
  * 纯判定,不抛。
  */
 export function processFenceRulesCover(rules: ProcessFenceWriteRules, path: string, kind: "directory" | "file" | "reach" = "directory"): boolean {
-  if (kind === "directory") return processFenceRulesCover(rules, join(resolve(path), CONTENTS_PROBE), "file")
+  if (kind === "directory") return [1, 2].every((depth) => processFenceRulesCover(rules, join(resolve(path), ...Array<string>(depth).fill(CONTENTS_PROBE)), "file"))
   const chain = [resolve(path)]
   while (chain.at(-1) !== dirname(chain.at(-1)!)) chain.push(dirname(chain.at(-1)!))
   const hits = (rule: ProcessFenceWriteRule, node: string) =>

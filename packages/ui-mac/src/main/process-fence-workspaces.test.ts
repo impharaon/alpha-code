@@ -639,6 +639,24 @@ describe("signing under a one-level writable row (D20)", () => {
     }
   })
 
+  // PNPM_HOME itself (R4). The W21 row makes every name one level under it writable, so a one-level probe would call its
+  // contents writable and answer granted without signing; "directory" asks two levels deep, so it is signed as before E9.
+  test("~/Library/pnpm itself ⇒ not covered inside, no component rewritable ⇒ issued", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fence-d20-")))
+    try {
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, eligibility: { ...eligibilityFixture.eligibility, configFenceRoots: () => [config] }, truthPath: join(root, "truth.json"), store: {}, fs: { ...fs, writeLayerFile }, log: () => {} })
+      const issued: [string, string | undefined][] = []
+      const sidecar = generation(issued) as unknown as Parameters<typeof tracker.grantWrite>[1]
+      const writes = (sidecar as unknown as ReturnType<typeof generation>).generationWrites
+      expect(tracker.userOpened.register({ server: "sidecar", directory: pnpm }).eligible).toBe(true)
+      expect([writes(pnpm, "file"), writes(join(pnpm, "x"), "file"), writes(pnpm, "directory")]).toEqual([false, true, false])
+      expect(await tracker.grantWrite({ server: "sidecar", directory: pnpm }, sidecar)).toEqual({ grant: "granted" })
+      expect(issued).toEqual([[pnpm, undefined]])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   // A path that does not exist yet (real disk: a new path is judged against what is on disk). Nothing of this generation covers
   // it or any of its components ⇒ issued as a new path; the profile revised with it lets the engine create the node and write
   // inside it (server.ts's post-compile check for a new path).

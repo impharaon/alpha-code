@@ -28,7 +28,10 @@ async function fixture(root: string) {
   let whileScoping: (() => void) | undefined
   // R6 stand-in: a target under a granted location reads as writable, as main's own ledger answers.
   const covered = (path: string) => [...granted].some((root) => path === root || path.startsWith(`${root}/`))
-  const sidecar: SidecarListener = { fenced: true, generationWrites: (path) => covered(path), grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
+  // A row covering a location's contents but not its node (`^<location>/.+`): "directory" yes, "file" no, as the profile answers.
+  const contentsOnly = new Set<string>()
+  const writes = (path: string, kind: "directory" | "file" | "reach" = "directory") => covered(path) || [...contentsOnly].some((root) => path.startsWith(`${root}/`) || (kind !== "file" && path === root))
+  const sidecar: SidecarListener = { fenced: true, generationWrites: writes, grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
   let generation: SidecarListener | null = sidecar
   // Real engine sample, projected by production translator. Only this feature's own id/action/targets are substituted.
   const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()
@@ -40,7 +43,7 @@ async function fixture(root: string) {
     requests.set(request.id, request)
     return { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: await requestFingerprint(request), targets: request.metadata.directoryAccess.targets }
   }
-  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } }, whileScoping: (run: (() => void) | undefined) => { whileScoping = run } }
+  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, writes, contentsOnly: (path: string) => { contentsOnly.add(path) }, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } }, whileScoping: (run: (() => void) | undefined) => { whileScoping = run } }
 }
 
 test("directory approval binds the displayed real directory and prepares only the missing target", async () => disk(async (f) => {
@@ -58,6 +61,20 @@ test("directory approval binds the displayed real directory and prepares only th
   }
   expect(f.calls()).toBe(2)
   expect(f.granted.has(join(f.root, "not-yet"))).toBe(false)
+}))
+
+// D19 (R4): a missing folder whose contents this generation writes but whose node it cannot create. Its "directory" answer is
+// yes, yet the engine could not make it: main creates it, and nothing needs signing.
+test("a missing folder the fence covers inside but not as a node is still created by main", async () => disk(async (f) => {
+  const location = join(f.outside, "made")
+  f.contentsOnly(location)
+  expect([f.writes(location, "file"), f.writes(location, "directory")]).toEqual([false, true])
+  const input = await f.describe(location), description = await f.manager.describeDirectoryAccess(input, 7)
+  expect(description.targets[0]!.realDirectory).toBe(location)
+  expect(existsSync(location)).toBe(false)
+  expect(await f.manager.approveDirectoryWrite({ ...input, decisionID: "contents-only", decision: "once", snapshotID: description.snapshotID }, 7)).toEqual({ outcome: "granted" })
+  expect(statSync(location).isDirectory()).toBe(true)
+  expect(f.calls()).toBe(0)
 }))
 
 test("directory approval rejects re-pointing, replaced identities, stale requests and wrong generations before registration", async () => disk(async (f) => {

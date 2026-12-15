@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, spyOn } from "bun:test"
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type {
@@ -193,6 +193,48 @@ describe("document host", () => {
     expect(readFileSync(protectedFile, "utf8")).toBe('{"plugin":["keep"]}')
     expect(lstatSync(join(environment.workRoot, ".gitignore")).isSymbolicLink()).toBe(false)
     expect(readFileSync(join(environment.workRoot, ".gitignore"), "utf8")).toBe("*\n")
+  })
+  // #1804 R4 (D19): check records are created one level at a time; a link left at .document-output or <id> is refused, never followed.
+  test("check records refuse a .document-output or check directory left as a link outside the workspace and create nothing there", async () => {
+    const f = fixture()
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "document-records-outside-")))
+    roots.push(outside)
+    const value = createDocumentHost({
+      authorize: () => {},
+      resources: async () => f.resources,
+      runtime: f.runtime,
+      chromium: async () => {
+        throw Error("should not create a carrier")
+      },
+      writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
+    })
+    const { workRoot } = await value.host.environment(f.caller)
+    const render = (checkId: string) =>
+      value.host.chromiumRender({ caller: f.caller, checkId, revision: 0, request: { kind: "html", path: join(f.root, "page.html") }, sourceSha256: "a".repeat(64) })
+    symlinkSync(outside, join(workRoot, "linked"))
+    await expect(render("linked")).rejects.toThrow("document record escaped its workspace")
+    rmSync(workRoot, { recursive: true })
+    symlinkSync(outside, workRoot)
+    await expect(render("fresh")).rejects.toThrow("document record escaped its workspace")
+    expect(readdirSync(outside)).toEqual([])
+  })
+  test("check storage refuses a runtime root left as a link and creates nothing at its target", () => {
+    const f = fixture()
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), "document-checks-outside-")))
+    roots.push(outside)
+    symlinkSync(outside, join(f.root, "runtime"))
+    expect(() =>
+      createDocumentHost({
+        authorize: () => {},
+        resources: async () => f.resources,
+        runtime: f.runtime,
+        chromium: async () => {
+          throw Error("should not create a carrier")
+        },
+        writes: () => true, documentRuntimeRoot: join(f.root, "runtime"),
+      }),
+    ).toThrow("document check storage escaped its runtime")
+    expect(readdirSync(outside)).toEqual([])
   })
   test("existing ID bridge validates generation, dispatches environment and cancels only the active Chromium request", async () => {
     const f = fixture()

@@ -1068,10 +1068,11 @@ test("file targets match literal and regex entries exactly while reach coverage 
   expect(processFenceRulesCover({ allow, deny: [{ kind: "literal", value: "/parent/child" }] }, "/parent/child", "file")).toBe(false)
 })
 
-test("a single-level regex row (W21 pnpm global install) makes the folder's node writable, not its contents", () => {
+test("a single-level regex row (W21 pnpm global install) makes the folder's node writable, not its contents nor PNPM_HOME's", () => {
   // D20 (DESIGN-engine-config-fence §4.2): pnpm's shim row `^<pnpm>/[^/]+$` matches each direct child of PNPM_HOME and nothing
-  // below it, so <pnpm>/proj can be created or replaced (file, reach) while a write inside it is refused (directory). The
-  // subpath rows next to it (global, bin, .tools) and a version manager's multi-level regex row reach inside.
+  // below it, so <pnpm>/proj can be created or replaced (file, reach) while a write inside it is refused (directory). PNPM_HOME
+  // itself is not "contents writable" either (R4: two levels are asked; a folder made there takes no writes). The subpath rows
+  // next to it (global, bin, .tools) and a version manager's multi-level regex row reach inside.
   const home = "/Users/alpha"
   const locations = resolvePackageManagerLocations({ ...locationInput, home, userDataPath: USER_DATA, configHome: roots.configHome, appData: `${home}/Library/Application Support`, localAppData: `${home}/Library/Caches` })
   const pnpm = `${home}/Library/pnpm`
@@ -1083,6 +1084,7 @@ test("a single-level regex row (W21 pnpm global install) makes the folder's node
   expect(processFenceRulesCover(rules, project, "reach")).toBe(true)
   expect(processFenceRulesCover(rules, project, "file")).toBe(true)
   expect(processFenceRulesCover(rules, join(project, "package.json"), "file")).toBe(false)
-  for (const inside of [join(pnpm, "global"), join(pnpm, "global", "5", "node_modules"), join(home, ".nvm", "versions", "node", "v22.1.0", "bin")])
+  expect(processFenceRulesCover(rules, pnpm, "directory")).toBe(false)
+  for (const inside of [join(pnpm, "global"), join(pnpm, "bin"), join(pnpm, "global", "5", "node_modules"), join(home, ".nvm", "versions", "node", "v22.1.0", "lib", "node_modules"), join(home, ".nvm", "versions", "node", "v22.1.0", "bin")])
     expect(processFenceRulesCover(rules, inside, "directory"), inside).toBe(true)
 })

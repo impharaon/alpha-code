@@ -23,7 +23,7 @@
 import { app } from "electron"
 import { decodeJsonContract, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import { getAuthIdentityTag, isStoredTokenExpired } from "./codepuppy-auth"
-import { reportCatalogRefresh } from "./codepuppy-catalog-health"
+import { isTransientCatalogFailure, reportCatalogRefresh } from "./codepuppy-catalog-health"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { downloadedByokCatalog, readCatalogSnapshot, writeByokCatalogLkg } from "./codepuppy-live-allowlist"
 import { syncLiveAllowlist } from "./codepuppy-platform-models"
@@ -37,6 +37,12 @@ export type CatalogRefreshReason = "boot" | "identity-change" | "interval" | "ma
 export type DownloadedCatalogChange = { platformChanged: boolean; byokChanged: boolean }
 
 const INTERVAL_MS = 30 * 60_000
+// `#2017`:boot / 身份变化那一轮遇到可自愈失败(isTransientCatalogFailure)按这张表补试;补试期间上报 `retrying`,
+// 渲染层不报错。任何新一轮(manual / interval / boot / 身份变化)都取消挂着的补试;在途时点了 manual ⇒ 结局按手动报。
+const DEFAULT_STARTUP_BACKOFF_MS = [3_000, 10_000, 30_000] as const
+let backoffDelays: readonly number[] = DEFAULT_STARTUP_BACKOFF_MS
+let backoffTimer: ReturnType<typeof setTimeout> | undefined
+let manualJoined = false
 
 let inFlight = false
 let byokInFlight = false
@@ -88,18 +94,31 @@ export function requestCatalogRefresh(reason: CatalogRefreshReason): void {
         return
       }
     }
-    if (inFlight) return
+    if (inFlight) {
+      if (reason === "manual") manualJoined = true
+      return
+    }
     runRound(reason)
   } catch (error) {
     getLogger().warn("catalog-refresher: refresh request failed", { reason, error: String(error) })
   }
 }
 
-function runRound(reason: CatalogRefreshReason) {
+function runRound(reason: CatalogRefreshReason, attempt = 0) {
+  clearTimeout(backoffTimer)
+  backoffTimer = undefined
   inFlight = true
+  manualJoined = reason === "manual"
+  const startup = reason === "boot" || reason === "identity-change"
+  const meta = (code: string) => ({
+    manual: manualJoined,
+    retrying: startup && !manualJoined && attempt < backoffDelays.length && isTransientCatalogFailure(code),
+  })
+  let failedCode: string | undefined
   const userDataPath = app.getPath("userData")
   const before = readCatalogSnapshot(userDataPath)?.fetchedAt
-  void syncLiveAllowlist(userDataPath)
+  void syncLiveAllowlist(userDataPath, meta)
+    .then((result) => void (failedCode = "error" in result ? result.error : undefined))
     .catch((error) => getLogger().warn("catalog-refresher: refresh round failed", { reason, error: String(error) }))
     .finally(() => {
       inFlight = false
@@ -108,8 +127,18 @@ function runRound(reason: CatalogRefreshReason) {
       if (rerunForIdentity) {
         rerunForIdentity = false
         runRound("identity-change")
+      } else if (failedCode !== undefined && meta(failedCode).retrying) {
+        backoffTimer = setTimeout(() => !inFlight && runRound(reason, attempt + 1), backoffDelays[attempt])
+        backoffTimer.unref?.()
       }
     })
+}
+
+/** 测试用:换补试间隔表(不传 = 默认表),并取消挂着的补试。 */
+export function configureCatalogBackoffForTest(delaysMs: readonly number[] = DEFAULT_STARTUP_BACKOFF_MS) {
+  backoffDelays = delaysMs
+  clearTimeout(backoffTimer)
+  backoffTimer = undefined
 }
 
 // ── BYOK 预置目录(`#1556`)───────────────────────────────────────────────────────────────────────

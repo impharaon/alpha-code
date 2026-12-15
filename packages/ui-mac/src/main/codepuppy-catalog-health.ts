@@ -31,12 +31,19 @@ export function registerCatalogHealthIpcHandlers(window: () => BrowserWindow | n
 /** 记录并广播一份目录这一次刷新的结局。`code === null` = 这份目录本次刷新成功 ⇒ 只清它自己那一格
  *  (横幅不许永远挂着,也不许替另一份目录报平安)。推送与 invoke 两条都要有:启动那次刷新跑在窗口存在之前,
  *  只有推送的话它到不了 renderer。 */
-export function reportCatalogRefresh(doc: CatalogDocument, code: string | null) {
-  const failure = code ? { code, at: new Date().toISOString() } : null
+export function reportCatalogRefresh(doc: CatalogDocument, code: string | null, meta: { manual?: boolean; retrying?: boolean } = {}) {
+  const failure = code
+    ? { code, at: new Date().toISOString(), ...(meta.manual ? { manual: true } : {}), ...(meta.retrying ? { retrying: true } : {}) }
+    : null
   health[doc] = failure
   if (failure) getLogger().warn("codepuppy-catalog-health: model catalog refresh failed", { doc, ...failure })
   const window = getWindow()
   if (window && !window.isDestroyed()) window.webContents.send("codepuppy-catalog-failure", getCatalogFailure())
+}
+
+/** `#2017`:可能过一会儿自己好的失败(网络 / 超时 / 端点未就绪 / 5xx)—— 启动短退避只补试这一类。 */
+export function isTransientCatalogFailure(code: string) {
+  return code === "network" || code === "timeout" || code === "no-platform-endpoint" || /^http-5\d\d$/.test(code)
 }
 
 export function getCatalogFailure(): CatalogRefreshHealth {

@@ -140,7 +140,10 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
  *  一次(补试也最多 8 秒),补试计入本轮 —— 返回的 Promise 覆盖整轮,刷新器据此保证同一时刻至多一个
  *  在途请求。新刷新或账号身份变化使旧轮失效,包括旧轮的写盘与契约/目录 health 上报。 */
 let syncedThisSession = false
-export async function syncLiveAllowlist(userDataPath: string): Promise<PlatformModelsResult> {
+export async function syncLiveAllowlist(
+  userDataPath: string,
+  meta: (code: string) => { manual?: boolean; retrying?: boolean } = () => ({}),
+): Promise<PlatformModelsResult> {
   const sequence = ++refreshSequence
   const identity = getAuthIdentityTag()
   const current = () => sequence === refreshSequence && identity === getAuthIdentityTag()
@@ -150,7 +153,7 @@ export async function syncLiveAllowlist(userDataPath: string): Promise<PlatformM
     // #1084(#987 CHOICE=A):刷新结局在**这里**落到用户可观察出口 —— 刷新器的每个触发点共用本函数,
     // 所以调用点吞不掉分类码。成功走到末尾清空出口;下面每一条提前返回都必须先上报,否则那条路径又变回静默。
     if ("error" in r) {
-      reportCatalogRefresh("platform", r.error)
+      reportCatalogRefresh("platform", r.error, meta(r.error))
       return r
     }
     try {
@@ -173,7 +176,7 @@ export async function syncLiveAllowlist(userDataPath: string): Promise<PlatformM
       if (!written) {
         getLogger().warn("codepuppy-platform-models: refusing to overwrite last-known-good with an invalid snapshot")
         // 拉到了,但那份快照过不了落盘侧的同一份判据 ⇒ 用户看到的目录仍是旧的。这也是刷新失败。
-        reportCatalogRefresh("platform", "snapshot-rejected")
+        reportCatalogRefresh("platform", "snapshot-rejected", meta("snapshot-rejected"))
         return r
       }
       syncedThisSession = true
@@ -185,7 +188,7 @@ export async function syncLiveAllowlist(userDataPath: string): Promise<PlatformM
       reportCatalogRefresh("platform", null)
     } catch (error) {
       getLogger().warn("codepuppy-platform-models: cache write failed", error)
-      reportCatalogRefresh("platform", "cache-write-failed")
+      reportCatalogRefresh("platform", "cache-write-failed", meta("cache-write-failed"))
     }
     return r
   }

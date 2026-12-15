@@ -1469,7 +1469,7 @@ export const dict = {
   // #1557(批准稿 2026-10-30-req236-model-status §二/§五):清单刷新失败的提示跟着使用点走,不再是全局横幅。
   "codepuppy.model.catalogUnavailable": "平台模型清单暂时取不到",
   "codepuppy.model.catalogGroupUnavailable": "暂时取不到",
-  "codepuppy.model.catalogStale": "模型清单更新失败，正在使用 {{time}} 同步的版本",
+  "codepuppy.model.catalogStale": "当前使用 {{time}} 同步的清单",
   "codepuppy.model.catalogReasonNetwork": "网络连接失败",
   "codepuppy.model.catalogReasonServer": "服务器出错",
   "codepuppy.model.catalogReasonUpdate": "需要更新 Code Puppy",

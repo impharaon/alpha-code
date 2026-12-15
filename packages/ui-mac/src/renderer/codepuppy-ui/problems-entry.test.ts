@@ -344,6 +344,7 @@ test("R6: a platform catalog refresh failure is a background problem; refresh su
         return () => {}
       },
       refresh: async () => void refreshes.push("manual"),
+      catalog: async () => ({ applied: { platformFetchedAt: null, byokVersion: 1 } }),
     },
   }
   const host = document.createElement("div")
@@ -359,6 +360,54 @@ test("R6: a platform catalog refresh failure is a background problem; refresh su
   expect(refreshes).toEqual(["manual"])
   publish!({ platform: null, byok: null })
   await settle()
+  expect(entry()).toBeNull()
+})
+
+// `#2017` AC1 / AC3:本机已有平台清单 ⇒ 后台刷新失败不进问题区;从未有清单时,启动短退避补试期间(`retrying`)也不报,
+// 补试用完才报;清单后来应用上了 ⇒ 已报的问题收回。删掉任一判据,对应那一步转红。
+test("#2017: no catalog problem while a local platform snapshot exists or startup retries are pending; reported once retries exhaust", async () => {
+  let publish: ((health: unknown) => void) | undefined
+  let catalogChanged: (() => void) | undefined
+  let appliedAt: string | null = "2026-12-15T00:03:00.000Z"
+  ;(window as unknown as { api: unknown }).api = {
+    models: {
+      refreshHealth: async () => ({ platform: { code: "network", at: "2026-12-15T00:05:00Z" }, byok: null }),
+      subscribeRefreshHealth: (listener: (health: unknown) => void) => {
+        publish = listener
+        return () => {}
+      },
+      subscribeCatalog: (listener: () => void) => {
+        catalogChanged = listener
+        return () => {}
+      },
+      catalog: async () => ({ applied: { platformFetchedAt: appliedAt, byokVersion: 1 } }),
+      refresh: async () => {},
+    },
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  disposers.push(runtime.render(() => runtime.CatalogProblemWatcher(), host))
+  await settle()
+  const catalogToast = () => toasts().find((el) => el.querySelector("b")?.textContent === zh["codepuppy.model.catalogUnavailable"])
+  expect(catalogToast()).toBeUndefined()
+  expect(entry()).toBeNull()
+
+  appliedAt = null
+  publish!({ platform: { code: "network", at: "2026-12-15T00:06:00Z", retrying: true }, byok: null })
+  await settle()
+  expect(catalogToast()).toBeUndefined()
+  expect(entry()).toBeNull()
+
+  publish!({ platform: { code: "network", at: "2026-12-15T00:07:00Z" }, byok: null })
+  await settle()
+  expect(catalogToast()).toBeDefined()
+
+  appliedAt = "2026-12-15T00:08:00.000Z"
+  catalogChanged!()
+  await settle()
+  advance(8_000)
+  await settle()
+  expect(catalogToast()).toBeUndefined()
   expect(entry()).toBeNull()
 })
 

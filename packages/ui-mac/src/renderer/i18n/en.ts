@@ -1494,7 +1494,7 @@ export const dict = {
   // #1557: catalog refresh failures surface where the catalog is used, not as a global banner.
   "codepuppy.model.catalogUnavailable": "Can’t load the platform model list",
   "codepuppy.model.catalogGroupUnavailable": "Unavailable",
-  "codepuppy.model.catalogStale": "Couldn’t update the model list — using the one from {{time}}",
+  "codepuppy.model.catalogStale": "Using the model list synced {{time}}",
   "codepuppy.model.catalogReasonNetwork": "Network error",
   "codepuppy.model.catalogReasonServer": "Server error",
   "codepuppy.model.catalogReasonUpdate": "Update Code Puppy",

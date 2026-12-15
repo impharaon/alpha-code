@@ -5460,6 +5460,82 @@ describe("#1557 模型状态行与清单失败提示", () => {
     mounted.dispose()
   })
 
+  // `#2017` AC1 / AC2:有不到 24 小时的旧清单,后台自动刷新失败 ⇒ 底部静默;手动刷新失败才出一行(只出现一次「失败」)。
+  test("#2017 新近旧清单 + 后台刷新失败:底部静默;手动重试失败才说明,文案不重复「失败」", async () => {
+    const listeners = new Set<(value: CatalogRefreshHealth) => void>()
+    const recentAt = new Date(Date.now() - 15 * 60_000).toISOString()
+    installApi({
+      auth: async () => loggedOut,
+      catalog: async () => ({
+        ...catalog,
+        applied: { ...catalog.applied, platformFetchedAt: recentAt },
+        downloaded: { ...catalog.downloaded, platformFetchedAt: recentAt },
+      }),
+      refreshHealth: async () => health("network"),
+      subscribeRefreshHealth: (cb) => (listeners.add(cb), () => listeners.delete(cb)),
+    })
+    const mounted = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects,
+        directory: () => "/workspace",
+        command,
+        modelContract: readyHome(),
+        initialText: "hello",
+      }),
+    )
+    click(mounted.host.querySelector('[data-kind="model"] > button'))
+    const picker = () => document.body.querySelector<HTMLElement>('[data-codepuppy-picker-owner="codepuppy.composer-model"]')
+    await eventually(() => expect(picker()).not.toBeNull())
+    await sleep(100)
+    expect(picker()!.querySelector("[data-codepuppy-catalog-stale]")).toBeNull()
+    expect(slotNotices(mounted.host)).toEqual([])
+
+    listeners.forEach((cb) => cb({ platform: { ...failure("network"), manual: true }, byok: null }))
+    const stale = () => picker()!.querySelector<HTMLElement>("[data-codepuppy-catalog-stale]")
+    await eventually(() => expect(stale()).not.toBeNull())
+    expect(stale()!.textContent).toContain(zh["codepuppy.model.catalogStale"].split("{{time}}")[0]!)
+    expect(stale()!.textContent!.split("失败")).toHaveLength(2)
+    expect(slotNotices(mounted.host)).toEqual([])
+    mounted.dispose()
+  })
+
+  // `#2017` AC3:从未获取过平台清单,启动短退避补试期间(`retrying`)输入框与分组头都不抢报;补试用完才出现。
+  test("#2017 从未获取 + 启动补试中:不抢先报错;补试用完仍失败才在输入框与分组头提示", async () => {
+    const listeners = new Set<(value: CatalogRefreshHealth) => void>()
+    installApi({
+      auth: async () => loggedOut,
+      catalog: async () => neverFetched,
+      refreshHealth: async () => ({ platform: { ...failure("network"), retrying: true }, byok: null }),
+      subscribeRefreshHealth: (cb) => (listeners.add(cb), () => listeners.delete(cb)),
+    })
+    const mounted = mount(() =>
+      createComponent(CodePuppyComposerRuntime, {
+        mode: "home",
+        projects,
+        directory: () => "/workspace",
+        command,
+        modelContract: readyHome(),
+        initialText: "hello",
+      }),
+    )
+    const slot = () => mounted.host.querySelector<HTMLElement>("[data-codepuppy-catalog-unavailable]")
+    await eventually(() =>
+      expect(mounted.host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(false),
+    )
+    click(mounted.host.querySelector('[data-kind="model"] > button'))
+    const picker = () => document.body.querySelector<HTMLElement>('[data-codepuppy-picker-owner="codepuppy.composer-model"]')
+    await eventually(() => expect(picker()).not.toBeNull())
+    await sleep(100)
+    expect(slot()).toBeNull()
+    expect(picker()!.querySelector(".a-mpp-gh-note")).toBeNull()
+
+    listeners.forEach((cb) => cb(health("network")))
+    await eventually(() => expect(slot()).not.toBeNull())
+    await eventually(() => expect(picker()!.querySelector(".a-mpp-gh-note")).not.toBeNull())
+    mounted.dispose()
+  })
+
   test("AC6 提示槽一次只放一条:模型状态行压过目录未获取,发送被拦压过两者", async () => {
     const listing = deferred<ModelV2Info[]>()
     installApi({

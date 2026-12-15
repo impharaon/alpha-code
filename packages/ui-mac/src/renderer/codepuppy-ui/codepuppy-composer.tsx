@@ -1963,7 +1963,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     )
   })
   // 自带 Key 那份不进输入框:随包清单本身可用,只在选择器的自带 Key 分组头提示(AC5)。
-  const catalogSlotFailure = createMemo(() => (platformAppliedAt() === null ? catalogFailure().platform : null))
+  // `#2017`:启动短退避补试还没用完(`retrying`)时不抢先报错。
+  const catalogSlotFailure = createMemo(() => {
+    const failure = catalogFailure().platform
+    return platformAppliedAt() === null && failure && !failure.retrying ? failure : null
+  })
 
   onMount(() => {
     const unsubscribeCatalog = window.api.models.subscribeCatalog(() => setModelRetryEpoch(value => value + 1))

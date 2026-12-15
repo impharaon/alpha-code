@@ -1311,7 +1311,10 @@ test("real xcode command failure names the command and its error while the marke
   const command = "xcrun agent plugin path --plugin-format claude"
   // Xcode 26.6's `xcrun agent` is a long-running MCP bridge that never exits on its own, so both the probe and the
   // installed entry run it under the same short bound (the entry's own `timeout`); the recorded command stays unchanged.
-  const timeoutSeconds = 3
+  const timeoutSeconds = 5
+  // Warm xcrun's developer-dir lookup first (`--find` never launches `agent`): under parallel gate load a cold lookup
+  // alone can outlast the bound, so the probe would time out while the installed entry, run warm, exits with its real code.
+  Bun.spawnSync(["/usr/bin/xcrun", "--find", "agent"], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: 15_000, killSignal: "SIGKILL" })
   const observed = Bun.spawnSync(["/bin/sh", "-c", command], { cwd: homedir(), env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() }, stdin: "ignore", timeout: timeoutSeconds * 1000, killSignal: "SIGKILL" })
   const market = join(h.temporary, "market")
   commandMarketplace(market, command, "link", timeoutSeconds)

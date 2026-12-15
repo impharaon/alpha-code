@@ -51,10 +51,14 @@ describe("sidecar identity capability facts", () => {
   })
 
   // SPEC-computer-use BR-08:桌面操控那一行只在随包包启用时出现,点名工具命名空间与入口工具。
+  // #2018:这些工具在 Code Mode 里,所以那一行写的是 `execute` 里 `tools["codepuppy-computer-use"]` 的调用形状与技能。
   test("computer use: the line appears only when the bundled package is enabled", () => {
     const on = buildCodePuppyCapabilities({ localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out", computerUse: true })
     expect(on.computerUse).toBe(true)
-    expect(buildCodePuppyIdentity(on)).toContain("`codepuppy-computer-use_get_window_state`")
+    const line = buildCodePuppyIdentity(on).split("\n").find((text) => text.startsWith("- Computer use is on"))
+    expect(line).toContain("inside `execute`")
+    expect(line).toContain('`tools["codepuppy-computer-use"].list_windows({})`')
+    expect(line).toContain("`computer-use` skill")
     const off = buildCodePuppyCapabilities({ localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out" })
     expect(off.computerUse).toBe(false)
     expect(buildCodePuppyIdentity(off)).not.toContain("codepuppy-computer-use")

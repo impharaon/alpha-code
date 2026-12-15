@@ -53,8 +53,7 @@ const fits = (declared: string, requested: string | undefined) =>
  * the engine's resolved value (ruling S4: an app connector that also needs a key keeps its reach). A same-named definition that
  * replaced the command or environment (a user's or project's `mcp.servers` leaf) is not the entry's own. A global package's
  * project directory is main's user data in the config file and the session's directory when activated; either is its own. A
- * global bundled package declares the workspace slot instead (#2018): activation binds the session's directory there and the
- * extension fills the configured slot with it at spawn, so the slot is this launch's own directory (or still the slot itself).
+ * global bundled package's `{workspace}` slot is its own as the slot or as the session's directory, bound or filled at spawn (#2018).
  */
 function launchesAsDeclared(pkg: InstalledPackage, entry: StdioEntry, hostName: string, identity: { directory: string }, requested: ConnectorLaunchRequest): boolean {
   const bootstrap = generationBootstrap()

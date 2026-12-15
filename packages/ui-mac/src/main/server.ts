@@ -113,7 +113,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
-import { configFenceLocations, fenceNameKey, fenceRealpath, processFenceRulesCover, processFenceRulesReachBundle, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { configFenceLocations, fenceDenyBeneath, fenceNameKey, fenceRealpath, processFenceRulesCover, processFenceRulesReachBundle, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { readWorkspaceTruthOrThrow, type FenceRunWritable } from "./process-fence-workspaces"
@@ -482,7 +482,7 @@ function capturePackageManagerUserEnvironment(userDataPath: string, source: Reco
 }
 
 /** `eligibility`: the planner's identity/eligibility input (the same one R4 uses); R6 answers `ineligible` from it. */
-type PlannedFence = ProcessFenceStartInput & { revise?: (granted: ReadonlyMap<string, WriteApprovalKind>) => Pick<ProcessFencePlan, "profile">; workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; roots?: ProcessFencePlan["roots"] }
+type PlannedFence = ProcessFenceStartInput & { revise?: (granted: ReadonlyMap<string, WriteApprovalKind>) => Pick<ProcessFencePlan, "profile">; workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; protectedTargets?: readonly string[]; roots?: ProcessFencePlan["roots"] }
 
 type ProductionFenceInput = {
   engineStorage: EngineStoragePaths
@@ -1208,8 +1208,24 @@ export async function spawnLocalServer(
       const directory = plannedWritableTarget(target.directory, (p) => fenceRealpath(p))
       const answer = (outcome: WriteScopeOutcome, realDirectory = directory.target, kind: WriteApprovalKind = "directory") => ({ absolute: target.absolute, outcome, realDirectory, kind })
       if (!fence) return answer("no-fence")
-      const actual = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p)).target
-      if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) return answer("protected")
+      const planned = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p))
+      const actual = planned.target
+      if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) {
+        // D23: a node frozen only by the ancestor-node literal — not a protected place itself, under no subpath / regex deny, with
+        // a deny below it.
+        const frozenOnly = !!fence.protectedTargets && !fence.protectedTargets.some((p) => fenceNameKey(p) === fenceNameKey(actual))
+          && !processFenceRulesCover({ allow: writeRules!.deny.filter((rule) => rule.kind !== "literal"), deny: [] }, actual, "file")
+          && fenceDenyBeneath(writeRules!, actual)
+        // Written as itself (not there yet, or the asked folder is the node) ⇒ a folder. Renaming or removing the node asks its
+        // parent ⇒ protected as before.
+        const asFolder = planned.missing.has(actual) || fenceNameKey(directory.target) === fenceNameKey(actual)
+        if (!frozenOnly || !asFolder) return answer("protected")
+        // Granted inside this generation ⇒ writable; a node not there yet must be creatable, which its literal refuses.
+        if (plannedWriteCovered((p, k) => processFenceRulesCover(writeRules!, p, k), planned, "directory")) return answer("writable", actual)
+        if (!fence.eligibility) return answer("needs-approval", actual)
+        const scope = planWriteApproval(fence.eligibility, { absolute: actual, directory: actual })
+        return scope.eligible ? answer("needs-approval", actual) : answer("ineligible", scope.directory)
+      }
       if (processFenceRulesCover({ allow: [...(fence.fixedWritable ?? [])], deny: writeRules!.deny }, actual, "file")) return answer("fixed")
       if (processFenceRulesCover(writeRules!, actual, "file")) return answer("writable")
       if (!fence.eligibility) return answer("needs-approval")

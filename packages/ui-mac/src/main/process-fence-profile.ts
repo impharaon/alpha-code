@@ -648,9 +648,19 @@ export function processFenceRulesCover(rules: ProcessFenceWriteRules, path: stri
     const matches = (rule: ProcessFenceWriteRule) => rule.kind === "subpath" ? chain.some((node) => hits(rule, node)) : hits(rule, chain[0]!)
     return rules.allow.some(matches) && !rules.deny.some(matches)
   }
-  const nodeOnly = rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(`${fenceNameKey(chain[0]!)}/`))
+  const nodeOnly = fenceDenyBeneath(rules, chain[0]!)
   const reaches = chain.some((node) => rules.allow.some((rule) => hits(rule, node))) && !rules.deny.some((rule) => (rule.kind === "literal" ? !nodeOnly && hits(rule, chain[0]!) : chain.some((node) => hits(rule, node))))
   return reaches || processFenceRulesCover(rules, path, "directory")
+}
+
+/**
+ * 有没有一条拒写规则落在 path **之下**(D23 的 frozenOnly 与上面 "reach" 的 nodeOnly 共用这一个表达式)。regex 规则取
+ * regexLiteralPrefix 给的字面前缀;不以 `^` 锚定的 regex 前缀为 "",不算在下面 —— 少算只会让节点留在 protected,方向保守。
+ * 纯判定,不抛。
+ */
+export function fenceDenyBeneath(rules: ProcessFenceWriteRules, path: string): boolean {
+  const inside = `${fenceNameKey(resolve(path))}/`
+  return rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(inside))
 }
 
 /**

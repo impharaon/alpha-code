@@ -330,6 +330,12 @@ export type ProcessFencePlan = {
   configFenceRoots: string[]
   /** 渲染进 profile 的同一组受保护配置规则;市场命令来源的查找子进程复用它(DESIGN-local-plugin-install §4.16)。 */
   configFence: ConfigFenceRule[]
+  /**
+   * 受保护位置本身(不含上级目录节点与 via 节点,D23):configFence 里 kind 为 subpath / literal 的 path(软链的真实目标随规则本身进来)、
+   * homebrewFence 的 path、credentialRules 的 path,全部是渲染写法。readWriteScope 用它分清「只被上级目录 literal 冻结的节点」与
+   * 「本身就是受保护位置」(server.ts)。
+   */
+  protectedTargets: string[]
 }
 
 export type PlanProcessFenceInput = {
@@ -617,6 +623,11 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
     roots: { ...roots, codepuppyGlobalRoot, userDataPath: input.userDataPath, stateHome },
     configFenceRoots: fenceSet.configFenceRoots,
     configFence: fenceSet.configFence,
+    protectedTargets: [
+      ...fenceSet.configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path])),
+      ...input.homebrewFence.map((rule) => rule.path),
+      ...credentialRules.map((rule) => rule.path),
+    ],
   }
   deps.log(
     `process fence planned: workspaces=${plan.workspaces.length} (candidates=${union.candidates}, excluded=${plan.excluded.length}, dropped=${plan.dropped.length}), egressProxyPort=${input.egressProxyPort}, configFence=${fenceSet.configFence.length} rules, credentialStores=${credentialRules.length} rules, profile=${plan.profileBytes}B, compile attempts=${plan.attempts}` +

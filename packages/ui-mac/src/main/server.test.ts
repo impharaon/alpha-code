@@ -1683,6 +1683,73 @@ test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume 
   }
 })
 
+// DESIGN-engine-config-fence D23 (I-89; §10 known-bad ① ③ ④ ⑤ ⑥ ⑦ ⑧): a node frozen only by the ancestor-node literal of the
+// rendered block, written as itself (not there yet, or the asked folder is the node), is a folder to approve — not protected.
+// The rules are the rendered profile's (renderProcessFenceProfile); `protectedTargets` is what the planner hands over beside it.
+test("external write scope asks for a folder frozen only as an ancestor node, and keeps protected places protected (D23)", async () => {
+  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { statSync } = await import("node:fs")
+  const base = join(import.meta.dir, "../../node_modules/.cache")
+  mkdirSync(base, { recursive: true })
+  const root = realpathSync.native(mkdtempSync(join(base, "write-scope-frozen-")))
+  const [home, state, project, outside] = ["home", "state", "project", "outside"].map((name) => join(root, name)) as [string, string, string, string]
+  // Frozen nodes: `conf` (one level, not there), `x/y` (two levels, not there), `frozen` (there, not granted), `granted` (there,
+  // granted in this generation), `settings` (a dat-files folder, not there). `vaultdir` is itself protected with a protected file
+  // below it; `vault2` is a credential subpath with a frozen node inside it; `alias` is a `via` node with nothing protected below.
+  const [conf, xy, frozen, granted, settings, vaultdir, vault2, alias] = [join(home, "conf"), join(home, "x", "y"), join(outside, "frozen"), join(outside, "granted"), join(home, "settings"), join(home, "vaultdir"), join(home, "vault2"), join(home, "alias")]
+  for (const directory of [home, state, project, frozen, granted, vault2]) mkdirSync(directory, { recursive: true })
+  const configFence = [
+    { kind: "literal" as const, path: join(conf, "cp.env") }, { kind: "literal" as const, path: join(xy, "cp.env") },
+    { kind: "literal" as const, path: join(frozen, "cp.env") }, { kind: "literal" as const, path: join(granted, "cp.env") },
+    { kind: "dat-files" as const, dir: settings }, { kind: "literal" as const, path: vaultdir }, { kind: "literal" as const, path: join(vaultdir, "key") },
+    { kind: "literal" as const, path: join(vault2, "inner", "cp.env") }, { kind: "literal" as const, path: join(home, "real", "cp.env"), via: [alias] },
+  ]
+  const credentialStores = [{ kind: "subpath" as const, path: vault2 }]
+  const protectedTargets = [...configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path])), ...credentialStores.map((rule) => rule.path)]
+  const profile = renderProcessFenceProfile({ roots: { home, configHome: join(home, ".config"), dataHome: join(home, ".local/share"), cacheHome: join(home, ".cache") }, workspaces: [project, granted], userWritableLocations: [], userDataPath: join(root, "data"), stateHome: join(root, "state-home"), codepuppyGlobalRoot: join(root, "global"), egressProxyPort: 4443, configFence, homebrewFence: [], credentialStores })
+  const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
+  creditDanglingSweepForSpawn()
+  const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile, eligibility, protectedTargets }), fork: fakeFork })
+  try {
+    await result.health.wait
+    const asked = [
+      { absolute: conf, directory: home }, // ① not there yet, written as itself
+      { absolute: join(conf, "cp.env"), directory: conf }, // ③ the protected file itself
+      { absolute: frozen, directory: frozen }, // ④ there, asked as the folder
+      { absolute: frozen, directory: outside }, // ④ mv / rmdir of the node: its parent is the folder
+      { absolute: xy, directory: join(home, "x") }, // ⑤ two levels not there
+      { absolute: granted, directory: granted }, // ⑥ the ext's re-check after main created and granted it
+      { absolute: join(granted, "cp.env"), directory: granted }, // ⑥ the protected file inside the granted folder
+      { absolute: vaultdir, directory: home }, // ⑦ a protected place with a protected file below
+      { absolute: vaultdir, directory: vaultdir }, // ⑦
+      { absolute: settings, directory: home }, // ⑧ a dat-files folder (only a regex deny below)
+      { absolute: join(vault2, "inner"), directory: join(vault2, "inner") }, // a frozen node inside a credential subpath
+      { absolute: alias, directory: home }, // a node frozen with nothing protected below it
+    ]
+    const reply = await result.listener.readWriteScope({ access: "write", targets: asked })
+    const answers = (reply as { targets: { outcome: string; realDirectory: string; kind: string }[] }).targets.map(({ outcome, realDirectory, kind }) => ({ outcome, realDirectory, kind }))
+    expect(answers).toEqual([
+      { outcome: "needs-approval", realDirectory: conf, kind: "directory" },
+      { outcome: "protected", realDirectory: conf, kind: "directory" },
+      { outcome: "needs-approval", realDirectory: frozen, kind: "directory" },
+      { outcome: "protected", realDirectory: outside, kind: "directory" },
+      { outcome: "needs-approval", realDirectory: xy, kind: "directory" },
+      { outcome: "writable", realDirectory: granted, kind: "directory" },
+      { outcome: "protected", realDirectory: granted, kind: "directory" },
+      { outcome: "protected", realDirectory: home, kind: "directory" },
+      { outcome: "protected", realDirectory: vaultdir, kind: "directory" },
+      { outcome: "needs-approval", realDirectory: settings, kind: "directory" },
+      { outcome: "protected", realDirectory: join(vault2, "inner"), kind: "directory" },
+      { outcome: "protected", realDirectory: home, kind: "directory" },
+    ])
+    // Only main creates the node (the approval path); answering the scope creates nothing.
+    for (const path of [conf, join(home, "x"), settings, vaultdir]) expect(existsSync(path)).toBe(false)
+  } finally {
+    await result.listener.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // Profile revisions become writable only after the replacement file worker's readiness acknowledgement.
 test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equivalent names and grants no scope until the worker acknowledges", async () => {
   const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")

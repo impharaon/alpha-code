@@ -792,6 +792,27 @@ describeDarwin("planProcessFence", () => {
     expect(linkedDeny).toContainEqual({ kind: "literal", value: `${HOME}/dotfiles/cp.env` })
   })
 
+  test("D23:protectedTargets = 受保护位置本身(CF 的 subpath / literal、homebrewFence、C1 的 path),不含上级目录节点、via 节点与 dat-files 目录", () => {
+    const h = harness()
+    h.input.envFile = `${HOME}/secrets/cp.env`
+    h.input.homebrewFence = [{ kind: "subpath", path: "/opt/homebrew/Cellar" }]
+    h.input.credentialStores = credentialLayout({ userDataPath: USER_DATA, officialRuntimeParent: OFFICIAL_RUNTIME }).fence
+    const plan = planProcessFence(h.input, h.deps)
+    const ruleTargets = [
+      ...plan.configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path])),
+      "/opt/homebrew/Cellar",
+      ...h.input.credentialStores.map((rule) => rule.path),
+    ]
+    expect(plan.protectedTargets).toContain(`${HOME}/secrets/cp.env`)
+    expect(plan.protectedTargets).toContain(`${USER_DATA}/credentials`)
+    expect(plan.protectedTargets).toContain("/opt/homebrew/Cellar")
+    // 每一项都是某条规则本身的路径;上级目录节点(env 文件的 ~/secrets)与 dat-files 目录不在里面
+    for (const target of plan.protectedTargets) expect(ruleTargets).toContain(target)
+    expect(plan.protectedTargets).not.toContain(`${HOME}/secrets`)
+    expect(plan.protectedTargets).not.toContain(HOME)
+    for (const rule of plan.configFence) if (rule.kind === "dat-files") expect(plan.protectedTargets).not.toContain(rule.dir)
+  })
+
   test("修订 2 A:上级目录不在盘上 ⇒ 取最深一级已存在祖先的真实路径接上余下部分,计划照常;任何解析错误、引号路径都不让计划失败", () => {
     // 最深一级已存在的祖先 ~/secret-root 是指到别处的软链
     const missing = harness({

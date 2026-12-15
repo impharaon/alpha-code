@@ -118,7 +118,7 @@ export function AlertDialog(props: {
   )
 }
 
-export type Placement = "top" | "bottom" | "left" | "right" | "bottom-start" | "bottom-end" | "top-start" | "top-end"
+export type Placement = "top" | "bottom" | "left" | "right" | "bottom-start" | "bottom-end" | "top-start" | "top-end" | "right-end"
 
 /** 点击触发的弹出面板。trigger 是触发按钮内的内容;按钮样式由 triggerClass 指定。 */
 export function Popover(props: {
@@ -130,6 +130,8 @@ export function Popover(props: {
   onOpenChange?: (open: boolean) => void
   placement?: Placement
   title?: string
+  /** 弹出层上多加的类(调用方按自己的内容约束宽度与留白,例如窄栏的账户弹层)。 */
+  contentClass?: string
 }) {
   return (
     <KPopover open={props.open} onOpenChange={props.onOpenChange} placement={props.placement ?? "bottom-start"} gutter={6}>
@@ -137,7 +139,7 @@ export function Popover(props: {
         {props.trigger}
       </KPopover.Trigger>
       <KPopover.Portal>
-        <KPopover.Content class="ui-root ui-pop static ui-popover">
+        <KPopover.Content class={["ui-root ui-pop static ui-popover", props.contentClass].filter(Boolean).join(" ")}>
           <Show when={props.title}>
             <KPopover.Title class="ui-pop-label">{props.title}</KPopover.Title>
           </Show>

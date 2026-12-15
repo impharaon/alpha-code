@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
 import type { MenuItemConstructorOptions } from "electron"
 import { join } from "node:path"
 import { DESKTOP_NATIVE_ENGLISH, type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole, type DesktopNativeKey } from "../shared/desktop-menu-contract"
+import { DESKTOP_NATIVE_TRANSLATIONS } from "../shared/desktop-native-translations"
 
 import { codepuppyDesktopMenu } from "../shared/desktop-menu-policy"
 import { UPDATER_ENABLED } from "./constants"
@@ -29,11 +30,11 @@ export function createMenu(deps: Deps) {
   // 随上游叶退役的命令必须显式处置(承接或退休),退休项在那里剔除,渲染进程的运行时闸门按同一份
   // 发布面逐个要求「真注册且可触发」。平台可见性过滤已在策略里做过,这里不再重复。
   const template: MenuItemConstructorOptions[] = codepuppyDesktopMenu(target).map((menu) => {
-    if (menu.role) return roleItem(menu.role)
-    // 上游 e11dbd020 起菜单项只带 labelKey;英文表就是上游此前内联的那些字面量。渲染进程的
+    if (menu.role) return roleItem(menu.role, menu.labelKey)
+    // 上游 e11dbd020 起菜单项只带 labelKey;展示名取 NATIVE_CHINESE(I-22),缺一条才回落上游英文表。渲染进程的
     // onNativeTranslations → 主进程 bundle 那条本地化通道本次未接(main 无 i18n,ADR-022 先例)。
     return {
-      label: DESKTOP_NATIVE_ENGLISH[menu.labelKey],
+      label: nativeLabel(menu.labelKey),
       submenu: menu.items?.map((entry) => nativeItem(entry, deps, target)),
     }
   })
@@ -105,15 +106,17 @@ function showAboutDialog() {
   })
 }
 
-// UX-10:「检查更新」的结果由窗口里的中文更新条就地给出,菜单项本身也写中文(main 无 i18n,同「数据」菜单)。
-const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = { "desktop.menu.checkForUpdates": "检查更新…" }
+// UX-10 / I-22:系统菜单一律写中文,取 shared 的中文译文表(渲染进程同一份)。只改写三条:App 菜单不写上游品牌、
+// 「检查更新…」用 UX-10 定的写法、「重新载入页面」不带英文 Webview;缺一条才回落上游英文表(main 无 i18n,同「数据」菜单)。
+const NATIVE_CHINESE: Partial<Record<DesktopNativeKey, string>> = { ...DESKTOP_NATIVE_TRANSLATIONS.zh, "desktop.menu.app": "Code Puppy", "desktop.menu.checkForUpdates": "检查更新…", "desktop.menu.reloadWebview": "重新载入页面" }
+export const nativeLabel = (key: DesktopNativeKey): string => NATIVE_CHINESE[key] ?? DESKTOP_NATIVE_ENGLISH[key]
 
 function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlatform): MenuItemConstructorOptions {
   if (entry.type === "separator") return { type: "separator" }
-  if (entry.role) return roleItem(entry.role)
+  if (entry.role) return roleItem(entry.role, entry.labelKey)
 
   const item: MenuItemConstructorOptions = {
-    label: entry.labelKey ? (NATIVE_CHINESE[entry.labelKey] ?? DESKTOP_NATIVE_ENGLISH[entry.labelKey]) : undefined,
+    label: entry.labelKey ? nativeLabel(entry.labelKey) : undefined,
     accelerator: entry.accelerator?.[target],
     enabled: entry.enabled === "updater" ? UPDATER_ENABLED : undefined,
   }
@@ -142,16 +145,12 @@ function nativeItem(entry: DesktopMenuEntry, deps: Deps, target: DesktopMenuPlat
 // `app.name` 是 Electron 应用名(main/index.ts 的 APP_NAMES:Code Puppy / Code Puppy Beta / Code Puppy Dev),
 // 它同时决定 macOS 钥匙串条目名 "<应用名> Safe Storage",只能随钥匙串改名迁移一起改(#1571),不为菜单文案动。
 // 身份名与显示名是两个旋钮,这里只拧显示名那个:给这三个角色显式 label,渠道后缀不进菜单。
-// 其余角色(hideOthers / unhide / close / undo …)的默认文案不含应用名,不给 label,保留系统本地化。
-const ROLE_LABELS: Partial<Record<DesktopMenuRole, string>> = {
-  about: "About Code Puppy",
-  hide: "Hide Code Puppy",
-  quit: "Quit Code Puppy",
-}
+// I-22:Electron 角色的缺省文案是英文;没有 labelKey 的角色在这里写中文,带 labelKey 的(撤销 / 复制 / 缩放 …)取中文表。
+const ROLE_LABELS: Partial<Record<DesktopMenuRole, string>> = { about: "关于 Code Puppy", hide: "隐藏 Code Puppy", hideOthers: "隐藏其他", unhide: "全部显示", quit: "退出 Code Puppy" }
 
-function roleItem(role: DesktopMenuRole): MenuItemConstructorOptions {
+function roleItem(role: DesktopMenuRole, labelKey?: DesktopNativeKey): MenuItemConstructorOptions {
   const item: MenuItemConstructorOptions = { role: role as NonNullable<MenuItemConstructorOptions["role"]> }
-  const label = ROLE_LABELS[role]
+  const label = ROLE_LABELS[role] ?? (labelKey ? nativeLabel(labelKey) : undefined)
   if (label) item.label = label
   return item
 }

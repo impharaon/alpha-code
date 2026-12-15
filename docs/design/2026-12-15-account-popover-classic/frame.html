@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="zh-CN" data-color-scheme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>账户弹层 · 恢复经典卡片式 UI（保留 0.3.8 新版链路）</title>
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/design-system/components.css" />
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/card.css" />
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/key-value-list.css" />
+<style>
+  html, body { margin: 0; background: var(--a-bg-subtle); color: var(--a-text); font-family: var(--a-font-sans); -webkit-font-smoothing: antialiased; }
+  .fx-bar {
+    position: sticky; top: 0; z-index: 500;
+    display: flex; align-items: center; gap: 16px;
+    padding: 10px 24px;
+    background: var(--a-bg-canvas);
+    border-bottom: 1px solid var(--a-border);
+    font-size: var(--a-text-sm);
+  }
+  .fx-bar b { font-size: var(--a-text-base); font-weight: var(--a-weight-semibold); }
+  .fx-bar nav { display: flex; gap: 14px; flex-wrap: wrap; }
+  .fx-bar nav a { color: var(--a-text-secondary); text-decoration: none; }
+  .fx-bar nav a:hover { color: var(--a-text); }
+  .fx-grow { flex: 1; }
+
+  .dz-main { max-width: 1200px; margin: 0 auto; padding: 28px 24px 72px; }
+  .dz-sec { scroll-margin-top: 64px; margin-bottom: 40px; }
+  .dz-h1 { margin: 0 0 6px; font-size: var(--a-text-2xl); font-weight: var(--a-weight-semibold); letter-spacing: var(--a-tracking-tight); }
+  .dz-lead { margin: 0 0 24px; color: var(--a-text-secondary); font-size: var(--a-text-base); line-height: 1.6; max-width: 88ch; }
+  .dz-h2 { margin: 0 0 12px; font-size: var(--a-text-lg); font-weight: var(--a-weight-semibold); }
+
+  .dz-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 24px; align-items: start; }
+  .dz-col { display: flex; flex-direction: column; gap: 10px; }
+  .dz-cap { display: flex; align-items: center; gap: 8px; font-size: var(--a-text-sm); font-weight: var(--a-weight-semibold); color: var(--a-text); }
+  .dz-stage {
+    display: flex; align-items: flex-end; gap: 10px;
+    padding: 20px 18px;
+    border-radius: var(--a-radius-xl);
+    background: var(--a-bg-chrome);
+    box-shadow: inset 0 0 0 1px var(--a-border);
+    min-height: 470px;
+  }
+  .dz-rail-stub {
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+    width: 40px; padding: 6px 0;
+    flex: none;
+  }
+
+  /* ── 容器焦点环修复：弹层容器自身被聚焦时不出上游亮黄 outline、不覆盖浮层投影，焦点环仅作用于内部可交互项 ── */
+  .ui-root .ui-pop:focus,
+  .ui-root .ui-pop:focus-visible,
+  .ui-pop.ui-acct-pop:focus,
+  .ui-pop.ui-acct-pop:focus-visible {
+    outline: none !important;
+    box-shadow: var(--a-shadow-overlay), inset 0 0 0 1px var(--a-border) !important;
+  }
+
+  /* ── 恢复经典卡片式账户弹层（只消费 --a-* 令牌与既有组件类） ── */
+  .ui-pop.ui-acct-pop {
+    width: 288px;
+    padding: 6px;
+    border-radius: var(--a-radius-lg);
+    background: var(--a-surface-raised);
+    box-shadow: var(--a-shadow-overlay), inset 0 0 0 1px var(--a-border);
+  }
+  .ui-pop.ui-acct-pop .ui-option,
+  .ui-pop.dz-before-pop .ui-option {
+    width: 100%;
+    text-align: left;
+  }
+  .ui-pop.ui-acct-pop .ui-pop-sep {
+    margin: 6px -6px;
+  }
+  .ui-acct-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 8px 10px;
+  }
+  .ui-acct-head .avatar {
+    width: 32px; height: 32px; font-size: var(--a-text-sm);
+  }
+  .ui-acct-id { flex: 1; min-width: 0; }
+  .ui-acct-name {
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-semibold);
+    color: var(--a-text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .ui-acct-sub {
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .ui-acct-card-wrap {
+    margin: 0 4px 8px;
+  }
+  .ui-acct-spark {
+    display: inline-flex; align-items: center;
+    color: var(--a-primary);
+  }
+  .ui-acct-quota {
+    display: flex; flex-direction: column; align-items: flex-end; gap: 4px;
+  }
+  .ui-acct-quota-meta {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: var(--a-text-xs);
+  }
+  .ui-acct-quota-reset {
+    color: var(--a-text-tertiary);
+    font-weight: var(--a-weight-normal);
+  }
+  .ui-acct-bar {
+    width: 108px; height: 4px;
+    border-radius: var(--a-radius-full);
+    background: var(--a-bg-inset);
+    overflow: hidden;
+  }
+  .ui-acct-bar > i {
+    display: block; height: 100%;
+    border-radius: var(--a-radius-full);
+    background: var(--a-primary);
+  }
+  .ui-acct-cta {
+    display: flex; gap: 8px;
+    margin: 0 4px 8px;
+  }
+  .ui-acct-cta > .ui-btn {
+    flex: 1;
+  }
+  .ui-acct-row-static {
+    display: flex; align-items: center; gap: 8px;
+    min-height: 32px; padding: 2px 8px;
+    border-radius: var(--a-radius-sm);
+    color: var(--a-text);
+  }
+  .ui-acct-row-static .lead {
+    color: var(--a-text-secondary);
+  }
+  .ui-acct-seg.ui-seg {
+    padding: 2px; gap: 1px;
+    border-radius: var(--a-radius-sm);
+  }
+  .ui-acct-seg .ui-seg-item {
+    height: 22px; padding: 0 8px;
+    font-size: var(--a-text-xs);
+    border-radius: var(--a-radius-xs);
+  }
+  .ui-acct-ver {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    width: 100%; padding: 6px 8px 3px;
+    border-radius: var(--a-radius-sm);
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .ui-acct-ver:hover {
+    color: var(--a-text-secondary);
+    background: var(--a-overlay-hover);
+  }
+
+  /* ── 对照列：现版 0.3.8 实际渲染效果（复现上游 focus outline 覆盖零优先级重置的问题现状） ── */
+  .ui-pop.dz-before-pop {
+    width: 244px;
+    outline: 2px solid var(--a-warning);
+    outline-offset: -1px;
+  }
+
+  /* ── 帧外说明与链路映射表 ── */
+  .dz-rel {
+    margin-top: 12px; padding: 16px 20px;
+    border-radius: var(--a-radius-lg);
+    background: var(--a-bg-canvas);
+    border: 1px solid var(--a-border);
+    font-size: var(--a-text-sm);
+    line-height: 1.65;
+    color: var(--a-text-secondary);
+  }
+  .dz-rel h3 { margin: 0 0 8px; font-size: var(--a-text-base); color: var(--a-text); }
+  .dz-rel ul { margin: 0; padding-left: 18px; }
+  .dz-rel b { color: var(--a-text); }
+  .dz-table {
+    width: 100%; margin-top: 14px;
+    border-collapse: collapse;
+    background: var(--a-bg-canvas);
+    border: 1px solid var(--a-border);
+    border-radius: var(--a-radius-md);
+    overflow: hidden;
+    font-size: var(--a-text-sm);
+  }
+  .dz-table th {
+    text-align: left; padding: 9px 12px;
+    background: var(--a-bg-subtle);
+    color: var(--a-text-secondary);
+    font-size: var(--a-text-xs);
+    font-weight: var(--a-weight-semibold);
+  }
+  .dz-table td {
+    padding: 9px 12px;
+    border-top: 1px solid var(--a-border-faint);
+    vertical-align: top;
+  }
+  .dz-table code { font-family: var(--a-font-mono); font-size: 11.5px; color: var(--a-text); }
+</style>
+</head>
+<body>
+
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+  <symbol id="i-contrast" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-15.07 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M8 16H3v5"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+</svg>
+
+<header class="fx-bar ui-root">
+  <b>账户弹层 UI 恢复设计稿</b>
+  <nav aria-label="章节导航">
+    <a href="#compare-before-after">前后对比</a>
+    <a href="#states-matrix">三态全览</a>
+    <a href="#relation-and-links">与上一稿的关系与新版链路</a>
+  </nav>
+  <span class="fx-grow"></span>
+  <div class="ui-seg" role="group" aria-label="画布浅深色预览">
+    <button type="button" class="ui-seg-item" data-theme-btn="light" aria-pressed="true">浅色画布</button>
+    <button type="button" class="ui-seg-item" data-theme-btn="dark" aria-pressed="false">深色画布</button>
+  </div>
+</header>
+
+<main class="dz-main">
+  <h1 class="dz-h1">窄轨头像弹层：恢复旧版经典卡片式 UI，保留 0.3.8 新版链路</h1>
+  <p class="dz-lead">
+    修复现版扁平菜单的「整框亮黄焦点环、5 行无层级灰字堆叠、外观占 3 行、退出登录混在中部」四项退化；恢复旧版「头像身份栏 + 内嵌键值事实卡 + 双主次按钮 + 单行三段外观胶囊 + 底部警示退出与版本栏」层次，所有点击动作全部走 0.3.8 最新免重登钱包与正式域名链路。
+  </p>
+
+  <!-- 1. 前后对比 -->
+  <section class="dz-sec" id="compare-before-after" data-shot="compare">
+    <h2 class="dz-h2">1. 同账号状态前后对比（已登录 · 未开通会员 · 余额 ¥886.12）</h2>
+    <div class="dz-grid">
+      <!-- 现版 Before -->
+      <div class="dz-col">
+        <div class="dz-cap">
+          <span class="ui-root"><span class="ui-badge warning">现版 0.3.8（问题现状）</span></span>
+          <span>扁平 DropdownMenu + 容器黄框</span>
+        </div>
+        <div class="dz-stage ui-root dz-frame">
+          <div class="dz-rail-stub">
+            <button type="button" class="rail-btn" aria-label="现版头像触发器" aria-haspopup="menu" aria-expanded="true">
+              <span class="avatar" role="img" aria-label="180****9299">1</span>
+            </button>
+          </div>
+          <div class="ui-pop static ui-menu dz-before-pop" role="menu" aria-label="现版账户菜单">
+            <div class="ui-pop-label">180****9299</div>
+            <div class="ui-pop-label">平台计费</div>
+            <div class="ui-pop-label">免费用户每月有免费额度</div>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-arrow-up-right"/></svg><span class="grow">查看套餐</span></button>
+            <div class="ui-pop-label">余额 ¥886.12</div>
+            <div class="ui-pop-label">今日用量 128.7 万</div>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-gauge"/></svg><span class="grow">账户与用量</span></button>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-logout"/></svg><span class="grow">退出登录</span></button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-sun"/></svg><span class="grow">浅色</span></button>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-moon"/></svg><span class="grow">深色</span></button>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-check"/></svg><span class="grow">跟随系统</span></button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-settings"/></svg><span class="grow">设置</span><span class="ui-kbds"><kbd class="ui-kbd">⌘</kbd><kbd class="ui-kbd">,</kbd></span></button>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-refresh"/></svg><span class="grow">检查更新</span></button>
+            <button type="button" class="ui-option" role="menuitem"><svg class="ic s14 lead"><use href="#i-help"/></svg><span class="grow">帮助与反馈</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 改后 After -->
+      <div class="dz-col">
+        <div class="dz-cap">
+          <span class="ui-root"><span class="ui-badge success">设计方案（恢复经典卡片式 UI）</span></span>
+          <span>结构化卡片 + 双按钮 + 单行外观胶囊</span>
+        </div>
+        <div class="dz-stage ui-root dz-frame" id="account-popover-classic">
+          <div class="dz-rail-stub">
+            <button type="button" class="rail-btn is-on" aria-label="账户与偏好" aria-haspopup="dialog" aria-expanded="true">
+              <span class="avatar" role="img" aria-label="180****9299">1</span>
+            </button>
+          </div>
+          <div class="ui-pop static ui-acct-pop" role="dialog" aria-label="账户与偏好">
+            <div class="ui-acct-head">
+              <span class="avatar" role="img" aria-label="180****9299">1</span>
+              <div class="ui-acct-id">
+                <div class="ui-acct-name">180****9299</div>
+                <div class="ui-acct-sub">平台计费</div>
+              </div>
+              <span class="ui-badge">按量付费</span>
+            </div>
+            <div class="ui-acct-card-wrap">
+              <div class="a-card">
+                <dl class="a-kv">
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">会员订阅</dt>
+                    <dd class="a-kv-v">免费额度 · 每月赠送</dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">可用余额</dt>
+                    <dd class="a-kv-v">¥886.12</dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">今日用量</dt>
+                    <dd class="a-kv-v">128.7 万</dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">近 14 天</dt>
+                    <dd class="a-kv-v">
+                      <span class="ui-acct-spark" role="img" aria-label="近 14 天用量趋势">
+                        <svg width="96" height="20" viewBox="0 0 96 20" fill="none" aria-hidden="true">
+                          <polyline points="2,16 10,15 18,17 26,11 34,13 42,8 50,10 58,6 66,9 74,7 82,11 94,4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+            <div class="ui-acct-cta">
+              <button type="button" class="ui-btn ui-btn--primary ui-btn--sm">
+                <svg class="ic s14"><use href="#i-arrow-up-right"/></svg>查看套餐
+              </button>
+              <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">
+                <svg class="ic s14"><use href="#i-plus"/></svg>充值
+              </button>
+            </div>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option">
+              <svg class="ic s14 lead"><use href="#i-gauge"/></svg>
+              <span class="grow">账户与用量</span>
+            </button>
+            <button type="button" class="ui-option">
+              <svg class="ic s14 lead"><use href="#i-settings"/></svg>
+              <span class="grow">设置</span>
+              <span class="ui-kbds"><kbd class="ui-kbd">⌘</kbd><kbd class="ui-kbd">,</kbd></span>
+            </button>
+            <div class="ui-acct-row-static">
+              <svg class="ic s14 lead"><use href="#i-contrast"/></svg>
+              <span class="grow">外观</span>
+              <div class="ui-seg ui-acct-seg" role="group" aria-label="外观模式">
+                <button type="button" class="ui-seg-item" data-scheme="light" aria-pressed="false">浅色</button>
+                <button type="button" class="ui-seg-item" data-scheme="dark" aria-pressed="false">深色</button>
+                <button type="button" class="ui-seg-item" data-scheme="system" data-pressed aria-pressed="true">系统</button>
+              </div>
+            </div>
+            <button type="button" class="ui-option">
+              <svg class="ic s14 lead"><use href="#i-refresh"/></svg>
+              <span class="grow">检查更新</span>
+            </button>
+            <button type="button" class="ui-option">
+              <svg class="ic s14 lead"><use href="#i-help"/></svg>
+              <span class="grow">帮助与反馈</span>
+            </button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option is-danger">
+              <svg class="ic s14"><use href="#i-logout"/></svg>
+              <span class="grow">退出登录</span>
+            </button>
+            <button type="button" class="ui-acct-ver" data-copy-ver>
+              <span>版本 0.3.8</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. 三态全览（已开通会员 / 未开通会员 / 未登录） -->
+  <section class="dz-sec" id="states-matrix" data-shot="states">
+    <h2 class="dz-h2">2. 恢复后的完整三态覆盖（会员态 · 免费/按量态 · 未登录态）</h2>
+    <div class="dz-grid">
+      <!-- 态 A: 已开通会员 -->
+      <div class="dz-col" id="state-pro">
+        <div class="dz-cap"><span>已登录 · 活跃会员（Max / 专业版）</span></div>
+        <div class="dz-stage ui-root dz-frame">
+          <div class="dz-rail-stub">
+            <button type="button" class="rail-btn is-on" aria-label="会员态头像" aria-haspopup="dialog" aria-expanded="true">
+              <span class="avatar" role="img" aria-label="zian@codepuppy.cn">Z</span>
+            </button>
+          </div>
+          <div class="ui-pop static ui-acct-pop" role="dialog" aria-label="会员账户弹层">
+            <div class="ui-acct-head">
+              <span class="avatar" role="img" aria-label="zian@codepuppy.cn">Z</span>
+              <div class="ui-acct-id">
+                <div class="ui-acct-name">zian@codepuppy.cn</div>
+                <div class="ui-acct-sub">平台计费</div>
+              </div>
+              <span class="ui-badge ink">Max</span>
+            </div>
+            <div class="ui-acct-card-wrap">
+              <div class="a-card">
+                <dl class="a-kv">
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">7 日额度</dt>
+                    <dd class="a-kv-v">
+                      <div class="ui-acct-quota">
+                        <span class="ui-acct-quota-meta"><span>剩余 68%</span><span class="ui-acct-quota-reset">周四重置</span></span>
+                        <span class="ui-acct-bar" aria-hidden="true"><i style="width:68%"></i></span>
+                      </div>
+                    </dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">可用余额</dt>
+                    <dd class="a-kv-v">¥128.00</dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">今日用量</dt>
+                    <dd class="a-kv-v">342.5 万</dd>
+                  </div>
+                  <div class="a-kv-row">
+                    <dt class="a-kv-k">近 14 天</dt>
+                    <dd class="a-kv-v">
+                      <span class="ui-acct-spark" role="img" aria-label="近 14 天用量趋势">
+                        <svg width="96" height="20" viewBox="0 0 96 20" fill="none" aria-hidden="true">
+                          <polyline points="2,14 12,12 22,15 32,9 42,10 52,6 62,8 72,5 82,7 94,3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </span>
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+            <div class="ui-acct-cta">
+              <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">
+                <svg class="ic s14"><use href="#i-plus"/></svg>充值
+              </button>
+              <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm">
+                <svg class="ic s14"><use href="#i-arrow-up-right"/></svg>管理订阅
+              </button>
+            </div>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-gauge"/></svg><span class="grow">账户与用量</span></button>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-settings"/></svg><span class="grow">设置</span><span class="ui-kbds"><kbd class="ui-kbd">⌘</kbd><kbd class="ui-kbd">,</kbd></span></button>
+            <div class="ui-acct-row-static">
+              <svg class="ic s14 lead"><use href="#i-contrast"/></svg>
+              <span class="grow">外观</span>
+              <div class="ui-seg ui-acct-seg" role="group" aria-label="会员态外观模式">
+                <button type="button" class="ui-seg-item" data-scheme="light" aria-pressed="false">浅色</button>
+                <button type="button" class="ui-seg-item" data-scheme="dark" aria-pressed="false">深色</button>
+                <button type="button" class="ui-seg-item" data-scheme="system" data-pressed aria-pressed="true">系统</button>
+              </div>
+            </div>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-refresh"/></svg><span class="grow">检查更新</span></button>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-help"/></svg><span class="grow">帮助与反馈</span></button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option is-danger"><svg class="ic s14"><use href="#i-logout"/></svg><span class="grow">退出登录</span></button>
+            <button type="button" class="ui-acct-ver" data-copy-ver><span>版本 0.3.8</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 态 B: 未登录 -->
+      <div class="dz-col" id="state-signed-out">
+        <div class="dz-cap"><span>未登录 · 自带密钥可用</span></div>
+        <div class="dz-stage ui-root dz-frame">
+          <div class="dz-rail-stub">
+            <button type="button" class="rail-btn is-on" aria-label="未登录头像" aria-haspopup="dialog" aria-expanded="true">
+              <span class="avatar" role="img" aria-label="未登录">我</span>
+            </button>
+          </div>
+          <div class="ui-pop static ui-acct-pop" role="dialog" aria-label="未登录账户弹层">
+            <div class="ui-acct-head">
+              <span class="avatar" role="img" aria-label="未登录">我</span>
+              <div class="ui-acct-id">
+                <div class="ui-acct-name">未登录</div>
+                <div class="ui-acct-sub">自带密钥</div>
+              </div>
+            </div>
+            <div class="ui-acct-cta">
+              <button type="button" class="ui-btn ui-btn--primary ui-btn--sm">
+                <svg class="ic s14"><use href="#i-user"/></svg>登录账户
+              </button>
+            </div>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-settings"/></svg><span class="grow">设置</span><span class="ui-kbds"><kbd class="ui-kbd">⌘</kbd><kbd class="ui-kbd">,</kbd></span></button>
+            <div class="ui-acct-row-static">
+              <svg class="ic s14 lead"><use href="#i-contrast"/></svg>
+              <span class="grow">外观</span>
+              <div class="ui-seg ui-acct-seg" role="group" aria-label="未登录外观模式">
+                <button type="button" class="ui-seg-item" data-scheme="light" aria-pressed="false">浅色</button>
+                <button type="button" class="ui-seg-item" data-scheme="dark" aria-pressed="false">深色</button>
+                <button type="button" class="ui-seg-item" data-scheme="system" data-pressed aria-pressed="true">系统</button>
+              </div>
+            </div>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-refresh"/></svg><span class="grow">检查更新</span></button>
+            <button type="button" class="ui-option"><svg class="ic s14 lead"><use href="#i-help"/></svg><span class="grow">帮助与反馈</span></button>
+            <div class="ui-pop-sep" role="separator"></div>
+            <button type="button" class="ui-acct-ver" data-copy-ver><span>版本 0.3.8</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. 与上一稿的关系 & 新版链接映射 -->
+  <section class="dz-sec" id="relation-and-links">
+    <div class="dz-rel">
+      <h3>与上一稿的关系</h3>
+      <ul>
+        <li><b>继承旧版经典视觉骨架</b>（<code>2026-11-18 #account-menu</code> + <code>2026-11-13 #popover</code> 卡片键值列表）：恢复 <code>288px</code> 结构化弹出面板（<code>Popover</code>）、32px 头像身份头部与三态胶囊徽标（<code>免费版 / 按量付费 / Max·专业版</code>）、<code>.a-card + .a-kv</code> 内嵌事实卡与 14 天迷你折线走势、卡片下并排双操作按钮、单行内联三段外观切换（<code>浅色 | 深色 | 系统</code>）、底部独立警示色「退出登录」及可点击复制的「版本 0.3.8」。</li>
+        <li><b>根治容器亮黄焦点粗框</b>：现版使用 <code>DropdownMenu</code> 时，Kobalte 打开即聚焦 <code>[role="menu"]</code> 容器节点，命中 <code>.ui-root :focus-visible</code> 的 <code>!important</code> 规则而吞掉浮层阴影；改用 <code>Popover</code> 并对浮层外框自身排除 <code>--a-focus</code> 覆盖，仅在键盘 Tab 到内部具体按钮时显示按钮焦点环。</li>
+        <li><b>融合 0.3.7 / 0.3.8 最新数据口径与全部新版链路</b>：保留打码手机号/邮箱统一展示、去除已废弃的 5 小时额度（仅展示 7 日额度与重置时间）、中文「万」计数、打开即刷新共享 <code>accountSummary</code> 以及应用内免重登钱包窗口。</li>
+      </ul>
+    </div>
+
+    <table class="dz-table">
+      <thead>
+        <tr>
+          <th>弹层动作</th>
+          <th>新版目标链路（0.3.8 保持不变）</th>
+          <th>认证与刷新机制</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>查看套餐 / 管理订阅</b></td>
+          <td><code>accountIdentity.openPlans()</code> → <code>https://codepuppy.cn/wallet?tab=subscription</code></td>
+          <td>主进程 <code>desktop-session</code> 自动免重登注入会话 Cookie；点击前标记 <code>markAccountSummaryStale()</code>，付款切回窗口即自动刷新</td>
+        </tr>
+        <tr>
+          <td><b>充值</b></td>
+          <td><code>accountIdentity.openRecharge()</code> → <code>https://codepuppy.cn/wallet?tab=recharge</code></td>
+          <td>同上，应用内钱包窗口免重登直达充值页</td>
+        </tr>
+        <tr>
+          <td><b>账户与用量</b></td>
+          <td><code>openSettingsSection("account")</code></td>
+          <td>应用内直接跳转新版「设置 · 账户与用量」查看 7 日花费构成图与账单明细表</td>
+        </tr>
+        <tr>
+          <td><b>登录账户 / 退出登录</b></td>
+          <td><code>window.api.auth.start()</code>（<code>auth.codepuppy.cn</code>）/ <code>window.api.auth.logout()</code></td>
+          <td>新版正式域名 OAuth 登录；退出时同步清空 <code>persist:codepuppy-wallet</code> 钱包分区</td>
+        </tr>
+        <tr>
+          <td><b>帮助与反馈</b></td>
+          <td><code>window.api.openLink("https://codepuppy.cn/feedback")</code></td>
+          <td>新版正式官网反馈地址</td>
+        </tr>
+        <tr>
+          <td><b>检查更新 / 版本号</b></td>
+          <td><code>window.api.updater.check()</code> / <code>window.api.buildIdentity()</code></td>
+          <td>联动底栏更新胶囊（走 <code>releases.codepuppy.cn</code> 更新源）；点击版本号复制完整构建标识</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const setTheme = (theme) => {
+    document.documentElement.dataset.colorScheme = theme;
+    document.querySelectorAll("[data-theme-btn]").forEach((btn) => {
+      const on = btn.dataset.themeBtn === theme;
+      btn.toggleAttribute("data-pressed", on);
+      btn.setAttribute("aria-pressed", String(on));
+    });
+  };
+  setTheme(params.get("theme") === "dark" ? "dark" : "light");
+
+  document.querySelectorAll("[data-theme-btn]").forEach((btn) => {
+    btn.addEventListener("click", () => setTheme(btn.dataset.themeBtn));
+  });
+
+  document.querySelectorAll(".ui-acct-seg").forEach((group) => {
+    group.querySelectorAll("[data-scheme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        group.querySelectorAll("[data-scheme]").forEach((peer) => {
+          const on = peer === btn;
+          peer.toggleAttribute("data-pressed", on);
+          peer.setAttribute("aria-pressed", String(on));
+        });
+      });
+    });
+  });
+
+  document.querySelectorAll("[data-copy-ver]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const span = btn.querySelector("span");
+      const prev = span.textContent;
+      span.textContent = "已复制构建版本";
+      setTimeout(() => { span.textContent = prev; }, 1500);
+    });
+  });
+
+  document.documentElement.dataset.ready = "1";
+</script>
+</body>
+</html>

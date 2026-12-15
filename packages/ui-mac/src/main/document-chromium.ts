@@ -51,8 +51,19 @@ const ready = `(async () => {
   return { width: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth), height: Math.max(document.documentElement.scrollHeight, document.body.scrollHeight), canvasWidth: explicitWidth || null, canvasHeight: explicitHeight || null, imageErrors: results.filter(result => result.status === 'rejected').length };
 })()`
 
+/** The main process writes on the engine's behalf only where this engine generation could write itself (D19): server's
+ *  engineWrites, judged at the final target. "directory" = a directory whose contents are written; "file" = one file. */
+export type EngineWrites = (path: string, kind: "directory" | "file") => boolean
+
 export async function renderDocumentChromium(
-  input: { caller: DocumentCaller; checkId: string; revision: 0 | 1; request: RenderRequest; sourceSha256: string },
+  input: {
+    caller: DocumentCaller
+    checkId: string
+    revision: 0 | 1
+    request: RenderRequest
+    sourceSha256: string
+    writes: EngineWrites
+  },
   electron: {
     create: (session: Session, width: number, height: number) => BrowserWindow
     session: () => Session
@@ -105,6 +116,7 @@ export async function renderDocumentChromium(
         artifactSha256: input.sourceSha256,
       }
     const work = join(input.caller.location.directory, DOCUMENT_WORK_DIR)
+    if (!input.writes(work, "directory")) throw Error("document work root is a protected location")
     await mkdir(work, { recursive: true })
     if (relative(await realpath(input.caller.location.directory), await realpath(work)) !== DOCUMENT_WORK_DIR)
       throw Error("document work root escaped its workspace")
@@ -122,6 +134,7 @@ export async function renderDocumentChromium(
     }
     const id = randomUUID()
     const job = join(work, input.checkId, String(input.revision), id)
+    if (!input.writes(job, "directory")) throw Error("document job directory is a protected location")
     await mkdir(job, { recursive: true })
     // The owning host validates checkId/Location; no user-supplied resource URL crosses this boundary.
     const token = randomUUID()
@@ -218,9 +231,12 @@ export async function renderDocumentChromium(
         if (size.width !== Math.ceil(width) || size.height !== Math.ceil(height))
           throw Error("Chromium did not capture the complete canvas")
         const temporary = join(directory, `.${id}.png`)
-        await writeFile(temporary, png)
+        const final = join(directory, basename(output))
+        if (!input.writes(temporary, "file") || !input.writes(final, "file"))
+          throw Error("design PNG target is a protected location")
+        await writeFile(temporary, png, { flag: "wx" })
         if (timedOut) throw Error("document capture timeout")
-        await rename(temporary, output)
+        await rename(temporary, final)
         const file = resolveWorkspaceFile(
           input.caller.location.directory,
           relative(input.caller.location.directory, output).split(sep).join("/"),
@@ -235,7 +251,7 @@ export async function renderDocumentChromium(
           artifactSha256: digest(await readFile(file.file.abs)),
         }
         const path = join(job, "1.png")
-        await writeFile(path, png)
+        await writeFile(path, png, { flag: "wx" })
         pages.push({
           number: 1,
           path,
@@ -262,7 +278,7 @@ export async function renderDocumentChromium(
           if (size.width !== viewport.width || size.height !== Math.min(viewport.height, height - y))
             throw Error("Chromium did not capture the complete page segment")
           const path = join(job, `${pages.length + 1}.png`)
-          await writeFile(path, png)
+          await writeFile(path, png, { flag: "wx" })
           pages.push({
             number: pages.length + 1,
             path,
@@ -291,7 +307,7 @@ export async function renderDocumentChromium(
         template: null,
         diagnostics,
       }
-      await writeFile(join(job, "receipt.json"), JSON.stringify(receipt))
+      await writeFile(join(job, "receipt.json"), JSON.stringify(receipt), { flag: "wx" })
       return { status: "rendered", receipt }
     }
     cancelTimer = setTimeout(() => {

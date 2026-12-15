@@ -616,7 +616,7 @@ describe("签发判定的唯一来源:本代 apply 的 profile 解析回写规�
       expect(processFenceRulesCover(rules, outside), outside).toBe(false)
     // 受保护位置与其内(W3 罩着 userData,受保护集把其中几处拿回来)
     for (const denied of [`${USER_DATA}/state/engine`, `${USER_DATA}/state/engine/x`, `${USER_DATA}/STATE/engine/a`, `${USER_DATA}/state/ui/default.dat`])
-      expect(processFenceRulesCover(rules, denied), denied).toBe(false)
+      expect(processFenceRulesCover(rules, denied, "file"), denied).toBe(false)
     // E9 (SPEC #1735 §6, project-writable.engine.cases.ts): approving the folder that contains a protected config location. The
     // granted profile puts the folder under W1; the CF ancestor block freezes only the folder node, so writes inside it are allowed
     // (covered), while the protected location inside the same ancestor stays refused (not covered). The node itself, judged as a
@@ -632,13 +632,13 @@ describe("签发判定的唯一来源:本代 apply 的 profile 解析回写规�
       [container, "file", false],
     ] as const)
       expect(processFenceRulesCover(e9, directory, kind), `${kind} ${directory}`).toBe(covered)
-    // A literal on an ancestor makes that ancestor writable, so everything below it counts as covered — an allow literal.
-    expect(processFenceRulesCover({ allow: [{ kind: "literal", value: "/Users/alpha/p" }], deny: [] }, "/Users/alpha/p/q")).toBe(true)
+    // A literal on an ancestor makes that ancestor node writable, so everything below it is within reach — an allow literal.
+    expect(processFenceRulesCover({ allow: [{ kind: "literal", value: "/Users/alpha/p" }], deny: [] }, "/Users/alpha/p/q", "reach")).toBe(true)
     // …while a literal deny freezes only the node itself
     expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "literal", value: "/a/b" }] }, "/a/b/c")).toBe(true)
     // A literal deny with no deny rule below it stands for a file or a link ⇒ the path is not covered; one that freezes an
     // ancestor of a deny rule (an 上级目录节点) ⇒ covered, the rule below it is not.
-    expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "literal", value: "/a/b" }] }, "/a/b")).toBe(false)
+    expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "literal", value: "/a/b" }] }, "/a/b", "file")).toBe(false)
     for (const [directory, covered] of [["/a/b", true], ["/a/b/c", false], ["/A/B/C/d", false]] as const)
       expect(processFenceRulesCover({ allow: [{ kind: "subpath", value: "/a" }], deny: [{ kind: "subpath", value: "/a/b/c" }, { kind: "literal", value: "/a/b" }] }, directory), directory).toBe(covered)
     expect(processFenceRulesCover({ allow: [], deny: [] }, "/a")).toBe(false)
@@ -1057,13 +1057,32 @@ describe("控制组:判据能测出已知的坏", () => {
 })
 
 
-test("file targets match literal and regex entries exactly while directory grant coverage stays conservative", () => {
+test("file targets match literal and regex entries exactly while reach coverage stays conservative", () => {
   for (const allow of [[{ kind: "literal" as const, value: "/parent" }], [{ kind: "regex" as const, value: "^/parent$" }]]) {
-    expect(processFenceRulesCover({ allow, deny: [] }, "/parent/child")).toBe(true)
+    expect(processFenceRulesCover({ allow, deny: [] }, "/parent/child", "reach")).toBe(true)
     expect(processFenceRulesCover({ allow, deny: [] }, "/parent/child", "file")).toBe(false)
     expect(processFenceRulesCover({ allow, deny: [] }, "/parent", "file")).toBe(true)
   }
   const allow = [{ kind: "subpath" as const, value: "/parent" }]
   expect(processFenceRulesCover({ allow, deny: [{ kind: "literal", value: "/parent" }] }, "/parent/child", "file")).toBe(true)
   expect(processFenceRulesCover({ allow, deny: [{ kind: "literal", value: "/parent/child" }] }, "/parent/child", "file")).toBe(false)
+})
+
+test("a single-level regex row (W21 pnpm global install) makes the folder's node writable, not its contents", () => {
+  // D20 (DESIGN-engine-config-fence §4.2): pnpm's shim row `^<pnpm>/[^/]+$` matches each direct child of PNPM_HOME and nothing
+  // below it, so <pnpm>/proj can be created or replaced (file, reach) while a write inside it is refused (directory). The
+  // subpath rows next to it (global, bin, .tools) and a version manager's multi-level regex row reach inside.
+  const home = "/Users/alpha"
+  const locations = resolvePackageManagerLocations({ ...locationInput, home, userDataPath: USER_DATA, configHome: roots.configHome, appData: `${home}/Library/Application Support`, localAppData: `${home}/Library/Caches` })
+  const pnpm = `${home}/Library/pnpm`
+  const rows = locations.writable.filter((entry) => entry.purpose === "global-install" && (entry.manager === "pnpm" || (entry.manager === "npm" && entry.rule.kind === "regex" && entry.rule.value.includes("/\\.nvm/"))))
+  expect(rows.map((entry) => entry.rule)).toContainEqual({ kind: "regex", value: `^${pnpm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[^/]+$` })
+  const rules = processFenceWriteRules(renderProcessFenceProfile({ ...base, userWritableLocations: rows.map((entry) => entry.rule) }))
+  const project = join(pnpm, "proj")
+  expect(processFenceRulesCover(rules, project, "directory")).toBe(false)
+  expect(processFenceRulesCover(rules, project, "reach")).toBe(true)
+  expect(processFenceRulesCover(rules, project, "file")).toBe(true)
+  expect(processFenceRulesCover(rules, join(project, "package.json"), "file")).toBe(false)
+  for (const inside of [join(pnpm, "global"), join(pnpm, "global", "5", "node_modules"), join(home, ".nvm", "versions", "node", "v22.1.0", "bin")])
+    expect(processFenceRulesCover(rules, inside, "directory"), inside).toBe(true)
 })

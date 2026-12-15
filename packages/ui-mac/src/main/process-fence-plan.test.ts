@@ -14,6 +14,8 @@ import { writableLocationTruthPath } from "./process-fence-workspaces"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
 import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
+import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
+import { fenceWritesAnyComponent } from "./process-fence-plan"
 import { credentialLayout } from "./codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" ? describe : describe.skip
@@ -887,8 +889,8 @@ describeDarwin("planProcessFence", () => {
     expect(plan.workspaces).toContain(`${HOME}/proj-a`)
     expect(processFenceRulesCover(rules, `${HOME}/proj-a`)).toBe(true)
     expect(processFenceRulesCover(rules, `${HOME}/proj-a/src`)).toBe(true)
-    // 链节点本身之下没有拒写规则 ⇒ 照旧不算覆盖
-    expect(processFenceRulesCover(rules, link)).toBe(false)
+    // 链节点本身作为写目标(file)是冻结的
+    expect(processFenceRulesCover(rules, link, "file")).toBe(false)
     expect(plan.configFenceRoots).toContain(`${HOME}/real-cfg/opencode`)
   })
 
@@ -954,6 +956,26 @@ describeDarwin("planProcessFence", () => {
     const plain = harness()
     planProcessFence(plain.input, plain.deps)
     expect(plain.logs.some((line) => line.includes("cannot be written into the profile"))).toBe(false)
+  })
+
+  // DESIGN-engine-config-fence D20 (#1804 R3 M2): R11 drops a child symlink whose name the profile cannot carry; the project folder above
+  // it is left with only its via-node literal and no deny below it. "directory" asks whether writes inside land — they do (W1).
+  test("D20 M2:CODEPUPPY_ENV_FILE 经项目里名字带引号的子软链(L\"ink,指向项目外)⇒ 子节点写不进 profile、只留项目根 literal;项目文件夹 directory 覆盖、file 不覆盖", () => {
+    const link = `${HOME}/proj-a/L"ink`
+    const realpath = (p: string) => (p === link || p.startsWith(`${link}/`) ? `${HOME}/outside${p.slice(link.length)}` : p)
+    const h = harness({ realpath })
+    h.input.envFile = `${link}/cp.env`
+    const plan = planProcessFence(h.input, h.deps)
+    const rules = processFenceWriteRules(plan.profile)
+    const unexpressed = h.logs.filter((line) => line.includes("cannot be written into the profile"))
+    expect(unexpressed).toHaveLength(1)
+    expect(unexpressed[0]).toContain(JSON.stringify(link))
+    expect(rules.deny).toContainEqual({ kind: "literal", value: `${HOME}/outside/cp.env` })
+    expect(rules.deny).toContainEqual({ kind: "literal", value: `${HOME}/proj-a` })
+    expect(rules.deny.filter((rule) => rule.value.startsWith(`${HOME}/proj-a/`))).toEqual([])
+    expect(plan.workspaces).toContain(`${HOME}/proj-a`)
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a`, "directory")).toBe(true)
+    expect(processFenceRulesCover(rules, `${HOME}/proj-a`, "file")).toBe(false)
   })
 
   test("修订 2 B:两种写法指同一个节点按身份去重(大小写变体 ⇒ 只列真实写法);配置路径与真实路径相同 ⇒ 规则与上级目录块不变", () => {
@@ -1078,4 +1100,58 @@ test("config fence protects absent standalone roots without creating them", () =
     expect(existsSync(config)).toBe(true)
     expect(fence.configFence).toContainEqual({kind:"subpath",path:realpathSync(root)+"/home/.config/opencode"})
   } finally {rmSync(root,{recursive:true,force:true})}
+})
+
+// DESIGN-engine-config-fence D19: where main may write on the engine's behalf, judged at the final target over a real E9 profile
+// (the project is a workspace and holds the protected `<project>/opencode`). Real disk, realpathSync.native.
+describe("fenceAllowsWriteAt / fenceWritesAnyComponent (D19, D20)", () => {
+  function disk(run: (d: { ws: string; e: ReturnType<typeof e9EngineWrites> }) => void) {
+    const ws = realpathSync(mkdtempSync(join(tmpdir(), "fence-writes-at-")))
+    const e = e9EngineWrites(ws)
+    try {
+      mkdirSync(e.protectedDir)
+      writeFileSync(join(e.protectedDir, "opencode.json"), "{}")
+      run({ ws, e })
+    } finally {
+      rmSync(ws, { recursive: true, force: true })
+      rmSync(e.aux, { recursive: true, force: true })
+    }
+  }
+  test("an existing folder: the project is writable inside, the protected folder is not", () =>
+    disk(({ ws, e }) => {
+      expect(e.writes(ws, "directory")).toBe(true)
+      expect(e.writes(e.protectedDir, "directory")).toBe(false)
+      expect(e.writes(join(e.protectedDir, "opencode.json"), "file")).toBe(false)
+    }))
+  test("missing nodes: each node to create must be writable, judged through the deepest existing parent", () =>
+    disk(({ ws, e }) => {
+      expect(e.writes(join(ws, "a", "b", "c"), "directory")).toBe(true)
+      expect(e.writes(join(ws, "a", "b", "x.png"), "file")).toBe(true)
+      expect(e.writes(join(e.protectedDir, "a", "b"), "directory")).toBe(false)
+      expect(e.writes(join(e.protectedDir, "a", "x.png"), "file")).toBe(false)
+    }))
+  test("file: the last segment is the node itself, never its link target; a link in the middle is followed", () =>
+    disk(({ ws, e }) => {
+      symlinkSync(join(e.protectedDir, "opencode.json"), join(ws, "link.json"))
+      symlinkSync(e.protectedDir, join(ws, "dlink"))
+      // a rename onto ws/link.json replaces the link inside the project
+      expect(e.writes(join(ws, "link.json"), "file")).toBe(true)
+      expect(e.writes(join(ws, "dlink"), "file")).toBe(true)
+      // writing through the folder link lands in the protected folder
+      expect(e.writes(join(ws, "dlink", "x.png"), "file")).toBe(false)
+      expect(e.writes(join(ws, "dlink"), "directory")).toBe(false)
+      expect(e.writes(join(ws, "dlink", "new", "deeper"), "directory")).toBe(false)
+    }))
+  test("a broken link on the way cannot be resolved ⇒ false; the link node itself can still be replaced", () =>
+    disk(({ ws, e }) => {
+      symlinkSync(join(ws, "gone"), join(ws, "broken"))
+      expect(e.writes(join(ws, "broken"), "directory")).toBe(false)
+      expect(e.writes(join(ws, "broken", "x.png"), "file")).toBe(false)
+      expect(e.writes(join(ws, "broken"), "file")).toBe(true)
+    }))
+  test("fenceWritesAnyComponent: a folder inside the project is rewritable as a node; one inside the protected folder has no rewritable component", () =>
+    disk(({ ws, e }) => {
+      expect(fenceWritesAnyComponent(e.covers, join(ws, "sub"))).toBe(true)
+      expect(fenceWritesAnyComponent(e.covers, join(e.protectedDir, "sub"))).toBe(false)
+    }))
 })

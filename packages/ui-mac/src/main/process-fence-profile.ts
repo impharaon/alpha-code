@@ -36,9 +36,9 @@
 //
 // ── 不要手写 `(subpath …)` 的 TypeScript 替身 ────────────────────────────────────────
 // U2 裁决 §5.2 实测 seatbelt 的 subpath 按路径分段、解析软链、随卷的大小写策略匹配,字符串
-// 谓词在三处说谎。本文件里凡是「这个目录在不在可写集里」的问题都不回答;例外只有两处,都是「拒绝」而不是「放行」:并集的
-// **排除**规则(HOME / 根 / HOME 的祖先 / 与应用状态根相关的路径),以及运行期签发前的静态包含判定(见「签发判定」一节,
-// 只用来决定**不**签发,判据偏向判「覆盖」)。
+// 谓词在三处说谎。本文件里凡是「这个目录在不在可写集里」的问题都不回答;例外只有三处,都是「拒绝」而不是「放行」:并集的
+// **排除**规则(HOME / 根 / HOME 的祖先 / 与应用状态根相关的路径)、运行期签发前的静态包含判定(见「签发判定」一节,只用来决定
+// **不**签发),以及主进程代引擎写之前的最终目标判定(server.ts 的 engineWrites,DESIGN-engine-config-fence D19,只会多拒)。
 
 import { createHash } from "node:crypto"
 import { statSync } from "node:fs"
@@ -512,15 +512,15 @@ function renderCredentialFence(rules: readonly CredentialStoreRule[]): string[] 
   ]
 }
 
-// ── 签发判定:这一代已经写得到哪里(只用来拒绝签发)────────────────────────────────────
+// ── 签发判定:这一代已经写得到哪里(只用来拒绝:签发、主进程代引擎写、不信任方向)──────────────────
 //
 // 运行期签发(process-fence-workspaces.ts)要先回答「这个目录在不在本代可写范围里」—— 在范围里的永不签发。答案只取 main
 // 自己的知识:本代 apply 的那份 profile 正是本文件渲染的字节,这里把它的写规则解析回来(唯一来源,不另立清单),再加上本代已放行 /
 // 正在放行的目录。不看 sidecar 的探针,也不看候选目录此刻在盘上的样子。放行块之后的拒写块(受保护配置集与它的上级目录块;
-// DESIGN-stored-credentials-fence 的 C1 两块同一种排版)读成 deny:在某条 allow 之下、且不在任何 deny 之下才算「覆盖」
-// (DESIGN-engine-config-fence §4.2、D14)。判据偏向判「覆盖」:大小写折叠、祖先链上任何一级被 allow 盖住都算 —— 误判「覆盖」只会少一次
-// 签发(说明那一句),误判「不覆盖」才会给可被围栏代码改写的路径签发令牌;deny 一侧的折叠只会让 deny 多盖,结果是多签一次,而 X1 盖不过
-// 末尾的拒写块,多签不放开任何受保护位置。解析不认识的写法一律抛,调用方按「覆盖」处理(本代不签发)。
+// DESIGN-stored-credentials-fence 的 C1 两块同一种排版)读成 deny。覆盖判定分三种问法(DESIGN-engine-config-fence §4.2、D20):
+// "directory" / "file" 等于 seatbelt 的实际语义、不偏向任何一侧(编译后核对让两个方向的误判都被用户碰到);"reach" 只用于不信任方向,
+// 偏向判「能写」。签发安全不靠这里的偏向:路径的任一分量能被本代作为节点改写就不签(process-fence-plan.ts 的 fenceWritesAnyComponent)。
+// 解析不认识的写法一律抛,调用方按「覆盖」处理(本代不签发)。
 
 export type ProcessFenceWriteRule = { kind: "subpath" | "literal" | "regex"; value: string }
 export type ProcessFenceWriteRules = { allow: ProcessFenceWriteRule[]; deny: ProcessFenceWriteRule[] }
@@ -619,25 +619,37 @@ export function fenceNameKey(path: string): string {
   return path.normalize("NFD").toLowerCase().replace(/[^\u0131]/gu, (char) => char.toUpperCase().toLowerCase()).normalize("NFD")
 }
 
+/** A child name no render point writes (assertSeatbeltSafePath refuses control characters), so no literal or subpath names it. */
+const CONTENTS_PROBE = "\u0001"
+
 /**
- * 已覆盖 = 某条 allow 盖住 directory 或其祖先(subpath / literal 等于、regex 命中;一个祖先上的 literal 让那个祖先可写,所以其下全算),
- * 且没有 deny 盖住它(subpath / regex 盖住 directory 或其祖先;literal 只在等于 directory、且 directory 之下没有拒写规则时算 —— 其下有拒写规则的是渲染点写的上级目录节点(CF / C1),只冻结节点本身,目录里新建 / 改名 / 删文件照常,E9)。
- * 按 APFS 折叠(fenceNameKey):大小写与 Unicode 规范化不同的写法是同一个名字(代码审查 R1 #1:等价写法的已获准路径不得被判作未覆盖而再签一次)。
- * file 判具体写目标：只有 subpath 沿祖先匹配，literal/regex 都匹配目标本身。
+ * 「本代围栏写得到吗」的唯一判据;kind 选问哪一种写(DESIGN-engine-config-fence §4.2、D20):
+ * · "directory"(默认):这个已存在、已 realpath 的文件夹**里面**的写入落得了地 —— 等于把它下面一个渲染点写不出的名字按 "file" 问。
+ *   subpath 放行、能匹配到下一级以下的 regex 放行算;literal 放行与只匹配一级的 regex(W21)只让节点可写,不算;节点上的 literal
+ *   deny(CF / C1 上级目录节点、R11 剩下的 via 父节点)只冻结节点,不扣;subpath deny、匹配到里面的 regex deny 照旧扣。还不存在的位置
+ *   用 process-fence-plan.ts 的 plannedWriteCovered。
+ * · "file":这一个写目标本身(节点):subpath 沿祖先匹配,literal / regex 只匹配目标本身。
+ * · "reach":不信任方向 ——「围栏能不能动到这个位置」= 祖先上任何放行都算(含 literal / regex)、节点 literal deny 只在其下没有拒写
+ *   规则时扣(1dd5094c58 的判法)∪ "directory"。只用来决定**不信任**某个位置(容器 App、App 包、cargo 缓存),偏向判「能写」。
+ * "directory" 与 "file" 等于 seatbelt 的实际语义,不偏向任何一侧(server.ts 的编译后核对让两个方向的误判都被用户碰到);签发安全由
+ * process-fence-plan.ts 的 fenceWritesAnyComponent 判。按 APFS 折叠(fenceNameKey):大小写与 Unicode 规范化不同的写法是同一个名字。
+ * 纯判定,不抛。
  */
-export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory: string, kind: "directory" | "file" = "directory"): boolean {
-  const chain = [resolve(directory)]
+export function processFenceRulesCover(rules: ProcessFenceWriteRules, path: string, kind: "directory" | "file" | "reach" = "directory"): boolean {
+  if (kind === "directory") return processFenceRulesCover(rules, join(resolve(path), CONTENTS_PROBE), "file")
+  const chain = [resolve(path)]
   while (chain.at(-1) !== dirname(chain.at(-1)!)) chain.push(dirname(chain.at(-1)!))
-  const hits = (rule: ProcessFenceWriteRule, path: string) =>
+  const hits = (rule: ProcessFenceWriteRule, node: string) =>
     rule.kind === "regex"
-      ? [path, path.normalize("NFC"), path.normalize("NFD")].some((spelled) => new RegExp(rule.value, "i").test(spelled))
-      : fenceNameKey(resolve(rule.value)) === fenceNameKey(path)
+      ? [node, node.normalize("NFC"), node.normalize("NFD")].some((spelled) => new RegExp(rule.value, "i").test(spelled))
+      : fenceNameKey(resolve(rule.value)) === fenceNameKey(node)
   if (kind === "file") {
-    const matches = (rule: ProcessFenceWriteRule) => rule.kind === "subpath" ? chain.some((path) => hits(rule, path)) : hits(rule, chain[0]!)
+    const matches = (rule: ProcessFenceWriteRule) => rule.kind === "subpath" ? chain.some((node) => hits(rule, node)) : hits(rule, chain[0]!)
     return rules.allow.some(matches) && !rules.deny.some(matches)
   }
   const nodeOnly = rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(`${fenceNameKey(chain[0]!)}/`))
-  return chain.some((path) => rules.allow.some((rule) => hits(rule, path))) && !rules.deny.some((rule) => (rule.kind === "literal" ? !nodeOnly && hits(rule, chain[0]!) : chain.some((path) => hits(rule, path))))
+  const reaches = chain.some((node) => rules.allow.some((rule) => hits(rule, node))) && !rules.deny.some((rule) => (rule.kind === "literal" ? !nodeOnly && hits(rule, chain[0]!) : chain.some((node) => hits(rule, node))))
+  return reaches || processFenceRulesCover(rules, path, "directory")
 }
 
 /**
@@ -647,7 +659,7 @@ export function processFenceRulesCover(rules: ProcessFenceWriteRules, directory:
  * literal prefix every match starts with could lead into the bundle.
  */
 export function processFenceRulesReachBundle(rules: ProcessFenceWriteRules, bundle: string): boolean {
-  if (processFenceRulesCover(rules, bundle)) return true
+  if (processFenceRulesCover(rules, bundle, "reach")) return true
   const inside = fenceNameKey(resolve(bundle)) + "/"
   return rules.allow.some((rule) => {
     if (rule.kind === "regex") {
@@ -655,7 +667,7 @@ export function processFenceRulesReachBundle(rules: ProcessFenceWriteRules, bund
       return prefix.startsWith(inside) || inside.startsWith(prefix)
     }
     const target = resolve(rule.value)
-    return fenceNameKey(target).startsWith(inside) && processFenceRulesCover(rules, target, rule.kind === "literal" ? "file" : "directory")
+    return fenceNameKey(target).startsWith(inside) && processFenceRulesCover(rules, target, rule.kind === "literal" ? "file" : "reach")
   })
 }
 /** The literal text every match of an anchored rule regex starts with (`^/a/\\.b/[^/]+` → `/a/.b/`); unanchored ⇒ "" (anything). */

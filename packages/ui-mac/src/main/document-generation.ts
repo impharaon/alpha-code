@@ -6,7 +6,7 @@ import { connectorDiagnosticTranscript, type ConnectorLaunchApi, type ConnectorL
 import { DOCUMENT_RUNTIME_LAUNCH_SERVER, type DocumentHost, type DocumentRuntimeState } from "../../../util/src/codepuppy-document"
 import type { PinnedFileId, PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import type { createConnectorLaunchState } from "./connector-launch-state"
-import { documentChromium } from "./document-chromium"
+import { documentChromium, type EngineWrites } from "./document-chromium"
 import { createDocumentHost } from "./document-host"
 import { createDocumentMainBridge } from "./document-host-bridge"
 import { officeDocsSkillsDirectory } from "./document-office-skills"
@@ -32,8 +32,8 @@ export function openDocumentGeneration(input: {
   /** The launcher authority's resolved Node; documents never derive or download a second one. */
   node: () => Promise<string>
   ensureFile: (id: PinnedFileId, signal: AbortSignal, progress: (received: number, total: number) => void) => Promise<PinnedFileDelivery>
-  /** This generation's write authority (server `generationWrites`); no second allowlist. */
-  writable: (directory: string) => boolean
+  /** Where the main process may write on the engine's behalf = server's engineWrites (D19); no second allowlist. */
+  writes: EngineWrites
   /** This generation's engine connection: the user files a render may follow are read from its session message route. */
   engine: () => Promise<EngineConnection>
   launches: Pick<ReturnType<typeof createConnectorLaunchState>, "changed" | "bindDocumentRuntime">
@@ -68,7 +68,7 @@ export function openDocumentGeneration(input: {
   })
   const created = createDocumentHost({
     authorize: async (caller) => {
-      if (!input.writable(await realpath(caller.location.directory))) throw Error("document workspace is not writable by this engine generation")
+      if (!input.writes(await realpath(caller.location.directory), "directory")) throw Error("document workspace is not writable by this engine generation")
     },
     resources: async () => {
       const resolved = documentResources({ resourcesRoot: input.resourcesRoot, packaged: input.packaged, platform: input.platform === "darwin-arm64" ? "darwin" : "win32", node: await input.node() })
@@ -77,6 +77,7 @@ export function openDocumentGeneration(input: {
       return { python: resolved.python, node: resolved.node, nodeModules: resolved.nodeModules, skills, templates: resolved.templates, fonts: resolved.fonts }
     },
     chromium: input.chromium ?? documentChromium,
+    writes: input.writes,
     runtime,
     documentRuntimeRoot: input.documents.documentRuntimeRoot,
     engine: input.engine,

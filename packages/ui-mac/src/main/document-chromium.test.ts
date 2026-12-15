@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { BrowserWindow, Session } from "electron"
 import { renderDocumentChromium } from "./document-chromium"
+import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
 import type { DocumentCaller } from "../../../util/src/codepuppy-document"
 const roots: string[] = []
 afterEach(() => {
@@ -122,6 +123,7 @@ describe("document Chromium", () => {
         revision: 0,
         request: { kind: "html", path: f.path, viewport: { width: 2, height: 3 } },
         sourceSha256: f.digest,
+        writes: () => true,
       },
       f.facade,
     )
@@ -162,6 +164,7 @@ describe("document Chromium", () => {
         revision: 0,
         request: { kind: "html", path: f.path, viewport: { width: 2, height: 3 } },
         sourceSha256: f.digest,
+        writes: () => true,
       },
       f.facade,
     )
@@ -184,6 +187,7 @@ describe("document Chromium", () => {
         revision: 0,
         request: { kind: "design", path: f.path, outputPath },
         sourceSha256: f.digest,
+        writes: () => true,
       },
       f.facade,
     )
@@ -206,6 +210,7 @@ describe("document Chromium", () => {
         revision: 0,
         request: { kind: "design", path: f.path, outputPath: join(f.root, "missing.png") },
         sourceSha256: f.digest,
+        writes: () => true,
       },
       f.facade,
     )
@@ -225,10 +230,77 @@ describe("document Chromium", () => {
         revision: 0,
         request: { kind: "html", path: f.path },
         sourceSha256: f.digest,
+        writes: () => true,
       },
       f.facade,
     )
     expect(result.status).toBe("failed")
     expect(f.opened()).toBe(0)
+  })
+  // #1804 D19: the main process writes for the engine only where this engine generation could write itself, judged at the
+  // final target. A real E9 profile: the project is a workspace and holds the protected `<project>/opencode`.
+  describe("writes only where the engine's fence lets it (D19, real E9 profile)", () => {
+    function e9(f: ReturnType<typeof fixture>) {
+      const e = e9EngineWrites(f.root)
+      roots.push(e.aux)
+      mkdirSync(e.protectedDir)
+      return e
+    }
+    test("a design PNG aimed into the protected opencode folder is refused and not one byte lands there", async () => {
+      const f = fixture()
+      const e = e9(f)
+      const result = await renderDocumentChromium(
+        {
+          caller: f.caller,
+          checkId: "poster",
+          revision: 0,
+          request: { kind: "design", path: f.path, outputPath: join(e.protectedDir, "x.png") },
+          sourceSha256: f.digest,
+          writes: e.writes,
+        },
+        f.facade,
+      )
+      expect(result).toMatchObject({ status: "failed", detail: "design PNG target is a protected location" })
+      expect(readdirSync(e.protectedDir)).toEqual([])
+    })
+    test("a design PNG in the project folder itself is written", async () => {
+      const f = fixture()
+      const e = e9(f)
+      const outputPath = join(f.root, "out.png")
+      const result = await renderDocumentChromium(
+        {
+          caller: f.caller,
+          checkId: "poster",
+          revision: 0,
+          request: { kind: "design", path: f.path, outputPath },
+          sourceSha256: f.digest,
+          writes: e.writes,
+        },
+        f.facade,
+      )
+      expect(result.status).toBe("rendered")
+      expect(existsSync(outputPath)).toBe(true)
+      expect(readdirSync(e.protectedDir)).toEqual([])
+    })
+    test("a job folder swapped for a symlink into the protected folder is refused before any carrier or file", async () => {
+      const f = fixture()
+      const e = e9(f)
+      mkdirSync(join(f.root, ".document-output"))
+      symlinkSync(e.protectedDir, join(f.root, ".document-output", "poster"))
+      const result = await renderDocumentChromium(
+        {
+          caller: f.caller,
+          checkId: "poster",
+          revision: 0,
+          request: { kind: "html", path: f.path },
+          sourceSha256: f.digest,
+          writes: e.writes,
+        },
+        f.facade,
+      )
+      expect(result).toMatchObject({ status: "failed", detail: "document job directory is a protected location" })
+      expect(f.opened()).toBe(0)
+      expect(readdirSync(e.protectedDir)).toEqual([])
+    })
   })
 })

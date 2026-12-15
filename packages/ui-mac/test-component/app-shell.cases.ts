@@ -2070,6 +2070,9 @@ describe("头像弹层的账户段(#1934 · #2018)", () => {
     await openMenu()
     expect(main.seen.summary).toBe(reads + 1)
 
+    // 弹层是没有标题的对话框:读屏名取触发按钮的名字(R1 审计)。
+    expect(panel()!.getAttribute("role")).toBe("dialog")
+    expect(panel()!.getAttribute("aria-label")).toBe("账户与偏好")
     const lines = menuLines()
     expect(lines[0]).toBe("已登录")
     expect(lines).toContain("平台计费")

@@ -139,7 +139,8 @@ export function Popover(props: {
         {props.trigger}
       </KPopover.Trigger>
       <KPopover.Portal>
-        <KPopover.Content class={["ui-root ui-pop static ui-popover", props.contentClass].filter(Boolean).join(" ")}>
+        {/* 没有标题时,面板(role=dialog)用触发按钮的名字作读屏名;有标题时由 Kobalte 指向标题。 */}
+        <KPopover.Content class={["ui-root ui-pop static ui-popover", props.contentClass].filter(Boolean).join(" ")} aria-label={props.title ? undefined : props.label}>
           <Show when={props.title}>
             <KPopover.Title class="ui-pop-label">{props.title}</KPopover.Title>
           </Show>

@@ -139,7 +139,7 @@ test("D24 ①: historical and leftover credential names in the current desktop r
     expect(stores.fence, name).toContainEqual({ path: path.join(userData, name), kind: kind === "subpath" ? "dir" : "file" })
     expect(rules, name).toContainEqual({ kind, path: path.join(userData, name) })
     expect(guard.isStoreTarget(file), file).toBe(true)
-    expect(table).not.toHaveProperty(file)
+    expect(Object.hasOwn(table, file), file).toBe(false)
   }
   // An ordinary file beside them is not a store (the rule is by name, not the whole root).
   fs.writeFileSync(path.join(userData, "settings.json"), "{}")

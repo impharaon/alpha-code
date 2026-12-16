@@ -2,7 +2,8 @@ import { resolveEngineStoragePaths } from "./engine-paths"
 // REQ-159 (`#1321`) —— planner 的接线判据(假 store / 假 fs / 假编译器;electron-free,全平台跑)。
 //
 // 它守的是 main 侧那几条会静默出错的事:父目录预建(§6.3.1 第 3 条)、store 读挂不炸 boot 但出声、
-// 试编译丢尾、原生模块缺失即拒、默认工作区不在盘上即拒。真编译器与真 profile 的判据在别的文件。
+// 试编译丢尾、原生模块缺失即拒、默认工作区不在盘上即拒。真编译器与真 profile 的判据在别的文件;
+// 例外是路径写法那一条:它在 Electron 下跑生产规划器(只有 Electron 的 realpath 保留 Data 卷写法)。
 
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
@@ -15,6 +16,7 @@ import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
 import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
 import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
+import { DATA_VOLUME, withElectronRealpath } from "../../test-component/electron-realpath"
 import { fenceWritesAnyComponent } from "./process-fence-plan"
 import { credentialLayout } from "./codepuppy-secret-files"
 
@@ -1163,6 +1165,57 @@ describeDarwin("planProcessFence", () => {
     h.input.addon = { packaged: false, resourcesPath: "/unused", moduleDir: "/repo/packages/ui-mac/out/main", exists: (p) => p === "/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node" }
     expect(planProcessFence(h.input, h.deps).addonPath).toBe("/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node")
   })
+
+  // Run under Electron, whose realpath keeps the Data-volume spelling of a firmlinked path (Bun's folds it). Seatbelt matches only
+  // the plain spelling, so a row rendered `/System/Volumes/Data/…` protects or opens nothing.
+  test("inputs spelled on the Data volume (HOME, default workspace, XDG roots, userData) render plain, and the protected config root refuses writes", async () => {
+    const base = resolve(import.meta.dir, "../../node_modules/.cache")
+    mkdirSync(base, { recursive: true })
+    const root = realpathSync.native(mkdtempSync(join(base, "fence-spelling-planner-")))
+    const plan = async (arm: "fence" | "native") => {
+      const dependencies = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")).dependencies
+      const built = await Bun.build({ entrypoints: [join(import.meta.dir, "../../test-component/fence-path-spelling-planner.fixture.ts")], target: "node", format: "esm", external: Object.keys(dependencies).filter((name) => name !== "@codepuppy/contracts-consumer" && name !== "@codepuppy/kernel") })
+      expect(built.success, built.logs.map(String).join("\n")).toBe(true)
+      const script = join(root, `planner-${arm}.mjs`)
+      writeFileSync(script, new Uint8Array(await built.outputs[0]!.arrayBuffer()))
+      const electronPackage = dirname(require.resolve("electron/package.json"))
+      const electron = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+      const child = Bun.spawn({ cmd: [electron, script], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CODEPUPPY_FENCE_SPELLING_ROOT: root, CODEPUPPY_FENCE_SPELLING_ARM: arm }, stdout: "pipe", stderr: "pipe" })
+      const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      expect(code, error).toBe(0)
+      const result = JSON.parse(output) as { profile: string; rawRealpath: string }
+      // The premise: Electron's own realpath keeps the Data-volume spelling (Bun's would not, and this test would prove nothing).
+      expect(result.rawRealpath).toBe(`${DATA_VOLUME}${join(root, "A")}`)
+      return result.profile.split("\n")
+    }
+    const write = (rows: string[], file: string) => spawnSync(SANDBOX_EXEC, ["-p", rows.join("\n"), "/bin/sh", "-c", 'printf probe > "$1"', "probe", file], { encoding: "utf8" })
+    try {
+      const rows = await plan("fence")
+      expect(rows.filter((row) => row.includes(`${DATA_VOLUME}/`))).toEqual([])
+      const has = (fragment: string) => expect(rows.some((row) => row.includes(fragment)), fragment).toBe(true)
+      has(`(subpath "${join(root, "A")}")`) // W1
+      has(`(regex #"^${join(root, "home").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\.zsh_history")`) // W8
+      has(`(subpath "${join(root, "install")}")`) // W3
+      has(`(subpath "${join(root, "home", ".local", "state", "codepuppy", "dev", "opencode")}")`) // W3 (XDG_STATE_HOME)
+      has(`(subpath "${join(root, "home", ".local", "share", "codepuppy", "dev", "opencode")}")`) // W4
+      has(`(subpath "${join(root, "home", ".cache", "codepuppy", "dev", "opencode")}")`) // W5
+      has(`"${join(root, "A", ".config", "opencode")}"`) // CF-1 (the standalone config root under XDG_CONFIG_HOME)
+      has(`"${join(root, "install", "credentials")}"`) // C1
+
+      // Sandbox arm: a write into the protected config root from inside the workspace is refused with the plain render; the
+      // realpathSync.native wiring renders the same rule in the Data-volume spelling, and seatbelt lets the write through.
+      const target = join(root, "A", ".config", "opencode", "opencode.json")
+      const blocked = write(rows, target)
+      expect(blocked.status, blocked.stderr).not.toBe(0)
+      expect(blocked.stderr).toContain("Operation not permitted")
+      const old = await plan("native")
+      expect(old.filter((row) => row.includes(`${DATA_VOLUME}/`)).length).toBeGreaterThan(0)
+      const escaped = write(old, target)
+      expect(escaped.status, escaped.stderr).toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 })
 
 // Integration: protection of preserved standalone config must not create source entries.
@@ -1233,4 +1286,21 @@ describe("fenceAllowsWriteAt / fenceWritesAnyComponent (D19, D20)", () => {
       expect(fenceWritesAnyComponent(e.covers, join(ws, "sub"))).toBe(true)
       expect(fenceWritesAnyComponent(e.covers, join(e.protectedDir, "sub"))).toBe(false)
     }))
+  // Electron's realpath keeps a `/System/Volumes/Data/…` spelling; the rules and seatbelt use the plain one. The project sits under
+  // node_modules/.cache, outside the temp-folder rows every profile carries, so "outside the project" really is outside.
+  test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume is answered as its plain spelling", async () => {
+    const base = resolve(import.meta.dir, "../../node_modules/.cache")
+    mkdirSync(base, { recursive: true })
+    const project = realpathSync.native(mkdtempSync(join(base, "fence-spelling-engine-")))
+    const { writes, protectedDir, aux } = e9EngineWrites(project)
+    try {
+      const answers = await withElectronRealpath(() =>
+        [join(project, "out.pdf"), join(protectedDir, "opencode.json"), join(dirname(project), "outside.pdf")].flatMap((path) => [writes(path, "file"), writes(`${DATA_VOLUME}${path}`, "file")]),
+      )
+      expect(answers).toEqual([true, true, false, false, false, false])
+    } finally {
+      rmSync(project, { recursive: true, force: true })
+      rmSync(aux, { recursive: true, force: true })
+    }
+  })
 })

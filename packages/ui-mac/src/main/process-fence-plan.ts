@@ -35,6 +35,7 @@ import {
   resolvePackageManagerLocations,
   userConfigurationLocations,
   processFenceRulesCover,
+  processFenceWriteRules,
   type ProcessFenceWriteRule,
   resolveEngineRoots,
   selectWorkspaceUnion,
@@ -330,6 +331,12 @@ export type ProcessFencePlan = {
   configFenceRoots: string[]
   /** 渲染进 profile 的同一组受保护配置规则;市场命令来源的查找子进程复用它(DESIGN-local-plugin-install §4.16)。 */
   configFence: ConfigFenceRule[]
+  /**
+   * 受保护位置本身(不含上级目录节点与 via 节点,D23):configFence 里 kind 为 subpath / literal 的 path(软链的真实目标随规则本身进来)、
+   * homebrewFence 的 path、credentialRules 的 path,全部是渲染写法。readWriteScope 用它分清「只被上级目录 literal 冻结的节点」与
+   * 「本身就是受保护位置」(server.ts)。
+   */
+  protectedTargets: string[]
 }
 
 export type PlanProcessFenceInput = {
@@ -358,6 +365,11 @@ export type PlanProcessFenceInput = {
    * a log line, never re-pointed. Never persisted.
    */
   carriedNewPaths?: readonly string[]
+  /**
+   * Whether another generation of this app run can create, rename or replace `path` or any ancestor of it as a node (server.ts:
+   * the run tracker's generationsRewrite). The planner asks it about a link an engine root resolves through (§4.3 render spelling).
+   */
+  carriedRewrites?: (path: string) => boolean
   /** SPEC-engine-config-fence CF-8:server.ts 交给启动文档的同一个值(engineGlobalConfigDirectory(exported.env, exported.home))。 */
   engineConfigDirectory: string
   engineStorage: EngineStoragePaths
@@ -384,6 +396,25 @@ export function planConfigFence(
   // 用户把同一个目录指定为引擎全局配置目录(CF-8)时照常预建(审查 R1)
   for (const location of locations) if (location.kind === "subpath" && !location.neverCreate) deps.mkdirp(location.path)
   return planProtectedLocations(locations, envFile, deps)
+}
+
+/**
+ * The link nodes `root` resolves through, each named under its real parent: every component (itself included) whose own
+ * identity differs from what it resolves to. A component that cannot be read is skipped — the render's realpath decides it.
+ */
+function linkNodesOf(root: string, deps: Pick<PlanProcessFenceDeps, "realpath" | "stat" | "lstat">): string[] {
+  const lstat = deps.lstat ?? ((path: string) => lstatSync(path, { bigint: true }))
+  const stat = deps.stat ?? ((path: string) => statSync(path, { bigint: true }))
+  const nodes: string[] = []
+  for (let node = resolve(root); dirname(node) !== node; node = dirname(node)) {
+    try {
+      const [self, target] = [lstat(node), stat(node)]
+      if (`${self.dev}:${self.ino}` !== `${target.dev}:${target.ino}`) nodes.push(join(deps.realpath(dirname(node)), basename(node)))
+    } catch {
+      // Not there, or a broken link: renderRoots has already realpath'd this root.
+    }
+  }
+  return nodes
 }
 
 /** 一个路径的真实路径;不在盘上 = 最深一级已存在祖先的真实路径接上余下部分。 */
@@ -512,7 +543,7 @@ export type PlanProcessFenceDeps = {
   codepuppyGlobalRoot: () => string
   /** `#1390`:应用状态根 `<appData>/codepuppy-state`(冻结环境快照的 casBaseRoot);来自 store 的候选与它相关即排除。 */
   appStateRoot: () => string
-  /** `#1390`:路径归一,生产必须是 `fs.realpathSync.native`(理由见 process-fence-profile.ts WorkspaceUnionInput.realpath)。 */
+  /** `#1390`:路径归一,生产必须是 `fenceRealpath`(它内部用 `.native`;理由见 process-fence-profile.ts WorkspaceUnionInput.realpath;D21)。 */
   realpath: (p: string) => string
   /** `~/code-puppy`,已 ensure(ensureUserWorkspaceDir 返回 null 时给 codepuppyUserWorkspaceDir 让并集判它不存在)。 */
   defaultWorkspace: () => string
@@ -547,6 +578,11 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
   ]) {
     deps.mkdirp(dir)
   }
+  // D21 (§4.3 render spelling): the W3–W5 / W8 rows render the one spelling the rest of the profile uses; taken after the pre-create
+  // so every path exists. Only the render gets them — `plan.roots` keeps the original values for the downstream that finds directories by them.
+  const renderRoots = { ...roots, home: deps.realpath(roots.home), dataHome: deps.realpath(roots.dataHome), cacheHome: deps.realpath(roots.cacheHome) }
+  const renderUserData = deps.realpath(input.userDataPath)
+  const renderState = deps.realpath(stateHome)
   const appStateRoot = deps.appStateRoot()
   const fenceSet = planConfigFence(
     { userDataPath: input.userDataPath, appStateRoot, codepuppyGlobalRoot, engineConfigDirectory: input.engineConfigDirectory, standaloneConfigDirectory: input.standaloneConfigDirectory, roots, ...(input.envFile ? { envFile: input.envFile } : {}) },
@@ -595,10 +631,32 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
   // (代码审查 R1-1)。不看 LO 是否已就绪:profile 只在 sidecar 启动时渲染一次。
   const userInstallation = realPathWithin(join(home, "Library", "Application Support", "LibreOffice", "4"), deps.realpath)
   const unixListen = [{ kind: "libreoffice-single-instance" as const, uid: process.getuid!(), userInstallations: [userInstallation] }]
-  const trimmed = trimUntilCompiles(
-    { workspaces: union.selected, newPaths, homebrewFence: input.homebrewFence, userWritableLocations: input.userWritableLocations, packageManagerCaches: input.packageManagerCaches, codepuppyGlobalRoot, userDataPath: input.userDataPath, roots, stateHome, egressProxyPort: input.egressProxyPort, configFence: fenceSet.configFence, credentialStores: credentialRules, unixListen },
-    deps.compile,
-  )
+  // Code review r1 (§4.3 render spelling): a root whose spelling follows a link that fenced code could have put or re-pointed —
+  // this plan's own rules or another generation of this run reach the link node or one of its ancestors — is rendered as
+  // written. Seatbelt matches the resolved path, so a row spelled through the link matches nothing beyond it: the engine cannot
+  // write there, and nothing it planted is opened up. A link nothing fenced can rewrite (a system link, one the user made) is
+  // followed. Flags only grow, so the loop ends after at most one pass per root.
+  const asWritten = new Set<string>()
+  const pick = (raw: string, rendered: string) => (asWritten.has(raw) ? raw : rendered)
+  const render = () =>
+    trimUntilCompiles(
+      { workspaces: union.selected, newPaths, homebrewFence: input.homebrewFence, userWritableLocations: input.userWritableLocations, packageManagerCaches: input.packageManagerCaches, codepuppyGlobalRoot, userDataPath: pick(input.userDataPath, renderUserData), roots: { ...renderRoots, home: pick(roots.home, renderRoots.home), dataHome: pick(roots.dataHome, renderRoots.dataHome), cacheHome: pick(roots.cacheHome, renderRoots.cacheHome) }, stateHome: pick(stateHome, renderState), egressProxyPort: input.egressProxyPort, configFence: fenceSet.configFence, credentialStores: credentialRules, unixListen },
+      deps.compile,
+    )
+  let trimmed = render()
+  const links = [roots.home, roots.dataHome, roots.cacheHome, input.userDataPath, stateHome].map((root) => ({ root, nodes: linkNodesOf(root, deps) })).filter((entry) => entry.nodes.length)
+  for (let pending = links; pending.length; ) {
+    const rules = processFenceWriteRules(trimmed.profile)
+    const rewritable = (node: string) => fenceWritesAnyComponent((path, kind) => processFenceRulesCover(rules, path, kind), node) || !!input.carriedRewrites?.(node)
+    const flagged = pending.filter((entry) => entry.nodes.some(rewritable))
+    if (!flagged.length) break
+    for (const { root, nodes } of flagged) {
+      asWritten.add(root)
+      deps.log(`process fence: WARNING — engine root ${root} resolves through a link fenced code can rewrite (${nodes.filter(rewritable).join(", ")}); its rows are rendered as written, not through the link, so the engine cannot write there until the link is gone`)
+    }
+    pending = pending.filter((entry) => !asWritten.has(entry.root))
+    trimmed = render()
+  }
   const addonPath = resolveFenceAddonPath(input.addon)
   const plan: ProcessFencePlan = {
     profile: trimmed.profile,
@@ -612,6 +670,11 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
     roots: { ...roots, codepuppyGlobalRoot, userDataPath: input.userDataPath, stateHome },
     configFenceRoots: fenceSet.configFenceRoots,
     configFence: fenceSet.configFence,
+    protectedTargets: [
+      ...fenceSet.configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path])),
+      ...input.homebrewFence.map((rule) => rule.path),
+      ...credentialRules.map((rule) => rule.path),
+    ],
   }
   deps.log(
     `process fence planned: workspaces=${plan.workspaces.length} (candidates=${union.candidates}, excluded=${plan.excluded.length}, dropped=${plan.dropped.length}), egressProxyPort=${input.egressProxyPort}, configFence=${fenceSet.configFence.length} rules, credentialStores=${credentialRules.length} rules, profile=${plan.profileBytes}B, compile attempts=${plan.attempts}` +

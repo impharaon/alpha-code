@@ -1,17 +1,20 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs"
+import { mkdirSync, statSync } from "node:fs"
 import { dirname } from "node:path"
 import { randomUUID } from "node:crypto"
 import type { PermissionRequest } from "../shared/engine-types"
 import { canonicalJson, requestFingerprint } from "../shared/permission-fingerprint"
 import { directoryAccessMetadata, type DirectoryAccessDescriptionInput, type DirectoryAccessDescription, type DirectoryAccessTarget, type DirectoryWriteApproval, type DirectoryWriteApprovalResult, type WriteApprovalKind } from "../shared/directory-write-approval"
 import { plannedWritableTarget, plannedWriteCovered, planWriteApproval } from "./process-fence-plan"
-import { LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { fenceRealpath, LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
+import type { WriteScopeReply } from "./codepuppy-sidecar-messages"
 import type { SidecarListener } from "./server"
+
+type ScopeAnswer = Extract<WriteScopeReply["result"], { targets: unknown }>["targets"][number]
 
 export function createDirectoryWriteApproval(deps: {
   eligibility: WorkspaceDirectoryInput
-  tracker: Pick<FenceWorkspaceTracker, "userOpened" | "grantWrite" | "grantNewPath">
+  tracker: Pick<FenceWorkspaceTracker, "userOpened" | "grantWrite" | "grantNewPath" | "ancestorsRewritable">
   sidecar: () => SidecarListener | null
   current: (sessionID: string, requestID: string) => Promise<PermissionRequest | undefined>
 }) {
@@ -19,7 +22,7 @@ export function createDirectoryWriteApproval(deps: {
   const snapshots = new Map<string, Snapshot>()
   const decisions = new Map<string, { identity: string; generation: SidecarListener | null; pending: Promise<DirectoryWriteApprovalResult> }>()
   const describe = (target: string) => {
-    const planned = plannedWritableTarget(target, realpathSync.native)
+    const planned = plannedWritableTarget(target, (p) => fenceRealpath(p))
     let ancestor = planned.target
     while (planned.missing.has(ancestor)) ancestor = dirname(ancestor)
     const stat = statSync(ancestor, { bigint: true })
@@ -27,10 +30,13 @@ export function createDirectoryWriteApproval(deps: {
   }
   // NP1 per target (design v7 NP3): a new path directly in HOME is shown and granted as itself (anchored at HOME); anything
   // else as its folder, as before. A target that cannot be approved is shown as its folder and refused at the click.
-  const judge = (target: DirectoryAccessTarget) => {
-    const scope = planWriteApproval(deps.eligibility, target)
+  // One authority (D23; code review r1 F2): a folder this generation's scope answer asks for — the frozen node itself included,
+  // never its parent — is judged as that folder; any other answer, or none, keeps the request's own target.
+  const judge = (target: DirectoryAccessTarget, answer?: ScopeAnswer) => {
+    const asked = answer?.outcome === "needs-approval" && answer.kind === "directory" ? { absolute: answer.realDirectory, directory: answer.realDirectory } : target
+    const scope = planWriteApproval(deps.eligibility, asked)
     const kind: WriteApprovalKind = scope.eligible ? scope.kind : "directory"
-    return { scope, kind, shown: describe(scope.eligible && scope.kind === "new-path" ? scope.root : target.directory) }
+    return { scope, kind, shown: describe(scope.eligible && scope.kind === "new-path" ? scope.root : asked.directory) }
   }
   const current = async (input: Omit<DirectoryAccessDescriptionInput, "targets">) => {
     const request = await deps.current(input.sessionID, input.requestID)
@@ -50,9 +56,12 @@ export function createDirectoryWriteApproval(deps: {
       if (canonicalJson(facts.metadata.targets) !== canonicalJson(input.targets)) throw new Error("conflict")
       // A description can be refreshed without accumulating snapshots for the same displayed request.
       for (const [id, snapshot] of snapshots) if (snapshot.renderer === renderer && snapshot.input.requestID === input.requestID) snapshots.delete(id)
-      const resolved = input.targets.map((target) => {
-        const { kind, shown } = judge(target)
-        const file = plannedWritableTarget(target.absolute, realpathSync.native)
+      // The scope cannot answer now: shown as before, and the click (which reads it again) refuses.
+      const reply = await generation.readWriteScope({ access: "write", targets: input.targets })
+      const answers = "error" in reply ? [] : reply.targets
+      const resolved = input.targets.map((target, index) => {
+        const { kind, shown } = judge(target, answers[index])
+        const file = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p))
         return { target: { ...target, realDirectory: shown.planned.target, realTarget: file.target, dev: shown.anchor.dev, ino: shown.anchor.ino }, anchor: shown.anchor, kind }
       })
       const description = { snapshotID: randomUUID(), targets: resolved.map((item) => item.target) }
@@ -86,7 +95,7 @@ export function createDirectoryWriteApproval(deps: {
         // Writable now (another card granted it meanwhile): nothing to compare or grant (design v7 NP3 step 2, §5 concurrency).
         const open = snapshot.input.targets.flatMap((target, index) => (scope.targets[index]?.outcome === "writable" || scope.targets[index]?.outcome === "fixed" ? [] : [index]))
         const prepared = open.map((index) => {
-          const actual = judge(snapshot.input.targets[index]!)
+          const actual = judge(snapshot.input.targets[index]!, scope.targets[index])
           if (actual.kind !== snapshot.kinds[index] || canonicalJson(actual.shown.anchor) !== canonicalJson(snapshot.anchors[index]) || actual.shown.planned.target !== snapshot.description.targets[index]!.realDirectory) throw new Error("conflict")
           return actual
         })
@@ -104,8 +113,11 @@ export function createDirectoryWriteApproval(deps: {
             if (result.grant !== "granted") return refused(result.reason)
             continue
           }
+          // D22: main creates the folder only while no ancestor can be rewritten by fenced code (mkdir would follow a link put
+          // there), and registers that very path (exact: a link put in its place meanwhile is not-a-directory, never followed).
+          if (deps.tracker.ancestorsRewritable(location, generation)) return refused(undefined)
           mkdirSync(location, { recursive: true })
-          const registered = deps.tracker.userOpened.register({ server: input.server, directory: location })
+          const registered = deps.tracker.userOpened.register({ server: input.server, directory: location, exact: true })
           if (!registered.eligible) return refused(registered.reason)
           const result = await deps.tracker.grantWrite({ server: input.server, directory: registered.directory }, generation)
           if (result.grant !== "granted") return refused(result.reason)

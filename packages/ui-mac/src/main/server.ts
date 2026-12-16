@@ -113,7 +113,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
-import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceRulesReachBundle, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { configFenceLocations, fenceDenyBeneath, fenceNameKey, fenceRealpath, processFenceRulesCover, processFenceRulesReachBundle, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { readWorkspaceTruthOrThrow, type FenceRunWritable } from "./process-fence-workspaces"
@@ -296,13 +296,17 @@ const containerNative = () => {
     return undefined
   }
 }
+/** Whether the newest generation's fence can write a container App location (a socket and its resolved path; §4.4). */
+export function containerFenceWritable(path: string): boolean {
+  return containerWrites(path)
+}
 export function containerConnectors(): ReturnType<typeof createContainerConnectors> {
   if (containerSingleton) return containerSingleton
   const native = containerNative()
   // Without the kernel's process identity a live owner cannot be told from a reused pid: no sweep then (C-7).
   const birth = native ? (pid: number) => native.packageManagerProcessIdentity(pid)?.startAbstime.toString() : undefined
   containerSingleton = createContainerConnectors({
-    fenceWritable: (path) => containerWrites(path),
+    fenceWritable: containerFenceWritable,
     installedApps: (bundleId, names) => appBundles.installedApps(bundleId, names),
     channel: () => {
       const { port1, port2 } = new electronNs.MessageChannelMain()
@@ -478,7 +482,7 @@ function capturePackageManagerUserEnvironment(userDataPath: string, source: Reco
 }
 
 /** `eligibility`: the planner's identity/eligibility input (the same one R4 uses); R6 answers `ineligible` from it. */
-type PlannedFence = ProcessFenceStartInput & { revise?: (granted: ReadonlyMap<string, WriteApprovalKind>) => Pick<ProcessFencePlan, "profile">; workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; roots?: ProcessFencePlan["roots"] }
+type PlannedFence = ProcessFenceStartInput & { revise?: (granted: ReadonlyMap<string, WriteApprovalKind>) => Pick<ProcessFencePlan, "profile">; workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; protectedTargets?: readonly string[]; roots?: ProcessFencePlan["roots"] }
 
 type ProductionFenceInput = {
   engineStorage: EngineStoragePaths
@@ -493,6 +497,8 @@ type ProductionFenceInput = {
   engineConfigDirectory: string
   /** CF-4 (实现期修订 2 A):the env file main reads at start (codepuppy-secrets.ts userEnvFile — the one authority); unset = absent. */
   envFile?: string
+  /** Code review r1 (F1): whether another generation of this run can rewrite a path as a node (the tracker's generationsRewrite). */
+  carriedRewrites?: (path: string) => boolean
 }
 
 // SPEC-engine-config-fence BR-05 / DESIGN §4.3:资格判定(checkWorkspaceDirectory)要的受保护配置目录。用最近一次计划渲染进 profile 的那一份;
@@ -540,7 +546,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const userEnvironment = packageManagerUserEnvironments.get(input.userDataPath) ?? { xdgCacheHome: exported.env.XDG_CACHE_HOME || null, bunInstall: input.sidecarEnv.BUN_INSTALL || null }
   const locationInput = { platform: "darwin" as const, goInstallBin: null, xdgCacheHome: userEnvironment.xdgCacheHome, bunInstall: userEnvironment.bunInstall, home: roots.home, userDataPath: input.userDataPath, configHome: roots.configHome,
     appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: layoutPaths(desktopUserDataPath()).writeLocations,
-    eligibility: { homeDir: roots.home, appStateRoot: info.casBaseRoot, configFenceRoots: () => preplanConfigFenceRoots({ env: input.sidecarEnv, home: roots.home, userDataPath: input.userDataPath, appStateRoot: info.casBaseRoot, codepuppyGlobalRoot: codepuppyGlobalRoot() }), realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory() },
+    eligibility: { homeDir: roots.home, appStateRoot: info.casBaseRoot, configFenceRoots: () => preplanConfigFenceRoots({ env: input.sidecarEnv, home: roots.home, userDataPath: input.userDataPath, appStateRoot: info.casBaseRoot, codepuppyGlobalRoot: codepuppyGlobalRoot() }), realpath: (path) => fenceRealpath(path), isDirectory: (path) => statSync(path).isDirectory() },
   } satisfies Parameters<typeof planPackageManagerCaches>[0]
   const prepareCaches = (goInstallBin: string | null) => planPackageManagerCaches({ ...locationInput, goInstallBin })
   if (userEnvironment.bunInstall !== null) input.sidecarEnv.BUN_INSTALL = userEnvironment.bunInstall
@@ -562,6 +568,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       engineStorage: input.engineStorage,
       standaloneConfigDirectory: input.standaloneConfigDirectory,
       ...(input.envFile ? { envFile: input.envFile } : {}),
+      ...(input.carriedRewrites ? { carriedRewrites: input.carriedRewrites } : {}),
       // DESIGN-stored-credentials-fence §4.5:C1 的存放点与 T1 / P / T2 的表同一份清单
       homebrewFence, credentialStores: mainCredentialLayout(input.userDataPath).fence,
     },
@@ -575,8 +582,9 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
         if (!info) throw new Error("process fence plan: alpha environment not initialized — the app state root is unknown, refusing to plan")
         return info.casBaseRoot
       },
-      // `#1390`:必须是 `.native`(libc realpath(3),归一大小写);JS 版 realpathSync 在 Electron 内嵌 node 里只解软链。
-      realpath: (p) => realpathSync.native(p),
+      // `#1390`:必须是 fenceRealpath(它内部用 `.native`:libc realpath(3),归一大小写;JS 版 realpathSync 在 Electron 内嵌 node 里只解软链)。
+      // D21:再按身份收成 seatbelt 认的那种写法(Electron 的 realpath 保留 /System/Volumes/Data 写法)。
+      realpath: (p) => fenceRealpath(p),
       // `~/code-puppy` 是唯一允许 lazy 代建的目录(ADR-025);建不出来就让并集判它不存在 ⇒ planner 拒 fork。
       defaultWorkspace: () => ensureUserWorkspaceDir() ?? codepuppyUserWorkspaceDir(),
       // `#1394`:工作区清单从围栏写不到的真源读(<appData>/codepuppy-state/fence-workspaces/<env>.json,只有 main 写;
@@ -602,15 +610,15 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   // Discover from the existing fenced write set, before adding any global-bin permissions.
   const initial = makePlan([], [])
   const installations = readHomebrewInstallations(HOMEBREW_PREFIXES, processFenceWriteRules(initial.profile).allow)
-  const protectedInstallations = planProtectedLocations(homebrewFenceLocations(installations), undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const protectedInstallations = planProtectedLocations(homebrewFenceLocations(installations), undefined, { realpath: (path) => fenceRealpath(path) }).configFence.filter((rule) => rule.kind !== "dat-files")
   const userLocations = planUserWritableLocations(locationInput)
   if (userLocations.excluded.length) getLogger()?.warn(`process fence: excluded fixed writable locations ${JSON.stringify(userLocations.excluded)}`)
-  const helperProtection = planProtectedLocations([{ kind: "literal", path: packageManagerHelperPath(initial.addonPath) }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const helperProtection = planProtectedLocations([{ kind: "literal", path: packageManagerHelperPath(initial.addonPath) }], undefined, { realpath: (path) => fenceRealpath(path) }).configFence.filter((rule) => rule.kind !== "dat-files")
   // SPEC v9 BR-12 (design v8 RT2): the prepared LibreOffice runtime, its staging copies and the versions prepared later are
   // main's own program identity, like the helper; main pre-creates the folder because planProtectedLocations needs its parent.
   const { programs } = documentRuntimeLocations(input.userDataPath)
   mkdirSync(programs, { recursive: true })
-  const runtimeProtection = planProtectedLocations([{ kind: "subpath", path: programs }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const runtimeProtection = planProtectedLocations([{ kind: "subpath", path: programs }], undefined, { realpath: (path) => fenceRealpath(path) }).configFence.filter((rule) => rule.kind !== "dat-files")
   const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules)
   const cancellation = new AbortController()
   // The Go query and main's own helper commands run under this generation's profile and command environment.
@@ -943,7 +951,7 @@ export async function spawnLocalServer(
 
   let fence: PlannedFence | undefined
   try {
-    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
+    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], carriedRewrites: (path) => options.fenceRun?.generationsRewrite(path) ?? false, engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
   } catch (error) {
     getLogger()?.error("process fence plan FAILED — refusing to fork the sidecar (fail closed; an unfenced engine must not start)", error)
     throw new Error(`process fence plan failed — sidecar fork refused: ${serializeError(error).message}`)
@@ -961,7 +969,7 @@ export async function spawnLocalServer(
     const envFile = userEnvFile(process.env)
     // 求不出凭据存放点的真实路径时不影响本代引擎;查找命令随后如实报「围栏未就绪」,不退回无围栏执行。
     try {
-      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialLayout(options.userDataPath).fence, ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: realpathSync.native }) })
+      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialLayout(options.userDataPath).fence, ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: (path) => fenceRealpath(path) }) })
     } catch (error) {
       getLogger()?.warn(`plugin command source fence could not be prepared: ${serializeError(error).message}`)
     }
@@ -1138,15 +1146,15 @@ export async function spawnLocalServer(
   // D19: main writes on the engine's behalf (document generation) only where the fenced engine itself could, judged at the final
   // target. No fence ⇒ nothing is fenced; a fence whose rules this generation cannot read ⇒ nothing (same answer as readWriteScope).
   const engineWrites: EngineWrites = (path, kind) =>
-    !fence || (!!writeRules && fenceAllowsWriteAt((p, k) => processFenceRulesCover(writeRules!, p, k), path, kind, realpathSync.native))
+    !fence || (!!writeRules && fenceAllowsWriteAt((p, k) => processFenceRulesCover(writeRules!, p, k), path, kind, (p) => fenceRealpath(p)))
   const grantWrite: SidecarListener["grantWrite"] = (directory, kind = "directory") => {
     if (exited || !child.pid) return Promise.resolve({ outcome: "failed", detail: "engine not running" })
     if (!fence) return Promise.resolve({ outcome: "failed", detail: "engine has no fence" })
     // The tracker supplies its freshly validated canonical identity. Never follow a later rebind. A new path: its parent is
     // still itself and nothing is there yet; a later symlink must not change the approved target.
     const unchanged = () => {
-      if (kind === "directory") return realpathSync.native(directory) === directory
-      if (realpathSync.native(dirname(directory)) !== dirname(directory)) return false
+      if (kind === "directory") return fenceRealpath(directory) === directory
+      if (fenceRealpath(dirname(directory)) !== dirname(directory)) return false
       try {
         lstatSync(directory)
         return false
@@ -1200,11 +1208,27 @@ export async function spawnLocalServer(
     if (exited || (fence && !writeRules)) return { error: "unavailable" }
     return { revision: state.writeScopeRevision, targets: request.targets.map((target): Extract<WriteScopeReply["result"], { targets: unknown }>["targets"][number] => {
       // Filesystem semantics, never lexical: `P/link/../b` is written in the link target's parent (design v6 §4.2, R1-F1).
-      const directory = plannedWritableTarget(target.directory, realpathSync.native)
+      const directory = plannedWritableTarget(target.directory, (p) => fenceRealpath(p))
       const answer = (outcome: WriteScopeOutcome, realDirectory = directory.target, kind: WriteApprovalKind = "directory") => ({ absolute: target.absolute, outcome, realDirectory, kind })
       if (!fence) return answer("no-fence")
-      const actual = plannedWritableTarget(target.absolute, realpathSync.native).target
-      if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) return answer("protected")
+      const planned = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p))
+      const actual = planned.target
+      if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) {
+        // D23: a node frozen only by the ancestor-node literal — not a protected place itself, under no subpath / regex deny, with
+        // a deny below it.
+        const frozenOnly = !!fence.protectedTargets && !fence.protectedTargets.some((p) => fenceNameKey(p) === fenceNameKey(actual))
+          && !processFenceRulesCover({ allow: writeRules!.deny.filter((rule) => rule.kind !== "literal"), deny: [] }, actual, "file")
+          && fenceDenyBeneath(writeRules!, actual)
+        // Written as itself (not there yet, or the asked folder is the node) ⇒ a folder. Renaming or removing the node asks its
+        // parent ⇒ protected as before.
+        const asFolder = planned.missing.has(actual) || fenceNameKey(directory.target) === fenceNameKey(actual)
+        if (!frozenOnly || !asFolder) return answer("protected")
+        // Granted inside this generation ⇒ writable; a node not there yet must be creatable, which its literal refuses.
+        if (plannedWriteCovered((p, k) => processFenceRulesCover(writeRules!, p, k), planned, "directory")) return answer("writable", actual)
+        if (!fence.eligibility) return answer("needs-approval", actual)
+        const scope = planWriteApproval(fence.eligibility, { absolute: actual, directory: actual })
+        return scope.eligible ? answer("needs-approval", actual) : answer("ineligible", scope.directory)
+      }
       if (processFenceRulesCover({ allow: [...(fence.fixedWritable ?? [])], deny: writeRules!.deny }, actual, "file")) return answer("fixed")
       if (processFenceRulesCover(writeRules!, actual, "file")) return answer("writable")
       if (!fence.eligibility) return answer("needs-approval")
@@ -1266,8 +1290,8 @@ export async function spawnLocalServer(
   )
   // DESIGN-connector-local-reach §4.4: app endpoints are read with this generation's fence writability; containers belong to main.
   // Without a fence no process is fenced, so nothing is fence-writable; with one, its write rules decide (unreadable ⇒ all).
-  containerWrites = fence ? (path) => generationWrites(path, "reach") : () => false
-  bundleWrites = fence ? (bundle) => !writeRules || processFenceRulesReachBundle(writeRules, bundle) : () => false
+  containerWrites = fence ? (path) => generationWrites(fenceRealpath(path, (x) => x), "reach") : () => false
+  bundleWrites = fence ? (bundle) => !writeRules || processFenceRulesReachBundle(writeRules, fenceRealpath(bundle, (x) => x)) : () => false
   containerAddon = fence?.addonPath ?? containerAddon
   const listening = (() => {
     try {

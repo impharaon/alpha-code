@@ -39,7 +39,7 @@ import { writeLayerFile } from "./layer-file"
 
 import { dirname, isAbsolute, resolve } from "node:path"
 import type { AppEnvironment } from "./codepuppy-environment"
-import { checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
+import { canonicalWorkspacePath, checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { fenceWritesAnyComponent, plannedWriteCovered, planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
 import type { SidecarListener } from "./server"
@@ -196,10 +196,22 @@ export type FenceWorkspaceTracker = {
   carriedNewPaths(): string[]
   /** server.ts, once per generation: the W1 members and the new paths its applied profile renders. */
   noteGeneration(generation: SidecarListener, workspaces: readonly string[], newPaths: readonly string[]): void
+  /**
+   * Whether this generation, or another generation of this run, can create, rename or replace any **ancestor** of `path` as a
+   * node — `path` itself is not asked (DESIGN-engine-config-fence D22). This generation's rules, plus generationsRewrite for the
+   * others. Pure; never throws.
+   */
+  ancestorsRewritable(path: string, generation: SidecarListener): boolean
+  /**
+   * Whether another generation of this run than `except` can create, rename or replace `path` or any ancestor of it as a node.
+   * Each is asked through its own rules (deny blocks included); a root it was carried for that its rules do not show (an issue
+   * still in flight) counts as a subpath. Pure; never throws.
+   */
+  generationsRewrite(path: string, except?: SidecarListener): boolean
 }
 
 /** What spawnLocalServer needs from the tracker to carry this run's writable history into the next generation. */
-export type FenceRunWritable = Pick<FenceWorkspaceTracker, "carriedWorkspaces" | "carriedNewPaths" | "noteGeneration">
+export type FenceRunWritable = Pick<FenceWorkspaceTracker, "carriedWorkspaces" | "carriedNewPaths" | "noteGeneration" | "generationsRewrite">
 
 export type WorkspaceEligibility =
   | { eligible: true; server: typeof LOCAL_SIDECAR_SERVER_KEY; directory: string }
@@ -214,7 +226,12 @@ function ineligibleReason(reason: Exclude<WorkspaceDirectoryCheck, { eligible: t
 }
 
 export type UserOpenedRegistry = {
-  register(input: { server: string; directory: string }): WorkspaceEligibility
+  /**
+   * `exact` absent: the open rule (follows links, keeps the canonical directory). `exact: true` (the approval path, D22): only
+   * this path itself, by the stored rule — it must resolve to itself, otherwise not-a-directory. Either result goes through
+   * the same identity cache, so a later settle reads this very judgement.
+   */
+  register(input: { server: string; directory: string; exact?: true }): WorkspaceEligibility
   has(server: string, directory: string): boolean
 }
 
@@ -249,10 +266,10 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   // asked again. An explicit open and `has` refresh it. The security decisions never trust it:
   // start-time seeding, the planner and the grant re-resolve through stillSelf.
   const seen = new Map<string, WorkspaceDirectoryCheck>()
-  const identity = (literal: string, fresh = false): WorkspaceDirectoryCheck => {
+  const identity = (literal: string, fresh = false, mode: "open" | "stored" = "open"): WorkspaceDirectoryCheck => {
     const known = fresh ? undefined : seen.get(literal)
     if (known) return known
-    const result = checkWorkspaceDirectory(input.eligibility, literal)
+    const result = checkWorkspaceDirectory(input.eligibility, literal, mode)
     if (result.eligible) {
       seen.set(literal, result)
       seen.set(result.directory, result)
@@ -283,6 +300,20 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   }
   const carriedFromOtherGenerations = (directory: string, generation: SidecarListener) =>
     processFenceRulesCover({ allow: [...carried].filter(([, entry]) => [...entry.generations].some((other) => other !== generation)).map(([value]) => ({ kind: "subpath" as const, value })), deny: [] }, directory)
+  // Code review r1 (F3): another generation is asked through its own rules, so a deny it applied on a carried root (the
+  // protected-location parent literal, D23) counts. A root it was carried for that those rules do not show — carried before the
+  // issue, not yet acknowledged — reads as a subpath (unknown ⇒ rewritable).
+  const generationsRewrite = (path: string, except?: SidecarListener) => {
+    const others = new Set([...carried.values()].flatMap((entry) => [...entry.generations]).filter((other) => other !== except))
+    return [...others].some((other) => {
+      const unconfirmed = { allow: [...carried].filter(([root, entry]) => entry.generations.has(other) && !other.generationWrites(root)).map(([value]) => ({ kind: "subpath" as const, value })), deny: [] }
+      return fenceWritesAnyComponent((node, kind) => other.generationWrites(node, kind) || processFenceRulesCover(unconfirmed, node, kind), path)
+    })
+  }
+  const ancestorsRewritable = (path: string, generation: SidecarListener) => {
+    const parent = dirname(resolve(path))
+    return fenceWritesAnyComponent(generation.generationWrites, parent) || generationsRewrite(parent, generation)
+  }
   const carriedOf = (kind: WriteApprovalKind) => [...carried].flatMap(([path, entry]) => (entry.kind === kind ? [path] : []))
   let current: string[]
   let quarantined: string[] = []
@@ -360,11 +391,21 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   const tabKey = (name: string, key: string): keyof WorkspaceUnionSources | undefined =>
     name === GLOBAL_RENDERER_STORE ? TAB_KEYS[key] : undefined
 
+  const resolvesToItself = (path: string) => {
+    try {
+      return canonicalWorkspacePath(input.eligibility, path) === resolve(path)
+    } catch {
+      return true
+    }
+  }
   const userOpened: UserOpenedRegistry = {
     register(target) {
       if (target.server !== LOCAL_SIDECAR_SERVER_KEY) return { eligible: false, reason: "not-local" }
-      // The stored identity is the canonical directory at the moment of the open.
-      const candidate = identity(target.directory, true)
+      // exact (the approval path; code review r1 M1): a link put in place of the prepared folder is not that folder, whatever it
+      // points at — refused as such before any HOME or protected-location reason about its target. Not on disk: the check says so.
+      if (target.exact && !resolvesToItself(target.directory)) return { eligible: false, reason: "not-a-directory" }
+      // The stored identity is the canonical directory at the moment of the open; exact (the approval path) does not follow a link.
+      const candidate = identity(target.directory, true, target.exact ? "stored" : "open")
       if (!candidate.eligible) return { eligible: false, reason: candidate.reason }
       const change = { server: LOCAL_SIDECAR_SERVER_KEY, directory: candidate.directory }
       const added = !opened.has(candidate.directory)
@@ -403,15 +444,16 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
     const probe = async (): Promise<WorkspaceWriteProbeFact> => answerProbe ? await sidecar.probeWrite(target.directory) : { outcome: "unknown" }
     // Does it need a grant? Decided from main's own knowledge, never from the fenced probe (R9). Inside a root this
     // generation already writes (its rendered profile, or a grant of this generation), or one an earlier generation
-    // of this run could write (a survivor keeps that sandbox, R3) ⇒ never issue. Not inside, but this generation can
-    // create, rename or replace the folder or one of its ancestors as a node (a row that covers one level only, W21;
-    // DESIGN-engine-config-fence D20) ⇒ never issue either: a token is issued by path, and fenced code would decide
-    // where it resolves. A probe there proves nothing about what an issue would resolve. If the W1 cap dropped such a
-    // carried directory, this answers grant-failed; there is no further mechanism for that case. The probe only reports
+    // of this run could write (a survivor keeps that sandbox, R3) ⇒ never issue. Not inside, but this generation or another
+    // of this run can create, rename or replace one of its ancestors as a node (DESIGN-engine-config-fence D20, D22) ⇒ never
+    // issue either: a token is issued by path, and fenced code would decide where it resolves. The folder's own node being
+    // rewritable (a row that covers one level only, W21) does not stop the issue (D22): the rule names this path, and a link
+    // put in its place is refused on every write. A probe there proves nothing about what an issue would resolve. If the W1
+    // cap dropped such a carried directory, this answers grant-failed; there is no further mechanism for that case. The probe only reports
     // writability. Not writable ⇒ no token exists; stillSelf only names the reason (a rebound path keeps its precise
     // sentence), otherwise grant-failed.
     const writes = sidecar.generationWrites(directory) || carriedFromOtherGenerations(directory, sidecar)
-    if (writes || fenceWritesAnyComponent(sidecar.generationWrites, directory)) {
+    if (writes || ancestorsRewritable(directory, sidecar)) {
       if (writes && !answerProbe) return { outcome: "unknown", grant: "granted" }
       const fact = await probe()
       if (fact.outcome === "writable") {
@@ -423,7 +465,7 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
       noteFailed(sidecar, directory)
       return { ...fact, grant: "failed", reason: "grant-failed" }
     }
-    // Not inside any such root, and no path component can be rewritten as a node by this generation (checked above), so
+    // Not inside any such root, and no ancestor component can be rewritten as a node by this generation or another (checked above), so
     // stillSelf followed by the issue cannot be raced. server.ts's post-issue realpath comparison stays as an assertion only.
     const valid = stillSelf(directory)
     if (!valid.eligible) return { ...await probe(), grant: "ineligible", reason: ineligibleReason(valid.reason) }
@@ -471,15 +513,17 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
       // The same issue rule as settle: what this generation writes, or another generation of this run could, is never issued.
       // Only this generation's own coverage is granted; a path only history covers (its profile does not carry it, e.g.
       // trimmed by the byte wall) cannot be written here — grant-failed (design v7 §5; code review R1 #3).
-      // Not there yet: covered means the node can be made and written inside (D20). Any component this generation can rewrite
-      // as a node ⇒ not issued, as in settle.
+      // Not there yet: covered means the node can be made and written inside (D20). Not inside any such root, and any ancestor
+      // component this generation or another can rewrite as a node ⇒ not issued, as in settle (D22).
       if (plannedWriteCovered(sidecar.generationWrites, { target: target.path, missing: new Set([target.path]) }, "directory")) return { grant: "granted" }
-      if (fenceWritesAnyComponent(sidecar.generationWrites, target.path)) return { grant: "failed", reason: "grant-failed" }
+      if (ancestorsRewritable(target.path, sidecar)) return { grant: "failed", reason: "grant-failed" }
       if (carriedFromOtherGenerations(target.path, sidecar)) return { grant: "failed", reason: "grant-failed" }
       carry(target.path, sidecar, "new-path") // an attempt may already have produced a consumed token in this generation
       const result = await sidecar.grantWrite(target.path, "new-path")
       return result.outcome === "failed" ? { grant: "failed", reason: "grant-failed" } : { grant: "granted" }
     },
+    ancestorsRewritable,
+    generationsRewrite,
     carriedWorkspaces: () => carriedOf("directory"),
     carriedNewPaths: () => carriedOf("new-path"),
     noteGeneration(generation, workspaces, newPaths) {

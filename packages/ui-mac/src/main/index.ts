@@ -1,7 +1,7 @@
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { installedPackages } from "./packages-store/queries"
 import { credentialsPublished } from "./sidecar-credentials"
-import { LOCAL_SIDECAR_SERVER_KEY } from "./process-fence-profile"
+import { fenceRealpath, LOCAL_SIDECAR_SERVER_KEY } from "./process-fence-profile"
 import { bindHostCodeSupervisor, createHostCodeSupervisor, hostCodeSupervisor } from "./host-code-supervisor"
 import { HOST_CODE_TIMING } from "../shared/host-code"
 import { sessionGrantRegistry } from "./ext-session-grants"
@@ -35,7 +35,7 @@ import { configureEgressGrantApproval } from "./network-egress-grants"
 import { registerNetworkEgressIpcHandlers } from "./network-egress-ipc"
 import { clearOfficialConnectorRuntimeOnExit } from "./official-connector-resources"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import * as http from "node:http"
 import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
@@ -704,7 +704,7 @@ const main = Effect.gen(function* () {
   const fenceWorkspaces = bootFenceWorkspaceTruth({
     truthPath: layoutPaths(app.getPath("userData")).workspaces,
     eligibility: {
-      homeDir: homedir(), appStateRoot: codepuppyEnv.casBaseRoot, configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native,
+      homeDir: homedir(), appStateRoot: codepuppyEnv.casBaseRoot, configFenceRoots: currentConfigFenceRoots, realpath: (path) => fenceRealpath(path),
       isDirectory: (directory) => statSync(directory).isDirectory(),
     },
     onWritableChanged: publishWorkspaceWritable,
@@ -931,7 +931,7 @@ const main = Effect.gen(function* () {
   registerRendererProtocol()
   setDockIcon()
   const directoryWrites = createDirectoryWriteApproval({
-    eligibility: { homeDir: homedir(), appStateRoot: codepuppyEnv.casBaseRoot, configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (directory) => statSync(directory).isDirectory() },
+    eligibility: { homeDir: homedir(), appStateRoot: codepuppyEnv.casBaseRoot, configFenceRoots: currentConfigFenceRoots, realpath: (path) => fenceRealpath(path), isDirectory: (directory) => statSync(directory).isDirectory() },
     tracker: fenceWorkspaces,
     sidecar: () => server,
     current: (sessionID, requestID) => server?.permissionRequest(sessionID, requestID) ?? Promise.resolve(undefined),

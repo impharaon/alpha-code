@@ -2,7 +2,8 @@ import { resolveEngineStoragePaths } from "./engine-paths"
 // REQ-159 (`#1321`) —— planner 的接线判据(假 store / 假 fs / 假编译器;electron-free,全平台跑)。
 //
 // 它守的是 main 侧那几条会静默出错的事:父目录预建(§6.3.1 第 3 条)、store 读挂不炸 boot 但出声、
-// 试编译丢尾、原生模块缺失即拒、默认工作区不在盘上即拒。真编译器与真 profile 的判据在别的文件。
+// 试编译丢尾、原生模块缺失即拒、默认工作区不在盘上即拒。真编译器与真 profile 的判据在别的文件;
+// 例外是路径写法那一条:它在 Electron 下跑生产规划器(只有 Electron 的 realpath 保留 Data 卷写法)。
 
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
@@ -15,6 +16,7 @@ import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
 import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
 import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
+import { DATA_VOLUME, withElectronRealpath } from "../../test-component/electron-realpath"
 import { fenceWritesAnyComponent } from "./process-fence-plan"
 import { credentialLayout } from "./codepuppy-secret-files"
 
@@ -419,7 +421,8 @@ test.skipIf(process.platform !== "darwin")("writable location truth stays fenced
   withLocationDisk((disk) => {
     const project = join(disk.root, "project")
     const userData = join(disk.root, "userData")
-    mkdirSync(project)
+    // userData exists before any plan in production (Electron's userData; the spawn realpaths it), and the render takes its real path (D21).
+    for (const directory of [project, userData]) mkdirSync(directory)
     const bound = planWritableLocations({ candidates: [{ sourcePath: join(disk.home, ".bun", "bin"), kind: "directory" }], truthPath: disk.truthPath, eligibility: disk.eligibility })
     expect(bound.locations).toHaveLength(1)
     const before = readFileSync(disk.truthPath, "utf8")
@@ -467,7 +470,7 @@ test.skipIf(process.platform !== "darwin")("carried new paths in HOME are render
   withLocationDisk((disk) => {
     const { home, root } = disk
     const project = join(root, "project"), outside = join(root, "outside"), userData = join(root, "userData")
-    for (const directory of [project, outside, join(home, "made-dir"), join(home, "sub")]) mkdirSync(directory)
+    for (const directory of [project, outside, userData, join(home, "made-dir"), join(home, "sub")]) mkdirSync(directory)
     writeFileSync(join(home, "made.txt"), "x")
     // Approved as `note.txt` / NFC `café.txt`, created as `NOTE.TXT` / NFD (code review R1 #2).
     writeFileSync(join(home, "NOTE.TXT"), "x"); writeFileSync(join(home, "cafe\u0301.txt"), "x")
@@ -556,14 +559,20 @@ describeDarwin("planProcessFence", () => {
     const plan = planProcessFence(h.input, h.deps)
     const tail = plan.profile.slice(plan.profile.indexOf("(deny file-read* file-write*\n")).trimEnd().split("\n")
     expect(tail[0]).toBe("(deny file-read* file-write*")
-    expect(tail.slice(1, 8).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
+    expect(tail.slice(1, 17).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
       `(subpath "${USER_DATA}/credentials"`, `(subpath "${USER_DATA}/Crashpad"`,
       `(subpath "${USER_DATA}/state/migrations"`,
-      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/codepuppy-byok-keys.json"`, `(literal "${USER_DATA}/codepuppy.env"`,
+      // D24: every current and historical credential name in the current desktop root
+      `(subpath "${USER_DATA}/codepuppy-secrets"`, `(subpath "${USER_DATA}/alpha-secrets"`,
+      `(subpath "${USER_DATA}/codepuppy-mcp-secrets"`, `(subpath "${USER_DATA}/alpha-mcp-secrets"`,
+      `(literal "${USER_DATA}/codepuppy.env"`, `(literal "${USER_DATA}/alpha.env"`,
+      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/alpha-auth.json"`,
+      `(literal "${USER_DATA}/codepuppy-pkce.json"`, `(literal "${USER_DATA}/alpha-pkce.json"`,
+      `(literal "${USER_DATA}/codepuppy-byok-keys.json"`, `(literal "${USER_DATA}/alpha-byok-keys.json"`,
       `(subpath "${OFFICIAL_RUNTIME}"`,
     ])
-    expect(tail[8]!.startsWith("(deny file-write* ")).toBe(true)
-    expect(h.logs.some((l) => /credentialStores=7 rules/.test(l))).toBe(true)
+    expect(tail[17]!.startsWith("(deny file-write* ")).toBe(true)
+    expect(h.logs.some((l) => /credentialStores=16 rules/.test(l))).toBe(true)
   })
 
   test("正向:并集 = 默认 → recent → tab 栏;父目录 W4/W5 与受保护目录预建;addonPath 解析到 extraResources;日志一行账", () => {
@@ -789,6 +798,27 @@ describeDarwin("planProcessFence", () => {
     const linkedDeny = processFenceWriteRules(planProcessFence(linked.input, linked.deps).profile).deny
     expect(linkedDeny).toContainEqual({ kind: "literal", value: `${HOME}/secrets/cp.env` })
     expect(linkedDeny).toContainEqual({ kind: "literal", value: `${HOME}/dotfiles/cp.env` })
+  })
+
+  test("D23:protectedTargets = 受保护位置本身(CF 的 subpath / literal、homebrewFence、C1 的 path),不含上级目录节点、via 节点与 dat-files 目录", () => {
+    const h = harness()
+    h.input.envFile = `${HOME}/secrets/cp.env`
+    h.input.homebrewFence = [{ kind: "subpath", path: "/opt/homebrew/Cellar" }]
+    h.input.credentialStores = credentialLayout({ userDataPath: USER_DATA, officialRuntimeParent: OFFICIAL_RUNTIME }).fence
+    const plan = planProcessFence(h.input, h.deps)
+    const ruleTargets = [
+      ...plan.configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path])),
+      "/opt/homebrew/Cellar",
+      ...h.input.credentialStores.map((rule) => rule.path),
+    ]
+    expect(plan.protectedTargets).toContain(`${HOME}/secrets/cp.env`)
+    expect(plan.protectedTargets).toContain(`${USER_DATA}/credentials`)
+    expect(plan.protectedTargets).toContain("/opt/homebrew/Cellar")
+    // 每一项都是某条规则本身的路径;上级目录节点(env 文件的 ~/secrets)与 dat-files 目录不在里面
+    for (const target of plan.protectedTargets) expect(ruleTargets).toContain(target)
+    expect(plan.protectedTargets).not.toContain(`${HOME}/secrets`)
+    expect(plan.protectedTargets).not.toContain(HOME)
+    for (const rule of plan.configFence) if (rule.kind === "dat-files") expect(plan.protectedTargets).not.toContain(rule.dir)
   })
 
   test("修订 2 A:上级目录不在盘上 ⇒ 取最深一级已存在祖先的真实路径接上余下部分,计划照常;任何解析错误、引号路径都不让计划失败", () => {
@@ -1079,11 +1109,113 @@ describeDarwin("planProcessFence", () => {
     expect(plan.profile).not.toMatch(/\(subpath "[^"]*\/\.opencode(\/proj)?"\)\s+; W1$/m)
   })
 
+  // The render spelling (§4.3) never follows a link fenced code could have put on a root's way: such a root renders as written, so
+  // its rows match nothing beyond the link. The writers counted are this plan's own rules and the other generations of this run.
+  /** A fake disk where `root` turns into a link to `~/other` once `linked` is set (the node itself, not followed, is a new object). */
+  function linkedRoot(root: string) {
+    const other = `${HOME}/other`
+    const disk = { linked: false }
+    const follow = (p: string) => (disk.linked && (p === root || p.startsWith(`${root}/`)) ? other + p.slice(root.length) : p)
+    const dirs = [`${HOME}/code-puppy`, `${HOME}/proj-a`, `${HOME}/proj-b`, `${HOME}/proj-c`]
+    const h = harness({ realpath: follow, stat: (p) => ({ dev: "fixture", ino: follow(p) }), lstat: (p) => ({ dev: "fixture", ino: disk.linked && p === root ? "link" : follow(p) }), isDirectory: (p) => dirs.includes(p) })
+    const reachesOther = (plan: { profile: string }) => processFenceRulesCover(processFenceWriteRules(plan.profile), `${other}/opencode/note`, "file")
+    return { h, disk, reachesOther }
+  }
+
+  test.each([["cacheHome", "cache"], ["stateHome", "state"]] as const)("%s inside a workspace, swapped for a link after the first plan, is not rendered through the link at the next revision", (field, name) => {
+    const root = `${HOME}/proj-a/${name}`
+    const { h, disk, reachesOther } = linkedRoot(root)
+    h.input.engineStorage = { ...h.input.engineStorage, [field]: root }
+    expect(reachesOther(planProcessFence(h.input, h.deps))).toBe(false)
+    // W1 covers proj-a: fenced code renames the root away and puts a link to ~/other in its place; then an unrelated grant revises.
+    disk.linked = true
+    const revised = planProcessFence({ ...h.input, carriedWorkspaces: [`${HOME}/proj-c`] }, h.deps)
+    expect(revised.workspaces).toContain(`${HOME}/proj-c`)
+    expect(reachesOther(revised)).toBe(false)
+    expect(revised.profile).toContain(`(subpath "${root}/opencode")`)
+    expect(h.logs.some((line) => line.includes(`${root} resolves through a link fenced code can rewrite`))).toBe(true)
+  })
+
+  test("dataHome inside a workspace cannot be swapped for a link in the first place: the tool policy directory lives under it, so the root and every ancestor are frozen as nodes", () => {
+    const root = `${HOME}/proj-a/data`
+    const h = harness()
+    h.input.engineStorage = { ...h.input.engineStorage, dataHome: root }
+    const rules = processFenceWriteRules(planProcessFence(h.input, h.deps).profile)
+    expect(processFenceRulesCover(rules, `${root}/opencode/note`, "file")).toBe(true)
+    expect(processFenceRulesCover(rules, `${root}/x`, "file")).toBe(true)
+    expect(fenceWritesAnyComponent((path, kind) => processFenceRulesCover(rules, path, kind), root)).toBe(false)
+  })
+
+  test("a root a link already reaches at the run's first plan is not rendered through it when this plan or another generation can rewrite that link; one nothing fenced can rewrite is followed", () => {
+    const inWorkspace = linkedRoot(`${HOME}/proj-a/cache`)
+    inWorkspace.disk.linked = true
+    inWorkspace.h.input.engineStorage = { ...inWorkspace.h.input.engineStorage, cacheHome: `${HOME}/proj-a/cache` }
+    expect(inWorkspace.reachesOther(planProcessFence(inWorkspace.h.input, inWorkspace.h.deps))).toBe(false)
+    // Outside every rule of this plan: only another generation of this run (its own rules) can rewrite the link's node.
+    const elsewhere = linkedRoot(`${HOME}/gone/cache`)
+    elsewhere.disk.linked = true
+    elsewhere.h.input.engineStorage = { ...elsewhere.h.input.engineStorage, cacheHome: `${HOME}/gone/cache` }
+    expect(elsewhere.reachesOther(planProcessFence({ ...elsewhere.h.input, carriedRewrites: (path) => path.startsWith(`${HOME}/gone/`) }, elsewhere.h.deps))).toBe(false)
+    // Control: no fenced writer can put that link there — it is followed (D21: the one spelling the rest of the profile uses).
+    expect(elsewhere.reachesOther(planProcessFence(elsewhere.h.input, elsewhere.h.deps))).toBe(true)
+  })
+
   test("dev 形态:addonPath 解析到 native/codepuppy-fence/build/(相对 out/main)", () => {
     const h = harness({}, new Set(["/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node"]))
     h.input.addon = { packaged: false, resourcesPath: "/unused", moduleDir: "/repo/packages/ui-mac/out/main", exists: (p) => p === "/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node" }
     expect(planProcessFence(h.input, h.deps).addonPath).toBe("/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node")
   })
+
+  // Run under Electron, whose realpath keeps the Data-volume spelling of a firmlinked path (Bun's folds it). Seatbelt matches only
+  // the plain spelling, so a row rendered `/System/Volumes/Data/…` protects or opens nothing.
+  test("inputs spelled on the Data volume (HOME, default workspace, XDG roots, userData) render plain, and the protected config root refuses writes", async () => {
+    const base = resolve(import.meta.dir, "../../node_modules/.cache")
+    mkdirSync(base, { recursive: true })
+    const root = realpathSync.native(mkdtempSync(join(base, "fence-spelling-planner-")))
+    const plan = async (arm: "fence" | "native") => {
+      const dependencies = JSON.parse(readFileSync(join(import.meta.dir, "../../package.json"), "utf8")).dependencies
+      const built = await Bun.build({ entrypoints: [join(import.meta.dir, "../../test-component/fence-path-spelling-planner.fixture.ts")], target: "node", format: "esm", external: Object.keys(dependencies).filter((name) => name !== "@codepuppy/contracts-consumer" && name !== "@codepuppy/kernel") })
+      expect(built.success, built.logs.map(String).join("\n")).toBe(true)
+      const script = join(root, `planner-${arm}.mjs`)
+      writeFileSync(script, new Uint8Array(await built.outputs[0]!.arrayBuffer()))
+      const electronPackage = dirname(require.resolve("electron/package.json"))
+      const electron = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+      const child = Bun.spawn({ cmd: [electron, script], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CODEPUPPY_FENCE_SPELLING_ROOT: root, CODEPUPPY_FENCE_SPELLING_ARM: arm }, stdout: "pipe", stderr: "pipe" })
+      const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+      expect(code, error).toBe(0)
+      const result = JSON.parse(output) as { profile: string; rawRealpath: string }
+      // The premise: Electron's own realpath keeps the Data-volume spelling (Bun's would not, and this test would prove nothing).
+      expect(result.rawRealpath).toBe(`${DATA_VOLUME}${join(root, "A")}`)
+      return result.profile.split("\n")
+    }
+    const write = (rows: string[], file: string) => spawnSync(SANDBOX_EXEC, ["-p", rows.join("\n"), "/bin/sh", "-c", 'printf probe > "$1"', "probe", file], { encoding: "utf8" })
+    try {
+      const rows = await plan("fence")
+      expect(rows.filter((row) => row.includes(`${DATA_VOLUME}/`))).toEqual([])
+      const has = (fragment: string) => expect(rows.some((row) => row.includes(fragment)), fragment).toBe(true)
+      has(`(subpath "${join(root, "A")}")`) // W1
+      has(`(regex #"^${join(root, "home").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\.zsh_history")`) // W8
+      has(`(subpath "${join(root, "install")}")`) // W3
+      has(`(subpath "${join(root, "home", ".local", "state", "codepuppy", "dev", "opencode")}")`) // W3 (XDG_STATE_HOME)
+      has(`(subpath "${join(root, "home", ".local", "share", "codepuppy", "dev", "opencode")}")`) // W4
+      has(`(subpath "${join(root, "home", ".cache", "codepuppy", "dev", "opencode")}")`) // W5
+      has(`"${join(root, "A", ".config", "opencode")}"`) // CF-1 (the standalone config root under XDG_CONFIG_HOME)
+      has(`"${join(root, "install", "credentials")}"`) // C1
+
+      // Sandbox arm: a write into the protected config root from inside the workspace is refused with the plain render; the
+      // realpathSync.native wiring renders the same rule in the Data-volume spelling, and seatbelt lets the write through.
+      const target = join(root, "A", ".config", "opencode", "opencode.json")
+      const blocked = write(rows, target)
+      expect(blocked.status, blocked.stderr).not.toBe(0)
+      expect(blocked.stderr).toContain("Operation not permitted")
+      const old = await plan("native")
+      expect(old.filter((row) => row.includes(`${DATA_VOLUME}/`)).length).toBeGreaterThan(0)
+      const escaped = write(old, target)
+      expect(escaped.status, escaped.stderr).toBe(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 })
 
 // Integration: protection of preserved standalone config must not create source entries.
@@ -1154,4 +1286,21 @@ describe("fenceAllowsWriteAt / fenceWritesAnyComponent (D19, D20)", () => {
       expect(fenceWritesAnyComponent(e.covers, join(ws, "sub"))).toBe(true)
       expect(fenceWritesAnyComponent(e.covers, join(e.protectedDir, "sub"))).toBe(false)
     }))
+  // Electron's realpath keeps a `/System/Volumes/Data/…` spelling; the rules and seatbelt use the plain one. The project sits under
+  // node_modules/.cache, outside the temp-folder rows every profile carries, so "outside the project" really is outside.
+  test.skipIf(process.platform !== "darwin")("a target spelled on the Data volume is answered as its plain spelling", async () => {
+    const base = resolve(import.meta.dir, "../../node_modules/.cache")
+    mkdirSync(base, { recursive: true })
+    const project = realpathSync.native(mkdtempSync(join(base, "fence-spelling-engine-")))
+    const { writes, protectedDir, aux } = e9EngineWrites(project)
+    try {
+      const answers = await withElectronRealpath(() =>
+        [join(project, "out.pdf"), join(protectedDir, "opencode.json"), join(dirname(project), "outside.pdf")].flatMap((path) => [writes(path, "file"), writes(`${DATA_VOLUME}${path}`, "file")]),
+      )
+      expect(answers).toEqual([true, true, false, false, false, false])
+    } finally {
+      rmSync(project, { recursive: true, force: true })
+      rmSync(aux, { recursive: true, force: true })
+    }
+  })
 })

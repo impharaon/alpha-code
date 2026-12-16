@@ -8,10 +8,11 @@
 
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, renameSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, renameSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { DATA_VOLUME, withElectronRealpath } from "../../test-component/electron-realpath"
 import { readHomebrewInstallations, homebrewFenceLocations, resolveHomebrewExecutable } from "./homebrew-installation"
 import { planProtectedLocations } from "./process-fence-plan"
 import {
@@ -19,6 +20,7 @@ import {
   LOCAL_SIDECAR_SERVER_KEY,
   checkWorkspaceDirectory,
   configFenceLocations,
+  fenceRealpath,
   MAX_WORKSPACES,
   WRITABLE_ROOT_IDS,
   assertEgressProxyPort,
@@ -168,6 +170,32 @@ describe("package manager locations", () => {
         expect(JSON.parse(result.stdout)).toEqual([false, false, true, false])
       }
       for (const path of [join(repository, "bin/brew"), join(repository, "Library/Homebrew/brew.sh"), repository]) expect(processFenceRulesCover(rules, path, "file"), path).toBe(false)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  // A user's install may link the launcher with an absolute target in the Data-volume spelling, which Electron's realpath keeps and
+  // seatbelt does not match: the rows render plain, and the fence refuses the launcher.
+  test.skipIf(process.platform !== "darwin")("a launcher linked to a Data-volume spelled repository renders plain and stays protected", async () => {
+    mkdirSync(join(import.meta.dir, "../../node_modules/.cache"), { recursive: true })
+    const root = realpathSync(mkdtempSync(join(import.meta.dir, "../../node_modules/.cache/homebrew-spelling-")))
+    try {
+      const prefix = join(root, "prefix")
+      const repository = join(root, "repository")
+      mkdirSync(join(prefix, "bin"), { recursive: true })
+      mkdirSync(join(repository, "bin"), { recursive: true })
+      mkdirSync(join(repository, "Library/Homebrew"), { recursive: true })
+      writeFileSync(join(repository, "bin/brew"), "launcher marker")
+      writeFileSync(join(repository, "Library/Homebrew/brew.sh"), "library marker")
+      symlinkSync(`${DATA_VOLUME}${join(repository, "bin/brew")}`, join(prefix, "bin/brew"))
+      const locations = await withElectronRealpath(() => homebrewFenceLocations(readHomebrewInstallations([prefix], [])))
+      expect(locations.length).toBeGreaterThan(0)
+      expect(locations.filter((location) => location.path.startsWith(DATA_VOLUME))).toEqual([])
+      expect(locations).toContainEqual({ kind: "literal", path: join(repository, "bin/brew") })
+      const deny = planProtectedLocations(locations, undefined, { realpath: (path) => fenceRealpath(path) }).configFence.filter((rule) => rule.kind !== "dat-files")
+      const profile = renderProcessFenceProfile({ ...base, workspaces: [root], homebrewFence: deny, userWritableLocations: [] })
+      const refused = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", 'printf probe > "$1"', "probe", join(repository, "bin/brew")], { encoding: "utf8" })
+      expect(refused.status, refused.stderr).not.toBe(0)
+      expect(readFileSync(join(repository, "bin/brew"), "utf8")).toBe("launcher marker")
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 

@@ -1,6 +1,6 @@
 import { cleanupLegacyLayout } from "./layout-cleanup"
 import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -96,6 +96,37 @@ test("manifest resumes staging publication with conflicts preserved and target p
   expect(prepareUserDataMigration(input).journal?.phase).toBe("1a-published")
   expect(readFileSync(join(input.userData, "codepuppy-auth.json"), "utf8")).toBe("target wins")
   expect(readFileSync(join(migrationDirectory(input.userData), "user-data/staging/codepuppy-auth.json"), "utf8")).toBe("opaque encrypted sentinel")
+})
+
+// D24 ③ (engine-config-fence §10): the temporary copy publish makes before its atomic link lives in this migration's own directory
+// (inside C1's state/migrations), never beside the target in the desktop root, so a crash mid-publish leaves nothing readable there.
+test("D24 ③: user-data publish stages every temporary copy in the migration directory; no .sovereignty-* entry appears in the desktop root", async () => {
+  const input = fixture()
+  put(join(input.legacyUserData, "codepuppy-auth.json"), "opaque encrypted sentinel")
+  put(join(input.legacyUserData, "alpha-pkce.json"), "opaque pkce sentinel")
+  put(join(input.legacyUserData, "codepuppy-secrets", "CODEPUPPY_API_KEY"), "FAKE-secret")
+  const fs = await import("node:fs")
+  const link = fs.linkSync
+  const seen: Array<{ from: string; to: string; inRoot: string[] }> = []
+  const observed = spyOn(fs, "linkSync").mockImplementation((from, to) => {
+    // Observed while the copy exists: every directory a published file lands in, starting at the desktop root.
+    const parents = [input.userData, dirname(String(to))]
+    seen.push({ from: String(from), to: String(to), inRoot: parents.flatMap(parent => readdirSync(parent).filter(name => name.startsWith(".sovereignty-")).map(name => join(parent, name))) })
+    return link(from, to)
+  })
+  try {
+    expect(prepareUserDataMigration(input).outcome).toBe("copied")
+  } finally {
+    observed.mockRestore()
+  }
+  const directory = join(migrationDirectory(input.userData), "user-data")
+  expect(seen.map(call => call.to).sort()).toEqual([join(input.userData, "alpha-pkce.json"), join(input.userData, "codepuppy-auth.json"), join(input.userData, "codepuppy-secrets", "CODEPUPPY_API_KEY")])
+  for (const call of seen) {
+    expect(dirname(call.from), call.to).toBe(directory)
+    expect(call.inRoot, call.to).toEqual([])
+  }
+  expect(readdirSync(directory).filter(name => name.startsWith(".sovereignty-"))).toEqual([])
+  expect(readFileSync(join(input.userData, "codepuppy-auth.json"), "utf8")).toBe("opaque encrypted sentinel")
 })
 
 test("embedded, lexical, canonical and historical credential references remap to lexical target while retired credentials stay out of the new table", () => {

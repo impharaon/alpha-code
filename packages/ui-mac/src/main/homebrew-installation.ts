@@ -1,6 +1,6 @@
-import { accessSync, constants, realpathSync, statSync } from "node:fs"
+import { accessSync, constants, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
-import { processFenceRulesCover, type ConfigFenceRule, type ProcessFenceWriteRule } from "./process-fence-profile"
+import { fenceRealpath, processFenceRulesCover, type ConfigFenceRule, type ProcessFenceWriteRule } from "./process-fence-profile"
 
 type HomebrewNode = { path: string; realPath: string; dev: string; ino: string }
 export type HomebrewInstallation = {
@@ -46,7 +46,7 @@ export function homebrewFenceLocations(installations: readonly HomebrewInstallat
 }
 
 function homebrewNode(path: string): HomebrewNode {
-  const realPath = realpathSync.native(path)
+  const realPath = fenceRealpath(path)
   const stat = statSync(realPath, { bigint: true })
   return { path: resolve(path), realPath, dev: String(stat.dev), ino: String(stat.ino) }
 }

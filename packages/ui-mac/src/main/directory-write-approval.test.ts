@@ -5,6 +5,9 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { createDirectoryWriteApproval } from "./directory-write-approval"
 import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
+import { fenceRealpath, processFenceRulesCover, type ProcessFenceWriteRules } from "./process-fence-profile"
+import { plannedWritableTarget, planWriteApproval } from "./process-fence-plan"
+import type { DirectoryAccessTarget } from "../shared/directory-write-approval"
 import { requestFingerprint } from "../shared/permission-fingerprint"
 import { toPermissionRequest } from "../shared/engine-types"
 import sample from "../../test-fixtures/engine-samples/permission-asked.json"
@@ -30,20 +33,37 @@ async function fixture(root: string) {
   const covered = (path: string) => [...granted].some((root) => path === root || path.startsWith(`${root}/`))
   // A row covering a location's contents but not its node (`^<location>/.+`): "directory" yes, "file" no, as the profile answers.
   const contentsOnly = new Set<string>()
-  const writes = (path: string, kind: "directory" | "file" | "reach" = "directory") => covered(path) || [...contentsOnly].some((root) => path.startsWith(`${root}/`) || (kind !== "file" && path === root))
-  const sidecar: SidecarListener = { fenced: true, generationWrites: writes, grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
+  // A rendered rule set this generation also applies (D22: a one-level row such as W21's `^<pnpm>/[^/]+$`), read as server.ts reads it.
+  let rules: ProcessFenceWriteRules | undefined
+  // server.ts readWriteScope for a target that is not frozen: a granted location reads as writable; otherwise R4's own judgement
+  // names the folder and kind the card shows and grants (a new path directly in HOME as itself, a refused target as ineligible).
+  const answerFor = (target: DirectoryAccessTarget) => {
+    const answer = (outcome: "protected" | "writable" | "ineligible" | "needs-approval", realDirectory = plannedWritableTarget(target.directory, (p) => fenceRealpath(p)).target, kind: "directory" | "new-path" = "directory") => ({ absolute: target.absolute, outcome, realDirectory, kind })
+    if (scope === "protected") return answer("protected")
+    if (covered(target.absolute)) return answer("writable")
+    const judged = planWriteApproval(eligibility, target)
+    if (!judged.eligible) return answer("ineligible", judged.directory)
+    return judged.kind === "new-path" ? answer("needs-approval", judged.root, "new-path") : answer("needs-approval")
+  }
+  const writes = (path: string, kind: "directory" | "file" | "reach" = "directory") => covered(path) || [...contentsOnly].some((root) => path.startsWith(`${root}/`) || (kind !== "file" && path === root)) || (!!rules && processFenceRulesCover(rules, path, kind))
+  const sidecar: SidecarListener = { fenced: true, generationWrites: writes, grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map(answerFor) }), stop: async () => {}, kill: () => {} }
   let generation: SidecarListener | null = sidecar
   // Real engine sample, projected by production translator. Only this feature's own id/action/targets are substituted.
   const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()
   let request: ReturnType<typeof toPermissionRequest> | undefined
-  const manager = createDirectoryWriteApproval({ eligibility, tracker, sidecar: () => generation, current: async (_sessionID, requestID) => requests.get(requestID) })
+  /** Runs on every read of the engine's request (R4 reads it again right before preparing each folder). */
+  let onCurrent: (() => void) | undefined
+  /** Runs after main prepared a folder and before it registers it (the real tracker otherwise). */
+  let beforeRegister: ((directory: string) => void) | undefined
+  const approvalTracker = { ...tracker, userOpened: { register: (target: Parameters<typeof tracker.userOpened.register>[0]) => (beforeRegister?.(target.directory), tracker.userOpened.register(target)), has: tracker.userOpened.has } }
+  const manager = createDirectoryWriteApproval({ eligibility, tracker: approvalTracker, sidecar: () => generation, current: async (_sessionID, requestID) => (onCurrent?.(), requests.get(requestID)) })
   /** The engine's request for `absolute` in `directory` (a write in a folder, or `{ P, HOME }` for a new path in HOME). */
   const describe = async (directory: string, absolute = join(directory, "a.txt"), id = sample.frame.data.id) => {
     request = toPermissionRequest({ ...sample.frame.data, id, action: "external_directory", resources: [directory+"/*"], save: [directory+"/*"], metadata: { directoryAccess: { access: "write", targets: [{ absolute, directory }] } } })
     requests.set(request.id, request)
     return { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: await requestFingerprint(request), targets: request.metadata.directoryAccess.targets }
   }
-  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, writes, contentsOnly: (path: string) => { contentsOnly.add(path) }, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } }, whileScoping: (run: (() => void) | undefined) => { whileScoping = run } }
+  return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, writes, contentsOnly: (path: string) => { contentsOnly.add(path) }, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } }, whileScoping: (run: (() => void) | undefined) => { whileScoping = run }, rules: (value: ProcessFenceWriteRules | undefined) => { rules = value }, onCurrent: (run: (() => void) | undefined) => { onCurrent = run }, beforeRegister: (run: ((directory: string) => void) | undefined) => { beforeRegister = run } }
 }
 
 test("directory approval binds the displayed real directory and prepares only the missing target", async () => disk(async (f) => {
@@ -201,4 +221,115 @@ test("a second card for a new path another card already granted is granted witho
   writeFileSync(path, "written by A's re-run")
   expect(await f.manager.approveDirectoryWrite({ ...b, snapshotID: shownB.snapshotID, decisionID: "b", decision: "once" }, 7)).toEqual({ outcome: "granted" })
   expect(f.issued).toEqual([[path, "new-path"]])
+}))
+
+// DESIGN-engine-config-fence D22 (I-88): main signs a folder when no **ancestor** can be rewritten — by this generation's rules or
+// by a root another generation of this run had — checks that before it creates anything, and registers the path itself
+// (`exact`), never where a link swapped in meanwhile points. The folder's own node being rewritable does not stop the signing.
+const pattern = (path: string) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+/** R4 reads the request once after the click (before re-judging the card) and again right before preparing each folder. */
+const onPrepare = (f: Awaited<ReturnType<typeof fixture>>, run: () => void) => {
+  let reads = 0
+  f.onCurrent(() => { if (++reads === 2) run() })
+}
+/** Another generation of this run, answering through the rules its applied profile carries (server.ts generationWrites). */
+const earlier = (rules: ProcessFenceWriteRules) =>
+  ({ fenced: true, generationWrites: (path: string, kind: "directory" | "file" | "reach" = "directory") => processFenceRulesCover(rules, path, kind) }) as unknown as SidecarListener
+
+test("D22 ①: a folder right under a one-level writable row (W21's `^<pnpm>/[^/]+$`) is created, registered and signed", async () => disk(async (f) => {
+  const pnpm = join(f.outside, "pnpm"), project = join(pnpm, "proj")
+  mkdirSync(pnpm)
+  f.rules({ allow: [{ kind: "regex", value: `^${pattern(pnpm)}/[^/]+$` }], deny: [] })
+  // Premises: this generation can make or replace the node, not write inside it; no ancestor is rewritable.
+  expect([f.writes(project, "file"), f.writes(project, "directory"), f.writes(pnpm, "file"), f.writes(f.outside, "file")]).toEqual([true, false, false, false])
+  const input = await f.describe(project), shown = await f.manager.describeDirectoryAccess(input, 7)
+  expect(shown.targets[0]!.realDirectory).toBe(project)
+  expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "pnpm-proj", decision: "once" }, 7)).toEqual({ outcome: "granted" })
+  expect(statSync(project).isDirectory()).toBe(true)
+  expect(f.issued).toEqual([[project, undefined]])
+  expect(f.writes(join(project, "a.txt"), "file")).toBe(true)
+}))
+
+test("D22 ②: the prepared folder swapped for a link to elsewhere before it is registered ⇒ refused, nothing signed elsewhere", async () => disk(async (f) => {
+  // Code review r1 M1: the same failure whether the link points at an ordinary folder, HOME or a protected configuration location.
+  for (const [name, elsewhere] of [["outside", f.outside], ["home", f.home], ["config", f.protectedRoot]] as const) {
+    const work = join(f.root, `work-${name}`), location = join(work, "P")
+    mkdirSync(work)
+    const input = await f.describe(location, join(location, "a.txt"), `per_swapped_${name}`), shown = await f.manager.describeDirectoryAccess(input, 7)
+    f.beforeRegister((directory) => {
+      if (directory !== location) return
+      rmSync(location, { recursive: true })
+      symlinkSync(elsewhere, location)
+    })
+    const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: `swapped-${name}`, decision: "once" }, 7)
+    expect({ name, result }).toEqual({ name, result: { outcome: "failed", reason: "grant-failed" } })
+    expect(f.tracker.userOpened.has("sidecar", elsewhere)).toBe(false)
+  }
+  expect(f.issued).toEqual([])
+  expect(f.tracker.carriedWorkspaces()).toEqual([])
+}))
+
+test("D22 ③: an intermediate component this generation can rewrite, swapped for a link before main prepares ⇒ nothing created outside", async () => disk(async (f) => {
+  const work = join(f.root, "work"), middle = join(work, "x"), location = join(middle, "new")
+  mkdirSync(middle, { recursive: true })
+  f.rules({ allow: [{ kind: "regex", value: `^${pattern(work)}/[^/]+$` }], deny: [] })
+  expect([f.writes(middle, "file"), f.writes(location, "file"), f.writes(location, "directory")]).toEqual([true, false, false])
+  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
+  expect(shown.targets[0]!.realDirectory).toBe(location)
+  onPrepare(f, () => {
+    rmSync(middle, { recursive: true })
+    symlinkSync(f.outside, middle)
+  })
+  const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "middle-link", decision: "once" }, 7)
+  expect(existsSync(join(f.outside, "new"))).toBe(false)
+  expect(f.issued).toEqual([])
+  expect(result).toEqual({ outcome: "failed", reason: "grant-failed" })
+}))
+
+test("D22 ④: a folder whose parent this generation can rewrite ⇒ grant-failed, and main does not create it", async () => disk(async (f) => {
+  const work = join(f.root, "work"), middle = join(work, "x"), location = join(middle, "loc")
+  mkdirSync(middle, { recursive: true })
+  f.rules({ allow: [{ kind: "regex", value: `^${pattern(work)}/[^/]+$` }], deny: [] })
+  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
+  const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "parent-rewritable", decision: "once" }, 7)
+  expect(existsSync(location)).toBe(false)
+  expect(result).toEqual({ outcome: "failed", reason: "grant-failed" })
+  expect(f.issued).toEqual([])
+}))
+
+test("D22 ⑥: a root another generation of this run had covers the folder's parent, this generation's rules do not ⇒ not created, grant-failed", async () => disk(async (f) => {
+  const root = join(f.root, "earlier"), middle = join(root, "x"), location = join(middle, "new")
+  mkdirSync(middle, { recursive: true })
+  f.tracker.noteGeneration(earlier({ allow: [{ kind: "subpath", value: root }], deny: [] }), [root], [])
+  expect(f.writes(middle, "file")).toBe(false)
+  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
+  // A survivor of that generation swaps the parent for a link while the card waits.
+  onPrepare(f, () => {
+    rmSync(middle, { recursive: true })
+    symlinkSync(f.outside, middle)
+  })
+  const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "earlier-generation", decision: "once" }, 7)
+  expect(existsSync(join(f.outside, "new"))).toBe(false)
+  expect(f.issued).toEqual([])
+  expect(result).toEqual({ outcome: "failed", reason: "grant-failed" })
+}))
+
+// Code review r1 (F3): another generation is asked through its own rules, its deny blocks included. A workspace it carried whose
+// node its profile froze (the protected-location parent literal, D23: a protected file lies under `<W>/conf`) could not be
+// rewritten by it, so a folder inside that workspace is created. A carried root its rules do not show (an issue still in flight)
+// keeps reading as a subpath: its parent stays rewritable and nothing is created.
+test("D22 ⑦: a workspace another generation carried with its own node frozen does not stop a folder inside it; one in flight still does", async () => disk(async (f) => {
+  const work = join(f.root, "work"), location = join(work, "conf"), flight = join(f.root, "flight"), inFlight = join(flight, "conf")
+  for (const path of [work, flight]) mkdirSync(path)
+  const rules: ProcessFenceWriteRules = { allow: [{ kind: "subpath", value: work }], deny: [{ kind: "literal", value: work }, { kind: "literal", value: location }, { kind: "literal", value: join(location, "cp.env") }] }
+  f.tracker.noteGeneration(earlier(rules), [work], [])
+  f.tracker.noteGeneration(earlier({ allow: [], deny: [] }), [flight], [])
+  f.rules(rules)
+  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
+  expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "earlier-frozen", decision: "once" }, 7)).toEqual({ outcome: "granted" })
+  expect(statSync(location).isDirectory()).toBe(true)
+  const pending = await f.describe(inFlight), card = await f.manager.describeDirectoryAccess(pending, 7)
+  expect(await f.manager.approveDirectoryWrite({ ...pending, snapshotID: card.snapshotID, decisionID: "earlier-in-flight", decision: "once" }, 7)).toEqual({ outcome: "failed", reason: "grant-failed" })
+  expect(existsSync(inFlight)).toBe(false)
+  expect(f.issued).toEqual([])
 }))

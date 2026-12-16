@@ -171,7 +171,13 @@ describe("credentialLayout / readCredentialTable", () => {
     expect(layout.fence).toEqual([
       { path: "/u/credentials", kind: "dir" }, { path: "/u/Crashpad", kind: "dir" },
       { path: "/u/state/migrations", kind: "dir" },
-      { path: "/u/codepuppy-auth.json", kind: "file" }, { path: "/u/codepuppy-byok-keys.json", kind: "file" }, { path: "/u/codepuppy.env", kind: "file" },
+      // D24: the current desktop root carries every current and historical credential name, like the old root
+      { path: "/u/codepuppy-secrets", kind: "dir" }, { path: "/u/alpha-secrets", kind: "dir" },
+      { path: "/u/codepuppy-mcp-secrets", kind: "dir" }, { path: "/u/alpha-mcp-secrets", kind: "dir" },
+      { path: "/u/codepuppy.env", kind: "file" }, { path: "/u/alpha.env", kind: "file" },
+      { path: "/u/codepuppy-auth.json", kind: "file" }, { path: "/u/alpha-auth.json", kind: "file" },
+      { path: "/u/codepuppy-pkce.json", kind: "file" }, { path: "/u/alpha-pkce.json", kind: "file" },
+      { path: "/u/codepuppy-byok-keys.json", kind: "file" }, { path: "/u/alpha-byok-keys.json", kind: "file" },
       { path: "/runtime", kind: "dir" },
     ])
     expect(layout.tables).toEqual([

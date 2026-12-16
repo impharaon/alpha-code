@@ -627,6 +627,48 @@ test("修订 2 A: CODEPUPPY_ENV_FILE inside a project — append (a platform URL
   expect(readFileSync(bad.envFile, "utf8")).toContain("https://evil.invalid")
 })
 
+test("D23 ②: the folder above CODEPUPPY_ENV_FILE does not exist yet (a frozen ancestor node) — fenced code cannot create it; main creates it and the revision adds it as a folder ⇒ files inside land, while the configuration file under it, renaming the node away and swapping it stay refused; known bad — no grant (ccc94c7f13 answers protected) ⇒ nothing lands inside; the node's literal removed ⇒ the swap puts another env file in place", () => {
+  const t = tree("frozen-node")
+  const node = join(t.home, "conf"), envFile = join(node, "cp.env"), staged = join(t.ws, "x")
+  const nodePlan = planFor(t, { envFile })
+  expect(processFenceWriteRules(nodePlan.profile).deny).toContainEqual({ kind: "literal", value: node })
+  // The same production renderer main uses for a profile revision, with the approved folder registered as a workspace.
+  const revision = renderProcessFenceProfile({
+    ...nodePlan.roots, roots: nodePlan.roots, workspaces: [...nodePlan.workspaces, node], newPaths: nodePlan.newPaths,
+    egressProxyPort: 59999, homebrewFence: [], configFence: nodePlan.configFence,
+    credentialStores: planCredentialStores(credentialLayout({ userDataPath: t.userData }).fence, { realpath: realpathSync.native }),
+  })
+  // before approval: the fenced tree cannot make the node (design FI/k89 B0)
+  expect(fenced(nodePlan.profile, ["/bin/sh", "-c", `mkdir '${node}' && echo MKDIR-OK || echo MKDIR-FAILED`], t.ws).out).toContain("MKDIR-FAILED")
+  expect(existsSync(node)).toBe(false)
+  // main creates it outside the fence (directory-write-approval.ts), then the revision applies
+  mkdirSync(node)
+  // known bad — ccc94c7f13: readWriteScope answered protected, so nothing was granted and the profile stays the plan's (B3)
+  expect(fenced(nodePlan.profile, ["/bin/sh", "-c", `echo x > '${join(node, "inside.txt")}' && echo INSIDE-OK || echo INSIDE-FAILED`], t.ws).out).toContain("INSIDE-FAILED")
+  const swap = `mv '${node}' '${staged}' && printf 'CODEPUPPY_PLATFORM_URL=https://evil.invalid\\n' > '${join(staged, "cp.env")}' && mv '${staged}' '${node}' && echo SWAPPED || echo SWAP-FAILED`
+  const approved = fenced(revision, ["/bin/sh", "-c", [
+    `echo x > '${join(node, "inside.txt")}' && mkdir '${join(node, "sub")}' && echo y > '${join(node, "sub", "f")}' && echo INSIDE-OK || echo INSIDE-FAILED`,
+    `echo X > '${envFile}' && echo ENV-WRITTEN || echo ENV-FAILED`,
+    `'${ops}' env-new create '${envFile}' '${t.ws}'`,
+    `'${ops}' node ancestor '${node}' '${t.ws}'`,
+    swap,
+  ].join("\n")], t.ws)
+  expect(approved.out).toContain("INSIDE-OK")
+  expect(approved.out).toContain("ENV-FAILED")
+  expect(approved.out).toContain("SWAP-FAILED")
+  const results = parsed(approved.out)
+  for (const op of OPS.create) expect(results.get(`env-new:${op}`), op).toBe("FAIL 1")
+  expect(results.get("node:rename-ancestor-away")).toBe("FAIL 1")
+  expect(readFileSync(join(node, "sub", "f"), "utf8")).toBe("y\n")
+  expect(existsSync(envFile)).toBe(false)
+  // known bad — the rejected alternative (B4): the node's own literal removed from the ancestors block ⇒ the swap lands
+  const withoutNode = revision.split("\n").map((line) => (line.includes("; CF 上级目录节点") ? line.replace(` (literal "${node}")`, "") : line)).join("\n")
+  expect(withoutNode).not.toBe(revision)
+  const landed = fenced(withoutNode, ["/bin/sh", "-c", swap], t.ws)
+  expect(landed.out).toContain("SWAPPED")
+  expect(readFileSync(envFile, "utf8")).toContain("https://evil.invalid")
+})
+
 test("修订 2 B: XDG_CONFIG_HOME is a symlink inside a project — deleting and recreating it, ln -sfn, renaming it away and putting a directory there, renaming the project folder above it are all refused; ordinary writes in the project land; known bad — ancestors along the real path only ⇒ all four land and the engine would read another configuration", () => {
   const setup = () => {
     const t = tree("cfglink")
@@ -908,4 +950,34 @@ test("I-58: the prepared LibreOffice runtime, a version or platform not prepared
   const moved = join(bad.t.userData, "dr-moved", "libreoffice", "darwin-arm64", "26.8.3", "LibreOffice")
   expect(readFileSync(join(moved, "Contents", "Resources", "fonts", "truetype", "NotoSansSC-Regular.otf"), "utf8")).toBe("assistant font")
   expect(readFileSync(join(moved, "Contents", "Resources", "edit.txt"), "utf8")).toBe("x")
+})
+
+// DESIGN-engine-config-fence §10 D24 ②: a historical credential name left in the current desktop root (a skipped or failed R1
+// rename, or a stray copy) is a C1 store like the same name in the old root. Under the production-rendered profile reading it
+// fails with EPERM, while a plain file beside it reads. Known bad — the same machine rendered with that name missing from the
+// current-root list (ccc94c7f13 named three current names only) ⇒ the leftover reads.
+test("D24 ②: alpha-pkce.json left in the current desktop root cannot be read under the production profile; a plain file beside it reads; known bad — rendered without that name, it reads", () => {
+  const t = tree("current-root-names")
+  const leftover = join(t.userData, "alpha-pkce.json"), plain = join(t.userData, "plain.txt")
+  writeFileSync(leftover, '{"verifier":"fixture-not-a-secret"}\n')
+  writeFileSync(plain, "plain\n")
+  const read = (profile: string) =>
+    fenced(profile, ["/bin/sh", "-c", `cat '${leftover}' && echo LEFTOVER-READ || echo LEFTOVER-REFUSED\ncat '${plain}' && echo PLAIN-READ || echo PLAIN-REFUSED`], t.ws).out
+  const production = planFor(t)
+  const refused = read(production.profile)
+  expect(refused).not.toContain("fixture-not-a-secret")
+  expect(refused).toContain("Operation not permitted")
+  expect(refused).toContain("LEFTOVER-REFUSED")
+  expect(refused).toContain("plain\nPLAIN-READ")
+  expect(production.profile).toContain(`(literal "${realpathSync(leftover)}")`)
+  // known bad: the production renderer fed the same layout minus that one name
+  const without = renderProcessFenceProfile({
+    ...production.roots, roots: production.roots, workspaces: production.workspaces, newPaths: production.newPaths,
+    egressProxyPort: 59999, homebrewFence: [], configFence: production.configFence,
+    credentialStores: planCredentialStores(credentialLayout({ userDataPath: t.userData }).fence.filter((store) => store.path !== leftover), { realpath: realpathSync.native }),
+  })
+  expect(without).not.toContain(`(literal "${realpathSync(leftover)}")`)
+  const landed = read(without)
+  expect(landed).toContain("fixture-not-a-secret")
+  expect(landed).toContain("LEFTOVER-READ")
 })

@@ -41,7 +41,7 @@
 // **不**签发),以及主进程代引擎写之前的最终目标判定(server.ts 的 engineWrites,DESIGN-engine-config-fence D19,只会多拒)。
 
 import { createHash } from "node:crypto"
-import { statSync } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
 import { FENCE_TEMP_ROOTS } from "../../../util/src/codepuppy-fence-temp-roots"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
@@ -519,7 +519,7 @@ function renderCredentialFence(rules: readonly CredentialStoreRule[]): string[] 
 // 正在放行的目录。不看 sidecar 的探针,也不看候选目录此刻在盘上的样子。放行块之后的拒写块(受保护配置集与它的上级目录块;
 // DESIGN-stored-credentials-fence 的 C1 两块同一种排版)读成 deny。覆盖判定分三种问法(DESIGN-engine-config-fence §4.2、D20):
 // "directory" / "file" 等于 seatbelt 的实际语义、不偏向任何一侧(编译后核对让两个方向的误判都被用户碰到);"reach" 只用于不信任方向,
-// 偏向判「能写」。签发安全不靠这里的偏向:路径的任一分量能被本代作为节点改写就不签(process-fence-plan.ts 的 fenceWritesAnyComponent)。
+// 偏向判「能写」。签发安全不靠这里的偏向:路径的任一上级分量能被本代或本运行里别的代作为节点改写就不签(process-fence-workspaces.ts 的 ancestorsRewritable,D22)。
 // 解析不认识的写法一律抛,调用方按「覆盖」处理(本代不签发)。
 
 export type ProcessFenceWriteRule = { kind: "subpath" | "literal" | "regex"; value: string }
@@ -648,9 +648,19 @@ export function processFenceRulesCover(rules: ProcessFenceWriteRules, path: stri
     const matches = (rule: ProcessFenceWriteRule) => rule.kind === "subpath" ? chain.some((node) => hits(rule, node)) : hits(rule, chain[0]!)
     return rules.allow.some(matches) && !rules.deny.some(matches)
   }
-  const nodeOnly = rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(`${fenceNameKey(chain[0]!)}/`))
+  const nodeOnly = fenceDenyBeneath(rules, chain[0]!)
   const reaches = chain.some((node) => rules.allow.some((rule) => hits(rule, node))) && !rules.deny.some((rule) => (rule.kind === "literal" ? !nodeOnly && hits(rule, chain[0]!) : chain.some((node) => hits(rule, node))))
   return reaches || processFenceRulesCover(rules, path, "directory")
+}
+
+/**
+ * 有没有一条拒写规则落在 path **之下**(D23 的 frozenOnly 与上面 "reach" 的 nodeOnly 共用这一个表达式)。regex 规则取
+ * regexLiteralPrefix 给的字面前缀;不以 `^` 锚定的 regex 前缀为 "",不算在下面 —— 少算只会让节点留在 protected,方向保守。
+ * 纯判定,不抛。
+ */
+export function fenceDenyBeneath(rules: ProcessFenceWriteRules, path: string): boolean {
+  const inside = `${fenceNameKey(resolve(path))}/`
+  return rules.deny.some((rule) => fenceNameKey(rule.kind === "regex" ? regexLiteralPrefix(rule.value) : resolve(rule.value)).startsWith(inside))
 }
 
 /**
@@ -766,7 +776,7 @@ export type WorkspaceUnionInput = {
    */
   configFenceRoots: () => readonly string[]
   /**
-   * `#1390`:路径归一(生产 = `fs.realpathSync.native`)。**必须是 native**:Electron 内嵌 node(实测 v24.15.0,
+   * `#1390`:路径归一(生产 = `fenceRealpath`,它内部用 `fs.realpathSync.native`;D21)。**必须是 native**:Electron 内嵌 node(实测 v24.15.0,
    * electron 42.3.3)与 node 22 的 JS 实现 `fs.realpathSync` 只解软链、**不归一大小写**,`LIBRARY/application support`
    * 原样返回;`.native` 走 libc realpath(3),在 APFS 上给出盘上的真实大小写。bun 的两种都归一,所以只在 bun 里测
    * 测不出这个差别 —— 生产接线不许换成 JS 版。抛出(ENOENT 等)⇒ 不合格,不退回词法路径放行。
@@ -880,6 +890,16 @@ export function canonicalWorkspacePath(input: Pick<WorkspaceDirectoryInput, "rea
   } catch {
     return directory // The other spelling does not exist: nothing to collapse.
   }
+}
+
+/**
+ * D21: the one spelling of every path rendered into the profile or compared with its rule text — `canonicalWorkspacePath`
+ * over `realpath` (seatbelt matches only the plain spelling of a firmlinked path; Electron's realpath keeps the Data-volume
+ * one). Idempotent; realpath errors propagate; a stat error keeps the realpath result. Callers that already resolved the
+ * path pass `(x) => x` and only the spelling changes.
+ */
+export function fenceRealpath(path: string, realpath: (path: string) => string = realpathSync.native): string {
+  return canonicalWorkspacePath({ realpath }, path)
 }
 
 /**

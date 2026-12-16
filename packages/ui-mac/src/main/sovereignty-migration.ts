@@ -102,8 +102,13 @@ export function migrationManifest(root: string, name = ""): MigrationFile[] {
   })
 }
 
-/** link is atomic and cannot overwrite a newly used target. Staging retains conflict/source bytes. */
-export function publishMigrationFiles(staging: string, target: string, manifest: readonly MigrationFile[]) {
+/**
+ * link is atomic and cannot overwrite a newly used target. Staging retains conflict/source bytes.
+ * Each copy is first written as a `.sovereignty-*` temporary in `temporaryDirectory` (default: beside the target file), then
+ * linked into place; it must be on the target's volume. DESIGN-engine-config-fence §10 D24: the user-data publish passes its
+ * migration directory (inside C1), so no temporary copy of a credential ever appears in the desktop root.
+ */
+export function publishMigrationFiles(staging: string, target: string, manifest: readonly MigrationFile[], temporaryDirectory?: string) {
   mkdirSync(target, { recursive: true, mode: 0o700 })
   const root = realpathSync(target)
   for (const entry of manifest) {
@@ -119,7 +124,7 @@ export function publishMigrationFiles(staging: string, target: string, manifest:
     if (blocked || existsSync(file)) continue
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     if (!migrationContains(root, realpathSync(dirname(file)))) throw new Error(`migration target escapes root: ${file}`)
-    const temporary = join(dirname(file), `.sovereignty-${randomUUID()}`)
+    const temporary = join(temporaryDirectory ?? dirname(file), `.sovereignty-${randomUUID()}`)
     writeFileAtomicSync(temporary, readFileSync(join(staging, entry.path)), { mode: 0o600 })
     try {
       linkSync(temporary, file)

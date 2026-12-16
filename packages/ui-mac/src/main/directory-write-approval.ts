@@ -7,7 +7,10 @@ import { directoryAccessMetadata, type DirectoryAccessDescriptionInput, type Dir
 import { plannedWritableTarget, plannedWriteCovered, planWriteApproval } from "./process-fence-plan"
 import { fenceRealpath, LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
+import type { WriteScopeReply } from "./codepuppy-sidecar-messages"
 import type { SidecarListener } from "./server"
+
+type ScopeAnswer = Extract<WriteScopeReply["result"], { targets: unknown }>["targets"][number]
 
 export function createDirectoryWriteApproval(deps: {
   eligibility: WorkspaceDirectoryInput
@@ -27,10 +30,13 @@ export function createDirectoryWriteApproval(deps: {
   }
   // NP1 per target (design v7 NP3): a new path directly in HOME is shown and granted as itself (anchored at HOME); anything
   // else as its folder, as before. A target that cannot be approved is shown as its folder and refused at the click.
-  const judge = (target: DirectoryAccessTarget) => {
-    const scope = planWriteApproval(deps.eligibility, target)
+  // One authority (D23; code review r1 F2): a folder this generation's scope answer asks for — the frozen node itself included,
+  // never its parent — is judged as that folder; any other answer, or none, keeps the request's own target.
+  const judge = (target: DirectoryAccessTarget, answer?: ScopeAnswer) => {
+    const asked = answer?.outcome === "needs-approval" && answer.kind === "directory" ? { absolute: answer.realDirectory, directory: answer.realDirectory } : target
+    const scope = planWriteApproval(deps.eligibility, asked)
     const kind: WriteApprovalKind = scope.eligible ? scope.kind : "directory"
-    return { scope, kind, shown: describe(scope.eligible && scope.kind === "new-path" ? scope.root : target.directory) }
+    return { scope, kind, shown: describe(scope.eligible && scope.kind === "new-path" ? scope.root : asked.directory) }
   }
   const current = async (input: Omit<DirectoryAccessDescriptionInput, "targets">) => {
     const request = await deps.current(input.sessionID, input.requestID)
@@ -50,8 +56,11 @@ export function createDirectoryWriteApproval(deps: {
       if (canonicalJson(facts.metadata.targets) !== canonicalJson(input.targets)) throw new Error("conflict")
       // A description can be refreshed without accumulating snapshots for the same displayed request.
       for (const [id, snapshot] of snapshots) if (snapshot.renderer === renderer && snapshot.input.requestID === input.requestID) snapshots.delete(id)
-      const resolved = input.targets.map((target) => {
-        const { kind, shown } = judge(target)
+      // The scope cannot answer now: shown as before, and the click (which reads it again) refuses.
+      const reply = await generation.readWriteScope({ access: "write", targets: input.targets })
+      const answers = "error" in reply ? [] : reply.targets
+      const resolved = input.targets.map((target, index) => {
+        const { kind, shown } = judge(target, answers[index])
         const file = plannedWritableTarget(target.absolute, (p) => fenceRealpath(p))
         return { target: { ...target, realDirectory: shown.planned.target, realTarget: file.target, dev: shown.anchor.dev, ino: shown.anchor.ino }, anchor: shown.anchor, kind }
       })
@@ -86,7 +95,7 @@ export function createDirectoryWriteApproval(deps: {
         // Writable now (another card granted it meanwhile): nothing to compare or grant (design v7 NP3 step 2, §5 concurrency).
         const open = snapshot.input.targets.flatMap((target, index) => (scope.targets[index]?.outcome === "writable" || scope.targets[index]?.outcome === "fixed" ? [] : [index]))
         const prepared = open.map((index) => {
-          const actual = judge(snapshot.input.targets[index]!)
+          const actual = judge(snapshot.input.targets[index]!, scope.targets[index])
           if (actual.kind !== snapshot.kinds[index] || canonicalJson(actual.shown.anchor) !== canonicalJson(snapshot.anchors[index]) || actual.shown.planned.target !== snapshot.description.targets[index]!.realDirectory) throw new Error("conflict")
           return actual
         })

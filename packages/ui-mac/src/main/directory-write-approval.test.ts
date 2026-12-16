@@ -5,7 +5,9 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { createDirectoryWriteApproval } from "./directory-write-approval"
 import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
-import { processFenceRulesCover, type ProcessFenceWriteRules } from "./process-fence-profile"
+import { fenceRealpath, processFenceRulesCover, type ProcessFenceWriteRules } from "./process-fence-profile"
+import { plannedWritableTarget, planWriteApproval } from "./process-fence-plan"
+import type { DirectoryAccessTarget } from "../shared/directory-write-approval"
 import { requestFingerprint } from "../shared/permission-fingerprint"
 import { toPermissionRequest } from "../shared/engine-types"
 import sample from "../../test-fixtures/engine-samples/permission-asked.json"
@@ -33,8 +35,18 @@ async function fixture(root: string) {
   const contentsOnly = new Set<string>()
   // A rendered rule set this generation also applies (D22: a one-level row such as W21's `^<pnpm>/[^/]+$`), read as server.ts reads it.
   let rules: ProcessFenceWriteRules | undefined
+  // server.ts readWriteScope for a target that is not frozen: a granted location reads as writable; otherwise R4's own judgement
+  // names the folder and kind the card shows and grants (a new path directly in HOME as itself, a refused target as ineligible).
+  const answerFor = (target: DirectoryAccessTarget) => {
+    const answer = (outcome: "protected" | "writable" | "ineligible" | "needs-approval", realDirectory = plannedWritableTarget(target.directory, (p) => fenceRealpath(p)).target, kind: "directory" | "new-path" = "directory") => ({ absolute: target.absolute, outcome, realDirectory, kind })
+    if (scope === "protected") return answer("protected")
+    if (covered(target.absolute)) return answer("writable")
+    const judged = planWriteApproval(eligibility, target)
+    if (!judged.eligible) return answer("ineligible", judged.directory)
+    return judged.kind === "new-path" ? answer("needs-approval", judged.root, "new-path") : answer("needs-approval")
+  }
   const writes = (path: string, kind: "directory" | "file" | "reach" = "directory") => covered(path) || [...contentsOnly].some((root) => path.startsWith(`${root}/`) || (kind !== "file" && path === root)) || (!!rules && processFenceRulesCover(rules, path, kind))
-  const sidecar: SidecarListener = { fenced: true, generationWrites: writes, grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
+  const sidecar: SidecarListener = { fenced: true, generationWrites: writes, grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => (whileScoping?.(), { revision: 1, targets: input.targets.map(answerFor) }), stop: async () => {}, kill: () => {} }
   let generation: SidecarListener | null = sidecar
   // Real engine sample, projected by production translator. Only this feature's own id/action/targets are substituted.
   const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()

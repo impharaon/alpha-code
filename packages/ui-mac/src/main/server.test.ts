@@ -1750,6 +1750,61 @@ test("external write scope asks for a folder frozen only as an ancestor node, an
   }
 })
 
+// DESIGN-engine-config-fence D23, code review r1 F2: the approval card shows and signs the folder the scope answer named, from the
+// one judgement readWriteScope made — the frozen node itself, never its parent and never a new path in HOME. Real generation (its
+// readWriteScope and grantWrite with the revised profile's compile check), real tracker, real approval manager.
+test("an approval of a frozen node shows and grants that node, not its parent and not a new path in HOME (D23)", async () => {
+  const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { createDirectoryWriteApproval } = await import("./directory-write-approval")
+  const { toPermissionRequest } = await import("../shared/engine-types")
+  const { requestFingerprint } = await import("../shared/permission-fingerprint")
+  const sample = (await import("../../test-fixtures/engine-samples/permission-asked.json")).default
+  const { statSync } = await import("node:fs")
+  const base = join(import.meta.dir, "../../node_modules/.cache")
+  mkdirSync(base, { recursive: true })
+  const root = realpathSync.native(mkdtempSync(join(base, "write-approval-frozen-")))
+  const [home, state, project] = ["home", "state", "project"].map((name) => join(root, name)) as [string, string, string]
+  for (const directory of [home, state, project]) mkdirSync(directory, { recursive: true })
+  const [x, xy, conf] = [join(home, "x"), join(home, "x", "y"), join(home, "conf")]
+  // CODEPUPPY_ENV_FILE=~/x/y/cp.env (both levels not there) and a config file in a folder directly in HOME, as the planner fences them.
+  const { configFence } = fencePlanner.planProtectedLocations([{ kind: "literal", path: join(conf, "cp.env"), neverCreate: true }, { kind: "literal", path: join(xy, "cp.env") }], join(xy, "cp.env"), { realpath: realpathSync.native })
+  const protectedTargets = configFence.flatMap((rule) => (rule.kind === "dat-files" ? [] : [rule.path]))
+  const profile = (granted: ReadonlyMap<string, string> = new Map()) => renderProcessFenceProfile({ roots: { home, configHome: join(home, ".config"), dataHome: join(home, ".local/share"), cacheHome: join(home, ".cache") }, workspaces: [project, ...[...granted].flatMap(([path, kind]) => (kind === "directory" ? [path] : []))], newPaths: [...granted].flatMap(([path, kind]) => (kind === "new-path" ? [path] : [])), userWritableLocations: [], userDataPath: join(root, "data"), stateHome: join(root, "state-home"), codepuppyGlobalRoot: join(root, "global"), egressProxyPort: 4443, configFence, homebrewFence: [], credentialStores: [] })
+  const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
+  const child = Object.assign(new FakeChild(), { pid: process.pid })
+  const post = child.postMessage.bind(child)
+  child.postMessage = (message) => {
+    post(message)
+    if (message.type === "fence-revision") queueMicrotask(() => child.emit("message", { type: "fence-revision-ack", revision: (message as { revision: number }).revision }))
+  }
+  creditDanglingSweepForSpawn()
+  const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile: profile(), eligibility, protectedTargets, revise: (granted) => ({ profile: profile(granted) }) }), fork: (() => child) as never })
+  const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "workspaces.json"), eligibility, store: {}, fs: { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
+  const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()
+  const manager = createDirectoryWriteApproval({ eligibility, tracker, sidecar: () => result.listener, current: async (_session, id) => requests.get(id) })
+  const approve = async (target: { absolute: string; directory: string }) => {
+    const request = toPermissionRequest({ ...sample.frame.data, id: `per_${requests.size}`, action: "external_directory", resources: [`${target.directory}/*`], save: [`${target.directory}/*`], metadata: { directoryAccess: { access: "write", targets: [target] } } })
+    requests.set(request.id, request)
+    const input = { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: await requestFingerprint(request), targets: [target] }
+    const shown = await manager.describeDirectoryAccess(input, 7)
+    return { shown: shown.targets[0]!.realDirectory, result: await manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: request.id, decision: "once" }, 7) }
+  }
+  try {
+    await result.health.wait
+    // (a) The engine asks for ~/x/y in ~/x: the scope names ~/x/y. That folder is shown and granted; ~/x stays frozen.
+    expect(await approve({ absolute: xy, directory: x })).toEqual({ shown: xy, result: { outcome: "granted" } })
+    expect([result.listener.generationWrites(xy, "directory"), result.listener.generationWrites(x, "file"), result.listener.generationWrites(join(x, "other"), "file")]).toEqual([true, false, false])
+    expect(tracker.carriedWorkspaces()).toEqual([xy])
+    // (b) A node frozen directly in HOME is approved as a folder: main creates it, registers it and the grant survives compilation.
+    expect(await approve({ absolute: conf, directory: home })).toEqual({ shown: conf, result: { outcome: "granted" } })
+    expect([statSync(conf).isDirectory(), result.listener.generationWrites(conf, "directory"), result.listener.generationWrites(join(conf, "cp.env"), "file")]).toEqual([true, true, false])
+    expect(tracker.carriedWorkspaces()).toEqual([xy, conf])
+  } finally {
+    await result.listener.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // Profile revisions become writable only after the replacement file worker's readiness acknowledgement.
 test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equivalent names and grants no scope until the worker acknowledges", async () => {
   const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")

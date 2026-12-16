@@ -1107,6 +1107,57 @@ describeDarwin("planProcessFence", () => {
     expect(plan.profile).not.toMatch(/\(subpath "[^"]*\/\.opencode(\/proj)?"\)\s+; W1$/m)
   })
 
+  // The render spelling (§4.3) never follows a link fenced code could have put on a root's way: such a root renders as written, so
+  // its rows match nothing beyond the link. The writers counted are this plan's own rules and the other generations of this run.
+  /** A fake disk where `root` turns into a link to `~/other` once `linked` is set (the node itself, not followed, is a new object). */
+  function linkedRoot(root: string) {
+    const other = `${HOME}/other`
+    const disk = { linked: false }
+    const follow = (p: string) => (disk.linked && (p === root || p.startsWith(`${root}/`)) ? other + p.slice(root.length) : p)
+    const dirs = [`${HOME}/code-puppy`, `${HOME}/proj-a`, `${HOME}/proj-b`, `${HOME}/proj-c`]
+    const h = harness({ realpath: follow, stat: (p) => ({ dev: "fixture", ino: follow(p) }), lstat: (p) => ({ dev: "fixture", ino: disk.linked && p === root ? "link" : follow(p) }), isDirectory: (p) => dirs.includes(p) })
+    const reachesOther = (plan: { profile: string }) => processFenceRulesCover(processFenceWriteRules(plan.profile), `${other}/opencode/note`, "file")
+    return { h, disk, reachesOther }
+  }
+
+  test.each([["cacheHome", "cache"], ["stateHome", "state"]] as const)("%s inside a workspace, swapped for a link after the first plan, is not rendered through the link at the next revision", (field, name) => {
+    const root = `${HOME}/proj-a/${name}`
+    const { h, disk, reachesOther } = linkedRoot(root)
+    h.input.engineStorage = { ...h.input.engineStorage, [field]: root }
+    expect(reachesOther(planProcessFence(h.input, h.deps))).toBe(false)
+    // W1 covers proj-a: fenced code renames the root away and puts a link to ~/other in its place; then an unrelated grant revises.
+    disk.linked = true
+    const revised = planProcessFence({ ...h.input, carriedWorkspaces: [`${HOME}/proj-c`] }, h.deps)
+    expect(revised.workspaces).toContain(`${HOME}/proj-c`)
+    expect(reachesOther(revised)).toBe(false)
+    expect(revised.profile).toContain(`(subpath "${root}/opencode")`)
+    expect(h.logs.some((line) => line.includes(`${root} resolves through a link fenced code can rewrite`))).toBe(true)
+  })
+
+  test("dataHome inside a workspace cannot be swapped for a link in the first place: the tool policy directory lives under it, so the root and every ancestor are frozen as nodes", () => {
+    const root = `${HOME}/proj-a/data`
+    const h = harness()
+    h.input.engineStorage = { ...h.input.engineStorage, dataHome: root }
+    const rules = processFenceWriteRules(planProcessFence(h.input, h.deps).profile)
+    expect(processFenceRulesCover(rules, `${root}/opencode/note`, "file")).toBe(true)
+    expect(processFenceRulesCover(rules, `${root}/x`, "file")).toBe(true)
+    expect(fenceWritesAnyComponent((path, kind) => processFenceRulesCover(rules, path, kind), root)).toBe(false)
+  })
+
+  test("a root a link already reaches at the run's first plan is not rendered through it when this plan or another generation can rewrite that link; one nothing fenced can rewrite is followed", () => {
+    const inWorkspace = linkedRoot(`${HOME}/proj-a/cache`)
+    inWorkspace.disk.linked = true
+    inWorkspace.h.input.engineStorage = { ...inWorkspace.h.input.engineStorage, cacheHome: `${HOME}/proj-a/cache` }
+    expect(inWorkspace.reachesOther(planProcessFence(inWorkspace.h.input, inWorkspace.h.deps))).toBe(false)
+    // Outside every rule of this plan: only another generation of this run (its own rules) can rewrite the link's node.
+    const elsewhere = linkedRoot(`${HOME}/gone/cache`)
+    elsewhere.disk.linked = true
+    elsewhere.h.input.engineStorage = { ...elsewhere.h.input.engineStorage, cacheHome: `${HOME}/gone/cache` }
+    expect(elsewhere.reachesOther(planProcessFence({ ...elsewhere.h.input, carriedRewrites: (path) => path.startsWith(`${HOME}/gone/`) }, elsewhere.h.deps))).toBe(false)
+    // Control: no fenced writer can put that link there — it is followed (D21: the one spelling the rest of the profile uses).
+    expect(elsewhere.reachesOther(planProcessFence(elsewhere.h.input, elsewhere.h.deps))).toBe(true)
+  })
+
   test("dev 形态:addonPath 解析到 native/codepuppy-fence/build/(相对 out/main)", () => {
     const h = harness({}, new Set(["/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node"]))
     h.input.addon = { packaged: false, resourcesPath: "/unused", moduleDir: "/repo/packages/ui-mac/out/main", exists: (p) => p === "/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node" }

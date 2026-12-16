@@ -198,14 +198,20 @@ export type FenceWorkspaceTracker = {
   noteGeneration(generation: SidecarListener, workspaces: readonly string[], newPaths: readonly string[]): void
   /**
    * Whether this generation, or another generation of this run, can create, rename or replace any **ancestor** of `path` as a
-   * node — `path` itself is not asked (DESIGN-engine-config-fence D22). This generation's rules, plus the roots other
-   * generations were given (subpaths: covering an ancestor means it can be rewritten). Pure; never throws.
+   * node — `path` itself is not asked (DESIGN-engine-config-fence D22). This generation's rules, plus generationsRewrite for the
+   * others. Pure; never throws.
    */
   ancestorsRewritable(path: string, generation: SidecarListener): boolean
+  /**
+   * Whether another generation of this run than `except` can create, rename or replace `path` or any ancestor of it as a node.
+   * Each is asked through its own rules (deny blocks included); a root it was carried for that its rules do not show (an issue
+   * still in flight) counts as a subpath. Pure; never throws.
+   */
+  generationsRewrite(path: string, except?: SidecarListener): boolean
 }
 
 /** What spawnLocalServer needs from the tracker to carry this run's writable history into the next generation. */
-export type FenceRunWritable = Pick<FenceWorkspaceTracker, "carriedWorkspaces" | "carriedNewPaths" | "noteGeneration">
+export type FenceRunWritable = Pick<FenceWorkspaceTracker, "carriedWorkspaces" | "carriedNewPaths" | "noteGeneration" | "generationsRewrite">
 
 export type WorkspaceEligibility =
   | { eligible: true; server: typeof LOCAL_SIDECAR_SERVER_KEY; directory: string }
@@ -294,9 +300,19 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   }
   const carriedFromOtherGenerations = (directory: string, generation: SidecarListener) =>
     processFenceRulesCover({ allow: [...carried].filter(([, entry]) => [...entry.generations].some((other) => other !== generation)).map(([value]) => ({ kind: "subpath" as const, value })), deny: [] }, directory)
+  // Code review r1 (F3): another generation is asked through its own rules, so a deny it applied on a carried root (the
+  // protected-location parent literal, D23) counts. A root it was carried for that those rules do not show — carried before the
+  // issue, not yet acknowledged — reads as a subpath (unknown ⇒ rewritable).
+  const generationsRewrite = (path: string, except?: SidecarListener) => {
+    const others = new Set([...carried.values()].flatMap((entry) => [...entry.generations]).filter((other) => other !== except))
+    return [...others].some((other) => {
+      const unconfirmed = { allow: [...carried].filter(([root, entry]) => entry.generations.has(other) && !other.generationWrites(root)).map(([value]) => ({ kind: "subpath" as const, value })), deny: [] }
+      return fenceWritesAnyComponent((node, kind) => other.generationWrites(node, kind) || processFenceRulesCover(unconfirmed, node, kind), path)
+    })
+  }
   const ancestorsRewritable = (path: string, generation: SidecarListener) => {
     const parent = dirname(resolve(path))
-    return fenceWritesAnyComponent(generation.generationWrites, parent) || carriedFromOtherGenerations(parent, generation)
+    return fenceWritesAnyComponent(generation.generationWrites, parent) || generationsRewrite(parent, generation)
   }
   const carriedOf = (kind: WriteApprovalKind) => [...carried].flatMap(([path, entry]) => (entry.kind === kind ? [path] : []))
   let current: string[]
@@ -497,6 +513,7 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
       return result.outcome === "failed" ? { grant: "failed", reason: "grant-failed" } : { grant: "granted" }
     },
     ancestorsRewritable,
+    generationsRewrite,
     carriedWorkspaces: () => carriedOf("directory"),
     carriedNewPaths: () => carriedOf("new-path"),
     noteGeneration(generation, workspaces, newPaths) {

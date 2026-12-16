@@ -497,6 +497,8 @@ type ProductionFenceInput = {
   engineConfigDirectory: string
   /** CF-4 (实现期修订 2 A):the env file main reads at start (codepuppy-secrets.ts userEnvFile — the one authority); unset = absent. */
   envFile?: string
+  /** Code review r1 (F1): whether another generation of this run can rewrite a path as a node (the tracker's generationsRewrite). */
+  carriedRewrites?: (path: string) => boolean
 }
 
 // SPEC-engine-config-fence BR-05 / DESIGN §4.3:资格判定(checkWorkspaceDirectory)要的受保护配置目录。用最近一次计划渲染进 profile 的那一份;
@@ -566,6 +568,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       engineStorage: input.engineStorage,
       standaloneConfigDirectory: input.standaloneConfigDirectory,
       ...(input.envFile ? { envFile: input.envFile } : {}),
+      ...(input.carriedRewrites ? { carriedRewrites: input.carriedRewrites } : {}),
       // DESIGN-stored-credentials-fence §4.5:C1 的存放点与 T1 / P / T2 的表同一份清单
       homebrewFence, credentialStores: mainCredentialLayout(input.userDataPath).fence,
     },
@@ -948,7 +951,7 @@ export async function spawnLocalServer(
 
   let fence: PlannedFence | undefined
   try {
-    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
+    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], carriedRewrites: (path) => options.fenceRun?.generationsRewrite(path) ?? false, engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
   } catch (error) {
     getLogger()?.error("process fence plan FAILED — refusing to fork the sidecar (fail closed; an unfenced engine must not start)", error)
     throw new Error(`process fence plan failed — sidecar fork refused: ${serializeError(error).message}`)

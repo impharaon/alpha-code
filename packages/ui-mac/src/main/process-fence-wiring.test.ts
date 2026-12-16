@@ -840,11 +840,40 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       mkdirSync(join(home, "rebound-target"))
       symlinkSync(join(home, "rebound-target"), rebound)
       const noted: string[][] = []
-      const gen = await spawnProfile(4324, { carriedWorkspaces: () => [opened, rebound], carriedNewPaths: () => [], noteGeneration: (_listener, workspaces) => { noted.push([...workspaces]) } })
+      const gen = await spawnProfile(4324, { carriedWorkspaces: () => [opened, rebound], carriedNewPaths: () => [], generationsRewrite: () => false, noteGeneration: (_listener, workspaces) => { noted.push([...workspaces]) } })
       expect(gen.profile).toContain(`(subpath "${opened}")`)
       expect(gen.profile).not.toContain("rebound")
       expect(gen.planned).toContain("workspaces=3 (candidates=4, excluded=1, dropped=0)")
       expect(noted).toEqual([[join(home, "code-puppy"), proj, opened]])
+    })
+  })
+
+  // Code review r1 (F1, K2): the production planner asks this run's other generations (the tracker's generationsRewrite, wired
+  // through spawnLocalServer) about a link an engine root resolves through. Rewritable ⇒ the root is rendered as written and the
+  // link target is in no row; nothing can rewrite it ⇒ the link is followed (D21). The cache root is the one that moves here.
+  // The harness sits under the system temp root (W11/W12), where this plan's own rules already rewrite every node; the link is
+  // placed in the protected engine config folder, which this plan freezes with all its ancestors, so the only writer counted
+  // is the other generation the stub answers for.
+  test("an engine root reached through a link another generation can rewrite is not rendered through it; the same link nothing rewrites is followed", async () => {
+    if (!darwin) return
+    await withFenceHarness(async ({ home, spawnProfile }) => {
+      const other = join(home, "other"), gone = join(home, "xdg-opencode"), link = join(gone, "cache")
+      mkdirSync(other)
+      symlinkSync(other, link)
+      const saved = process.env.XDG_CACHE_HOME
+      process.env.XDG_CACHE_HOME = link
+      try {
+        const run = (rewrites: boolean) => ({ carriedWorkspaces: () => [], carriedNewPaths: () => [], noteGeneration: () => {}, generationsRewrite: (path: string) => rewrites && path.startsWith(`${gone}/`) })
+        const cacheRow = (root: string) => `(subpath "${root}/codepuppy/dev/opencode")`
+        expect((await spawnProfile(4327, run(false))).profile).toContain(cacheRow(other))
+        const guarded = await spawnProfile(4328, run(true))
+        expect(guarded.profile).not.toContain(cacheRow(other))
+        expect(guarded.profile).toContain(cacheRow(link))
+        expect(logLines.some((line) => line.includes(`resolves through a link fenced code can rewrite (${link})`))).toBe(true)
+      } finally {
+        if (saved === undefined) delete process.env.XDG_CACHE_HOME
+        else process.env.XDG_CACHE_HOME = saved
+      }
     })
   })
 

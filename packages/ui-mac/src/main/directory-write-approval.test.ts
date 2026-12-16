@@ -220,6 +220,9 @@ const onPrepare = (f: Awaited<ReturnType<typeof fixture>>, run: () => void) => {
   let reads = 0
   f.onCurrent(() => { if (++reads === 2) run() })
 }
+/** Another generation of this run, answering through the rules its applied profile carries (server.ts generationWrites). */
+const earlier = (rules: ProcessFenceWriteRules) =>
+  ({ fenced: true, generationWrites: (path: string, kind: "directory" | "file" | "reach" = "directory") => processFenceRulesCover(rules, path, kind) }) as unknown as SidecarListener
 
 test("D22 ①: a folder right under a one-level writable row (W21's `^<pnpm>/[^/]+$`) is created, registered and signed", async () => disk(async (f) => {
   const pnpm = join(f.outside, "pnpm"), project = join(pnpm, "proj")
@@ -282,7 +285,7 @@ test("D22 ④: a folder whose parent this generation can rewrite ⇒ grant-faile
 test("D22 ⑥: a root another generation of this run had covers the folder's parent, this generation's rules do not ⇒ not created, grant-failed", async () => disk(async (f) => {
   const root = join(f.root, "earlier"), middle = join(root, "x"), location = join(middle, "new")
   mkdirSync(middle, { recursive: true })
-  f.tracker.noteGeneration({ fenced: true } as unknown as SidecarListener, [root], [])
+  f.tracker.noteGeneration(earlier({ allow: [{ kind: "subpath", value: root }], deny: [] }), [root], [])
   expect(f.writes(middle, "file")).toBe(false)
   const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
   // A survivor of that generation swaps the parent for a link while the card waits.
@@ -294,4 +297,24 @@ test("D22 ⑥: a root another generation of this run had covers the folder's par
   expect(existsSync(join(f.outside, "new"))).toBe(false)
   expect(f.issued).toEqual([])
   expect(result).toEqual({ outcome: "failed", reason: "grant-failed" })
+}))
+
+// Code review r1 (F3): another generation is asked through its own rules, its deny blocks included. A workspace it carried whose
+// node its profile froze (the protected-location parent literal, D23: a protected file lies under `<W>/conf`) could not be
+// rewritten by it, so a folder inside that workspace is created. A carried root its rules do not show (an issue still in flight)
+// keeps reading as a subpath: its parent stays rewritable and nothing is created.
+test("D22 ⑦: a workspace another generation carried with its own node frozen does not stop a folder inside it; one in flight still does", async () => disk(async (f) => {
+  const work = join(f.root, "work"), location = join(work, "conf"), flight = join(f.root, "flight"), inFlight = join(flight, "conf")
+  for (const path of [work, flight]) mkdirSync(path)
+  const rules: ProcessFenceWriteRules = { allow: [{ kind: "subpath", value: work }], deny: [{ kind: "literal", value: work }, { kind: "literal", value: location }, { kind: "literal", value: join(location, "cp.env") }] }
+  f.tracker.noteGeneration(earlier(rules), [work], [])
+  f.tracker.noteGeneration(earlier({ allow: [], deny: [] }), [flight], [])
+  f.rules(rules)
+  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
+  expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "earlier-frozen", decision: "once" }, 7)).toEqual({ outcome: "granted" })
+  expect(statSync(location).isDirectory()).toBe(true)
+  const pending = await f.describe(inFlight), card = await f.manager.describeDirectoryAccess(pending, 7)
+  expect(await f.manager.approveDirectoryWrite({ ...pending, snapshotID: card.snapshotID, decisionID: "earlier-in-flight", decision: "once" }, 7)).toEqual({ outcome: "failed", reason: "grant-failed" })
+  expect(existsSync(inFlight)).toBe(false)
+  expect(f.issued).toEqual([])
 }))

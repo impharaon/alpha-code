@@ -283,11 +283,18 @@ export type UserOpenedRegistry = {
   register(input: { server: string; directory: string; exact?: true }): WorkspaceEligibility
   has(server: string, directory: string): boolean
 }
-// FenceWorkspaceTracker 新增一个方法(D22,R4 审查吸收);directory-write-approval.ts:14 的 Pick 加上它。
+// FenceWorkspaceTracker 新增两个方法(D22,R4 审查吸收;generationsRewrite 为代码审查 r1 F3 吸收);directory-write-approval.ts:14 的 Pick 加上 ancestorsRewritable。
+/** 本运行里 except 以外的别的代,能否新建 / 改名 / 替换 path 或它的任一上级。每一代按它**自己的规则**问:
+ *  fenceWritesAnyComponent(other.generationWrites, path),它的 deny 块照算 —— 别的代冻结了的上级,它改不了。
+ *  它被登记过、它的规则里还看不到的根(签发还在路上)按 subpath 算(偏「能改写」)。纯判定,不抛。
+ *  ancestorsRewritable 与 D21 渲染(§4.3,计划器的 carriedRewrites)共用这一问。 */
+generationsRewrite(path: string, except?: SidecarListener): boolean
 /** 本代或本运行里别的代,能否新建 / 改名 / 替换 path 的任一**上级**(path 本身不问,D22)。
  *  = fenceWritesAnyComponent(generation.generationWrites, dirname(resolve(path)))
- *    || carriedFromOtherGenerations(dirname(resolve(path)), generation)(`:284-285`,别的代放行过的根是 subpath,盖住上级 ⇔ 能改写上级)。
- *  settle 与 new-path 已对 path 本身问过 carried(`:413`、`:478`),对它们行为不变;新增的只是批准后建文件夹之前那一问。纯判定,不抛。 */
+ *    || generationsRewrite(dirname(resolve(path)), generation)。
+ *  (代码审查 r1 F3:原写「别的代放行过的根是 subpath,盖住上级 ⇔ 能改写上级」不成立 —— 换代后上一代的工作区 <W> 都被登记,
+ *  而上一代自己的 CF 上级块冻结了 <W> 本身;按 subpath 算会把 <W>/conf 的批准一律答 grant-failed。)
+ *  settle 与 new-path 已对 path 本身问过 carried(`:413`、`:478`),对它们行为不变;新增的只是批准后建文件夹之前那一问。 */
 ancestorsRewritable(path: string, generation: SidecarListener): boolean
 
 // packages/ui-mac/src/main/process-fence-plan.ts ProcessFencePlan(`:318-333`)新增字段(D23,R4 审查吸收)
@@ -320,7 +327,7 @@ if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file"
   | 消费者 | 问的是 | kind / 规则 | 偏向 |
   | --- | --- | --- | --- |
   | `server.ts:1137` generationWrites | 本代已经写得到这个文件夹里面吗(是 ⇒ 不签发) | "directory"(默认);规则读不出 ⇒ true(本代不签发,既有) | 无 |
-  | `process-fence-workspaces.ts:414` settle、`:477` new-path | 要不要签发 | 下面的签发规则;D22 起分量检查只问**上级**(`dirname(...)`),经 tracker 的 `ancestorsRewritable`(本代规则 + 本运行里别的代放行过的根) | 无 |
+  | `process-fence-workspaces.ts:414` settle、`:477` new-path | 要不要签发 | 下面的签发规则;D22 起分量检查只问**上级**(`dirname(...)`),经 tracker 的 `ancestorsRewritable`(本代规则 + 本运行里别的代各按自己的规则,代码审查 r1 F3) | 无 |
   | `directory-write-approval.ts:98` | 批准的位置本代是否已经可写(是 ⇒ 不建、不签) | `plannedWriteCovered(generation.generationWrites, item.shown.planned, "directory")` | 无 |
   | `directory-write-approval.ts:107` mkdir 之前(D22 新增) | 本代或别的代能否改写要建的位置的任一上级(能 ⇒ 不建) | `deps.tracker.ancestorsRewritable(location, generation)` ⇒ `refused(undefined)`(答 grant-failed) | 无 |
   | `directory-write-approval.ts:108` 登记(D22) | 刚建 / 已在的位置是不是它自己 | `register({ server, directory: location, exact: true })`;不是 ⇒ not-a-directory ⇒ grant-failed | 无 |
@@ -330,6 +337,7 @@ if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file"
   | `server.ts:1270` bundleWrites → `processFenceRulesReachBundle` | 围栏能不能动到 App 包 | `process-fence-profile.ts:662` "reach";`:671` literal ⇒ "file",其余 ⇒ "reach";D21:入参先 `fenceRealpath(bundle, (x) => x)` | 偏「能写」 |
   | `process-fence-plan.ts:125`、`:127` cargo 缓存 | 缓存规则是否碰到保留位置 | "reach"(今天的 subpath 规则下与默认同值) | 偏「能写」 |
   | `process-fence-workspaces.ts:284` carriedFromOtherGenerations | 别的代放行过的根是否盖住 | 只有 subpath 放行、没有 deny,三种 kind 同值;不改 | — |
+  | `process-fence-workspaces.ts` generationsRewrite(代码审查 r1 F3) | 别的代能否改写这个节点或它的上级 | 每一代自己的 `generationWrites`,"file" 逐级(fenceWritesAnyComponent);规则里还看不到的登记根按 subpath | 偏「能写」 |
   | `homebrew-installation.ts:28`、`:32` | 具体节点 | "file"(不变);D21:`homebrewNode`(`:48-52`)的 realPath 改由 fenceRealpath 给,同一个值既渲染进 homebrewFence(`:40-46`)也在这里比较 | — |
   | `server.ts:1303`、`:1315` 文档生成 | 主进程代引擎写 | 改用 engineWrites(D19,下文) | 无;规则读不出 ⇒ false |
 
@@ -382,7 +390,7 @@ export type PlanProcessFenceInput = { /* 既有字段 */ engineConfigDirectory: 
 
 - CF 位置清单由一个纯函数给出(住在 `process-fence-profile.ts`,输入:userData、appStateRoot、codepuppyGlobalRoot、两个引擎配置目录、home、dataHome;名字取 `USER_DATA_LAYOUT` 与 store 常量;`opencode.updater` 的存储名只有一个权威常量 `UPDATER_STORE`,store 与本清单都取它),`CODEPUPPY_ENV_FILE` 取计划时主进程环境里的值(与启动时 `loadCodePuppySecrets` 读的、下一次启动会读的是同一个来源),相对路径按主进程当前目录解析(与 `readFileSync` 一致);这一项**从不让计划失败**:上级目录不在盘上时取最深一级已存在祖先的真实路径再接上余下部分,解析出错就按设置的路径写;真实路径落在 `/dev` 下的那条规则不出(拒写 `/dev/null` 会让整棵围栏树的 `>/dev/null` 与忽略的 stdio 失败),env 文件是指到 `/dev` 下的软链时链节点自己的 literal 与它的路径节点照留(P-08)。计划器把每个位置写成「真实上级目录 + 名字」;位置已存在且解析到别处(软链)时,再加真实目标(同一种规则)—— 与 C1 的 F2 同一条规则(P-08 软链一项)。真实路径用既有 `deps.realpath`;求不出 ⇒ 拒绝 fork(既有计划失败路径)。
 - 「父目录预建」循环(`887748b52c`:`process-fence-plan.ts:93-101`)增加:CF 里的每个目录位置(CF-1 的两个根、CF-2、CF-6、CF-8 两个、CF-11)。**谁都不新建、不预建 `~/.opencode` 或其下任何东西**(ADR-019;计划目录在引擎数据目录下,这一循环本来就预建数据目录,`plan` 由写文件工具懒建,D13)。这一步同时让 CF ancestors 冻结的每个节点都已存在,引擎与子进程只会对它们得到 EEXIST(P-05、P-08)。预建失败 ⇒ 抛 ⇒ 拒绝 fork(既有)。
-- 渲染写法(D21,R4 设计审查吸收:Codex M2、agy M2)。W3、W3(`XDG_STATE_HOME`)、W4、W5、W8 五行的路径来自 `userDataPath`、`stateHome` 与 `roots.{home,dataHome,cacheHome}`(`process-fence-profile.ts:396-430`),今天原样渲染;这些输入写成 D(或经软链)时这几行放行全不生效,引擎写不进自己的库、日志、缓存。计划器在预建(`process-fence-plan.ts:543-549`)之后取渲染用的一份 —— `renderRoots = { ...roots, home: deps.realpath(roots.home), dataHome: deps.realpath(roots.dataHome), cacheHome: deps.realpath(roots.cacheHome) }`、`renderUserData = deps.realpath(input.userDataPath)`、`renderState = deps.realpath(stateHome)` —— 只把这三样交给 `:598-601` 的 `trimUntilCompiles`;`plan.roots`(`:612`)照旧是原值,按原值找目录的下游不变。`deps.realpath` 抛 ⇒ 计划失败 ⇒ 拒绝 fork(既有路径)。推:预建之后五个路径都已存在;HOME 是软链时 W8 的 `^<home>/\.zsh_history` 随之按真实路径渲染;`<dataHome>/opencode` 这类子目录自己是软链时不解析(残留)。
+- 渲染写法(D21,R4 设计审查吸收:Codex M2、agy M2)。W3、W3(`XDG_STATE_HOME`)、W4、W5、W8 五行的路径来自 `userDataPath`、`stateHome` 与 `roots.{home,dataHome,cacheHome}`(`process-fence-profile.ts:396-430`),今天原样渲染;这些输入写成 D(或经软链)时这几行放行全不生效,引擎写不进自己的库、日志、缓存。计划器在预建(`process-fence-plan.ts:543-549`)之后取渲染用的一份 —— `renderRoots = { ...roots, home: deps.realpath(roots.home), dataHome: deps.realpath(roots.dataHome), cacheHome: deps.realpath(roots.cacheHome) }`、`renderUserData = deps.realpath(input.userDataPath)`、`renderState = deps.realpath(stateHome)` —— 只把这三样交给 `:598-601` 的 `trimUntilCompiles`;`plan.roots`(`:612`)照旧是原值,按原值找目录的下游不变。`deps.realpath` 抛 ⇒ 计划失败 ⇒ 拒绝 fork(既有路径)。推:预建之后五个路径都已存在;HOME 是软链时 W8 的 `^<home>/\.zsh_history` 随之按真实路径渲染;`<dataHome>/opencode` 这类子目录自己是软链时不解析(残留)。代码审查 r1(F1)修订:渲染写法不跟随围栏代码能改写的软链。预建之后对 home、dataHome、cacheHome、userDataPath、stateHome 五个根,沿根本身与每一级上级找软链节点(lstat 与 stat 的 ino 不同;节点写成「上级的渲染写法 + 自己的名字」);任一节点能被新建 / 改名 / 替换 —— 本计划的规则(`fenceWritesAnyComponent`)或本运行里别的代(tracker 的 `generationsRewrite`,经 `server.ts` 的 `carriedRewrites` 交给计划器)—— 该根按原写法渲染、不经软链,写一条 WARNING 日志,重算一次 profile;引擎这时写不进软链后面的位置,直到软链撤掉(偏不可写,不扩大放行,不拒绝整个计划)。没有软链、或软链谁都改不了 ⇒ 照旧(D21 ①–⑥、默认根不变)。
 - 资格判定(R1 第 1 项):CF 的目录位置并入 `checkWorkspaceDirectory`(`887748b52c`:`process-fence-profile.ts:413-487`)的受保护关系,只拦「同一对象或在其内」:
 
 ```ts
@@ -639,6 +647,8 @@ const directory = path.join(global.data, "plan") // = <XDG_DATA_HOME>/opencode/p
 | 实现期修订 4 设计审查 · `3e15e2208d` · D21–D24 | agy gemini-4-carbon high | agy Blocker:打开文件夹与选择器按打开判法登记、跟随软链(`ipc.ts:163`);节点若是围栏能改写的软链,签发落到围栏选的文件夹。提议在 identity / register 里拒绝跟随这样的分量 → **不进本设计,交 owner** | §6 R12 登记;§4.2 E10 末句写明 `exact` 只管批准路径。读:`ipc.ts:160-164`、`:262-268`,`process-fence-workspaces.ts:252-261`、`:363-376`、`:445-456`。改动之前就如此;D22 没有放宽它(canonical 在外面时,改动之前的分量检查同样答不可改写) | 理由两条:① 同类还有会话工作目录(来自被围栏的引擎库),这个机制关不住;② 任何拒绝都让用户打开文件夹时多碰一次失败或卡片,是新的限制,只有 owner 能定。提议见留档;利用实验未跑(推) |
 | 实现期修订 4 设计审查 · `3e15e2208d` · D21–D24 | agy gemini-4-carbon high | agy Minor 2:`exact: true` 用严格字符串相等,describe 与 mkdir 之间有人建出大小写或 NFD 不同的同名目录时,误判 not-a-directory → **不改** | — | 结果是如实的 grant-failed、不签发,只影响可用性;不加机制 |
 | 实现期修订 4 设计审查 · `3e15e2208d` · D21–D24 | agy gemini-4-carbon high | agy ARCH-NOTE:签发规则里「令牌按路径签……令牌是路径串」与 `fence.revise` 重编译 `(subpath "<P>")` 不符 → **采纳** | §4.2 签发规则两句改写(`server.ts:1168-1177`) | — |
+| 实现期代码审查 r1 · 实现期修订 4 代码 `88f6f453b6`..`ef76d9cc08` | Codex gpt-6.3-astra xhigh(只读,非作者;BLOCK);agy gemini-4-carbon high(只读,非作者;FIX-THEN-MERGE) | Codex Blocker:D21 的渲染写法跟随围栏代码种下的软链 —— 根(`XDG_CACHE_HOME` 等)在 W1 工作区里时,围栏代码能把它换成指向别处的软链,下一次 revise(或下一次启动)按软链目标渲染 W3–W5,放行跟着挪到围栏选的位置;改动之前按原写法渲染,与目标不匹配,失败是关着的 → **采纳** | §4.3「渲染写法」修订段:根的链上任一软链节点能被本计划规则或本运行里别的代(`generationsRewrite`)改写 ⇒ 该根按原写法渲染 + WARNING 日志。已知坏:K1 同一运行内先计划、再把根换成软链、再 revise ⇒ 软链目标不可写(cacheHome、stateHome;dataHome 不复现:CF-11 的工具策略目录在 `<dataHome>/opencode` 下,CF 上级块冻结 dataHome 及每一级上级,围栏代码换不了它);K2 第一次计划时软链已在,所在节点只有别的代能改写 ⇒ 不跟随,谁都改不了 ⇒ 跟随(`process-fence-wiring.test.ts` 走 spawnLocalServer 的真实接线)。D21 ①–⑥ 与默认根照旧绿 | 残留:本运行登记表以外的脱离进程(旧运行留下、仍在跑的)种下的软链不计入,与 R6 同类 |
+| 实现期代码审查 r1 · 实现期修订 4 代码 | agy gemini-4-carbon high(只读,非作者) | agy Major:`ancestorsRewritable` 把别的代登记过的根按 `{allow: subpath, deny: []}` 算,丢了那一代自己的 deny 块;换代后 <W>/conf(下面有 CF 位置)的批准一律 grant-failed → **采纳** | §4.2 tracker 新方法 `generationsRewrite`:每一代按自己的 `generationWrites` 问,规则里还看不到的登记根(签发在路上)才按 subpath;`ancestorsRewritable` 改用它;D22 ⑥(别的代真放行盖住上级 ⇒ 不建)照旧 | — |
 
 **留档**
 

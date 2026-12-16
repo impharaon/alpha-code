@@ -1,37 +1,37 @@
 {
   "schema": "codepuppy.first-party-plugins-lock.v1",
-  "releaseVersion": "2026.12.14.3",
-  "gitCommit": "9ceb1e67135e1f31184311ba618cde55c3bb6ee4",
-  "releaseManifestSha256": "196a31d07137a2dd29c601eea5e614f1f5c2068180f59b60de20dc11c7a7d7e3",
-  "preinstallSeedSha256": "d457e2edfc369c612b8a549c5c9c364260a9606d37e8812bb56f5f2aff852612",
+  "releaseVersion": "2026.12.15.1",
+  "gitCommit": "64692f9882b7021a790c60d58fa043ae48e15a28",
+  "releaseManifestSha256": "3a4c3d4f9a582c9a8d940a275b9f9cc3ee59e0c509f1fa2788d7f092e340dfb1",
+  "preinstallSeedSha256": "5bbafa2af31d5c6aa525b39356bbcf36c5cc9b301ba8daf692c882d1044b2681",
   "packages": [
     {
       "id": "package:computer-use",
-      "version": "1.0.0",
-      "zipRelPath": "packages/package.computer-use-765850082ea0c5be369f5467308733df6f39b8d51ba36944113aca0f3002d900.zip",
-      "zipSha256": "sha256:765850082ea0c5be369f5467308733df6f39b8d51ba36944113aca0f3002d900",
-      "zipBytes": 37890
+      "version": "1.0.1",
+      "zipRelPath": "packages/package.computer-use-5e1ab387c9189ecaf49a6df6c0693c56ce334e1f734b2a9b6c44470c9a9519b2.zip",
+      "zipSha256": "sha256:5e1ab387c9189ecaf49a6df6c0693c56ce334e1f734b2a9b6c44470c9a9519b2",
+      "zipBytes": 44150
     },
     {
       "id": "package:core-skills",
-      "version": "1.3.4",
-      "zipRelPath": "packages/package.core-skills-877c9d395aa407c10cf5af8ab0a0b30ad964516f31345e7d50b2e5c2ac129527.zip",
-      "zipSha256": "sha256:877c9d395aa407c10cf5af8ab0a0b30ad964516f31345e7d50b2e5c2ac129527",
-      "zipBytes": 221738
+      "version": "1.3.5",
+      "zipRelPath": "packages/package.core-skills-2f93f8f44893eeaa3561c134f2c7b6f157c9ac0e02eb2dd7d6528827577ffe1f.zip",
+      "zipSha256": "sha256:2f93f8f44893eeaa3561c134f2c7b6f157c9ac0e02eb2dd7d6528827577ffe1f",
+      "zipBytes": 221600
     },
     {
       "id": "package:dev-kit",
-      "version": "1.0.1",
-      "zipRelPath": "packages/package.dev-kit-9b759d547146dd8674930603d622241969f9690a08ad7ac4d2985eda3d05a36c.zip",
-      "zipSha256": "sha256:9b759d547146dd8674930603d622241969f9690a08ad7ac4d2985eda3d05a36c",
-      "zipBytes": 4318
+      "version": "1.0.2",
+      "zipRelPath": "packages/package.dev-kit-d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447.zip",
+      "zipSha256": "sha256:d7fc23731ae5b15f137a8b6edafb2962a3eb51b925c6dc094e3af39f560c6447",
+      "zipBytes": 4281
     },
     {
       "id": "package:office",
-      "version": "1.0.0",
-      "zipRelPath": "packages/package.office-a4ef9ee6061d45f5881603b162939285e722c06ffe154135ebc26536f37209d7.zip",
-      "zipSha256": "sha256:a4ef9ee6061d45f5881603b162939285e722c06ffe154135ebc26536f37209d7",
-      "zipBytes": 226207
+      "version": "1.0.1",
+      "zipRelPath": "packages/package.office-831cfa7c08fb04c69f952c4281405da532d2c83df6e97e423e9c1e56466bcd68.zip",
+      "zipSha256": "sha256:831cfa7c08fb04c69f952c4281405da532d2c83df6e97e423e9c1e56466bcd68",
+      "zipBytes": 226493
     },
     {
       "id": "package:video",

@@ -300,14 +300,35 @@ export type CuaPermissionItem = "accessibility" | "screen-recording"
 /** 每一句都说清:缺什么、不要原样重试、请用户打开后再继续(ADR-005 §5 三要素)。 */
 export const COMPUTER_USE_PERMISSION_NOTES: Readonly<Record<CuaPermissionItem | "unknown", string>> = {
   accessibility:
-    "桌面操控还没有 macOS「辅助功能」权限,读不了也操作不了窗口。系统设置的「隐私与安全性 › 辅助功能」已经打开:请用户在列表里打开 Code Puppy 的开关,打开后告诉你「继续」,再调用 codepuppy-computer-use_check_permissions 确认。不要原样重试这次调用。",
+    "桌面操控还没有 macOS「辅助功能」权限,读不了也操作不了窗口。系统设置的「隐私与安全性 › 辅助功能」已经打开:请用户在列表里打开 Code Puppy 的开关,打开后告诉你「继续」,再在 execute 里调用 tools[\"codepuppy-computer-use\"].check_permissions({}) 确认。不要原样重试这次调用。",
   "screen-recording":
-    "桌面操控还没有 macOS「录屏与系统录音」权限,拿不到窗口画面。系统设置的「隐私与安全性 › 录屏与系统录音」已经打开:请用户在列表里打开 Code Puppy 的开关,打开后告诉你「继续」,再调用 codepuppy-computer-use_check_permissions 确认。不要原样重试这次调用。",
+    "桌面操控还没有 macOS「录屏与系统录音」权限,拿不到窗口画面。系统设置的「隐私与安全性 › 录屏与系统录音」已经打开:请用户在列表里打开 Code Puppy 的开关,打开后告诉你「继续」,再在 execute 里调用 tools[\"codepuppy-computer-use\"].check_permissions({}) 确认。不要原样重试这次调用。",
   unknown:
-    "桌面操控缺少一项系统权限。请先调用 codepuppy-computer-use_check_permissions 查看缺哪一项,再请用户在系统设置里打开 Code Puppy 的对应开关后继续。不要原样重试这次调用。",
+    "桌面操控缺少一项系统权限。请先在 execute 里调用 tools[\"codepuppy-computer-use\"].check_permissions({}) 查看缺哪一项,再请用户在系统设置里打开 Code Puppy 的对应开关后继续。不要原样重试这次调用。",
 }
 /** §5 第 3 条:执行中途断开时不重放写动作。 */
 export const COMPUTER_USE_INTERRUPTED_NOTE =
-  "桌面操控服务在这次调用执行中途断开了,这次操作可能已经部分生效,所以没有自动重试。请先调用 codepuppy-computer-use_get_window_state 核对界面现在的状态,再决定下一步。"
+  "桌面操控服务在这次调用执行中途断开了,这次操作可能已经部分生效,所以没有自动重试。请先在 execute 里调用 tools[\"codepuppy-computer-use\"].get_window_state 核对界面现在的状态,再决定下一步。"
 /** 包被关掉时的调用(定制中心里关闭了「桌面操控」)。 */
 export const COMPUTER_USE_DISABLED_NOTE = "「桌面操控」已在定制中心关闭,这个工具现在不可用。请用户在定制中心重新开启后再试。"
+/**
+ * 桥接服务连不上 main 的宿主(没拿到端点与令牌,或这次连接失败)时交回模型的话(#2018):停下来请用户去定制中心看「桌面操控」,
+ * 不许用 shell 翻应用包或系统进程去绕。
+ */
+export const COMPUTER_USE_UNREACHABLE_NOTE =
+  "桌面操控没有连上 Code Puppy 本机服务,这次调用没有拿到结果。请停下来告诉用户:到定制中心查看「桌面操控」是否已开启、状态是否正常,处理好后再继续。不要用 shell 查看 .app 应用包、系统进程或驱动文件来排查或绕过,也不要原样重试这次调用。"
+
+/**
+ * ADR-005 第 1 层(#2018):桥接服务握手交出的 `instructions`,引擎渲进 `<mcp_instructions>`(core mcp/instructions.ts,并在前面
+ * 写明经 `execute` 用 `tools["codepuppy-computer-use"]`)。核心入口的签名与 element_token 规则写在这里,模型不必先 search 探路。
+ */
+export const COMPUTER_USE_SERVER_INSTRUCTIONS = [
+  "Operate app and browser windows in the background:",
+  '- tools["codepuppy-computer-use"].list_windows({ app? }): each window\'s pid and window_id. Start here.',
+  '- tools["codepuppy-computer-use"].launch_app({ name | bundle_id }): open an app.',
+  '- tools["codepuppy-computer-use"].get_window_state({ pid, window_id }): elements, each with element_token.',
+  '- tools["codepuppy-computer-use"].run_steps({ steps: [{ tool: "click", args: { pid, element_token } }], observe?: {} }): act in order (tool: click, set_value, type_text, press_key, hotkey, scroll).',
+  '- tools["codepuppy-computer-use"].verify_state({ pid, window_id, expect: [{ element: { selector: { role?, label_contains? } } }] }): confirm the result.',
+  '- tools["codepuppy-computer-use"].check_permissions({}): missing system permissions.',
+  "element_token comes only from the latest get_window_state; re-read after the window changes. Load the computer-use skill. Never inspect app bundles or processes with the shell; if computer use is not connected, stop and tell the user.",
+].join("\n")

@@ -73,7 +73,7 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/cards/tool-cards.tsx	
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-view.tsx	intrinsic-control	20
+packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-view.tsx	intrinsic-control	18
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	intrinsic-control	4

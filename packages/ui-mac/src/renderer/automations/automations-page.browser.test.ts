@@ -62,6 +62,7 @@ test("#shell-automations 任务详情:页头动作同一行靠右;三个关键�
       return {
         header: box(header),
         title: box(header.querySelector("h2")),
+        sub: [...header.querySelectorAll(".sub > span")].map((el) => box(el)),
         actions: [...header.querySelectorAll(".acts > *")].map((el) => ({ text: (el.textContent ?? "").trim(), box: box(el) })),
         kv: [...root.querySelectorAll(".ui-kv > div")].map((cell) => ({ label: cell.querySelector("dt")!.textContent, box: box(cell) })),
         heads: [...root.querySelectorAll("thead th")].map((th) => (th.textContent ?? "").trim()),
@@ -75,6 +76,9 @@ test("#shell-automations 任务详情:页头动作同一行靠右;三个关键�
       expect(Math.abs(middle(action.box) - middle(layout.actions[1]!.box)), "页头动作不在同一行").toBeLessThanOrEqual(2)
     }
     expect(layout.header.right - layout.actions.at(-1)!.box.right, "「更多」没靠右").toBeLessThanOrEqual(1)
+    // #2018 B3:定制中心详情头改成两行,自动化详情的计划 / 执行位置 / 项目仍是标题下一行横排。
+    expect(layout.sub.length).toBe(3)
+    expect(new Set(layout.sub.map((item) => Math.round(item.top))).size, "自动化页头的状态条被拆成了多行").toBe(1)
     // 三个关键数字横排一行(没有数据的「本月花费」不占格)。
     expect(layout.kv.map((cell) => cell.label)).toEqual(["下次运行", "近 3 次成功", "平均用时"])
     expect(new Set(layout.kv.map((cell) => Math.round(cell.box.top))).size, "关键数字没排在一行").toBe(1)

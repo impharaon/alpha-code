@@ -8,14 +8,14 @@
 //   · error     — a `Tool.Error`'s `metadata` (a denied call's error, or `execute.after` replacing `error`), merged
 //                 with the last progress snapshot by the session publisher.
 // The snapshot is written once per call from the facts at decision time and never overwritten (ADR-041 §4).
-import fs from "node:fs/promises"
+import { statSync } from "node:fs"
 import { codepuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { UNATTENDED_DENIAL_KEY, type UnattendedDenial } from "../../../schema/src/codepuppy-unattended"
 import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/codepuppy-net-failure"
 import type { ToolFacts } from "./identity"
-import { NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
 import { ShellResult } from "../../../core/src/shell/result"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../../../ui-mac/src/shared/office-advisories"
 
@@ -183,12 +183,31 @@ export function refusedWritePaths(output: string): readonly string[] {
  */
 export async function refusedWriteTargets(output: string): Promise<readonly string[]> {
   const written = new Set(output.split(/\r?\n/).filter((line) => !SHELL_OWN_LINE.test(line)).flatMap((line) => refusedWritePaths(line)))
-  const run = async (path: string) => {
-    if (written.has(path)) return false
-    const stat = await fs.stat(path).catch(() => undefined)
-    return stat?.isFile() === true && (stat.mode & 0o6000) !== 0 && (stat.mode & 0o111) !== 0
+  return refusedWritePaths(output).filter((path) => written.has(path) || !setIdProgram(path))
+}
+
+/** Set-id and executable: the only kind of file Seatbelt refuses a fenced command to run (ruling S3). */
+function setIdProgram(path: string): boolean {
+  try {
+    const stat = statSync(path)
+    return stat.isFile() && (stat.mode & 0o6000) !== 0 && (stat.mode & 0o111) !== 0
+  } catch {
+    return false
   }
-  return (await Promise.all(refusedWritePaths(output).map(async (path) => ((await run(path)) ? [] : [path])))).flat()
+}
+
+/**
+ * #2018: every refusal line is one this module already knows is not a write — the shell refused to run a set-id program
+ * (`/bin/bash: /bin/ps: …`), a script's interpreter, or a `/dev/tcp|udp` connection. Such output gets the operation sentence;
+ * any other refusal (a write line, a path-less line) keeps the write sentence.
+ */
+function onlyNonWriteRefusals(output: string): boolean {
+  const lines = output.split(/\r?\n/).filter((line) => /operation not permitted/i.test(line))
+  return lines.length > 0 && lines.every((line) => {
+    if (REFUSED_INTERPRETER.test(line)) return true
+    const named = REFUSED_LINE_FORMS.map((form) => form.exec(line)).find((found) => found !== null)?.slice(1).filter((path): path is string => !!path) ?? []
+    return named.length > 0 && named.every((path) => NETWORK_PSEUDO_PATH.test(path) || (SHELL_OWN_LINE.test(line) && setIdProgram(path)))
+  })
 }
 
 type GroundingEvent =
@@ -231,7 +250,8 @@ export function attachWriteDenied(event: GroundingEvent, approved: boolean): str
   if (event.tool !== "shell") return
   const output = (event.result.output as { output?: unknown } | undefined)?.output
   if (typeof output !== "string") return
-  const note = refusedWriteNote(approved ? "approved" : /operation not permitted/i.test(output) ? "refused" : undefined)
+  const refused = /operation not permitted/i.test(output)
+  const note = !approved && refused && onlyNonWriteRefusals(output) ? OPERATION_REFUSED_NOTE : refusedWriteNote(approved ? "approved" : refused ? "refused" : undefined)
   if (!note) return
   appendResultNote(event, note, output)
   return note

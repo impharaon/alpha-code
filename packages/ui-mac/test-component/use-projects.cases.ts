@@ -241,7 +241,7 @@ class PendingObserver {
 Object.assign(globalThis, { IntersectionObserver: PendingObserver, ResizeObserver: PendingObserver })
 const { CodePuppySessionTimeline } = await import("../src/renderer/codepuppy-ui/session-timeline/session-timeline")
 const { ToastViewport } = await import("../src/renderer/codepuppy-ui/Toast")
-const { failImageSends } = await import("../src/renderer/codepuppy-ui/pending-image-sends")
+const { failSends: failImageSends } = await import("../src/renderer/codepuppy-ui/pending-sends")
 
 const { useCodePuppyProjects } = await import("../src/renderer/sidebar/use-projects")
 const { serverInfoFor } = await import("./server-info.fixture")
@@ -903,7 +903,7 @@ const pendingImage = {
   filename: "截图.png",
   url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 }
-test("#1642 AC1 首页 startChat 返回并跳转前已有临时文字图片,纯文字不临时显示", async () => {
+test("#1642 AC1 / #2018 AC-01 首页 startChat 返回并跳转前,纯文字与图片都已临时上屏,新回合从按下那一刻开始", async () => {
   pendingSessionID = "ses_pending_home"
   const { api } = mountHook(60_000)
   await waitFor(() => expect(api.sdk()).toBeDefined())
@@ -911,15 +911,19 @@ test("#1642 AC1 首页 startChat 返回并跳转前已有临时文字图片,纯�
     sessionID: pendingSessionID,
   })
   const host = mountTimeline()
-  await waitFor(() => expect(host.querySelector("[data-codepuppy-timeline-empty]")).not.toBeNull())
+  await waitFor(() => expect(host.textContent).toContain("只发文字"))
+  expect(host.querySelector("[data-codepuppy-timeline-empty]")).toBeNull()
+  const activeProcesses = () =>
+    [...host.querySelectorAll("[data-codepuppy-timeline-row=process]")].map((row) => row.getAttribute("data-active"))
+  expect(activeProcesses()).toEqual(["true"])
   expect(
     await api.startChat("/repos/alpha-code", "首页图片", [pendingImage], { messageID: "msg_1642_image", existingSessionID: pendingSessionID }),
   ).toEqual({ sessionID: pendingSessionID })
-  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(1)
+  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(2)
   expect(host.textContent).toContain("首页图片")
   expect(host.querySelector(".a-tl-attachments img")?.getAttribute("src")).toBe(pendingImage.url)
-  expect(host.querySelector("[data-codepuppy-timeline-empty]")).toBeNull()
-  expect(host.querySelector("[data-codepuppy-timeline-row=process]")).toBeNull()
+  // 只有最后一回合在跑;更早那条不被点亮。
+  expect(activeProcesses()).toEqual(["true"])
   failImageSends(pendingSessionID)
 })
 

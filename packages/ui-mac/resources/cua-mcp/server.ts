@@ -8,6 +8,8 @@ import { readFileSync } from "node:fs"
 import net from "node:net"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
+  COMPUTER_USE_SERVER_INSTRUCTIONS,
+  COMPUTER_USE_UNREACHABLE_NOTE,
   CUA_HOST_SCHEMA,
   decodeCuaHostCallResponse,
   type ComputerUseToolDefinition,
@@ -70,12 +72,14 @@ export function withWireCode(result: Record<string, unknown>): Record<string, un
 
 export function createComputerUseServer(input: { tools: readonly ComputerUseToolDefinition[]; host: CuaHostEndpoint | undefined }) {
   const names = new Set(input.tools.map((tool) => tool.name))
-  const server = new Server({ name: "codepuppy-computer-use", version: "1.0.0" }, { capabilities: { tools: {} } })
+  // #2018:握手交出核心入口的 Code Mode 签名(引擎渲进 <mcp_instructions>);连不上宿主时交回的是止损的话,不是一句裸错误。
+  const server = new Server({ name: "codepuppy-computer-use", version: "1.0.0" }, { capabilities: { tools: {} }, instructions: COMPUTER_USE_SERVER_INSTRUCTIONS })
+  const unreachable = { content: [{ type: "text", text: COMPUTER_USE_UNREACHABLE_NOTE }], structuredContent: { code: "host_unreachable" }, isError: true }
   server.setRequestHandler("tools/list", async () => ({ tools: input.tools }) as never)
   server.setRequestHandler("tools/call", async (request, context) => {
     const name = request.params.name
     if (!names.has(name)) throw new ProtocolError(ProtocolErrorCode.MethodNotFound, `Unknown tool: ${name}`)
-    if (!input.host) return { content: [{ type: "text", text: "Computer use is not connected to Code Puppy." }], isError: true } as never
+    if (!input.host) return unreachable as never
     const meta = context.mcpReq._meta as Record<string, unknown> | undefined
     const sessionID = typeof meta?.[SESSION_META] === "string" ? (meta[SESSION_META] as string) : undefined
     const args = (request.params.arguments ?? {}) as Record<string, unknown>
@@ -83,8 +87,8 @@ export function createComputerUseServer(input: { tools: readonly ComputerUseTool
       const response = await callHost(input.host, { ...(sessionID ? { sessionID } : {}), name, arguments: args }, context.mcpReq.signal)
       if (response.ok) return withWireCode(response.result) as never
       return { content: [{ type: "text", text: response.message }], structuredContent: { code: response.code }, isError: true } as never
-    } catch (error) {
-      return { content: [{ type: "text", text: `Computer use is unavailable: ${error instanceof Error ? error.message : String(error)}` }], isError: true } as never
+    } catch {
+      return unreachable as never
     }
   })
   return server

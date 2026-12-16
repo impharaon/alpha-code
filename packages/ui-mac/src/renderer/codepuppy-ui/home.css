@@ -273,6 +273,21 @@ body[data-codepuppy-sidebar="open"] .a-home--page {
   animation: a-rise 0.55s var(--a-ease-out) both;
 }
 
+/* `#2018` 首发即上屏:按下发送到跳进会话页之间,问候语的位置换成刚发出的那条与「思考中」(会话页同一套时间线行),
+ * 输入框照旧停在它下面。时间线在这里不自己滚动、也不占满高度,跟着内容走。 */
+.a-home-sending {
+  margin-bottom: var(--a-space-4);
+}
+.a-home-sending .a-tl-root,
+.a-home-sending .a-tl-scroll {
+  height: auto;
+  overflow: visible;
+}
+.a-home-sending .a-tl-column {
+  max-width: 100%;
+  padding: 0;
+}
+
 /* composer 本体样式已收敛至 codepuppy-composer.css(REQ-055:单一组件单一 CSS)。
  * home 只保留自己的入场动画;.a-pop/.a-ic/.a-comp-auto 等通用原语仍在本文件(全 codepuppy-ui 共享)。 */
 [data-codepuppy-home] .a-comp {

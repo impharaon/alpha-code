@@ -3,10 +3,13 @@ import {
   anchorDelta,
   createPrependCoordinator,
   distanceFromBottom,
+  followAfterScroll,
   FOLLOW_SLACK_PX,
   isAtBottom,
+  keyIntent,
   LOAD_OLDER_THRESHOLD_PX,
   shouldLoadOlder,
+  wheelIntent,
 } from "./timeline-scroll"
 
 describe("REQ-125 C5 滚动锚定合同", () => {
@@ -55,5 +58,38 @@ describe("REQ-125 C5 minor(I8):olderInFlight 按 epoch 分片", () => {
     expect(guard.busy("session-B")).toBe(true)
     guard.finish("session-B")
     expect(guard.busy("session-B")).toBe(false)
+  })
+})
+
+describe("#2018 AC-02 意图驱动贴底", () => {
+  const follow = (input: Partial<Parameters<typeof followAfterScroll>[0]>) =>
+    followAfterScroll({ following: true, intent: undefined, movedUp: false, distance: 0, ...input })
+
+  test("没有手势就不改变跟随:内容一帧长出几百像素、期间来了滚动事件,仍跟底;已停止跟随的也不会被长高拉回", () => {
+    expect(follow({ distance: 320 })).toBe(true)
+    expect(follow({ distance: 320, movedUp: true })).toBe(true)
+    expect(follow({ following: false, distance: 320 })).toBe(false)
+  })
+
+  test("用户往上翻:滚轮 / 键盘向上只要离开最底就停;拖动要把视图往上带出 slack 才停", () => {
+    expect(follow({ intent: "up", distance: 20, movedUp: true })).toBe(false)
+    expect(follow({ intent: "up", distance: 0 })).toBe(true)
+    expect(follow({ intent: "drag", movedUp: true, distance: FOLLOW_SLACK_PX })).toBe(true)
+    expect(follow({ intent: "drag", movedUp: true, distance: FOLLOW_SLACK_PX + 1 })).toBe(false)
+    expect(follow({ intent: "drag", movedUp: false, distance: 400 })).toBe(true)
+  })
+
+  test("回到底部附近即恢复跟随(往下翻 / 拖回底部)", () => {
+    expect(follow({ following: false, intent: "down", distance: FOLLOW_SLACK_PX })).toBe(true)
+    expect(follow({ following: false, intent: "drag", distance: 10 })).toBe(true)
+    expect(follow({ following: false, intent: "down", distance: FOLLOW_SLACK_PX + 1 })).toBe(false)
+  })
+
+  test("手势方向:滚轮按 deltaY,键盘 PageUp / Home / ↑ / Shift+空格 向上,其余翻页键向下,别的键不是手势", () => {
+    expect([wheelIntent(-1), wheelIntent(4), wheelIntent(0)]).toEqual(["up", "down", undefined])
+    expect(["PageUp", "Home", "ArrowUp"].map((key) => keyIntent(key, false))).toEqual(["up", "up", "up"])
+    expect(keyIntent(" ", true)).toBe("up")
+    expect(["PageDown", "End", "ArrowDown", " "].map((key) => keyIntent(key, false))).toEqual(["down", "down", "down", "down"])
+    expect(keyIntent("a", false)).toBeUndefined()
   })
 })

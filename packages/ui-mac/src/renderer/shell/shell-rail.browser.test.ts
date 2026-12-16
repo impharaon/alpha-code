@@ -8,7 +8,14 @@ import { createServer, type ViteDevServer } from "vite"
 // #shell-chat 窄轨与 #topbar-activity 顶栏在真浏览器里的样子:挂 test-visual/pages.tsx 的 shell-rail 场景 —— 生产
 // 设计系统 AppShell + 外壳模式表(SHELL_MODULES)+ 头像菜单 + 顶栏「问题 N」,生产 CSS。设置在窄轨底部、紧挨头像上方;
 // 「自动化」右上角是红色个数;「问题 N」是警示色徽标。v0.3.4:设置排在第四个(顶部),问题是灰色幽灵按钮。
-const HARNESS = [resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"), resolve(import.meta.dir, "../../../test-visual/pages.tsx")]
+// 场景与被量的源码写成字面路径:改它们时 affected-tests 会选中本文件。
+const HARNESS = [
+  resolve(import.meta.dir, "../../../test-visual/pages.vite.config.ts"),
+  resolve(import.meta.dir, "../../../test-visual/pages.tsx"),
+  resolve(import.meta.dir, "./rail-menu.tsx"),
+  resolve(import.meta.dir, "./shell.css"),
+  resolve(import.meta.dir, "../design-system/components.css"),
+]
 let browser: Browser
 let server: ViteDevServer
 let base: string
@@ -133,6 +140,60 @@ test("后台活动:胶囊写 N 项进行中,弹层三列行,长标题不挤走�
     expect(cloud.badge!.right, "「云端」被挤出说明列").toBeLessThanOrEqual(cloud.body.right)
     const download = rows.rows.find((row) => row.id === "dl")!
     expect(download.bar!.fill / download.bar!.track).toBeCloseTo(86 / 212, 1)
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
+// #2018 B3 #account-menu(样张 docs/design/2026-12-15-account-popover-classic):头像弹层是 288 宽的卡片式面板,从头像向右展开;
+// 面板外框自身被聚焦时不出焦点环(以前是整框亮黄),焦点环只给面板里的按钮。
+// 反向验证:去掉 components.css 里 `.ui-pop` 外框的焦点规则 ⇒「外框不出焦点环」转红;去掉 `contentClass="ui-acct-pop"` ⇒ 宽度转红。
+test("头像弹层:288 宽卡片从头像向右展开,外框被聚焦不出焦点环,里面的按钮照常有焦点环", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}pages.html?scene=shell-rail`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    const trigger = page.locator(".rail [aria-label='账户与偏好']")
+    await trigger.focus()
+    await page.keyboard.press("Enter")
+    await page.locator(".ui-acct-pop").waitFor()
+    // 键盘进入面板后,再把焦点交给面板外框本身(打开即聚焦容器的那一种)。
+    const read = await page.evaluate(async () => {
+      const panel = document.querySelector(".ui-acct-pop") as HTMLElement
+      const avatar = document.querySelector(".rail [aria-label='账户与偏好']")!.getBoundingClientRect()
+      const probe = document.createElement("span")
+      probe.style.boxShadow = "var(--a-focus)"
+      panel.append(probe)
+      const ring = getComputedStyle(probe).boxShadow
+      probe.remove()
+      if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1")
+      panel.focus()
+      await Promise.all(panel.getAnimations().map((animation) => animation.finished))
+      const box = panel.getBoundingClientRect()
+      const style = getComputedStyle(panel)
+      return { width: box.width, left: box.left, avatarRight: avatar.right, outline: style.outlineStyle, shadow: style.boxShadow, ring, focused: document.activeElement === panel }
+    })
+    expect(read.width, "头像弹层不是样张的 288 宽").toBeCloseTo(288, 0)
+    expect(read.left, "头像弹层没在头像右侧展开").toBeGreaterThanOrEqual(read.avatarRight)
+    expect(read.focused).toBe(true)
+    expect(read.outline, "面板外框出了浏览器焦点框").toBe("none")
+    expect(read.shadow.includes(read.ring), "面板外框出了焦点环").toBe(false)
+    // 回到键盘:Tab 到面板里的按钮,按钮自己有焦点环。
+    await page.keyboard.press("Tab")
+    const inner = await page.evaluate(async () => {
+      const active = document.activeElement as HTMLElement
+      // 按钮的 box-shadow 带过渡:等过渡跑完再读,否则读到的是起点(透明)。
+      await Promise.all(active.getAnimations().map((animation) => animation.finished))
+      const probe = document.createElement("span")
+      probe.style.boxShadow = "var(--a-focus)"
+      active.append(probe)
+      const ring = getComputedStyle(probe).boxShadow
+      probe.remove()
+      return { inside: Boolean(active.closest(".ui-acct-pop")), tag: active.tagName, shadow: getComputedStyle(active).boxShadow, ring }
+    })
+    expect(inner.inside, "Tab 跳出了面板").toBe(true)
+    expect(inner.tag).toBe("BUTTON")
+    expect(inner.shadow.includes(inner.ring), "面板里的按钮没有焦点环").toBe(true)
   } finally {
     await page.close()
   }

@@ -80,7 +80,9 @@ globalThis.setInterval = ((callback: () => void, ms: number) => {
   return realSetInterval(callback, ms)
 }) as typeof setInterval
 
-const { onDownloadedCatalogChanged, requestCatalogRefresh } = await import("./catalog-refresher")
+const { configureCatalogBackoffForTest, onDownloadedCatalogChanged, requestCatalogRefresh } = await import("./catalog-refresher")
+// `#2017` 启动短退避:除专门那组外都关掉(drain 用 503 落定 boot 那一轮,否则会排出补试)。
+configureCatalogBackoffForTest([])
 const { appliedCatalogPath, byokCatalogPath, liveAllowlistPath, pinAppliedCatalog, readAppliedByokCatalog } = await import(
   "./codepuppy-live-allowlist"
 )
@@ -136,6 +138,7 @@ const lkgFetchedAt = () =>
   existsSync(liveAllowlistPath(userData)) ? JSON.parse(readFileSync(liveAllowlistPath(userData), "utf8")).fetchedAt : null
 
 afterEach(async () => {
+  configureCatalogBackoffForTest([])
   await drain()
   requests.length = 0
   byokRequests.length = 0
@@ -255,6 +258,71 @@ describe("`#1555` AC3:单飞与身份仲裁", () => {
     requests[0]!.settle(new Response('{"error":{"message":"rate limited","code":"rate_limited"}}', { status: 429 }))
     await waitFor(() => requests.length === 2)
     expect(getCatalogFailure().platform).toEqual(before)
+  })
+})
+
+// `#2017` AC1 / AC3:boot / 身份变化那一轮的可自愈失败按短退避补试,补试期间结局带 `retrying`(渲染层不报错),
+// 补试用完仍失败才不带;manual 取消挂着的补试并按手动报。删掉补试,第一条在第二个请求处转红。
+describe("`#2017` 启动短退避补试", () => {
+  const offline = () => new TypeError("fetch failed")
+
+  test("boot 网络失败:按表补试三次,期间 retrying;用完仍失败才报出,之后不再补", async () => {
+    configureCatalogBackoffForTest([30, 60, 90])
+    requestCatalogRefresh("boot")
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await waitFor(() => requests.length === attempt + 1)
+      requests[attempt]!.settle(offline())
+      await waitFor(() => getCatalogFailure().platform?.code === "network" && requests.length === attempt + 1)
+      await Bun.sleep(5)
+      expect(Boolean(getCatalogFailure().platform?.retrying)).toBe(attempt < 3)
+      expect(getCatalogFailure().platform?.manual).toBeUndefined()
+    }
+    await Bun.sleep(300)
+    expect(requests).toHaveLength(4)
+  })
+
+  test("补试成功 ⇒ 结局清空;非可自愈失败(契约不兼容)与 manual / interval 都不补试", async () => {
+    configureCatalogBackoffForTest([30])
+    requestCatalogRefresh("boot")
+    requests[0]!.settle(new Response("down", { status: 502 }))
+    await waitFor(() => requests.length === 2)
+    requests[1]!.settle(okCatalog())
+    await waitFor(() => getCatalogFailure().platform === null)
+
+    requestCatalogRefresh("interval")
+    requests[2]!.settle(offline())
+    await waitFor(() => getCatalogFailure().platform?.code === "network")
+    expect(getCatalogFailure().platform?.retrying).toBeUndefined()
+
+    identity = "account-k"
+    requestCatalogRefresh("identity-change")
+    requests[3]!.settle(Response.json({ schema_version: 3 }))
+    await waitFor(() => getCatalogFailure().platform?.code === "contract-incompatible")
+    await Bun.sleep(150)
+    expect(requests).toHaveLength(4)
+    expect(getCatalogFailure().platform?.retrying).toBeUndefined()
+  })
+
+  test("补试挂着时点 manual:立刻发并取消补试,失败按手动报;在途时点 manual 同样按手动报", async () => {
+    configureCatalogBackoffForTest([300])
+    requestCatalogRefresh("boot")
+    requests[0]!.settle(offline())
+    await waitFor(() => getCatalogFailure().platform?.retrying === true)
+    requestCatalogRefresh("manual")
+    expect(requests).toHaveLength(2)
+    requests[1]!.settle(offline())
+    await waitFor(() => getCatalogFailure().platform?.manual === true)
+    expect(getCatalogFailure().platform?.retrying).toBeUndefined()
+    await Bun.sleep(400)
+    expect(requests).toHaveLength(2)
+
+    identity = "account-m"
+    requestCatalogRefresh("identity-change")
+    requestCatalogRefresh("manual") // 并入在途那一轮
+    requests[2]!.settle(offline())
+    await waitFor(() => requests.length === 3 && getCatalogFailure().platform?.manual === true)
+    await Bun.sleep(400)
+    expect(requests).toHaveLength(3)
   })
 })
 

@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { Tool } from "../../../schema/src/tool"
 import { ToolFailure } from "../../../ai/src/schema/errors"
 import { attachFailureGrounding, attachNetFailure, attachTerminal, attachUnattendedDenial, attachWriteDenied, refusedWritePaths, refusedWriteNote, refusedWriteTargets } from "./display"
-import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
+import { CONTEXT_INJECTIONS, NOTHING_PRODUCED_ID, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_ID, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_ID, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE, explainToolFailure } from "../context-injection"
 import type { ToolFacts } from "./identity"
 
 // The real plugin Error constructor; error shape/cause chain matches the real-engine fixture
@@ -51,6 +51,35 @@ test("shell refusal has no known write target: append a neutral stop instruction
   expect(event.result.content.at(-1)?.text).toBe(WRITE_REFUSED_NOTE)
   expect(event.result.metadata).toEqual({ existing: true })
   expect(JSON.stringify(event.result)).not.toMatch(/restart|codepuppyWriteDenied/i)
+})
+// #2018: Seatbelt refusing to run `ps` (set-id), a script's interpreter or a `/dev/tcp` connection is not a write; the model
+// gets the same stop without being told a write was refused. Any line that could be a write keeps the write sentence.
+test("shell refusals the output shows are not writes get the operation sentence; a possible write keeps the write sentence", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "refused-op-")))
+  try {
+    const program = join(dir, "ps")
+    writeFileSync(program, "#!/bin/sh\n")
+    chmodSync(program, 0o4755)
+    const shell = (output: string) => {
+      const event = { tool: "shell", input: { command: "ps aux" }, status: "completed" as const, result: { output: { output }, content: [{ type: "text", text: output }] } }
+      return attachWriteDenied(event, false)
+    }
+    for (const output of [
+      `/bin/bash: ${program}: Operation not permitted`,
+      `zsh:1: operation not permitted: ${program}`,
+      `/bin/bash: ${program}: /bin/sh: bad interpreter: Operation not permitted`,
+      "/bin/bash: /dev/tcp/127.0.0.1/9: Operation not permitted",
+    ]) expect({ output, note: shell(output) }).toEqual({ output, note: OPERATION_REFUSED_NOTE })
+    for (const output of [
+      `/bin/bash: ${program}: Operation not permitted\ntouch: /outside/b.txt: Operation not permitted`,
+      `/bin/bash: ${join(dir, "missing.txt")}: Operation not permitted`,
+      "touch: Operation not permitted",
+    ]) expect({ output, note: shell(output) }).toEqual({ output, note: WRITE_REFUSED_NOTE })
+    expect(OPERATION_REFUSED_NOTE).not.toMatch(/write/i)
+    expect(CONTEXT_INJECTIONS.some((entry) => entry.id === OPERATION_REFUSED_ID && entry.sink === "tool-failure")).toBe(true)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 test("an unopened-project snippet with no attach point is absent from the injection registry", () => {
   expect(CONTEXT_INJECTIONS.some((entry) => entry.id === "sandbox.write-denied")).toBe(false)

@@ -43,13 +43,19 @@
   /* 与输入框 / 批准面板同一条宽度公式(新外壳稿 #session 审计 #16)。 */
   max-width: min(680px, calc(100% - 64px));
   margin: 0 auto;
-  padding: 28px 0 40px;
+  /* 底部留白:最后一行永远停在输入框之上一段距离,不贴边、不被裁。 */
+  padding: 28px 0 56px;
 }
 
 .a-tl-row {
+  min-width: 0;
+}
+
+/* 离屏行按估算高度跳过布局;末尾几行(正在生成的回合、刚收起的工作过程)始终真实布局,
+ * 流式长高与折叠收放时不会因「估算高度 → 实测高度」再跳一下。 */
+.a-tl-row:not(:nth-last-child(-n + 6)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 56px;
-  min-width: 0;
 }
 
 /* ── 历史分页(向上翻) ─────────────────────────────────────────────── */
@@ -1261,42 +1267,18 @@ button.a-tl-cmd-chip:focus-visible {
   stroke-linejoin: round;
 }
 
-/* ── 回到最新 ─────────────────────────────────────────────────────────── */
-.a-tl-jump {
+/* ── 回到底部(离开底部时浮在时间线底部正中的胶囊,设计系统 Button pill)────────── */
+.a-tl-root .a-tl-jump {
   position: absolute;
   bottom: 14px;
   left: 50%;
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-full);
-  background: var(--a-surface);
+  z-index: 1;
   box-shadow: var(--a-shadow-md);
-  color: var(--a-text-secondary);
-  cursor: pointer;
   transform: translateX(-50%);
-  transition: color var(--a-dur-fast) var(--a-ease-out);
 }
 
-.a-tl-jump:hover {
-  color: var(--a-text);
-}
-
-.a-tl-jump:focus-visible {
-  outline: none;
+.a-tl-root .a-tl-jump:focus-visible {
   box-shadow: var(--a-shadow-md), var(--a-ring-focus);
-}
-
-.a-tl-jump svg {
-  width: 15px;
-  height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
 }
 
 @keyframes a-tl-spin {

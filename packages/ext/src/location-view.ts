@@ -14,7 +14,8 @@ export const LOCATION_VIEW_RPC_DEFINITION = {
 
 export async function registerLocationView(context: Pick<Plugin.Context, "rpc" | "location">) {
   await context.rpc.register(LOCATION_VIEW_RPC_DEFINITION as never, {
-    [LOCATION_VIEW_RPC.methods.viewing]: () => {
+    // Promise RPC handlers return a Promise: the adapter chains `.then` on the result (a bare null failed every call, #2018).
+    [LOCATION_VIEW_RPC.methods.viewing]: async () => {
       markLocationViewed(context.location)
       return null
     },

@@ -69,7 +69,9 @@ test("channel 1: the shipped seed adds package:computer-use, enabled, to an inst
   expect(report).toMatchObject({ installed: [COMPUTER_USE_PACKAGE_ID], upgraded: [], failed: [] })
   expect(report.skipped).toEqual(earlier.map(item => ({ packageId: item.id, reason: "not-newer" })))
   const computerUse = installedPackages().find(pkg => pkg.manifest.id === COMPUTER_USE_PACKAGE_ID)!
-  expect([computerUse.manifest.version, computerUse.enabled, computerUse.entries.every(item => item.enabled)]).toEqual(["1.0.0", true, true])
+  const seededVersion = seed.packages.find(item => item.id === COMPUTER_USE_PACKAGE_ID)!.version
+  expect(seededVersion).not.toBe("")
+  expect([computerUse.manifest.version, computerUse.enabled, computerUse.entries.every(item => item.enabled)]).toEqual([seededVersion, true, true])
   expect(preinstalledFlag(COMPUTER_USE_PACKAGE_ID)).toBe(1)
   for (const [id, generation] of generations) expect(installedPackages().find(pkg => pkg.manifest.id === id)?.generation, id).toBe(generation)
   // What the host, the engine projection and the identity file read: the runtime snapshot now says computer use is on.

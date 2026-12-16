@@ -911,6 +911,8 @@ describe("#1970 离开对话时冻结时间线(对话槽 display: none,滚动容
   test("读到中段离开:隐藏期间的滚动与高度变化不改「不在底部」、不加载更早的消息;回来后回答长高也不拉到底", async () => {
     const { host, ro, scrollEl } = await mountConversation({ more: true, loading: false })
     layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 900 })
+    // #2018:离开底部要有用户自己往上翻的手势。
+    scrollEl.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }))
     scrollEl.scrollTop = 300
     scrollEl.dispatchEvent(new Event("scroll"))
     await flush()
@@ -1436,8 +1438,9 @@ describe("REQ-125 C6 通用工具卡四态与分派", () => {
     expect(endOf(notion)).toBe("mcp.notion.com")
     expect(footOf(notion)).toBe("第三方 · mcp.notion.com")
 
+    // #2018:行尾只写离开这台电脑的位置;本机默认不标,详情底部仍写「第三方 · 本机」。
     const plug = item("lint_project")
-    expect(endOf(plug)).toBe("本机")
+    expect(endOf(plug)).toBeUndefined()
     expect(footOf(plug)).toBe("第三方 · 本机")
     // 插件路径不进正常界面,只进开发者详情。
     expect(plug.querySelector(".a-tl-pf-step")!.textContent).not.toContain("plugin.js")
@@ -1456,7 +1459,7 @@ describe("REQ-125 C6 通用工具卡四态与分派", () => {
     expect(host.querySelector("[data-codepuppy-builtin-location-unknown]")).toBeNull()
   })
 
-  test("#1576 旧记录:内置步骤不逐行写位置,列表底部一句「内置步骤位置未知」;非内置缺位置逐行写「位置未知」", async () => {
+  test("#1576 旧记录:内置步骤不逐行写位置,列表底部一句「内置步骤位置未知」;#2018 非内置缺位置行尾也不写「位置未知」", async () => {
     const host = mount()
     runtime.setTimelineRows(
       assistantFixture([
@@ -1486,7 +1489,8 @@ describe("REQ-125 C6 通用工具卡四态与分派", () => {
     expect(read.querySelector(":scope > .a-tl-pf-step [data-codepuppy-step-location]")).toBeNull()
     expect(read.querySelector("[data-codepuppy-step-provenance]")!.textContent).toBe("Code Puppy 内置 · 位置未知")
     const notion = host.querySelector("[data-codepuppy-tool-card][data-tool='notion_search_pages']")!
-    expect(notion.querySelector(":scope > .a-tl-pf-step [data-codepuppy-step-location]")!.textContent).toBe("位置未知")
+    expect(notion.querySelector(":scope > .a-tl-pf-step [data-codepuppy-step-location]")).toBeNull()
+    expect(notion.querySelector("[data-codepuppy-step-provenance]")!.textContent).toBe("第三方 · 位置未知")
     expect(notion.querySelector("[data-codepuppy-dev-details] .a-tc-dev-body")!.textContent).toContain("location: —")
     const foot = host.querySelectorAll("[data-codepuppy-builtin-location-unknown]")
     expect(foot).toHaveLength(1)
@@ -4217,6 +4221,35 @@ describe("#1475 步骤行:动作名 · 对象 · 行尾 / 行内来源 / 提问 
     end: item.querySelector(".a-tl-pf-end")?.textContent ?? "",
   })
 
+  test("#2018 还没开跑的调用(pending)与正在跑的同一副样子:行尾「运行中」,不闪「等待运行」;缺位置也不写「位置未知」", async () => {
+    const host = mount()
+    runtime.setTimelineRows(
+      assistantFixture(
+        [
+          toolPartFixture("prt_p1", "notion_search_pages", { status: "pending", input: {}, raw: "" }, {
+            identity: { source: "mcp", origin: "notion", name: "search_pages" },
+            technicalId: "notion_search_pages",
+            authority: { kind: "not-asserted" },
+          }),
+          toolPartFixture("prt_p2", "codepuppy_dispatch", { status: "pending", input: {}, raw: "" }, {
+            identity: { source: "mcp", origin: "codepuppy", name: "dispatch" },
+            technicalId: "codepuppy_dispatch",
+            authority: { kind: "not-asserted" },
+            location: { kind: "remote", host: "cloud.example" },
+          }),
+        ],
+        "busy",
+      ),
+    )
+    await flush()
+    await openProcess(host)
+    const [unknown, remote] = [...host.querySelectorAll("[data-codepuppy-tool-card]")]
+    expect(lineText(unknown!).end).toBe("运行中")
+    expect(remote!.querySelector("[data-codepuppy-step-location]")!.textContent).toBe("cloud.example")
+    expect(host.querySelector(".a-tl-pf")!.textContent).not.toContain("等待运行")
+    for (const card of [unknown!, remote!]) expect(card.querySelector(".a-tl-pf-step")!.textContent).not.toContain("位置未知")
+  })
+
   test("每类我方工具:人话动作名 + 对象 + 只放有用信息的行尾(没找到 / 退出码 / 增删数);成功不挂状态", async () => {
     const host = mount()
     runtime.setTimelineRows(
@@ -4316,8 +4349,8 @@ describe("#1475 步骤行:动作名 · 对象 · 行尾 / 行内来源 / 提问 
     expect(own!.querySelector("[data-codepuppy-step-source]")).toBeNull()
 
     expect(mcpItem!.querySelector("[data-codepuppy-step-source]")!.getAttribute("data-codepuppy-step-source")).toBe("mcp")
-    // #1576:快照没有 location ⇒ 非内置步骤行尾写「位置未知」。
-    expect(lineText(mcpItem!)).toEqual({ verb: "fs-srv", object: "read", end: "位置未知" })
+    // #2018:快照没有 location ⇒ 行尾不写位置(不再出「位置未知」);来源与位置的完整说法在详情底部。
+    expect(lineText(mcpItem!)).toEqual({ verb: "fs-srv", object: "read", end: "" })
     expect(mcpItem!.querySelector("[data-codepuppy-safe-card]")!.textContent).toBe(
       "这个工具来自第三方（fs-srv），我们不显示它收到和返回的内容。",
     )
@@ -4325,7 +4358,7 @@ describe("#1475 步骤行:动作名 · 对象 · 行尾 / 行内来源 / 提问 
     expect(mcpItem!.querySelector<HTMLDetailsElement>("[data-codepuppy-dev-details]")!.open).toBe(false)
 
     expect(pluginItem!.querySelector("[data-codepuppy-step-source]")!.getAttribute("data-codepuppy-step-source")).toBe("plugin")
-    expect(lineText(pluginItem!)).toEqual({ verb: "第三方插件", object: "bash", end: "位置未知没成功" })
+    expect(lineText(pluginItem!)).toEqual({ verb: "第三方插件", object: "bash", end: "没成功" })
     expect(pluginItem!.querySelector(".a-tc-term")).toBeNull()
     expect(pluginItem!.querySelector(".a-tc-err")).toBeNull()
 
@@ -4387,7 +4420,7 @@ describe("#1475 步骤行:动作名 · 对象 · 行尾 / 行内来源 / 提问 
 
     // 冒名的插件 question:来源标记 + 名称,问题与回答一个字都不显示。
     expect(spoof!.getAttribute("data-kind")).toBe("unknown")
-    expect(lineText(spoof!)).toEqual({ verb: "第三方插件", object: "question", end: "位置未知" })
+    expect(lineText(spoof!)).toEqual({ verb: "第三方插件", object: "question", end: "" })
     expect(spoof!.querySelector("[data-codepuppy-question-detail]")).toBeNull()
     expect(spoof!.textContent).not.toContain("导出成哪种格式")
   })
@@ -5332,6 +5365,8 @@ describe("#1588 AC6 发送后:不在底部时自己发出的新消息出现 → 
     const scrollEl = host.querySelector(".a-tl-scroll") as HTMLElement
     Object.defineProperty(scrollEl, "scrollHeight", { value: 900, configurable: true })
     Object.defineProperty(scrollEl, "clientHeight", { value: 200, configurable: true })
+    // #2018:离开底部要有用户自己往上翻的手势。
+    scrollEl.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }))
     scrollEl.scrollTop = 300
     scrollEl.dispatchEvent(new Event("scroll"))
     await flush()
@@ -5359,6 +5394,56 @@ describe("#1588 AC6 发送后:不在底部时自己发出的新消息出现 → 
   })
 })
 
+
+describe("#2018 AC-02 意图驱动贴底:内容怎么长都跟着,只有用户往上翻才停;「回到底部」胶囊回到最新并恢复跟随", () => {
+  const frame = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+  async function atBottom() {
+    const host = mount()
+    const ro = ResizeObserverStub.instances.at(-1)!
+    runtime.setTimelineRows(conversationRows())
+    await flush()
+    await frame()
+    const scrollEl = host.querySelector(".a-tl-scroll") as HTMLElement
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 900 })
+    scrollEl.scrollTop = 700
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(host.querySelector(".a-tl-jump")).toBeNull()
+    return { host, ro, scrollEl }
+  }
+
+  test("流式一帧长高 300px、跟进之前先来了一次没有手势的滚动事件:仍贴底,最新内容完整可见,不出胶囊", async () => {
+    const { host, ro, scrollEl } = await atBottom()
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 1200 })
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    expect(host.querySelector(".a-tl-jump")).toBeNull()
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(1200)
+  })
+
+  test("往上滚轮离开底部 → 停止跟随并出现「回到底部」;点它 → 回到最新,之后的长高继续跟随", async () => {
+    const { host, ro, scrollEl } = await atBottom()
+    scrollEl.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }))
+    scrollEl.scrollTop = 680
+    scrollEl.dispatchEvent(new Event("scroll"))
+    await flush()
+    const jump = host.querySelector<HTMLButtonElement>(".a-tl-jump")
+    expect(jump?.textContent).toBe("回到底部")
+    expect(jump?.classList.contains("ui-btn")).toBe(true)
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 1100 })
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(680)
+
+    jump!.click()
+    await flush()
+    expect(host.querySelector(".a-tl-jump")).toBeNull()
+    layout(scrollEl, { clientWidth: 400, clientHeight: 200, scrollHeight: 1400 })
+    ro.trigger()
+    expect(scrollEl.scrollTop).toBe(1400)
+  })
+})
 
 describe("#1649 对话小字", () => {
   for (const [agent, label] of [

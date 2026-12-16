@@ -18,7 +18,7 @@ import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationsPage, AutomationsSidebar } from "../src/renderer/features/automations"
-import { AppShell as Frame } from "../src/renderer/design-system"
+import { AppShell as Frame, EntityDetailHeader, Icon, StatusIndicator, Switch } from "../src/renderer/design-system"
 import { SHELL_MODULES } from "../src/renderer/shell/app-shell"
 import { TopbarRight } from "../src/renderer/shell/topbar"
 import { RailAccountMenu } from "../src/renderer/shell/rail-menu"
@@ -86,7 +86,7 @@ const catalog = {
 const keys = Object.fromEntries(
   catalog.byokProviders.map((p) => [p.id, { configured: p.id === "deepseek", source: p.id === "deepseek" ? "keychain" : "none" }]),
 ) as ProviderKeyStatus
-const summary = { balanceFen: 0, walletUsedFen: 0, plan: null, usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 }, usageSeries: [] } as unknown as AccountSummary
+const summary = { balanceFen: 0, walletUsedFen: 0, plan: { id: "none", status: "none" }, usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 }, usageSeries: [] } as unknown as AccountSummary
 const signedOut = scene === "onboarding"
 installPreloadStub({
   catalog,
@@ -447,6 +447,47 @@ function Page(): JSX.Element {
         railFooter={<RailAccountMenu api={railApi} colorScheme={() => "light"} setColorScheme={() => {}} onOpenSettings={() => {}} />}
         pages={{ chat: () => <div />, extensions: () => <div />, automations: () => <div />, settings: () => <div /> }}
       />
+    )
+  }
+  if (scene === "hub-entity-header") {
+    // 定制中心详情头(#2018 B3):与 hub-entity-detail.tsx / installed-package-detail.tsx 同一套写法 —— EntityDetailHeader 的
+    // meta 里先一句说明(.sum)、再一行元信息(.meta),右侧开关;那份结构由 hub-three-pages.cases.ts 在真详情里钉住,这里只量版式。
+    return (
+      <Chrome title="定制中心" sidebar>
+        <div class="a-ui codepuppy-page codepuppy-ext-page">
+          <div class="codepuppy-ext-scroll">
+            <div class="codepuppy-ext-center">
+              <div class="codepuppy-ext-detail package-detail codepuppy-entity-detail" data-entity-detail="skill">
+                <EntityDetailHeader
+                  title="office-docs"
+                  lead={
+                    <span class="codepuppy-ext-dhead-ic">
+                      <Icon name="book" size={20} />
+                    </span>
+                  }
+                  badge={
+                    <>
+                      <span class="ui-badge src">来自 Office 办公套件</span>
+                      <StatusIndicator status="success" label="已启用" variant="pill" />
+                    </>
+                  }
+                  meta={
+                    <>
+                      <span class="sum" data-entity-summary="">读写 Word、Excel、PowerPoint 与 PDF 文档：提取正文与表格、按模板生成报告、批量改格式，并在对话里直接预览结果。</span>
+                      <div class="meta">
+                        <span>来自扩展包：Office 办公套件</span>
+                        <span>调用方式：对话里提到文档时自动使用</span>
+                        <span>生效范围：所有项目</span>
+                      </div>
+                    </>
+                  }
+                  actions={<Switch ariaLabel="启用" checked onChange={() => {}} />}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </Chrome>
     )
   }
   if (scene === "hub-native") {

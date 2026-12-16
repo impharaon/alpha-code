@@ -148,6 +148,53 @@ function project(
   return projectTimelineRows({ messages, partsOf: (id) => parts[id] ?? [], status, retry })
 }
 
+describe("#2018 AC-01 发送即上屏:刚发出的那一回合 0 ms 就开始,上一回合不被重新点亮", () => {
+  // 上一回合做过一步工具调用,所以它有自己的工作过程行(已完成)。
+  const previous = () => ({
+    messages: [userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1")] as Message[],
+    parts: {
+      msg_u1: [textPart("prt_u1", "msg_u1", "第一问")],
+      msg_a1: [toolPart("prt_o1", "msg_a1", "bash"), textPart("prt_t1", "msg_a1", "答完了")],
+    } as Record<string, Part[]>,
+  })
+  const processRows = (rows: readonly TimelineRow[]) =>
+    rows.flatMap((row) => (row.kind === "process" ? [{ user: row.userMessageID, active: row.active, startedAt: row.startedAt }] : []))
+
+  test("引擎状态还是 idle:刚发出的那条已有活跃工作过程(计时从它的创建时刻起),不出空回合行", () => {
+    const { messages, parts } = previous()
+    const rows = projectTimelineRows({
+      messages: [...messages, userMsg("msg_u2", 5000)],
+      partsOf: (id) => ({ ...parts, msg_u2: [textPart("prt_u2", "msg_u2", "第二问")] })[id] ?? [],
+      status: "idle",
+      optimistic: new Set(["msg_u2"]),
+    })
+    expect(processRows(rows)).toEqual([
+      { user: "msg_u1", active: false, startedAt: 1000 },
+      { user: "msg_u2", active: true, startedAt: 5000 },
+    ])
+    expect(rows.some((row) => row.kind === "divider" && row.label === "emptyTurn")).toBe(false)
+  })
+
+  test("状态先变 busy、引擎的新用户消息还没到:刚发出的那条在屏上 ⇒ 上一回合保持已完成;对照:没有它时上一回合被重新点亮", () => {
+    const { messages, parts } = previous()
+    const staged = projectTimelineRows({
+      messages: [...messages, userMsg("msg_u2", 5000)],
+      partsOf: (id) => ({ ...parts, msg_u2: [textPart("prt_u2", "msg_u2", "第二问")] })[id] ?? [],
+      status: "busy",
+      optimistic: new Set(["msg_u2"]),
+    })
+    expect(processRows(staged).map((row) => [row.user, row.active])).toEqual([["msg_u1", false], ["msg_u2", true]])
+    const bare = projectTimelineRows({ messages, partsOf: (id) => parts[id] ?? [], status: "busy" })
+    expect(processRows(bare).map((row) => [row.user, row.active])).toEqual([["msg_u1", true]])
+  })
+
+  test("这一回合已有助手消息(引擎接手了)或它不是最后一条:optimistic 不再让它算作在跑", () => {
+    const { messages, parts } = previous()
+    const rows = projectTimelineRows({ messages, partsOf: (id) => parts[id] ?? [], status: "idle", optimistic: new Set(["msg_u1"]) })
+    expect(processRows(rows)).toEqual([{ user: "msg_u1", active: false, startedAt: 1000 }])
+  })
+})
+
 describe("REQ-125 C5 行模型投影:消息 → 行", () => {
   test("完整回合投影为 用户气泡 → 工作过程 → 回答(最后一段过渡话提为回答),首回合无分隔", () => {
     const rows = project([userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1")], {

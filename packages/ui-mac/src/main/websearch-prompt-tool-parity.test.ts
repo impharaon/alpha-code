@@ -84,7 +84,7 @@ import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-compone
 import { writeComputerUseRuntimeSnapshot } from "./fixtures/cua-mcp/runtime"
 import { runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
 import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_MCP_NAME, COMPUTER_USE_PACKAGE_ID, COMPUTER_USE_PERMISSION_NOTES } from "../shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_MCP_NAME, COMPUTER_USE_PACKAGE_ID, COMPUTER_USE_PERMISSION_NOTES, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE } from "../shared/computer-use-service"
 import { handOverCredentials } from "../../test-component/credential-table"
 
 type CloudAccess = "ready" | "recovering" | "logged-out"
@@ -511,9 +511,14 @@ const TOOL_REFERENCE = /(?<![A-Za-z0-9_-])(?:(?:cloud|codepuppy)_|codepuppy-comp
  *     (office-excel.test.ts 真导入它;WORKFLOW.md 写的是后一种);它不是配置键、不是环境变量,也不是模型可调的工具。
  */
 const NOT_TOOL_FORMS: readonly RegExp[] = [/from codepuppy_office import/g, /codepuppy_office\.OfficeExcel\b/g]
-const toolReferencesIn = (text: string) => [
-  ...new Set([...NOT_TOOL_FORMS.reduce((rest, form) => rest.replace(form, ""), text).matchAll(TOOL_REFERENCE)].map((match) => match[0])),
-]
+/** #2018:同一个随包工具在 Code Mode 里的写法 `tools["codepuppy-computer-use"].<tool>`,归一成 `codepuppy-computer-use_<tool>` 再核对。 */
+const CODE_MODE_TOOL_REFERENCE = /tools\["(codepuppy-computer-use)"\]\.([a-z0-9_]+)/g
+/** 文字点名了随包桌面操控工具(两种写法之一)。 */
+const COMPUTER_USE_REFERENCE = /codepuppy-computer-use_|tools\["codepuppy-computer-use"\]/
+const toolReferencesIn = (text: string) => {
+  const rest = NOT_TOOL_FORMS.reduce((remaining, form) => remaining.replace(form, ""), text)
+  return [...new Set([...[...rest.matchAll(TOOL_REFERENCE)].map((match) => match[0]), ...[...rest.matchAll(CODE_MODE_TOOL_REFERENCE)].map((match) => `${match[1]}_${match[2]}`)])]
+}
 
 /**
  * 随包种子里每个第一方包 `skills/` 树下的每份 Markdown(从提交进库的 ZIP 逐字节核验后解出,与安装同一条读法):
@@ -595,6 +600,9 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
     expect(unknown("CODEPUPPY_CLOUD_MCP_URL and codepuppy-identity.md")).toEqual([])
     // SPEC-computer-use BR-08:连字符的随包 MCP 工具名也被点名(`codepuppy-computer-use_*` 这种通配写法不是工具)。
     expect(unknown("start with codepuppy-computer-use_get_window_state; `codepuppy-computer-use_*` tools")).toEqual(["codepuppy-computer-use_get_window_state"])
+    // #2018:Code Mode 写法同样被点名(归一成服务名_工具名);`tools["codepuppy-computer-use"].<tool>(…)` 这种通配写法不是工具。
+    expect(unknown('call `tools["codepuppy-computer-use"].<tool>(…)`, then tools["codepuppy-computer-use"].list_windows({})')).toEqual(["codepuppy-computer-use_list_windows"])
+    expect(COMPUTER_USE_REFERENCE.test('tools["codepuppy-computer-use"].list_windows')).toBe(true)
   })
 
   test("四层感知点名的每个工具都已实例化:身份文件(各账户态)、TOOL_TEXT、第一方技能正文、回流句", async () => {
@@ -629,17 +637,19 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
     }
     // 随包桌面操控工具的说明也是第 1 层:第一方声明原样交给模型。
     for (const [name, description] of declared) tiers.tool_text!.push([`${COMPUTER_USE_DECLARATION_ID}.tools.${name}.description`, description])
+    // #2018:桥接服务握手交出的 instructions(引擎渲进 <mcp_instructions>),点名的每个入口都要是已声明的工具。
+    tiers.tool_text!.push([`${COMPUTER_USE_DECLARATION_ID}.instructions`, COMPUTER_USE_SERVER_INSTRUCTIONS])
     tiers.skills = await seedSkillTexts()
     // `#2010` 切片 B:预装种子里的桌面操控技能正文与它按需读的 references 在第 2 层,点名的是随包桌面操控工具(下面逐个核对已声明)。
-    expect(tiers.skills.filter(([file, text]) => file.startsWith(`${COMPUTER_USE_PACKAGE_ID}:`) && text.includes(`${COMPUTER_USE_MCP_NAME}_`)).map(([file]) => file).sort())
+    expect(tiers.skills.filter(([file, text]) => file.startsWith(`${COMPUTER_USE_PACKAGE_ID}:`) && COMPUTER_USE_REFERENCE.test(text)).map(([file]) => file).sort())
       .toEqual(["SKILL.md", "references/browser.md", "references/macos.md", "references/windows.md", "references/workflow.md"].map((file) => `${COMPUTER_USE_PACKAGE_ID}:skills/computer-use/${file}`))
     tiers.return!.push(["CLOUD_RUN_RETURN_TEMPLATE", CLOUD_RUN_RETURN_TEMPLATE])
     // ADR-005 第 3 层:桌面操控宿主交回模型的缺权 / 断开 / 包已关的话。
     for (const [item, text] of Object.entries(COMPUTER_USE_PERMISSION_NOTES)) tiers.return!.push([`COMPUTER_USE_PERMISSION_NOTES.${item}`, text])
-    tiers.return!.push(["COMPUTER_USE_INTERRUPTED_NOTE", COMPUTER_USE_INTERRUPTED_NOTE], ["COMPUTER_USE_DISABLED_NOTE", COMPUTER_USE_DISABLED_NOTE])
+    tiers.return!.push(["COMPUTER_USE_INTERRUPTED_NOTE", COMPUTER_USE_INTERRUPTED_NOTE], ["COMPUTER_USE_DISABLED_NOTE", COMPUTER_USE_DISABLED_NOTE], ["COMPUTER_USE_UNREACHABLE_NOTE", COMPUTER_USE_UNREACHABLE_NOTE])
 
     // 包启用那一格的身份文件确实点名了桌面操控工具,其余各格没有(包启停投影)。
-    expect(tiers.identity!.filter(([, text]) => text.includes("codepuppy-computer-use_")).map(([where]) => where)).toEqual(["identity/桌面操控已启用"])
+    expect(tiers.identity!.filter(([, text]) => COMPUTER_USE_REFERENCE.test(text)).map(([where]) => where)).toEqual(["identity/桌面操控已启用"])
     const unknown: string[] = []
     for (const [tier, texts] of Object.entries(tiers)) {
       const named = texts.flatMap(([, text]) => toolReferencesIn(text))

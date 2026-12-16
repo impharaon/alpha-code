@@ -22,7 +22,7 @@ import { t } from "../../i18n"
 import { authenticatePackageMcp } from "../../extensions/package-account-auth"
 import { setSettingsOpen } from "../settings-state"
 import { composerAgent, composerPerm, tierAgent } from "../composer-state"
-import { projectImageSends } from "../pending-image-sends"
+import { projectPendingSends, stageSend } from "../pending-sends"
 import { useCodePuppySessionLiveContext } from "../session-workspace/codepuppy-session-workspace"
 import type { SessionRailApi } from "../session-workspace/session-workspace-shell"
 import type { StagedAttachmentMeta } from "../../../shared/attachment-path"
@@ -76,15 +76,18 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   const live = useCodePuppySessionLiveContext()
   const sync = useServerSync()
 
-  const epoch = createMemo(() => {
-    const identity = live.current()?.identity
-    if (!identity) return ""
-    return `${identity.serverKey} ${identity.directory} ${identity.sessionID}`
-  })
   // 按值收成 memo:current() 在回合每换一个阶段、标题每改一次都重建快照,会话并没有换;
-  // 直接透传会让下面按会话 / 目录重读的东西(后台任务卡、模型显示名)在回答途中一遍遍清空重读。
-  const sessionID = createMemo(() => live.current()?.identity.sessionID)
-  const sessionDirectory = createMemo(() => live.current()?.identity.directory)
+  // 直接透传会让下面按会话 / 目录重读的东西(后台任务卡、模型显示名、斜杠来源、整条行投影)在回答途中一遍遍重算重读。
+  const identity = createMemo(() => live.current()?.identity, undefined, {
+    equals: (a, b) =>
+      a === b || (!!a && !!b && a.serverKey === b.serverKey && a.directory === b.directory && a.sessionID === b.sessionID),
+  })
+  const epoch = createMemo(() => {
+    const current = identity()
+    return current ? `${current.serverKey} ${current.directory} ${current.sessionID}` : ""
+  })
+  const sessionID = createMemo(() => identity()?.sessionID)
+  const sessionDirectory = createMemo(() => identity()?.directory)
 
   const state = () => {
     const id = sessionID()
@@ -141,10 +144,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   // 斜杠命令来源(C7 可选供给):供给方异常不拖垮时间线(fail-closed → 无 chip)。
   const slashOrigins = createMemo(() => {
     const provider = props.slashOriginsFor
-    const identity = live.current()?.identity
-    if (!provider || !identity) return undefined
+    const current = identity()
+    if (!provider || !current) return undefined
     try {
-      return provider(identity)
+      return provider(current)
     } catch {
       return undefined
     }
@@ -152,22 +155,23 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   const rows = createMemo<TimelineRow[]>((previous) => {
     const id = sessionID()
     if (!id) return []
+    // 新会话的目录分片可能还没建:刚发出的那条照样先上屏(发送即上屏,不等消息页)。
     const data = state()
-    if (!data) return []
-    const status = data.session_status[id]
+    const status = data?.session_status[id]
     return reuseTimelineRows(
       previous,
       projectTimelineRows({
-        ...projectImageSends(id, data.message[id] ?? [], (messageID) => data.part[messageID] ?? []),
+        ...projectPendingSends(id, data?.message[id] ?? [], (messageID) => data?.part[messageID] ?? [], status?.type ?? "idle"),
         status: status?.type ?? "idle",
         retry: status?.type === "retry" ? retryInputOf(status) : undefined,
         slashOrigins: slashOrigins(),
         // REQ-236 `#1553`:附件读取结果的输入 —— 会话目录 + 本机读取工具的逐服务状态(引擎 mcp.status,事件驱动刷新)。
         // getter:只有真有暂存附件的消息才会读它,其余会话不为此拉起 MCP 状态查询。
+        // 目录读按值收好的 memo:current() 在回合每换一个阶段都重建快照,直接读它会让整条时间线跟着重投影。
         attachments: {
-          directory: live.current()?.identity.directory,
+          directory: sessionDirectory(),
           get services() {
-            const directory = live.current()?.identity.directory
+            const directory = sessionDirectory()
             if (!directory) return undefined
             // 目录还没引导好时 `mcp` 是空表 —— 那不是「没装」,不下结论。
             const store = sync.directory(directory).state
@@ -425,16 +429,25 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       if (!identity) return
       const submittedPerm = composerPerm()
       const agent = tierAgent(submittedPerm) ?? composerAgent()
-      await setSessionNetworkTier(identity, submittedPerm)
-      if (epoch() !== `${identity.serverKey} ${identity.directory} ${identity.sessionID}`) return
-      const sent = await sync.client.session.promptAsync(id, {
-        messageID: mintMessageID(),
-        delivery: "queue",
-        ...(agent ? { agent } : {}),
-        parts: [{ type: "text", text: t("codepuppy.timeline.continuePrompt"), synthetic: true }],
-      })
-      // 未确认受理 ⇒ rejection 交给视图,由中断行就地给出失败提示。
-      if (!sent.admitted) throw new Error(`continue not admitted: ${sent.failure.kind}`)
+      const messageID = mintMessageID()
+      const parts = [{ type: "text" as const, text: t("codepuppy.timeline.continuePrompt"), synthetic: true }]
+      // 续写没有气泡(synthetic),但回合同样在按下那一刻开始:上一回合的计时不会被重新点亮。没受理即撤回。
+      const undo = stageSend(id, parts, { messageID, agent: agent ?? undefined })
+      try {
+        await setSessionNetworkTier(identity, submittedPerm)
+        if (epoch() !== `${identity.serverKey} ${identity.directory} ${identity.sessionID}`) return undo()
+        const sent = await sync.client.session.promptAsync(id, {
+          messageID,
+          delivery: "queue",
+          ...(agent ? { agent } : {}),
+          parts,
+        })
+        // 未确认受理 ⇒ rejection 交给视图,由中断行就地给出失败提示。
+        if (!sent.admitted) throw new Error(`continue not admitted: ${sent.failure.kind}`)
+      } catch (error) {
+        undo()
+        throw error
+      }
     },
   }
 
@@ -442,7 +455,8 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     <SessionTimelineView
       rows={rows()}
       ready={ready()}
-      read={readShown()}
+      // 刚发出的气泡已在屏上时,不再叠「正在读取对话…」。
+      read={readShown() === "slow" && rows().length > 0 ? undefined : readShown()}
       onRetryRead={() => startRead(true)}
       epoch={epoch()}
       emptyTitle={live.current()?.title || t("codepuppy.session.session")}

@@ -59,7 +59,7 @@
 import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../../ui-mac/src/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
 import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../../ui-mac/src/main/codepuppy-identity"
-import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES } from "../../ui-mac/src/shared/computer-use-service"
+import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE } from "../../ui-mac/src/shared/computer-use-service"
 import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import {
@@ -624,12 +624,15 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     ),
     ...Object.entries(WEB_SEARCH_OFF_TEMPLATES).map(([id, template]) => defineTemplate({ id, sink: "tool-failure", template, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: WRITE_REFUSED_ID, sink: "tool-failure", text: WRITE_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: OPERATION_REFUSED_ID, sink: "tool-failure", text: OPERATION_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
     // SPEC-computer-use BR-08(ADR-005 第 3 层):main 的桌面操控宿主经桥接交回模型的缺权引导、中途断开与包已关的话(computer-use-service.ts)。
     ...Object.entries(COMPUTER_USE_PERMISSION_NOTES).map(([item, text]) => defineText({ id: `tool-failure.computer-use.permission.${item}`, sink: "tool-failure", text, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: "tool-failure.computer-use.interrupted", sink: "tool-failure", text: COMPUTER_USE_INTERRUPTED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: "tool-failure.computer-use.disabled", sink: "tool-failure", text: COMPUTER_USE_DISABLED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    // #2018:桥接服务(resources/cua-mcp/server.ts)连不上宿主时交回的止损句。
+    defineText({ id: "tool-failure.computer-use.unreachable", sink: "tool-failure", text: COMPUTER_USE_UNREACHABLE_NOTE, maxBytes: CAP_DESCRIPTION }),
     ...(Object.entries(POLICY_DENY_DETAIL) as [PolicyDenyReason, string | undefined][]).map(([reason, detail]) =>
       defineTemplate({
         id: policyDenyId(reason),
@@ -669,6 +672,13 @@ export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "u
 export const WRITE_REFUSED_ID = "sandbox.write-refused"
 export const WRITE_REFUSED_NOTE =
   "The system refused this write (operation not permitted). Do not try other ways to write it and do not look for workarounds; stop and tell the user which write was refused."
+/**
+ * #2018: a shell refusal the output shows is not a write (a set-id program such as `ps`, a script's interpreter, a `/dev/tcp`
+ * connection): the same stop, without calling it a write (policy/display.ts `attachWriteDenied`).
+ */
+export const OPERATION_REFUSED_ID = "sandbox.operation-refused"
+export const OPERATION_REFUSED_NOTE =
+  "The system refused this operation (operation not permitted). Do not try other ways to run it and do not look for workarounds; stop and tell the user which operation was refused."
 /**
  * SPEC child-process-write-fence v7 BR-11 (design v6 §4.4 AB4): the user approved, after the fact, the location a command was
  * refused at (v8, design v7 NP7: a folder, or one new path directly in HOME — "folder" would read as HOME being writable).
@@ -742,6 +752,8 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   ]),
   // ── agent-mention-hooks.ts:点名助手的派发指令(`#1669`)────────────────────────────────────────
   defineTemplate({ id: AGENT_MENTION_ID, sink: "agent-mention", template: AGENT_MENTION_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
+  // ── resources/cua-mcp/server.ts:桌面操控桥接服务握手交出的 instructions,引擎渲进 system 段的 <mcp_instructions>(`#2018`)──
+  defineText({ id: "mcp-instructions.computer-use", sink: "system", text: COMPUTER_USE_SERVER_INSTRUCTIONS, maxBytes: CAP_DESCRIPTION }),
   // ── upstream-rehome.ts:`codepuppy` namespace 在 Code Mode 目录里的说明(`#1994`)──────────────────────────
   defineText({ id: REHOME_NAMESPACE_DESCRIPTION_ID, sink: "tool-description", text: REHOME_NAMESPACE_DESCRIPTION, maxBytes: CAP_DESCRIPTION }),
   // ── ui-mac codepuppy-config-injection.ts:cfg.instructions 文件(`#1296`)────────────────

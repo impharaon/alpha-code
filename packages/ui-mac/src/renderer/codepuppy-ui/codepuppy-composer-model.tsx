@@ -30,6 +30,9 @@ import { reconcileAuthSnapshot, subscribeAuthState } from "../auth-recovery"
 import { accountSummary, markAccountSummaryStale, readAccountSummary } from "../account-summary"
 import { catalogFailureReason, catalogSyncedAt, createCatalogRefreshHealth, retryCatalogRefresh } from "./catalog-refresh-health"
 
+/** `#2017`:已应用的平台清单超过这个年龄,后台刷新失败才在选择器底部说明。 */
+const CATALOG_STALE_NOTICE_AGE_MS = 24 * 60 * 60_000
+
 // Debt (#1853) shows the sign before the currency mark: -¥0.50, not ¥-0.50.
 const fmtYuan = (fen: number) => `${fen < 0 ? "-" : ""}¥${(Math.abs(fen) / 100).toFixed(2)}`
 type LoadState<T> =
@@ -415,12 +418,15 @@ export function ModelPickPop(props: {
   const platformNeverFetched = createMemo(() => {
     const failure = catalogFailure().platform
     const current = catalog()
-    return failure && current && current.applied.platformFetchedAt === null ? failure : null
+    return failure && !failure.retrying && current && current.applied.platformFetchedAt === null ? failure : null
   })
+  /* `#2017`:有旧清单时,后台自动刷新失败且清单不到 24 小时 ⇒ 静默照用;手动刷新、需要更新 App、清单过旧才说明。 */
   const staleCatalog = createMemo(() => {
     const failure = catalogFailure().platform
     const at = failure ? catalog()?.applied.platformFetchedAt : null
-    return failure && at ? { failure, at } : null
+    if (!failure || !at || failure.retrying) return null
+    const fresh = Date.now() - Date.parse(at) < CATALOG_STALE_NOTICE_AGE_MS
+    return failure.manual || failure.code === "contract-incompatible" || !fresh ? { failure, at } : null
   })
   const byokRows = createMemo(() => rows().filter((row) => row.group === "byok"))
   // #679:倍数是**相对量**,不说清相对谁就是半句话。基准由平台下发(pricingBasisModelId),

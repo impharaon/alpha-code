@@ -251,18 +251,21 @@ test("D22 ①: a folder right under a one-level writable row (W21's `^<pnpm>/[^/
 }))
 
 test("D22 ②: the prepared folder swapped for a link to elsewhere before it is registered ⇒ refused, nothing signed elsewhere", async () => disk(async (f) => {
-  const work = join(f.root, "work"), location = join(work, "P")
-  mkdirSync(work)
-  const input = await f.describe(location), shown = await f.manager.describeDirectoryAccess(input, 7)
-  f.beforeRegister((directory) => {
-    if (directory !== location) return
-    rmSync(location, { recursive: true })
-    symlinkSync(f.outside, location)
-  })
-  const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: "swapped", decision: "once" }, 7)
+  // Code review r1 M1: the same failure whether the link points at an ordinary folder, HOME or a protected configuration location.
+  for (const [name, elsewhere] of [["outside", f.outside], ["home", f.home], ["config", f.protectedRoot]] as const) {
+    const work = join(f.root, `work-${name}`), location = join(work, "P")
+    mkdirSync(work)
+    const input = await f.describe(location, join(location, "a.txt"), `per_swapped_${name}`), shown = await f.manager.describeDirectoryAccess(input, 7)
+    f.beforeRegister((directory) => {
+      if (directory !== location) return
+      rmSync(location, { recursive: true })
+      symlinkSync(elsewhere, location)
+    })
+    const result = await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: `swapped-${name}`, decision: "once" }, 7)
+    expect({ name, result }).toEqual({ name, result: { outcome: "failed", reason: "grant-failed" } })
+    expect(f.tracker.userOpened.has("sidecar", elsewhere)).toBe(false)
+  }
   expect(f.issued).toEqual([])
-  expect(result).toEqual({ outcome: "failed", reason: "grant-failed" })
-  expect(f.tracker.userOpened.has("sidecar", f.outside)).toBe(false)
   expect(f.tracker.carriedWorkspaces()).toEqual([])
 }))
 

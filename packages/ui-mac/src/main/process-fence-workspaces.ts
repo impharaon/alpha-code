@@ -39,7 +39,7 @@ import { writeLayerFile } from "./layer-file"
 
 import { dirname, isAbsolute, resolve } from "node:path"
 import type { AppEnvironment } from "./codepuppy-environment"
-import { checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
+import { canonicalWorkspacePath, checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { fenceWritesAnyComponent, plannedWriteCovered, planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
 import type { SidecarListener } from "./server"
@@ -391,9 +391,19 @@ export function bootFenceWorkspaceTruth(input: BootFenceWorkspaceTruthInput): Fe
   const tabKey = (name: string, key: string): keyof WorkspaceUnionSources | undefined =>
     name === GLOBAL_RENDERER_STORE ? TAB_KEYS[key] : undefined
 
+  const resolvesToItself = (path: string) => {
+    try {
+      return canonicalWorkspacePath(input.eligibility, path) === resolve(path)
+    } catch {
+      return true
+    }
+  }
   const userOpened: UserOpenedRegistry = {
     register(target) {
       if (target.server !== LOCAL_SIDECAR_SERVER_KEY) return { eligible: false, reason: "not-local" }
+      // exact (the approval path; code review r1 M1): a link put in place of the prepared folder is not that folder, whatever it
+      // points at — refused as such before any HOME or protected-location reason about its target. Not on disk: the check says so.
+      if (target.exact && !resolvesToItself(target.directory)) return { eligible: false, reason: "not-a-directory" }
       // The stored identity is the canonical directory at the moment of the open; exact (the approval path) does not follow a link.
       const candidate = identity(target.directory, true, target.exact ? "stored" : "open")
       if (!candidate.eligible) return { eligible: false, reason: candidate.reason }

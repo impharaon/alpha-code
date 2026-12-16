@@ -589,6 +589,14 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), eligibility, store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
     expect(tracker.userOpened.register({ server: "sidecar", directory: link, exact: true })).toEqual({ eligible: false, reason: "not-a-directory" })
     expect(tracker.userOpened.has("sidecar", outside)).toBe(false)
+    // Code review r1 M1: a link swapped in is refused as not that folder whatever it points at — HOME, or a protected
+    // configuration location — never with the sentence for the place it points to.
+    const config = join(home, ".config", "opencode"), toHome = join(dir, "to-home"), toConfig = join(dir, "to-config")
+    mkdirSync(config, { recursive: true })
+    symlinkSync(home, toHome)
+    symlinkSync(config, toConfig)
+    const guarded = bootFenceWorkspaceTruth({ truthPath: join(state, "guarded.json"), eligibility: { ...eligibility, configFenceRoots: () => [config] }, store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
+    expect([toHome, toConfig].map((directory) => guarded.userOpened.register({ server: "sidecar", directory, exact: true }))).toEqual([{ eligible: false, reason: "not-a-directory" }, { eligible: false, reason: "not-a-directory" }])
     expect(tracker.userOpened.register({ server: "sidecar", directory: folder, exact: true })).toEqual({ eligible: true, server: "sidecar", directory: folder })
     expect(tracker.userOpened.register({ server: "sidecar", directory: link })).toEqual({ eligible: true, server: "sidecar", directory: outside })
   }))

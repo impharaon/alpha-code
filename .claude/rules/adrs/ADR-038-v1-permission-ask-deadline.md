@@ -4,17 +4,17 @@ title: v1 审批请求的应答期限 —— packages/opencode/src/permission/in
 status: accepted
 date: 2026-07-28
 related: [ADR-029, ADR-033, ADR-036, ADR-037]
-issue: https://github.com/jinjunnn/alpha-code/issues/668
+issue: https://github.com/impharaon/alpha-code/issues/668
 ---
 
 > 本 ADR 只做一件事:把**一个文件**(`packages/opencode/src/permission/index.ts`)按
-> [[ADR-029]] §3 的要件从上游同步集移到 **L3 冻结接管**,理由是 [#668](https://github.com/jinjunnn/alpha-code/issues/668)
+> [[ADR-029]] §3 的要件从上游同步集移到 **L3 冻结接管**,理由是 [#668](https://github.com/impharaon/alpha-code/issues/668)
 > 的 owner 裁决(半场 E)要求给 v1 `Permission.ask` 加应答期限,而这个能力在 L0–L2 都表达不出来。
 > 它不改变哪条链路走哪代引擎(那归 [[ADR-036]]),也不新增任何放行路径。
 
 ## 触发需求
 
-[#668](https://github.com/jinjunnn/alpha-code/issues/668) 实测:`packages/opencode/src/permission/index.ts`
+[#668](https://github.com/impharaon/alpha-code/issues/668) 实测:`packages/opencode/src/permission/index.ts`
 的 `Deferred.await(deferred)` **无超时**。[[ADR-036]] 把会话发送退回 v1 之后,v1 的三个内置
 `ask` 门(`external_directory` / `read *.env*` / `doom_loop`)与用户自配的任何 `ask` 一旦触发,
 在没有应答者时会让工具回合**无限期挂起**:无 toast、无系统通知、无时间线条目,用户唯一的逃生口

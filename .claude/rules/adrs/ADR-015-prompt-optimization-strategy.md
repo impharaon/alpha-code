@@ -19,7 +19,7 @@ related: [ADR-002, ADR-004, ADR-005, ADR-007, ADR-009, ADR-014]
 
 - **Tier 1 — identity 能力感知(已实现)**:`alpha-identity.ts` 从"只报产品名"升级为 `buildAlphaIdentity(caps)`,按 session 追加**事实型**能力行——websearch 对所有 provider 放开(ADR-009)、cloud dispatch 网关已连(ADR-002 派发接缝)。**behavior-neutral**:只陈述"X 可用",不指导如何写代码。`sidecar.ts:injectAlphaConfig` 按 env 探测能力(`OPENCODE_ENABLE_EXA`/`ALPHA_WEBSEARCH_DISABLE`、`ALPHA_CLOUD_MCP_URL`+`ALPHA_CLOUD_TOKEN`)。
 
-- **Tier 2 — 能力扩展只走 harness**:任何"让 agent 会做更多事"的诉求**一律走零-fork 接缝**(`.opencode/tool`、MCP `mcp.servers`、`.opencode/skill`、`.opencode/agent`;见 ADR-002/ADR-014),**不写进提示词**。这是"提升能力边界"的真正出口。配套产出 harness 扩展清单(见 [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/jinjunnn/projects/2),随 ADR-014 定制中心推进)。
+- **Tier 2 — 能力扩展只走 harness**:任何"让 agent 会做更多事"的诉求**一律走零-fork 接缝**(`.opencode/tool`、MCP `mcp.servers`、`.opencode/skill`、`.opencode/agent`;见 ADR-002/ADR-014),**不写进提示词**。这是"提升能力边界"的真正出口。配套产出 harness 扩展清单(见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2),随 ADR-014 定制中心推进)。
 
 - **Tier 3 — 提示词行为有限调优(新接缝,本 ADR 引入)**:允许在 **alpha 自有指令层**有限地调优 agent 行为,两条通道:
   - **全局行为层** `alpha-behavior.ts` → `alpha-behavior.md`:**与 identity 物理分离**、独立可关(`ALPHA_BEHAVIOR_DISABLE`)。首个实例(2026-06-23):"按问题实质校准回答长度"修复回答过短——routine 操作保持简洁,explain/analyze/design 类给出完整推理与取舍,且**不许 filler**。

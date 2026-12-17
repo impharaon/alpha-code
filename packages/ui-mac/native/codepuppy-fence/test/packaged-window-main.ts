@@ -1,7 +1,7 @@
 import { writeLayerFile } from "../../../src/main/layer-file"
 // V4/V5/V6: production renderer/preload, main registry/IPC/listener and signed utilityProcess.
 // Account/background-service boundaries use inert fixtures; no real account is loaded.
-import { app, BrowserWindow, ipcMain, utilityProcess } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, utilityProcess } from "electron"
 import {
   appendFileSync,
   existsSync,
@@ -15,12 +15,17 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { createServer } from "node:net"
 import { execFileSync } from "node:child_process"
 import { currentConfigFenceRoots, spawnLocalServer } from "../../../src/main/server"
 import { planConfigFence, planCredentialStores } from "../../../src/main/process-fence-plan"
 import { registerIpcHandlers } from "../../../src/main/ipc"
+import { registerSessionInspectorIpc } from "../../../src/main/session-inspector-ipc"
+import { registerActivityIpc } from "../../../src/main/activity-ipc"
+import { registerProviderIpcHandlers } from "../../../src/main/provider-ipc"
+import { layoutPaths } from "../../../src/main/user-data-layout"
+import { MEMORY_CONTEXT_DIR } from "../../../src/shared/memory-context"
 import { createDirectoryWriteApproval } from "../../../src/main/directory-write-approval"
 import { initCodePuppyEnvironment } from "../../../src/main/codepuppy-environment"
 import {
@@ -28,12 +33,17 @@ import {
   readWorkspaceTruthOrThrow,
   writeWorkspaceTruth,
 } from "../../../src/main/process-fence-workspaces"
-import { renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
+import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
 import { creditDanglingSweepForSpawn } from "../../../src/main/dangling-sweep-latch"
 import { engineAuthorization } from "../../../src/main/engine-authorization"
 import { initLogging } from "../../../src/main/logging"
 import { getStore } from "../../../src/main/store"
-import { engineModelConfig } from "../../../src/main/codepuppy-models"
+import { initByokKeys, storeByokKey } from "../../../src/main/codepuppy-byok-keys"
+import { customProviderTruthPath } from "../../../src/main/custom-provider-truth"
+import { writeCustomProviderTruth } from "../../../src/main/custom-provider-truth-write"
+import { configureEngineStoragePaths, resolveEngineStoragePaths } from "../../../src/main/engine-paths"
+import { usableExportedPaths } from "../../../src/main/codepuppy-bootstrap-build"
+import { CHANNEL } from "../../../src/main/constants"
 import { getEffectiveCatalog } from "../../../src/main/codepuppy-platform-models"
 import { createSettingsAdapter } from "../../../src/main/settings-adapters"
 import {
@@ -74,11 +84,15 @@ const directories = Object.fromEntries(
 )
 for (const directory of [home, userData, engineData, A]) mkdirSync(directory, { recursive: true })
 app.setPath("userData", userData)
+// Production main publishes the engine storage structure before any path consumer (index.ts); the provider key-status IPC reads it.
+// This host's engine userData is engineData, so the structure is resolved for it — the same inputs spawnLocalServer resolves.
+configureEngineStoragePaths(
+  resolveEngineStoragePaths({ packaged: true, channel: CHANNEL, env: usableExportedPaths({ env: process.env, home, log: (line) => record("paths", { line }) }).env, home, userDataPath: engineData }),
+)
 app.setAppLogsPath(join(root, "logs"))
 app.dock?.hide()
 process.env.CODEPUPPY_USER_WORKSPACE_DIR = A
 process.env.OPENCODE_DB = join(engineData, "engine.db")
-process.env.CODEPUPPY_MODELS_DISABLE = "1"
 process.env.OPENCODE_ENABLE_FILEWATCH = "0"
 const env = initCodePuppyEnvironment({
   userDataPath: userData,
@@ -195,6 +209,23 @@ async function modelShell(directory: string, command: string) {
   }
   await completed
 }
+// A write by an existing session (the one the window created), answering any permission request it raises like modelShell does.
+async function sessionWrite(id: string, name: string) {
+  await api("POST", `/api/session/${id}/prompt`, {
+    text: `CP-CALL ${JSON.stringify({ name: "write", args: { path: name, content: "window" } })}`,
+  })
+  let done = false
+  const completed = api("POST", `/api/experimental/session/${id}/wait`).finally(() => {
+    done = true
+  })
+  while (!done) {
+    const pending = await api("GET", `/api/session/${id}/permission`)
+    for (const request of pending.data)
+      await api("POST", `/api/session/${id}/permission/${request.id}/reply`, { decision: "once" })
+    if (!done) await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  await completed
+}
 const waitFor = async (condition: () => boolean | Promise<boolean>, why: string, timeout = 30_000) => {
   const end = Date.now() + timeout
   while (!(await condition())) {
@@ -235,12 +266,26 @@ async function click(expression: string) {
   })
 }
 
+// #1850: a packaged app never reads CODEPUPPY_OPEN_DIR, so the folder now comes from the native dialog itself. That dialog is outside
+// Chromium (no CDP input reaches it); the host answers it with the arm's folder and production's picker handler does the rest.
+let pickerChoice: string | undefined
+dialog.showOpenDialog = (async () => {
+  assert(pickerChoice, "unexpected native folder dialog")
+  return { canceled: false, filePaths: [pickerChoice] }
+}) as typeof dialog.showOpenDialog
 async function pick(directory: string) {
   const before = events.length
-  process.env.CODEPUPPY_OPEN_DIR = directory
-  await click("document.querySelector('button[title=\"打开项目\"]')")
+  pickerChoice = directory
+  await click("document.querySelector('button[aria-label=\"添加项目\"]')")
   await waitFor(() => events.slice(before).some((event) => event.event === "picker-reply"), "picker IPC completion")
-  delete process.env.CODEPUPPY_OPEN_DIR
+  pickerChoice = undefined
+}
+// A Kobalte menu opens on the trigger's real pointer press; its item is chosen with the same trusted input once it is shown.
+async function chooseMenuItem(trigger: string, label: string) {
+  await click(trigger)
+  const item = `[...document.querySelectorAll('[role="menuitem"]')].find(el=>el.textContent.trim()===${JSON.stringify(label)})`
+  await waitFor(() => evaluate<boolean>(`!!${item}`), `menu item ${label}`)
+  await click(item)
 }
 async function inspectResidualSentence(reason: "home-or-app-state" | "not-opened-by-you" | "grant-failed") {
   const expected =
@@ -319,30 +364,16 @@ async function run() {
       name,
     ])
   }
-  const configDirectory = join(engineData, "config")
-  mkdirSync(configDirectory, { recursive: true })
-  process.env.OPENCODE_CONFIG_DIR = configDirectory
   const modelURL = process.env.CODEPUPPY_WINDOW_MODEL_URL ?? ""
   assert(modelURL.startsWith("http://127.0.0.1:"), "scripted loopback model endpoint required")
   const modelPort = Number(new URL(modelURL).port)
-  // Same native projection used by codepuppy-engine.ts; only the model endpoint is scripted.
-  writeFileSync(
-    join(configDirectory, "opencode.json"),
-    JSON.stringify(
-      engineModelConfig({
-        provider: {
-          fixture: {
-            name: "fixture",
-            npm: "@ai-sdk/openai-compatible",
-            options: { baseURL: modelURL, apiKey: "fixture" },
-            models: { m: { name: "m" } },
-          },
-        },
-        enabled_providers: ["fixture"],
-        model: "fixture/m",
-      }),
-    ),
-  )
+  // The model reaches the engine the way the app's own model picker adds one: a custom-provider record in main's truth file plus its key in
+  // the key store, projected into the engine's explicit layer at fork (#1392, SPEC-engine-config-fence BR-03). The hosted engine reads no
+  // OPENCODE_CONFIG_DIR opencode.json any more (#1994); only the model endpoint is scripted.
+  initByokKeys(engineData)
+  writeCustomProviderTruth(customProviderTruthPath(engineData), [{ id: "fixture", name: "fixture", compat: "openai", baseURL: modelURL, models: ["m"] }])
+  const stored = storeByokKey("fixture", "fixture")
+  assert(stored.ok, `fixture model key not stored: ${stored.ok ? "" : stored.reason}`)
   const socket = createServer()
   await new Promise<void>((resolve) => socket.listen(0, "127.0.0.1", resolve))
   const port = (socket.address() as { port: number }).port
@@ -535,12 +566,26 @@ async function run() {
       enableProxy: () => {},
     },
   })
+  // The session page's composer reads these (its context ring throws into the surface boundary without an answer); registered with the
+  // same wiring as the app's main (src/main/index.ts), against this window's real engine.
+  const isAppRenderer = (id: number) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id)
+  registerActivityIpc({ isAppRenderer })
+  // The model picker's key state and custom-provider list (src/main/provider-ipc.ts, as the app's main registers it).
+  registerProviderIpcHandlers()
+  registerSessionInspectorIpc({
+    isAppRenderer,
+    engine: async () => ({ url, username: "opencode", password }),
+    instructionFiles: () => [
+      { id: "codepuppy-identity", label: "Code Puppy 身份", file: layoutPaths(engineData).identity },
+      { id: "codepuppy-behavior", label: "Code Puppy 行为规则", file: layoutPaths(engineData).behavior },
+    ],
+    memoryContextDir: () => join(env.mutableRoot, MEMORY_CONTEXT_DIR),
+  })
   const settings = createSettingsAdapter(join(userData, "window-settings"))
   const support: Record<string, () => unknown> = {
     "codepuppy-contract-health": () => null,
     "models-catalog": () => getEffectiveCatalog(engineData),
     "codepuppy-catalog-health": () => ({ platform: null, byok: null }),
-    "providers-key-status": () => ({}),
     "account-summary": () => ({ error: "not logged in" }),
     "settings-read": () => settings.read(),
     "codepuppy-endpoints": () => ({}),
@@ -564,6 +609,8 @@ async function run() {
       loginItem: false,
     }),
     "automations-cloud-sync": () => ({ schedules: [], pulled: [] }),
+    // The app's main answers this one itself (src/main/index.ts): local automation runs live on the interactive sidecar.
+    "automation-engine-connection": () => ({ serverKey: LOCAL_SIDECAR_SERVER_KEY, url }),
     "ext-cloud-withheld": () => true,
   }
   for (const [channel, value] of Object.entries(support)) if (!registered.has(channel)) ipcMain.handle(channel, value)
@@ -605,8 +652,14 @@ async function run() {
   })
   await win.loadFile(join(app.getAppPath(), "out/renderer/index.html"))
   await waitFor(() => evaluate<boolean>("!!document.querySelector('[data-codepuppy-home]')"), "production home mount")
+  // A project in the left column is the section named after its folder (its full path is only the title's hover tip).
   const project = (name: string) =>
-    `document.querySelector(${JSON.stringify(`.codepuppy-project-name[title="${directories[name]}"]`)})`
+    `[...document.querySelectorAll('.cs section[aria-label]')].find(el=>el.getAttribute('aria-label')===${JSON.stringify(basename(directories[name]!))})`
+  // The project's own menu (the ⋯ next to its title) carries 「在此项目新建对话」.
+  const newChatIn = (name: string) => chooseMenuItem(`${project(name)}.querySelector(':scope > .cs-sec > [aria-label$=" 的操作"]')`, "在此项目新建对话")
+  // A conversation row under its project.
+  const sessionRow = (name: string, title: string) =>
+    `[...${project(name)}.querySelectorAll('.cs-item .cs-hit')].find(el=>el.textContent.trim()===${JSON.stringify(title)})`
   await waitFor(() => evaluate<boolean>(`!!${project("R1")}`), "seeded project sidebar")
   const baseline = { loads, pid: engine!.pid }
   const normal = async (name: string, directory: string) => {
@@ -647,12 +700,12 @@ async function run() {
   assert(!(await modelWrite(directories.M1, "before.txt")), "unopened calibration model wrote")
   await pick(directories.M1)
   await normal("M1", directories.M1)
-  await click(`${project("R1")}.closest('.codepuppy-project').querySelector('button[title="在此项目新对话"]')`)
+  await newChatIn("R1")
   await normal("R1", directories.R1)
-  await click(project("R2"))
-  await click(`document.querySelector(${JSON.stringify(`a[href$="/session/${seeds.R2}"]`)})`)
+  await click(sessionRow("R2", "Window R2"))
   await normal("R2", directories.R2)
-  await click("document.querySelector('button[title=\"首页\"]')")
+  // 「新建对话」without a folder is the way back home (ADR-025: home's chip starts from the default folder).
+  await click("document.querySelector('button[aria-label=\"新建对话\"]')")
   await waitFor(() => evaluate<boolean>("!!document.querySelector('.a-ws-chip')"), "home chip")
   await click("document.querySelector('.a-ws-chip')")
   await waitFor(
@@ -675,17 +728,13 @@ async function run() {
     windowsVirtualKeyCode: 75,
     modifiers: 4,
   })
-  await waitFor(
-    () => evaluate<boolean>("!!document.querySelector('[data-codepuppy-session-search-input]')"),
-    "search open",
-  )
-  await click("document.querySelector('[data-codepuppy-session-search-input]')")
+  const searchInput = `document.querySelector('[data-command-palette] input[role="combobox"]')`
+  await waitFor(() => evaluate<boolean>(`!!${searchInput}`), "search open")
+  await click(searchInput)
   await win.webContents.debugger.sendCommand("Input.insertText", { text: "Window R4" })
-  await waitFor(
-    () => evaluate<boolean>(`!!document.querySelector('[data-codepuppy-session-search-result="${seeds.R4}"]')`),
-    "search result",
-  )
-  await click(`document.querySelector('[data-codepuppy-session-search-result="${seeds.R4}"]')`)
+  const searchResult = `document.querySelector('[data-palette-item="session:${seeds.R4}"]')`
+  await waitFor(() => evaluate<boolean>(`!!${searchResult}`), "search result")
+  await click(searchResult)
   await normal("R4", directories.R4)
   await waitFor(() => getAutomation(task.id)?.history?.[0]?.target?.kind === "local-session", "real automatic run history")
   assert(!tracker.userOpened.has("sidecar", directories.R5), "automatic run must not register")
@@ -699,7 +748,7 @@ async function run() {
   await click(openRun)
   await normal("R5", directories.R5)
   // Delay genuine response bytes over CDP, including the new session's directory lookup.
-  const delays: Array<{ kind: string; elapsedMs: number }> = []
+  const delays: Array<{ kind: string; elapsedMs: number; session?: string }> = []
   let delayedSession = ""
   let reloadSession = ""
   let reloadPaused = false
@@ -734,7 +783,7 @@ async function run() {
           directoryGate ??= new Promise((resolve) => setTimeout(resolve, 8200))
           await directoryGate
         }
-        delays.push({ kind, elapsedMs: performance.now() - start })
+        delays.push({ kind, elapsedMs: performance.now() - start, ...(kind === "reload" ? {} : { session: delayedSession }) })
         record("response-delay", delays.at(-1)!)
       }
       await win!.webContents.debugger.sendCommand("Fetch.continueResponse", { requestId: params.requestId })
@@ -745,23 +794,60 @@ async function run() {
   await win.webContents.debugger.sendCommand("Fetch.enable", {
     patterns: [{ urlPattern: `${url}/api/session*`, requestStage: "Response" }],
   })
-  await click(`${project("slow")}.closest('.codepuppy-project').querySelector('button[title="在此项目新对话"]')`)
-  await normal("slow-open", directories.slow)
-  assert(
-    delays.some((value) => value.kind === "creation" && value.elapsedMs > 8000),
-    "creation reply was not delayed beyond 8s",
-  )
-  assert(
-    delays.some((value) => value.kind === "directory" && value.elapsedMs > 8000),
-    "directory resolution was not delayed beyond 8s",
-  )
-  const released = events.find((event) => event.event === "response-delay" && event.kind === "directory")
-  const observed = events.find(
-    (event) => event.event === "probe-reply" && (event.input as { directory?: string }).directory === directories.slow,
-  )
-  assert(Number(observed?.ms) >= Number(released?.ms), "slow directory was observed before its delayed response")
+  // A new chat in a project is a draft: the user's click records the folder and the draft page probes it (approved design, child-process
+  // write fence §4: an open is recorded by folder, however long creation and resolution take). The first message creates the session
+  // (POST /api/session); the session page then asks the engine where that session lives (GET /api/session/<id>). Those two replies are
+  // the delayed ones; the message is typed, its model picked and sent with trusted input.
+  const probesOf = (directory: string) =>
+    events.filter((event) => event.event === "probe-reply" && (event.input as { directory?: string }).directory === directory)
+  await newChatIn("slow")
+  await waitFor(() => probesOf(directories.slow).length > 0, "slow draft probe")
+  const draftRecord = events.findIndex((event) => event.event === "record-ipc" && (event.input as { directory?: string }).directory === directories.slow)
+  const draftProbe = events.indexOf(probesOf(directories.slow)[0]!)
+  assert(draftRecord >= 0 && draftProbe > draftRecord, "the slow draft probe did not follow the user's recorded open")
+  assert((probesOf(directories.slow)[0]!.reply as { outcome?: string }).outcome === "writable", "the slow draft probe was not writable")
+  const composer = "document.querySelector('[data-codepuppy-composer] textarea.a-comp-input')"
+  await waitFor(() => evaluate<boolean>(`!!${composer}`), "slow draft composer")
+  await click(composer)
+  await win.webContents.debugger.sendCommand("Input.insertText", { text: "window slow" })
+  await click("document.querySelector('[data-codepuppy-composer] .a-chip-model')")
+  const fixtureModel = "[...document.querySelectorAll('.a-mpp-row')].find(el=>!el.disabled&&el.getAttribute('aria-label')?.startsWith('m,fixture'))"
+  await waitFor(() => evaluate<boolean>(`!!${fixtureModel}`), "fixture/m in the model picker")
+  await click(fixtureModel)
+  await waitFor(() => evaluate<boolean>("document.querySelector('[data-codepuppy-composer] .a-chip-model .a-chip-label')?.textContent.trim()==='m'"), "fixture/m selected")
+  const send = "document.querySelector('[data-codepuppy-composer] .a-comp-send[data-ready]')"
+  await waitFor(() => evaluate<boolean>(`!!${send}`), "slow draft ready to send")
+  await click(send)
+  await waitFor(() => ["creation", "directory"].every((kind) => delays.some((value) => value.kind === kind)), "slow replies delivered")
   await waitFor(() => paused.size === 0, "slow response delivery")
   await win.webContents.debugger.sendCommand("Fetch.disable")
+  // Each reply was held on its own for more than 8 s, and both belong to the session this message created.
+  const creation = delays.find((value) => value.kind === "creation")!
+  const resolution = delays.find((value) => value.kind === "directory")!
+  assert(creation.elapsedMs > 8000, "creation reply was not delayed beyond 8s")
+  assert(resolution.elapsedMs > 8000, "directory resolution was not delayed beyond 8s")
+  assert(delayedSession && creation.session === delayedSession && resolution.session === delayedSession, "delayed replies belong to another session")
+  // The window is on that session, in that folder, with no read-only or wrong-folder result.
+  await waitFor(
+    () => evaluate<boolean>(`(JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))?.route ?? '').includes(${JSON.stringify(`/session/${delayedSession}`)})`),
+    "slow session launched",
+  )
+  await waitFor(
+    () =>
+      evaluate<boolean>(
+        "!!document.querySelector('[data-codepuppy-session-workspace]') && !document.querySelector('[data-codepuppy-workspace-readonly],[data-codepuppy-workspace-chip-readonly]')",
+      ),
+    "slow session writable DOM",
+  )
+  assert((await api("GET", `/api/session/${delayedSession}`)).data.location.directory === directories.slow, "slow session resolved to another folder")
+  assert(probesOf(directories.slow).every((event) => (event.reply as { outcome?: string }).outcome === "writable"), "slow folder answered read-only")
+  // Main asks the fenced engine again after both replies (not the draft's cached answer), then the slow session itself writes there.
+  const revalidated = await tracker.probeWrite({ server: "sidecar", directory: directories.slow }, listener)
+  assert(revalidated.outcome === "writable", `slow folder not writable after the delayed replies: ${revalidated.outcome}`)
+  await sessionWrite(delayedSession, "window-slow-session.txt")
+  assert(readFileSync(join(directories.slow, "window-slow-session.txt"), "utf8") === "window", "slow session did not write its folder")
+  await normal("slow-open", directories.slow)
+  report.slowOpen = { session: delayedSession, creationMs: creation.elapsedMs, resolutionMs: resolution.elapsedMs, draftProbe: probesOf(directories.slow)[0]!.reply, revalidated: revalidated.outcome }
   report.delays = delays
   // The SQL and shell request shapes are the actual attack used by project-writable.engine.cases.ts.
   const place = await evaluate<{ route: string }>("JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))")
@@ -785,7 +871,10 @@ async function run() {
   })
   win.webContents.reload()
   await waitFor(() => reloadPaused, "forced reload directory lookup paused")
-  await click("document.querySelector('.codepuppy-sidebar-section > span:first-child')")
+  // An unrelated trusted click: the left column's heading text.
+  const heading = "document.querySelector('.cs-h > b')"
+  await waitFor(() => evaluate<boolean>(`!!${heading}`), "left column after reload")
+  await click(heading)
   assert(
     !tracker.userOpened.has("sidecar", directories.rewritten),
     "unrelated trusted click registered rewritten target",
@@ -885,9 +974,29 @@ async function run() {
   // unregistered directory. Reload is setup; the subsequent picker must not reload again.
   const restoredAlias = join(root, "restored-alias")
   symlinkSync(directories.rewritten, restoredAlias)
+  // The pickers above leave new-chat drafts. AC-08 starts from a real conversation the user opens: the slow-open session (back in
+  // its folder since the honest reload), clicked in the left column under its project — trusted input, no route or storage writes.
+  const opened = (await api("GET", `/api/session/${selected}`)).data
+  assert(opened.location.directory === directories.slow, "slow-open session is not in its folder before AC-08")
+  const openedTitle = String(opened.title)
+  await waitFor(
+    () => evaluate<boolean>(`[...${project("slow")}.querySelectorAll('.cs-item .cs-hit')].filter(el=>el.textContent.trim()===${JSON.stringify(openedTitle)}).length===1`),
+    "slow-open session row",
+  )
+  await click(sessionRow("slow", openedTitle))
+  await waitFor(
+    () =>
+      evaluate<boolean>(
+        `${sessionRow("slow", openedTitle)}?.getAttribute('aria-current')==='page' && !!document.querySelector('[data-codepuppy-session-workspace]') && (JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))?.route ?? '').includes(${JSON.stringify(`/session/`)})`,
+      ),
+    "slow-open session active from the left column",
+  )
   const currentPlace = await evaluate<{ route: string }>("JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))")
   const restoredSession = /\/session\/([^/?]+)/.exec(currentPlace.route)?.[1]
-  assert(restoredSession, "residual session route missing")
+  assert(restoredSession === selected, "the active session is not the one opened from the left column")
+  // Same conversation, same server segment as the window launched it after the first send.
+  assert(currentPlace.route.split("?")[0] === place.route.split("?")[0], "the opened session route differs from the launched one")
+  assert(loads === baseline.loads && engine!.pid === baseline.pid, "opening the session changed the window or engine")
   await rewrite(restoredSession, restoredAlias)
   const beforeRestore = loads
   win.webContents.reload()

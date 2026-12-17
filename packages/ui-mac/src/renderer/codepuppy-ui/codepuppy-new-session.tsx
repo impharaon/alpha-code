@@ -60,9 +60,12 @@ export function CodePuppyNewSession(props: {
   // 整叶重挂一次;composer 内容经 newSessionDraftStash 在卸载时捕获、重挂后取回(与切目录同一
   // 条路),不丢。写成 effect 而不是挂载一次:sidecar 迟就绪时 key 从 undefined 变可用,那扇窗
   // 里建的 draft 也要钉住;key 缺席时不猜 —— 那时 store 无 client,`startChat` 本来也发不出去。
+  // #2024:首发晋升(index.tsx 先 `tabs.promoteDraft` 再导航)后 draft 已不在页签里 —— 那不是
+  // 「server 不同」;再写一份新页签数组会让本 effect 自己反复重跑,晋升抛错、导航永远到不了。
   createEffect(() => {
     const key = props.serverKey()
-    if (!key || tabs.draft(props.draftId)?.server === key) return
+    const draft = tabs.draft(props.draftId)
+    if (!key || !draft || draft.server === key) return
     tabs.updateDraft(props.draftId, { server: key })
   })
 

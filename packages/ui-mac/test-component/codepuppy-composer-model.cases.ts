@@ -6020,6 +6020,104 @@ describe("media attachments in the production composer", () => {
     expect(cancelled).toEqual(["/outside/removed.mp4", "/outside/pending.mp4"])
   })
 
+  // #2021: an attached video or recording is the content of the message on its own — no fabricated question.
+  // What goes out is the user's (empty, non-synthetic) text part followed by the media metadata part.
+  const mediaOnlyApi = (media: unknown) =>
+    installApi({ extras: { attachments: {
+      media: async () => media,
+      mediaDuration: () => new Promise<number | null>(() => {}),
+      cancelMediaDuration: () => {},
+      stage: async () => { throw new Error("media must not be copied") },
+    } } })
+  const attach = (host: HTMLElement, entry: string, file: File) => {
+    if (entry === "drop") {
+      const event = new Event("drop", { bubbles: true, cancelable: true })
+      Object.defineProperty(event, "dataTransfer", { value: { types: ["Files"], files: [file] } })
+      host.querySelector("[data-codepuppy-composer]")!.dispatchEvent(event)
+      return
+    }
+    const input = host.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(input, "files", { configurable: true, value: [file] })
+    input.dispatchEvent(new Event("change", { bubbles: true }))
+  }
+  const pressEnter = (host: HTMLElement) =>
+    host.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+
+  test.each(["drop", "picker"])("#2021 home %s: media alone with no text is sendable at once and starts the chat with an empty body plus its metadata", async (entry) => {
+    const sent: Array<{ text: string; parts: unknown[] }> = []
+    const media = { kind: "video" as const, path: "/outside/会议.mov", name: "会议.mov", bytes: 2_148_252_450, durationMs: null }
+    mediaOnlyApi({ ok: true, media })
+    const mounted = mount(() => createComponent(CodePuppyComposerRuntime, {
+      mode: "home", directory: () => "/project", command,
+      projects: { ...projects, startChat: async (_directory, text, parts) => { sent.push({ text, parts: parts ?? [] }); return startedAs("session") } },
+      modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} },
+    }))
+    await waitFor(() => expect(composerModel()).not.toBeNull())
+    const send = mounted.host.querySelector<HTMLButtonElement>(".a-comp-send")!
+    // The empty draft is not a message.
+    expect(send.disabled).toBe(true)
+    pressEnter(mounted.host)
+    await flush()
+    expect(sent).toEqual([])
+    const file = new File([], media.name, { type: "video/quicktime" })
+    Object.defineProperty(file, "size", { value: media.bytes })
+    attach(mounted.host, entry, file)
+    await waitFor(() => expect(mounted.host.querySelector('.a-comp-att[data-kind="video"]')).not.toBeNull())
+    // The duration probe never answers here: sending does not wait for it.
+    await waitFor(() => expect(send.disabled).toBe(false))
+    send.click()
+    await waitFor(() => expect(sent).toHaveLength(1))
+    expect(sent[0]).toEqual({ text: "", parts: [{ type: "text", text: "", synthetic: true, metadata: { "codepuppy.media": media } }] })
+    mounted.dispose()
+  })
+
+  test("#2021 session: media alone with no text goes out through promptAsync as an empty body plus its metadata, from Enter as well", async () => {
+    const media = { kind: "audio" as const, path: "/outside/录音.m4a", name: "录音.m4a", bytes: 52_000_000, durationMs: null }
+    mediaOnlyApi({ ok: true, media })
+    const prompts: Array<Record<string, unknown>> = []
+    const client = { command: { list: async () => ({ data: [] }) }, session: { promptAsync: async (args: Record<string, unknown>) => { prompts.push(args); return {} } } }
+    const mounted = mount(() => createComponent(CodePuppyComposerRuntime, {
+      mode: "session", directory: () => "/A", sessionID: () => "A", command,
+      projects: { ...projects, sdk: () => engineClientOf(client) as never },
+      modelContract: { list: async () => platformModels, current: async () => ({ providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id }), switch: async () => {} },
+      sessionDock: { messages: () => [], running: () => false, approvalPending: () => false },
+    }))
+    await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
+    attach(mounted.host, "picker", new File([], media.name, { type: "audio/mp4" }))
+    await waitFor(() => expect(mounted.host.querySelector('.a-comp-att[data-kind="audio"]')).not.toBeNull())
+    await waitFor(() => expect(mounted.host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(false))
+    pressEnter(mounted.host)
+    await waitFor(() => expect(prompts).toHaveLength(1))
+    expect(prompts[0]).toMatchObject({
+      sessionID: "A",
+      parts: [{ type: "text", text: "" }, { type: "text", text: "", synthetic: true, metadata: { "codepuppy.media": media } }],
+    })
+    await waitFor(() => expect(mounted.host.querySelector('.a-comp-att[data-kind="audio"]')).toBeNull())
+    mounted.dispose()
+  })
+
+  test("#2021 a media card that failed to attach, or a picture alone, still leaves an empty draft unsendable", async () => {
+    const sent: unknown[] = []
+    mediaOnlyApi({ ok: false, reason: "source_unreadable" })
+    const mounted = mount(() => createComponent(CodePuppyComposerRuntime, {
+      mode: "home", directory: () => "/project", command,
+      projects: { ...projects, startChat: async (...args) => { sent.push(args); return startedAs("session") } },
+      modelContract: { list: async () => platformModels, current: async () => undefined, switch: async () => {} },
+    }))
+    await waitFor(() => expect(composerModel()).not.toBeNull())
+    attach(mounted.host, "picker", new File([], "会议.mov", { type: "video/quicktime" }))
+    await waitFor(() => expect(mounted.host.querySelector('.a-comp-att[data-kind="failed"]')).not.toBeNull())
+    // A 1×1 PNG (the same bytes as attachment-cards.cases.ts).
+    const png = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0))
+    attach(mounted.host, "drop", new File([png], "截图.png", { type: "image/png" }))
+    await waitFor(() => expect(mounted.host.querySelector('.a-comp-att[data-kind="image"]')).not.toBeNull())
+    expect(mounted.host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(true)
+    pressEnter(mounted.host)
+    await flush()
+    expect(sent).toEqual([])
+    mounted.dispose()
+  })
+
   test("a pending selected media registration belongs to its draft after remount", async () => {
     const pending = deferred<{ ok: true; media: { kind: "audio"; path: string; name: string; bytes: number; durationMs: null } }>()
     installApi({ extras: { attachments: { media: () => pending.promise, mediaDuration: async () => null, cancelMediaDuration: () => {}, stage: async () => { throw new Error("not a document") } } } })

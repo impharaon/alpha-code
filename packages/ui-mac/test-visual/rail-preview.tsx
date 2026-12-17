@@ -5,7 +5,6 @@
 // 文件字节来自仓库里的真实样本(Office 结构闸要读真 OOXML)。
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
-import "../src/renderer/design-system/components.css"
 import "../src/renderer/codepuppy-ui/session-workspace/session-workspace.css"
 import { createPreviewStore, SessionRightRail } from "../src/renderer/features/preview"
 import { Button, StartupScreen } from "../src/renderer/design-system"
@@ -19,6 +18,9 @@ import png from "../src/renderer/brand/brand-mark.png?url"
 import { createEngineOutput, type TerminalSessions } from "../src/renderer/stores/terminal-channel"
 import { createTerminalView, type TerminalView } from "../src/renderer/services/terminal-renderer"
 import type { CodePuppyTerminalEngineChannel } from "../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-core"
+// 与生产入口同序:功能模块的样式(preview.css 等)先进,设计系统 components.css 后进(shell/app-shell.tsx)。
+// 同特异性的覆写在这里与真实应用同输同赢,不会在场景里假绿。
+import "../src/renderer/design-system/components.css"
 
 const SAMPLES: Record<string, string> = { "report.docx": docx, "deck.pptx": pptx, "sheet.xlsx": xlsx, "chart.png": png, "docs/assets/price-bands.png": png }
 // 0.3.7 #file-preview-code / #file-preview-md:代码(含一行超宽)、6000 行的大文件与一份带表格、提示块、相对图片、远程图、代码块、链接的 Markdown。
@@ -35,6 +37,8 @@ const TEXT: Record<string, string> = {
     WIDE,
     ...Array.from({ length: 44 }, (_, i) => `export const limit${i} = ${i * 10} // 第 ${i} 档`),
   ].join("\n"),
+  // 0.3.9 实机复验打开的那份:对话里生成的 sample.md。
+  "sample.md": "# Sample\n\n正文。",
   "src/big.ts": Array.from({ length: 6000 }, (_, i) => `export const value${i + 1} = ${i + 1} // line ${i + 1}`).join("\n"),
   // 名字很长的 Markdown:窄右栏里页签标题省略,不压到「预览 | 源码」与「⋯」上。
   "docs/2026 年第三季度各渠道价格带复盘与下季度门店扩张计划.md": "# 长标题\n\n正文。",
@@ -143,6 +147,9 @@ Object.defineProperty(window, "api", {
 const terminalScene = new URLSearchParams(location.search).get("scene") === "terminal"
 // `?review=1`:会话右栏(生产 SessionRightRail)多一个「审查」页签,四个页签同排在默认 400px 宽里,量窄栏的页签栏。
 const reviewTab = new URLSearchParams(location.search).has("review")
+// `&count=N` / `&running=1`:审查页签的改动数角标与终端页签的运行点(SessionRightRail 自己的 reviewCount / terminalActive)。
+const reviewCount = Number(new URLSearchParams(location.search).get("count")) || undefined
+const terminalRunning = new URLSearchParams(location.search).has("running")
 const views = new Map<string, TerminalView>()
 const [focusRequest, setFocusRequest] = createSignal<string>()
 const terminalSessions = {
@@ -218,6 +225,8 @@ render(
           <aside class="a-swk-rail-host" style={{ width: "400px" }}>
             <SessionRightRail
               store={preview}
+              reviewCount={reviewCount ? () => reviewCount : undefined}
+              terminalActive={terminalRunning ? () => true : undefined}
               review={() => null}
               terminal={() => null}
               files={{ workspace: { serverKey: identity.serverKey, directory }, sessionID: identity.sessionID, listDir: async () => [] }}

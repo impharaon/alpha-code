@@ -98,13 +98,16 @@ const server = {
 const [dockMessages, setDockMessages] = solid.createSignal<Array<{ role: "user" | "assistant"; agent: string; id?: string; parentID?: string; time?: { created: number } }> | undefined>([])
 // 叶从自有 stores 取页签、服务器与同步 store(#1911);三处都换成上面的可观测替身,其余导出照用生产实现。
 const tabsStore = await import("../src/renderer/stores/tabs")
+/** #2024:置位时叶拿到的是**生产**页签 store(`createTabsState`),草稿晋升与收口 effect 走真实的响应式顺序。 */
+let realTabs: import("../src/renderer/stores/tabs").TabsState | undefined
 mock.module("../src/renderer/stores/tabs", () => ({
   ...tabsStore,
-  useTabs: () => ({
-    all: () => tabs.store,
-    draft: () => draft(),
-    updateDraft: tabs.updateDraft,
-  }),
+  useTabs: () =>
+    realTabs ?? {
+      all: () => tabs.store,
+      draft: () => draft(),
+      updateDraft: tabs.updateDraft,
+    },
 }))
 const engineServerStore = await import("../src/renderer/stores/engine-server")
 mock.module("../src/renderer/stores/engine-server", () => ({ ...engineServerStore, useServer: () => server }))
@@ -485,6 +488,7 @@ beforeEach(() => {
   setLiveDrafts(["draft-1"])
   setDraft({ server: STORE_SERVER_KEY, directory: "/ws/a" })
   promoteCalls.splice(0)
+  realTabs = undefined
   setSandboxStateForTests(undefined)
   resetWorkspaceWritableForTests()
   // DESIGN-v033-core-reliability §4.2(#1920):首页 chip 的显式选择住在窗口级 store,跨挂载存活;每条用例是一个新窗口。
@@ -1688,6 +1692,85 @@ describe("#925 上游入口建的 draft(带 active server)在唯一消费者处�
     for (let i = 0; i < 20 && draft().server !== STORE_SERVER_KEY; i++) await flush()
     expect(updateDraftCalls).toEqual([{ draftID: "draft-1", patch: { server: STORE_SERVER_KEY } }])
     expect(draft().server).toBe(STORE_SERVER_KEY)
+  })
+})
+
+/* ── #2024 首条消息受理后草稿晋升为会话:收口 effect 不得把已移除的草稿当成 server 不同 ──────
+   生产 `index.tsx` 的 `promoteDraft` 先 `tabs.promoteDraft`(草稿原位换成会话页签)再导航。晋升让
+   `tabs.draft(draftId)` 变成 undefined;收口 effect 若把它读成「server 不同」就去 `updateDraft` 一条
+   已不存在的草稿 —— 生产 `updateDraft` 照样写回一份新数组,effect 读到又跑,导航永远到不了。
+   这里用**生产** `createTabsState`(内存存储,不是替身)与和 `index.tsx` 同序的晋升回调。 */
+describe("#2024 草稿晋升为会话后不回写已移除的草稿", () => {
+  function memoryStorage() {
+    const writes: string[] = []
+    return {
+      writes,
+      storage: { getItem: async () => null, setItem: async (_key: string, value: string) => void writes.push(value), removeItem: async () => {} },
+    }
+  }
+
+  test("首条发出 ⇒ 页签原位换成会话、导航落到会话页,草稿不再被写回", async () => {
+    const memory = memoryStorage()
+    realTabs = tabsStore.createTabsState(memory.storage, () => "draft-real")
+    await flush()
+    realTabs.newDraft({ server: STORE_SERVER_KEY, directory: "/ws/a" })
+    const navigated: string[] = []
+    const host = mount(() =>
+      createComponent(CodePuppyNewSession, {
+        projects: projectsApi([project("alpha-code", "/ws/a")]),
+        serverKey: () => STORE_SERVER_KEY,
+        draftId: "draft-real",
+        // 与 index.tsx 同序:先晋升页签,再导航。
+        promoteDraft: (session: { sessionId: string }) => {
+          realTabs!.promoteDraft("draft-real", { server: STORE_SERVER_KEY, sessionId: session.sessionId })
+          navigated.push(`${STORE_SERVER_KEY}/${session.sessionId}`)
+        },
+      }),
+    )
+    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    const writesBefore = memory.writes.length
+    type(textarea(host)!, "第一条")
+    await flush()
+    textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+    for (let i = 0; i < 30 && navigated.length === 0; i++) await flush()
+
+    expect(startChatCalls).toHaveLength(1)
+    expect(navigated).toEqual([`${STORE_SERVER_KEY}/session-1`])
+    expect(realTabs.all()).toEqual([{ type: "session", server: STORE_SERVER_KEY, sessionId: "session-1", directory: "/ws/a" }])
+    expect(realTabs.draft("draft-real")).toBeUndefined()
+    // 晋升只写一次;已移除的草稿不再触发任何写回。
+    for (let i = 0; i < 5; i++) await flush()
+    expect(memory.writes.length - writesBefore).toBe(1)
+  })
+
+  test("key 迟到仍钉回尚存的草稿;草稿移除后 key 再变,不再写回", async () => {
+    const memory = memoryStorage()
+    realTabs = tabsStore.createTabsState(memory.storage, () => "draft-real")
+    await flush()
+    realTabs.newDraft({ server: ACTIVE_SERVER_KEY, directory: "/ws/a" })
+    const [lateKey, setLateKey] = createSignal<string | undefined>(undefined)
+    mount(() =>
+      createComponent(CodePuppyNewSession, {
+        projects: projectsApi([project("alpha-code", "/ws/a")]),
+        serverKey: lateKey,
+        draftId: "draft-real",
+        promoteDraft: () => {},
+      }),
+    )
+    for (let i = 0; i < 5; i++) await flush()
+    expect(realTabs.draft("draft-real")?.server).toBe(ACTIVE_SERVER_KEY)
+
+    setLateKey(STORE_SERVER_KEY)
+    for (let i = 0; i < 20 && realTabs.draft("draft-real")?.server !== STORE_SERVER_KEY; i++) await flush()
+    expect(realTabs.draft("draft-real")?.server).toBe(STORE_SERVER_KEY)
+
+    realTabs.promoteDraft("draft-real", { server: STORE_SERVER_KEY, sessionId: "session-1" })
+    const after = realTabs.all()
+    const writes = memory.writes.length
+    setLateKey(LATER_SERVER_KEY)
+    for (let i = 0; i < 5; i++) await flush()
+    expect(realTabs.all()).toBe(after)
+    expect(memory.writes.length).toBe(writes)
   })
 })
 

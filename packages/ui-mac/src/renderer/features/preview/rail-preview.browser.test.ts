@@ -815,6 +815,7 @@ for (const width of [320, 324, 360, 380, 399, 400]) {
       expect(bar.tabs).toEqual(["审查", "文件", "终端", "sample.md"])
       expect(bar.badge, "审查页签的改动数角标").toBe("1")
       expect(bar.running, "终端页签的运行点").toBe(true)
+      expect(bar.wide.gap, "默认 400px 留在间距 8px 的一档,399px 起才收到 4px").toBe(width === 400 ? "8px" : "4px")
       if (width >= 360) expect(bar.labelWhole, "sample.md 整段显示").toBe(true)
       else expect(bar.labelWidth, "露出文件名开头(至少「sam」)").toBeGreaterThanOrEqual(24)
       await clickThroughBar(page, ".ui-prose h1")

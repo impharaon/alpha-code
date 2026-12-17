@@ -2058,6 +2058,24 @@ describe("A4 trusted hub parts become main-backed timeline cards", () => {
     expect(turn(forged).find(row => row.kind === "hubInstall")).toBeUndefined()
   })
 
+  // 执行反馈 AC-10(R1 审计 #3):卡按这次调用入参里的安装范围读包账本那一份;缺省是所有项目。
+  test("执行反馈 AC-10 the verified call's install scope rides on the card; the default stays all projects", () => {
+    const install = (input: Record<string, unknown>) =>
+      toolPart("install", "a", "unrelated-alias", {
+        display: display("install"),
+        state: { status: "completed", input, output: "installed; available", title: "install", time: { start: 1, end: 2 }, metadata: { requestId: "r1", stage: "committed", packageId: "p1" } },
+      })
+    const cardOf = (part: ToolPart) => {
+      const row = turn(part).find(row => row.kind === "hubInstall")
+      if (row?.kind !== "hubInstall") throw Error("no hub card")
+      return row.install
+    }
+    expect(cardOf(install({ id: "candidate-main-id", scope: "this-project" })).scope).toBe("this-project")
+    expect(cardOf(install({ id: "candidate-main-id", scope: "all-projects" })).scope).toBeUndefined()
+    expect(cardOf(install({ id: "candidate-main-id" })).scope).toBeUndefined()
+    expect(cardOf(install({ id: "candidate-main-id", scope: "elsewhere" })).scope).toBeUndefined()
+  })
+
   // I-10 / 编排器裁决:等待审批与被拒绝的安装都写明要装的名称(本次调用记下的 install),绝不拿候选编号当名字。
   test("I-10 an install awaiting approval names the package and never the candidate id; a declined one is marked declined", () => {
     const metadata = { install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval" }

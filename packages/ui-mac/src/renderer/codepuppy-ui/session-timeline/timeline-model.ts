@@ -199,6 +199,8 @@ export type TimelineHubInstall = {
   unverified?: true
   /** 执行反馈 AC-10:工具结算时写回 metadata 的安装阶段(当次回执);历史卡的安装结局只认它,不拿当前包状态覆盖。 */
   stage?: "submitted" | "committed" | "failed"
+  /** 执行反馈 AC-10:已核验调用入参里的安装范围(缺省 = 所有项目)。只写「本项目」,卡按 (包, 范围) 读当前那一份。 */
+  scope?: "this-project"
 }
 
 /** 引擎对用户拒绝的工具调用写下的固定原因(packages/core/src/session/runner/step.ts 的 declines)。 */
@@ -238,6 +240,7 @@ function hubInstallOf(part: ToolPart): TimelineHubInstall | undefined {
     ...(approval ? { approval } : {}),
     ...(typeof recordedSource === "string" ? { source: recordedSource } : {}),
     ...(metadata?.stage === "submitted" || metadata?.stage === "committed" || metadata?.stage === "failed" ? { stage: metadata.stage } : {}),
+    ...(operation === "install" && input?.scope === "this-project" ? { scope: "this-project" as const } : {}),
   }
 }
 

@@ -250,7 +250,7 @@ status.
 | `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
-| `⚠️ 缺 id` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | ⚠️ 缺 summary | ? |
+| `UI-2026-07-22-upload-manifest-225-baseline` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | #225 开工前方案基线（勘破基线 e6507b01）：主进程持有的云上传清单与一次性同意令牌；已由 PR #511 交付，现行契约见 contracts/platform-integration.md。 | frozen |
 | `⚠️ 缺 id` | [design/current/artifact-workbench/components.md](design/current/artifact-workbench/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/assemble-popup/components.md](design/current/assemble-popup/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/automations/components.md](design/current/automations/components.md) | ⚠️ 缺 summary | active |
@@ -323,7 +323,7 @@ status.
 | `SPEC-build-identity` | [specs/build-identity/spec.md](specs/build-identity/spec.md) | 报问题时能复制准确的构建身份，验收边界来自原始需求。 | approved |
 | `SPEC-byok-output-limits` | [specs/byok-output-limits/spec.md](specs/byok-output-limits/spec.md) | 自带密钥的模型按自己的实测上限输出，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-child-process-write-fence` | [specs/child-process-write-fence/design.md](specs/child-process-write-fence/design.md) | 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH/sumdb 缓存迁入应用数据，并固定原生 GOBIN，保持全局安装目标与校验语义；v4.4 让 Homebrew 节点只能由实际执行到的语法叶领取；v4.5 以 PID 加进程启动时间认定根 Shell，跨 exec 不变；v6 增量（SPEC v7，I-55）从命令报错里认出被拦的完整路径，经同一张 external_directory 卡与 R4 事后放行，R6 增 ineligible 与 realDirectory；R1 修订补上取消撤回、合并拒绝传递、后台完成路径与按完整调用键记录；v7 增量（SPEC v8，I-56）让直接位于主目录下、此刻还不存在的那一个路径经同一张卡获准：一份批准范围判定供 R6/R4/tracker/planner 共用，扩展直接签给不存在的路径（真 sandbox-exec 探针证实），不预建，换代以 subpath 携带；v8 增量（SPEC v9，I-58）让文档用的 LibreOffice 程序目录对整棵围栏树拒写：暂存副本挪进程序目录，一条 subpath 走既有的 main 自有程序身份通道（planProtectedLocations + renderConfigFence），R6 由此答 protected，两个入口都不出卡；作业目录照旧可写，真 sandbox-exec 与真 LibreOffice 探针证实。 | frozen |
-| `PLAN-child-process-write-fence` | [specs/child-process-write-fence/plan.md](specs/child-process-write-fence/plan.md) | INT-safety 项目可写增量的文件、提交顺序、风险和 AC-05 至 AC-08 的正反验据。 | active |
+| `PLAN-child-process-write-fence` | [specs/child-process-write-fence/plan.md](specs/child-process-write-fence/plan.md) | 安全意图项目可写增量的文件、提交顺序、风险和 AC-05 至 AC-08 的正反验据。 | active |
 | `SPEC-child-process-write-fence` | [specs/child-process-write-fence/spec.md](specs/child-process-write-fence/spec.md) | 连接器与语言服务的子进程也受写入范围约束；用户亲手打开的项目当场可写、不重启引擎（v2）；包管理器安装依赖、批准过的项目外文件夹、全局安装与用户级配置文件在围栏下可用（v4）；命令运行中被拦下、报错写出了被拦位置的写入，事后弹出同一张批准卡（v7）；直接在主目录下新建的那一个文件夹或文件可经同一张卡批准（v8）；文档用的 LibreOffice 运行时助手改不了（v9）；保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-cloud-job-desktop-notifications` | [specs/cloud-job-desktop-notifications/spec.md](specs/cloud-job-desktop-notifications/spec.md) | 用户能收到任务结果并在桌面设置里关闭通知。 | approved |
 | `PLAN-cloud-job-form-preflight` | [specs/cloud-job-form-preflight/plan.md](specs/cloud-job-form-preflight/plan.md) | alpha-code#1686 一段:拷入 AccountStatusV1、主进程只读预检 IPC、组件库卡片与名称 — 值列表(账户弹层改用)、两种发送框的预检区与按钮行右移 | active |
@@ -404,9 +404,9 @@ status.
 | `SPEC-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/spec.md](specs/secrets-usable-not-visible/spec.md) | 项目里和电脑上的密钥文件，程序照常使用；助手读不到其中的值，命令输出里出现时先遮盖；「自动（项目内沙盒）」档读项目外的文件不再询问；应用里登记过的凭据值出现在任何文件或输出里也遮盖（v7）。 | approved |
 | `SPEC-session-results-workspace` | [specs/session-results-workspace/spec.md](specs/session-results-workspace/spec.md) | 会话右栏统一查看文件、产物和修改，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-startup-model-availability` | [specs/startup-model-availability/spec.md](specs/startup-model-availability/spec.md) | 启动时及时出现可用模型且不显示虚假失败，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-stored-credentials-fence` | [specs/stored-credentials-fence/design.md](specs/stored-credentials-fence/design.md) | 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由 INT-safety I-13 关闭;配置里的 {file:} 引用一字不变;用户无感;(2026-11-30 同步)连接器存放点写入后另有一种有回执的整表推送,供结果遮盖用,由 DESIGN-secrets-usable-not-visible v3.6 决定 | approved |
+| `DESIGN-stored-credentials-fence` | [specs/stored-credentials-fence/design.md](specs/stored-credentials-fence/design.md) | 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由安全意图 I-13 关闭;配置里的 {file:} 引用一字不变;用户无感;(2026-11-30 同步)连接器存放点写入后另有一种有回执的整表推送,供结果遮盖用,由 DESIGN-secrets-usable-not-visible v3.6 决定 | approved |
 | `PLAN-stored-credentials-fence` | [specs/stored-credentials-fence/plan.md](specs/stored-credentials-fence/plan.md) | 三片，各自单独成 PR、各自留下可用的产品。片 ①——主进程直接应用连接器时不替别名读凭据(AC-04)；片 ②——引擎与 ext 只从主进程交来的内存表取凭据(启动种子、续期推送、装载前拉取、封闭位置代入，AC-02 功能部分、AC-05)；片 ③——围栏 profile 末尾加 C1，凭据存放点拒读拒写、上级目录拒写(AC-01、AC-03、AC-02 「不从盘读」、D11)。 | active |
-| `SPEC-stored-credentials-fence` | [specs/stored-credentials-fence/spec.md](specs/stored-credentials-fence/spec.md) | 受围栏执行单元读不到、拷不走、挪不走、改不了 Code Puppy 存在本机的凭据文件；引擎只从主进程交来的内存表取值；模型、连接器、登录与运行中增删密钥照常；改写围栏内可写的引擎配置把凭据引到别处这一类不在本规格内，由 INT-safety I-13 关闭。 | approved |
+| `SPEC-stored-credentials-fence` | [specs/stored-credentials-fence/spec.md](specs/stored-credentials-fence/spec.md) | 受围栏执行单元读不到、拷不走、挪不走、改不了 Code Puppy 存在本机的凭据文件；引擎只从主进程交来的内存表取值；模型、连接器、登录与运行中增删密钥照常；改写围栏内可写的引擎配置把凭据引到别处这一类不在本规格内，由安全意图 I-13 关闭。 | approved |
 | `SPEC-timeline-artifact-links` | [specs/timeline-artifact-links/spec.md](specs/timeline-artifact-links/spec.md) | 对话中的本地产物可以直接打开右栏预览，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-card-provenance` | [specs/tool-card-provenance/spec.md](specs/tool-card-provenance/spec.md) | 工具卡按真实来源展示调用并保护敏感字段，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-inventory-identity` | [specs/tool-inventory-identity/spec.md](specs/tool-inventory-identity/spec.md) | 工具清单和授权身份随实际来源变化，保留历史条款、有效裁决和交付证据边界。 | approved |
@@ -464,7 +464,7 @@ status.
 | `⚠️ 缺 id` | [verification/2026-08-02-req128-t2-gate-bypass-experiments.md](verification/2026-08-02-req128-t2-gate-bypass-experiments.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [verification/2026-08-02-req128-t4-gate-bypass-experiments.md](verification/2026-08-02-req128-t4-gate-bypass-experiments.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [verification/2026-08-05-844-gate-exact-registry/verify.md](verification/2026-08-05-844-gate-exact-registry/verify.md) | ⚠️ 缺 summary | ? |
-| `⚠️ 缺 id` | [verification/2026-08-11-detect-failure-required-checks.md](verification/2026-08-11-detect-failure-required-checks.md) | ⚠️ 缺 summary | ? |
+| `VERIFY-2026-08-11-detect-failure-required-checks` | [verification/2026-08-11-detect-failure-required-checks.md](verification/2026-08-11-detect-failure-required-checks.md) | 2026-08-11 在 PR | final |
 | `⚠️ 缺 id` | [verification/2026-10-13-hub-copy-review.md](verification/2026-10-13-hub-copy-review.md) | ⚠️ 缺 summary | accepted |
 | `⚠️ 缺 id` | [verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15-real-report.md](verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15-real-report.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15-real-round2-report.md](verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15-real-round2-report.md) | ⚠️ 缺 summary | active |

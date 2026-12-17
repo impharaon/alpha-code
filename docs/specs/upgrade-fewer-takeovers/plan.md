@@ -19,7 +19,7 @@ last_reviewed: 2026-11-12
 
 ## 切片 A — 「本次会话内允许」进权限内核
 
-- 依据:无 spec(内部工作;意图 [INT-upstream-upgrade-readiness @ 4c1b2c6](https://github.com/impharaon/alpha-work/blob/4c1b2c624b53619de97fa6bfa5679024d07abf17/docs/intents/INT-upstream-upgrade-readiness.md) I-05 / U-03 (a))。
+- 依据:无 spec(内部工作;意图 [impharaon/alpha-work:INT-upstream-upgrade-readiness @ 4c1b2c6](https://github.com/impharaon/alpha-work/blob/4c1b2c624b53619de97fa6bfa5679024d07abf17/docs/intents/INT-upstream-upgrade-readiness.md) I-05 / U-03 (a))。
   设计 @ `0a1d9d2fdd`:§4 契约 A(代码块、不变式 1–9、证明、消费方)、§5「A 的写入边界」「A 的连带」「已写入的会话规则」、§6 安全面、§9 A、§10 R-01–R-03、R-12–R-14;
   编排器派发书 `par-i05-slices`(2026-11-12)。Issue alpha-code#1662 正文 2026-11-12T06:42:12Z 版只作归属。下文 A1–A6 = 契约 A 不变式 1–6,A-消费方 = 契约 A「消费方」四条。
 - 核对:`ed81202805` · 编排器 · 通过(每条不变式有带已知坏臂的证明、范围守住、未重述决定;裁决:上游测试按甲并加一条钉住清单的 Code Puppy 测试,切片 B 删尽文本回落与 P6;设计已获 owner 批准,2026-11-12「同意，界面数据约定和减少改上游文件两份方案都批准」)

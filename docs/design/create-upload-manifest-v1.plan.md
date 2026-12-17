@@ -1,3 +1,10 @@
+---
+id: UI-2026-07-22-upload-manifest-225-baseline
+title: "#225 主进程上传清单与同意令牌方案基线"
+kind: design
+status: frozen
+summary: "#225 开工前方案基线（勘破基线 e6507b01）：主进程持有的云上传清单与一次性同意令牌；已由 PR #511 交付，现行契约见 contracts/platform-integration.md。"
+---
 # alpha-code #225 — L 级方案基线
 
 > 标题：`[Privacy] Create main-owned cloud upload manifest and consent token`  

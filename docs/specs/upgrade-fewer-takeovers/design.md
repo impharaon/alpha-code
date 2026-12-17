@@ -5,7 +5,7 @@ summary: 逐项裁定 12 个上游接管文件与文本级权宜做法的去留;
 kind: tech-design
 status: approved
 version: 1
-spec: ""            # 内部工作(INT-upstream-upgrade-readiness I-05,标签 dev),没有 spec;依据见 §1
+spec: ""            # 内部工作(impharaon/alpha-work:INT-upstream-upgrade-readiness I-05,标签 dev),没有 spec;依据见 §1
 spec_version: ""
 review:
   rounds: 1           # R1:Codex gpt-6.1-sol,会话 01a1ced5,只读;FIX-THEN-MERGE,3 条 Major 全部采纳并已改(§10)

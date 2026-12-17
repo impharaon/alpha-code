@@ -21,7 +21,7 @@ last_reviewed: 2026-11-13
 ## 1. 基线
 - Spec:[SPEC-project-engine-config-takeover v0](spec.md)(草稿)。owner 2026-11-13 决定实施(编排器转达:「要做。」)。
 - 覆盖:AC-01 至 AC-07。
-- 背景:owner 2026-11-13 原话(spec「来源」逐字);INT-safety I-12;P-06。代码基线 `origin/alpha` @ `fed47ed022`。
+- 背景:owner 2026-11-13 原话(spec「来源」逐字);impharaon/alpha-work:INT-safety I-12;P-06。代码基线 `origin/alpha` @ `fed47ed022`。
 - 依赖的在途分支(都未合入 `origin/alpha`,2026-11-13 用 `git merge-base --is-ancestor` 核过):
   - `#1709` 信任记录(`fix/1709-project-consent-store` @ `bb98467a7d`):本设计直接消费,须先合入。
   - `#1708` 项目引擎插件拒绝(`fix/project-engine-plugin-consent` @ `e754d7e9f9`):被本设计取代,处置见 §10 R-07。
@@ -397,7 +397,7 @@ type ProjectConfigViewReply =
 - **闸门本身出问题、需要先止血时**:在 `engine-server-options.ts:49-53` 写 `project: false`(spike 实测十条「已知的坏」全部消失)。
   - 代价:F-02 那些内容类能力一起丢,直到修好。
   - `project: false` 不覆盖 `.codepuppy/skills` 的文件头(F-22),那一条只能靠闸门本身。
-- **回滚与本设计都不改变的遗留**(一行):进程围栏允许写 `<codepuppy-state>/env/<env>/codepuppy.jsonc` 与 `~/.opencode/plugins/`(INT-safety I-13),已允许项目的代码或获批的写文件能借此写进用户全局层,并在每个项目生效。
+- **回滚与本设计都不改变的遗留**(一行):进程围栏允许写 `<codepuppy-state>/env/<env>/codepuppy.jsonc` 与 `~/.opencode/plugins/`(impharaon/alpha-work:INT-safety I-13),已允许项目的代码或获批的写文件能借此写进用户全局层,并在每个项目生效。
 
 ## 10. 裁决与审查结论
 
@@ -439,6 +439,6 @@ type ProjectConfigViewReply =
 | 未允许时拿掉 agent 的 `permissions`,写的是 deny 规则时 agent 反而回到默认权限 | 与 `.codepuppy` 未允许时的既有行为相同(REQ-236 P1) | 已批准的既有口径 | 出现依赖项目 deny 规则的真实 agent |
 | `#1709` 信任记录在 Windows 上引擎写得进 | `#1709` 已知限制 | 本设计不为 Windows 加代码 | Windows 正式发行前 |
 
-### 契约 C 增量（2026-11-27，alpha-work DESIGN-local-plugin-install v3.5 R-m）
+### 契约 C 增量（2026-11-27，impharaon/alpha-work:DESIGN-local-plugin-install v3.5 R-m）
 
 `startEngine` 的 hooks 增加一个**可选**异步钩子，供 #1776 片 6（原生文件按引用管理，D6）在每次配置装载（首次与每次 reload）结束前 await，取得原生来源绑定的开关状态；sidecar 的实现在 ext 预载完成后经现有 hub bridge 发同一个 sync、由 main 应答。未安装该钩子时闸门行为不变（A10 同理）；失败或超时沿用上一代状态，首次装载没有上一代时按原生声明处理并记一行日志。`projectTrust` 的必填语义与 A3 不变。确切签名由 #1776 片 6a 实施并记在 local-plugin-install plan.md。

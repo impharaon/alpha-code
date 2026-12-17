@@ -29,7 +29,7 @@ last_reviewed: 2026-11-13
   - 「我的没有租户就我一个用户，不用考虑新的用户有没有信任过的。」
   - 「要做。」
 - 编排器 2026-11-13 裁决:按 owner「不要做笼子」收窄承诺,读普通内容不设闸(design §10 R-10)。
-- 意图 [INT-safety](https://github.com/impharaon/alpha-work/blob/976bb311b0/docs/intents/INT-safety.md) I-12;原则 P-06(工具、插件、MCP 以 Code Puppy 为唯一权威)。
+- 意图 [impharaon/alpha-work:INT-safety](https://github.com/impharaon/alpha-work/blob/976bb311b0/docs/intents/INT-safety.md) I-12;原则 P-06(工具、插件、MCP 以 Code Puppy 为唯一权威)。
 - 实测:
   - `docs/architecture/2026-11-13-project-config-command-surface.md`(分支 `spike/i12-project-config-commands` @ `e9635b3071`,§2 主表、§8 连带影响);
   - md 文件头加载即执行代码,见 design F-22。
@@ -46,7 +46,7 @@ last_reviewed: 2026-11-13
 - **不包括**:
   - **读普通内容不设闸。** 在你点允许之前,一个项目就能让 AI 看到它文件夹以外的文件内容,途径包括:符号链接、说明文件的路径或通配、配置里的 `{env:}` / `{file:}` 引用、AI 读文件时自动带上的附近 AGENTS.md。
   - 撤销信任的界面(已有意图条目)。
-  - 进程围栏的可写范围(INT-safety I-13)。
+  - 进程围栏的可写范围(impharaon/alpha-work:INT-safety I-13)。
   - Windows 上的围栏。
   - 用户全局的 OpenCode 配置不受项目信任影响,照旧。
 - 假设与依赖:`#1709` 的信任记录先落地;信任只回答一件事——你是否对这个项目文件夹点过「允许加载」。
@@ -91,7 +91,7 @@ last_reviewed: 2026-11-13
 
 ## 业务规则
 - **BR-01**:项目还没被允许时,项目的 OpenCode 配置里内容类照常生效,照 OpenCode 原样读取(包括经链接与通配):AGENTS.md、技能(`.opencode/`、`.codepuppy/skills/` 与配置里写的)、命令文字、agent 的说明与提示词、配置里写的说明文件。md 文件开头只按普通的 YAML / JSON 读;同一条目里的内容,不会因为被暂缓的设置而丢掉。—— owner 2026-11-13 原话;P-06。
-- **BR-02(冻结的承诺)**:项目还没被允许时,它带来的任何东西都不运行程序、不加载代码(含 md 文件开头的脚本)、不换掉所用的程序、不放宽 agent 的权限或换它的模型。另外,下表「不运行」一栏里会把对话发出去、会花钱、会改撤销或工作树位置的设置,以及还没分类的设置,也在允许后才生效。—— INT-safety I-12;spike §2;design F-22、F-24;编排器裁决 A。
+- **BR-02(冻结的承诺)**:项目还没被允许时,它带来的任何东西都不运行程序、不加载代码(含 md 文件开头的脚本)、不换掉所用的程序、不放宽 agent 的权限或换它的模型。另外,下表「不运行」一栏里会把对话发出去、会花钱、会改撤销或工作树位置的设置,以及还没分类的设置,也在允许后才生效。—— impharaon/alpha-work:INT-safety I-12;spike §2;design F-22、F-24;编排器裁决 A。
 - **BR-03**:允许之后,项目的 OpenCode 配置与在 OpenCode 里一样全部生效。唯一例外:项目不能停掉 Code Puppy 运行所需的引擎内置插件(`plugins` 里的 `-*`、`-opencode.…`),停掉会话就打不开(实测)。—— owner 2026-11-13 原话;spike §2 `plugins: ["-*"]` 一行。
 - **BR-04**:一个项目文件夹一次决定,同时管 `.codepuppy/` 与 OpenCode 配置;决定之后编辑项目配置不再询问,新加的设置按已有决定处理。—— owner 2026-11-13 两段原话;`#1709`。
 - **BR-05**:用户全局的 OpenCode 配置(含 `~/.opencode/`、`~/opencode.json`、`~/AGENTS.md`)照常生效,与项目是否被允许无关。—— 编排器派发书(`~/.opencode` 必须照常)。

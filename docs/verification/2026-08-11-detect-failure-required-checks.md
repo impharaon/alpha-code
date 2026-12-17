@@ -1,3 +1,10 @@
+---
+id: VERIFY-2026-08-11-detect-failure-required-checks
+title: detect 失败时四道必需检查呈现成什么(#895 取证)
+kind: verification
+status: final
+summary: 2026-08-11 在 PR #908 上取证：detect 失败时依赖它的四个必需 job 被跳过，分支保护把 skipped 当作已满足；本地门对等测试引用本记录。
+---
 # `detect` 失败时四道必需检查到底呈现成什么(`#895` 取证)
 
 日期:2026-08-11 · 取证载体:PR [#908](https://github.com/jinjunnn/alpha-code/pull/908) ·

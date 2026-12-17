@@ -17,7 +17,7 @@ last_reviewed: 2026-12-09
 
 ## 来源
 
-- INT-safety I-71，owner [U-49、U-50](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/originals/INT-safety.chat.md#u-49)：批准四档、默认自动、保留凭据保管与遮盖、自动化只用自动档，并选择会话级零重启切换。
+- impharaon/alpha-work:INT-safety I-71，owner [U-49、U-50](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/originals/INT-safety.chat.md#u-49)：批准四档、默认自动、保留凭据保管与遮盖、自动化只用自动档，并选择会话级零重启切换。
 - [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4、§10：两轮技术审查及 owner 2026-11-30 原话「全部按照你的推荐。」授权立规格、改写六份规格、接管范围与 AC-05(a)。技术决定登记于 [ADR-051](../../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)。
 
 ## 用户与范围
@@ -25,7 +25,7 @@ last_reviewed: 2026-12-09
 - 用户：在桌面应用里让助手读文件、改项目、执行命令的人。
 - 核心路径：打开对话 → 查看或选择权限 → 发送任务 → 查看执行结果；需要时在同一对话改档后继续。
 - 包括：四档说明、会话级切换、平台披露、终端与连接器边界、自动化边界、凭据保护。
-- 不包括：新建 Windows/Linux 系统沙盒；进程内第三方插件的隔离改造；联网归因改造。进程内插件的风险提示与加载护栏归 INT-mcp-and-plugin-platform I-06。
+- 不包括：新建 Windows/Linux 系统沙盒；进程内第三方插件的隔离改造；联网归因改造。进程内插件的风险提示与加载护栏归 impharaon/alpha-work:INT-mcp-and-plugin-platform I-06。
 - 依赖：技术实现按上述设计落地；本草稿与配套界面稿一起交 owner 审批，不代表已实现或已验收。
 
 ## 体验约定

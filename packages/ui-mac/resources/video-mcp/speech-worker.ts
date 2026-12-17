@@ -59,6 +59,15 @@ export async function readAudioSamples(file:string,count:number){
   }finally{await handle.close()}
 }
 
+/** Design §4.3: every covered window is still recognized (no VAD-only path). A window whose recorded samples
+ * `[start,end)` are all exactly zero is digital silence, so nothing said there can be in the transcript: what the
+ * recognizer returned for it is dropped. Any non-zero sample, however weak, keeps the text unchanged; the zero
+ * padding added after `end` for a short window is never part of this decision. */
+export function heardParts(samples: Float32Array, start: number, end: number, recognized: TimedText[]): TimedText[] {
+  for (let index = start; index < end; index++) if (samples[index] !== 0) return recognized
+  return []
+}
+
 export function chunkLanguage(speech: readonly {start:number;end:number}[], start:number,end:number, identify:()=>string): string | undefined {
   return speech.some(span=>span.end > start && span.start < end) ? identify() : undefined
 }
@@ -169,7 +178,7 @@ async function recognize() {
         })
         continue
       }
-      const countBefore = parts.length
+      let recognized: TimedText[]
       const block = new Float32Array(Math.max(1600, end - start))
       block.set(samples.subarray(start, end))
       const language = chunkLanguage(speech,start,end,() => {
@@ -198,15 +207,13 @@ async function recognize() {
         speechStream.acceptWaveform({ samples: block, sampleRate: SAMPLE_RATE })
         recognizer.decode(speechStream)
         const result = recognizer.getResult(speechStream)
-        parts.push(
-          ...timedText(
-            result.text,
-            result.tokens,
-            result.timestamps.map((time) => Math.min(tail, Math.max(0, offset + Math.round(time * 1000)))),
-            tail,
-            language ?? (result.lang || "und"),
-          ).filter((part) => part.endMs > part.startMs),
-        )
+        recognized = timedText(
+          result.text,
+          result.tokens,
+          result.timestamps.map((time) => Math.min(tail, Math.max(0, offset + Math.round(time * 1000)))),
+          tail,
+          language ?? (result.lang || "und"),
+        ).filter((part) => part.endMs > part.startMs)
       } else {
         if (!whisper) {
           const model = await new Promise<PreparedComponent>((resolve) => {
@@ -228,18 +235,18 @@ async function recognize() {
           translate: false,
           temperature: 0,
         }).promise
-        parts.push(
-          ...result.segments
-            .map((segment) => ({
-              text: segment.text,
-              startMs: Math.min(tail, Math.max(0, offset + segment.t0)),
-              endMs: Math.min(tail, offset + segment.t1),
-              language,
-            }))
-            .filter((part) => part.endMs > part.startMs),
-        )
+        recognized = result.segments
+          .map((segment) => ({
+            text: segment.text,
+            startMs: Math.min(tail, Math.max(0, offset + segment.t0)),
+            endMs: Math.min(tail, offset + segment.t1),
+            language,
+          }))
+          .filter((part) => part.endMs > part.startMs)
       }
-      await save("chunk", { key: `${start}-${end}`, parts: parts.slice(countBefore), assets: [...new Set(assets)] })
+      const heard = heardParts(samples, start, end, recognized)
+      parts.push(...heard)
+      await save("chunk", { key: `${start}-${end}`, parts: heard, assets: [...new Set(assets)] })
       parentPort!.postMessage({
         kind: "progress",
         value: {

@@ -177,3 +177,18 @@ test("processing recipes ignore unrelated bundled bytes and post-signing digests
  expect(speech.recipe.frames).toBe(second.recipe.frames)
  expect(speech.recipe.media).toBe(second.recipe.media)
 })
+
+test("#2021 speech results recognized before digital-silence handling are recognized again; frame and clip results are kept",async()=>{
+ const {createHash}=await import("node:crypto")
+ const digest=(value:string)=>createHash("sha256").update(value).digest("hex")
+ const platform=`${process.platform}-${process.arch}`
+ const native={speech:{native:"speech-build"},frames:{ocr:"ocr-build"}}
+ await writeFile(path.join(root,"runtime.json"),JSON.stringify({platform,files:{},components:{},buildIdentities:native}))
+ const runtime=await createVideoRuntime(invocation,{signal:new AbortController().signal,meta:undefined,ensure:async()=>({ok:false,error:"network"})})
+ const pins=(await import("../../resources/pinned-files.json")).default
+ // The recipe 0.3.8/0.3.9 published their persistent results under (one algorithm id for every kind).
+ const before=(kind:"speech"|"frames"|"media")=>digest(JSON.stringify({algorithm:"video-local-v1",pins:pins.files.filter(pin=>(pin.target === "any" || pin.target === platform) && (kind === "speech" ? pin.family === "speech-model" : pin.family === "ffmpeg" || kind === "frames" && platform === "win32-x64" && pin.family === "ocr-model")).map(pin=>[pin.id,pin.sha256]),native:kind === "media" ? {} : native[kind]}))
+ expect(runtime.recipe.speech).not.toBe(before("speech"))
+ expect(runtime.recipe.frames).toBe(before("frames"))
+ expect(runtime.recipe.media).toBe(before("media"))
+})

@@ -119,14 +119,45 @@ export type AutomationTurnResult =
   | { settled: true; outcome: string; reply: string; reason?: string; errorType?: string }
   | { settled: false }
 
-/** 精确读原输入之后的结局:从新到旧找到原输入之前先遇到的空闲消息才算这次运行的结算。读不到直接抛。 */
+/**
+ * 人工输入:用户发的消息(引擎合成的「继续」不算);下一条人工输入开始的是后续回合。会话里跑的 shell 命令不接管在册运行
+ * (无人值守 AC-06),也不切原回合。
+ */
+const humanInput = (message: Listed & { metadata?: Record<string, unknown> }) => message.type === "user" && message.metadata?.codepuppyContinue !== true
+
+/** 从新到旧翻页找原输入;返回比它新、且在下一条人工输入之前的那段(新在前)。原输入不在会话里 ⇒ undefined。读不到直接抛。 */
+async function originalTurnDesc(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<Listed[] | undefined> {
+  const newer: Array<Listed & { id?: string }> = []
+  let cursor: string | undefined
+  for (;;) {
+    const page = (await client.message.list(cursor ? { sessionID: ref.sessionID, limit: 50, cursor } : { sessionID: ref.sessionID, order: "desc", limit: 50 }, { signal })) as {
+      data: Array<Listed & { id?: string }>
+      cursor?: { next?: string }
+    }
+    const at = page.data.findIndex((message) => message.id === ref.promptID)
+    if (at >= 0) {
+      newer.push(...page.data.slice(0, at))
+      break
+    }
+    newer.push(...page.data)
+    cursor = page.cursor?.next
+    if (!cursor || page.data.length === 0) return undefined
+  }
+  // 新在前:离原输入最近的那条人工输入之后(更旧的一侧)才是这次运行的回合;合成的回流不切断它。
+  const human = newer.findLastIndex(humanInput)
+  return human < 0 ? newer : newer.slice(human + 1)
+}
+
+/**
+ * 精确读原输入之后的结局(DESIGN-desktop-execution-feedback §4.2):只看原输入到下一条人工输入之间,用户后来在原会话里追问的
+ * 那一轮不算这次运行。原回合里还没有空闲结算 ⇒ `settled: false`。原输入不在消息里(编辑重发移走了它,或还没送达)同样
+ * `settled: false` —— 记录保持待确认,不拿最新一页(那可能是人工回合)冒充这次运行的结局。读不到直接抛。
+ */
 export async function readAutomationTurnResult(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<AutomationTurnResult> {
-  const page = await client.message.list({ sessionID: ref.sessionID, order: "desc", limit: 50 }, { signal })
-  const messages = (page as { data: Array<Listed & { id?: string }> }).data
-  const original = messages.findIndex((message) => message.id === ref.promptID)
-  const idleAt = messages.findIndex((message) => message.type === "idle")
-  if (idleAt < 0 || (original >= 0 && original < idleAt)) return { settled: false }
-  const idle = messages[idleAt]!
+  const messages = await originalTurnDesc(client, ref, signal)
+  if (!messages) return { settled: false }
+  const idle = messages.find((message) => message.type === "idle")
+  if (!idle) return { settled: false }
   const reason = idle.error?.message ? (parseFailureCode(idle.error.message)?.text ?? idle.error.message) : undefined
   return {
     settled: true,

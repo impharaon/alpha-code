@@ -25,6 +25,22 @@ export const DEFAULT_PLAN: Plan = { frequency: "daily", time: "09:00", dow: 1, d
 const pad = (n: number) => String(n).padStart(2, "0")
 const DOW_ZH = ["日", "一", "二", "三", "四", "五", "六"]
 
+/**
+ * custom 周期里分钟、小时各只有一个值(「每周一和周四 9 点」之类):日子照原周期保留,「几点」单独可改。
+ * 返回原周期去掉分钟、小时后的日子部分;不是这种形状 ⇒ undefined(整条原样保留,不给改时刻)。
+ */
+function customDays(schedule: AutomationSchedule | undefined): string | undefined {
+  if (schedule?.kind !== "cron") return undefined
+  const fields = schedule.expr.trim().split(/\s+/)
+  if (fields.length !== 5 || !/^\d{1,2}$/.test(fields[0]!) || !/^\d{1,2}$/.test(fields[1]!)) return undefined
+  return fields.slice(2).join(" ")
+}
+
+/** 「时间」一行有没有「几点」:按天的几档,以及日子照留、时刻可改的 custom。 */
+export function planHasTime(plan: Plan): boolean {
+  return BY_DAY_FREQUENCIES.has(plan.frequency) || (plan.frequency === "custom" && customDays(plan.custom) !== undefined)
+}
+
 /** 周期 → 表单。认不出的形状落到 custom,不丢信息。 */
 export function planFromSchedule(schedule: AutomationSchedule): Plan {
   if (schedule.kind === "interval") return { ...DEFAULT_PLAN, frequency: "interval", everyMinutes: schedule.everyMinutes }
@@ -42,10 +58,25 @@ export function planFromSchedule(schedule: AutomationSchedule): Plan {
       /* 落到 custom */
     }
   }
+  const days = customDays(schedule)
+  if (schedule.kind === "cron" && days !== undefined) {
+    const [minute, hour] = schedule.expr.trim().split(/\s+/)
+    return { ...DEFAULT_PLAN, frequency: "custom", custom: schedule, time: `${pad(Number(hour))}:${pad(Number(minute))}` }
+  }
   return { ...DEFAULT_PLAN, frequency: "custom", custom: schedule }
 }
 
-/** 表单 → 周期。几个下拉给出的值都合法,不会产出无效周期。 */
+const BY_DAY_FREQUENCIES: ReadonlySet<Frequency> = new Set(["daily", "workdays", "weekly", "monthly"])
+
+/**
+ * 表单能不能落成周期:有「几点」的要选好时刻(AC-09:一句话里写了越界时刻时「几点」留空,等用户在原控件里重选;
+ * 多日的 custom 同样)。不能时不调 {@link scheduleFromPlan}。
+ */
+export function planReady(plan: Plan): boolean {
+  return !planHasTime(plan) || /^\d{2}:\d{2}$/.test(plan.time)
+}
+
+/** 表单 → 周期。几个下拉给出的值都合法,不会产出无效周期;「几点」还空着时先看 {@link planReady}。 */
 export function scheduleFromPlan(plan: Plan): AutomationSchedule {
   const [hour, minute] = plan.time.split(":").map((part) => parseInt(part, 10))
   switch (plan.frequency) {
@@ -59,12 +90,21 @@ export function scheduleFromPlan(plan: Plan): AutomationSchedule {
       return { kind: "cron", expr: `${minute} ${hour} ${plan.dom} * *` }
     case "interval":
       return { kind: "interval", everyMinutes: Math.max(1, Math.round(plan.everyMinutes)) }
-    case "custom":
+    case "custom": {
+      // 日子照原周期,时刻取「几点」那一格(画面上选的就是要保存的)。
+      const days = customDays(plan.custom)
+      if (days !== undefined && /^\d{2}:\d{2}$/.test(plan.time)) return { kind: "cron", expr: `${minute} ${hour} ${days}` }
       return plan.custom ?? scheduleFromPlan({ ...plan, frequency: "daily" })
+    }
   }
 }
 
-const customLabel = (plan: Plan) => (plan.custom ? scheduleText(plan.custom) : "自定义时间")
+/** custom 那一档的名字:时刻可单独改时只写日子(时刻在「几点」里,不带原句里的占位时刻)。 */
+const customLabel = (plan: Plan) => {
+  if (!plan.custom) return "自定义时间"
+  const text = scheduleText(plan.custom)
+  return customDays(plan.custom) !== undefined ? text.replace(/\s*\d{2}:\d{2}$/, "") : text
+}
 
 export function frequencyOptions(plan: Plan): SelectOption<Frequency>[] {
   const options: SelectOption<Frequency>[] = [
@@ -77,10 +117,10 @@ export function frequencyOptions(plan: Plan): SelectOption<Frequency>[] {
   return plan.frequency === "custom" ? [...options, { value: "custom", label: customLabel(plan) }] : options
 }
 
-/** 半小时一档;当前值不在档上时也列出来(一句话里写的 9:15)。 */
+/** 半小时一档;当前值不在档上时也列出来(一句话里写的 9:15)。空着(待重选)不列。 */
 export function timeOptions(current: string): SelectOption<string>[] {
   const values = Array.from({ length: 48 }, (_, index) => `${pad(Math.floor(index / 2))}:${index % 2 ? "30" : "00"}`)
-  if (!values.includes(current)) values.push(current)
+  if (current && !values.includes(current)) values.push(current)
   return values.sort().map((value) => ({ value, label: value }))
 }
 

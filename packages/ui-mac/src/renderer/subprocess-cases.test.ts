@@ -18,6 +18,7 @@ const HOSTS: Host[] = [
   { title: "#1911 Slice 3C 真组件:活动胶囊空闲不占位/先快照后增量/真实取消与回到对话、账户与用量(共享现值、未登录一张引导卡、查看套餐、换号与登出清空)、模型矩阵与密钥测连通、记忆与可回收缓存、上下文圆环、运行环境与 WSL 设置对话框", cases: "test-component/domain-surfaces.cases.ts", pass: 35, timeout: 120_000 },
   { title: "package safe view and admission traverse the production ExtensionHub card and ExtensionDetail paths", cases: "test-component/ext-package-detail-wiring.cases.ts", pass: 18, timeout: 60_000 },
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },
+  { title: "SPEC-desktop-execution-feedback AC-03 自动化同次文件的预览请求只交给原会话右栏:本会话且目录对才取走、别的会话或任务后来改到的目录不取(真外壳 + 假引擎)", cases: "test-component/automation-run-preview.cases.ts", pass: 3, args: ["--timeout", "20000"], timeout: 120_000 },
   { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载、本项目的运行产物请求在唯一预览位打开的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 5, timeout: 60_000 },
   { title: "A4 production install card: main progress, engine truth, remount, provenance and management", cases: "test-component/hub-install-card.cases.ts", pass: 18, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 93, args: ["--max-concurrency", "2"], timeout: 120_000 },

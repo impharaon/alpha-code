@@ -7,7 +7,8 @@ import type { AuthState } from "../../../preload/types"
 import { subscribeAuthState } from "../../auth-recovery"
 import { recordWorkspaceOpen } from "../../codepuppy-ui/workspace-writable"
 import { automationList, refreshAutomations, taskPaused, type ListedTask } from "../../automations/automation-list"
-import { automationRunOpener } from "../../automations/automation-state"
+import { automationRunOpener, automationSessionReader } from "../../automations/automation-state"
+import { requestPreview } from "../preview"
 import { fmtWhen } from "../../automations/automation-when"
 import { automationActionCopy, scheduleRefusalCopy } from "../../automations/schedule-refusal-copy"
 import { cloudDisabledReasonCopy } from "../../automations/cloud-disabled-reason-copy"
@@ -32,11 +33,14 @@ import {
   Tooltip,
   toast,
   type DataColumn,
+  type MenuEntry,
   type SaveStatus,
 } from "../../design-system"
 import { t } from "../../i18n"
 import { clockText, durationOptions, durationText, planFromSchedule, runStats, runStatus, scheduleFromPlan, scheduleText, startedText } from "./automation-plan"
 import { PlanRows, projectName, type PlanDraft, type RowState } from "./automation-plan-rows"
+import { AutomationRunSheet, needsRecheck } from "./automation-run-sheet"
+import { openableRunSession, runDirectory, runFolderTarget } from "./run-result"
 
 type DetailTab = "runs" | "content" | "settings"
 type RowKey = "time" | "execution" | "project" | "notify" | "duration" | "name" | "prompt"
@@ -74,6 +78,15 @@ function resultText(record: AutomationRunRecord): string {
 }
 
 type RunRow = { key: string; index: number; started: string; status: string; duration: string; result: string; act: string }
+
+/** 运行表下面的计数(BR-04,样张 #runs):已结束、待确认、已跳过、运行中各按自己的口径写。 */
+function countsText(stats: { runs: number; unconfirmed: number; skipped: number }, running: number): string {
+  const parts = [`已结束 ${stats.runs} 次`]
+  if (stats.unconfirmed > 0) parts.push(`待确认 ${stats.unconfirmed} 次`)
+  if (stats.skipped > 0) parts.push(`已跳过 ${stats.skipped} 次`)
+  if (running > 0) parts.push(`运行中 ${running} 次`)
+  return parts.join("，")
+}
 
 export function AutomationDetail(props: { task: ListedTask; onDeleted: () => void }) {
   const task = () => props.task
@@ -130,6 +143,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
   }
 
   const [stopping, setStopping] = createSignal(false)
+  /** 停止已发出、等原运行确认结束(调度器发布的过程状态,或本页刚点过停止)。 */
+  const stopPending = () => stopping() || task().activeRun?.progress.status === "stopping"
   const stop = async () => {
     setStopping(true)
     try {
@@ -232,22 +247,67 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
   }
 
   // ── 打开一次运行的结果 ────────────────────────────────────────────────────────────────────
-  const openSession = async (record: AutomationRunRecord) => {
-    // 只有本机运行留下的会话可打开;旧记录(只有会话字段、没有 target)不推断。
-    const sessionID = record.target?.kind === "local-session" ? record.target.sessionID : undefined
+  // `directory`:这次运行的落点(见 resolveRunDirectory),不是任务现在的项目。`relPath`:同次文件 —— 一次性预览请求绑定原会话,
+  // 原会话右栏取走后在唯一预览位打开(DESIGN-desktop-execution-feedback §4.2 第 2 条)。
+  const openSession = async (record: AutomationRunRecord, directory: string, relPath?: string) => {
+    // 只有可交互的本机运行会话可打开:原输入还没唤起、或停止后还要撤回的不给入口;旧记录(没有 target)不推断。
+    const sessionID = openableRunSession(record)
     if (!sessionID) return
     // 引擎地址在点击那一刻取:后台自动化引擎每次启动换端口。取不到 ⇒ 如实说,不挑一个服务器瞎跳。
     const connection = await window.api.automations.connection().catch(() => undefined)
     const key = connection?.serverKey
     const open = automationRunOpener()
     if (!key || !open) return void toast.error(t("codepuppy.home.engineUnavailable"))
-    await recordWorkspaceOpen(key, task().target.projectDir)
+    await recordWorkspaceOpen(key, directory)
+    if (relPath) requestPreview({ directory, target: { kind: "WorkspaceFile", relPath }, session: { serverKey: key, sessionID } })
     open({ serverKey: key, url: connection!.url }, sessionID)
+  }
+
+  /** 这次运行的落点:记录里的关联;旧记录问原会话自己所在的目录(任务后来改了项目不改历史落点)。读不到 ⇒ undefined。 */
+  const resolveRunDirectory = async (record: AutomationRunRecord) => {
+    const reader = automationSessionReader()
+    if (record.association?.directory || !reader) return record.association?.directory
+    const connection = await window.api.automations.connection().catch(() => undefined)
+    return connection ? runDirectory(record, (sessionID) => reader.directory(connection, sessionID)).catch(() => undefined) : undefined
+  }
+  /** 打开这次运行的原会话(带同次文件时一并预览);落点由抽屉给,没有就现场定位,定位不到就说明、不打开。 */
+  const openRun = async (record: AutomationRunRecord, relPath?: string, known?: string) => {
+    const directory = known ?? (await resolveRunDirectory(record))
+    if (!directory) return void toast.error("读不到这次运行所在的项目，没有打开。")
+    await openSession(record, directory, relPath)
+  }
+  /**
+   * 运行目录:只在它正是原项目里这次运行的目录时,交给 main 守卫复验后在访达里显示;复验不过就说明。
+   * 定位不到原目录(待确认、暂存的记录不带关联)时拿任务的项目当候选根 —— 只有它与调度器写下的 runDir 逐字对上才算,
+   * 项目改过就对不上、如实说明,不会打开别处。
+   */
+  const openRunFolder = async (record: AutomationRunRecord) => {
+    const located = record.target?.kind === "cloud-job" ? undefined : await resolveRunDirectory(record)
+    const target = runFolderTarget(record, located) ?? runFolderTarget(record, task().target.projectDir)
+    const result = target ? await window.api.workspaceFile.reveal(target.directory, target.relPath).catch(() => undefined) : undefined
+    if (!result?.ok) toast.error("这次运行的目录已不在原处或无法访问，没有打开。")
+  }
+
+  // ── 结果抽屉:哪一次的结果开着(runId,旧记录用触发时刻;正在跑的那一次用 "running")─────────────────
+  const [sheetKey, setSheetKey] = createSignal<string>()
+  const recordKey = (record: AutomationRunRecord) => record.runId ?? record.at
+  const recheckRun = async (record: AutomationRunRecord) => {
+    if (!record.runId) return undefined
+    try {
+      const result = await window.api.automations.recheck(task().id, record.runId)
+      return result.ok ? result.record : undefined
+    } catch {
+      return undefined
+    } finally {
+      void refreshAutomations()
+    }
   }
 
   // 正在跑的那一次在结算前已有一条同 runId 的记录:运行行代表它,历史里不重复列出。
   const history = () => (task().history ?? []).filter((record) => !task().running || !record.runId || record.runId !== task().activeRun?.runId)
   const stats = createMemo(() => runStats(history()))
+  const runningCount = () => (task().running ? 1 : 0)
+  const runningLabel = () => (stopPending() ? "正在停止" : "运行中")
   const runRows = createMemo<RunRow[]>(() => {
     const listed = showAll() ? history() : history().slice(0, RECENT)
     const rows = listed.map((record, index) => ({
@@ -260,9 +320,27 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
       act: "",
     }))
     const since = task().running ? task().runningSince : undefined
-    return since ? [{ key: "running", index: -1, started: new Date(since).toISOString(), status: "运行中", duration: "", result: "正在运行", act: "" }, ...rows] : rows
+    return since ? [{ key: "running", index: -1, started: new Date(since).toISOString(), status: runningLabel(), duration: "", result: stopPending() ? "正在停止，等待原运行确认结束" : "正在运行", act: "" }, ...rows] : rows
   })
   const recordOf = (row: RunRow) => (row.index < 0 ? undefined : history()[row.index])
+  /** 「查看结果」:云端运行打开云作业结果;本机运行(含正在跑的那一次)打开结果抽屉。 */
+  const viewResult = (row: RunRow) => {
+    const record = recordOf(row)
+    if (record?.target?.kind === "cloud-job") return setJobResult({ jobId: record.target.jobId, title: `${task().name} · ${startedText(record.at, now())}` })
+    // 正在跑的那一次按 runId 开:结算后同一 runId 的记录接上,抽屉不关、直接显示结局。
+    setSheetKey(record ? recordKey(record) : (task().activeRun?.runId ?? "running"))
+  }
+  const rowMenu = (row: RunRow): MenuEntry[] => {
+    const record = recordOf(row)
+    if (!record) return stopPending() ? [] : [{ label: t("codepuppy.auto.stopRun"), icon: "square", danger: true, onSelect: () => void stop() }]
+    const entries: MenuEntry[] = []
+    if (needsRecheck(record)) entries.push({ label: "重新查看", icon: "refresh", onSelect: () => setSheetKey(recordKey(record)) })
+    if (openableRunSession(record)) entries.push({ label: t("codepuppy.auto.openSession"), icon: "arrow-up-right", onSelect: () => void openRun(record) })
+    if (record.runDir) entries.push({ label: "在访达中显示", icon: "folder-open", onSelect: () => void openRunFolder(record) })
+    if (entries.length) entries.push({ kind: "separator" })
+    entries.push({ label: "重新运行", icon: "play", ...(task().running ? { disabledReason: { message: "这条任务正在运行" } } : {}), onSelect: runNow })
+    return entries
+  }
 
   const columns: DataColumn<RunRow>[] = [
     { key: "started", label: "开始时间", render: (row) => <span class="num">{startedText(row.started, now())}</span> },
@@ -271,55 +349,43 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
       label: "状态",
       render: (row) => {
         const record = recordOf(row)
-        return record ? <StatusIndicator {...runStatus(record)} /> : <StatusIndicator status="running" label="运行中" />
+        return record ? <StatusIndicator {...runStatus(record)} /> : <StatusIndicator status="running" label={runningLabel()} />
       },
     },
-    { key: "duration", label: "用时", align: "right", render: (row) => (row.index < 0 ? elapsed() : row.duration) },
-    {
-      key: "result",
-      label: "结果",
-      render: (row) => {
-        const record = recordOf(row)
-        const failed = record?.status === "failed" || record?.status === "timeout"
-        return (
-          <span class={record ? undefined : "dim"}>
-            {row.result}
-            <Show when={failed}>
-              <Button size="xs" variant="ghost" class="cp-auto-retry" loading={starting()} disabled={task().running} onClick={runNow}>
-                重试
-              </Button>
-            </Show>
-          </span>
-        )
-      },
-    },
+    { key: "duration", label: "用时", align: "right", render: (row) => <span class="num">{row.index < 0 ? elapsed() : row.duration}</span> },
+    { key: "result", label: "结果", render: (row) => <span class={["cp-auto-run-summary", recordOf(row) ? "" : "dim"].filter(Boolean).join(" ")}>{row.result}</span> },
     {
       key: "act",
-      label: "",
-      render: (row) => {
-        const record = recordOf(row)
-        if (!record) return undefined
-        return (
-          <span class="cp-auto-row-acts">
-            <Show when={record.target?.kind === "local-session"}>
-              <IconButton size="sm" icon="arrow-up-right" label={t("codepuppy.auto.openSession")} onClick={() => void openSession(record)} />
-            </Show>
-            <Show when={record.target?.kind === "cloud-job" ? record.target : undefined}>
-              {(job) => (
-                <IconButton
-                  size="sm"
-                  icon="file-text"
-                  label={t("codepuppy.auto.viewResult")}
-                  onClick={() => setJobResult({ jobId: job().jobId, title: `${task().name} · ${startedText(record.at, now())}` })}
-                />
-              )}
-            </Show>
-            <Show when={record.runDir}>{(dir) => <IconButton size="sm" icon="folder-open" label={t("codepuppy.auto.openRun")} onClick={() => void window.api.openPath(dir())} />}</Show>
-          </span>
-        )
-      },
+      label: "操作",
+      align: "right",
+      render: (row) => (
+        <span class="cp-auto-row-acts">
+          <Button size="xs" variant="ghost" data-automation-view-result={row.key} onClick={() => viewResult(row)}>
+            {t("codepuppy.auto.viewResult")}
+          </Button>
+          <Show when={rowMenu(row).length > 0}>
+            <DropdownMenu label={`更多操作 ${startedText(row.started, now())}`} triggerClass="ui-iconbtn sm" trigger={<Icon name="more" size={14} />} entries={rowMenu(row)} />
+          </Show>
+        </span>
+      ),
     },
   ]
+
+  /** 抽屉开着的是不是正在跑的那一次(没有 runId 的旧运行用 "running")。 */
+  const sheetActive = () => {
+    const key = sheetKey()
+    return task().running && (key === "running" || (key !== undefined && key === task().activeRun?.runId))
+  }
+  /** 结果抽屉里那一次:按 runId(旧记录按触发时刻)取记录;正在跑、还没有记录时按开始时刻拼一条。 */
+  const sheetRecord = () => {
+    const key = sheetKey()
+    if (!key) return undefined
+    const own = key === "running" ? undefined : (task().history ?? []).find((record) => recordKey(record) === key)
+    if (own) return own
+    if (!sheetActive()) return undefined
+    const runId = task().activeRun?.runId
+    return { at: new Date(task().runningSince ?? now()).toISOString(), status: "unconfirmed" as const, ...(runId ? { runId } : {}) }
+  }
 
   const runButton = () => (
     <Show
@@ -332,8 +398,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
         </Tooltip>
       }
     >
-      <Button size="sm" variant="secondary" icon="square" loading={stopping()} data-automation-stop={task().id} onClick={() => void stop()}>
-        {t("codepuppy.auto.stopRun")}
+      <Button size="sm" variant="secondary" icon="square" loading={stopPending()} disabled={stopPending()} data-automation-stop={task().id} onClick={() => void stop()}>
+        {stopPending() ? "正在停止" : t("codepuppy.auto.stopRun")}
       </Button>
     </Show>
   )
@@ -350,7 +416,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
           }
           badge={
             <Show when={task().running} fallback={paused() ? <StatusIndicator status="idle" variant="pill" label="已暂停" /> : undefined}>
-              <StatusIndicator status="running" variant="pill" label={`运行中 ${elapsed()}`} />
+              <StatusIndicator status="running" variant="pill" label={stopPending() ? "正在停止" : `运行中 ${elapsed()}`} />
             </Show>
           }
           meta={
@@ -390,10 +456,28 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
           <KeyValueCard
             items={[
               { label: "下次运行", value: paused() ? "已暂停" : fmtWhen(task().nextFireAt, now()) },
-              stats().runs > 0
-                ? { label: `近 ${stats().runs} 次成功`, value: <span class="num">{`${stats().ok} / ${stats().runs}`}</span> }
-                : { label: "成功次数", value: "还没运行过" },
-              { label: "平均用时", value: stats().averageMs === null ? "—" : <span class="num">{durationText(stats().averageMs!)}</span> },
+              {
+                label: "已结束成功",
+                value: (
+                  <span class="cp-auto-kv-v">
+                    <span class="num">{stats().runs > 0 ? `${stats().ok} / ${stats().runs}` : history().length > 0 || task().running ? "尚无已结束记录" : "还没运行过"}</span>
+                    <Show when={history().length > 0}>
+                      <small class="faint">含停止，不含跳过与待确认</small>
+                    </Show>
+                  </span>
+                ),
+              },
+              {
+                label: "成功平均用时",
+                value: (
+                  <span class="cp-auto-kv-v">
+                    <span class="num">{stats().averageMs === null ? "—" : durationText(stats().averageMs!)}</span>
+                    <Show when={history().length > 0}>
+                      <small class="faint">仅计有记录的已完成</small>
+                    </Show>
+                  </span>
+                ),
+              },
             ]}
           />
         </div>
@@ -407,6 +491,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
               value: "runs",
               label: "运行记录",
               content: () => (
+                <div class="cp-auto-runs">
                 <DataTable
                   label="运行记录"
                   columns={columns}
@@ -414,7 +499,10 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
                   rowKey={(row) => row.key}
                   footer={
                     <Show when={history().length > 0 || task().running} fallback={<span>还没运行过</span>}>
-                      <span>{showAll() || history().length <= RECENT ? `共 ${history().length} 次` : `最近 ${RECENT} 次`}</span>
+                      <span class="num" data-automation-counts>
+                        {countsText(stats(), runningCount())}
+                        {showAll() || history().length <= RECENT ? "" : `（列出最近 ${RECENT} 次）`}
+                      </span>
                       <Show when={!showAll() && history().length > RECENT}>
                         <span class="acts">
                           <Button size="xs" variant="ghost" onClick={() => setShowAll(true)}>
@@ -425,6 +513,7 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
                     </Show>
                   }
                 />
+                </div>
               ),
             },
             {
@@ -482,6 +571,28 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
             },
           ]}
         />
+        <Show when={sheetRecord()}>
+          {(record) => (
+            <AutomationRunSheet
+              taskName={task().name}
+              record={record()}
+              active={sheetActive() ? { stopping: stopPending(), elapsed: elapsed() } : undefined}
+              started={startedText(record().at, now())}
+              failureText={resultText(record())}
+              rerunBusy={starting()}
+              rerunBlocked={task().running}
+              actions={{
+                recheck: recheckRun,
+                rerun: runNow,
+                stop: () => void stop(),
+                openSession: (target, directory) => void openRun(target, undefined, directory),
+                openFile: (target, relPath, directory) => void openRun(target, relPath, directory),
+                openRunDir: (target) => void openRunFolder(target),
+              }}
+              onClose={() => setSheetKey(undefined)}
+            />
+          )}
+        </Show>
         <Show when={jobResult()} keyed>
           {(result) => (
             <CloudJobResultSheet

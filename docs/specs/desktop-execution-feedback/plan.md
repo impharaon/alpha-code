@@ -85,7 +85,7 @@ last_reviewed: 2026-12-16
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 
 - 依据：SPEC v1 AC-03、AC-04、AC-09、AC-13（BR-03、BR-04、BR-09、BR-12）；设计 §4.1 末段（统计）、§4.2 第 1～4 条；样张 `#runs` `#result`。依赖 R1 的记录类型与补核 IPC。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：`3ce6358cb9` · 编排器 Codex GPT-6 · 通过。交接：R1 原作者（`1e2e4d8d26`）只续做通知隔离与校验；本段由独立实施 lane 在 `1e2e4d8d26` 上接手，直接消费 R1 的记录类型、`automations-stop/recheck` 与 `runStats`。
 
 ### 改动
 | 文件 | 改什么 |
@@ -121,7 +121,24 @@ last_reviewed: 2026-12-16
 | AC-13（运行） | `automations-page.browser.test.ts`：失败/待确认运行显示阶段、时间、参考号，有确实关联才给会话/交付入口 | integration | 无关联时出现跳转或阶段缺失即失败 |
 
 ### 偏离记录
-暂无
+- 2026-12-16 · 同次结果的原回合界定与回复提取放在新模块 `ui/renderer/features/automations/run-result.ts`（用例 `run-result.fast.test.ts`），文件仍由 `readLocalArtifacts` 扫描：其加 `writes`（`created` | `created-or-updated`）与 `root`（只扫根会话原回合）两个参数，文件页签缺省不变。原因：既有用例钉住文件页签不认编辑已有文件，改成全局认会改变「本次产出」· 本提交。
+- 2026-12-16 · `resolveAutomationView` 增 `{ kind: "empty" }`（当前筛选下零项且不是「全部 + 一条都没有」）；主区 `automations-page.tsx` 按样张 `#runs` 云端空筛选给空态 · 本提交。
+- 2026-12-16 · 同次结果在 renderer 读：`automation-state.ts` 加 `registerAutomationSessionReader`，外壳 `index.tsx` 用既有 `server.lookup(...).session.messages` 登记；main 不引 renderer 扫描（四层模块图），也不新增 IPC。结果抽屉为新文件 `features/automations/automation-run-sheet.tsx`（设计系统 `Sheet`/`KeyValueCard`/`CollapsibleGroup`/`DirectoryRow`）· 本提交。
+- 2026-12-16 · 正在跑的那一次不给「打开会话」：按设计 §4.2「沿用活跃行没有可进入会话动作的现状」，样张 `#runs` 活跃行菜单里的「打开会话」未实现；设计优先于样张。样张菜单项的副标题（`sub`）设计系统 `MenuEntry` 无此字段，未加 · 本提交。
+- 2026-12-16 · `PreviewRequest` 的 `session` scope 由会话页 `takePreview(directory, {serverKey, sessionID})` 取用；未建 `test-component/automation-run-route.cases.ts`：路由半场由 `automation-cloud-refusal.test.ts` 的真实点击用例（查看结果 → 抽屉 → 点文件 → 先记工作区、再按原会话绑定预览、打开原会话；别的会话取不走）与 `file-request.test.ts` 承担；无页签时由既有会话打开路径建页签，没有另走 `startChat` · 本提交。
+- 2026-12-16 · 机械同步：`scripts/project-writable-navigation.tsv` 的 R5 引用随「查看结果/更多操作」与抽屉动作移位（`onClick` → `rowMenu` + `actions` ×3），类别仍为 `reference:R5`；`automation-cloud-refusal.test.ts` 的运行中夹具补 `activeRun`（R1 起停止按原 runId，旧夹具无 runId 时停止不会发出）· 本提交。
+- 2026-12-16 · 原回合边界不含会话里的 shell 命令：上一提交把 v2 `shell` 消息算作人工输入，会让无人值守 AC-06（shell 不接管在册运行）的运行结局读成待确认；main `engine-session-turn.ts` 与 renderer `run-result.ts` 改为同一条规则（renderer 按 `services/engine-shapes.ts` 的 `${id}:assistant` 投影识别 shell），各加一条用例 · 本提交。
+- 2026-12-16 · 第二轮（Codex 审计 M1～M6、m7、m8，编排器全部接受）：
+  - 原输入不在原会话里（被编辑重发移走或删除）一律待确认，main `readAutomationTurnResult` 不再回落读最新一页；renderer `readRunResult` 返回 `{ found: false }`，抽屉明说「原会话里已找不到这次运行的原输入」，不拿之后的内容代替。真引擎用例：原回合在第二页且之后一轮失败、原输入被编辑移走且之后一轮失败（R1 审计第 4 条一并收口）。
+  - 子会话只扫原回合里有完整起止时间的那次子代理调用期间的工具记录（`local-artifacts.ts` 的 `submissionsOf`/`withinWindows`），人工追问续用同一子会话的写入不归属；调用没结束不归属。子会话读失败只计入 `unread`，根回复与其他已核实文件照常显示；根会话读失败仍整体失败。读失败提示只在保存摘要是成功结局时引用它，不把原始错误文本当摘要。
+  - 运行所在目录取 `association.directory`，没有时取原会话持久的 `directory`（`AutomationSessionReader.directory` 用既有 `session.get`），不用任务当前的项目；都读不到时提示、不打开。上一条「未建 `automation-run-route.cases.ts`」作废：同名文件已归 #1951（路由交接），本轮另建 `test-component/automation-run-preview.cases.ts`，挂真会话页证明绑定原会话与原目录的预览被原会话右栏取用、别的会话或别的目录取不走；登记在 `subprocess-cases.test.ts`，`.gate-tests` 的宿主读取表补这一项。
+  - 「在访达中显示」只认 `<运行目录>/.codepuppy/runs/<runId>`（云端用 `jobId`），且须与记录的 `runDir` 一致，经既有 `workspaceFile.reveal`（安全相对路径、包含、拒绝链接、真实路径复核）定位其中的 `status.json` / `artifacts.json`；待确认、暂存的记录不带关联时拿任务项目当候选根，同样须与 `runDir` 逐字一致；失败、搬走或路径不符都提示，不加 IPC。
+  - 「重新查看」的提示跟着最新的同一 runId 记录：手动补核仍待确认、随后后台补核结算了，只说已结算。
+  - 多日的自定义周期（分钟、小时各一个值，如「每周一和周四」）日子照原周期，「几点」单列可改；越界时刻时「几点」留空待选，保存 `分 时 原日子`（`automation-plan.ts` 的 `planHasTime`）。
+  - 运行表在容器宽 ≤360px（约 960px 窗口放大到 160% 且左栏开着）时单元格可换行，列宽 30/30/40，更多按钮可换到下一行。浏览器场景加 `?runs=mixed`（a1 共 13 次混合状态、补核桩），任务清单桩每次返回拷贝；默认场景不变。
+  - 测试替身：`moderation-automation.cases.ts` 的假引擎在用例之间复用会话号却不清旧送达，`message.list` 会拿上一个用例的原输入 id；以前靠回落最新一页掩盖，现在新建会话时去掉同号的旧送达（真实引擎里新会话没有消息），用例断言不变。
+  - 机械同步：`project-writable-navigation.tsv` 的 R5 引用随打开路径收拢为 `openRun` + `actions` 各一处。
+  - 依赖：R1 拥有 `main/automation-scheduler.ts` 与 `codepuppy-workdir.ts`，本轮未改；运行目录与 `runDir` 以它写下的记录为准。会话页取预览的真实路径沿用 M 段现有发送/页签代码，本轮未改。
 
 ## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
 

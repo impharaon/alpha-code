@@ -2,7 +2,8 @@
 // #1908:页面根就是本宿主的直接子节点,不经 Portal、不贴窗口定位。
 import { createMemo, Match, onCleanup, Show, Switch } from "solid-js"
 import { automationList, watchAutomations } from "../../automations/automation-list"
-import { resolveAutomationView, setAutomationOpen, showAutomation } from "../../automations/automation-state"
+import { automationFilter, resolveAutomationView, setAutomationFilter, setAutomationOpen, showAutomation } from "../../automations/automation-state"
+import { Button, EmptyState } from "../../design-system"
 import { AutomationDetail } from "./automation-detail"
 import { AutomationNewForm } from "./automation-new"
 import "./automations-page.css"
@@ -38,6 +39,25 @@ export function AutomationsPage(props: { projectDir?: string }) {
         <Switch>
           <Match when={view()?.kind === "new"}>
             <AutomationNewForm projectDir={props.projectDir} onCreated={(id) => showAutomation({ kind: "task", id })} onCancel={cancelNew} />
+          </Match>
+          <Match when={view()?.kind === "empty"}>
+            <div class="page cp-auto-empty" data-automation-empty={automationFilter()}>
+              <EmptyState
+                icon={automationFilter() === "cloud" ? "cloud" : "clock"}
+                title={automationFilter() === "cloud" ? "当前筛选下没有云端任务" : "当前筛选下没有本机任务"}
+                description="切换为全部任务或新建一条自动化"
+                actions={
+                  <>
+                    <Button size="sm" variant="secondary" onClick={() => setAutomationFilter("all")}>
+                      查看全部
+                    </Button>
+                    <Button size="sm" variant="primary" icon="plus" onClick={() => showAutomation({ kind: "new" })}>
+                      新建自动化
+                    </Button>
+                  </>
+                }
+              />
+            </div>
           </Match>
           <Match when={taskId()} keyed>
             {(id) => (

@@ -101,6 +101,8 @@ export interface CodePuppyProjectsApi {
       /** 本条消息的权限档;斜杠命令只带它强制的 agent(`tierAgent`,与普通发送同一张表)。 */
       perm?: PermMode
       existingSessionID?: string
+      /** 新会话的 id 由调用方在按下发送时铸好(DESIGN-desktop-execution-feedback §4.3);引擎按它回用,回执丢失时按它精确核对。 */
+      sessionID?: string
       onSessionCreated?: (id: string) => void
     },
   ): Promise<{ sessionID: string } | SendFailure>
@@ -442,6 +444,21 @@ export function useCodePuppyProjects(
   // `upsertSession`,直接对该会话重投递消息;② 每次真正新建 session 都经
   // `opts.onSessionCreated` 同步回报——即使随后投递失败也会被调用——调用方据此记下这个 id,
   // 下次重试原样传回来复用,而不是再建一个。
+  /**
+   * 建会话(DESIGN-desktop-execution-feedback §4.3):带预铸 id 时引擎按它回用;建会话的回执丢了就精确读回同一个 id,
+   * 在同一目录落成才算建好。带类型的拒绝与读不回的歧义分开报,歧义时调用方保留 id,再发不会多建一个会话。
+   */
+  async function createLanded(c: EngineClient, worktree: string, sessionID: string | undefined): Promise<Awaited<ReturnType<EngineClient["session"]["create"]>> | SendFailure> {
+    try {
+      return await c.session.create({ id: sessionID, directory: worktree })
+    } catch (error) {
+      const failure = classifySendFailure(error)
+      if (failure.kind === "definite" || !sessionID) return failure
+      const landed = await c.session.get(sessionID).catch(() => undefined)
+      return landed && landed.directory === worktree ? landed : failure
+    }
+  }
+
   async function startChat(
     worktree: string,
     text: string,
@@ -455,6 +472,7 @@ export function useCodePuppyProjects(
       /** 本条消息的权限档;斜杠命令只带它强制的 agent(`tierAgent`,与普通发送同一张表)。 */
       perm?: PermMode
       existingSessionID?: string
+      sessionID?: string
       onSessionCreated?: (id: string) => void
     },
   ): Promise<{ sessionID: string } | SendFailure> {
@@ -469,7 +487,8 @@ export function useCodePuppyProjects(
       } else {
         // 同上:供给失败不建会话,由 CodePuppyComposer 的 `codepuppy.composer.sendFailed` toast 呈现。
         if (!(await ensureDefaultWorkspace(worktree))) return notReady
-        const data = await c.session.create({ directory: worktree })
+        const data = await createLanded(c, worktree, opts.sessionID)
+        if ("kind" in data) return data
         id = data.id
         // 建会话时的模型(未显式选也要让新会话落在当前选中的模型上,#1560)。
         if (opts?.model) await c.api.session.switchModel({ sessionID: id, model: { providerID: opts.model.providerID, id: opts.model.id, ...(opts.model.variant ? { variant: opts.model.variant } : {}) } }).catch(() => undefined)

@@ -127,7 +127,7 @@ last_reviewed: 2026-12-16
 ## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
 
 - 依据：SPEC v1 AC-05、AC-06（BR-05、BR-06）；设计 §4.3、§4.6 第 4、5 行；样张 `#conversation`。依赖 R1（`engine-events.ts` 通知区）与 R2（`index.tsx` 预览区）已合入。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：IMPLEMENT — 3ce6358cb9 • orchestrator Codex GPT-6 • 通过。
 
 ### 改动
 | 文件 | 改什么 |

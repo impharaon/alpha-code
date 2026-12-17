@@ -66,7 +66,7 @@ import { pushToast } from "./Toast"
 import { previewSend, stageSend, type PendingSendPreview } from "./pending-sends"
 import { persistComposerDraft, persistedComposerDraft } from "./composer-draft-persist"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
-import { promptSubmission, type PromptSubmission } from "../services/engine-client"
+import { mintSessionID, promptSubmission, type PromptSubmission } from "../services/engine-client"
 import type { AuthState } from "../../preload/types"
 import type { ComposerDraftSnapshot } from "./new-session-draft-stash"
 import {
@@ -1001,6 +1001,13 @@ let attachmentSeq = 0
 const nextAttachmentId = () => `att-${++attachmentSeq}`
 // I-18:「新对话」草稿的本机留存只在本次启动第一个挂上的首页 / 新对话页输入框里取回一次。
 let homeDraftRestored = false
+/** 首页 / 新对话首发的会话落点:建好之前就铸好 id(`created` = 引擎已确认建成)。 */
+type LaunchSession = { serverKey: string | undefined; directory: string; sessionID: string; created: boolean }
+/**
+ * 首发提交关联(DESIGN-desktop-execution-feedback §4.3):按草稿所有者(`draftId`)存在组件之外 —— 发送在途时输入框重挂,
+ * 新实例接手同一次提交(同一会话 id、同一 messageID),暂不确定时再按发送仍是原来那一次;受理后即清。
+ */
+const launchSubmissions = new Map<string, { session?: LaunchSession; submission?: PromptSubmission }>()
 
 type ReadState<T> = { status: "ready"; data: T } | { status: "error" }
 const readState = <T,>(promise: Promise<T>): Promise<ReadState<T>> =>
@@ -1085,10 +1092,17 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // 只重投递消息(同一 messageID,引擎幂等 + 只读对账)、不重建 session。同一服务器换血(sidecar 重启)
   // 不放弃它:会话还在库里,忘掉它重试就会多建一个空壳、换一个 messageID。换了服务器或目录视为放弃;
   // 引擎回 session-not-found(会话真的没了)也放弃,下一次老实重建。
-  let homePendingSession: { serverKey: string | undefined; directory: string; sessionID: string } | undefined
+  const launchKey = props.mode === "home" ? props.draftId : undefined
+  let homePendingSession: LaunchSession | undefined = launchKey ? launchSubmissions.get(launchKey)?.session : undefined
   // `#1918`(DESIGN-v033 §4.7):上一次未确认受理的提交快照。内容与落点不变再按发送 = 同一 messageID(引擎幂等);
   // 一改即作废重铸。只在引擎确认受理之后清掉。
-  let pendingSubmission: PromptSubmission | undefined
+  let pendingSubmission: PromptSubmission | undefined = launchKey ? launchSubmissions.get(launchKey)?.submission : undefined
+  /** 首发关联写回草稿所有者那一份(见 `launchSubmissions`)。 */
+  const keepLaunch = () => {
+    if (!launchKey) return
+    if (homePendingSession || pendingSubmission) launchSubmissions.set(launchKey, { session: homePendingSession, submission: pendingSubmission })
+    else launchSubmissions.delete(launchKey)
+  }
   // REQ-125 C558:卸载时把当前草稿交回宿主(seam dock 按身份暂存),避免门翻转卸载丢草稿。
   // 仅当发送在途**且文本仍等于已提交快照**(未编辑,正在交付)才跳过——否则切走再翻回会「复活」
   // 已发送文本、用户再发 = 重复发送。textarea 在途仍可编辑:改成不同内容即新草稿,照常捕获(不丢)。
@@ -1274,6 +1288,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     inflightReads.clear()
     submittedText = undefined
     pendingSubmission = undefined
+    keepLaunch()
     pasteSeq = 0
     const value = next?.text ?? ""
     // 先让 textarea 的值与光标落到新草稿末尾(补全菜单按光标判触发词),与新挂上的输入框同一起点。
@@ -2209,18 +2224,25 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const submissionGeneration = runtimeGenerationEpoch
     const interrupted = () => submissionGeneration !== runtimeGenerationEpoch
     submittedText = text() // 已提交文本快照(在途未编辑判据)
-    // REQ-085(#259):服务器与目录都不变才复用上一次的孤儿 session——换了任一个等于放弃它,老实重建。
-    const reuseSessionID =
-      props.mode === "home" &&
-      homePendingSession &&
-      homePendingSession.serverKey === submittedServerKey &&
-      homePendingSession.directory === dir
-        ? homePendingSession.sessionID
-        : undefined
+    // 重挂过的输入框接手草稿所有者那一份首发关联(在途的上一个实例可能已经写过它)。
+    if (launchKey) {
+      const kept = launchSubmissions.get(launchKey)
+      homePendingSession = kept?.session
+      pendingSubmission = kept?.submission
+    }
+    // REQ-085(#259):服务器与目录都不变才复用上一次的会话落点——换了任一个等于放弃它,老实重建。
+    // DESIGN-desktop-execution-feedback §4.3:新会话的 id 在按下这一刻铸好;没确认建成时再发仍用它(引擎按 id 回用)。
+    const homeSession: LaunchSession | undefined =
+      props.mode !== "home"
+        ? undefined
+        : homePendingSession && homePendingSession.serverKey === submittedServerKey && homePendingSession.directory === dir
+          ? homePendingSession
+          : { serverKey: submittedServerKey, directory: dir, sessionID: mintSessionID(), created: false }
+    const reuseSessionID = homeSession?.created ? homeSession.sessionID : undefined
     // 这次提交的身份在按下这一刻定下(内容与落点不变再发 = 同一 messageID,`#1918`),首页与会话页同一份。
     const submission = promptSubmission(pendingSubmission, {
       directory: dir,
-      sessionID: props.mode === "home" ? reuseSessionID : submittedSessionID,
+      sessionID: homeSession ? homeSession.sessionID : submittedSessionID,
       snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
     })
     const sendOptions = { messageID: submission.messageID, agent: req.agent, model: req.model }
@@ -2266,8 +2288,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       }
       await whenSettled(submittedServerKey, dir)
       if (interrupted()) return
-      if (props.mode === "home") {
+      if (props.mode === "home" && homeSession) {
         pendingSubmission = submission
+        homePendingSession = homeSession
+        keepLaunch()
         const started = await props.projects.startChat(dir, body, req.parts.slice(1), {
           messageID: submission.messageID,
           model: req.model,
@@ -2275,16 +2299,18 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           agent: req.agent,
           perm: submittedPerm,
           existingSessionID: reuseSessionID,
+          sessionID: homeSession.sessionID,
           onSessionCreated: (createdId) => {
-            homePendingSession = { serverKey: submittedServerKey, directory: dir, sessionID: createdId }
-            // 建好会话后回填:下次在同一会话上重发仍是同一份提交、同一 messageID。
-            if (pendingSubmission === submission) pendingSubmission = { ...submission, sessionID: createdId }
+            // 建好会话后记下:下次在同一会话上重发仍是同一份提交、同一 messageID。
+            homePendingSession = { ...homeSession, sessionID: createdId, created: true }
+            keepLaunch()
           },
         })
         if (!("sessionID" in started)) {
           // 未确认受理:草稿与 messageID 都留着,用户再按发送即同 id 幂等重发(不自动重发)。换血打断时同样保留
           // 原会话与提交身份 —— 重试回到原会话只读对账。只有会话真的没了才放弃它。
           if (started.kind === "definite" && started.error === "session-not-found") homePendingSession = undefined
+          keepLaunch()
           // 换血打断的那一次已由恢复提示说明,不再叠一条发送失败。
           if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
@@ -2294,6 +2320,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         // 整条链(含消息投递)成功落定:不再是待重试的孤儿,清掉记账。
         homePendingSession = undefined
         pendingSubmission = undefined
+        keepLaunch()
         // #570:这条消息用的档位就是新会话的开局档位 —— 不交给它,跳进会话页的瞬间 chip 熄灭、
         // 第二条消息掉回默认档,而用户明明在首页把计划模式开着发出了第一条。
         // #884:只读档同理 —— 第一条**已经**是以只读发出去的(req.agent = codepuppy-readonly),

@@ -22,7 +22,7 @@ const HOSTS: Host[] = [
   { title: "A4 production install card: main progress, engine truth, remount, provenance and management", cases: "test-component/hub-install-card.cases.ts", pass: 18, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 93, args: ["--max-concurrency", "2"], timeout: 120_000 },
   { title: "needs_auth 从引擎状态一路走到用户能点的按钮(真 useExtensions + 真 ExtensionHub)", cases: "test-component/mcp-needs-auth-wiring.cases.ts", pass: 15, timeout: 120_000 },
-  { title: "REQ-126 CODE-D 新对话页工作区选择器与切目录内容保护的真组件用例;#2018 首页 / 新对话首发即上屏与没受理撤回", cases: "test-component/new-session-workspace.cases.ts", pass: 68, timeout: 60_000 },
+  { title: "REQ-126 CODE-D 新对话页工作区选择器与切目录内容保护的真组件用例;#2018 首页 / 新对话首发即上屏与没受理撤回;首发暂不确定后重挂再发仍是原提交(4 例)", cases: "test-component/new-session-workspace.cases.ts", pass: 72, timeout: 60_000 },
   { title: "BC4 shared package token dialog uses main declarations and one credential writer", cases: "test-component/package-account-dialog.cases.ts", pass: 19, args: ["--max-concurrency", "2"], timeout: 60_000 },
   { title: "REQ-128 `#810` 三个生产安装入口经同一个 useExtensions 方法出站并接引擎重扫", cases: "test-component/package-install-engine-reload.cases.ts", pass: 13, timeout: 120_000 },
   { title: "BC1 production source results render real records, isolate selection, and follow the current query", cases: "test-component/plugin-source-results.cases.ts", pass: 14, args: ["--max-concurrency", "2"], timeout: 60_000 },
@@ -31,7 +31,7 @@ const HOSTS: Host[] = [
   { title: "#1911 3D-2 会话工作区槽位挂进生产外壳(fake-engine):停靠区排队输入(移除后立刻刷新、退回编辑与草稿合并、撤回途中换会话原文回原会话 #1994)、同一项目里换会话不重挂输入框(#2000)、上下文圆环、会话菜单、右栏角标与本机插件离开守卫、审查评论标签跳回那一行(#1958)、停止回答快捷键(#2000)、回答进行中与答完模型区不闪、时间线模型名跟着模型清单更新(#2000)", cases: "test-component/session-mounted-slots.cases.ts", pass: 17, args: ["--timeout", "20000"], timeout: 120_000 },
   { title: "#1911 会话三块界面真组件:时间线富块(挂载/坏格式/离线流程图与晚到结果丢弃/流式不重挂/排序导出展开/高度占位/[mm:ss])、右栏唯一预览与前后历史、右栏页签铺满高度(#1929)、页签角标/运行点/预览标题就地更新不重挂正文、文件页签、云产物下载卡、停靠审批与阻断同意分离、连接器多选表单与排队输入;设置「自动批准权限」开关", cases: "test-component/session-preview-surfaces.cases.ts", pass: 36, timeout: 120_000 },
   { title: "#652 会话内连发三条:第 2、3 条真发出去并渲染出回复;#2018 发送即上屏(文字 0 ms 上屏、被拒撤回、在跑时进排队区)与未发送草稿跨重挂留存", cases: "test-component/session-second-send.cases.ts", pass: 18, timeout: 60_000 },
-  { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏与 #2000 F1 不为列表起实例(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)", cases: "test-component/use-projects.cases.ts", pass: 19, timeout: 120_000 },
+  { title: "use-projects 恢复语义(8 例)+ REQ-126 供给回报(2 例)+ #692 非 Git 侧栏与 #2000 F1 不为列表起实例(1 例)+ #882 catalog.updated 接线(1 例)+ REQ-236 首页斜杠命令档位(1 例)+ #1560 首发显式模型(1 例)+ #1739 session.idle 取账户现值(1 例)+ 首发建会话回执丢失按预铸 id 读回(1 例)", cases: "test-component/use-projects.cases.ts", pass: 20, timeout: 120_000 },
 ]
 
 test.each(HOSTS)(

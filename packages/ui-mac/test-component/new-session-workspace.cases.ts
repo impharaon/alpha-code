@@ -1619,6 +1619,68 @@ describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚
   })
 })
 
+// SPEC-desktop-execution-feedback AC-05(DESIGN §4.3):首页与新对话页,按钮与回车同一条提交。首发暂不确定(回执丢了、读不回)时
+// 输入框重挂,再发仍是原来那一次:同一个预铸会话 id、同一个 messageID、同一份投递值;明确未受理照旧留草稿可重试。
+// 变异验证:把首发关联放回组件本地(不存进 launchSubmissions)⇒ 重挂后再发换了会话 id 与 messageID,四格全红。
+describe("AC-05 首发暂不确定后重挂再发:仍是原来那一次提交", () => {
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(".a-comp-send")!
+  async function typeIn(host: HTMLElement, text: string) {
+    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    if (textarea(host)!.value !== text) type(textarea(host)!, text)
+    for (let i = 0; i < 60 && sendButton(host).disabled; i++) await flush()
+    expect(sendButton(host).disabled).toBe(false)
+  }
+  function send(host: HTMLElement, by: "button" | "enter") {
+    if (by === "button") return sendButton(host).click()
+    textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  }
+  const ambiguousOnce = (base: CodePuppyProjectsApi) => {
+    let calls = 0
+    return {
+      ...base,
+      startChat: async (...args: Parameters<CodePuppyProjectsApi["startChat"]>) => {
+        const result = await base.startChat(...args)
+        return ++calls === 1 ? { kind: "ambiguous" as const, cause: "transport" as const } : result
+      },
+    } satisfies CodePuppyProjectsApi
+  }
+  for (const entry of ["home", "draft"] as const) {
+    for (const by of ["button", "enter"] as const) {
+      test(`${entry === "home" ? "首页" : "新对话页"} × ${by === "button" ? "按钮" : "回车"}`, async () => {
+        const api = ambiguousOnce(projectsApi([project("alpha-code", "/ws/a")]))
+        const draftId = `draft-ac05-${by}`
+        const mount = () =>
+          entry === "home"
+            ? mountDisposable(() => createComponent(CodePuppyHome, { projects: api, serverKey: () => STORE_SERVER_KEY }))
+            : mountDisposable(() => createComponent(DraftLeaf, { projects: api, draftId }))
+        const first = mount()
+        await typeIn(first.host, "暂不确定的首发")
+        send(first.host, by)
+        for (let i = 0; i < 30 && startChatOptions.length === 0; i++) await flush()
+        for (let i = 0; i < 30 && textarea(first.host)?.value !== "暂不确定的首发"; i++) await flush()
+        expect(navigateCalls).toEqual([])
+        expect(promoteCalls).toEqual([])
+        first.dispose()
+
+        const again = mount()
+        await typeIn(again.host, "暂不确定的首发")
+        send(again.host, by)
+        for (let i = 0; i < 30 && startChatOptions.length < 2; i++) await flush()
+        expect(startChatOptions).toHaveLength(2)
+        const [one, two] = startChatOptions as [NonNullable<(typeof startChatOptions)[number]>, NonNullable<(typeof startChatOptions)[number]>]
+        expect(one.sessionID?.startsWith("ses_")).toBe(true)
+        expect(two.sessionID).toBe(one.sessionID)
+        expect(two.messageID).toBe(one.messageID)
+        expect(two.existingSessionID).toBeUndefined()
+        expect(startChatCalls.map((call) => call.body)).toEqual(["暂不确定的首发", "暂不确定的首发"])
+        for (let i = 0; i < 30 && navigateCalls.length + promoteCalls.length === 0; i++) await flush()
+        expect(navigateCalls.length + promoteCalls.length).toBe(1)
+        again.dispose()
+      })
+    }
+  }
+})
+
 /* ── #925 审计 Major:draft 的生产者不止 codepuppy-sidebar 一个 ────────────────────────────
    上游 Titlebar 的「+ 新标签」/ mod+t(packages/codepuppy-app/src/components/titlebar.tsx `openNewTab`,
    五个分支)建的 draft 带的是 active(或兜底)server;而新对话页发第一条恒经

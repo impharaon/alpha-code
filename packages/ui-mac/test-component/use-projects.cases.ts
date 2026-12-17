@@ -897,6 +897,41 @@ test("#1560 首发:显式选择的模型随首条消息与斜杠命令落到会�
 })
 
 // PNG bytes reused from attachment-cards.cases.ts; SSE envelope follows the existing #882 fixture.
+// SPEC-desktop-execution-feedback AC-05(DESIGN §4.3):首发的会话 id 在按下发送时铸好,经真 startChat → 真原生客户端
+// 透传给 `POST /api/session`。建会话的回执丢了 ⇒ 精确读回同一个 id、同一目录落成才继续,只有一个会话;
+// 读不回的歧义报成「暂不确定」而不是「明确未受理」,调用方据此保留同一个 id 再试。
+// 变异验证:去掉 createLanded 的精确读回(回执丢失直接报失败)⇒ 第一段转红;歧义也报 selection-failed ⇒ 第二段转红。
+test("AC-05 首发建会话:回执丢失时按预铸 id 精确读回、只建一个会话;读不回 ⇒ 暂不确定,不当作明确未受理", async () => {
+  const created: Array<{ id?: string; directory?: string }> = []
+  const landed: Record<string, ReturnType<typeof sessionInfo>> = {}
+  let land = true
+  engine = fakeEngine([
+    ["POST", /^\/api\/session$/, (call) => {
+      const body = call.body as { id?: string; location?: { directory?: string } }
+      created.push({ id: body.id, directory: body.location?.directory })
+      if (land && body.id && !landed[body.id]) landed[body.id] = sessionInfo(body.id, body.location?.directory ?? "", "git-alpha", "", 1)
+      throw new TypeError("socket hang up")
+    }],
+    ["GET", /^\/api\/session\/(ses[^/]*)$/, (_, m) =>
+      landed[m[1]!] ? Response.json({ data: landed[m[1]!] }) : Response.json({ _tag: "SessionNotFoundError", message: "not found" }, { status: 404 })],
+    ...engineRoutes(),
+  ])
+  const { api } = mountHook(60_000)
+  await waitFor(() => expect(api.sdk()).toBeDefined())
+
+  const started = await api.startChat("/repos/alpha-code", "首发这一句", [], { messageID: "msg_ac05_lost", sessionID: "ses_ac05_lost" })
+  expect(started).toEqual({ sessionID: "ses_ac05_lost" })
+  expect(created).toEqual([{ id: "ses_ac05_lost", directory: "/repos/alpha-code" }])
+  expect(engineWrites().filter((write) => write.path.endsWith("/prompt")).map((write) => write.path)).toEqual(["/api/session/ses_ac05_lost/prompt"])
+
+  // 建会话的连接断了且读不回这个 id:可能已建也可能没建 ⇒ 暂不确定,不进会话。
+  engine.calls.splice(0)
+  land = false
+  const unknown = await api.startChat("/repos/alpha-code", "第二句", [], { messageID: "msg_ac05_unknown", sessionID: "ses_ac05_unknown_never" })
+  expect(unknown).toEqual({ kind: "ambiguous", cause: "transport" })
+  expect(engineWrites().filter((write) => write.path.endsWith("/prompt"))).toEqual([])
+})
+
 const pendingImage = {
   type: "file",
   mime: "image/png",
@@ -966,3 +1001,4 @@ test("#1642 AC3 session.error 按会话撤销且只提示一次,sidecar 换代�
   expect(document.querySelectorAll(".a-toast")).toHaveLength(1)
   expect(document.querySelector(".a-toast")?.textContent).toContain(zh["codepuppy.composer.sendFailed"])
 })
+

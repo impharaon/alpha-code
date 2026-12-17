@@ -53,6 +53,8 @@ function fakeEngine() {
     onReply: (_requestID: string) => {},
     skills: [] as Array<{ id: string }>,
     inboxGate: undefined as Promise<void> | undefined,
+    /** 消息列表一页最多给几条(最新在前);缺省给全部。 */
+    pageLimit: undefined as number | undefined,
     /** 发送的处理:默认受理(回执带请求里的 id)。 */
     onPrompt: (call: Call): Response | Promise<Response> => Response.json({ data: { id: call.body.id ?? "msg_engine", sessionID: S, type: "user", delivery: call.body.delivery ?? "steer" } }),
   }
@@ -87,7 +89,11 @@ function fakeEngine() {
       return json({ data: state.sessions.filter((item) => (!call.query.get("project") || item.projectID === call.query.get("project")) && underParent(item)), cursor: {} })
     }],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
-    ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse().slice(0, state.pageLimit), cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/message\/([^/]+)$/, (_, m) => {
+      const found = state.messages.find((item: any) => item.id === m[2])
+      return found ? json({ data: found }) : json({ _tag: "MessageNotFoundError", messageID: m[2], message: "not found" }, 404)
+    }],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, async () => {
       await state.inboxGate
       return json({ data: state.inbox })
@@ -1279,10 +1285,12 @@ describe("send admission: client messageID, queue delivery, read-only reconcilia
     expect(prompts(engine)).toHaveLength(1)
   })
 
-  test("already delivered when reconciliation looks: the newest message page confirms it", async () => {
+  // DESIGN-desktop-execution-feedback §4.3:按 id 精确读那一条,不靠有限的一页里有没有它。
+  test("already delivered when reconciliation looks: the precise read of that message confirms it, even off the newest page", async () => {
     const engine = fakeEngine()
+    engine.state.pageLimit = 1
     engine.state.onPrompt = (call) => {
-      engine.state.messages.push(user(call.body.id, "hi"))
+      engine.state.messages.push(user(call.body.id, "hi"), assistant("msg_after", [{ type: "text", text: "already answering" }]))
       return Response.json({ message: "upstream reset" }, { status: 502 })
     }
     const client = createEngineClient(SIDECAR, { fetch: engine.fetch })

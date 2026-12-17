@@ -76,6 +76,10 @@ last_reviewed: 2026-12-16
 - 2026-12-16 · 既有消费点最小接线：`automation-detail.tsx` 停止带 runId、在跑那一次不在历史重复、`unconfirmed` 写「结果待确认」；`automations-sidebar.tsx` 待确认为 pending。展示设计仍归 R2 · 本提交。
 - 2026-12-16 · 通用提醒归属的判据落在 `ui/renderer/services/engine-sync.test.ts`（真原生客户端 + 生产投影器 + 生产 `remindsFor`，覆盖人工回合、自动化回合与其合成回流、取消先于送达的空结算、自动化失败）与 `ui/renderer/shell/routes.test.ts`，不改 `tc/app-shell.cases.ts`；`root.tsx` 无需改动（它只调 `remindsFor`）。原因：归属在投影里算，在这里能同时看到终态事件 ID、idle 锚与原输入元数据 · 本提交。
 - 2026-12-16 · §4.6 RUN 首个运输断点的观测点由 R1 在调度器内加（`automation: run step / stage / settled` 三类结构日志，同 runId 关联路由、起止、应答是否已到、归类原因与枚举结论），判据在 `moderation-automation.cases.ts` · 本提交。
+- 2026-12-16 · R1 审计修正（Codex 审计 `3ce6358cb9..36a495b8e6` 的 #1–#3、#5–#9；#4 由 R2 `f8ddf3ac1d` 的 `originalTurnDesc` 交付，R1 不重复）：界面投影 `rendererRunRecord` / `rendererTask` 放在 `ui/shared/automation-types.ts`，由 main 的清单、补核回执与 `run-finished` 共用；唤起后改为只凭确切原项状态监管运行位；补核按退避自动重试（测试接缝 `setRecheckRetryForTests`）；停止意图随关联落盘，缺证时记待确认。判据分别在 `automation-ipc-delete.cases.ts`、`automation-cloud-refusal.test.ts`（迟到受理后打开原行）、`moderation-automation.cases.ts`，以及真引擎 `engine-session-turn.cases.ts`（切档没生效时 wait 立刻返回、不结算）。两条旧用例原先写的是被审计判错的行为（换代即失败、停止收尾读不到即定案），已按审计改写 · `cae12ca08a`、`78789d2b87`。
+- 2026-12-16 · 为按原快照写回与写盘结果（#5、#6）新增 `ui/main/automation-run-records.ts`，记录构造从调度器移入，调度器回到 800 行以下；`ui/main/codepuppy-workdir.ts` 加只读 `readRunFile`；`recordAutomationRun` 返回 `written`。`ui/main` 目录合计仍高于棘轮基线，基线未改 · `78789d2b87`。
+- 2026-12-16 · #7、#9：`AutomationRunRecord` 加 `observed`（最近一次故障的阶段与时间，结算后保留）；RUN 步骤日志的 `responded` 改为 `headers: arrived | none`，由 `observedFetch` 在请求边界记录，不再从 Transport 推断；`waitAutomationTurn` 的 `onStage` 改为逐请求的 `step`，新增路由 `cloud.runs`、`session.job.list`，每步带阶段与轮次 · `d583857e81`。
+- 2026-12-16 · #8：终态提醒归属在锚前读不到输入时逐页读取（`engine-events.ts` 的 `settledOwner`）。`engine-sync.test.ts` 的假引擎改为新的在前、按 limit/cursor 分页，不带 limit 或按 asc 读时行为不变。交互发送与 `recentMessages` 未改 · `b4e1f4c47f`。
 
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 

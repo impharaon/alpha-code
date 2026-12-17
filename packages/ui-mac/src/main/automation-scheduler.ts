@@ -341,6 +341,11 @@ function untilAborted(signal: AbortSignal): Promise<undefined> {
 
 const RESULT_READ_ATTEMPTS = 3
 const STAGE_PROBE_ATTEMPTS = 3
+/**
+ * 原输入已送达、回合已静止,却读不到原回合的结算(例如人工插话落在原回合执行中,两段并成了一次执行):送达的原输入不会再开始,
+ * 再读这么多轮仍没有就记待确认、让出运行位,之后由后台补核按原 ID 读。
+ */
+const UNSETTLED_ROUNDS = 3
 
 /** 运行记录写不进磁盘:不发会生效的请求(没有可补核的关联),这次运行没有开始。 */
 const RUN_RECORD_UNWRITABLE = "运行记录写不进去,这次运行没有开始"
@@ -372,6 +377,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   }
   let observed: AutomationRunRecord["observed"]
   let faulting = false
+  let unsettledRounds = 0
   /** 待确认记录落盘;返回是否真的写进去(没写进去就不发会生效的请求)。 */
   const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association, ...(observed ? { observed } : {}) })?.written === true
   /** 进入故障时记下当时的阶段与时间并落盘(持续断线不反复写);之后补核、重开都还能从原记录看到。 */
@@ -539,7 +545,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   /**
    * 唤起之后结束(停止 / 时限 / 换代):先撤回同一项,再精确读。已送达则按原会话中断、等引擎静止、按原输入读结局;仍在等待就再撤;
    * 读不到就等通道恢复。不凭 204、不凭时限、不凭读失败宣称结局 —— 只有确切读到的事实决定终态;实际完成先发生则保留完成结果。
-   * 这一代引擎退出时还没拿到事实:记待确认并保留已落盘的停止意图,补核按原回合事实结算(引擎上已完成的照样记成功)。
+   * 这一代引擎退出时还没拿到事实,或已中断静止却连读几轮都没有原回合的结算:记待确认并保留已落盘的停止意图,
+   * 补核按原回合事实结算(引擎上已完成的照样记成功)。
    */
   async function endAfterActivation(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
     setStage("stop")
@@ -548,6 +555,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
       if (!engineExited) return await endBeforeActivation(engine, ref)
       return endedRecord(snapshot, { at, runId, association, durationMs: duration(), stage: "stage" }, endRequest!, interrupted)
     }
+    let unsettled = 0
     while (!engineExited) {
       try {
         await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, engineGone.signal))
@@ -557,7 +565,11 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
         await runStep(runId, "session.interrupt", () => engine.session.interrupt({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
         await runStep(runId, "session.wait", () => engine.experimental.session.wait({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
         const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, engineGone.signal), resultOutcome)
-        if (!result.settled) { await pause(200, engineGone.signal); continue }
+        if (!result.settled) {
+          if (++unsettled >= UNSETTLED_ROUNDS) break
+          await pause(200, engineGone.signal)
+          continue
+        }
         if (result.outcome === "succeeded") return okRecord(snapshot, { at, runId, association, durationMs: duration() }, result.reply)
         return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
       } catch {
@@ -596,8 +608,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   }
 
   /**
-   * 原输入已送达:等回合跑完并按原输入精确读结局。等待断开就重试(运行位不放);原输入之后还没有空闲结算 ⇒ undefined(继续监管);
-   * 结局读不到就记待确认并让出运行位(回合已经跑完,不会再开始)。
+   * 原输入已送达:等回合跑完并按原输入精确读结局。等待断开就重试(运行位不放);原输入之后还没有空闲结算 ⇒ undefined(继续监管),
+   * 连续 {@link UNSETTLED_ROUNDS} 轮静止后仍没有 ⇒ 记待确认;结局读不到也记待确认。两种都让出运行位(送达的原输入不会再开始)。
    */
   async function waitAndSettle(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord | undefined> {
     // 逐请求记路由、阶段与第几轮等待:首轮等待已返回、断在作业列表或第二轮等待,日志里各是各的。
@@ -626,6 +638,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     }
     if (!result) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
     if (!result.settled) {
+      if (++unsettledRounds >= UNSETTLED_ROUNDS) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
       await pause(300, controller.signal)
       return undefined
     }

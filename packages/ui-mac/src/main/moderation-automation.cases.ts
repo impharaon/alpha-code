@@ -40,6 +40,8 @@ const engine: {
   faults: { prompt?: "after-admit" | "before-admit"; update?: "after-apply" | "before-apply"; read?: number; wait?: number; list?: number; jobs?: number }
   /** 原回合在引擎里的结局(缺省:被中断过即 interrupted,否则 succeeded)。 */
   outcome?: string
+  /** 回合静止了,但原输入之后读不到空闲结算(人工插话把原回合并进后续执行时,原回合本身没有结算)。 */
+  noIdle?: boolean
   /** 会话建好之后(测试在这一刻改磁盘权限等)。 */
   onCreate?: () => void
   /** 之后还有几次 PATCH 在生效之前断开(唤起回执丢失、重试也被吞的那一段)。 */
@@ -106,8 +108,12 @@ mock.module("./engine-client", () => ({
         // [#1592] 引擎建不出临时会话(2.x 客户端对非 2xx 抛 ClientError)。
         if (engine.down) throw new Error("UnexpectedStatus")
         engine.created.push(args)
+        const id = `sess-${engine.created.length}`
+        // 有的用例把 created 清零,会话 ID 会复用:新建的会话里没有上一个用例留下的消息与排队项。
+        for (const key of engine.delivered) if (key.startsWith(`${id}/`)) engine.delivered.delete(key)
+        engine.inbox.delete(id)
         engine.onCreate?.()
-        return { id: `sess-${engine.created.length}` }
+        return { id }
       },
       prompt: async (args: { sessionID: string; id?: string; delivery?: "queue" | "steer"; resume?: boolean }) => {
         engine.prompted.push(args)
@@ -188,6 +194,7 @@ mock.module("./engine-client", () => ({
         const original = [...engine.delivered].find((key) => key.startsWith(`${args.sessionID}/`))?.slice(args.sessionID.length + 1)
         if (!original) return { data: [] }
         const interrupted = engine.interrupted.some((entry) => (entry as { sessionID: string }).sessionID === args.sessionID)
+        if (engine.noIdle) return { data: [{ type: "assistant", content: [{ type: "text", text: "done" }] }, { id: original, type: "user" }] }
         return {
           data: [
             { type: "idle", outcome: engine.outcome ?? (interrupted ? "interrupted" : "succeeded") },
@@ -662,6 +669,7 @@ function freshRun() {
   engine.lateUpdate = undefined
   engine.updateDrops = undefined
   engine.outcome = undefined
+  engine.noIdle = undefined
   engine.onCreate = undefined
   engine.onWait = undefined
   engine.onPrompt = undefined
@@ -1035,6 +1043,30 @@ test("R1 #7 一次性任务读结局与首轮后台补核都失败、同代引�
   } finally {
     setRecheckRetryForTests([3_600_000])
   }
+})
+
+test("原输入已送达、回合静止却读不到原回合结算:连读几轮后记待确认并让出运行位,下一项照常开始;之后读到结算由后台补核结清", async () => {
+  freshRun()
+  logs.length = 0
+  engine.noIdle = true
+  expect(saveAutomation(notifiedTask("unsettled-a")).ok).toBe(true)
+  expect(saveAutomation(notifiedTask("unsettled-b")).ok).toBe(true)
+  const startedAt = Date.now()
+  const first = runAutomationNow("unsettled-a")
+  const second = runAutomationNow("unsettled-b")
+  expect(await first).toEqual({ ok: true })
+  // 让出运行位靠的是有限的几轮读取,不是单次时限(这里是 5 分钟)。
+  expect(Date.now() - startedAt).toBeLessThan(10_000)
+  const pending = getAutomation("unsettled-a")!.lastRun!
+  expect(pending).toMatchObject({ status: "unconfirmed", stage: "result" })
+  expect(notices).toEqual([])
+  engine.noIdle = undefined
+  expect(await second).toEqual({ ok: true })
+  expect(getAutomation("unsettled-b")!.lastRun!.status).toBe("ok")
+  // 下一项收尾时的后台补核按原 ID 读到了结算:原运行结清,只通知一次(另一次是下一项自己的)。
+  await until(() => getAutomation("unsettled-a")!.lastRun!.status === "ok", "background recheck settles the released run", 10_000)
+  expect(runsOf("unsettled-a", pending.runId)).toHaveLength(1)
+  expect(notices).toHaveLength(2)
 })
 
 /** 等到条件成立(有上限,超时即失败)。 */

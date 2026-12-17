@@ -2255,6 +2255,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       snapshot: { text: body, parts: req.parts, agent: req.agent, ...v1PromptModelFields(submittedExplicitModel) },
     })
     const sendOptions = { messageID: submission.messageID, agent: req.agent, model: req.model }
+    // DESIGN-desktop-execution-feedback §4.6:按下发送这一刻(气泡同一拍上屏);结局另记 renderer.send.settled。
+    markStartupTimeline("renderer.send.submitted", { mode: props.mode, messageID: submission.messageID })
+    const settled = (outcome: "admitted" | "ambiguous" | "definite" | "interrupted", reason?: string) =>
+      markStartupTimeline("renderer.send.settled", { mode: props.mode, messageID: submission.messageID, outcome, ...(reason ? { reason } : {}) })
     // 发送即上屏(0 ms):会话空闲时这一条就是新回合 —— 按下这一刻进时间线,任何一条没确认受理的出口都撤回它(finally)。
     // 会话在跑时它进排队区(那里自己显示),不在时间线末尾另造一条,也不熄掉正在跑的回合。
     let unstage =
@@ -2320,6 +2324,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           // 原会话与提交身份 —— 重试回到原会话只读对账。只有会话真的没了才放弃它。
           if (started.kind === "definite" && started.error === "session-not-found") homePendingSession = undefined
           keepLaunch()
+          settled(interrupted() ? "interrupted" : started.kind, started.kind === "ambiguous" ? started.cause : started.error)
           // 换血打断的那一次已由恢复提示说明,不再叠一条发送失败。
           if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
@@ -2330,6 +2335,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         homePendingSession = undefined
         pendingSubmission = undefined
         keepLaunch()
+        settled("admitted")
         // #570:这条消息用的档位就是新会话的开局档位 —— 不交给它,跳进会话页的瞬间 chip 熄灭、
         // 第二条消息掉回默认档,而用户明明在首页把计划模式开着发出了第一条。
         // #884:只读档同理 —— 第一条**已经**是以只读发出去的(req.agent = codepuppy-readonly),
@@ -2429,9 +2435,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         ...v1PromptModelFields(submittedExplicitModel),
       })
       if (!sent.admitted) {
+        settled(interrupted() ? "interrupted" : sent.failure.kind, sent.failure.kind === "ambiguous" ? sent.failure.cause : sent.failure.error)
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return
       }
+      settled("admitted")
       unstage = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)

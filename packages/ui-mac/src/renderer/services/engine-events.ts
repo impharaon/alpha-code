@@ -15,6 +15,7 @@ import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories,
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
+import { markStartupTimeline } from "../startup-timeline"
 import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
 
 export type EngineEmit = (directory: string, event: EngineEvent) => void
@@ -96,6 +97,8 @@ export function createProjector(
   const tools = new Map<string, Set<string>>()
   /** 回合已结束(含用户停止)的会话:原轮迟到的流 / 工具帧不把它重新标成生成中,下一轮开始才清(DESIGN-desktop-execution-feedback §4.3)。 */
   const settled = new Set<string>()
+  /** 本轮已经出过第一段输出的会话(§4.6 性能区间:第一输出只记一次)。 */
+  const outputted = new Set<string>()
 
   const withProgress = (source: readonly SessionMessageInfo[]) =>
     progress.size === 0
@@ -251,10 +254,17 @@ export function createProjector(
       phases.delete(sessionID)
       tools.delete(sessionID)
       statuses.set(sessionID, type === "session.retry.scheduled" ? "retry" : "idle")
-      if (type !== "session.retry.scheduled") settled.add(sessionID)
+      if (type !== "session.retry.scheduled") {
+        settled.add(sessionID)
+        outputted.delete(sessionID)
+        markStartupTimeline("renderer.turn.settled", { sessionID, end: type.slice("session.execution.".length) })
+      }
       return
     }
-    if (type === "session.execution.started") settled.delete(sessionID)
+    if (type === "session.execution.started") {
+      settled.delete(sessionID)
+      outputted.delete(sessionID)
+    }
     // 只有用户的发送准入空闲会话:合成条目(不续跑的切计划、空闲时子任务完成)不一定开回合;忙碌会话的排队条目由停靠区呈现。
     if (type === "session.inbox.enqueued") {
       if (data.item?.type !== "user" || phases.has(sessionID) || !(await confirmedIdle(sessionID))) return
@@ -264,6 +274,10 @@ export function createProjector(
     if (settled.has(sessionID)) return
     const previous = phases.get(sessionID)
     const next = nextPhase(sessionID, type, data, previous, since)
+    if (next?.kind === "streaming" && !outputted.has(sessionID)) {
+      outputted.add(sessionID)
+      markStartupTimeline("renderer.turn.first_output", { sessionID })
+    }
     if (!next || (next.kind === previous?.kind && next.kind !== "running-tool")) return
     enter(directory, sessionID, next)
   }

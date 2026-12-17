@@ -710,7 +710,7 @@ describe("AC-06 停止生成的即时反馈与失败恢复", () => {
   const stoppingButton = (host: HTMLElement) => workspace(host)?.querySelector<HTMLButtonElement>("[data-stopping]")
   test("按下即「正在停止」;停止失败恢复停止按钮;再停成功,原轮结束后回到发送", async () => {
     let release!: () => void
-    const scene = { ...defaultScene(), models: true, interruptGate: new Promise<void>((next) => (release = next)), interruptStatus: 503 }
+    const scene: Scene = { ...defaultScene(), models: true, interruptGate: new Promise<void>((next) => (release = next)), interruptStatus: 503 }
     const { host, engine } = await mountShell(scene)
     const frame = (type: string) => engine.push({ type, location: { directory: DIRECTORY }, data: { sessionID: SESSION } })
     await waitFor(() => expect(workspace(host)?.querySelector("textarea")).toBeTruthy(), SLOW)

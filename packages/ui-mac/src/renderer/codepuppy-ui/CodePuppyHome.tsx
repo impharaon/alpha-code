@@ -191,6 +191,7 @@ export function CodePuppyHome(props: {
                 if (!submitted.serverKey) return void setSending(undefined)
                 // DESIGN-desktop-execution-feedback §4.3:先把提交时的目录记给新会话,会话页一挂上就有目录(工作区不先置空)。
                 windowWorkspace.rememberSessionDirectory(id, submitted.directory)
+                markStartupTimeline("renderer.send.handoff", { from: "home", sessionID: id, directoryKnown: !!submitted.directory })
                 navigate(hrefFor.session(submitted.serverKey, id))
               }}
             />

@@ -182,6 +182,7 @@ export function CodePuppyNewSession(props: {
                   // DESIGN-desktop-execution-feedback §4.3:交接前把草稿的目录记给新会话 —— 会话页一挂上就有目录,
                   // 不会先落成「草稿已无、会话目录未定」把工作区置空、叶子重挂。
                   useWindowWorkspace().rememberSessionDirectory(id, dir)
+                  markStartupTimeline("renderer.send.handoff", { from: "draft", sessionID: id, directoryKnown: !!dir })
                   props.promoteDraft({ directory: dir, sessionId: id })
                   // 已经发出去了,没有回访可言:交接之后清掉这条 draft 的暂存。
                   newSessionDraftStash.forget(props.draftId)

@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdir, rm, stat } from "node:fs/promises"
-import { Worker } from "node:worker_threads"
+import { fileURLToPath } from "node:url"
 import { cachePath, digest } from "./cache"
 import { runComponent } from "./process"
 import { mediaInfo, sourceFile, verifySourceFile, type Source } from "./source"
@@ -66,13 +67,10 @@ export function composeSegments(
   speakers: readonly SpeakerSpan[],
   sourceId: string,
 ): TranscriptSegment[] {
-  const order = [
-    ...new Set([...speakers].sort((left, right) => left.startMs - right.startMs).map((span) => span.speaker)),
-  ]
-  const groups: TranscriptSegment[] = []
+  const groups: (Omit<TranscriptSegment, "speaker"> & { rawSpeaker: number | null })[] = []
   for (const part of parts) {
-    const assigned = speakerAt(part.startMs, part.endMs, speakers)
-    const speaker = assigned === null ? null : `speaker-${order.indexOf(assigned) + 1}`
+    const endMs = spokenEnd(part, speakers)
+    const rawSpeaker = speakerAt(part.startMs, endMs, speakers)
     const previous = groups.at(-1)
     if (previous && /^[\s\p{P}\p{S}]+$/u.test(part.text)) {
       previous.text += part.text
@@ -80,20 +78,38 @@ export function composeSegments(
     }
     if (
       previous &&
-      previous.speaker === speaker &&
+      previous.rawSpeaker === rawSpeaker &&
       previous.language === part.language &&
       !/[。！？.!?]\s*$/.test(previous.text) &&
       part.startMs - previous.endMs < 1500
     ) {
       previous.text += part.text
-      previous.endMs = Math.max(previous.endMs, part.endMs)
+      previous.endMs = Math.max(previous.endMs, endMs)
       continue
     }
-    groups.push({ id: digest(`${sourceId}:${part.startMs}:${groups.length}`), ...part, speaker })
+    groups.push({ id: digest(`${sourceId}:${part.startMs}:${groups.length}`), ...part, endMs, rawSpeaker })
   }
-  return groups
+  const trimmed = groups
     .map((segment) => ({ ...segment, text: segment.text.trim() }))
     .filter((segment) => segment.text.length > 0)
+  // Labels follow who is first heard in the transcript, so a cluster that owns no words never takes a number.
+  const order = [...new Set(trimmed.flatMap((segment) => (segment.rawSpeaker === null ? [] : [segment.rawSpeaker])))]
+  return trimmed.map(({ rawSpeaker, ...segment }) => ({
+    ...segment,
+    speaker: rawSpeaker === null ? null : `speaker-${order.indexOf(rawSpeaker) + 1}`,
+  }))
+}
+
+/** A token's end is only the next token's start, so it can run into the next person's turn; the diarized turn
+ * that contains the token's start bounds it when another speaker follows. */
+function spokenEnd(part: TimedText, speakers: readonly SpeakerSpan[]) {
+  const cover = speakers.filter((span) => span.startMs <= part.startMs && part.startMs < span.endMs)
+  if (!cover.length || new Set(cover.map((span) => span.speaker)).size !== 1) return part.endMs
+  const coverEnd = Math.max(...cover.map((span) => span.endMs))
+  const crosses =
+    part.endMs > coverEnd &&
+    speakers.some((span) => span.speaker !== cover[0]!.speaker && span.startMs < part.endMs && span.endMs > coverEnd)
+  return crosses ? coverEnd : part.endMs
 }
 
 /** Align visible text to actual token starts. Inserted punctuation follows its
@@ -216,9 +232,56 @@ export async function recognizeAudio(
   const components = Object.fromEntries(
     await Promise.all(names.map(async (name) => [name, await runtime.component(name)])),
   ) as Record<(typeof names)[number], PreparedComponent>
+  runtime.signal.throwIfAborted()
+  // A separate process, not a worker thread: terminating a thread while sherpa's native diarization runs on its
+  // own ONNX thread aborts the whole server. The bundle ships speech-worker.js; source runs use the .ts file.
+  const workerFile = fileURLToPath(
+    new URL(import.meta.url.endsWith(".ts") ? "./speech-worker.ts" : "./speech-worker.js", import.meta.url),
+  )
+  const child = spawn(process.execPath, [workerFile, "--speech-worker"], {
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    windowsHide: true,
+  })
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+    child.once("close", (code, signal) => resolve({ code, signal })),
+  )
+  let stderr = ""
+  child.stderr!.on("data", (data: Buffer) => (stderr = (stderr + data.toString("utf8")).slice(-2000)))
   return new Promise<{ segments: TranscriptSegment[]; assets: string[] }>((resolve, reject) => {
-    const worker = new Worker(new URL("./speech-worker.js", import.meta.url), {
-      workerData: {
+    let settled = false
+    // Every outcome waits for the process to be gone, so its handle on audio.file is closed before the caller removes it.
+    const settle = (outcome: () => void) => {
+      if (settled) return
+      settled = true
+      runtime.signal.removeEventListener("abort", cancel)
+      child.kill("SIGKILL")
+      void closed.then(outcome)
+    }
+    const cancel = () => settle(() => reject(new DOMException("Media processing cancelled", "AbortError")))
+    runtime.signal.addEventListener("abort", cancel, { once: true })
+    child.once("error", (error) => settle(() => reject(error)))
+    void closed.then((exit) =>
+      settle(() => reject(new Error(`Speech worker exited ${exit.code ?? exit.signal}${stderr ? `: ${stderr.trim()}` : ""}`))),
+    )
+    child.on("message", async (message: { kind: string; value?: unknown }) => {
+      try {
+        runtime.signal.throwIfAborted()
+        if (message.kind === "chunk" || message.kind === "speakers") {
+          await recovery.save(message.kind, message.value)
+          child.send({ kind: "saved" })
+        }
+        if (message.kind === "progress")
+          await runtime.progress(message.value as Parameters<VideoRuntime["progress"]>[0])
+        if (message.kind === "whisper") child.send({ kind: "whisper", value: await runtime.component("whisper") })
+        if (message.kind === "result") settle(() => resolve(message.value as { segments: TranscriptSegment[]; assets: string[] }))
+        if (message.kind === "error") settle(() => reject(new Error(String(message.value))))
+      } catch (error) {
+        settle(() => reject(error))
+      }
+    })
+    child.send({
+      kind: "init",
+      value: {
         sourceId: source.sourceId,
         audio,
         components,
@@ -227,40 +290,5 @@ export async function recognizeAudio(
         speakers: recovery.speakers,
       },
     })
-    const cancel = () => {
-      void worker.terminate()
-      reject(new DOMException("Media processing cancelled", "AbortError"))
-    }
-    runtime.signal.addEventListener("abort", cancel, { once: true })
-    worker.once("error", reject)
-    worker.once("exit", (code) => {
-      runtime.signal.removeEventListener("abort", cancel)
-      if (code !== 0) reject(new Error(`Speech worker exited ${code}`))
-    })
-    worker.on("message", async (message: { kind: string; value?: unknown }) => {
-      try {
-        runtime.signal.throwIfAborted()
-        if (message.kind === "chunk" || message.kind === "speakers") {
-          await recovery.save(message.kind, message.value)
-          worker.postMessage({ kind: "saved" })
-        }
-        if (message.kind === "progress")
-          await runtime.progress(message.value as Parameters<VideoRuntime["progress"]>[0])
-        if (message.kind === "whisper")
-          worker.postMessage({ kind: "whisper", value: await runtime.component("whisper") })
-        if (message.kind === "result") {
-          resolve(message.value as { segments: TranscriptSegment[]; assets: string[] })
-          await worker.terminate()
-        }
-        if (message.kind === "error") {
-          reject(new Error(String(message.value)))
-          await worker.terminate()
-        }
-      } catch (error) {
-        reject(error)
-        await worker.terminate()
-      }
-    })
-    if (runtime.signal.aborted) cancel()
   })
 }

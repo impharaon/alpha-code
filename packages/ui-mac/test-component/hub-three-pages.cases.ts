@@ -91,6 +91,10 @@ const reconnects: unknown[] = []
 let installPending: Promise<void> | undefined
 let reconnectPending: Promise<void> | undefined
 let reconnectOk = true
+/** C2 / AC-12:main 从同一次收敛取回的本次结果(undefined = main 没带)。 */
+let reconnectAttempts: unknown[] | undefined
+/** AC-12:已安装扩展包清单这一次读多久(undefined = 立即读到)。 */
+let installedPackagesPending: Promise<void> | undefined
 /** 内置治理:main 要求先确认的助手(生产里是 build)。 */
 let builtinConfirm: string[] = []
 // D6 片 6b:本机文件条目走 main 的真实实现(createNativeSources + 临时账本),只替换引擎列表、项目同意与重载出口。
@@ -195,7 +199,7 @@ Object.defineProperty(window, "api", {
         reconnect: async (input: unknown) => {
           reconnects.push(input)
           await reconnectPending
-          return reconnectOk ? { ok: true as const } : { ok: false as const, code: "not_found" as const }
+          return reconnectOk ? { ok: true as const, ...(reconnectAttempts ? { attempts: reconnectAttempts } : {}) } : { ok: false as const, code: "not_found" as const }
         },
         discoverExternalCandidates: async (input: { source: "claude" | "codex" }) => {
           externalDiscovers.push(input)
@@ -223,7 +227,7 @@ Object.defineProperty(window, "api", {
       factorySkillIds: async () => factorySkillIds,
       onSessionGrantsEnded: () => () => {},
       inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: inventoryRows, warnings: [], ...(inventoryError ? { error: inventoryError } : {}) }),
-      installedPackages: async () => ({ ok: true as const, packages: installedPackages }),
+      installedPackages: async () => { await installedPackagesPending; return { ok: true as const, packages: installedPackages } },
       nativeSources: async (projectDir?: string) => (nativeMain ? { ok: true as const, rows: await nativeMain.rows(projectDir) } : { ok: true as const, rows: [] }),
       setNativeSourceState: async (intent: unknown) => (nativeMain ? nativeMain.setState(intent) : { ok: false as const, reason: "no native main" }),
       packageAuthorization: async (packageId: string) => ({ ok: true, packageId, items: packageAuthorizationItems }),
@@ -488,6 +492,8 @@ function reset() {
   reconnects.splice(0)
   reconnectPending = undefined
   reconnectOk = true
+  reconnectAttempts = undefined
+  installedPackagesPending = undefined
   builtinConfirm = []
   calls.builtinReset = 0
   installPending = undefined
@@ -1902,7 +1908,9 @@ test("review B7 one search finds own agents and local/created/Git packages acros
     { ...original, packageId: "local:git-github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plugin", commit: "a".repeat(40), path: "" } },
   ]
   const previous = window.api.ext.sourcesSearch
-  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: [], candidates: [] }) })
+  // main's real shape for a search no source matched: all five sources settled ok, zero candidates (B5: no-match needs all five).
+  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: PLUGIN_SOURCE_ORDER.map((source) => ({ source, status: "ok" as const, matched: 0, skipped: 0 })), candidates: [] }) })
   try {
     mount("skills")
     const input = q<HTMLInputElement>('input[type="search"]')!
@@ -3302,4 +3310,164 @@ test("0.3.7 r2 含不止一个技能的目录包是整个扩展包:技能频道�
     remoteCatalog = previousCatalog
     Object.assign(window.api.ext, { sourcesSearch: previousSearch })
   }
+})
+
+// C2 / AC-12:详情页「测试连接」—— 状态没读到时说「检查中」;点了之后说正在测试;结束后说这一次的结果(main 从同一次收敛取的):
+// 通过、失败(登记过的原因说人话,没登记的原文照给)、没有结果就是未确认。
+test("C2 AC-12 the detail's 测试连接 shows checking before the state is read, then this test's own result", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  const componentId = entry.entries[0]!.id
+  const connected = () => {
+    const readiness = { auth: { kind: "authenticated" }, connection: { kind: "connected", toolCount: 4 }, loaded: "loaded" }
+    return { ...statusOf(entry.id, "enabled", { actions: ["reconnect", "reauthorize", "details"], components: [mcpComponent("github", readiness)] }), readiness, displayName: "GitHub" }
+  }
+  projections = []
+  mount()
+  await managePackage(entry.id)
+  const row = () => q(`[data-connector="${componentId}"]`)
+  await waitFor(() => expect(row()?.textContent).toContain("检查中"))
+  expect(row()?.textContent).not.toContain("未连接")
+  // The header word says the same: one 检查中 in the row, one in the header, no 部分就绪 0 / N.
+  expect(leavesSaying("检查中", q("[data-package-detail]")!).length).toBeGreaterThanOrEqual(2)
+  expect(q("[data-package-detail]")?.textContent).not.toContain("部分就绪")
+  // main's real shape when this round could not read the engine and the connector has no known state yet: the projection exists
+  // (observation unavailable, loaded unknown). Still 检查中 in the row and the header, never 正在连接 or 部分就绪 0 / 1.
+  const unread = { auth: { kind: "not_required" }, connection: { kind: "connecting" }, loaded: "unknown" }
+  projections = [{ ...statusOf(entry.id, "unknown", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "unread round" }] }), readiness: unread, observation: "unavailable", displayName: "GitHub" }]
+  refreshHub()
+  await waitFor(() => expect(row()?.textContent).toContain("unread round"))
+  expect(q('[data-package-detail] .ui-status.pill')?.getAttribute("data-status")).toBe("running")
+  expect(row()?.textContent).toContain("检查中")
+  expect(row()?.textContent).not.toContain("正在连接")
+  expect(q('[data-package-detail] .ui-status.pill')?.textContent).toBe("检查中")
+  expect(q("[data-package-detail]")?.textContent).not.toContain("部分就绪")
+  // The engine itself reporting the connector as starting is an observation: that one says 正在连接.
+  projections = [{ ...statusOf(entry.id, "connecting", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "engine says starting" }] }), readiness: unread, displayName: "GitHub" }]
+  refreshHub()
+  await waitFor(() => expect(row()?.textContent).toContain("正在连接"))
+  expect(q('[data-package-detail] .ui-status.pill')?.textContent).toBe("部分就绪 0 / 1 个连接器可用")
+  projections = [connected()]
+  refreshHub()
+  await waitFor(() => expect(row()?.textContent).toContain("已连接"))
+  const test = () => q<HTMLButtonElement>("[data-detail-test-connection]", row()!)
+  const attempt = () => q("[data-connector-attempt]", row()!)
+  const runTest = async (attempts: unknown[] | undefined) => {
+    let settle!: () => void
+    reconnectPending = new Promise((resolve) => (settle = resolve))
+    reconnectAttempts = attempts
+    click(test())
+    await waitFor(() => expect(attempt()?.getAttribute("data-connector-attempt")).toBe("testing"))
+    expect(attempt()?.textContent).toBe("正在测试连接…")
+    settle()
+    await waitFor(() => expect(attempt()?.getAttribute("data-connector-attempt")).not.toBe("testing"))
+    return attempt()!
+  }
+  const failed = await runTest([{ componentId, outcome: "failed", reason: "[codepuppy:handshake_timeout] the server did not answer" }])
+  expect(failed.getAttribute("data-connector-attempt")).toBe("failed")
+  expect(failed.textContent).toStartWith("本次测试失败：")
+  expect(failed.textContent).not.toContain("[codepuppy:")
+  const plain = await runTest([{ componentId, outcome: "failed", reason: "Installed connector definition is invalid" }])
+  expect(plain.textContent).toBe("本次测试失败Installed connector definition is invalid")
+  const passed = await runTest([{ componentId, outcome: "connected" }])
+  expect(passed.textContent).toBe("本次测试通过")
+  const none = await runTest(undefined)
+  expect(none.getAttribute("data-connector-attempt")).toBe("unconfirmed")
+  expect(none.textContent).toBe("未取得本次测试结果，连接未确认")
+  expect(reconnects).toEqual(Array(4).fill({ packageId: entry.id, scopeKey: "", componentId }))
+})
+
+// AC-12:扩展包清单还没读完 —— 页面说「读取中」、左栏不显示 0,也不说「还没有安装」;读完了照常列出。
+test("AC-12 an installed-package list still being read shows reading, never zero or empty", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  let release!: () => void
+  installedPackagesPending = new Promise((resolve) => (release = resolve))
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  mount("packages")
+  await waitFor(() => expect(q("[data-packages-loading]")).toBeInstanceOf(HTMLElement))
+  expect(q("[data-packages-loading]")?.getAttribute("aria-busy")).toBe("true")
+  expect(q('[data-group-id="installed"]')?.textContent).toContain("读取中")
+  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.empty"])
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
+  // The sidebar list itself: reading, never 还没有安装扩展包 before the first read.
+  expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…")
+  expect(q("#sidebar-host [data-installed-loading]")?.getAttribute("aria-busy")).toBe("true")
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
+  release()
+  await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
+  expect(q("[data-packages-loading]")).toBeNull()
+  await waitFor(() => expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("1"))
+  expect(q("#sidebar-host [data-installed-loading]")).toBeNull()
+  expect(q('#sidebar-host section[aria-label="已安装扩展包"] .cs-item')).toBeInstanceOf(HTMLElement)
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
+})
+
+// AC-12:什么都没装 —— 第一次读完之前左栏说「读取中…」,读完才说「还没有安装扩展包」并给出 0;读不到是第三种样子。
+test("AC-12 an empty installed list says reading until the first read, then empty with 0", async () => {
+  reset()
+  let release!: () => void
+  installedPackagesPending = new Promise((resolve) => (release = resolve))
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  await waitFor(() => expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…"))
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
+  expect(q("#sidebar-host")?.textContent).not.toContain("读不到已安装列表")
+  release()
+  await waitFor(() => expect(q("#sidebar-host")?.textContent).toContain("还没有安装扩展包"))
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("0")
+  expect(q("#sidebar-host [data-installed-loading]")).toBeNull()
+})
+
+// C2 / AC-12:同名助手(自己建的 build 与应用自带的 build)在搜索结果里各带来源,菜单按钮的名字也分得开;助手菜单按 Esc 只收起菜单、
+// 焦点回到按钮、页面不退一层;接着按原词重试来源,只重跑查询,不碰助手配置。
+test("C2 AC-12 same-named agents carry their source; Esc closes the agent menu back to its button; a source retry then leaves agent settings alone", async () => {
+  reset()
+  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  const queries: string[] = []
+  const previous = window.api.ext.sourcesSearch
+  Object.assign(window.api.ext, { sourcesSearch: async (query: string) => {
+    queries.push(query)
+    const sources = PLUGIN_SOURCE_ORDER.map((source) => queries.length === 1 && source === "mcp-registry" ? { source, status: "failed" as const, reason: "format" as const, detail: "Registry namespace is invalid" } : { source, status: "ok" as const, matched: 0, skipped: 0 })
+    return { searchId: "search_c2", query, sources, candidates: [] }
+  } })
+  try {
+    mount("agents")
+    const input = q<HTMLInputElement>('input[type="search"]')!
+    input.value = "build"
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+    await waitFor(() => expect(q("[data-own-agent='build']")).toBeInstanceOf(HTMLElement))
+    await waitFor(() => expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement))
+    expect(q("[data-own-agent='build'] .ui-badge.src")?.textContent).toBe("本机全局")
+    expect(q("[data-builtin-agent='build'] .ui-badge.src")?.textContent).toBe("系统内置")
+    const own = q<HTMLButtonElement>("[data-own-agent='build'] [data-more]")!
+    const builtin = q<HTMLButtonElement>("[data-builtin-agent='build'] [data-more]")!
+    expect(own.getAttribute("aria-label")).toBe("本机全局 build 更多")
+    expect(builtin.getAttribute("aria-label")).toBe("系统内置 build 更多")
+    await Bun.sleep(300) // The production source query is debounced by 250 ms.
+    await waitFor(() => expect(q('[data-source-failure="mcp-registry"]')).toBeInstanceOf(HTMLElement))
+
+    builtin.focus()
+    await openMenu(builtin)
+    expect(builtin.getAttribute("aria-expanded")).toBe("true")
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await waitFor(() => expect(q("[data-menu]")).toBeNull())
+    expect(document.activeElement).toBe(builtin)
+    expect(builtin.getAttribute("aria-expanded")).toBe("false")
+    expect(q<HTMLInputElement>('input[type="search"]')?.value).toBe("build")
+
+    click(q('[data-source-failure="mcp-registry"] [data-source-retry]'))
+    await waitFor(() => expect(queries).toEqual(["build", "build"]))
+    await waitFor(() => expect(q("[data-source-failure]")).toBeNull())
+    expect(calls.builtinApply).toEqual([])
+    expect(q("[data-builtin-agent='build']")).toBeInstanceOf(HTMLElement)
+  } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
 })

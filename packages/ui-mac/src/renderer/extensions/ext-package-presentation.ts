@@ -12,6 +12,7 @@ import type { PackageComponentSkipReasonV1 } from "../../shared/catalog-package-
 import type { InstalledPackageV1 } from "../../preload/types"
 import type { LanguageServerStateV1 } from "../../main/codepuppy-sidecar-messages"
 import type { NotRunningReasonV1 } from "../../shared/package-admission"
+import type { ExtensionComponentStatus, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 
 const NOT_RUNNING_KEYS = {
   "kind-not-supported-yet": "codepuppy.ext.packageNotRunningKind",
@@ -219,6 +220,10 @@ export function pluginInstallFailureDetail(outcome: Extract<import("../../shared
 export function pluginSourceFailureKey(reason: Extract<import("../../main/plugin-sources").SourceStatusV1, { status: "failed" }>["reason"]) {
   return ({ network: "codepuppy.ext.sourceNetworkFailed", http: "codepuppy.ext.sourceHttpFailed", format: "codepuppy.ext.sourceFormatFailed" } as const)[reason]
 }
+/** AC-13: the typed stage a source failure reason names (connect, response status, content check). */
+export function pluginSourceStageKey(reason: Extract<import("../../main/plugin-sources").SourceStatusV1, { status: "failed" }>["reason"]) {
+  return ({ network: "codepuppy.ext.sourceStageNetwork", http: "codepuppy.ext.sourceStageHttp", format: "codepuppy.ext.sourceStageFormat" } as const)[reason]
+}
 
 /** A package tree root owns resources; only its entries are displayed as components. */
 export function packageComponentEntries<T extends { kind: string }>(items: readonly T[]): T[] {
@@ -237,3 +242,45 @@ export const packageSupportTierKey = (tier: NonNullable<CatalogPackageViewV1["ow
   curated: "codepuppy.ext.supportCurated",
   community: "codepuppy.ext.supportCommunity",
 } as const)[tier]
+
+/** 已装包详情里一条连接器能用:启用、已连上、不需要登录或已登录。 */
+export function connectorReady(connector: ExtensionComponentStatus): boolean {
+  return connector.enabled && connector.connection.kind === "connected" && (connector.auth.kind === "not_required" || connector.auth.kind === "authenticated")
+}
+
+/**
+ * AC-12:启用了、但这个包还没有一次有效观测 —— 投影还没读到,或这一轮没读到引擎(observation 为 unavailable)且这一条没有已知稳态
+ * (loaded 仍是 unknown)。这时说「检查中」,不说「正在连接」「未连接」。引擎自己报的「正在连接」是一次观测,照常显示。
+ */
+export function connectorChecking(connector: ExtensionComponentStatus, projection: Pick<ExtensionStatusProjectionV1, "observation"> | undefined): boolean {
+  return connector.enabled && (!projection || (projection.observation === "unavailable" && connector.loaded === "unknown"))
+}
+
+export function connectorStateWord(connector: ExtensionComponentStatus, checking: boolean): string {
+  if (!connector.enabled) return "已停用"
+  if (checking) return "检查中"
+  if (connector.auth.kind === "needs_api_key") return "待填密钥"
+  if (["needs_auth", "auth_expired", "client_config_error"].includes(connector.auth.kind)) return "待登录"
+  if (connectorReady(connector)) return "已连接"
+  if (connector.waitingAppName) return `等待打开 ${connector.waitingAppName}`
+  return connector.connection.kind === "connecting" ? "正在连接" : "未连接"
+}
+
+export function connectorAuthWord(connector: ExtensionComponentStatus): string {
+  return ({ none: "免授权", secret: "API 令牌", oauth: "网页登录", "local-app": "本机应用" })[connector.authKind ?? "none"]
+}
+
+/** 详情头部的一个词与它的色:停用、全部停用、有一条还在检查、全部就绪、部分就绪 N / M。 */
+export function packageHeaderState(input: {
+  packageDisabled: boolean
+  connectors: readonly ExtensionComponentStatus[]
+  projection: Pick<ExtensionStatusProjectionV1, "observation"> | undefined
+}): { text: string; tone: "idle" | "running" | "success" | "warning" } {
+  const enabled = input.connectors.filter((item) => item.enabled)
+  const ready = enabled.filter(connectorReady).length
+  if (input.packageDisabled) return { text: "已停用", tone: "idle" }
+  if (!input.connectors.length) return { text: "已就绪", tone: "success" }
+  if (!enabled.length) return { text: "全部停用", tone: "idle" }
+  if (enabled.some((item) => connectorChecking(item, input.projection))) return { text: "检查中", tone: "running" }
+  return ready === enabled.length ? { text: "已就绪", tone: "success" } : { text: `部分就绪 ${ready} / ${enabled.length} 个连接器可用`, tone: "warning" }
+}

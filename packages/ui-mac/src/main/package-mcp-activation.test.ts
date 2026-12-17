@@ -7,7 +7,8 @@ import { packageStoreFixture, seedInstalledPackage } from "../../test-component/
 import { exactComponentNames, installPackage, setPackageState } from "./packages-store/packages"
 import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { canonicalJsonBytes, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, sha256Hex, type CopiedPluginPackage, type PluginPackageV2 } from "@codepuppy/kernel"
-import { createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
+import { connectorAttemptsOf, createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
+import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
@@ -348,6 +349,86 @@ test("#2000 a 停用 while a 重连 round waits for its credential receipt finis
     expect(rig.connects()).toBe(0)
     expect(rig.status()).toBe("disabled")
     expect(rig.definitions.map((definition) => definition.config.disabled)).toEqual([true])
+  } finally {
+    await rig.stop()
+  }
+})
+
+/**
+ * C2 / AC-12: one 测试连接 of PDF. A global "pdf" is applied at main's own folder and at another open folder; a project-scoped "pdf"
+ * of the same name owns a third folder. The fake engine keeps each folder's status; the attempts are read from the same
+ * convergence the user's restart ran, by package, scope and graph node.
+ */
+async function attemptRig() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "converge-attempts-")))
+  scratch.push(base)
+  const fixture = packageStoreFixture(base)
+  const other = join(base, "other")
+  const project = join(base, "project")
+  mkdirSync(other)
+  mkdirSync(join(project, ".git"), { recursive: true })
+  await seedInstalledPackage({ id: "user:pdf", kind: "mcp", name: "pdf", desiredState: "enabled", leaf: { type: "remote", url: "https://pdf.example/mcp", oauth: false } }, base)
+  await seedInstalledPackage({ id: "user:pdf", kind: "mcp", name: "pdf", desiredState: "enabled", scope: { project }, leaf: { type: "remote", url: "https://pdf-project.example/mcp", oauth: false } }, base)
+  const statuses: Record<string, { status: string; error?: string }> = { [base]: { status: "connected" }, [other]: { status: "connected" }, [project]: { status: "failed", error: "[codepuppy:handshake_timeout] project server did not answer" } }
+  let down = false
+  // A folder whose MCP read is cut off mid-answer after the engine was reached: the connection drops before any status arrives.
+  const dropped = new Set<string>()
+  const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    const directory = url.searchParams.get("location[directory]") ?? ""
+    if (url.pathname === "/api/debug/location") return Response.json([{ directory: other }, { directory: project }])
+    if (url.pathname === "/api/mcp" && dropped.has(directory))
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"location":')); controller.error(new Error("connection reset")) } }), { headers: { "content-type": "application/json" } })
+    if (url.pathname === "/api/mcp") return Response.json({ location: { directory }, data: statuses[directory] ? [{ name: "pdf", status: statuses[directory] }] : [] })
+    return new Response(null, { status: 204 })
+  } })
+  const converge = createManagedMcpConvergence({ root: () => fixture.paths.engine, directory: () => base, userDataPath: () => base,
+    awaitServer: async () => { if (down) throw Error("engine stopped"); return { url: engine.url.href, username: null, password: null } }, credentialsPublished: async () => {} })
+  const graphs = () => { const state = readPackageLedgerStateV1(fixture.paths.engine, { sideEffectFree: true }); if (!state.ok) throw Error("ledger unreadable"); return state.packageGraphs }
+  const keyOf = (scope: "global" | "project") => { const graph = graphs().find(item => scope === "global" ? !item.effect : !!item.effect)!; return { key: { packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "" }, componentId: graph.root.componentId } }
+  return { base, other, project, statuses, dropped, converge, keyOf, setDown: (value: boolean) => { down = value }, stop: async () => { await engine.stop(true); await fixture.close() } }
+}
+
+test("C2 a 测试连接 result is the same convergence's observation per applicable folder; a same-named connector in another scope is filtered out", async () => {
+  const rig = await attemptRig()
+  try {
+    const global = rig.keyOf("global")
+    const project = rig.keyOf("project")
+    expect(global.key.scopeKey).toBe("")
+    expect(project.key.scopeKey).not.toBe("")
+    // Global: main's folder and the other open folder both connected; the project folder belongs to the project "pdf".
+    const results = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(results.map(result => [result.directory, result.owner?.scopeKey === "" ? "global" : "project"]).toSorted()).toEqual([[rig.base, "global"], [rig.other, "global"], [rig.project, "project"]].toSorted())
+    expect(connectorAttemptsOf(results, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "connected" }])
+    expect(connectorAttemptsOf(results, project.key, [project.componentId])).toEqual([{ componentId: project.componentId, outcome: "failed", reason: "[codepuppy:handshake_timeout] project server did not answer" }])
+
+    // One applicable folder explicitly failing makes the attempt failed with the observed reason; nothing is invented when none is given.
+    rig.statuses[rig.other] = { status: "failed", error: "[codepuppy:spawn_failed] exited 1" }
+    expect(connectorAttemptsOf(await rig.converge(["pdf"], undefined, { restart: true }), global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed", reason: "[codepuppy:spawn_failed] exited 1" }])
+    // A known sign-in failure keeps the engine's own reason; an empty one invents nothing.
+    rig.statuses[rig.other] = { status: "needs_auth", error: "[codepuppy:auth] token expired" }
+    const auth = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(auth.find(result => result.directory === rig.other)).toMatchObject({ status: "needs_auth", detail: "[codepuppy:auth] token expired" })
+    expect(connectorAttemptsOf(auth, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed", reason: "[codepuppy:auth] token expired" }])
+    rig.statuses[rig.other] = { status: "needs_auth", error: "" }
+    expect(connectorAttemptsOf(await rig.converge(["pdf"], undefined, { restart: true }), global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed" }])
+
+    // The engine was reached but this folder's read dropped before any status came back: no observation this run, so the attempt
+    // is unconfirmed, never a failure. Both other folders are connected, which alone would not make it a pass either.
+    rig.statuses[rig.other] = { status: "connected" }
+    rig.dropped.add(rig.other)
+    const cut = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(cut.find(result => result.directory === rig.other)).toMatchObject({ status: "unavailable", owner: { scopeKey: "" } })
+    expect(connectorAttemptsOf(cut, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "unconfirmed" }])
+    rig.dropped.clear()
+
+    // Still starting somewhere, or no observation that can be attributed: unconfirmed, never a pass.
+    rig.statuses[rig.other] = { status: "pending" }
+    expect(connectorAttemptsOf(await rig.converge(["pdf"], undefined, { restart: true }), global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "unconfirmed" }])
+    rig.setDown(true)
+    const unreachable = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(unreachable.every(result => result.owner === undefined)).toBe(true)
+    expect(connectorAttemptsOf(unreachable, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "unconfirmed" }])
   } finally {
     await rig.stop()
   }

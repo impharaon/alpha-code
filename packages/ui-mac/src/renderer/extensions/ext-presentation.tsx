@@ -8,7 +8,8 @@ import type { CatalogEntry, CatalogSource } from "./catalog-types"
 import type { InstallReceiptType } from "../../preload/types"
 import { t } from "../i18n"
 import { packageCopy } from "./package-copy"
-import { isNetFailureLayer, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
+import { isNetFailureLayer, parseFailureCode, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
+import type { ConnectorAttemptV1 } from "../../shared/extension-status-projection"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"
 
 // Presentational only — the catalog carries no icon glyph/color. Keyed by id, falling back to the
@@ -277,12 +278,27 @@ export function MoreMenu(p: {
   const self = {}
   const open = () => openMenu() === self
   const setOpen = (value: boolean) => setOpenMenu(value ? self : null)
+  let trigger: HTMLButtonElement | undefined
   onCleanup(() => {
     if (open()) setOpenMenu(null)
+  })
+  // C2 / AC-12:Esc 只收起这个菜单(定制中心不再跟着退一层),焦点回到打开它的按钮;收起之后的点按不会落到菜单项上。
+  createEffect(() => {
+    if (!open()) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+      trigger?.focus()
+    }
+    document.addEventListener("keydown", onKey, true)
+    onCleanup(() => document.removeEventListener("keydown", onKey, true))
   })
   return (
     <div class="codepuppy-ext-more">
       <button
+        ref={trigger}
         class="codepuppy-ext-add"
         data-variant={p.primary ? "primary" : undefined}
         data-iact={p.trigger ? undefined : ""}
@@ -482,6 +498,19 @@ const MCP_START_FAILURE: Record<string, Parameters<typeof t>[0]> = {
   protocol: "codepuppy.ext.mcpFailure.protocol",
   transport: "codepuppy.ext.mcpFailure.transport",
 }
+/**
+ * C2 / AC-12:一次「测试连接」的本次结果怎么说 —— 通过、失败(登记过的原因说人话,其余原文如实附上)、未取得本次结果。
+ * 详情页与已安装行共用这一份。
+ */
+export function connectorAttemptCopy(attempt: ConnectorAttemptV1): { text: string; detail?: string } {
+  if (attempt.outcome === "connected") return { text: t("codepuppy.ext.attemptConnected") }
+  if (attempt.outcome === "unconfirmed") return { text: t("codepuppy.ext.attemptUnconfirmed") }
+  const parsed = attempt.reason ? parseFailureCode(attempt.reason) : undefined
+  return parsed
+    ? { text: t("codepuppy.ext.attemptFailedReason", { reason: mcpFailureReason(parsed.code, attempt.reason) }) }
+    : { text: t("codepuppy.ext.attemptFailed"), ...(attempt.reason ? { detail: attempt.reason } : {}) }
+}
+
 export function mcpFailureReason(code: string | undefined, detail?: string): string {
   if (code === "tcp" && detail?.includes(PLUGIN_MCP_SERVICE_UNAVAILABLE)) return t("codepuppy.ext.mcpFailure.localServiceUnavailable")
   if (code && isNetFailureLayer(code)) return netFailureCopy(code)

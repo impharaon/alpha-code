@@ -226,7 +226,7 @@ export function BuiltinControlsPanel(props: {
                   <div class="codepuppy-ext-kit-body">
                     <div class="codepuppy-ext-kit-ttl">
                       <b class="codepuppy-ext-man-name">{name}</b>
-                      <Show when={props.embedded}>
+                      <Show when={props.embedded || searching()}>
                         <span class="ui-badge src" data-provenance="builtin">系统内置</span>
                       </Show>
                     </div>
@@ -238,6 +238,7 @@ export function BuiltinControlsPanel(props: {
                   <Show when={!prot()}>
                     <MoreMenu
                       id={`builtin-agent:${name}`}
+                      label={`系统内置 ${name} ${t("codepuppy.ext.more")}`}
                       disabled={busy()}
                       items={[
                         ...(g().mode === "allowlist"
@@ -274,7 +275,7 @@ export function BuiltinControlsPanel(props: {
                   <div class="codepuppy-ext-kit-body">
                     <div class="codepuppy-ext-kit-ttl">
                       <b class="codepuppy-ext-man-name">/{name}</b>
-                      <Show when={props.embedded}>
+                      <Show when={props.embedded || searching()}>
                         <span class="ui-badge src" data-provenance="builtin">系统内置</span>
                       </Show>
                     </div>
@@ -285,6 +286,7 @@ export function BuiltinControlsPanel(props: {
                   <span class="codepuppy-ext-kit-act">
                   <MoreMenu
                     id={`builtin-command:${name}`}
+                    label={`系统内置 /${name} ${t("codepuppy.ext.more")}`}
                     disabled={busy()}
                     items={[
                       {

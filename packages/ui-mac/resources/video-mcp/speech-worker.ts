@@ -68,7 +68,7 @@ type WorkerInput = {
 /** One diarized cluster's clean (single-speaker) duration and its unit-length voice embeddings. */
 export type SpeakerVoice = { speaker: number; cleanMs: number; embeddings: { vector: Float32Array; weight: number }[] }
 
-/** Merge threshold of the two-stage speaker clustering, frozen on the alpha-work#233 calibration recordings. */
+/** Merge threshold of the two-stage speaker clustering, frozen on the speaker calibration recordings (#2023). */
 const MERGE_THRESHOLD = 0.175
 
 /** The PCM cache is ours; bounded reads avoid readFile's whole-Buffer size limit. */

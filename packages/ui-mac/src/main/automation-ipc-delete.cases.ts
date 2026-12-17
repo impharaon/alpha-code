@@ -58,7 +58,9 @@ mock.module("./codepuppy-installs", () => ({ codepuppyGlobalRoot: () => ROOT }))
 mock.module("./codepuppy-user-workspace", () => ({ ensureUserWorkspaceDir: () => {}, mirrorRunArtifacts: () => {} }))
 mock.module("./automation-scheduler", () => ({
   automationRunningSince: () => null,
+  automationActiveRun: () => null,
   stopAutomationRun: () => ({ ok: false, code: "automation-stop-not-running", reason: "unused" }),
+  recheckAutomationRun: async () => ({ ok: false, code: "automation-run-unknown", reason: "unused" }),
   getPlannedFireAt: () => null,
   isAutomationRunning: () => false,
   rearmAutomations: () => {},

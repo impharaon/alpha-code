@@ -238,8 +238,8 @@ export function installPreloadStub(): void {
         setRunNowCalls((seen) => [...seen, id])
         return runNowResult()
       },
-      stop: async (id: string) => {
-        setStopCalls((seen) => [...seen, id])
+      stop: async (id: string, runId: string) => {
+        setStopCalls((seen) => [...seen, `${id}/${runId}`])
         return { ok: true }
       },
       nlLlm: async () => nlLlmResult(),

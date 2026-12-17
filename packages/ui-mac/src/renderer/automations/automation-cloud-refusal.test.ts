@@ -1181,7 +1181,7 @@ describe("#shell-automations 任务详情", () => {
   })
 
   test("停止本次:本机任务在跑时页头是「停止本次」与运行中的已用时,点了交给 main 停这一次;没在跑时是「立即运行」", async () => {
-    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000 }
+    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000, activeRun: { runId: "auto-live-run", progress: { status: "running" as const, stage: "wait" as const } } }
     await openTask([running], "auto-live")
     const header = query(".cp-auto-page .ui-entity")
     expect(text(header.querySelector(".title-row .ui-status"))).toMatch(/^运行中 02:1[45]$/)
@@ -1193,11 +1193,12 @@ describe("#shell-automations 任务详情", () => {
 
     // main 停下这一次后,清单里这条不再在跑,运行记录多一条「已停止」。
     const at = new Date().toISOString()
-    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, lastRun: { at, status: "stopped" as const, durationMs: 140_000 }, history: [{ at, status: "stopped" as const, durationMs: 140_000 }] }])
+    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, activeRun: null, lastRun: { at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }, history: [{ at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }] }])
     click(stop)
     await flush()
     await flush()
-    expect(runtime.stopCalls()).toEqual(["auto-live"])
+    // 停的是正在跑的那一次(同一 runId),不是这个任务的任意一次。
+    expect(runtime.stopCalls()).toEqual(["auto-live/auto-live-run"])
     expect(runtime.runNowCalls()).toEqual([])
     expect(document.querySelector("[data-automation-stop]")).toBeNull()
     expect(text(query("[data-automation-run-now='auto-live']"))).toBe("立即运行")

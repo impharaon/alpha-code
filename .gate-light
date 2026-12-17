@@ -23,13 +23,13 @@ docs/architecture/diagrams/**
 docs/archive/**
 docs/audits/**
 docs/design/**
-docs/evidence/**
 docs/retrospectives/**
 docs/runbooks/**
 docs/specs/**
 docs/verification/**/*.png
 docs/verification/**/*.log
 docs/verification/**/*.jsonl
+docs/verification/2026-10-10-req229-230-visual/**
 .claude/rules/**
 scripts/old-name-exceptions.tsv
 !docs/design/2026-11-15-plugin-package-install-and-card/frame.html

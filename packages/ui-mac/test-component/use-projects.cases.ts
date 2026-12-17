@@ -896,6 +896,25 @@ test("#1560 首发:显式选择的模型随首条消息与斜杠命令落到会�
   ])
 })
 
+test("#2021 首页正文为空、只附了音视频:startChat 照样把附件投递出去;什么都没有的空草稿不投递", async () => {
+  const { api } = mountHook(60_000)
+  await waitFor(() => expect(api.sdk()).toBeDefined())
+  engine.calls.splice(0)
+  const home = { sessionID: "ses_home" }
+  expect(await api.startChat("/repos/alpha-code", "", [], { messageID: "msg_2021_blank", existingSessionID: "ses_home" })).toEqual(home)
+  expect(engineWrites()).toEqual([])
+  // 生产 composer 的媒体附件 part(buildAttachmentParts),元数据形状见 shared/media-attachment.ts。
+  const media = { kind: "audio", path: "/outside/录音.mp3", name: "录音.mp3", bytes: 52_000_000, durationMs: null }
+  const part = { type: "text", text: "", synthetic: true, metadata: { "codepuppy.media": media } }
+  expect(await api.startChat("/repos/alpha-code", "", [part], { messageID: "msg_2021_media", existingSessionID: "ses_home" })).toEqual(home)
+  const writes = engineWrites()
+  expect(writes).toHaveLength(1)
+  expect(writes[0]).toMatchObject({ path: "/api/session/ses_home/prompt", body: { id: "msg_2021_media", text: "", delivery: "queue" } })
+  const files = (writes[0]!.body as { files: Array<{ uri: string; name: string }> }).files
+  expect(files.map((file) => file.name)).toEqual(["codepuppy-media.json"])
+  expect(JSON.parse(Buffer.from(files[0]!.uri.split(",")[1]!, "base64").toString("utf8"))).toEqual(media)
+})
+
 // PNG bytes reused from attachment-cards.cases.ts; SSE envelope follows the existing #882 fixture.
 const pendingImage = {
   type: "file",

@@ -1128,6 +1128,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      不合规(类型/超限/读盘/暂存失败)在附件条里以卡片如实说明,绝不静默丢(C28 —— 旧「文件和文件夹」行正是静默吞);
      只有超出总数上限仍是 toast(没有卡可放)。 */
   const [attachments, setAttachments] = createSignal<ComposerAttachment[]>([...(props.initialAttachments ?? [])])
+  // #2021:已附上的视频或录音本身就是这条消息的内容 —— 正文可以空着(不替用户编一句问话)。失败卡、图片和文档不算。
+  const hasAttachedMedia = () => attachments().some((item) => item.kind === "video" || item.kind === "audio")
   // REQ-236 `#1553`:已存到本机的文档属于存进去的那个实例目录;目录换了(新对话页切目录)读取工具就够不着它,
   // 改成可重试的失败卡,不带着一个读不到的路径发出去。
   createEffect(() => {
@@ -1580,7 +1582,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       (!selected && lastAuth()?.status === "logged-in" && !hasConfiguredByok())
     return (
       // `#1958`:「本会话有评论」与「正文非空」并列为可发送的内容 —— 只有评论也能发。
-      (text().trim().length > 0 || reviewCommentList().length > 0) &&
+      (text().trim().length > 0 || reviewCommentList().length > 0 || hasAttachedMedia()) &&
       !!props.directory() &&
       !runtimeUnavailable() &&
       permissionHistoryReady() &&
@@ -2098,7 +2100,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   }
 
   const submit = async () => {
-    if ((!text().trim() && reviewCommentList().length === 0) || sending() || !permissionHistoryReady()) return
+    if ((!text().trim() && reviewCommentList().length === 0 && !hasAttachedMedia()) || sending() || !permissionHistoryReady()) return
     const dir = props.directory()
     if (!dir) {
       props.onNeedWorkspace?.()

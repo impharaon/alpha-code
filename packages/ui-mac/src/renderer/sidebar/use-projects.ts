@@ -478,7 +478,8 @@ export function useCodePuppyProjects(
         opts?.onSessionCreated?.(id)
       }
       const body = text.trim()
-      if (body) {
+      // #2021:正文空着、只附了视频或录音的首条消息也要投递;只有正文和附件都没有(新建空对话)才不发。
+      if (body || extraParts?.length) {
         if (opts?.perm) await setSessionNetworkTier({ serverKey: submittedServer, directory: worktree, sessionID: id }, opts.perm)
         let ranCommand = false
         const [head, ...tail] = body.split(" ")

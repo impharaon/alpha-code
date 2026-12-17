@@ -2315,8 +2315,9 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           existingSessionID: reuseSessionID,
           sessionID: homeSession.sessionID,
           onSessionCreated: (createdId) => {
-            // 建好会话后记下:下次在同一会话上重发仍是同一份提交、同一 messageID。
+            // 建好会话后记下:下次在同一会话上重发仍是同一份提交、同一 messageID(提交快照的会话段随之回填)。
             homePendingSession = { ...homeSession, sessionID: createdId, created: true }
+            if (pendingSubmission === submission) pendingSubmission = { ...submission, sessionID: createdId }
             keepLaunch()
           },
         })

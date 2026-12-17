@@ -189,17 +189,22 @@ describe("② alpha 注册的每个载上下文通路都有咽喉", () => {
     // 共用的请求组装器恰好出现一次。
     // 输出预算(`#1896`,output-budget.ts)是四条钩子共用的第二个回调:它不写上下文,只按估算输入调 maxTokens,必须排在
     // 预览诊断与输出样式之后(它们往 context 的 system 里追加文字),所以单独登记 —— 在 context 上恰好排在 MCP 别名之前。
-    const [context, ...rest] = REQUEST_HOOKS.map((name) => recorded.hooks[`session.${name}`] ?? [])
+    // 压缩与 generate 请求也带工具(`session/model-request.ts`),工具策略在组装器之前把被停用的工具摘掉(policy/index.ts
+    // `pruneDenied`,#2022):两条钩子上是同一个回调,它不写上下文;起标题请求不带工具,没有它。
+    const [context, compaction, generate, title] = REQUEST_HOOKS.map((name) => recorded.hooks[`session.${name}`] ?? [])
     expect(context).toHaveLength(10)
-    const [assemble, fitOutput] = rest[0]!
+    const [assemble, fitOutput] = title!
+    expect(title).toHaveLength(2)
     expect(context!.filter(callback => callback === assemble)).toHaveLength(1)
     expect(context!.filter(callback => callback === fitOutput)).toHaveLength(1)
     expect(context!.at(-2)).toBe(fitOutput)
     expect(context!.indexOf(fitOutput!)).toBeGreaterThan(context!.indexOf(assemble!))
-    for (const other of rest) {
-      expect(other).toHaveLength(2)
-      expect(other[0]).toBe(assemble)
-      expect(other[1]).toBe(fitOutput)
+    const [pruneDenied] = compaction!
+    for (const other of [compaction, generate]) {
+      expect(other).toHaveLength(3)
+      expect(other![0]).toBe(pruneDenied)
+      expect(other![1]).toBe(assemble)
+      expect(other![2]).toBe(fitOutput)
     }
   })
 })

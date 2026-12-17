@@ -19,7 +19,7 @@ import {
   type MenuEntry,
 } from "../../design-system"
 import { clockText, runStatus } from "./automation-plan"
-import { openableRunSession, readRunResult, type RunResult } from "./run-result"
+import { openableRunSession, readRunResult, runDirectory, type RunResult } from "./run-result"
 
 /** 一次本机运行停在观察的哪一步(待确认、诊断里用)。 */
 export const STAGE_COPY: Record<AutomationObservationStage, string> = {
@@ -56,15 +56,15 @@ export type RunSheetActions = {
   /** 「重新运行」:开始新的一次。 */
   rerun: () => void
   stop: () => void
-  openSession: (record: AutomationRunRecord) => void
-  openFile: (record: AutomationRunRecord, relPath: string) => void
-  openRunDir: (dir: string) => void
+  /** `directory`:抽屉已读出的这次运行的落点;缺席时由打开方自己定位。 */
+  openSession: (record: AutomationRunRecord, directory?: string) => void
+  openFile: (record: AutomationRunRecord, relPath: string, directory: string) => void
+  /** 运行目录:打开前经 main 守卫复验原项目、运行索引与文件,复验不过就说明。 */
+  openRunDir: (record: AutomationRunRecord) => void
 }
 
 export function AutomationRunSheet(props: {
   taskName: string
-  /** 任务现在的项目(旧记录没有关联时用它)。 */
-  projectDir: string
   record: AutomationRunRecord
   /** 这一次正在本机运行:过程状态由调度器发布。 */
   active?: { stopping: boolean; elapsed: string }
@@ -92,7 +92,7 @@ export function AutomationRunSheet(props: {
       if (props.active || current.target?.kind !== "local-session") return undefined
       return {
         sessionID: current.target.sessionID,
-        directory: current.association?.directory ?? props.projectDir,
+        associated: current.association?.directory,
         promptId: current.association?.promptId,
         status: current.status,
       }
@@ -101,16 +101,22 @@ export function AutomationRunSheet(props: {
     {
       equals: (a, b) =>
         a?.sessionID === b?.sessionID &&
-        a?.directory === b?.directory &&
+        a?.associated === b?.associated &&
         a?.promptId === b?.promptId &&
         a?.status === b?.status,
     },
   )
-  const [result, { refetch }] = createResource(readKey, async (key): Promise<RunResult> => {
+  // 落点目录:记录里的关联;旧记录问原会话自己(不用任务现在的项目)。
+  const [result, { refetch }] = createResource(readKey, async (key): Promise<RunResult & { directory: string }> => {
     const reader = automationSessionReader()
     if (!reader) throw new Error("no reader")
     const connection = await window.api.automations.connection()
-    return readRunResult(key, (sessionID) => reader(connection, sessionID))
+    const directory = await runDirectory(record(), (sessionID) => reader.directory(connection, sessionID))
+    if (!directory) throw new Error("no run directory")
+    const read = await readRunResult({ directory, sessionID: key.sessionID, promptId: key.promptId }, (sessionID) =>
+      reader.messages(connection, sessionID),
+    )
+    return { ...read, directory }
   })
 
   const recheck = async () => {
@@ -129,6 +135,11 @@ export function AutomationRunSheet(props: {
     setRerunStarted(true)
   }
 
+  /** 「重新查看」的提示跟着最新的同一条记录:手动补核仍待确认、随后后台补核结算了,就说已结算(不留过时的「仍没读到」)。 */
+  const checkedState = () => {
+    const done = checked()
+    return done === "still" && !needsRecheck(record()) ? "settled" : done
+  }
   const status = () =>
     props.active
       ? { status: "running" as const, label: props.active.stopping ? "正在停止" : "运行中" }
@@ -169,12 +180,12 @@ export function AutomationRunSheet(props: {
         ? { tone: "info", text: "已发出停止请求，等待原运行确认结束，结果会更新在同一条记录。" }
         : undefined
     if (checking()) return { tone: "info", text: "正在重新查看原会话与已保存的文件，不会重新运行。" }
-    if (checked() === "settled")
+    if (checkedState() === "settled")
       return {
         tone: current.status === "ok" ? "success" : "warning",
         text: `已重新查看原运行：${runStatus(current).label}，没有发起新的运行。`,
       }
-    if (checked() === "still")
+    if (checkedState() === "still")
       return { tone: "warning", text: "已重新查看原运行，仍没读到最终结果，不会判定为失败，也没有发起新的运行。" }
     if (current.status === "unconfirmed")
       return {
@@ -192,7 +203,7 @@ export function AutomationRunSheet(props: {
       entries.push({
         label: "在访达中显示",
         icon: "folder-open",
-        onSelect: () => props.actions.openRunDir(current.runDir!),
+        onSelect: () => props.actions.openRunDir(current),
       })
     entries.push({
       label: "重新运行",
@@ -203,8 +214,15 @@ export function AutomationRunSheet(props: {
     return entries
   }
 
-  const reply = () => result.latest?.reply || ""
-  const files = () => result.latest?.files ?? []
+  // 读失败时 `result.latest` 会把错误抛出来:先看 `result.error`。
+  const loaded = () => (result.error ? undefined : result.latest)
+  const read = () => {
+    const latest = loaded()
+    return latest?.found ? latest : undefined
+  }
+  const reply = () => read()?.reply || ""
+  const files = () => read()?.files ?? []
+  const missing = () => loaded()?.found === false
 
   return (
     <Sheet
@@ -240,7 +258,7 @@ export function AutomationRunSheet(props: {
                       size="sm"
                       variant="secondary"
                       icon="arrow-up-right"
-                      onClick={() => props.actions.openSession(record())}
+                      onClick={() => props.actions.openSession(record(), loaded()?.directory)}
                     >
                       打开会话
                     </Button>
@@ -316,21 +334,47 @@ export function AutomationRunSheet(props: {
                       </Button>
                     }
                   >
-                    {record().summary
+                    {/* 失败记录的摘要可能是原始报错(路径、引擎原文):只有已完成的那一条才带出保存的摘要。 */}
+                    {record().status === "ok" && record().summary
                       ? `暂时读不到原会话，下面是记录里保存的摘要：${record().summary}`
                       : "暂时读不到原会话里的回复与文件。"}
                   </InlineNotice>
                 }
               >
-                <Show when={reply()} fallback={<p class="faint cp-auto-sheet-empty">原回合里没有文字回复。</p>}>
-                  <div class="cp-auto-reply" data-automation-reply>
-                    {reply()}
-                  </div>
+                <Show
+                  when={!missing()}
+                  fallback={
+                    <div data-automation-original-missing>
+                      <InlineNotice tone="warning">
+                        原会话里已找不到这次运行的原输入（可能被编辑或删除），无法确认这次的回复与文件，也没有拿之后的内容代替。
+                      </InlineNotice>
+                    </div>
+                  }
+                >
+                  <Show when={reply()} fallback={<p class="faint cp-auto-sheet-empty">原回合里没有文字回复。</p>}>
+                    <div class="cp-auto-reply" data-automation-reply>
+                      {reply()}
+                    </div>
+                  </Show>
                 </Show>
               </Show>
             </Show>
           </section>
-          <Show when={!result.error && !result.loading}>
+          <Show when={(read()?.unread ?? 0) > 0}>
+            <div data-automation-unread>
+              <InlineNotice
+                tone="warning"
+                actions={
+                  <Button size="xs" variant="secondary" icon="refresh" onClick={() => void refetch()}>
+                    重试
+                  </Button>
+                }
+              >
+                {`有 ${read()?.unread} 个子任务的记录暂时读不到，下面只列出已核实的内容。`}
+              </InlineNotice>
+            </div>
+          </Show>
+          <Show when={read()}>
             <section class="cp-auto-sheet-sec" aria-label="本次已核实文件">
               <h4 class="cp-auto-sheet-h">
                 已核实文件 <span class="faint num">{files().length}</span>
@@ -352,7 +396,7 @@ export function AutomationRunSheet(props: {
                               size="xs"
                               variant="ghost"
                               data-automation-open-file={file.path}
-                              onClick={() => props.actions.openFile(record(), file.path)}
+                              onClick={() => props.actions.openFile(record(), file.path, read()!.directory)}
                             >
                               预览
                             </Button>
@@ -378,16 +422,9 @@ export function AutomationRunSheet(props: {
               <KeyValueList items={diagnostics()} />
               <div class="cp-auto-diag-foot">
                 <Show when={record().runDir}>
-                  {(dir) => (
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      icon="folder-open"
-                      onClick={() => props.actions.openRunDir(dir())}
-                    >
-                      在访达中显示
-                    </Button>
-                  )}
+                  <Button size="xs" variant="ghost" icon="folder-open" onClick={() => props.actions.openRunDir(record())}>
+                    在访达中显示
+                  </Button>
                 </Show>
                 <Button size="xs" variant="secondary" icon={copied() ? "check" : "copy"} onClick={copyDiagnostics}>
                   {copied() ? "已复制脱敏诊断" : "复制脱敏诊断"}

@@ -34,8 +34,8 @@ test("找不到原输入 ⇒ 空,不推测;旧记录没有 promptId ⇒ 这次�
 
 test("AC-03 人工追问后产生的文件归后续回合,不进这次运行的同次文件", async () => {
   const result = await readRunResult({ directory: DIR, sessionID: "ses", promptId: "msg_prompt" }, async () => session)
-  expect(result.reply).toBe("站会摘要已写好")
-  expect(result.files.map((file) => file.path)).toEqual(["summary.md", "report.md"])
+  expect(result.found && result.reply).toBe("站会摘要已写好")
+  expect(result.found && result.files.map((file) => file.path)).toEqual(["summary.md", "report.md"])
 })
 
 test("暂存未唤起、停止后原输入还要撤回的运行不给会话入口;已唤起的与旧记录照常", () => {
@@ -56,6 +56,11 @@ test("会话里跑的 shell 命令(用户消息 + `${id}:assistant` bash 回执)
   ]
   expect(originalTurn(shell, "msg_prompt").map((message) => message.info.id)).toEqual(["msg_prompt", "msg_sh", "msg_sh:assistant", "msg_a1"])
   const result = await readRunResult({ directory: DIR, sessionID: "ses", promptId: "msg_prompt" }, async () => shell)
-  expect(result.reply).toBe("已写好")
-  expect(result.files.map((file) => file.path)).toEqual(["report.md"])
+  expect(result.found && result.reply).toBe("已写好")
+  expect(result.found && result.files.map((file) => file.path)).toEqual(["report.md"])
+})
+
+test("原输入已不在原会话里(编辑重发移走)⇒ found:false,不拿会话里后来的回复与文件冒充这次运行", async () => {
+  const edited = [user("msg_edit", text("改过的输入")), assistant("msg_b1", write("later.md", 30), text("人工回合的回复"))]
+  expect(await readRunResult({ directory: DIR, sessionID: "ses", promptId: "msg_prompt" }, async () => edited)).toEqual({ found: false })
 })

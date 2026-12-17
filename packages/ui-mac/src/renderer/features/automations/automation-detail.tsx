@@ -7,7 +7,7 @@ import type { AuthState } from "../../../preload/types"
 import { subscribeAuthState } from "../../auth-recovery"
 import { recordWorkspaceOpen } from "../../codepuppy-ui/workspace-writable"
 import { automationList, refreshAutomations, taskPaused, type ListedTask } from "../../automations/automation-list"
-import { automationRunOpener } from "../../automations/automation-state"
+import { automationRunOpener, automationSessionReader } from "../../automations/automation-state"
 import { requestPreview } from "../preview"
 import { fmtWhen } from "../../automations/automation-when"
 import { automationActionCopy, scheduleRefusalCopy } from "../../automations/schedule-refusal-copy"
@@ -40,7 +40,7 @@ import { t } from "../../i18n"
 import { clockText, durationOptions, durationText, planFromSchedule, runStats, runStatus, scheduleFromPlan, scheduleText, startedText } from "./automation-plan"
 import { PlanRows, projectName, type PlanDraft, type RowState } from "./automation-plan-rows"
 import { AutomationRunSheet, needsRecheck } from "./automation-run-sheet"
-import { openableRunSession } from "./run-result"
+import { openableRunSession, runDirectory, runFolderTarget } from "./run-result"
 
 type DetailTab = "runs" | "content" | "settings"
 type RowKey = "time" | "execution" | "project" | "notify" | "duration" | "name" | "prompt"
@@ -247,8 +247,9 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
   }
 
   // ── 打开一次运行的结果 ────────────────────────────────────────────────────────────────────
-  // `relPath`:同次文件 —— 一次性预览请求绑定原会话,原会话右栏取走后在唯一预览位打开(DESIGN-desktop-execution-feedback §4.2 第 2 条)。
-  const openSession = async (record: AutomationRunRecord, relPath?: string) => {
+  // `directory`:这次运行的落点(见 resolveRunDirectory),不是任务现在的项目。`relPath`:同次文件 —— 一次性预览请求绑定原会话,
+  // 原会话右栏取走后在唯一预览位打开(DESIGN-desktop-execution-feedback §4.2 第 2 条)。
+  const openSession = async (record: AutomationRunRecord, directory: string, relPath?: string) => {
     // 只有可交互的本机运行会话可打开:原输入还没唤起、或停止后还要撤回的不给入口;旧记录(没有 target)不推断。
     const sessionID = openableRunSession(record)
     if (!sessionID) return
@@ -257,10 +258,34 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     const key = connection?.serverKey
     const open = automationRunOpener()
     if (!key || !open) return void toast.error(t("codepuppy.home.engineUnavailable"))
-    const directory = record.association?.directory ?? task().target.projectDir
     await recordWorkspaceOpen(key, directory)
     if (relPath) requestPreview({ directory, target: { kind: "WorkspaceFile", relPath }, session: { serverKey: key, sessionID } })
     open({ serverKey: key, url: connection!.url }, sessionID)
+  }
+
+  /** 这次运行的落点:记录里的关联;旧记录问原会话自己所在的目录(任务后来改了项目不改历史落点)。读不到 ⇒ undefined。 */
+  const resolveRunDirectory = async (record: AutomationRunRecord) => {
+    const reader = automationSessionReader()
+    if (record.association?.directory || !reader) return record.association?.directory
+    const connection = await window.api.automations.connection().catch(() => undefined)
+    return connection ? runDirectory(record, (sessionID) => reader.directory(connection, sessionID)).catch(() => undefined) : undefined
+  }
+  /** 打开这次运行的原会话(带同次文件时一并预览);落点由抽屉给,没有就现场定位,定位不到就说明、不打开。 */
+  const openRun = async (record: AutomationRunRecord, relPath?: string, known?: string) => {
+    const directory = known ?? (await resolveRunDirectory(record))
+    if (!directory) return void toast.error("读不到这次运行所在的项目，没有打开。")
+    await openSession(record, directory, relPath)
+  }
+  /**
+   * 运行目录:只在它正是原项目里这次运行的目录时,交给 main 守卫复验后在访达里显示;复验不过就说明。
+   * 定位不到原目录(待确认、暂存的记录不带关联)时拿任务的项目当候选根 —— 只有它与调度器写下的 runDir 逐字对上才算,
+   * 项目改过就对不上、如实说明,不会打开别处。
+   */
+  const openRunFolder = async (record: AutomationRunRecord) => {
+    const located = record.target?.kind === "cloud-job" ? undefined : await resolveRunDirectory(record)
+    const target = runFolderTarget(record, located) ?? runFolderTarget(record, task().target.projectDir)
+    const result = target ? await window.api.workspaceFile.reveal(target.directory, target.relPath).catch(() => undefined) : undefined
+    if (!result?.ok) toast.error("这次运行的目录已不在原处或无法访问，没有打开。")
   }
 
   // ── 结果抽屉:哪一次的结果开着(runId,旧记录用触发时刻;正在跑的那一次用 "running")─────────────────
@@ -310,8 +335,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     if (!record) return stopPending() ? [] : [{ label: t("codepuppy.auto.stopRun"), icon: "square", danger: true, onSelect: () => void stop() }]
     const entries: MenuEntry[] = []
     if (needsRecheck(record)) entries.push({ label: "重新查看", icon: "refresh", onSelect: () => setSheetKey(recordKey(record)) })
-    if (openableRunSession(record)) entries.push({ label: t("codepuppy.auto.openSession"), icon: "arrow-up-right", onSelect: () => void openSession(record) })
-    if (record.runDir) entries.push({ label: "在访达中显示", icon: "folder-open", onSelect: () => void window.api.openPath(record.runDir!) })
+    if (openableRunSession(record)) entries.push({ label: t("codepuppy.auto.openSession"), icon: "arrow-up-right", onSelect: () => void openRun(record) })
+    if (record.runDir) entries.push({ label: "在访达中显示", icon: "folder-open", onSelect: () => void openRunFolder(record) })
     if (entries.length) entries.push({ kind: "separator" })
     entries.push({ label: "重新运行", icon: "play", ...(task().running ? { disabledReason: { message: "这条任务正在运行" } } : {}), onSelect: runNow })
     return entries
@@ -550,7 +575,6 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
           {(record) => (
             <AutomationRunSheet
               taskName={task().name}
-              projectDir={task().target.projectDir}
               record={record()}
               active={sheetActive() ? { stopping: stopPending(), elapsed: elapsed() } : undefined}
               started={startedText(record().at, now())}
@@ -561,9 +585,9 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
                 recheck: recheckRun,
                 rerun: runNow,
                 stop: () => void stop(),
-                openSession: (target) => void openSession(target),
-                openFile: (target, relPath) => void openSession(target, relPath),
-                openRunDir: (dir) => void window.api.openPath(dir),
+                openSession: (target, directory) => void openRun(target, undefined, directory),
+                openFile: (target, relPath, directory) => void openRun(target, relPath, directory),
+                openRunDir: (target) => void openRunFolder(target),
               }}
               onClose={() => setSheetKey(undefined)}
             />

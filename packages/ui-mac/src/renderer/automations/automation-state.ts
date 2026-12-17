@@ -121,7 +121,12 @@ export function runArtifactOpener(): RunArtifactOpener | undefined {
  * 读一段本机自动化会话的全量消息(结果抽屉读这次运行的同次回复与文件,DESIGN-desktop-execution-feedback §4.2):后台自动化连接的
  * 只读客户端由外壳给(鉴权由外壳的连接带上,面板不持有),只读、不唤醒、不加入服务器清单。登记点同 RunArtifactOpener。
  */
-export type AutomationSessionReader = (connection: { serverKey: string; url: string }, sessionID: string) => Promise<readonly SessionMessageWithParts[]>
+export type AutomationSessionReader = {
+  /** 一段会话的全量消息(升序)。 */
+  messages(connection: { serverKey: string; url: string }, sessionID: string): Promise<readonly SessionMessageWithParts[]>
+  /** 这段会话自己所在的目录(旧记录没有关联时,运行的落点以它为准,不用任务现在的项目)。 */
+  directory(connection: { serverKey: string; url: string }, sessionID: string): Promise<string>
+}
 
 const [sessionReader, setSessionReader] = createSignal<AutomationSessionReader | undefined>()
 

@@ -526,7 +526,8 @@ async function deleteFromMenu(): Promise<void> {
 async function rowMenuItem(row: Element, label: string): Promise<HTMLElement> {
   press(row.querySelector("button[aria-label^='更多操作']")!)
   await flush()
-  const item = [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].find((el) => text(el) === label)
+  // 关过的菜单可能还在退场:取最后打开的那一份。
+  const item = [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].findLast((el) => text(el) === label)
   if (!item) throw new Error(`「更多操作」里没有「${label}」`)
   return item
 }
@@ -1020,6 +1021,8 @@ test("R5 automation-history open records the task directory before navigating; l
     recorded.push(input)
     return new Promise((resolve) => { release = () => resolve({ recorded: true }) })
   }
+  // 旧记录没有关联:落点以原会话自己所在的目录为准(这里就是任务的项目)。
+  runtime.queueSessionDirectories({ ses_history: task.target.projectDir })
   await openTask([task], "history-open")
   expect(recorded).toEqual([])
   // 运行行「查看结果」⇒ 结果抽屉 ⇒「打开会话」(SPEC-desktop-execution-feedback AC-03)。
@@ -1281,6 +1284,125 @@ describe("SPEC-desktop-execution-feedback 结果抽屉", () => {
     await flush()
     expect(runtime.recheckCalls()).toEqual([["auto-r2p", "run_pending"]])
     expect(runtime.runNowCalls()).toEqual([])
+  })
+
+  test("AC-03 旧记录(没有关联)跑在 A,任务后来改到 B ⇒ 同次文件按原会话的目录 A 读(绝对路径回执不被过滤),点文件记 A、预览请求绑 A 与原会话", async () => {
+    const A = "/Users/tester/proj-a-old"
+    const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, target: R2_TARGET }
+    runtime.queueSessionDirectories({ ses_r2: A })
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_prompt", role: "user" }, parts: [r2Text("这是无人值守的定时任务…")] },
+        { info: { id: "msg_a1", role: "assistant" }, parts: [r2Write(`${A}/standup/old.md`, 10), r2Text("旧项目里写好了")] },
+      ],
+    })
+    const recorded: unknown[] = []
+    window.api.recordWorkspaceOpen = async (input) => (recorded.push(input), { recorded: true })
+    await openTask([{ ...localTask("auto-moved"), target: { projectDir: "/Users/tester/proj-b-now" }, history: [run], lastRun: run }], "auto-moved")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    expect([...runSheet()!.querySelectorAll("[data-automation-open-file]")].map((el) => el.getAttribute("data-automation-open-file"))).toEqual(["standup/old.md"])
+    click(query("[data-automation-open-file='standup/old.md']"))
+    await flush()
+    expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: A }])
+    expect(runtime.pendingPreview()).toEqual({ directory: A, target: { kind: "WorkspaceFile", relPath: "standup/old.md" }, session: { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" } })
+    expect(runtime.takePreview("/Users/tester/proj-b-now", { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" })).toBeUndefined()
+    expect(runtime.takePreview(A, { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" })).toEqual({ kind: "WorkspaceFile", relPath: "standup/old.md" })
+  })
+
+  test("AC-03 / AC-13 原会话读到、某个子任务的会话读不到 ⇒ 回复与其余已核实文件照常,单独说明读不到的子任务;失败记录里的原始报错不上屏", async () => {
+    const subagent = (child: string, end: number) => ({ id: `sa-${child}`, type: "tool", tool: "subagent", callID: child, state: { status: "completed", input: { agent: "general" }, metadata: { sessionID: child, sessionId: child }, time: { start: end - 1, end } }, display: { ...R2_DISPLAY, identity: { ...R2_DISPLAY.identity, name: "subagent" }, technicalId: "subagent" } })
+    const run = {
+      at: "2026-12-10T01:17:00.000Z",
+      status: "failed" as const,
+      summary: "ENOENT: no such file or directory, open '/Users/tester/secret/token.txt'",
+      runId: "run_kid",
+      target: R2_TARGET,
+      association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const },
+    }
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_prompt", role: "user" }, parts: [r2Text("这是无人值守的定时任务…")] },
+        { info: { id: "msg_a1", role: "assistant" }, parts: [r2Write("standup/root.md", 10), subagent("ses_kid", 12), r2Text("主回复还在")] },
+      ],
+    })
+    await openTask([{ ...localTask("auto-kid"), history: [run], lastRun: run }], "auto-kid")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    expect(text(sheet.querySelector("[data-automation-reply]"))).toBe("主回复还在")
+    expect([...sheet.querySelectorAll("[data-automation-open-file]")].map((el) => el.getAttribute("data-automation-open-file"))).toEqual(["standup/root.md"])
+    expect(text(sheet.querySelector("[data-automation-unread]"))).toContain("有 1 个子任务的记录暂时读不到")
+    expect(document.body.textContent).not.toContain("/Users/tester/secret")
+  })
+
+  test("AC-03 原输入已被编辑重发移走 ⇒ 说明找不到原输入,不拿之后的回复与文件冒充这次运行", async () => {
+    const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, runId: "run_edit", target: R2_TARGET, association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const } }
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_edit", role: "user" }, parts: [r2Text("改过的输入")] },
+        { info: { id: "msg_b1", role: "assistant" }, parts: [r2Write("later.md", 30), r2Text("人工回合的回复")] },
+      ],
+    })
+    await openTask([{ ...localTask("auto-edit"), history: [run], lastRun: run }], "auto-edit")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    expect(sheet.querySelector("[data-automation-original-missing]")).not.toBeNull()
+    expect(sheet.querySelector("[data-automation-reply]")).toBeNull()
+    expect(sheet.querySelector("[data-automation-open-file]")).toBeNull()
+    expect(sheet.textContent).not.toContain("人工回合的回复")
+  })
+
+  test("AC-01 手动「重新查看」仍待确认、随后后台补核结算 ⇒ 提示跟着同一条记录改成已结算,不留「仍没读到」", async () => {
+    const pending = { at: "2026-12-10T01:17:00.000Z", status: "unconfirmed" as const, runId: "run_late", stage: "result" as const }
+    const task = { ...localTask("auto-late"), history: [pending], lastRun: pending }
+    await openTask([task], "auto-late")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    runtime.queueRecheck({ ok: true, record: pending })
+    click(query("[data-automation-recheck='run_late']"))
+    await flush()
+    await flush()
+    expect(runSheet()!.textContent).toContain("仍没读到最终结果")
+    const settled = { at: pending.at, status: "ok" as const, runId: "run_late", summary: "迟到的结果" }
+    runtime.queueListedTasks([{ ...task, history: [settled], lastRun: settled }])
+    await runtime.refreshAutomations()
+    await flush()
+    expect(runSheet()!.textContent).not.toContain("仍没读到最终结果")
+    expect(runSheet()!.textContent).toContain("已重新查看原运行：已完成")
+  })
+
+  test("AC-03 运行目录:正是原项目里这次运行的目录 ⇒ 交给 main 守卫复验 status.json 后显示;已移走 ⇒ 说明没打开;目录对不上 ⇒ 不交给 main,直接说明;待确认记录按任务项目复核", async () => {
+    const run = (runId: string, runDir: string) => ({ at: `2026-12-10T01:1${runId.length % 10}:00.000Z`, status: "ok" as const, runId, runDir, target: R2_TARGET, association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const } })
+    const good = run("run_dir", `${runtime.DEFAULT_DIR}/.codepuppy/runs/run_dir`)
+    const stray = run("run_stray", "/Users/tester/elsewhere/.codepuppy/runs/run_stray")
+    // 待确认的记录 main 不带关联:任务项目只当候选根,与调度器写下的 runDir 逐字对上才交给 main。
+    const pending = { at: "2026-12-10T01:30:00.000Z", status: "unconfirmed" as const, runId: "run_pending", runDir: `${runtime.DEFAULT_DIR}/.codepuppy/runs/run_pending` }
+    await openTask([{ ...localTask("auto-dir"), history: [good, stray, pending], lastRun: good }], "auto-dir")
+    const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
+    press(await rowMenuItem(rows[0]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls).toEqual([[runtime.DEFAULT_DIR, ".codepuppy/runs/run_dir/status.json"]])
+    expect(sonnerToasts()).toEqual([])
+
+    runtime.queueReveal({ ok: false, code: "not-found" })
+    press(await rowMenuItem(rows[0]!, "在访达中显示"))
+    await flush()
+    expect(sonnerToasts().map((toast) => toast.title)).toContain("这次运行的目录已不在原处或无法访问，没有打开。")
+
+    press(await rowMenuItem(rows[1]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls).toHaveLength(2)
+    expect(sonnerToasts().filter((toast) => toast.title === "这次运行的目录已不在原处或无法访问，没有打开。")).toHaveLength(2)
+
+    press(await rowMenuItem(rows[2]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls.at(-1)).toEqual([runtime.DEFAULT_DIR, ".codepuppy/runs/run_pending/status.json"])
+    expect(runtime.revealCalls).toHaveLength(3)
   })
 })
 

@@ -3,6 +3,7 @@
 // 追问的那一轮归它自己。文件沿用本机产物的同一套准入与去重(readLocalArtifacts),子会话只沿这一段里的子代理调用读。
 // 零 DOM、零 window.api;读消息由调用方给。
 import type { AutomationRunRecord } from "../../../shared/automation-types"
+import { PROJECT_HIDDEN_DIR } from "../../../shared/project-hidden-dir"
 import { readLocalArtifacts, type LocalArtifact, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 /**
@@ -53,24 +54,64 @@ export function openableRunSession(record: Pick<AutomationRunRecord, "target" | 
   return record.target.sessionID
 }
 
-export type RunResult = { reply: string; files: LocalArtifact[] }
+/**
+ * 这次运行的落点目录(DESIGN §4.2):记录里存的关联目录;旧记录没有关联时问原会话自己所在的目录。都没有 ⇒ undefined ——
+ * 不用任务现在的项目(任务后来改了项目,不改历史落点)。读会话目录失败照常抛,由调用方说明。
+ */
+export async function runDirectory(
+  record: Pick<AutomationRunRecord, "target" | "association">,
+  sessionDirectory: (sessionID: string) => Promise<string>,
+): Promise<string | undefined> {
+  if (record.association?.directory) return record.association.directory
+  if (record.target?.kind !== "local-session") return undefined
+  return sessionDirectory(record.target.sessionID)
+}
+
+const slash = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "")
 
 /**
- * 读一次运行的同次结果。`messagesOf` 读一段会话的全量消息(升序);任一读失败 ⇒ reject,由调用方说明读不到,已有记录照常显示。
- * 目录用这次运行关联的那个(任务后来改了项目不改历史落点)。
+ * 运行目录入口(DESIGN §4.2「新旧运行目录只经原项目、运行索引、围栏验证后给文件夹入口」):只有 `runDir` 正是
+ * 「原项目/.codepuppy/runs/<这次运行的 id>」时才给;返回交给 main 守卫(相对路径、真实目标、普通文件)复验的那份文件 ——
+ * 本机运行是调度器写的 `status.json`,云端作业是交付清单 `artifacts.json`。对不上 ⇒ undefined。
+ */
+export function runFolderTarget(
+  record: Pick<AutomationRunRecord, "runId" | "runDir" | "target">,
+  directory: string | undefined,
+): { directory: string; relPath: string } | undefined {
+  const cloud = record.target?.kind === "cloud-job" ? record.target.jobId : undefined
+  const id = record.runId ?? cloud
+  if (!directory || !id || !record.runDir || /[\\/]/.test(id)) return undefined
+  const folder = `${PROJECT_HIDDEN_DIR}/runs/${id}`
+  if (slash(record.runDir) !== `${slash(directory)}/${folder}`) return undefined
+  return { directory, relPath: `${folder}/${cloud && !record.runId ? "artifacts.json" : "status.json"}` }
+}
+
+/**
+ * 一次运行的同次结果。`found: false` = 原会话里已找不到这次运行的原输入(编辑重发移走了它):同次结果无从界定,
+ * 不拿会话里后来的内容代替。`unread` = 读失败的子会话个数,其余已核实的照常列出。
+ */
+export type RunResult = { found: false } | { found: true; reply: string; files: LocalArtifact[]; unread: number }
+
+/**
+ * 读一次运行的同次结果。`messagesOf` 读一段会话的全量消息(升序);原会话读失败 ⇒ reject,由调用方说明读不到,已有记录照常显示;
+ * 子会话读失败只记个数。`directory` 由调用方给这次运行的落点(记录里的关联,旧记录问原会话自己),不用任务现在的项目。
  */
 export async function readRunResult(
   input: { directory: string; sessionID: string; promptId?: string },
   messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>,
 ): Promise<RunResult> {
   let reply = ""
+  let found = false
+  let unread = 0
   const files = await readLocalArtifacts(input.directory, input.sessionID, messagesOf, {
     writes: "created-or-updated",
     root: (messages) => {
       const turn = originalTurn(messages, input.promptId)
+      found = turn.length > 0
       reply = originalReply(turn)
       return turn
     },
+    onUnreadChild: () => void unread++,
   })
-  return { reply, files }
+  return found ? { found, reply, files, unread } : { found: false }
 }

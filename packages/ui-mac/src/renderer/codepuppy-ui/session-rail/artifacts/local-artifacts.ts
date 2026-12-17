@@ -182,36 +182,96 @@ export function mergeLocalArtifacts(scans: readonly (readonly LocalArtifact[])[]
     .sort((a, b) => b.writtenAt - a.writtenAt || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 }
 
+type Window = { start: number; end: number }
+const timeOf = (part: ToolPart) => (part.state as { time?: { start?: unknown; end?: unknown } }).time
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+
+/**
+ * 一段消息里子代理调用确实把活交给子会话的时段(开始、结束都有的那几次调用)。子会话可能被后来的人工追问续用,
+ * 单次运行只认这些时段里子会话完成的写入;没有完整时段的调用证明不了归属,它的子会话不读。
+ */
+function submissionsOf(messages: readonly SessionMessageWithParts[]): Map<string, Window[]> {
+  const found = new Map<string, Window[]>()
+  for (const message of messages)
+    for (const part of message?.parts ?? []) {
+      if (part?.type !== "tool") continue
+      try {
+        const child = taskCardInfoOf(part).childSessionID
+        const time = timeOf(part)
+        if (!child || !finite(time?.start) || !finite(time?.end)) continue
+        found.set(child, [...(found.get(child) ?? []), { start: time.start, end: time.end }])
+      } catch {
+        // 形状异常的 part:跳过
+      }
+    }
+  return found
+}
+
+/** 只留完成时刻落在这些时段里的工具调用(扫描只看工具调用)。 */
+function withinWindows(messages: readonly SessionMessageWithParts[], windows: readonly Window[]): SessionMessageWithParts[] {
+  return messages.map((message) => ({
+    ...message,
+    parts: (message?.parts ?? []).filter((part) => {
+      if (part?.type !== "tool") return false
+      const end = timeOf(part)?.end
+      return finite(end) && windows.some((window) => end >= window.start && end <= window.end)
+    }),
+  }))
+}
+
 /**
  * 本次对话的全量本机产物:读当前会话 → 扫描 → 按子代理调用逐层读子会话(深度上限 SCOPE_ANCESTRY_MAX_DEPTH,已访问集合防环)→ 合并。
  * 任一会话读失败 ⇒ reject(调用方显示失败,不出半份清单)。
- * `options.root`:只扫根会话里这一段(一次自动化运行的原回合;子会话只沿这一段里的子代理调用读);`options.writes` 见 {@link LocalWriteScope}。
+ * `options.root`:只扫根会话里这一段(一次自动化运行的原回合);这时子会话只读这一段里子代理调用的时段(见 {@link submissionsOf}),
+ * 且给了 `options.onUnreadChild` 时,子会话读失败只报告、不拖累根会话与别的子会话。`options.writes` 见 {@link LocalWriteScope}。
  */
 export async function readLocalArtifacts(
   directory: string,
   sessionID: string,
   messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>,
-  options: { writes?: LocalWriteScope; root?: (messages: readonly SessionMessageWithParts[]) => readonly SessionMessageWithParts[] } = {},
+  options: {
+    writes?: LocalWriteScope
+    root?: (messages: readonly SessionMessageWithParts[]) => readonly SessionMessageWithParts[]
+    onUnreadChild?: (sessionID: string) => void
+  } = {},
 ): Promise<LocalArtifact[]> {
+  const bounded = options.root !== undefined
   const visited = new Set([sessionID])
+  const windows = new Map<string, Window[]>()
   const scans: LocalArtifact[][] = []
   const touched: LocalArtifactScan["touched"] = []
   let level = [sessionID]
   const read = async (id: string) => {
     const messages = await messagesOf(id)
-    return id === sessionID && options.root ? options.root(messages) : messages
+    if (id === sessionID) return options.root ? options.root(messages) : messages
+    return bounded ? withinWindows(messages, windows.get(id) ?? []) : messages
   }
   for (let depth = 0; level.length > 0 && depth <= SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
-    const results = await Promise.all(level.map(async (id) => scanLocalArtifacts(directory, id, await read(id), options.writes)))
+    const results = await Promise.all(
+      level.map(async (id) => {
+        try {
+          const messages = await read(id)
+          return { messages, scan: scanLocalArtifacts(directory, id, messages, options.writes) }
+        } catch (error) {
+          if (id === sessionID || !bounded || !options.onUnreadChild) throw error
+          options.onUnreadChild(id)
+          return undefined
+        }
+      }),
+    )
     level = []
-    for (const scan of results) {
-      scans.push(scan.items)
-      touched.push(...scan.touched)
-      for (const child of scan.childSessionIDs)
+    for (const result of results) {
+      if (!result) continue
+      scans.push(result.scan.items)
+      touched.push(...result.scan.touched)
+      const proven = bounded ? submissionsOf(result.messages) : undefined
+      for (const child of proven ? proven.keys() : result.scan.childSessionIDs) {
+        if (proven) windows.set(child, [...(windows.get(child) ?? []), ...proven.get(child)!])
         if (!visited.has(child)) {
           visited.add(child)
           level.push(child)
         }
+      }
     }
   }
   return mergeLocalArtifacts(scans, touched)

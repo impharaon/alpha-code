@@ -74,6 +74,11 @@ const [recheckResult, setRecheckResult] = createSignal<RecheckResult>({ ok: fals
 const [recheckCalls, setRecheckCalls] = createSignal<Array<[string, string]>>([])
 /** 结果抽屉读一段自动化会话的全量消息:按会话 id 排好;没排的会话读失败。 */
 let sessionPages: Record<string, unknown[]> = {}
+/** 原会话自己所在的目录(旧记录没有关联时,运行的落点以它为准);没排的会话读失败。 */
+let sessionDirectories: Record<string, string> = {}
+/** 运行目录入口交给 main 守卫复验的那份文件;返回值可排。 */
+export const revealCalls: Array<[string, string]> = []
+let revealResult: { ok: true } | { ok: false; code: string } = { ok: true }
 type NlLlmResult = { ok: true; name: string; schedule: AutomationTask["schedule"]; prompt: string } | { ok: false; code: string; reason: string }
 const [nlLlmResult, setNlLlmResult] = createSignal<NlLlmResult>({ ok: false, code: "automation-parse-unavailable", reason: "unused" })
 
@@ -93,6 +98,14 @@ export function queueRecheck(result: RecheckResult): void {
 }
 
 /** 排结果抽屉能读到的会话消息(v1 形状:info + parts)。 */
+export function queueSessionDirectories(directories: Record<string, string>): void {
+  sessionDirectories = directories
+}
+
+export function queueReveal(result: { ok: true } | { ok: false; code: string }): void {
+  revealResult = result
+}
+
 export function queueSessionPages(pages: Record<string, unknown[]>): void {
   sessionPages = pages
 }
@@ -281,6 +294,12 @@ export function installPreloadStub(): void {
       },
     },
     openPath: async () => "",
+    workspaceFile: {
+      reveal: async (directory: string, relPath: string) => {
+        revealCalls.push([directory, relPath])
+        return revealResult
+      },
+    },
     workspaceDefaultDir: async () => DEFAULT_DIR,
     openDirectoryPicker: async () => DEFAULT_DIR,
   }
@@ -317,6 +336,9 @@ export function resetHarness(): void {
   setRecheckCalls([])
   setRecheckResult(() => ({ ok: false, code: "automation-run-unknown", reason: "unused" }))
   sessionPages = {}
+  sessionDirectories = {}
+  revealCalls.length = 0
+  revealResult = { ok: true }
   setNlLlmResult(() => ({ ok: false, code: "automation-parse-unavailable", reason: "unused" }))
   setCloudStatusResult(() => ({ error: "unused" }))
   setCloudArtifactQueue([{ error: "unused" }])
@@ -343,10 +365,17 @@ export function AutomationRefusalHarness(props: { projectDir?: string } = {}): J
   onCleanup(registerAutomationRunOpener((connection, sessionID) => openedRuns.push({ ...connection, sessionID })))
   onCleanup(registerRunArtifactOpener((input) => openedArtifacts.push(input)))
   onCleanup(
-    registerAutomationSessionReader(async (_connection, sessionID) => {
-      const page = sessionPages[sessionID]
-      if (!page) throw new Error(`session not readable: ${sessionID}`)
-      return page as never
+    registerAutomationSessionReader({
+      messages: async (_connection, sessionID) => {
+        const page = sessionPages[sessionID]
+        if (!page) throw new Error(`session not readable: ${sessionID}`)
+        return page as never
+      },
+      directory: async (_connection, sessionID) => {
+        const directory = sessionDirectories[sessionID]
+        if (!directory) throw new Error(`session not found: ${sessionID}`)
+        return directory
+      },
     }),
   )
   const Shell = (p: { children?: JSX.Element }) => (

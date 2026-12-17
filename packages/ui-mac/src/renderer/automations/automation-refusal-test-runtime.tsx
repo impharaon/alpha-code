@@ -1,4 +1,5 @@
 export { setComposerModel } from "../codepuppy-ui/composer-state"
+export { pendingPreview, takePreview } from "../features/preview"
 // [#969] 「云档拒绝在用户那一行长什么样」闸门的 harness。
 //
 // 挂的是**生产自动化模式**本体(左栏 + 主区页面,零替身)+ 真 `@solidjs/router`。替身只剩最外围的
@@ -18,7 +19,7 @@ import { render } from "solid-js/web"
 import { AutomationsPage, AutomationsSidebar } from "../features/automations"
 import { Toaster } from "../design-system"
 import { ToastViewport } from "../codepuppy-ui/Toast"
-import { automationOpen, registerAutomationRunOpener, registerRunArtifactOpener, setAutomationOpen, showAutomation, setAutomationFilter, type RunArtifactOpener } from "./automation-state"
+import { automationOpen, registerAutomationRunOpener, registerAutomationSessionReader, registerRunArtifactOpener, setAutomationOpen, showAutomation, setAutomationFilter, type RunArtifactOpener } from "./automation-state"
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
@@ -67,6 +68,12 @@ type RunNowResult = { ok: true } | { ok: false; code: string; reason: string }
 const [runNowResult, setRunNowResult] = createSignal<RunNowResult>({ ok: true })
 const [runNowCalls, setRunNowCalls] = createSignal<string[]>([])
 const [stopCalls, setStopCalls] = createSignal<string[]>([])
+// 「重新查看」:按原 runId 只读补核(R1 的 automations-recheck);返回值可排,调用记下来。
+type RecheckResult = { ok: true; record: unknown } | { ok: false; code: string; reason: string }
+const [recheckResult, setRecheckResult] = createSignal<RecheckResult>({ ok: false, code: "automation-run-unknown", reason: "unused" })
+const [recheckCalls, setRecheckCalls] = createSignal<Array<[string, string]>>([])
+/** 结果抽屉读一段自动化会话的全量消息:按会话 id 排好;没排的会话读失败。 */
+let sessionPages: Record<string, unknown[]> = {}
 type NlLlmResult = { ok: true; name: string; schedule: AutomationTask["schedule"]; prompt: string } | { ok: false; code: string; reason: string }
 const [nlLlmResult, setNlLlmResult] = createSignal<NlLlmResult>({ ok: false, code: "automation-parse-unavailable", reason: "unused" })
 
@@ -78,7 +85,17 @@ const [runListCalls, setRunListCalls] = createSignal<Array<[string, string]>>([]
 const EMPTY_RUN_LIST = { ok: true, entries: [], legacyFiles: [] }
 const [runListResult, setRunListResult] = createSignal<unknown>(EMPTY_RUN_LIST)
 
-export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, editCalls, loginItemCalls, pauseAllCalls, removeCalls, runListCalls, runNowCalls, saveCalls, stopCalls, toggleCalls }
+export { authStartCalls, cloudArtifactCalls, cloudSyncCalls, editCalls, loginItemCalls, pauseAllCalls, recheckCalls, removeCalls, runListCalls, runNowCalls, saveCalls, stopCalls, toggleCalls }
+
+/** 排 `automations.recheck(taskId, runId)` 的返回值。 */
+export function queueRecheck(result: RecheckResult): void {
+  setRecheckResult(() => result)
+}
+
+/** 排结果抽屉能读到的会话消息(v1 形状:info + parts)。 */
+export function queueSessionPages(pages: Record<string, unknown[]>): void {
+  sessionPages = pages
+}
 
 /** 清单里此刻的那条任务(main 落盘的那一份在桩里的替身)。 */
 export function listedTask(id: string): ListedTask | undefined {
@@ -242,6 +259,10 @@ export function installPreloadStub(): void {
         setStopCalls((seen) => [...seen, `${id}/${runId}`])
         return { ok: true }
       },
+      recheck: async (id: string, runId: string) => {
+        setRecheckCalls((seen) => [...seen, [id, runId]])
+        return recheckResult()
+      },
       nlLlm: async () => nlLlmResult(),
     },
     cloud: {
@@ -293,6 +314,9 @@ export function resetHarness(): void {
   setRunNowResult(() => ({ ok: true }))
   setRunNowCalls([])
   setStopCalls([])
+  setRecheckCalls([])
+  setRecheckResult(() => ({ ok: false, code: "automation-run-unknown", reason: "unused" }))
+  sessionPages = {}
   setNlLlmResult(() => ({ ok: false, code: "automation-parse-unavailable", reason: "unused" }))
   setCloudStatusResult(() => ({ error: "unused" }))
   setCloudArtifactQueue([{ error: "unused" }])
@@ -318,6 +342,13 @@ export function AutomationRefusalHarness(props: { projectDir?: string } = {}): J
   openedArtifacts.length = 0
   onCleanup(registerAutomationRunOpener((connection, sessionID) => openedRuns.push({ ...connection, sessionID })))
   onCleanup(registerRunArtifactOpener((input) => openedArtifacts.push(input)))
+  onCleanup(
+    registerAutomationSessionReader(async (_connection, sessionID) => {
+      const page = sessionPages[sessionID]
+      if (!page) throw new Error(`session not readable: ${sessionID}`)
+      return page as never
+    }),
+  )
   const Shell = (p: { children?: JSX.Element }) => (
     <>
       {/* #shell-automations:左栏(运行位置筛选、任务行、底部两个开关)与主区同挂,跟生产外壳一样。 */}

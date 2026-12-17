@@ -5,9 +5,14 @@
 import type { AutomationRunRecord } from "../../../shared/automation-types"
 import { readLocalArtifacts, type LocalArtifact, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
-/** 人工输入:用户消息里有一段不是引擎合成的文字(合成的回流 / 继续标 `synthetic`)。 */
-function humanInput(message: SessionMessageWithParts): boolean {
+/**
+ * 人工输入:用户消息里有一段不是引擎合成的文字(合成的回流 / 继续标 `synthetic`)。会话里跑的 shell 命令投影成
+ * 「用户消息 + 紧随的 `${id}:assistant` bash 回执」(services/engine-shapes.ts):它不接管在册运行,也不切原回合,
+ * 与 main 读结局(engine-session-turn.ts)同一条规则。
+ */
+function humanInput(message: SessionMessageWithParts, index: number, messages: readonly SessionMessageWithParts[]): boolean {
   if (message.info.role !== "user") return false
+  if (messages[index + 1]?.info.id === `${message.info.id}:assistant`) return false
   return message.parts.some((part) => part.type === "text" && !(part as { synthetic?: boolean }).synthetic)
 }
 
@@ -18,7 +23,7 @@ function humanInput(message: SessionMessageWithParts): boolean {
 export function originalTurn(messages: readonly SessionMessageWithParts[], promptId: string | undefined): readonly SessionMessageWithParts[] {
   const start = promptId ? messages.findIndex((message) => message.info.id === promptId) : messages.findIndex(humanInput)
   if (start < 0) return []
-  const next = messages.findIndex((message, index) => index > start && humanInput(message))
+  const next = messages.findIndex((message, index) => index > start && humanInput(message, index, messages))
   return messages.slice(start, next < 0 ? undefined : next)
 }
 

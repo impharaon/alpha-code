@@ -20,8 +20,50 @@
 .cp-auto-page .ui-entity { margin-bottom: 20px; }
 .cp-auto-notice { margin-bottom: 16px; }
 .cp-auto-tabs > .ui-tabs { margin: 20px 0 16px; }
-.cp-auto-retry { margin-left: 6px; }
-.cp-auto-row-acts { display: inline-flex; gap: 2px; }
+.cp-auto-page .page-in[data-automation-detail] { container-type: inline-size; container-name: auto-detail; }
+.cp-auto-kv-v { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
+.cp-auto-kv-v small { font-size: var(--a-text-xs); font-weight: var(--a-weight-normal); }
+
+/* 运行记录(execution-feedback #runs):固定列宽,结果省略,时间 / 状态 / 「查看结果」任何宽度与字号都不被挤走。
+   大字号是窗口缩放,容器宽按缩放后算;窄时先收起用时、再收起结果。 */
+.cp-auto-runs .ui-table { table-layout: fixed; }
+.cp-auto-runs .ui-table td { height: auto; min-height: 44px; padding-top: 8px; padding-bottom: 8px; }
+.cp-auto-runs .ui-table :is(th, td):nth-child(1) { width: 112px; }
+.cp-auto-runs .ui-table :is(th, td):nth-child(2) { width: 124px; }
+.cp-auto-runs .ui-table :is(th, td):nth-child(3) { width: 68px; }
+.cp-auto-runs .ui-table :is(th, td):nth-child(5) { width: 124px; padding-left: 6px; padding-right: 8px; text-align: right; }
+.cp-auto-run-summary { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-auto-row-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; width: 100%; }
+.cp-auto-runs .ui-table-foot { flex-wrap: wrap; height: auto; min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+@container auto-detail (max-width: 680px) {
+  .cp-auto-runs .ui-table :is(th, td):nth-child(3) { display: none; }
+  .cp-auto-runs .ui-table :is(th, td):nth-child(1) { width: 104px; }
+  .cp-auto-runs .ui-table :is(th, td):nth-child(2) { width: 116px; }
+  .cp-auto-runs .ui-table :is(th, td):nth-child(5) { width: 112px; }
+}
+@container auto-detail (max-width: 520px) {
+  .cp-auto-runs .ui-table :is(th, td):nth-child(4) { display: none; }
+  .cp-auto-runs .ui-table :is(th, td):is(:nth-child(1), :nth-child(2)) { width: 34%; }
+  .cp-auto-runs .ui-table :is(th, td):nth-child(5) { width: 32%; }
+}
+@container auto-detail (max-width: 560px) {
+  .cp-auto-kv .ui-kv { grid-template-columns: 1fr; }
+  .cp-auto-kv .ui-kv > div + div { box-shadow: inset 0 1px 0 var(--a-border-faint); }
+}
+
+/* 本次结果抽屉(execution-feedback #result) */
+.ui-sheet:has(.cp-auto-sheet) { width: min(580px, calc(100% - 16px)); }
+.cp-auto-sheet { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.cp-auto-sheet .ui-kv { overflow: visible; }
+.cp-auto-sheet-top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.cp-auto-sheet-acts { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cp-auto-sheet-sec { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.cp-auto-sheet-h { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--a-text-sm); font-weight: var(--a-weight-semibold); color: var(--a-text); }
+.cp-auto-sheet-empty { font-size: var(--a-text-sm); }
+.cp-auto-reply { padding: 12px 14px; border-radius: var(--a-radius-lg); box-shadow: inset 0 0 0 1px var(--a-border); color: var(--a-text); font-size: var(--a-text-md); line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cp-auto-files { border-radius: var(--a-radius-lg); border: 1px solid var(--a-border); background: var(--a-surface); overflow: hidden; }
+.cp-auto-diag { display: flex; flex-direction: column; gap: 12px; }
+.cp-auto-diag-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .cp-auto-content { display: flex; flex-direction: column; gap: 16px; }
 .cp-auto-content-save { min-height: 1lh; font-size: var(--a-text-xs); }
 

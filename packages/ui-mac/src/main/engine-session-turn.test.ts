@@ -90,3 +90,15 @@ test("读结果止于下一条人工输入:追问那一轮不算这次运行;合
   expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "站会摘要已写好" })
   expect(calls).toHaveLength(2)
 })
+
+test("会话里跑的 shell 命令不切原回合(无人值守 AC-06):它之后的回复与空闲仍是这次运行的结局", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  const newestFirst = [
+    { id: "msg_i1", type: "idle", outcome: "succeeded" },
+    { id: "msg_a1", type: "assistant", content: [{ type: "text", text: "已写好" }] },
+    { id: "msg_sh", type: "shell", command: "printf shell-interjection", status: "completed" },
+    { id: "msg_prompt", type: "user", text: "原输入" },
+  ]
+  const client = { message: { list: async () => ({ data: newestFirst, cursor: {} }) } }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "已写好" })
+})

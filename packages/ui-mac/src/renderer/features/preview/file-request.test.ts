@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { pendingPreview, requestPreview, takePreview } from "./file-request"
 
-afterEach(() => void takePreview(pendingPreview()?.directory))
+afterEach(() => void takePreview(pendingPreview()?.directory, pendingPreview()?.session))
 
 describe("#1951 一次性预览请求", () => {
   test("工作区文件:目录不符取不走、请求留着;目录相符取走后清空", () => {
@@ -27,5 +27,23 @@ describe("#1951 一次性预览请求", () => {
     requestPreview({ directory: "/repo/b", target: { kind: "WorkspaceFile", relPath: "b.md" } })
     expect(takePreview("/repo/a")).toBeUndefined()
     expect(takePreview("/repo/b")).toEqual({ kind: "WorkspaceFile", relPath: "b.md" })
+  })
+})
+
+// SPEC-desktop-execution-feedback AC-03(DESIGN §4.2 第 2 条):一次自动化运行的同次文件绑定原会话,同目录的别的会话、首页右栏取不走。
+describe("绑定原会话的预览请求", () => {
+  test("同目录的其它会话与不带会话的右栏取不走;原会话取走", () => {
+    const origin = { serverKey: "local", sessionID: "ses_run" }
+    requestPreview({ directory: "/repo/a", target: { kind: "WorkspaceFile", relPath: "report.md" }, session: origin })
+    expect(takePreview("/repo/a")).toBeUndefined()
+    expect(takePreview("/repo/a", { serverKey: "local", sessionID: "ses_other" })).toBeUndefined()
+    expect(takePreview("/repo/a", { serverKey: "other", sessionID: "ses_run" })).toBeUndefined()
+    expect(pendingPreview()?.session).toEqual(origin)
+    expect(takePreview("/repo/a", origin)).toEqual({ kind: "WorkspaceFile", relPath: "report.md" })
+    expect(pendingPreview()).toBeUndefined()
+  })
+  test("不绑定会话的请求照旧给目录相同的任一右栏", () => {
+    requestPreview({ directory: "/repo/a", target: { kind: "WorkspaceFile", relPath: "a.md" } })
+    expect(takePreview("/repo/a", { serverKey: "local", sessionID: "ses_any" })).toEqual({ kind: "WorkspaceFile", relPath: "a.md" })
   })
 })

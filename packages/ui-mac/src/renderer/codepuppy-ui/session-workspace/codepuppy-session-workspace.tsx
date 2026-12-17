@@ -173,7 +173,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   createEffect(() => {
     pendingPreview()
     const identity = current()?.identity
-    const target = takePreview(identity?.directory)
+    const target = takePreview(identity?.directory, identity && { serverKey: identity.serverKey, sessionID: identity.sessionID })
     if (identity && target) showPreview({ ...target, workspace: { serverKey: identity.serverKey, directory: identity.directory } } as PreviewSource)
   })
   // #554:真引擎 channel(I8 三元身份铸造)。TerminalProvider 随上游 SessionProviders 包住

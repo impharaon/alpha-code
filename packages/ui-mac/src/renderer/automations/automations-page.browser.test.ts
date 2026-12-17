@@ -80,11 +80,13 @@ test("#shell-automations 任务详情:页头动作同一行靠右;三个关键�
     expect(layout.sub.length).toBe(3)
     expect(new Set(layout.sub.map((item) => Math.round(item.top))).size, "自动化页头的状态条被拆成了多行").toBe(1)
     // 三个关键数字横排一行(没有数据的「本月花费」不占格)。
-    expect(layout.kv.map((cell) => cell.label)).toEqual(["下次运行", "近 3 次成功", "平均用时"])
+    expect(layout.kv.map((cell) => cell.label)).toEqual(["下次运行", "已结束成功", "成功平均用时"])
     expect(new Set(layout.kv.map((cell) => Math.round(cell.box.top))).size, "关键数字没排在一行").toBe(1)
-    expect(layout.heads).toEqual(["开始时间", "状态", "用时", "结果", ""])
+    expect(layout.heads).toEqual(["开始时间", "状态", "用时", "结果", "操作"])
     expect(layout.cells[3]!.text).toBe("找到 3 处未处理的 TODO，已列成清单")
     for (const cell of layout.cells.slice(0, 3)) expect(cell.clipped, `「${cell.text}」读不全`).toBe(false)
+    expect(layout.cells[4]!.text).toBe("查看结果")
+    expect(layout.cells[4]!.clipped, "「查看结果」读不全").toBe(false)
 
     await detail.locator("[data-automation-run-now='a1']").click()
     await page.waitForFunction(() => (window as unknown as { __runNowCalls?: string[] }).__runNowCalls?.length === 1)
@@ -129,6 +131,89 @@ test("#shell-automations 新建表单:模板一行、「时间」两个选择框
     expect(layout.buttons.map((button) => button.text)).toEqual(["取消", "创建"])
     expect(layout.page.right - layout.buttons[1]!.box.right, "「创建」没靠右").toBeLessThanOrEqual(1)
     expect(layout.buttons[0]!.box.right, "「取消」不在「创建」左边").toBeLessThan(layout.buttons[1]!.box.left)
+  } finally {
+    await page.close()
+  }
+}, 60_000)
+
+// SPEC-desktop-execution-feedback AC-03:窄窗、三栏、大字号(窗口缩放 = CSS 视口按比例缩小)下,每一行的开始时间、状态与
+// 「查看结果」都完整可见,运行表不横向滚动;很长的摘要只占一行,那一行的「查看结果」点得开结果抽屉。
+for (const layoutCase of [
+  { name: "三栏", width: 1280, scale: 1 },
+  { name: "窄窗", width: 760, scale: 1 },
+  { name: "大字号", width: Math.round(1280 / 1.5), scale: 1.5 },
+]) {
+  test(`AC-03 运行记录(${layoutCase.name}):时间 / 状态 /「查看结果」可见、不横滚;长摘要行打得开结果`, async () => {
+    const page = await browser.newPage({ viewport: { width: layoutCase.width, height: 800 }, deviceScaleFactor: layoutCase.scale, locale: "zh-CN" })
+    try {
+      await openScene(page, "automations-sidebar")
+      const detail = page.locator("[data-automation-detail='a1']")
+      await detail.locator("tbody tr").nth(3).waitFor()
+      const layout = await detail.evaluate((root) => {
+        const scroll = root.querySelector<HTMLElement>(".ui-table-scroll") ?? root.querySelector<HTMLElement>(".ui-table")!.parentElement!
+        const table = scroll.getBoundingClientRect()
+        const visible = (el: Element | null) => {
+          if (!el) return false
+          const r = el.getBoundingClientRect()
+          const shown = getComputedStyle(el).display !== "none" && r.width > 0 && r.height > 0
+          return shown && r.left >= table.left - 0.5 && r.right <= table.right + 0.5 && (el as HTMLElement).scrollWidth <= (el as HTMLElement).clientWidth + 0.5
+        }
+        return {
+          overflow: scroll.scrollWidth - scroll.clientWidth,
+          rows: [...root.querySelectorAll("tbody tr")].map((row) => {
+            const cells = row.querySelectorAll("td")
+            const view = [...row.querySelectorAll("button")].find((button) => (button.textContent ?? "").trim() === "查看结果") ?? null
+            const height = row.getBoundingClientRect().height
+            return { time: visible(cells[0]!), status: visible(cells[1]!), view: visible(view), height }
+          }),
+        }
+      })
+      expect(layout.overflow, "运行表出现了横向滚动").toBeLessThanOrEqual(0)
+      for (const [index, row] of layout.rows.entries()) {
+        expect(row.time, `第 ${index + 1} 行开始时间不全`).toBe(true)
+        expect(row.status, `第 ${index + 1} 行状态不全`).toBe(true)
+        expect(row.view, `第 ${index + 1} 行「查看结果」不全`).toBe(true)
+      }
+      // 长摘要行与短摘要行一样高(摘要省略成一行)。
+      expect(Math.abs(layout.rows[3]!.height - layout.rows[0]!.height), "长摘要把行撑高了").toBeLessThanOrEqual(1)
+      await detail.locator("tbody tr").nth(3).getByRole("button", { name: "查看结果" }).click()
+      const sheet = page.locator("[data-automation-run-sheet]")
+      await sheet.waitFor()
+      expect(await sheet.textContent()).toContain("按负责人和截止日期分组")
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+}
+
+// SPEC-desktop-execution-feedback AC-09:写错的时刻就地标出、时刻框留空,不折成 09:00;选好后保存的计划就是画面上那一个。
+test("AC-09 新建表单:「每天 25:61」标出无效片段、时刻待选;选 10:30 后保存的是每天 10:30", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
+  try {
+    await openScene(page, "automations-sidebar")
+    await page.locator("aside[aria-label='自动化'] button[aria-label='新建自动化']").click()
+    const form = page.locator(".cp-auto-page .page-in")
+    await form.locator("textarea").fill("每天 25:61，汇总当天待处理事项")
+    await form.getByText("未识别的时刻「25:61」").waitFor()
+    const timeRow = form.locator(".sr-row").filter({ has: page.locator(".t", { hasText: /^时间$/ }) })
+    const selects = timeRow.locator(".ui-select")
+    expect((await selects.nth(0).textContent())?.trim()).toBe("每天")
+    expect((await selects.nth(1).textContent())?.trim()).toBe("请选择时刻")
+    // 时刻没选之前不推算「接下来三次运行」(没有一个 09:00 被当成计划)。
+    expect(await form.locator(".cp-auto-upcoming").count()).toBe(0)
+    const create = form.locator(".cp-auto-actions button", { hasText: "创建" })
+    expect(await create.isEnabled(), "时刻没选就能创建").toBe(false)
+
+    await selects.nth(1).click()
+    await page.getByRole("option", { name: "10:30" }).click()
+    await form.getByText("已识别为").waitFor()
+    const shown = (await form.locator(".sr-row .ui-select").allTextContents()).map((value) => value.trim())
+    expect(shown).toContain("10:30")
+    await create.click()
+    await page.waitForFunction(() => ((window as unknown as { __saveCalls?: unknown[] }).__saveCalls ?? []).length === 1)
+    const saved = await page.evaluate(() => (window as unknown as { __saveCalls: Array<{ schedule: unknown; prompt: string }> }).__saveCalls[0]!)
+    expect(saved.schedule).toEqual({ kind: "cron", expr: "30 10 * * *" })
+    expect(saved.prompt).not.toContain("25:61")
   } finally {
     await page.close()
   }

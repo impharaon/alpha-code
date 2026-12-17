@@ -31,7 +31,7 @@ import { requestPreview } from "./features/preview"
 import { SessionInfo } from "./features/memory"
 import { settingsStore } from "./features/settings"
 import { RestoredMemoryRouter, rememberRoute } from "./reload-place"
-import { automationRunOpener, registerRunArtifactOpener } from "./automations/automation-state"
+import { automationRunOpener, registerAutomationSessionReader, registerRunArtifactOpener } from "./automations/automation-state"
 import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEventListener } from "./deep-link-bridge"
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
@@ -383,6 +383,15 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       if (workspaceDirectory() === directory) return
       void startChat(directory)
     }),
+  )
+  // 自动化结果抽屉读这次运行的同次回复与文件(DESIGN-desktop-execution-feedback §4.2):后台自动化连接的一次性只读客户端,不入清单、不改活动服务器。
+  onCleanup(
+    registerAutomationSessionReader((connection, sessionID) =>
+      server
+        .lookup({ type: "http", http: { url: connection.url } })
+        .session.messages(sessionID)
+        .then((page) => page.messages),
+    ),
   )
   // 活动胶囊「回到对话」的第二步:用户在浏览的服务器没有这段对话时,看后台自动化引擎有没有;有就经自动化会话的打开方式打开。
   // 连接在点击时读(自动化引擎每次启动换端口);鉴权头由 main 补,renderer 不持有口令。

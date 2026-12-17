@@ -529,7 +529,8 @@ it.live("P5 / `#1896` O1:引擎不给 maxTokens 的请求(起标题、generate)�
     delete request.options.maxTokens
     const title = yield* hooks.trigger("session", "title", request)
     expect("maxTokens" in title.options).toBe(false)
-    const generate = yield* hooks.trigger("session", "generate", { ...request, options: {} })
+    // 2.x 的 generate 请求与 context 同形(带 agent / tools,`SessionGenerate extends SessionContext`);起标题请求才没有它们
+    const generate = yield* hooks.trigger("session", "generate", { ...request, agent: _agent, tools: _tools, options: {} })
     expect("maxTokens" in generate.options).toBe(false)
     expect((yield* hooks.trigger("session", "context", budgetEvent("codepuppy", "big", 256_000))).options.maxTokens).toBe(384_000)
   }),

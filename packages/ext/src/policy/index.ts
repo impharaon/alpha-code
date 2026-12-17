@@ -445,14 +445,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     await catalog.ensureTail()
   })
 
-  await context.session.hook("context", async (event) => {
-    await approveBackgroundRefusedWrites(event as never)
-    await catalog.prune(event as never, async (name) => {
+  // Every model request that carries tools (agent loop, compaction, generation; core session/model-request.ts) drops the
+  // denied ones: a builtin edit-family tool denied by identity is still in the snapshot (catalog.ts `EDIT_FAMILY`).
+  const pruneDenied = (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) =>
+    catalog.prune(event, async (name) => {
       const facts = await factsFor(name)
       if (!facts) return true
       const [snapshot, rules] = await Promise.all([store.snapshot(), ruleset(event.sessionID, event.agent, undefined, { tool: name, input: undefined })])
       return effectiveFor(facts, snapshot, rules).action === "deny"
     })
+  await context.session.hook("compaction", pruneDenied)
+  await context.session.hook("generate", pruneDenied)
+
+  await context.session.hook("context", async (event) => {
+    await approveBackgroundRefusedWrites(event as never)
+    await pruneDenied(event)
     const current = invocationScopes.get(event.sessionID)
     if (!current) return
     const facts = await allFacts()

@@ -35,7 +35,7 @@ last_reviewed: 2026-12-16
 ## R1 本机运行的原运行核实、停止与通知（AC-01、AC-02）
 
 - 依据：SPEC v1 AC-01、AC-02（BR-01、BR-02）；设计 §4.1（原运行、受理与启动边界、暂存会话边界、停止/超时/槽位、系统通知）、§4.6 第 1、2 行、§5。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：`3ce6358cb9` · 编排器 Codex GPT-6 · 通过。
 
 ### 改动
 | 文件 | 改什么 |
@@ -71,7 +71,9 @@ last_reviewed: 2026-12-16
 | AC-02 | `ui/main/unattended-run.engine.cases.ts` 新用例：未受理/已受理 × 受理前后停止 × 预算到达；PATCH 前停止后迟到 POST 不执行且槽已放；PATCH 后停止走 DELETE + 精确读，已送达则 interrupt 并静止；下一任务在原执行结算后开始；手动停止 0 次系统通知；已完成运行保留结局与产出 | integration：受影响 PR 与夜间 | 去掉 PATCH 前门控则迟到请求开始执行；凭 204 放槽则两次执行重叠 |
 
 ### 偏离记录
-暂无
+- 2026-12-16 · AC-04 的计数领域函数 `runStats`（`ui/renderer/features/automations/automation-plan.ts`）与其用例 `automation-plan.fast.test.ts` 由 R1 交付，原计划在 R2 · 实施派发把「计数领域事实」划给 R1；R2 只做展示 · 本提交。
+- 2026-12-16 · 调度器行为用例落在既有假引擎宿主 `ui/main/moderation-automation.cases.ts`（经 `ui/main/subprocess-cases.test.ts`，生产调度器 + 按真实收件箱语义的假客户端），引擎停启前提落在既有真引擎宿主 `ui/main/engine-session-turn.cases.ts`（经 `engine-session-turn.test.ts`）；`unattended-run.engine.cases.ts` 只同步停止调用签名。原因：同样走生产入口，故障注入可确定且快一个数量级 · 本提交。
+- 2026-12-16 · 既有消费点最小接线：`automation-detail.tsx` 停止带 runId、在跑那一次不在历史重复、`unconfirmed` 写「结果待确认」；`automations-sidebar.tsx` 待确认为 pending。展示设计仍归 R2 · 本提交。
 
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 

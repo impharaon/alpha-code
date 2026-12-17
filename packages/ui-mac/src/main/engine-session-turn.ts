@@ -22,6 +22,129 @@ export class EngineTurnError extends Error {
   }
 }
 
+/** 一次本机运行的原输入:哪段会话、哪条输入 ID(暂存、唤起、撤回、精确读取都指向它)。 */
+export type StagedInputRef = { sessionID: string; promptID: string }
+
+/** 运行元数据:这条原输入属于哪次自动化运行(通用完成提醒据它排除自动化回合,DESIGN-desktop-execution-feedback §4.1)。 */
+export const AUTOMATION_RUN_METADATA_KEY = "codepuppyAutomationRunId"
+
+const tagOf = (error: unknown) => (error && typeof error === "object" ? (error as { _tag?: unknown })._tag : undefined)
+
+/**
+ * 暂存原输入:引擎持久收下、不唤起执行(`queue` + `resume:false`,DESIGN §4.1 受理与启动边界)。只发一次;
+ * 正常返回即受理凭据,抛错 = 回执中断,受理与否要靠 {@link probeStagedInput} 读。
+ */
+export async function stageAutomationInput(client: EngineClient, input: StagedInputRef & { text: string; runId: string }, signal: AbortSignal | undefined): Promise<void> {
+  await client.session.prompt(
+    { sessionID: input.sessionID, id: input.promptID, text: input.text, delivery: "queue", resume: false, metadata: { [AUTOMATION_RUN_METADATA_KEY]: input.runId } },
+    { signal },
+  )
+}
+
+/**
+ * 唤起已暂存的同一条输入(queue → steer)。引擎只改仍在等待的那一行;该行已撤回、已送达或不存在时回冲突,
+ * 不会重建 —— 返回 `not-pending`,结局交给精确读取。
+ */
+export async function activateStagedInput(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<"activated" | "not-pending"> {
+  try {
+    await client.session.inbox.update({ sessionID: ref.sessionID, inboxID: ref.promptID, delivery: "steer" }, { signal })
+    return "activated"
+  } catch (error) {
+    if (tagOf(error) === "ConflictError") return "not-pending"
+    throw error
+  }
+}
+
+/** 撤回原输入。204 既可能是撤回成功,也可能是它已送达或本就不在 —— 不凭状态码放槽,结局靠 {@link probeStagedInput}。 */
+export async function cancelStagedInput(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<void> {
+  try {
+    await client.session.inbox.cancel({ sessionID: ref.sessionID, inboxID: ref.promptID }, { signal })
+  } catch (error) {
+    if (tagOf(error) !== "SessionNotFoundError") throw error
+  }
+}
+
+/** 原输入此刻在哪:已送达成消息 / 仍在等待(带档位) / 都不在(会话已删也算不在)。读不到(断连等)直接抛。 */
+export type StagedInputState = { kind: "delivered" } | { kind: "pending"; delivery: "queue" | "steer" } | { kind: "absent" }
+
+export async function probeStagedInput(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<StagedInputState> {
+  const delivered = async () => {
+    try {
+      await client.session.message.get({ sessionID: ref.sessionID, messageID: ref.promptID }, { signal })
+      return true
+    } catch (error) {
+      const tag = tagOf(error)
+      if (tag === "MessageNotFoundError" || tag === "SessionNotFoundError") return false
+      throw error
+    }
+  }
+  if (await delivered()) return { kind: "delivered" }
+  let inbox: Awaited<ReturnType<EngineClient["session"]["inbox"]["list"]>>
+  try {
+    inbox = await client.session.inbox.list({ sessionID: ref.sessionID }, { signal })
+  } catch (error) {
+    if (tagOf(error) === "SessionNotFoundError") return { kind: "absent" }
+    throw error
+  }
+  const item = inbox.find((entry) => entry.id === ref.promptID)
+  if (item) return { kind: "pending", delivery: item.delivery }
+  // 读消息与读收件箱之间可能刚好送达:再读一次消息,避免把已送达误判成不在。
+  return (await delivered()) ? { kind: "delivered" } : { kind: "absent" }
+}
+
+/** 等这次运行的回合跑到空闲(含后台作业与云任务回流后的续轮)。`onStage` 报告此刻在等哪一段。 */
+export async function waitAutomationTurn(
+  client: EngineClient,
+  sessionID: string,
+  signal: AbortSignal | undefined,
+  waitCloudRuns: (sessionID: string, signal?: AbortSignal) => Promise<boolean>,
+  onStage: (stage: "wait" | "background") => void = () => {},
+): Promise<void> {
+  while (true) {
+    onStage("wait")
+    await client.experimental.session.wait({ sessionID }, { signal })
+    onStage("background")
+    const cloudPending = await waitCloudRuns(sessionID, signal)
+    const jobs = await client.experimental.job.list({ sessionID, status: "running", descendants: true }, { signal })
+    if (!jobs.length && !cloudPending) break
+    await scheduler.wait(100, { signal })
+  }
+  onStage("wait")
+  // 云任务回流可能刚刚提交了下一轮;再等受理后的轮次完成。
+  await client.experimental.session.wait({ sessionID }, { signal })
+}
+
+/** 原输入之后的回合结局:`settled: false` = 原输入之后还没有空闲结算(还没跑完,或引擎在半途退出)。 */
+export type AutomationTurnResult =
+  | { settled: true; outcome: string; reply: string; reason?: string; errorType?: string }
+  | { settled: false }
+
+/** 精确读原输入之后的结局:从新到旧找到原输入之前先遇到的空闲消息才算这次运行的结算。读不到直接抛。 */
+export async function readAutomationTurnResult(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<AutomationTurnResult> {
+  const page = await client.message.list({ sessionID: ref.sessionID, order: "desc", limit: 50 }, { signal })
+  const messages = (page as { data: Array<Listed & { id?: string }> }).data
+  const original = messages.findIndex((message) => message.id === ref.promptID)
+  const idleAt = messages.findIndex((message) => message.type === "idle")
+  if (idleAt < 0 || (original >= 0 && original < idleAt)) return { settled: false }
+  const idle = messages[idleAt]!
+  const reason = idle.error?.message ? (parseFailureCode(idle.error.message)?.text ?? idle.error.message) : undefined
+  return {
+    settled: true,
+    outcome: idle.outcome ?? "unknown",
+    reply: replyText(messages.find((message) => message.type === "assistant")),
+    ...(reason ? { reason } : {}),
+    ...(idle.error?.type ? { errorType: idle.error.type } : {}),
+  }
+}
+
+function replyText(message: Listed | undefined): string {
+  return (message?.content ?? [])
+    .filter((item) => item.type === "text" && typeof item.text === "string")
+    .map((item) => item.text)
+    .join("\n\n")
+    .trim()
+}
+
 /** 发一条用户输入、等这一轮跑完,返回最后一条助手消息的文字;这一轮没有成功结束就抛(原因来自引擎)。 */
 export async function promptAndWait(client: EngineClient, input: { sessionID: string; text: string; id?: string }, signal: AbortSignal | undefined, waitCloudRuns: (sessionID: string, signal?: AbortSignal) => Promise<boolean>): Promise<string> {
   await client.session.prompt({ sessionID: input.sessionID, text: input.text, ...(input.id === undefined ? {} : { id: input.id }) }, { signal })

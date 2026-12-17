@@ -8,7 +8,8 @@ import { writeLayerFile } from "./layer-file"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { randomUUID } from "node:crypto"
-import type { AutomationGlobalState, AutomationStoreErrorCode, AutomationTask } from "../shared/automation-types"
+import type { AutomationGlobalState, AutomationRunRecord, AutomationStoreErrorCode, AutomationTask } from "../shared/automation-types"
+import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import { isValidCron } from "../shared/automation-schedule"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { getLogger } from "./logging"
@@ -107,6 +108,27 @@ export function saveAutomation(task: AutomationTask): { ok: true } | ({ ok: fals
   } catch (error) {
     return { ok: false, ...refuse("automation-storage-failed", error instanceof Error ? error.message : String(error)) }
   }
+}
+
+/**
+ * 按 runId 原位合并一次运行记录(DESIGN-desktop-execution-feedback §4.1):同一次运行只有一条记录,开始、转待确认、
+ * 结算与补核都更新这一条;已知终态不被待确认盖回去。读、改、写之间不等任何东西(与改动队列的约定相同,见 automation-ipc)。
+ * 没有 runId 的记录(旧形状)照旧插在最前。返回合并前那一条与落盘的那一条;任务已删除返回 null。
+ */
+export function recordAutomationRun(taskId: string, record: AutomationRunRecord): { previous?: AutomationRunRecord; stored: AutomationRunRecord } | null {
+  const task = getAutomation(taskId)
+  if (!task) return null
+  const history = [...(task.history ?? [])]
+  const index = record.runId ? history.findIndex((entry) => entry.runId === record.runId) : -1
+  const previous = index >= 0 ? history[index] : undefined
+  if (previous && previous.status !== "unconfirmed" && record.status === "unconfirmed") return { previous, stored: previous }
+  if (index >= 0) history[index] = record
+  else history.unshift(record)
+  task.history = history.slice(0, AUTOMATION_DEFAULTS.historyKeep)
+  task.lastRun = task.history[0]
+  const saved = saveAutomation(task)
+  if (!saved.ok) getLogger().warn("automation: history write failed", saved.reason)
+  return { ...(previous ? { previous } : {}), stored: record }
 }
 
 export function deleteAutomation(id: string): { ok: true } | { ok: false; reason: string } {

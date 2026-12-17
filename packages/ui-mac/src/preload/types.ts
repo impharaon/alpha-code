@@ -67,6 +67,8 @@ import type {
   AutomationTask,
   AutomationSchedule,
   AutomationEdit,
+  AutomationRecheckResult,
+  LocalAutomationRunProgress,
 } from "../shared/automation-types"
 import type {
   CodePuppyModelCatalog,
@@ -1459,7 +1461,7 @@ export type ElectronAPI = {
   automations: {
     connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
-      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null })[]
+      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null; activeRun?: { runId: string; progress: LocalAutomationRunProgress } | null })[]
       state: AutomationGlobalState
       loginItem: boolean
     }>
@@ -1481,8 +1483,10 @@ export type ElectronAPI = {
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>
-    /** 「停止本次」:停这条任务此刻在本机的那一次运行;没在跑时带 `code`。 */
-    stop: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
+    /** 「停止本次」:停这条任务此刻在本机、runId 对得上的那一次运行;没在跑(或已是另一次)时带 `code`。 */
+    stop: (id: string, runId: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
+    /** 「重新查看」:按原 runId 只读补核这次运行,返回补核后的记录(不发新的提交)。 */
+    recheck: (id: string, runId: string) => Promise<AutomationRecheckResult>
     /** A2:LLM 辅助解析(规则失败时用户显式触发;临时会话一次抽取即删)。 */
     nlLlm: (
       text: string,

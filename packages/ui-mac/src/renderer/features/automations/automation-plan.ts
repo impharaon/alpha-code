@@ -161,20 +161,34 @@ export function runStatus(record: Pick<AutomationRunRecord, "status">): { status
     case "skipped-overlap":
     case "skipped-cap":
       return { status: "warning", label: "已跳过" }
+    case "unconfirmed":
+      return { status: "pending", label: "待确认" }
     default:
       return { status: "error", label: "失败" }
   }
 }
 
-/** 关键数字:最近几次里成功几次、跑完的那些平均用多久。跳过的不算一次运行。 */
-export function runStats(history: readonly AutomationRunRecord[] | undefined): { runs: number; ok: number; averageMs: number | null; durations: number[] } {
-  const runs = (history ?? []).filter((record) => record.status !== "skipped-overlap" && record.status !== "skipped-cap")
-  const durations = runs.filter((record) => record.status === "ok" && typeof record.durationMs === "number").map((record) => record.durationMs!)
+/**
+ * 运行计数(BR-04):正在运行、待确认与已结束各自分开;跳过单独计、不进成功分母;停止算一次已结束的非成功运行;
+ * 成功平均用时只取有耗时的成功记录。`runningRunId` 是此刻在跑的那一次(它的记录在结算前不计入已结束)。
+ */
+export function runStats(
+  history: readonly AutomationRunRecord[] | undefined,
+  runningRunId?: string,
+): { runs: number; ok: number; averageMs: number | null; durations: number[]; running: number; unconfirmed: number; skipped: number } {
+  const records = (history ?? []).filter((record) => !runningRunId || record.runId !== runningRunId)
+  const skipped = records.filter((record) => record.status === "skipped-overlap" || record.status === "skipped-cap").length
+  const unconfirmed = records.filter((record) => record.status === "unconfirmed").length
+  const ended = records.filter((record) => record.status === "ok" || record.status === "failed" || record.status === "timeout" || record.status === "stopped")
+  const durations = ended.filter((record) => record.status === "ok" && typeof record.durationMs === "number").map((record) => record.durationMs!)
   return {
-    runs: runs.length,
-    ok: runs.filter((record) => record.status === "ok").length,
+    runs: ended.length,
+    ok: ended.filter((record) => record.status === "ok").length,
     averageMs: durations.length ? durations.reduce((sum, value) => sum + value, 0) / durations.length : null,
     durations,
+    running: runningRunId ? 1 : 0,
+    unconfirmed,
+    skipped,
   }
 }
 

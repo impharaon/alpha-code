@@ -394,11 +394,6 @@ export function queuedUserMessage(item: SessionInboxInfo): SessionMessageInfo | 
   if (item.type !== "user") return undefined
   return { ...item.payload, id: item.id, type: "user", time: item.time }
 }
-export function toQueued(sessionID: string, context: readonly SessionMessageInfo[], queued: readonly SessionMessageInfo[]) {
-  if (queued.length === 0) return []
-  const ids = new Set(queued.map((message) => message.id))
-  return toMessages(sessionID, [...context, ...queued]).filter((item) => ids.has(item.info.id))
-}
 
 // ── 回合改动(REQ-142)────────────────────────────────────────────────────────────────────────────
 export function withTurnDiffs(messages: MessageWithParts[], diffs: ReadonlyMap<string, readonly unknown[]>) {

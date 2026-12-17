@@ -174,6 +174,17 @@ export const RENDERER_STARTUP_MARK_NAMES = [
   "renderer.generation.interruption",
   // #2000:点开一段对话 → 画出它的第一帧(session-switch-timing.ts)。
   "renderer.session_switch.painted",
+  // DESIGN-desktop-execution-feedback §4.6(SEND 与性能区间):按下发送(气泡同一拍上屏)→ 受理结局 → 首发交接 →
+  // 引擎受理入队 → 送达 → 模型步骤 → 回合第一段输出(文字 / 推理 / 工具先行)→ 回合结算。只带原操作的 id(提交的
+  // messageID 贯穿各点)、引擎事件时间 eventAt(渲染时点另由 rendererNow 带)、枚举结局与目录有无,不带正文与路径。
+  "renderer.send.submitted",
+  "renderer.send.settled",
+  "renderer.send.handoff",
+  "renderer.turn.accepted",
+  "renderer.turn.delivered",
+  "renderer.turn.step",
+  "renderer.turn.first_output",
+  "renderer.turn.settled",
 ] as const
 export type RendererStartupMarkName = (typeof RENDERER_STARTUP_MARK_NAMES)[number]
 export type StartupTimelineValue = string | number | boolean | null

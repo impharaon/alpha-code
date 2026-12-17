@@ -18,6 +18,7 @@ import { createPendingRequests, type PendingRequestRef } from "../../stores/pend
 import { shellMode } from "../../shell/mode"
 import { cancelForm, replyForm } from "../../services/engine-approvals"
 import { sessionDraftStash } from "../../stores/session-drafts"
+import { withdrawSend, yieldSendsToQueue } from "../pending-sends"
 import { replyElicitation as sendElicitationReply } from "../../services/engine-mcp-signin"
 import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
@@ -198,7 +199,8 @@ export function SessionComposerDock(props: {
         setQueuedErrors(new Map())
         setInbox(undefined)
         if (!sessionID) return
-        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
+        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued, onWithdrawn: (id) => withdrawSend(sessionID, id) })
+        onCleanup(() => yieldSendsToQueue(sessionID, []))
         onCleanup(queue.onPending(setQueuedPending))
         let reading = false
         let again = false
@@ -222,6 +224,7 @@ export function SessionComposerDock(props: {
         onCleanup(
           sync.on((_directory, event) => {
             const inboxEvent = inboxEventOf(event)
+            if (inboxEvent?.type === "session.inbox.cancelled" && inboxEvent.data.sessionID === sessionID) withdrawSend(sessionID, inboxEvent.data.inboxID)
             if (inboxEvent) return queue.apply(inboxEvent)
             if (event.type !== "session.status" && event.type !== "message.updated" && event.type !== "message.removed") return
             const properties = event.properties as { sessionID?: string; info?: { sessionID?: string } }
@@ -231,6 +234,11 @@ export function SessionComposerDock(props: {
       },
     ),
   )
+  // DESIGN-desktop-execution-feedback §4.3:排队栏显示着的那几条,时间线上同 id 的乐观气泡让位(同一条只在一处出现)。
+  createEffect(() => {
+    const sessionID = identity()?.sessionID
+    if (sessionID) yieldSendsToQueue(sessionID, queued().map((item) => item.id))
+  })
   /** 输入框登记的草稿口与聚焦口(#1994 design §4.6「退回编辑」):取消成功之后才读草稿,合并后写回并聚焦。 */
   let composerDraft: { read: () => string; write: (text: string) => void } | undefined
   let composerFocus: (() => void) | undefined

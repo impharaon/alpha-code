@@ -15,7 +15,8 @@ import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories,
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, MESSAGE_PAGE, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
-import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toQueued, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
+import { markStartupTimeline } from "../startup-timeline"
+import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
 
 export type EngineEmit = (directory: string, event: EngineEvent) => void
 
@@ -94,6 +95,22 @@ export function createProjector(
   const statuses = new Map<string, "idle" | "busy" | "retry">()
   /** `#1946`:会话 → 正在跑的工具调用;还有一个在跑,阶段就停在 running-tool。 */
   const tools = new Map<string, Set<string>>()
+  /** 回合已结束(含用户停止)的会话:原轮迟到的流 / 工具帧不把它重新标成生成中,下一轮开始才清(DESIGN-desktop-execution-feedback §4.3)。 */
+  const settled = new Set<string>()
+  /** 本轮已经出过第一段输出的会话(§4.6 性能区间:第一输出只记一次;每送达一条输入重新计)。 */
+  const outputted = new Set<string>()
+  /** 会话 → 最近送达的那条输入的 id(= 提交时的 messageID):回合记点按它归到哪一次提交(§4.6)。 */
+  const inputs = new Map<string, string>()
+  /** §4.6 回合记点:关联值(会话、提交的 messageID)+ 引擎事件时间 eventAt;渲染时点由时间线桥自带。无正文、无路径。 */
+  const markTurn = (
+    name: "renderer.turn.accepted" | "renderer.turn.delivered" | "renderer.turn.step" | "renderer.turn.first_output" | "renderer.turn.settled",
+    sessionID: string,
+    created: number | undefined,
+    extra: Record<string, unknown>,
+  ) => {
+    const fields = Object.entries(extra).filter((entry): entry is [string, string] => typeof entry[1] === "string")
+    markStartupTimeline(name, { sessionID, ...Object.fromEntries(fields), ...(created === undefined ? {} : { eventAt: created }) })
+  }
 
   const withProgress = (source: readonly SessionMessageInfo[]) =>
     progress.size === 0
@@ -156,10 +173,10 @@ export function createProjector(
         fileChanges(directory, sessionID, anchor.from, diff)
       }
     }
-    const pending = toQueued(sessionID, page.context, [...(queued.get(sessionID)?.values() ?? [])])
+    // DESIGN-desktop-execution-feedback §4.3:时间线只投影已送达的消息;排着的输入由停靠区自己读收件箱呈现,不在两处各显示一次。
     const replaced = delivered.get(sessionID)
     delivered.delete(sessionID)
-    for (const { info, parts } of [...withTurnDiffs(listed, turnDiffs), ...pending]) {
+    for (const { info, parts } of withTurnDiffs(listed, turnDiffs)) {
       const replacing = !!replaced?.has(info.id)
       if (replacing) emit(directory, { type: "message.removed", properties: { sessionID, messageID: info.id } })
       if (remember(`message:${info.id}`, info) || replacing) emit(directory, { type: "message.updated", properties: { info } })
@@ -263,18 +280,52 @@ export function createProjector(
     statuses.set(sessionID, "busy")
     emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy", phase: next } } })
   }
-  async function phase(directory: string, sessionID: string, type: string, data: { id?: unknown; item?: { type?: unknown } }, since: number) {
+  async function phase(
+    directory: string,
+    sessionID: string,
+    type: string,
+    data: { id?: unknown; inboxID?: unknown; assistantMessageID?: unknown; item?: { type?: unknown; delivery?: unknown } },
+    created: number | undefined,
+  ) {
+    const since = created ?? Date.now()
     // 回合结束与重试都由既有合成状态表达;重试之后的下一个事件重新进入阶段。
     if (TURN_END_EVENTS.has(type) || type === "session.retry.scheduled") {
       phases.delete(sessionID)
       tools.delete(sessionID)
       statuses.set(sessionID, type === "session.retry.scheduled" ? "retry" : "idle")
+      if (type !== "session.retry.scheduled") {
+        settled.add(sessionID)
+        outputted.delete(sessionID)
+        markTurn("renderer.turn.settled", sessionID, created, { messageID: inputs.get(sessionID), end: type.slice("session.execution.".length) })
+        inputs.delete(sessionID)
+      }
       return
+    }
+    if (type === "session.execution.started") {
+      settled.delete(sessionID)
+      outputted.delete(sessionID)
+    }
+    // 送达的这条输入开始算它自己的等待:之后的模型步骤、第一输出、结算都归它。
+    if (type === "session.inbox.delivered" && typeof data.inboxID === "string") {
+      inputs.set(sessionID, data.inboxID)
+      outputted.delete(sessionID)
+      markTurn("renderer.turn.delivered", sessionID, created, { messageID: data.inboxID })
     }
     // 只有用户的发送准入空闲会话:合成条目(不续跑的切计划、空闲时子任务完成)不一定开回合;忙碌会话的排队条目由停靠区呈现。
     if (type === "session.inbox.enqueued") {
-      if (data.item?.type !== "user" || phases.has(sessionID) || !(await confirmedIdle(sessionID))) return
+      if (data.item?.type !== "user") return
+      markTurn("renderer.turn.accepted", sessionID, created, { messageID: data.inboxID, delivery: data.item.delivery })
+      if (phases.has(sessionID) || !(await confirmedIdle(sessionID))) return
+      settled.delete(sessionID)
       return enter(directory, sessionID, { kind: "admitted", since })
+    }
+    if (settled.has(sessionID)) return
+    if (type === "session.step.started") markTurn("renderer.turn.step", sessionID, created, { messageID: inputs.get(sessionID), assistantMessageID: data.assistantMessageID })
+    // 第一输出 = 本轮第一段文字 / 推理流,或先于它们开始的工具调用(工具先行的回合)。
+    const output = STREAM_EVENTS.has(type) ? (type.startsWith("session.text.") ? "text" : "reasoning") : TOOL_START_EVENTS.has(type) ? "tool" : undefined
+    if (output && !outputted.has(sessionID)) {
+      outputted.add(sessionID)
+      markTurn("renderer.turn.first_output", sessionID, created, { messageID: inputs.get(sessionID), kind: output })
     }
     const previous = phases.get(sessionID)
     const next = nextPhase(sessionID, type, data, previous, since)
@@ -327,7 +378,7 @@ export function createProjector(
     }
     if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
     if (!sessionID) return
-    await phase(directory, sessionID, type, data, frame.created ?? Date.now())
+    await phase(directory, sessionID, type, data, frame.created)
     if (INBOX_EVENTS.has(type)) emit(directory, { type, properties: type === "session.inbox.enqueued" ? { ...data, created: frame.created } : data } as EngineEvent)
 
     if (type === "session.created") return sessionInfo(directory, sessionID, "session.created")
@@ -369,11 +420,9 @@ export function createProjector(
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
       delivered.set(sessionID, (delivered.get(sessionID) ?? new Set()).add(data.inboxID))
     }
-    // 排着的输入被撤回(删掉、改回输入框):它投影出的那条用户消息一起撤掉,不留在时间线上。
+    // 排着的输入被撤回(删掉、改回输入框):停靠区随撤回事件移行;时间线本来就没有它。
     if (type === "session.inbox.cancelled" && queued.get(sessionID)?.delete(data.inboxID)) {
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
-      emitted.delete(`message:${data.inboxID}`)
-      emit(directory, { type: "message.removed", properties: { sessionID, messageID: data.inboxID } })
       // `#1946`:准入后、开跑前撤回了最后一条排着的发送 ⇒ 不会有回合,回到空闲(不是回合结束,不发 session.idle)。
       if (phases.get(sessionID)?.kind === "admitted" && !queued.has(sessionID)) {
         phases.delete(sessionID)
@@ -387,8 +436,13 @@ export function createProjector(
       staged.delete(sessionID)
       if (pending && pending.boundary === data.to) for (const messageID of pending.ids) emit(directory, { type: "message.removed", properties: { sessionID, messageID } })
     }
-    const context = SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type) ? await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type)) : undefined
-    if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
+    // DESIGN-desktop-execution-feedback §4.3:回合结束(含真实中断)独立结算忙闲与停止控件 —— 随这一帧的消息页 / 会话详情读取
+    // 失败只影响各自的详情(由下一帧快照与重新同步恢复),不把会话卡在「正在停止」或生成中。
+    const turnEnd = TURN_END_EVENTS.has(type)
+    const settleRead = <T,>(read: Promise<T>) =>
+      turnEnd ? read.catch((error) => void (signal?.aborted || console.error("[engine] turn-end read failed", type, sessionID, error))) : read
+    const context = SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type) ? await settleRead(snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))) : undefined
+    if (SESSION_INFO_EVENTS.has(type)) await settleRead(sessionInfo(directory, sessionID, "session.updated"))
 
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })

@@ -85,7 +85,13 @@ export function applyInboxEvent(items: readonly QueuedItem[], sessionID: string,
   }
 }
 
-export function createInboxQueue(input: { api: InboxApi; sessionID: string; onChange: (items: readonly QueuedItem[]) => void }) {
+export function createInboxQueue(input: {
+  api: InboxApi
+  sessionID: string
+  onChange: (items: readonly QueuedItem[]) => void
+  /** 引擎确认撤回了这一条(取消回 204):它在别处的临时显示(时间线的乐观气泡)随之撤下。 */
+  onWithdrawn?: (id: string) => void
+}) {
   let items: readonly QueuedItem[] = []
   /** list 在途时到达的事件先记下,list 落下后按到达顺序重放,避免旧快照盖掉新事件。 */
   let buffered: InboxEvent[] | undefined
@@ -173,7 +179,16 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
           return failed(error)
         })
       }),
-    remove: (id: string) => track(id, () => input.api.cancel(input.sessionID, id).catch(failed)),
+    /**
+     * 移除:引擎确认撤回(回 204)即移行 —— 这一条已不在排队(撤回了,或早已送达),不等下一次读收件箱或撤回事件
+     * (DESIGN-desktop-execution-feedback §4.3,3D-2「移除后立刻更新」)。失败不乐观删行,刷新后交回原错误。
+     */
+    remove: (id: string) =>
+      track(id, async () => {
+        await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
+        set(items.filter((entry) => entry.id !== id))
+      }),
     /**
      * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面;取消失败时不交回,免得同一句发两次。
      * 引擎对已经送达的那一条取消也回 204:取消之后再确认它没送达(收到过 delivered 事件,或会话里已有这条消息,就不交回)。
@@ -184,6 +199,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
         const item = items.find((entry) => entry.id === id)
         if (!item) return undefined
         await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
         set(items.filter((entry) => entry.id !== id))
         const sent = delivered.has(id) || (await input.api.delivered(input.sessionID, id).catch(() => false))
         if (sent || delivered.has(id)) return undefined
@@ -192,7 +208,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
       }),
     /** 逐条取消;部分失败时失败的留着,刷新后报第一条原因。 */
     async clear() {
-      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id)))
+      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id).then(() => input.onWithdrawn?.(item.id))))
       const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
       if (rejected) await failed(rejected.reason)
     },

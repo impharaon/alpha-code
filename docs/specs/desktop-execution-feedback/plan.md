@@ -143,7 +143,7 @@ last_reviewed: 2026-12-16
 ## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
 
 - 依据：SPEC v1 AC-05、AC-06（BR-05、BR-06）；设计 §4.3、§4.6 第 4、5 行；样张 `#conversation`。依赖 R1（`engine-events.ts` 通知区）与 R2（`index.tsx` 预览区）已合入。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：IMPLEMENT — 3ce6358cb9 • orchestrator Codex GPT-6 • 通过。
 
 ### 改动
 | 文件 | 改什么 |
@@ -177,7 +177,19 @@ last_reviewed: 2026-12-16
 | §4.6 SEND/性能 | 一次性：按 X 段记录脱敏日志片段（命令 + 输出） | one-time | 不适用（取证，不是行为） |
 
 ### 偏离记录
-暂无
+- `ui/renderer/sidebar/use-projects.ts`（同一调用链）：`startChat` 透传预铸会话 id，建会话回执丢失时按 id 精确读回；原表未列。
+- `packages/ui-mac/test-component/fake-engine.fixture.ts`：共享假引擎补 2.x 按 id 读消息的接口，精确对账在各真组件用例里可用。
+- `ui/renderer/services/engine-shapes.ts`：时间线不再投影排队项后删去无人调用的 `toQueued`。
+- `ui/renderer/i18n/{zh,en}.ts`：新增「正在停止」文案；`ui/preload/types.ts`：登记五个 SEND／回合记点名（编排器已批的计划观察）；r2 再加 `renderer.turn.accepted`、`delivered`、`step` 三个，共八个。
+- 未改：`stores/tabs.tsx`、`shell/root.tsx`、`user-stopped-turns.ts`、`ui/main/startup-timeline.ts`（r2 的记点用例只导入它的校验器原样重放）。交接顺序在 `index.tsx` 以同批次换路由与页签，目录先记给新会话由首页／草稿页两处负责。
+- `index.tsx` 的批次顺序没有可挂 `ChatMain` 的现成用例；由「交接那一刻目录已知」的四格用例（撤掉即红）覆盖其直接后果。
+- 3D-2「移除后立刻重读」单跑通过，但在负载下的 affected 运行里等读回超时复现；`inbox-queue.ts` 的移除改为引擎确认撤回（204）即移行，旧单测「只靠撤回事件移行」随之改写，失败仍不乐观删行。
+- r2（Codex R1 审查 5 Major + 1 Minor，`ba46d1b651`..HEAD）：
+  - #1、#2（`ba46d1b651`）：新增 `codepuppy-ui/first-send-launch.ts`（同一调用链），首发的提交关联、按下时内容与当前状态按 draftId 归草稿所有者，输入框重挂原文与附件取回；回执丢失先按原会话、原 messageID 只读核实，读不到显示待核实而不报发送失败；`i18n/{zh,en}.ts` 加核实文案。`new-session-workspace` AC-05 用例重写。
+  - #3、#4（`56fca01ab0`）：改了原「未改」里的 `pending-sends.ts` 与 `session-composer-dock.tsx`——停靠区显示着的排队项让时间线同 id 乐观气泡让位，撤回时一并撤下；`engine-events.ts` 回合结束随帧读取失败只记日志，照样结算空闲与停止。
+  - #5（`0fc575f450`）：`engine-events.ts` 受理、送达、模型步骤、第一输出、结算都带提交的 messageID 与引擎事件时间 `eventAt`（渲染时点仍是 `rendererNow`），工具先行也记第一输出。证明放在 `tc/session-mounted-slots.cases.ts`（真 composer 发送 + 假引擎 + preload 桥，记点原样过 main 的 IPC 校验），不在 `engine-sync.test.ts`：那里没有 preload 桥，按下记点也不在投影层。场景的入队帧补上引擎恒带的 `created`。本条是行为证据，不替代 X 段对真机的一次性取证。
+  - #6（`67be5be027`）：`sidebar/use-projects.ts` 的复制对话先读收件箱再读消息页、按 id 去重；`engine-client.ts` 的共享消息读保持只给已送达的。
+  - 宿主表计数：`new-session-workspace` 81、`session-mounted-slots` 24、`use-projects` 21。
 
 ## T 读看位置、文件位置、历史安装与搜索焦点（AC-07、AC-08、AC-10、AC-14、AC-13 回合入口）
 

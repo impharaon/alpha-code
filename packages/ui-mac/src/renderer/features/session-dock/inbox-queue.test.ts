@@ -140,15 +140,20 @@ describe("createInboxQueue", () => {
     expect(await queue.takeBack("q1", () => "")).toBe("原文")
   })
 
-  test("移除 = 取消、清空 = 逐条取消;移除只靠撤回事件移行", async () => {
-    const { calls, queue } = await loaded([
+  // DESIGN-desktop-execution-feedback §4.3(3D-2):引擎确认撤回即移行,不等下一次读收件箱或撤回事件。
+  test("移除 = 取消、清空 = 逐条取消;引擎确认撤回即移行,不再读一次收件箱", async () => {
+    const { api, calls, queue } = await loaded([
       { id: "q1", text: "一" },
       { id: "q2", text: "二" },
     ])
+    let lists = 0
+    const list = api.list
+    api.list = (sessionID) => (lists++, list(sessionID))
     await queue.remove("q2")
-    expect(queue.items().map((item) => item.id)).toEqual(["q1", "q2"])
+    expect(queue.items().map((item) => item.id)).toEqual(["q1"])
+    expect(lists).toBe(0)
     await queue.clear()
-    expect(calls).toEqual(["cancel:q2", "cancel:q1", "cancel:q2"])
+    expect(calls).toEqual(["cancel:q2", "cancel:q1"])
   })
 
   test("移除失败:不乐观删行,刷新列表并报错", async () => {

@@ -6,7 +6,7 @@
 // 启动引导、深链、恢复入口与各监视器挂在窗口上,与路由无关地常驻。
 import * as Sentry from "@sentry/solid"
 import { useNavigate, useLocation } from "@solidjs/router"
-import { createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
+import { batch, createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
 import { render } from "solid-js/web"
 import pkg from "../../package.json"
 import { hrefFor, type DeepLinkBatch, type DeepLinkDelivery, type Route } from "../shared/route-manifest"
@@ -541,8 +541,12 @@ function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsAp
               promoteDraft={(session) => {
                 const key = props.serverKey()
                 if (!key) return
-                tabs.promoteDraft(draftId, { server: key, sessionId: session.sessionId })
-                navigate(hrefFor.session(key, session.sessionId), { replace: true })
+                // DESIGN-desktop-execution-feedback §4.3:路由与页签同一拍换 —— 先换页签再导航会有一拍「草稿页签已无、路由还在草稿」,
+                // 工作区目录跟着置空,对话叶与终端整棵重挂。
+                batch(() => {
+                  navigate(hrefFor.session(key, session.sessionId), { replace: true })
+                  tabs.promoteDraft(draftId, { server: key, sessionId: session.sessionId })
+                })
               }}
             />
           </SurfaceBoundary>

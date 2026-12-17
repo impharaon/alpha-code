@@ -1,3 +1,10 @@
+---
+id: VERIFY-2026-08-11-detect-failure-required-checks
+title: detect 失败时四道必需检查呈现成什么(#895 取证)
+kind: verification
+status: final
+summary: 2026-08-11 在 PR #908 上取证：detect 失败时依赖它的四个必需 job 被跳过，分支保护把 skipped 当作已满足；本地门对等测试引用本记录。
+---
 # `detect` 失败时四道必需检查到底呈现成什么(`#895` 取证)
 
 日期:2026-08-11 · 取证载体:PR [#908](https://github.com/jinjunnn/alpha-code/pull/908) ·
@@ -98,7 +105,7 @@ typecheck (alpha packages)    detect: result=[failure] outputs.code=[]
 
 - [`scripts/assert-detect-classified.sh`](../../scripts/assert-detect-classified.sh) —— 判据本体。
   四个必需 job 各自的第一步跑它;`result != success` 或 `code ∉ {true,false}` 即非零退出。
-- [`.github/workflows/alpha-ci.yml`](../../.github/workflows/alpha-ci.yml) —— 四个必需 job 加
+- [`.github/workflows/alpha-ci.yml`](https://github.com/impharaon/alpha-code/blob/5ed96febd3a3b6348bac1bea460317989998667b/.github/workflows/alpha-ci.yml) —— 四个必需 job 加
   job 级 `if: ${{ !cancelled() }}` + 上面那一步。`typecheck` / `test` 的 checkout 随之改成
   无条件(判据步要先有仓库才跑得起来,约 5 秒,与 `upstream-guard` 的 checkout 同理);
   真正花时间的 install / typecheck / 测试仍然挂在 `code == 'true'` 上,**docs-only 快路径不变**。

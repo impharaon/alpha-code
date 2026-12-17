@@ -20,7 +20,7 @@ last_reviewed: 2026-11-26
 - 意图：impharaon/alpha-work `docs/intents/INT-office.md` I-09（owner 2026-11-25 至 11-26，U-01 至 U-12）。
 - owner 原话：「当前的插件查处质量太差了」（U-01）；授权按「本机模板 + 生成后看图自查」形成规格（U-02）；「Excel 的能力并入自研连接器，同意； 依赖 LibreOffice 等大件，就是大件可以。」（U-06）；「如果能用 claude 尽可能用claude 的」（U-07）；「首次使用时下载，对 Word PPT PDF 同样适用，我的建议都使用claude 的」（U-08）；「LibreOffice 来渲染」（U-09）；「HTML 和设计类也用 Claude 的，可以」（U-10）；LibreOffice 首次使用时按需下载（U-11）；批准本规格，OfficeCLI「不带」，小额实测「授权」（U-12）。
 - 讨论与试验：同仓 `docs/intents/discussions/INT-office.md` 的 P-01、P-03、P-04、P-05，以及 Word、PPT、Excel 三次试验和渲染对比的数据。
-- 相关规格：impharaon/alpha-work SPEC-first-party-excel（Excel 条目只有自研那一个，不变）、SPEC-cloud-image-understanding（不能看图的模型借助云端识图）；本仓 SPEC-office-layout-preview（给用户看的预览，不变）、SPEC-word-layout-and-typography。
+- 相关规格：impharaon/alpha-work:SPEC-first-party-excel（Excel 条目只有自研那一个，不变）、impharaon/alpha-work:SPEC-cloud-image-understanding（不能看图的模型借助云端识图）；本仓 SPEC-office-layout-preview（给用户看的预览，不变）、SPEC-word-layout-and-typography。
 
 ## 用户与范围
 
@@ -33,7 +33,7 @@ last_reviewed: 2026-11-26
   - 读取用户给的文档（已有的读取工具不变）。
 - 假设与依赖：
   - Anthropic 的文档技能与设计类技能是 Apache-2.0，可以随应用分发；技能里附带的标准文件（ISO、ECMA、微软的格式定义文件）没有许可证说明，核清之前不随应用分发。
-  - LibreOffice 从我们自己的入口下载，属于「应用钉住版本的第三方固定文件」（impharaon/alpha-work SPEC-domestic-cloud-connectivity BR-09，v4，同日批准）。
+  - LibreOffice 从我们自己的入口下载，属于「应用钉住版本的第三方固定文件」（impharaon/alpha-work:SPEC-domestic-cloud-connectivity BR-09，v4，同日批准）。
   - 技能要用的 Node 运行环境由本仓 SPEC-connector-launchers 提供（v1，同日批准）；Python 用应用已经带的那一份。
   - 平台的模型现在都不能看图（网关不接收图片），自查时的渲染图经现有的云端识图理解。
   - 技能是为 Claude 写的。平台默认模型（deepseek-v4-flash）照着做能到什么程度还没有试验；owner 2026-11-26 授权了一次上限 50 元的实测，见「待决」。
@@ -56,15 +56,15 @@ last_reviewed: 2026-11-26
 - **BR-04** Word、Excel、PPT 的自查以 LibreOffice 的渲染为准；PDF 直接转成图；网页与设计类成品用应用自带的浏览器内核渲染 —— I-09（U-09），P-05。
 - **BR-05** Excel 另外核对两件事：重算后没有公式错误；助手读得到算出来的值，而不只是公式原文 —— P-05（试验：技能本身没有看图这一步，现有工具只返回公式原文）。
 - **BR-06** 成品和渲染图里的中文正常：字体是指定的中文字体或同类字体，不缺字，不逐字混用不同字体 —— P-05；SPEC-word-layout-and-typography。
-- **BR-07** 技能需要的运行环境由应用备好，用户不用安装任何东西。LibreOffice 在第一次用到文档功能时自动在后台下载，来源是我们自己的入口，国内不开代理也能下完，可以续传；下载好之后不联网也能用 —— I-09（U-06、U-08）；INT-execution I-18。
+- **BR-07** 技能需要的运行环境由应用备好，用户不用安装任何东西。LibreOffice 在第一次用到文档功能时自动在后台下载，来源是我们自己的入口，国内不开代理也能下完，可以续传；下载好之后不联网也能用 —— I-09（U-06、U-08）；impharaon/alpha-work:INT-execution I-18。
 - **BR-08** LibreOffice 还没下载好时，Word、Excel、PPT 的成品先交付并写明版面还没有检查；LibreOffice 就绪后补做检查，并把结果告诉用户 —— I-09（U-12「不带」），P-05。
-- **BR-09** 自研 Excel 连接器补上技能做不到、或用工具更稳的能力：读出算好的值与分区域读取、查看工作簿结构、透视表与切片器、迷你图、查找替换与排序。Excel 条目仍然只有自研这一个 —— I-09（U-06、U-07）；SPEC-first-party-excel BR-01、BR-02。
+- **BR-09** 自研 Excel 连接器补上技能做不到、或用工具更稳的能力：读出算好的值与分区域读取、查看工作簿结构、透视表与切片器、迷你图、查找替换与排序。Excel 条目仍然只有自研这一个 —— I-09（U-06、U-07）；impharaon/alpha-work:SPEC-first-party-excel BR-01、BR-02。
 - **BR-10** 应用带一组中文模板，每种 Office 格式至少一个；用户没有说明样式时从模板出发，用户给了自己的模板或样例文件时沿用它的版式 —— I-09（U-02）。
 - **BR-11** 技能改成适合本应用：用应用备好的运行环境与路径，不假设电脑上预装了什么，不假设模型是 Claude，补上中文字体与中文排版的指导，Windows 上同样成立 —— P-03（U-08 转为共识）。
 - **BR-12** 网页成品离线能打开：不引用国外的字体与脚本地址 —— P-02。
-- **BR-13** 生成、渲染都在本机完成，文档内容不离开电脑；渲染工具自己不联网，也不自动更新。离开电脑的只有一种情况：模型不能看图时，渲染图经现有的云端识图理解 —— I-09（U-02）；SPEC-cloud-image-understanding。
+- **BR-13** 生成、渲染都在本机完成，文档内容不离开电脑；渲染工具自己不联网，也不自动更新。离开电脑的只有一种情况：模型不能看图时，渲染图经现有的云端识图理解 —— I-09（U-02）；impharaon/alpha-work:SPEC-cloud-image-understanding。
 - **BR-14** 随应用分发的技能与第三方组件带上各自的许可证与署名 —— P-03。
-- **BR-15** 以上能力在 Windows 上同样提供 —— impharaon/alpha-work INT-safety U-34「还需要考虑 windows 系统，现在没发 windows 包后续是需要发的」。
+- **BR-15** 以上能力在 Windows 上同样提供 —— impharaon/alpha-work:INT-safety U-34「还需要考虑 windows 系统，现在没发 windows 包后续是需要发的」。
 
 ## 用户会碰到的限制
 
@@ -72,7 +72,7 @@ last_reviewed: 2026-11-26
 | --- | --- | --- | --- | --- |
 | 做一份文档比现在慢：多了渲染、检查和可能的一轮修改 | 多等一会儿，卡片上看得到进行到哪一步 | owner 授权 | 版面问题在交付前被发现 | U-02 授权「生成后看图自查」 |
 | 第一次用文档功能时后台下载约 300 MB（装好后占约 800 MB 磁盘） | 无操作；这一次 Word、Excel、PPT 的版面检查要等它下完 | owner 提出 | 安装包不变大 | U-08「首次使用时下载」 |
-| 平台模型不能看图：自查的渲染图会上传到云端识图并按张计费 | 无操作；每份文档多一笔小额费用 | 已批准的现有规则；自查本身由 owner 授权 | 不能看图的模型也能查版面 | SPEC-cloud-image-understanding；U-02 |
+| 平台模型不能看图：自查的渲染图会上传到云端识图并按张计费 | 无操作；每份文档多一笔小额费用 | 已批准的现有规则；自查本身由 owner 授权 | 不能看图的模型也能查版面 | impharaon/alpha-work:SPEC-cloud-image-understanding；U-02 |
 | 只修一轮：一轮没修好的问题会告诉用户，不再自动重试 | 需要时让助手继续改 | owner 授权的做法 | 时间与费用有上限 | U-02 的原方案「至多修一轮」 |
 | 渲染图与 Word、Excel 本体里的样子可能有细小差别（字体替换、行距） | 重要文件自己用 Office 打开看一眼 | 技术水平所限 | — | 试验数据见讨论记录 |
 
@@ -106,4 +106,4 @@ last_reviewed: 2026-11-26
 
 | 版本 | 日期 | 自查（模型） | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 2026-11-26 | Claude Fable 5.2：BR 与 AC 一一对应；限制五条都有出处 | owner | 对「这四份是否批准」答「批准」；对「是否保留 OfficeCLI？我建议不带」答「不带」，BR-08、AC-10、AC-14 按此改写；对「是否授权一次小额实测？我建议授权，上限 50 元」答「授权」（impharaon/alpha-work INT-office U-12）。 | AC-01 至 AC-03 的数值待实测，见「待决」 |
+| 1 | 2026-11-26 | Claude Fable 5.2：BR 与 AC 一一对应；限制五条都有出处 | owner | 对「这四份是否批准」答「批准」；对「是否保留 OfficeCLI？我建议不带」答「不带」，BR-08、AC-10、AC-14 按此改写；对「是否授权一次小额实测？我建议授权，上限 50 元」答「授权」（impharaon/alpha-work:INT-office U-12）。 | AC-01 至 AC-03 的数值待实测，见「待决」 |

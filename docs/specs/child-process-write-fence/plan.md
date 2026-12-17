@@ -1,7 +1,7 @@
 ---
 id: PLAN-child-process-write-fence
 title: 用户亲手打开的项目当场可写实施计划
-summary: INT-safety 项目可写增量的文件、提交顺序、风险和 AC-05 至 AC-08 的正反验据。
+summary: 安全意图项目可写增量的文件、提交顺序、风险和 AC-05 至 AC-08 的正反验据。
 kind: plan
 status: active
 spec: SPEC-child-process-write-fence
@@ -12,7 +12,7 @@ last_reviewed: 2026-11-19
 
 # PLAN-child-process-write-fence｜用户亲手打开的项目当场可写实施计划
 
-## INT-safety：项目可写增量
+## impharaon/alpha-work:INT-safety：项目可写增量
 
 - 依据：[SPEC-child-process-write-fence v3 / AC-05 至 AC-08](spec.md)（`f60096e4d6`；原 PLAN 输入为 v2 / `8593c2701d`）；[冻结设计 §4、§5、§6、§10](design.md)（approved / reviewed_sha `8370b2fa23`，由 `9d3601c2aa` 合入）；2026-11-19 PLAN 派单及其 Decided point 5。读码基线为本集成分支 `4f61fde5de`；当前实现以本 worktree 已合入的冻结设计和 spec v3 为输入；v3 只按事实更正 AC-08 第二种到达路径，不新增深链消费者。
 - 核对：Phase: IMPLEMENT — plan 6a1e42753b · orchestrator / Claude Fable 5.2 · plan check passed (every AC has proof with a failing arm; the three extra same-call-chain files `main/index.ts`, `ui/codepuppy-composer.tsx`, `ui/session-rail/terminal/terminal-engine-adapter.tsx` are accepted as necessary; no decision restated or changed). 2026-11-19 r1 仅实施步骤 1/G0，已验收；r2 授权按冻结设计实施步骤 2–8；r3 在刷新基线 `bf4dff645e` 继续步骤 6–8，六个打开动作记录点替换激活采样，探针与真源只消费登记。V2 按每臂实际落盘和 `r1-x2all-result.txt` 判定，不能要求所有签发都返回 NULL。
@@ -251,7 +251,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 | 机器登记 / 库存 | 两条 workspace probe write/remove 根 **W1→W1+X1**；导航调用点登记 **83**（r6 改为调用点键，分类不变）；库存 **98→97**，移除无 attach 点的 write-denied，write-refused **171 bytes**；现有库存脚本再生 |
 
 - 步骤 8：更新设计点名的架构 §2/§7/§8.2 及同文件受影响的判据表 §8.3、基线 I1；保留原始实测/U2 历史。基线补合同要求的 id/summary（原 kind=design 的 UI- 前缀，kind/status/路径不改）。G0 gate 行已追加。相对链接检查 `python3 scripts/check-doc-links.py <上述两文档> <plan.md>` exit 0，18 条均可解析；本仓无 scripts/docs_index.py，未造索引脚本。
-- 文档合同按解析出的 Alpha profile 跑，只读全 profile 结果见 `r4-docs-contract.json`；再对同一 checker 的 check_repo 入口核本 worktree，`r4-docs-own.json`。本轮两份事实文档无剩余 findings；plan 的 INT-safety unknown-id 在 `0869f67a48` 已存在，未擅改派单身份。其余既有文档/其它未提供 checkout 的错误不在本 lane 修复，不把该检查报全绿。
+- 文档合同按解析出的 Alpha profile 跑，只读全 profile 结果见 `r4-docs-contract.json`；再对同一 checker 的 check_repo 入口核本 worktree，`r4-docs-own.json`。本轮两份事实文档无剩余 findings；plan 的 impharaon/alpha-work:INT-safety unknown-id 在 `0869f67a48` 已存在，未擅改派单身份。其余既有文档/其它未提供 checkout 的错误不在本 lane 修复，不把该检查报全绿。
 - 非阻塞遗留：timeline 旧批次宿主到默认 **5000 ms** 期限（`step6-ui-green.log`），具名期限确认单跑 **6.25 s、12/0**（`step6-timeline-isolated.log`）；r4 不改测试/期限，交编排者。窗口 session 挂载还打印 `engine-adapter/contract/errors.ts:33` 的 unsupported GET /lsp（`window-result.json` console），交适配器 lane，未改。架构 §7 既有 #1391「零消费者」文字与当前 server/custom-provider 读端不符，交文档维护，不扩本次事实改动。OPTIONAL 无。
 - r4 续行点已由 r5 / spec v3 取代：不补深链消费落点，AC-08 改走可达的恢复目录，再经现有 M1 选中；以同一签名宿主的第三子例验证。
 
@@ -269,7 +269,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 - 坏臂：移除生产真源的 opened 过滤，新 main 深链用例 **0 pass / 1 fail**、实际真源出现 link-target（`r5-bad-main-truth.log`）；移除 rewritten 目标的生产 grant，原 12 窗口臂仍过，新的 AC-08 子例在 restored-after renderer probe writable 红，**inner 2 pass / 1 fail、host exit 1**（`r5-bad-restored-grant.log`，`g0-OBQQSO/window/`）。两处生产变异均 scoped restore 后才跑上述最终绿。校准仅断 M1 登记仍由合法 R1 后续打开完成登记（`r5-bad-m1-restored.log`），不计为失败对照、不改冻结记录点。
 - 检查：相关四文件 **46 pass / 0 fail**（`r5-related-final.log`，3.06 s）；ui-mac `bun typecheck` exit **0**（`r5-ui-typecheck.log`）；ext 未改，继承已核 118/0 和 typecheck 0。首轮相关组 **45/1** 是新 fixture 来源注释触发了跨测试文件分类扫描（`r5-related.log`），来源移到本节，测试自行调用生产代码、没有委派，未改断言或登记判官；随后同组 46/0。G0 宿主现在保留子进程原输出，窗口报告落盘补入已取得的 appExitCode/modelRequestCount，便于复查结果，均为测试文件内改动。
 - 同步架构事实中深链的非到达路径和恢复→picker 链，同时改正同节受本改动影响的检疫目录「必须关 tab/重启」旧句；基线 I1 的深链不登记事实仍成立，本轮不改。完整计数 / gate 行仍以上表为准（仅 workspaces 15→16；packaged inner 3 不降钉），无生产文件改动、无新增能力或范围外文件。
-- 文档合同：`r5-docs-contract.json` 全 profile exit **1**；同一 checker 的本 worktree 输出 `r5-docs-own.json` 为 **73 个既有 error / 225 warning**，与 r4 完全同数。本轮事实文档无 findings；plan 的 `INT-safety` unknown-id 沿用旧观察，交编排者，不改派单身份。原 timeline 5 s/单跑 6.25 s 以及 GET /lsp、架构 #1391 旧句的既有去向不变；NewLayout 无消费者明确交 pending intent，不修。
+- 文档合同：`r5-docs-contract.json` 全 profile exit **1**；同一 checker 的本 worktree 输出 `r5-docs-own.json` 为 **73 个既有 error / 225 warning**，与 r4 完全同数。本轮事实文档无 findings；plan 的 `impharaon/alpha-work:INT-safety` unknown-id 沿用旧观察，交编排者，不改派单身份。原 timeline 5 s/单跑 6.25 s 以及 GET /lsp、架构 #1391 旧句的既有去向不变；NewLayout 无消费者明确交 pending intent，不修。
 
 - 收口：相对链接检查 `python3 scripts/check-doc-links.py docs/architecture/2026-09-09-req159-process-fence.md docs/design/2026-09-09-req159-process-fence-baseline.md docs/specs/child-process-write-fence/plan.md` exit **0**（19 条，`r5-doc-links.log`）；`git diff --check` exit **0**。已核 Codex / GPT-6，自验 AC-05 至 AC-08 全部具名验据通过；既定路线不重开。交编排者独立 review / push / PR / merge，本 lane 只提交。OPTIONAL 无。
 
@@ -530,7 +530,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 - **可复现反证。** 官方 Cargo Book 的 [env relative 样本](https://doc.rust-lang.org/cargo/reference/config.html#env) 只把观测键改为 `BRIDGE_RELATIVE`，保留 `value = "vendor/openssl", relative = true`；真实 `cargo new` 生成项目，自有 Rust `include_str!` 读取原 HOME 下的 marker。Cargo/rustc 均为 1.100.0，rustup 工具链、HOME、缓存、target 全隔离。生产 `planPackageManagerCaches` 经 R1/R7 准备 `CARGO_HOME` 和读取链接；原 HOME 配置下 `cargo run --quiet --offline --target-dir <project>/target-resource-original` **exit 0**，生产桥下同命令（独立 target）**exit 101**：查找变为 `<C>/cargo/vendor/openssl/marker`，原应为 `<HOME>/vendor/openssl/marker`。原 config 前后 SHA-256 相同。该缺陷在未加围栏时已成立，故不是权限或网络失败；不通过增加写 allow 绕过。
 - **场景记录与恢复材料。** 本地一次性记录为 `packages/ui-mac/node_modules/.cache/package-manager-scenario-vf8vnnjs/record.json`，详细反证 `cargo-relative/result.json`（含命令、输出、摘要、planner 结果旁档）；runner 为同目录 `fence1759-cargo-{relative.py,prepare.ts,confirm.py}`。Go/Rust/Yarn 官方工具来源及摘要已保存，但八工具完整安装矩阵、Cargo 双读/认证 registry、真实 Arborist 安装和最终保护矩阵均未运行；签名 utilityProcess R8 仍按禁启动 Electron 的边界未证。已完成的生产 engine/main 构建属于步骤 3 草稿，不作为 R2 已交付证据；其 tracked patch 与 7 个新文件保存在 `suspended-step-three/`（15 个 tracked 文件），已从工作树撤回，恢复依据见 manifest，不丢工作。
 - **步骤 2 同调用链补齐。** 较宽导出调用搜索发现 `main/bootstrap-launch-parity.engine.cases.ts:158` 尚用旧 `preferAppEnv` 签名，实际运行先红（0 pass / 1 fail，缺 context），传入同一个 `resolveShellProbeRoots` 快照后 **1 pass / 0 fail**；该文件超初始清单的原因仅为新必填 context 的既有真实调用者同步。`scripts/gate-files.tsv` 只同步实测 profile/plan/workspaces 的 43/41/23 与新增 shell-env 的 1 条登记，不改门逻辑；写点账本检查通过，无新增闭包写点。
-- **检查收据。** 步骤 1 的 profile/plan 文件 **84 pass**；步骤 2 的 shell-env.fast/shell-env/shell-env-cache/server/keychain-boot-order/naming-migration-wiring 文件 **84 pass**；最终 profile/plan/workspaces 分别 **43/41/23 pass**。一次较宽相关集合（write-sites、custom-provider-truth、mcp-server-truth、egress-grant-truth、credential-stores、sidecar-env-otel、codepuppy-sidecar-wiring）**70 pass**。`bun typecheck`、恢复已提交源码后的 engine 构建、north-star guard、`git diff --check` 均 exit 0，旧名扫描 **10 pass**；文档契约 **70 error / 252 warning** 与已接受基线 finding 相同（exit 1，既有 INT-safety 问题未改）。四个已知坏臂（撤 C 锚、漏 credentials 链接、撤 probe 围栏、撤可信根固定）各产生 1 个失败并已还原；日志随上述场景目录保存。本轮从计划接受后到阻塞确认约 30 分钟，未执行全量套件或 gate。
+- **检查收据。** 步骤 1 的 profile/plan 文件 **84 pass**；步骤 2 的 shell-env.fast/shell-env/shell-env-cache/server/keychain-boot-order/naming-migration-wiring 文件 **84 pass**；最终 profile/plan/workspaces 分别 **43/41/23 pass**。一次较宽相关集合（write-sites、custom-provider-truth、mcp-server-truth、egress-grant-truth、credential-stores、sidecar-env-otel、codepuppy-sidecar-wiring）**70 pass**。`bun typecheck`、恢复已提交源码后的 engine 构建、north-star guard、`git diff --check` 均 exit 0，旧名扫描 **10 pass**；文档契约 **70 error / 252 warning** 与已接受基线 finding 相同（exit 1，既有 impharaon/alpha-work:INT-safety 问题未改）。四个已知坏臂（撤 C 锚、漏 credentials 链接、撤 probe 围栏、撤可信根固定）各产生 1 个失败并已还原；日志随上述场景目录保存。本轮从计划接受后到阻塞确认约 30 分钟，未执行全量套件或 gate。
 
 - **r4 续接（Cargo 阻塞已由上游解决）。** 按 brief 读取 `git show 4d9392d6d3:docs/specs/child-process-write-fence/design.md` 的 v4.1 与 SPEC v6 `7966eb280a`，不 merge/rebase；这些输入替代本节 Cargo 读取桥/全缓存必须在 C 下的旧实施与证明安排，其余不变。移除桥和重定向、按规则种类复用 R7，并在 cache 投影排除保留位置及其真实目标；原桥测试同提交替换为原文件不变、合法外置缓存链接/重指和保留位置拒绝的真实磁盘用例。`bun test src/main/process-fence-profile.test.ts src/main/process-fence-plan.test.ts` **84 pass / 0 fail**；`bun typecheck` exit 0。Cargo 原生 registry/Git、journal、相对配置/认证及 cache-only 负例在最终一次性真实入口场景完成；历史失败记录保留。
 - **r4 步骤 3。** 恢复并完成 R2 草稿：同一 cacheEnv 经 start 消息入引擎，生产构建的 spawner/PTY/NpmConfig 薄适配消费它；Cargo 不在覆盖集合。R7 的 cache rules 由 planner 交 renderer（W20），撤旧 W7/W17/W18；真实 sandbox-exec 回归同时证明 Cargo/cache/project 可写、旧 HOME 缓存及 CF/C1 不可写。生产 planner 与 bootstrap 改为消费同一份有效 HOME，消除 Bun 对 os.homedir 的测试差异；既有生产接线 harness 的 userData 改为与状态根并列子目录，HOME 全隔离，不向真 Mac 的 Cargo 目录准备任何东西。`bun test` 的 shared/package-manager-environment、main/package-manager-environment、sidecar-env、sidecar-engine-host、server 五文件 **86 pass**；profile/plan 与两类环境模块四文件 **89 pass**；wiring 的 main 分组 **11 pass**（Office 四个重场景未运行，只机械更新旧 UV 路径/预建断言，留 nightly）。生产 engine/main 构建 exit 0；本轮一次性 runner 通过真实 spawnLocalServer → 生产计划 → 生产 sidecar/apply → 生产引擎的 Shell/PTY/MCP 最终环境三入口，含 Shell hook/PTY/MCP 的缓存覆盖与普通值、Cargo 显式值保留。相关记录在原场景目录的 `r4/entry-report.json`；它是无窗口 Node/IPC transport 形态，不冒充签名 utilityProcess。
@@ -602,7 +602,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 - 首个实现提交收口：主进程 R4/hub/messages/server **91 pass**，ext 两文件 **33 pass**，类型 exit 0、旧名 **10 pass**。Go 原生默认 GOCACHE/GOMODCACHE 的事后查询与真实目录检查，在八臂均为 **0 文件**；隔离 HOME 初始为空，未重复包安装。首轮 AC-10 原生签发与工具写入已实际落盘，但临时 observer RPC 返回编码失败，未计完整场景通过；原日志/结果保留，修正测试自身的完成消息后续接剩余证明。
 - 步骤 3 收口：`bun test src/renderer/codepuppy-ui/PermissionDialog.test.ts src/engine-adapter/permission-reply.test.ts` **102 pass / 0 fail / 754 expect**。卡片显示真实目录；描述失败可沿原错误呈现重试；只有具体点击安装 pre-reply 动作，账本先核当前请求/指纹再 await R4，失败不发 allow，拒绝不登记。原 v1 reply 通过 requestID/decision 找到当前点击闭包，decisionID 仍由该闭包交 main 核实；不改公共审批协议。该两文件是已有 affected PR 测试，新增 5 条；不把临时原生场景加入每 PR 矩阵。
 - **BLOCKED: verification — AC-10 的一次性 RPC 探针返回编码。** `gate slot` 下生产 main/engine 构建成功，真实 R5 pending、只读描述、main R4/tracker 原生签发均完成，`outside/first.txt` 已为 `approved write`。临时 RPC observer 返回原 Tool.Result、完成对象、完成字符串时均 HTTP 500：`Server failed to encode its response`，引擎报 output 不是 JSON 值。后两次只修临时探针的返回值，仍未解决；按“同一修正失败两次即返回”停止，不删断言、不再定位生产 RPC 或改其协议。已有子进程、同代第二次写/PID、缺失/软链目录、原生拒绝及撤 R4 的完整对照尚未跑完，**AC-10 不记通过**。三次根目录、初始及最新结果、runner 与日志都保留于同一场景根的 `r6/`，最新 `approval-results.json`；与先前 R4 真盘/receipt 移除臂的红绿证据分开。
-- 独立收口：`gate slot -- bun test src/main/project-writable-ipc.test.ts src/main/process-fence-config-fence.test.ts src/main/process-fence-zsh-startup.test.ts` **3 pass / 0 fail**（真实 sandbox-exec 宿主）。返回前一次较宽相关集合为既定七文件加 IPC census 与 receipt 的六个直接消费者，共 **121 pass / 0 fail / 14 files**；精确清单及输出在 `r6/summary.json`、`r6/logs/`。ui-mac/ext 类型检查、north-star、`git diff --check` exit 0；旧名扫描 **10 pass**。文档契约 exit 1，**70 error / 252 warning**，去行号后的 finding 与已接受基线完全相同；不改既有 INT-safety 引用。`affected-tests --list` exit 2：此基线缺 `.gate-tests`，没有 scope 行，未报选择器通过。r6 本轮约 85 分钟（含约 30 分钟 slot 等待），切片三按已完成内容提交，完整原生证明交编排者处置；无窗口/真 HOME 安装、无全量 gate、无 push/PR。
+- 独立收口：`gate slot -- bun test src/main/project-writable-ipc.test.ts src/main/process-fence-config-fence.test.ts src/main/process-fence-zsh-startup.test.ts` **3 pass / 0 fail**（真实 sandbox-exec 宿主）。返回前一次较宽相关集合为既定七文件加 IPC census 与 receipt 的六个直接消费者，共 **121 pass / 0 fail / 14 files**；精确清单及输出在 `r6/summary.json`、`r6/logs/`。ui-mac/ext 类型检查、north-star、`git diff --check` exit 0；旧名扫描 **10 pass**。文档契约 exit 1，**70 error / 252 warning**，去行号后的 finding 与已接受基线完全相同；不改既有 impharaon/alpha-work:INT-safety 引用。`affected-tests --list` exit 2：此基线缺 `.gate-tests`，没有 scope 行，未报选择器通过。r6 本轮约 85 分钟（含约 30 分钟 slot 等待），切片三按已完成内容提交，完整原生证明交编排者处置；无窗口/真 HOME 安装、无全量 gate、无 push/PR。
 - **r7 observation ruling（编排者 Claude Opus 5.5，2026-11-27）。** 临时 RPC 只触发真实 write；工具完成/失败写入项目内 `results/*.json`，宿主读取结果及外部目标文件，沿既有签名围栏场景的观察方式。返回使用 `package-mcp-oauth.engine.cases.ts` 已有的普通数组形状，不再读取该 RPC 的编码返回，不修改生产协议。`gate slot -- bun test ./node_modules/.cache/package-manager-scenario-vf8vnnjs/r7/approval.test.ts` **1 pass / 37 expect**：普通、软链、缺失目录批准后原请求成功；批准前已有 PTY 子进程先拒写、批准后写入；同一引擎第二次写无 external_directory 请求，工具 PID/宿主 PID 均不变；缺失目录的上级仍拒写。native reject 与撤 R4 两臂工具失败、零落盘/零登记。三臂与实际文件在原场景根 `r7/approval-results.json`。r6 的 RPC 编码阻塞已按本裁决闭合，不重跑 Go/其它成功安装。
 
 ## 交付切片四｜固定全局安装位置与用户配置
@@ -825,7 +825,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 
 ## 交付切片六｜命令中途被拦下的写入事后批准（I-55）
 
-- 依据：#1759；spec v7 BR-11、AC-13（含 BR-06 的 v7 句与限制段 v7 行）；design v6 增量 §2 AB-P01–AB-P12、§4.1–§4.5、§5、§6（实施证据 1–9）、§10 送审前裁决与「R1 审查及处置」F1–F6 @ `910e5a17b3`（#1823）。切片三的 R4/R5/R6、卡片与 receipt 原样复用，不改。INT-safety I-55（owner U-44）。
+- 依据：#1759；spec v7 BR-11、AC-13（含 BR-06 的 v7 句与限制段 v7 行）；design v6 增量 §2 AB-P01–AB-P12、§4.1–§4.5、§5、§6（实施证据 1–9）、§10 送审前裁决与「R1 审查及处置」F1–F6 @ `910e5a17b3`（#1823）。切片三的 R4/R5/R6、卡片与 receipt 原样复用，不改。impharaon/alpha-work:INT-safety I-55（owner U-44）。
 - 核对：`0f68f09243` · 编排者 brief（`Phase: PLAN, then IMPLEMENT in the same round`）授权同轮计划并直接实施；Claude Opus 5.5 实施自核，未另收到编排者计划审查回执，不宣称独立审查通过。
 
 ### 改动
@@ -889,7 +889,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 
 ## 交付切片七｜直接在主目录下新建的那一个路径可批准（I-56）
 
-- 依据：#1759；spec v8 BR-08 的 v8 句、BR-11 的 v8 修订、AC-08 第一种情形、AC-13 的 v8 修订、AC-14；design v7 增量 §2 NP-P01–NP-P09、§4.1–§4.8（NP1–NP7）、§5、§6（实施证据 1–16）、§10 送审前裁决 1–11 与「R1 审查及处置」R1-F1、R1-F2 @ `4e5f004f4a`（#1832）。切片六的 AB1/AB4/AB5、R5 与卡片其余部分原样复用。INT-safety I-56（owner U-46）。
+- 依据：#1759；spec v8 BR-08 的 v8 句、BR-11 的 v8 修订、AC-08 第一种情形、AC-13 的 v8 修订、AC-14；design v7 增量 §2 NP-P01–NP-P09、§4.1–§4.8（NP1–NP7）、§5、§6（实施证据 1–16）、§10 送审前裁决 1–11 与「R1 审查及处置」R1-F1、R1-F2 @ `4e5f004f4a`（#1832）。切片六的 AB1/AB4/AB5、R5 与卡片其余部分原样复用。impharaon/alpha-work:INT-safety I-56（owner U-46）。
 - 核对：`d32b5eed51` · 编排者 brief（`Phase: PLAN, then IMPLEMENT in the same round`）授权同轮计划并直接实施；Claude Opus 5.5 实施自核，未另收到编排者计划审查回执，不宣称独立审查通过。
 
 ### 改动
@@ -966,7 +966,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 
 ## 交付切片八｜v8（I-58）文档用的 LibreOffice 运行时助手改不了
 
-- 依据：#1759；spec v9 BR-12、AC-15 与限制段 v9 行 @ `311969e1b5`；design v8 增量 §2 RT-P01–RT-P08、§4.1 RT1、§4.2 RT2、§4.3 RT3、§5、§6（实施证据 1、1a、2–6）、§10 送审前裁决 1–8 与「R1 审查及处置」R1-F1、R1-F2 @ `5c4e18071c`（#1848）。INT-safety I-58（owner U-47 做法 A）。
+- 依据：#1759；spec v9 BR-12、AC-15 与限制段 v9 行 @ `311969e1b5`；design v8 增量 §2 RT-P01–RT-P08、§4.1 RT1、§4.2 RT2、§4.3 RT3、§5、§6（实施证据 1、1a、2–6）、§10 送审前裁决 1–8 与「R1 审查及处置」R1-F1、R1-F2 @ `5c4e18071c`（#1848）。impharaon/alpha-work:INT-safety I-58（owner U-47 做法 A）。
 - 核对：`0f89c51359` · 编排者 brief（`Phase: PLAN, then IMPLEMENT in the same round`）授权同轮计划并直接实施；Claude Opus 5.5 实施自核，未另收到编排者计划审查回执，不宣称独立审查通过。
 
 ### 改动

@@ -14,7 +14,7 @@ last_reviewed: 2026-11-20
 
 ## 片 ①:引擎不认三类库内记录(L1–L3)
 
-- 依据:SPEC-engine-config-fence v1(owner 2026-11-20 批准)BR-02、AC-03,以及 BR-04 中本片可能碰坏的部分;DESIGN-engine-config-fence §2 P-06、§4.6、§6 I3 / E4 / E7、§10 D8、D9、D12 ①(两份文件 @ `3f36883278`,在 `docs/credential-and-config-fence` 工作树,另行合入主线,所以这里不写链接);INT-safety I-13;派单没有给 Issue 编号。实施期设计返还 D16(设计方修订片段 `~/.cache/alpha-orch/2026-11-19/config-fence-design/r3/design-delta.md` §1–8,证据 `r3/SESSION-ROW.out`、`r3/SNAPSHOT-ROW.out`):会话行「只取 deny」落在会话行的每一处读取 —— 引擎 `configured()`、ext `ruleset()` 的返回点、引擎会话上下文 `session/context.ts:136`;编排器 2026-11-20 把前两处放进本片;第三处是新的上游接管,owner 2026-11-20 同意(经编排器转达:「两件都同意」),也在本片。读码基线 `origin/alpha` @ `887748b52c`。
+- 依据:SPEC-engine-config-fence v1(owner 2026-11-20 批准)BR-02、AC-03,以及 BR-04 中本片可能碰坏的部分;DESIGN-engine-config-fence §2 P-06、§4.6、§6 I3 / E4 / E7、§10 D8、D9、D12 ①(两份文件 @ `3f36883278`,在 `docs/credential-and-config-fence` 工作树,另行合入主线,所以这里不写链接);impharaon/alpha-work:INT-safety I-13;派单没有给 Issue 编号。实施期设计返还 D16(设计方修订片段 `~/.cache/alpha-orch/2026-11-19/config-fence-design/r3/design-delta.md` §1–8,证据 `r3/SESSION-ROW.out`、`r3/SNAPSHOT-ROW.out`):会话行「只取 deny」落在会话行的每一处读取 —— 引擎 `configured()`、ext `ruleset()` 的返回点、引擎会话上下文 `session/context.ts:136`;编排器 2026-11-20 把前两处放进本片;第三处是新的上游接管,owner 2026-11-20 同意(经编排器转达:「两件都同意」),也在本片。读码基线 `origin/alpha` @ `887748b52c`。
 - 核对:Phase: IMPLEMENT — plan `7694dc2aa0` · orchestrator / Claude Fable 5.2 · 通过(L1、L2 在引擎判定点、L3)。裁决:ADR-047「精确接管面」两行按 I-05 先例追加,获准,`.claude/rules` 下不改别处;三个 ext 证明测试、`KNOWN_RED` 10 → 74、登记册与闸门行按计划,增补名单的提交要逐文件写明为何变红、并说明怎样核对过没有夹带别的原因的红;E7 前提不成立,七个用例不改,记入偏离;`config.test.ts` 的 5 条只列名、不加判官;`sample.ts:212` 不动,记入偏离;ext 自读会话行与 wellknown 刷新两项交设计方,本片不碰 `packages/ext` 生产代码。
 
 PLAN 阶段只提交本文件。下面的命令与结论分两类:「实测」是本阶段在临时克隆(`cp -cR` 克隆本工作树、只改克隆里的两个文件)里跑出来的,原始输出在 `IMP/` = `~/.cache/alpha-orch/2026-11-19/impl-fence-slice1/exp/out/`;其余是实施安排,还没有在本分支上运行。
@@ -325,7 +325,7 @@ PLAN 阶段只提交本文件。下面的命令与结论分两类:「实测」�
 - 2026-11-20 · 确认审查 R2(`3af6988000..611815ad0e`,RECOMMEND MERGE)处置,新提交:
   1. env 文件是指到 `/dev` 下的软链时只丢 `/dev` 下那条,链节点 literal 与路径节点照留(上一轮钉住的「链本身也不冻结」改正);红 `evidence/r2-1-red-*.log`(删链、换成普通文件都成功)→ 绿(本提交;经链写入照样到 `/dev/null`,删链 / 改名覆盖 EPERM)。
   3. 计划器用例在假路径上一律注入假 `lstat`(`5847dc202a`)。
-  2. 残留(编排器裁决，不再在本片补这一族):**R10** —— 只出现在某条软链**存放的目标文字**里、本身又是可写项目里另一条软链的目录(例:`XDG_CONFIG_HOME=/W/a`,`/W/a → /W/s/t`,`/W/s → /W/real-s` 时的 `/W/s`)不冻结;冻结的是配置路径的每个节点、真实路径的每个节点、以及每个配置路径节点所在真实位置的上级链。闭合 = INT-safety I-27(一次逐段解析，收集走过的每个目录项)。写入矩阵宿主里有一条与 R8 并列的保证外对照臂(断言落地，I-27 闭合时翻转)。**R11** —— 绝对路径含 `"`、`\` 或控制字符的 `via` 节点写不进 profile，不冻结(位置自己的规则不受影响;env 文件自己的路径写不进时同样不保护);计划时记一行 `process fence: protected configuration — N path(s) cannot be written into the profile … : "<路径>", …` 逐个点名(红 `evidence/r2-r11-red.log` → 绿)。
+  2. 残留(编排器裁决，不再在本片补这一族):**R10** —— 只出现在某条软链**存放的目标文字**里、本身又是可写项目里另一条软链的目录(例:`XDG_CONFIG_HOME=/W/a`,`/W/a → /W/s/t`,`/W/s → /W/real-s` 时的 `/W/s`)不冻结;冻结的是配置路径的每个节点、真实路径的每个节点、以及每个配置路径节点所在真实位置的上级链。闭合 = impharaon/alpha-work:INT-safety I-27(一次逐段解析，收集走过的每个目录项)。写入矩阵宿主里有一条与 R8 并列的保证外对照臂(断言落地，I-27 闭合时翻转)。**R11** —— 绝对路径含 `"`、`\` 或控制字符的 `via` 节点写不进 profile，不冻结(位置自己的规则不受影响;env 文件自己的路径写不进时同样不保护);计划时记一行 `process fence: protected configuration — N path(s) cannot be written into the profile … : "<路径>", …` 逐个点名(红 `evidence/r2-r11-red.log` → 绿)。
   计数:`process-fence-plan` 26 → 27,`process-fence-config-fence` 内层 13 → 15。
 
 ## 片 ④：计划文件移到引擎数据目录，`~/.opencode` 整个受保护、谁都不建

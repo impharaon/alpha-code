@@ -495,7 +495,7 @@ spike 用例按顺序依赖前一条留下的标记;新加的三条放在最后,
 
 - 最终七文件命令(与上表第一行相同)在所有协调完成后重跑:exit 0,11 pass / 0 fail,39 断言;commands 28、插件 6、view 9、IPC 14、consent 2、R33 1 的宿主精确计数均成立,custom provider 5 条通过,无宿主 allowance。
 - `cd packages/ui-mac && bun run build`:exit 0,已生成引擎、ext、main、preload、renderer 与围栏原生模块,未启动应用。根目录 `python3 scripts/check-doc-links.py <本单元 11 个变更 Markdown>`:exit 0,438 个相对链接存在;canonical docs_index.py --check exit 0。
-- 遗留去向(文档治理,不在本次 AC):canonical check_docs_contract.py 按已解析的组合 profile 只调用本仓 check_repo、基准 origin/alpha,结果 exit 1、86 errors / 196 warnings;错误涉及历史路径、元数据、旧目录与跨仓 INT 引用。已核对错误路径均继承自已接受底座或输入分支,唯一重生成的 docs/README.md 的 INT-upstream-upgrade-readiness 引用在底座已存在。不修改冻结或保护资产,交编排器的文档治理任务。另有既存注释/测试标签仍写搬家前的 engine-adapter 路径(如 ext/src/upstream-probes/{turn.test.ts:6,config.test.ts:13},ui-mac/src/main/codepuppy-models.ts:304),只记录不改。
+- 遗留去向(文档治理,不在本次 AC):canonical check_docs_contract.py 按已解析的组合 profile 只调用本仓 check_repo、基准 origin/alpha,结果 exit 1、86 errors / 196 warnings;错误涉及历史路径、元数据、旧目录与跨仓 INT 引用。已核对错误路径均继承自已接受底座或输入分支,唯一重生成的 docs/README.md 的 impharaon/alpha-work:INT-upstream-upgrade-readiness 引用在底座已存在。不修改冻结或保护资产,交编排器的文档治理任务。另有既存注释/测试标签仍写搬家前的 engine-adapter 路径(如 ext/src/upstream-probes/{turn.test.ts:6,config.test.ts:13},ui-mac/src/main/codepuppy-models.ts:304),只记录不改。
 
 ### 最终收据
 

@@ -28,7 +28,7 @@ Claude Code distribution.
 | Upstream `packages/app`, `packages/ui` | unused upstream mirrors; Code Puppy neither imports nor ships them |
 | Model gateway, cloud jobs, metering | `alpha-platform` |
 | Public identity/account/billing UX | `alpha-web` |
-| Claude Code plugin packaging | `alpha-code-plugin` |
+| First-party plugin packages, L3 bundling, and Claude Code marketplace | `codepuppy-plugins` |
 
 ## Runtime boundary
 

@@ -20,8 +20,8 @@ last_reviewed: 2026-11-27
 
 - 批准输入：[SPEC-tool-network-egress v2](spec.md)，固定提交 `adba35744395860dcb736642d9263b5d29d1e1de`，取证命令 `git show adba35744395860dcb736642d9263b5d29d1e1de:docs/specs/tool-network-egress/spec.md`。规格批准记录在该文 §批准记录；设计不代表实现或验收完成。
 - 本增量：#1757；BR-04..BR-10、AC-07..AC-13 及规格「用户会碰到的限制」。BR-01..BR-03 的代理单一出口与进程围栏继续成立。
-- v2.1 增量（2026-11-27）：规格 v3 的 BR-11、AC-14（INT-safety I-46，owner U-43）。基线为切片一、二已合入的 alpha `6b3f4d9803`；本增量的代码事实固定在 `88c88edcee5e5f7793d70287c64cdbc6e5345b6a`，见 §2 末表，决定在 §4.9，裁决在 §10。其余章节只改与它直接相关的句子。
-- 来源：INT-safety I-43、I-44，讨论 P-01..P-05；协调文档固定输入提交 `c1873d69c12a3dbf472c2c3d2063c367c43b37da`。P-01 的展示上下文不作授权依据、P-02 的 main 真源、P-03 的公网放宽分别落在 §4.1、§4.4、§4.2；P-04/P-05 的最新采纳以规格 v2 为准。
+- v2.1 增量（2026-11-27）：规格 v3 的 BR-11、AC-14（impharaon/alpha-work:INT-safety I-46，owner U-43）。基线为切片一、二已合入的 alpha `6b3f4d9803`；本增量的代码事实固定在 `88c88edcee5e5f7793d70287c64cdbc6e5345b6a`，见 §2 末表，决定在 §4.9，裁决在 §10。其余章节只改与它直接相关的句子。
+- 来源：impharaon/alpha-work:INT-safety I-43、I-44，讨论 P-01..P-05；协调文档固定输入提交 `c1873d69c12a3dbf472c2c3d2063c367c43b37da`。P-01 的展示上下文不作授权依据、P-02 的 main 真源、P-03 的公网放宽分别落在 §4.1、§4.4、§4.2；P-04/P-05 的最新采纳以规格 v2 为准。
 - 体验输入按本次 brief：复用现有组件，不画框架图或新视觉稿。当前规格没有单列名为「体验约定」的小节，故不假称读到了该节；卡片按钮、Windows 隐藏入口和撤销效果直接消费已批条款。
 - 旧[模型即时目的地基线](../../design/2026-09-23-model-chosen-egress-baseline.md)中，native dialog、精确地址记住、重启撤销和无公网通放的局部决定由本增量替代；不改写受保护历史稿，也不撤销其中已经接受的网络边界。
 
@@ -461,7 +461,7 @@ v2.1：只有 `listApprovals`（`network-egress-approval.ts:126`）、`decide`�
 | R1 / `85b4f6c8e5` / §6 | Claude Opus 5.5，只读 | ARCH-8：接受，纠正声称并记录残留 | `hub-bridge.ts:226` 与 `plugin-fanout.ts:1-22` 证明项目插件可达 parentPort；明确其能伪造活动并借用已有 allow 绑定，默认档已是 allow（composer-state.ts:66） | 同进程来源认证未解决；按调度裁决留档，不扩出隔离/许可机制 |
 | R1 / `85b4f6c8e5` / §4.3、§4.5、§4.7 | Claude Opus 5.5，只读 | OPTIONAL-9：接受并纳入设计 | EgressPassSummary 按 host:port 聚合首次/最近时间、次数，日志仍逐次；AC-13 一次真实系统代理证明、日常注入 resolveEgressRoutes | 执行安排留给 plan.md，不声称已有实机证据 |
 
-**已转出项的结果：** R1 转出的缺口（连接器/LSP 在没有对话运行工具时无处出卡）就是 INT-safety I-46；owner 2026-11-27 批准补上（U-43），规格 v3 写为 BR-11、AC-14，设计 v2.1 落在 §4.9。用户没有在看任何对话时，仍沿用 §4.1 的 45 秒等待后如实失败。
+**已转出项的结果：** R1 转出的缺口（连接器/LSP 在没有对话运行工具时无处出卡）就是 impharaon/alpha-work:INT-safety I-46；owner 2026-11-27 批准补上（U-43），规格 v3 写为 BR-11、AC-14，设计 v2.1 落在 §4.9。用户没有在看任何对话时，仍沿用 §4.1 的 45 秒等待后如实失败。
 
 **v2.1 作者交接回执：** 输入为规格 v3（BR-11、AC-14）与 §2 末表固定在 `88c88edcee` 的代码事实；作者 Claude Opus 5.5。本增量没有新增接缝，没有改线上类型，没有新增用户步骤或限制；已经一轮独立只读审查（Claude Opus 5.5，`18cd91b67f`，FIX-THEN-MERGE，确认安全边界），1 Major、2 Minor 均接受并已修正，见上方审查表。仍属推断：引擎能否在没有会话时由配置启动一个会发起 CONNECT 的连接器（证明 1 的入口），以及连接器失败后在界面上怎样显示原因，均未实跑；多窗口同时出卡只按代码推断，未在真实 Electron 窗口里验证。
 

@@ -234,13 +234,7 @@
 
 .a-tl-empty-icon {
   flex: none;
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: var(--a-error);
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  color: var(--a-error);
 }
 
 .a-tl-empty-text {
@@ -264,21 +258,10 @@
   line-height: 1.5;
 }
 
-/* 「修改后再试」:次级小按钮,靠右(样张 ui-btn--secondary ui-btn--xs);仍沿用 .a-tl-int-continue 的焦点环。 */
+/* 「修改后再试」:设计系统的次级小按钮(样张 ui-btn--secondary ui-btn--xs),在行内靠右;外观全由 .ui-btn 给出。 */
 .a-tl-empty-turn .a-tl-int-continue {
-  height: 24px;
   margin-left: auto;
-  padding: 0 8px;
-  border: 1px solid var(--a-border);
-  border-radius: var(--a-radius-xs);
-  background: var(--a-surface);
-  color: var(--a-text);
   white-space: nowrap;
-}
-
-.a-tl-empty-turn .a-tl-int-continue:hover {
-  background: var(--a-bg-muted);
-  text-decoration: none;
 }
 
 .a-tl-empty-turn .a-tl-int-failed {
@@ -292,7 +275,7 @@
   background: var(--a-text-disabled);
 }
 
-.a-tl-int-continue {
+.a-tl-int-continue:not(.ui-btn) {
   padding: 0;
   border: 0;
   background: transparent;
@@ -304,11 +287,11 @@
 }
 
 /* 明暗两档的 accent-hover 深浅方向相反,悬停只加下划线 —— 两个主题同一读法。 */
-.a-tl-int-continue:hover {
+.a-tl-int-continue:not(.ui-btn):hover {
   text-decoration: underline;
 }
 
-.a-tl-int-continue:focus-visible {
+.a-tl-int-continue:not(.ui-btn):focus-visible {
   outline: none;
   border-radius: var(--a-radius-xs);
   box-shadow: var(--a-ring-focus);

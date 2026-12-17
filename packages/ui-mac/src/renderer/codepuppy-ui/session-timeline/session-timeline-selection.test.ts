@@ -297,6 +297,15 @@ test("AC-07 鼠标或键盘点「修改后再试」:焦点回到输入框,草稿
     const composer = page.locator("#composer")
     const history = () => page.locator(".a-tl-bubble").allTextContents()
     const original = await history()
+    // R1 审计 #6:行内用设计系统的次级小按钮与图标(不是手画的控件),文案原样。
+    const parts = await page.locator("[data-codepuppy-timeline-row='empty-turn']").first().evaluate((row) => ({
+      button: (row.querySelector("button")?.className ?? "").split(" "),
+      icon: (row.querySelector("svg")?.getAttribute("class") ?? "").split(" "),
+      text: row.textContent,
+    }))
+    expect(parts.button).toEqual(expect.arrayContaining(["ui-btn", "ui-btn--secondary", "ui-btn--xs", "a-tl-int-continue"]))
+    expect(parts.icon).toEqual(expect.arrayContaining(["ic", "a-tl-empty-icon"]))
+    expect(parts.text).toBe("模型没有返回内容可能未通过内容安全审核，也可能是模型或网络异常修改后再试")
     const point = await buttonHit(page, 0)
     await page.mouse.click(point.x, point.y)
     expect(await page.evaluate(() => document.activeElement?.id)).toBe("composer")

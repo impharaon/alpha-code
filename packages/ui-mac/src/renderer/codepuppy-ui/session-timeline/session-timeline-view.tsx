@@ -43,7 +43,7 @@ import {
   wheelIntent,
   type ScrollIntent,
 } from "./timeline-scroll"
-import { Button } from "../../design-system"
+import { Button, Icon } from "../../design-system"
 import "./session-timeline.css"
 
 // ── Major-1:Markdown 引擎窗口化 ─────────────────────────────────────────────
@@ -925,10 +925,7 @@ function EmptyTurnRow(props: { userMessageID: string }) {
       data-label="emptyTurn"
       data-user-message-id={props.userMessageID}
     >
-      <svg class="a-tl-empty-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 8v4.5M12 16h.01" />
-      </svg>
+      <Icon name="circle-alert" class="a-tl-empty-icon" />
       <span class="a-tl-empty-text">
         <span class="a-tl-empty-fact">{t("codepuppy.timeline.emptyTurn")}</span>
         <span class="a-tl-empty-why">{t("codepuppy.timeline.emptyTurnWhy")}</span>
@@ -936,8 +933,9 @@ function EmptyTurnRow(props: { userMessageID: string }) {
       <Show when={intents.focusPrompt}>
         {(handler) => (
           <>
-            <button
-              type="button"
+            <Button
+              size="xs"
+              variant="secondary"
               class="a-tl-int-continue"
               onClick={() => {
                 setSendFailed(false)
@@ -945,7 +943,7 @@ function EmptyTurnRow(props: { userMessageID: string }) {
               }}
             >
               {t("codepuppy.timeline.emptyTurnRetry")}
-            </button>
+            </Button>
             <Show when={sendFailed()}>
               <span class="a-tl-int-failed" role="status">
                 {t("codepuppy.timeline.continueFailed")}

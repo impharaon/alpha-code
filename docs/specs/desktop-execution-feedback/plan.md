@@ -200,7 +200,11 @@ last_reviewed: 2026-12-16
 | AC-13（回合） | `timeline-model.test.ts`：有结构错误时显示事实，普通空回答沿用已批提示 | integration | 结构错误被通用提示掩盖即断言不等 |
 
 ### 偏离记录
-暂无
+- AC-07 的位置与命中证据改放真浏览器用例 `session-timeline/session-timeline-selection.test.ts`（夹具 `tc/session-timeline-selection.browser.tsx` 的 `?sample=a4`）：happy-dom 没有布局，`session-timeline.test.ts` 与 `session-mounted-slots.cases.ts` 量不出矩形、命中与横滚。`session-mounted-slots.cases.ts` 未改（M 的区域）。
+- AC-08 的证据只放 `tc/session-preview-surfaces.cases.ts` 的生产右栏用例；`session-rail-files.test.ts` 测的是旧的 `session-rail/files` 视图、不在生产挂载链上，未改。改动文件多了 `features/preview/index.ts`（导出 `createFilesViewState` / `FilesView`），`session-right-rail.tsx` 未改（视图持有者经 `files` 展开传入）。
+- AC-10 的卡片样式落 `session-timeline/cards/cards.css`（安装卡样式的既有文件）。
+- AC-13（回合）沿用既有判定：有结构错误的空回答走回合错误行（`timeline-model.test.ts` 既有「APIError ⇒ turnError、无错 ⇒ emptyTurn」断言与 `empty-turn.fast.test.ts`），本段未改投影；空回答行补了所属回合的 `data-user-message-id`。
+- 宿主表计数：`app-shell.cases.ts` 61 → 62、`hub-install-card.cases.ts` 18 → 19、`session-preview-surfaces.cases.ts` 36 → 37（只动本段新增用例的三行，整合时按加法合并）。
 
 ## H 定制中心检索、来源区分与连接测试（AC-11、AC-12、AC-13 来源入口）
 

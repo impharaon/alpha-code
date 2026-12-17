@@ -185,7 +185,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       lines: [installFailureReason(call.result)],
     }
     if (record?.stage === "failed" || call.stage === "failed") {
-      const outcome = record.outcome && !record.outcome.ok ? record.outcome : undefined
+      const outcome = record?.outcome && !record.outcome.ok ? record.outcome : undefined
       return {
         ...base,
         state: "failed",

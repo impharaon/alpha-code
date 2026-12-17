@@ -214,9 +214,15 @@ async function openA4(width: number) {
   )
   await page.goto(`${baseURL}/?sample=a4`)
   await page.locator("[data-codepuppy-timeline-row='empty-turn']").nth(1).waitFor()
-  // Markdown 引擎按窗口挂卸:先把早先成功轮滚进视口,代码块才真正渲染。
-  await page.locator(".a-tl-ai").first().scrollIntoViewIfNeeded()
-  await page.locator(".a-tl-ai pre code").waitFor()
+  // Markdown 引擎按窗口挂卸,首屏还会贴底:反复把早先成功轮滚进视口,直到代码块与表格真的渲染出来。
+  await page.waitForFunction(
+    () => {
+      document.querySelector(".a-tl-ai")?.scrollIntoView({ block: "start" })
+      return !!document.querySelector(".a-tl-ai pre code") && !!document.querySelector(".a-tl-ai table")
+    },
+    undefined,
+    { polling: 200, timeout: 20_000 },
+  )
   await page.evaluate(() => document.fonts.ready)
   return page
 }
@@ -312,7 +318,6 @@ test.each([1100, 560])(
   async (width) => {
     const page = await openA4(width)
     try {
-      await page.locator(".a-tl-ai table").waitFor({ state: "attached" })
       await page.locator(".a-tl-ai table").evaluate((element) => element.scrollIntoView({ block: "center" }))
       const result = await page.evaluate(() => {
         const scroller = document.querySelector<HTMLElement>(".a-tl-scroll")!

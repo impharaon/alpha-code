@@ -147,6 +147,12 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px;
+    max-width: 100%;
+  }
+  .fx-demo .ui-seg {
+    flex-wrap: wrap;
+    height: auto;
+    max-width: 100%;
   }
   .fx-frame {
     width: 100%;
@@ -503,12 +509,26 @@
   }
   .ef-sec-label {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     font-size: var(--a-text-sm);
     font-weight: var(--a-weight-semibold);
     color: var(--a-text);
     margin-bottom: 6px;
+  }
+  .ef-sec-label .end {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: var(--a-weight-normal);
+  }
+  .ef-file-row.is-static {
+    background: var(--a-bg-subtle);
+  }
+  .ef-file-row.is-static .nm {
+    color: var(--a-text-secondary);
   }
   .ef-file-row {
     display: flex;
@@ -1279,9 +1299,9 @@
     <h1>桌面端执行反馈与状态呈现</h1>
     <div class="fx-intro-meta">
       <span class="ui-badge warning">评审稿，待批准</span>
-      <span>2026-12-16 增量草案</span>
+      <span>2026-12-16 对齐草案 v0</span>
       <span>完全离线本地文件</span>
-      <span>不代表最终已批准规格，技术行为待审计结论确认</span>
+      <span>依据桌面执行反馈规格草案 v0 与 2026-12-16 裁决，仍待 owner 批准</span>
     </div>
     <section class="fx-rel" aria-label="与上一稿的关系">
       <div>
@@ -1296,19 +1316,19 @@
       <div>
         <b>本次增量</b>
         <ul>
-          <li>自动化运行记录固定时间、状态与右侧「查看结果」，点击该行直接打开结果抽屉，并区分「核对结果」与「重新执行」。</li>
-          <li>空筛选同步清空主区详情，非法时间标出原文片段并等待修正，统计口径区分已结束与运行中。</li>
-          <li>时间线连续空回合回归正常文档流，宽代码与宽表局部横滚，队列标明「将在下一步接入」，停止立即呈现「正在停止」。</li>
-          <li>右栏跨运行与预览切换保留「本次产出」，历史安装卡分开展示当次结果与当前连接。</li>
-          <li>定制中心保留其余来源结果并提供单源重试，同名助手保留来源标签，PDF 重测给出独立结果与时间，加载中不误报为空。</li>
+          <li>自动化运行记录固定时间、状态与右侧「查看结果」，点击该行直接打开结果抽屉，并区分「重新查看」与「重新运行」。</li>
+          <li>空筛选同步清空主区详情，非法时间标出原文片段并等待修正，运行计数分列已结束、待确认、跳过与运行中，停止留在原行直到状态变化。</li>
+          <li>时间线连续空回合回归正常文档流并沿用已批空回答文案，宽代码与宽表局部横滚，队列标明「将在下一步接入」或「本轮结束后发送」，停止支持未确认恢复。</li>
+          <li>右栏跨运行与预览切换保留「本次产出」，历史安装卡分开展示当次结果与当前连接（含读取中、已移除、读取失败、未观测到）。</li>
+          <li>定制中心提供「按原词重试」并在重试期间保留其余来源已显示结果，同名助手保留来源标签，PDF 重测给出本次结果及失败原因，加载中不误报为空。</li>
         </ul>
       </div>
       <div>
-        <b>组件库与原因</b>
+        <b>组件库与样例口径</b>
         <ul>
-          <li>全部组合自既有标准组件，不新增独立卡片样式或私有令牌，不新增用户限制或独立设置项。</li>
-          <li>所有样例均来自脱敏后的真机测试记录，不含真实会话编号、本机路径、正文或个人项目内容。</li>
-          <li>样本中的「正式报告」仅在归属已核对且受权时展示，未核实时降级隐藏主报告入口。</li>
+          <li>全部组合自既有标准组件，不新增独立卡片样式或私有令牌，不新增用户限制、独立设置项或设置页全局失败历史。</li>
+          <li>样例取材自脱敏后的真机测试记录，不含真实会话编号、本机路径、正文或个人项目内容。未在真机观测到的状态统一标为「模拟」，仅作界面示例。</li>
+          <li>「正式报告」仅在归属已核实且受权时展示，未核实时隐藏主报告入口，受权目录内的未核实文件仅作静态列示且不可直接预览。</li>
         </ul>
       </div>
     </section>
@@ -1343,26 +1363,28 @@
   <section class="fx-sec" id="result" aria-labelledby="h-result">
     <div class="fx-pad">
       <div class="fx-sec-h">
-        <h2 id="h-result">单次运行结果与诊断历史</h2>
+        <h2 id="h-result">单次运行结果与当前诊断</h2>
         <code>#result</code>
       </div>
       <div class="fx-demo" aria-label="结果状态演示控制">
         <span class="fx-demo-grp">
           <span>运行状态</span>
           <span class="ui-seg sm" role="radiogroup" aria-label="结果抽屉状态">
-            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-0900" aria-checked="true">已存部分结果</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-0900" aria-checked="true">延迟完成</button>
             <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1214-0900" aria-checked="false">成功有报告</button>
-            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0230" aria-checked="false">仅答复无报告</button>
-            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0231" aria-checked="false">正在核对</button>
-            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1216-0900" aria-checked="false">运行中</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0230" aria-checked="false">仅答复</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-2134" aria-checked="false">结果待确认</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0231" aria-checked="false">正在重新查看</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1216-0900" aria-checked="false">运行中（模拟）</button>
             <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0232" aria-checked="false">已停止</button>
-            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-2134" aria-checked="false">真实失败</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="sim-partial" aria-checked="false">失败含文件（模拟）</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="sim-failed" aria-checked="false">真实失败（模拟）</button>
           </span>
         </span>
         <span class="fx-demo-grp" id="res-auth-grp">
-          <span>主报告归属</span>
-          <span class="ui-seg sm" role="radiogroup" aria-label="主报告归属状态">
-            <button type="button" class="ui-seg-item" role="radio" data-res-auth="verified" aria-checked="true">已核对</button>
+          <span>项目目录受权</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="主报告与目录归属状态">
+            <button type="button" class="ui-seg-item" role="radio" data-res-auth="verified" aria-checked="true">已核实</button>
             <button type="button" class="ui-seg-item" role="radio" data-res-auth="unverified" aria-checked="false">未核实</button>
           </span>
         </span>
@@ -1373,7 +1395,7 @@
       <div class="fx-subgrid">
         <figure class="fx-cmp full" id="result-diagnostics" data-shot="result-diagnostics">
           <figcaption>
-            <span>设置与诊断（当前问题与历史记录分列）</span>
+            <span>设置与诊断（仅列当前未恢复问题）</span>
             <span class="end">
               <span class="ui-seg sm" role="radiogroup" aria-label="当前未恢复问题">
                 <button type="button" class="ui-seg-item" role="radio" data-diag-cur="0" aria-checked="true">当前正常</button>
@@ -1399,14 +1421,17 @@
           <span>场景</span>
           <span class="ui-seg sm" role="radiogroup" aria-label="对话场景">
             <button type="button" class="ui-seg-item" role="radio" data-conv-mode="timeline" aria-checked="true">时间线与控制</button>
-            <button type="button" class="ui-seg-item" role="radio" data-conv-mode="reconcile" aria-checked="false">新会话首发核对</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-mode="reconcile" aria-checked="false">新会话首发核实</button>
           </span>
         </span>
         <span class="fx-demo-grp" id="conv-live-grp">
           <span>历史安装卡当前连接</span>
           <span class="ui-seg sm" role="radiogroup" aria-label="历史安装卡当前连接">
-            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="unchecked" aria-checked="true">未在本次检查</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="unchecked" aria-checked="true">未观测到</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="loading" aria-checked="false">读取中</button>
             <button type="button" class="ui-seg-item" role="radio" data-conv-conn="connected" aria-checked="false">已连接</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="removed" aria-checked="false">已移除</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="error" aria-checked="false">读取失败</button>
             <button type="button" class="ui-seg-item" role="radio" data-conv-conn="offline" aria-checked="false">已离线</button>
           </span>
         </span>
@@ -1450,7 +1475,7 @@
             <span class="end">
               <span class="ui-seg sm" role="radiogroup" aria-label="PDF 测试模拟结果">
                 <button type="button" class="ui-seg-item" role="radio" data-pdf-outcome="ok" aria-checked="true">通过</button>
-                <button type="button" class="ui-seg-item" role="radio" data-pdf-outcome="fail" aria-checked="false">失败</button>
+                <button type="button" class="ui-seg-item" role="radio" data-pdf-outcome="fail" aria-checked="false">失败（模拟）</button>
               </span>
             </span>
           </figcaption>
@@ -1481,7 +1506,6 @@
 (function () {
   "use strict";
 
-  const BRAND_SRC = "../../../packages/ui-mac/src/renderer/brand/brand-mark.png";
   const ic = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
   const br = (name, cls = "") => `<svg class="brand${cls ? " " + cls : ""}" aria-hidden="true"><use href="#b-${name}"/></svg>`;
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1496,71 +1520,73 @@
   const statusEl = (tone, label, variant = "") =>
     `<span class="ui-status ${tone}${variant ? " " + variant : ""}"><i class="d"></i><span class="lbl">${esc(label)}</span></span>`;
 
-  /* ── 脱敏样例数据（仅取材自 QA 报告与根因基线） ── */
+  /* ── 脱敏样例数据（真机记录与标注为「模拟」的界面示例） ── */
   const RUNS = {
     "r-1216-0900": {
       key: "r-1216-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-16 09:00", fullTime: "2026-12-16 09:00",
-      tone: "running", label: "运行中", kind: "active",
-      duration: "00:08", durationLong: "已用 8 秒", exec: "本机",
-      summary: "正在汇总工作区记录",
+      tone: "running", label: "运行中", kind: "active", simulated: true,
+      duration: "00:08", durationSec: null, durationLong: "已用 8 秒", exec: "本机",
+      summary: "正在汇总工作区记录（模拟）",
       hasSession: true, hasRunDir: false,
-      diag: { scope: "当前运行", stage: "执行中", category: "正常进行", at: "2026-12-16 09:00:08", link: "已关联本次运行与会话" },
+      diag: { scope: "当前运行（模拟）", stage: "执行中", category: "正常进行", at: "2026-12-16 09:00:08", link: "已关联本次运行与会话" },
       files: [],
     },
     "r-1215-2134": {
       key: "r-1215-2134", taskId: "standup", taskName: "每日站会摘要",
       started: "12-15 21:34", fullTime: "2026-12-15 21:34",
-      tone: "error", label: "失败", kind: "failed",
-      duration: "00:13", durationLong: "13 秒", exec: "本机",
-      summary: "读取执行结果时连接中断，未生成报告",
-      reason: "读取执行结果时连接中断，未找到已保存的答复或报告",
+      tone: "pending", label: "结果待确认", kind: "pending-check", recheckOutcome: "still-pending",
+      duration: "00:13", durationSec: null, durationLong: "回执 13 秒中断", exec: "本机",
+      summary: "读取执行结果时连接中断，尚未读到持久终态",
+      reason: "读取执行结果时连接中断，只读记录中尚未见到持久终态，无法判定为失败",
       hasSession: true, hasRunDir: true,
-      diag: { scope: "历史记录", stage: "读取执行结果", category: "传输连接中断", at: "2026-12-15 21:34:39", link: "仅有运行状态记录，未见持久完成记录" },
+      diag: { scope: "历史记录", stage: "读取执行结果", category: "传输连接中断，终态待确认", at: "2026-12-15 21:34:39", link: "仅有运行状态与两条助手记录，未见持久结束记录" },
       diagOpen: true,
       files: [],
     },
     "r-1215-0900": {
       key: "r-1215-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-15 09:00", fullTime: "2026-12-15 09:00",
-      tone: "warning", label: "已存部分结果", kind: "partial",
-      duration: "00:12", durationLong: "12 秒", exec: "本机",
-      summary: "状态记录在 12 秒处中断，已找到摘要、正式报告与 3 份明细表",
-      reason: "状态记录在 12 秒处中断，关联文件写入时间晚于该记录",
+      tone: "success", label: "已完成", kind: "late-success", recheckOutcome: "late-success",
+      duration: "—", durationSec: null, durationLong: "09:13 完成", exec: "本机",
+      summary: "回执在 12 秒处中断，原会话已于 09:13 完成",
+      reconcileNote: "调度记录曾在 09:00:12 写下传输中断，原会话继续执行并于 09:13 完成，无需重新运行",
       hasSession: true, hasRunDir: true,
       hasSummary: true,
       reportTitle: "2026-12-15 站会报告",
-      reportMeta: "标注 09:10 EST，已完成关联写入核对，正文与业务数字已脱敏",
-      summaryMeta: "运行目录摘要与正式报告正文不同，正文已脱敏",
-      diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-15 09:00:12", link: "已关联本次运行与会话，存在后续写入记录" },
+      reportMeta: "09:12 写入，已核实当次写入回执，正文与业务数字已脱敏",
+      summaryMeta: "09:13 写入，运行目录独立摘要，正文与正式报告不同，已脱敏",
+      diag: { scope: "历史记录", stage: "等待执行完成", category: "曾发生传输中断，原会话已完成", at: "2026-12-15 09:13:49", link: "09:00:12 曾记录中断，原会话于 09:13:49 持久完成" },
       diagOpen: true,
       files: [
-        { id: "f-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "09:12 写入，项目产物", kind: "md", requiresAuth: true },
+        { id: "f-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核实写入", badgeTone: "success", meta: "09:12 写入，项目产物", kind: "md", requiresAuth: true },
         { id: "f-sum", name: "report.md", icon: "file-text", role: "运行摘要", badge: "运行目录", badgeTone: "", meta: "09:13 写入，独立于正式报告", kind: "sum", requiresAuth: false },
-        { id: "f-t1", name: "merged-items.tsv", icon: "file-sheet", role: "明细表 1", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
-        { id: "f-t2", name: "open-items.tsv", icon: "file-sheet", role: "明细表 2", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
-        { id: "f-t3", name: "review-items.tsv", icon: "file-sheet", role: "明细表 3", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
+      ],
+      folderItems: [
+        { name: "目录内表格 1 (.tsv)", meta: "仅见于项目目录，未核实是否由本次写入" },
+        { name: "目录内表格 2 (.tsv)", meta: "仅见于项目目录，未核实是否由本次写入" },
+        { name: "目录内表格 3 (.tsv)", meta: "仅见于项目目录，未核实是否由本次写入" },
       ],
     },
     "r-1214-0900": {
       key: "r-1214-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-14 09:00", fullTime: "2026-12-14 09:00",
       tone: "success", label: "已完成", kind: "ok",
-      duration: "03:31", durationLong: "3 分 31 秒", exec: "本机",
-      summary: "已汇总上一个工作日的合并记录与待处理议题，已生成当天站会报告与三份明细表，全部关联文件已完成核对",
+      duration: "03:31", durationSec: 211, durationLong: "3 分 31 秒", exec: "本机",
+      summary: "已生成当天站会报告，运行摘要与最终助手答复一致",
       hasSession: true, hasRunDir: true,
       reportTitle: "2026-12-14 站会报告",
       reportMeta: "运行摘要与最终助手答复一致，正文与业务数字已脱敏",
       diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-14 09:04:25", link: "已关联本次运行与会话" },
       files: [
-        { id: "f-14-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "运行摘要与最终答复一致", kind: "md", requiresAuth: true },
+        { id: "f-14-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核实写入", badgeTone: "success", meta: "运行摘要与最终答复一致", kind: "md", requiresAuth: true },
       ],
     },
     "r-1211-0900": {
       key: "r-1211-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-11 09:00", fullTime: "2026-12-11 09:00",
       tone: "cancelled", label: "已停止", kind: "stopped",
-      duration: "00:05", durationLong: "5 秒", exec: "本机",
+      duration: "00:05", durationSec: 5, durationLong: "5 秒", exec: "本机",
       summary: "已由你停止",
       hasSession: true, hasRunDir: true,
       diag: { scope: "历史记录", stage: "手动停止", category: "已中断", at: "2026-12-11 09:00:05", link: "已关联本次运行与会话" },
@@ -1569,10 +1595,9 @@
     "r-1210-0900": {
       key: "r-1210-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-10 09:00", fullTime: "2026-12-10 09:00",
-      tone: "success", label: "已完成", kind: "answer-only",
-      duration: "03:31", durationLong: "3 分 31 秒", exec: "本机",
-      summary: "已完成，仅有文字答复，未生成报告文件",
-      replyText: "已完成本次汇总，结果以文字答复保存，本次未生成独立报告文件（正文已脱敏）。",
+      tone: "success", label: "已完成", kind: "ok",
+      duration: "03:31", durationSec: 211, durationLong: "3 分 31 秒", exec: "本机",
+      summary: "已完成",
       hasSession: true, hasRunDir: true,
       diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-10 09:03:31", link: "已关联本次运行与会话" },
       files: [],
@@ -1581,32 +1606,52 @@
       key: "r-1209-0900", taskId: "standup", taskName: "每日站会摘要",
       started: "12-09 09:00", fullTime: "2026-12-09 09:00",
       tone: "success", label: "已完成", kind: "ok",
-      duration: "02:07", durationLong: "2 分 7 秒", exec: "本机",
-      summary: "已生成当天站会报告",
+      duration: "02:07", durationSec: 127, durationLong: "2 分 7 秒", exec: "本机",
+      summary: "已完成",
       hasSession: true, hasRunDir: true,
-      reportTitle: "2026-12-09 站会报告",
-      reportMeta: "正文与业务数字已脱敏",
       diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-09 09:02:07", link: "已关联本次运行与会话" },
+      files: [],
+    },
+    "sim-partial": {
+      key: "sim-partial", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-08 14:00", fullTime: "2026-12-08 14:00",
+      tone: "error", label: "失败", kind: "failed-partial", simulated: true,
+      duration: "00:42", durationSec: 42, durationLong: "42 秒", exec: "本机",
+      summary: "执行失败，已保存 1 份已核实文件（模拟）",
+      reason: "工具返回明确错误，终止前已写入 1 份已核实文件",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录（模拟）", stage: "执行工具", category: "明确错误，含部分交付", at: "2026-12-08 14:00:42", link: "已关联本次运行与写入回执（模拟）" },
       files: [
-        { id: "f-09-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "项目产物", kind: "md", requiresAuth: true },
+        { id: "f-sim-p", name: "draft-summary.md", icon: "file-text", role: "部分草稿", badge: "已核实写入", badgeTone: "success", meta: "失败前由本次会话写入（模拟）", kind: "md", requiresAuth: false },
       ],
     },
-    "r-1208-0900": {
-      key: "r-1208-0900", taskId: "standup", taskName: "每日站会摘要",
+    "sim-failed": {
+      key: "sim-failed", taskId: "standup", taskName: "每日站会摘要",
       started: "12-08 09:00", fullTime: "2026-12-08 09:00",
-      tone: "error", label: "失败", kind: "failed",
-      duration: "00:14", durationLong: "14 秒", exec: "本机",
-      summary: "读取执行结果时连接中断",
-      reason: "读取执行结果时连接中断，未找到已保存的答复或报告",
+      tone: "error", label: "失败", kind: "failed", simulated: true,
+      duration: "00:18", durationSec: 18, durationLong: "18 秒", exec: "本机",
+      summary: "模型返回明确错误，未生成报告（模拟）",
+      reason: "模型返回明确错误，本次未生成答复或报告",
       hasSession: true, hasRunDir: true,
-      diag: { scope: "历史记录", stage: "读取执行结果", category: "传输连接中断", at: "2026-12-08 09:00:14", link: "仅有运行状态记录" },
+      diag: { scope: "历史记录（模拟）", stage: "模型生成", category: "明确错误", at: "2026-12-08 09:00:18", link: "已关联本次运行与会话（模拟）" },
+      diagOpen: true,
+      files: [],
+    },
+    "sim-skipped": {
+      key: "sim-skipped", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-07 09:00", fullTime: "2026-12-07 09:00",
+      tone: "warning", label: "已跳过", kind: "skipped", simulated: true,
+      duration: "—", durationSec: null, durationLong: "未执行", exec: "本机",
+      summary: "上一次尚未结束，本次跳过（模拟）",
+      hasSession: false, hasRunDir: false,
+      diag: { scope: "历史记录（模拟）", stage: "排程触发", category: "因前次未结束而跳过", at: "2026-12-07 09:00:00", link: "未创建新会话（模拟）" },
       files: [],
     },
     "t-1216-0232": {
       key: "t-1216-0232", taskId: "reply", taskName: "定时回复核验",
       started: "12-16 02:32", fullTime: "2026-12-16 02:32",
       tone: "cancelled", label: "已停止", kind: "stopped",
-      duration: "00:05", durationLong: "5 秒", exec: "本机",
+      duration: "00:05", durationSec: 5, durationLong: "5 秒", exec: "本机",
       summary: "已由你停止",
       hasSession: true, hasRunDir: true,
       diag: { scope: "历史记录", stage: "手动停止", category: "已中断", at: "2026-12-16 02:32:29", link: "会话已记录中断" },
@@ -1615,10 +1660,10 @@
     "t-1216-0231": {
       key: "t-1216-0231", taskId: "reply", taskName: "定时回复核验",
       started: "12-16 02:31", fullTime: "2026-12-16 02:31",
-      tone: "warning", label: "结果待核对", kind: "checking-demo",
-      duration: "00:15", durationLong: "15 秒", exec: "本机",
-      summary: "传输连接中断，待核对原会话结果",
-      reason: "传输连接中断，正在核对原会话是否已完成，不会重复执行",
+      tone: "pending", label: "结果待确认", kind: "checking-demo", recheckOutcome: "succeeded",
+      duration: "00:15", durationSec: 15, durationLong: "15 秒", exec: "本机",
+      summary: "传输连接中断，结果待确认",
+      reason: "传输连接中断，尚未确认原会话是否完成，不会自动重新运行",
       hasSession: true, hasRunDir: true,
       diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-16 02:32:01", link: "已关联原运行与会话" },
       files: [],
@@ -1626,22 +1671,22 @@
     "t-1216-0230": {
       key: "t-1216-0230", taskId: "reply", taskName: "定时回复核验",
       started: "12-16 02:30", fullTime: "2026-12-16 02:30",
-      tone: "success", label: "已核实", kind: "answer-only",
-      duration: "00:15", durationLong: "15 秒", exec: "本机",
-      summary: "已核实文字答复，未生成报告文件",
+      tone: "success", label: "已完成", kind: "answer-only",
+      duration: "00:15", durationSec: 15, durationLong: "15 秒", exec: "本机",
+      summary: "已完成，仅有文字答复，未生成报告文件",
       replyText: "定时任务测试成功",
-      reconcileNote: "当次状态记录曾出现传输中断，核对原会话后已读到上述答复，未重新执行",
+      reconcileNote: "当次状态记录曾出现传输中断，重新查看原会话后已读到上述答复，未重新运行",
       hasSession: true, hasRunDir: true,
-      diag: { scope: "历史记录", stage: "核对原会话", category: "曾发生传输中断，已读回结果", at: "2026-12-16 02:30:15", link: "已关联原运行与会话" },
+      diag: { scope: "历史记录", stage: "重新查看原会话", category: "曾发生传输中断，已读回结果", at: "2026-12-16 02:30:15", link: "已关联原运行与会话" },
       files: [],
     },
     "t-1216-0146": {
       key: "t-1216-0146", taskId: "reply", taskName: "定时回复核验",
       started: "12-16 01:46", fullTime: "2026-12-16 01:46",
-      tone: "warning", label: "结果待核对", kind: "pending-check",
-      duration: "00:14", durationLong: "14 秒", exec: "本机",
-      summary: "传输连接中断，原会话结果待核对",
-      reason: "状态记录显示传输中断，原会话可能已完成",
+      tone: "pending", label: "结果待确认", kind: "pending-check", recheckOutcome: "succeeded",
+      duration: "00:14", durationSec: 14, durationLong: "14 秒", exec: "本机",
+      summary: "传输连接中断，结果待确认",
+      reason: "状态记录显示传输中断，原会话可能已完成，可重新查看",
       hasSession: true, hasRunDir: true,
       diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-16 01:46:26", link: "已关联原运行与会话" },
       files: [],
@@ -1653,7 +1698,7 @@
       id: "standup", name: "每日站会摘要", scope: "local", enabled: true,
       schedule: "每个工作日 09:00", project: "默认项目", next: "明天 09:00",
       prompt: "每个工作日早上 9 点，汇总上一个工作日的合并记录与待处理事项，生成站会报告。",
-      history: ["r-1215-2134", "r-1215-0900", "r-1214-0900", "r-1211-0900", "r-1210-0900", "r-1209-0900", "r-1208-0900"],
+      history: ["r-1215-2134", "r-1215-0900", "r-1214-0900", "r-1211-0900", "r-1210-0900", "r-1209-0900", "sim-partial", "sim-failed", "sim-skipped"],
       activeKey: "r-1216-0900",
     },
     {
@@ -1686,11 +1731,13 @@
       mode: "task", // task | new
       taskId: "standup",
       tab: "runs", // runs | content | settings
-      showActive: true,
+      activeByTask: { standup: "r-1216-0900" },
+      activePhase: { "r-1216-0900": "running" },
       sheetKey: null,
       sheetPreviewFile: null,
       checking: new Set(),
       checkedOk: new Set(),
+      checkedStillPending: new Set(),
       newRunsAdded: 0,
       newForm: {
         text: "每天 25:61，汇总当天待处理事项",
@@ -1700,15 +1747,17 @@
       },
       pauseAll: false,
       loginItem: true,
-      diagOpen: new Set(["r-1215-0900", "r-1215-2134"]),
+      diagOpen: new Set(["r-1215-0900", "r-1215-2134", "sim-failed"]),
     },
     result: {
       key: "r-1215-0900",
       authVerified: true,
+      activePhase: { "r-1216-0900": "running" },
       checking: new Set(["t-1216-0231"]),
       checkedOk: new Set(),
+      checkedStillPending: new Set(),
       previewFile: null,
-      diagOpen: new Set(["r-1215-0900", "r-1215-2134"]),
+      diagOpen: new Set(["r-1215-0900", "r-1215-2134", "sim-failed"]),
       copied: false,
       reRunNotice: "",
       diagCurrentCount: 0,
@@ -1716,12 +1765,15 @@
     conv: {
       mode: "timeline", // timeline | reconcile
       reconcileStep: "checking", // checking | found | rejected
-      liveConn: "unchecked", // unchecked | connected | offline
+      liveConn: "unchecked", // unchecked | loading | connected | removed | error | offline
       stepsOpen: false,
-      genState: "running", // running | stopping | stopped
-      queued: [{ id: "q1", text: "停在第 10 条即可" }],
+      genState: "running", // running | stopping | stop-failed | stopped
+      queued: [
+        { id: "q1", text: "停在第 10 条即可", mode: "steer" },
+        { id: "q2", text: "完成后整理成要点", mode: "queue" },
+      ],
+      sentTurns: [],
       draft: "",
-      editTarget: null, // { time, text }
       railTab: "files", // files | review | terminal | preview
       filesFilter: "produced", // all | produced
       filesScope: "session", // session | project
@@ -1739,7 +1791,7 @@
       officeTab: "conns", // conns | tools | skills | calls
       pdfState: "idle", // idle | testing | ok | fail
       pdfOutcome: "ok", // ok | fail
-      pdfLast: "上次测试 02:41 通过",
+      pdfLast: "尚未重新测试",
       packLoad: "loading", // loading | ready
       packDetailLoad: "loading",
     },
@@ -1823,6 +1875,90 @@
     return out;
   }
 
+  function getActiveKey(task, ctx) {
+    if (ctx === "runs") return state.runs.activeByTask[task.id] || null;
+    const sel = RUNS[state.result.key];
+    return sel && sel.kind === "active" && sel.taskId === task.id ? sel.key : null;
+  }
+
+  function getEffectiveRun(runKey, ctx) {
+    const r = RUNS[runKey];
+    const bucket = ctx === "runs" ? state.runs : state.result;
+    if (r.kind === "active") {
+      const phase = bucket.activePhase[runKey] || "running";
+      if (phase === "stopping") return { r, phase, tone: "pending", label: "正在停止", summary: "正在请求停止，等待终态确认", bucketKind: "running" };
+      if (phase === "stop-failed") return { r, phase, tone: "error", label: "停止未确认", summary: "停止未能生效，仍可重试停止或打开会话", bucketKind: "running" };
+      if (phase === "stopped") return { r, phase, tone: "cancelled", label: "已停止", summary: "已由你停止", bucketKind: "stopped" };
+      return { r, phase: "running", tone: "running", label: "运行中", summary: r.summary, bucketKind: "running" };
+    }
+    const isChecking = bucket.checking.has(runKey);
+    const isCheckedOk = bucket.checkedOk.has(runKey);
+    const isStillPending = bucket.checkedStillPending.has(runKey);
+    if (isChecking) {
+      return { r, isChecking: true, isCheckedOk: false, isStillPending: false, tone: "running", label: "正在重新查看", summary: "正在重新查看原会话结果，不会重新运行", bucketKind: r.kind === "late-success" ? "ok" : "pending" };
+    }
+    if (isCheckedOk) {
+      if (r.recheckOutcome === "late-success") {
+        return { r, isChecking: false, isCheckedOk: true, isStillPending: false, tone: "success", label: "已完成", summary: "已重新查看，原会话于 09:13 完成，未重新运行", bucketKind: "ok" };
+      }
+      return { r, isChecking: false, isCheckedOk: true, isStillPending: false, tone: "success", label: "已完成", summary: "已重新查看，原会话已完成，未生成报告文件", bucketKind: "ok" };
+    }
+    if (isStillPending) {
+      return { r, isChecking: false, isCheckedOk: false, isStillPending: true, tone: "pending", label: "结果待确认", summary: "已重新查看，仍未读到持久终态", bucketKind: "pending" };
+    }
+    const bucketKind = (r.kind === "ok" || r.kind === "answer-only" || r.kind === "late-success")
+      ? "ok"
+      : (r.kind === "pending-check" || r.kind === "checking-demo")
+        ? "pending"
+        : r.kind === "skipped"
+          ? "skipped"
+          : r.kind === "stopped"
+            ? "stopped"
+            : "failed";
+    return { r, isChecking: false, isCheckedOk: false, isStillPending: false, tone: r.tone, label: r.label, summary: r.summary, bucketKind };
+  }
+
+  function formatDurationAvg(sec) {
+    const rounded = Math.round(sec);
+    const m = Math.floor(rounded / 60);
+    const s = rounded % 60;
+    if (m === 0) return `${s} 秒`;
+    return `${m} 分 ${s} 秒`;
+  }
+
+  function computeStats(task, ctx) {
+    const activeKey = getActiveKey(task, ctx);
+    const keys = [...(activeKey && !task.history.includes(activeKey) ? [activeKey] : []), ...task.history];
+    let ok = 0;
+    let finished = 0;
+    let pending = 0;
+    let skipped = 0;
+    let running = 0;
+    const okDurs = [];
+    for (const k of keys) {
+      const eff = getEffectiveRun(k, ctx);
+      if (eff.bucketKind === "ok") {
+        ok += 1;
+        finished += 1;
+        if (typeof eff.r.durationSec === "number") okDurs.push(eff.r.durationSec);
+      } else if (eff.bucketKind === "stopped" || eff.bucketKind === "failed") {
+        finished += 1;
+      } else if (eff.bucketKind === "pending") {
+        pending += 1;
+      } else if (eff.bucketKind === "skipped") {
+        skipped += 1;
+      } else if (eff.bucketKind === "running") {
+        running += 1;
+      }
+    }
+    const avgText = okDurs.length ? formatDurationAvg(okDurs.reduce((a, b) => a + b, 0) / okDurs.length) : "—";
+    const parts = [`已结束 ${finished} 次`];
+    if (pending > 0) parts.push(`待确认 ${pending} 次`);
+    if (skipped > 0) parts.push(`已跳过 ${skipped} 次`);
+    if (running > 0) parts.push(`运行中 ${running} 次`);
+    return { keys, total: keys.length, ok, finished, pending, skipped, running, avgText, footText: parts.join("，") };
+  }
+
   function autoSidebar(ctx) {
     const f = ctx === "runs" ? state.runs.filter : "all";
     const visible = TASKS.filter((t) => f === "all" || t.scope === f);
@@ -1831,9 +1967,24 @@
       : (RUNS[state.result.key]?.taskId || "standup");
     const itemsHtml = visible.length
       ? visible.map((t) => {
-          const isRunning = ctx === "runs" && t.id === "standup" && state.runs.showActive;
-          const st = isRunning ? "running" : (!t.enabled || state.runs.pauseAll) ? "idle" : "error";
-          const when = isRunning ? "运行中 00:08" : (!t.enabled || state.runs.pauseAll) ? "已暂停" : "上次失败 12-15";
+          const ak = getActiveKey(t, ctx);
+          const aEff = ak ? getEffectiveRun(ak, ctx) : null;
+          let st = "idle";
+          let when = "已暂停";
+          if (aEff && aEff.bucketKind === "running") {
+            st = aEff.tone;
+            when = aEff.phase === "stopping" ? "正在停止" : aEff.phase === "stop-failed" ? "停止未确认" : `运行中 ${aEff.r.duration}`;
+          } else if (t.enabled && !state.runs.pauseAll) {
+            const latestKey = ak || t.history[0];
+            if (latestKey) {
+              const lEff = getEffectiveRun(latestKey, ctx);
+              st = lEff.tone;
+              when = `${lEff.label} ${lEff.r.started.slice(0, 5)}`;
+            } else {
+              st = "idle";
+              when = "尚未运行";
+            }
+          }
           const on = t.id === activeId ? " is-on" : "";
           return `<button type="button" class="cs-item two ef-side-btn${on}" data-pick-task="${t.id}" data-ctx="${ctx}">
             ${statusEl(st, "", "only")}
@@ -1866,35 +2017,22 @@
     </aside>`;
   }
 
-  function renderRunTable(task, ctx, selectedKey) {
-    const showActive = ctx === "runs" ? (task.id === "standup" && state.runs.showActive) : false;
-    const keys = [...(showActive && task.activeKey ? [task.activeKey] : []), ...task.history];
-    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
-    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
+  function renderRunTable(task, ctx, selectedKey, stats) {
+    const { keys, footText } = stats;
 
     if (!keys.length) {
-      return `<div class="ui-table-wrap"><div class="ui-empty"><span class="art">${ic("clock", "s18")}</span><h4>还没运行过</h4><div class="acts"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}">${ic("play", "s14")}立即运行</button></div></div></div>`;
+      return `<div class="ui-table-wrap"><div class="ui-empty"><span class="art">${ic("clock", "s18")}</span><h4>还没运行过</h4><div class="acts"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}" data-ctx="${ctx}">${ic("play", "s14")}立即运行</button></div></div></div>`;
     }
 
     const rowsHtml = keys.map((k) => {
-      const r = RUNS[k];
-      const isChecking = checkingSet.has(k);
-      const isCheckedOk = checkedOkSet.has(k);
-      const tone = isChecking ? "running" : isCheckedOk && r.kind !== "partial" ? "success" : r.tone;
-      const label = isChecking ? "正在核对" : isCheckedOk && r.kind !== "partial" ? "已核实" : r.label;
-      const summary = isChecking
-        ? "正在核对原会话结果，不会重新执行"
-        : isCheckedOk && r.kind === "partial"
-          ? "已核对，摘要、正式报告与 3 份明细表均在原位"
-          : isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo")
-            ? "已核实原会话答复，未生成报告文件"
-            : r.summary;
+      const eff = getEffectiveRun(k, ctx);
+      const r = eff.r;
       const sel = selectedKey === k ? " is-selected" : "";
       return `<tr class="${sel}" data-row-open="${k}" data-ctx="${ctx}">
         <td class="num">${esc(r.started)}</td>
-        <td>${statusEl(tone, label)}</td>
+        <td>${statusEl(eff.tone, eff.label)}</td>
         <td class="n c-dur-c">${esc(r.duration)}</td>
-        <td class="c-sum-c"><span class="ef-run-summary${r.kind === "active" ? " dim" : ""}">${esc(summary)}</span></td>
+        <td class="c-sum-c"><span class="ef-run-summary${eff.bucketKind === "running" ? " dim" : ""}">${esc(eff.summary)}</span></td>
         <td class="c-act-cell">
           <div class="ef-run-acts">
             <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-open-result="${k}" data-ctx="${ctx}">查看结果</button>
@@ -1903,11 +2041,6 @@
         </td>
       </tr>`;
     }).join("");
-
-    const finishedCount = task.history.length;
-    const footText = showActive
-      ? `已结束 ${finishedCount} 次，运行中 1 次`
-      : `已结束 ${finishedCount} 次`;
 
     return `<div class="ui-table-wrap">
       <table class="ui-table ef-run-table" aria-label="运行记录">
@@ -1938,34 +2071,22 @@
   function renderResultSheet(runKey, ctx, isStatic) {
     const r = RUNS[runKey];
     if (!r) return "";
-    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
-    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
-    const diagOpenSet = ctx === "runs" ? state.runs.diagOpen : state.result.diagOpen;
+    const bucket = ctx === "runs" ? state.runs : state.result;
+    const diagOpenSet = bucket.diagOpen;
     const previewFileId = ctx === "runs" ? state.runs.sheetPreviewFile : state.result.previewFile;
     const authVerified = ctx === "result" ? state.result.authVerified : true;
-
-    const isChecking = checkingSet.has(runKey);
-    const isCheckedOk = checkedOkSet.has(runKey);
-    const tone = isChecking ? "running" : isCheckedOk && r.kind !== "partial" ? "success" : r.tone;
-    const label = isChecking ? "正在核对" : isCheckedOk && r.kind !== "partial" ? "已核实" : r.label;
-    const canCheck = ["partial", "failed", "pending-check", "checking-demo"].includes(r.kind) && !isCheckedOk;
+    const eff = getEffectiveRun(runKey, ctx);
+    const { tone, label, isChecking, isCheckedOk, isStillPending } = eff;
+    const canPrimaryCheck = ["pending-check", "checking-demo"].includes(r.kind) && !isCheckedOk;
+    const canSecondaryCheck = r.kind === "late-success";
 
     let bodyHtml = "";
 
     if (previewFileId) {
       const f = r.files.find((x) => x.id === previewFileId);
-      const pvContent = f && f.kind === "tsv"
-        ? `<div class="ef-preview-tbl"><table>
-            <thead><tr><th>条目</th><th>类别</th><th>状态</th><th>备注</th></tr></thead>
-            <tbody>
-              <tr><td class="num">01</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
-              <tr><td class="num">02</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
-              <tr><td class="num">03</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
-            </tbody>
-          </table></div>`
-        : `<div class="ef-card">
+      const pvContent = `<div class="ef-card">
             <div class="ef-card-h"><b>${esc(f ? f.role : "预览")}</b><span class="ui-badge ${f?.badgeTone || ""}">${esc(f?.badge || "")}</span></div>
-            <p>${f?.kind === "sum" ? "此处展示运行目录保存的当次摘要，正文与业务数字已脱敏。" : "此处展示已完成归属核对的正式报告，正文与业务数字已脱敏。"}</p>
+            <p>${f?.kind === "sum" ? "此处展示运行目录保存的独立摘要，正文与业务数字已脱敏。" : "此处展示已核实写入回执的文件内容，正文与业务数字已脱敏。"}</p>
           </div>`;
       bodyHtml = `
         <div class="ef-preview-bar">
@@ -1976,17 +2097,28 @@
         </div>
         ${pvContent}`;
     } else {
-      // 操作栏（仅保留当前状态相关动作，区分「核对结果」与「重新执行」）
+      // 操作栏（仅保留当前状态相关动作，区分「重新查看」与「重新运行」）
       const acts = [];
-      if (r.kind === "active") {
-        acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${ctx}">${ic("square", "s14")}停止本次</button>`);
+      if (r.kind === "active" && eff.phase !== "stopped") {
+        if (eff.phase === "stopping") {
+          acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" disabled aria-busy="true">${ic("loader", "s12 spin")}正在停止</button>`);
+          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-finish-auto-stop="${runKey}" data-ctx="${ctx}">模拟停止完成</button>`);
+          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-fail-auto-stop="${runKey}" data-ctx="${ctx}">模拟停止未确认</button>`);
+        } else {
+          acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${runKey}" data-ctx="${ctx}">${ic("square", "s14")}停止本次</button>`);
+          if (eff.phase === "stop-failed") {
+            acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-finish-auto-stop="${runKey}" data-ctx="${ctx}">模拟停止完成</button>`);
+          }
+        }
         acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-jump-conv>${ic("arrow-up-right", "s14")}打开会话</button>`);
       } else {
         if (isChecking) {
-          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm is-loading" disabled aria-busy="true">正在核对</button>`);
-          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-finish-check="${runKey}" data-ctx="${ctx}">模拟核对完成</button>`);
-        } else if (canCheck) {
-          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm" data-recheck="${runKey}" data-ctx="${ctx}">${ic("refresh", "s14")}核对结果</button>`);
+          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm" disabled aria-busy="true">${ic("loader", "s12 spin")}正在重新查看</button>`);
+          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-finish-check="${runKey}" data-ctx="${ctx}">模拟重新查看完成</button>`);
+        } else if (canPrimaryCheck) {
+          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm" data-recheck="${runKey}" data-ctx="${ctx}">${ic("refresh", "s14")}重新查看</button>`);
+        } else if (canSecondaryCheck) {
+          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-recheck="${runKey}" data-ctx="${ctx}">${ic("refresh", "s14")}重新查看</button>`);
         }
         if (r.hasSession) {
           acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-jump-conv>${ic("arrow-up-right", "s14")}打开会话</button>`);
@@ -1994,29 +2126,39 @@
         acts.push(`<button type="button" class="ui-iconbtn bordered sm" aria-label="本次结果更多操作" aria-haspopup="menu" aria-expanded="false" data-sheet-menu="${runKey}" data-ctx="${ctx}">${ic("more", "s14")}</button>`);
       }
 
-      const noticeHtml = isChecking
-        ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在核对原会话与已保存文件，不会发起新的执行。</div></div>`
-        : isCheckedOk && r.kind === "partial"
-          ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已完成核对，摘要、正式报告与 3 份明细表均为当次关联产物，未发起新的执行。</div></div>`
-          : isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo")
-            ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已完成核对，原会话已有答复，未发起新的执行。</div></div>`
-            : r.reason
-              ? `<div class="ui-notice ${r.kind === "failed" ? "error" : "warning"}" role="status">${ic(r.kind === "failed" ? "circle-alert" : "alert", "s16")}<div class="tx">${esc(r.reason)}</div></div>`
-              : r.reconcileNote
-                ? `<div class="ui-notice info" role="status">${ic("info", "s16")}<div class="tx">${esc(r.reconcileNote)}</div></div>`
-                : "";
+      let noticeHtml = "";
+      if (r.kind === "active" && eff.phase === "stopping") {
+        noticeHtml = `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">已发出停止请求，等待原运行确认结束，记录保留在当前行。</div></div>`;
+      } else if (r.kind === "active" && eff.phase === "stop-failed") {
+        noticeHtml = `<div class="ui-notice error" role="alert">${ic("circle-alert", "s16")}<div class="tx">停止未能生效，尚未收到中断确认，可重试停止或打开会话查看。</div></div>`;
+      } else if (isChecking) {
+        noticeHtml = `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在重新查看原会话与已保存文件，不会重新运行。</div></div>`;
+      } else if (isCheckedOk && r.recheckOutcome === "late-success") {
+        noticeHtml = `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已重新查看原会话，确认于 09:13 完成，未发起新的运行。</div></div>`;
+      } else if (isCheckedOk) {
+        noticeHtml = `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已重新查看，原会话已有答复，未发起新的运行。</div></div>`;
+      } else if (isStillPending) {
+        noticeHtml = `<div class="ui-notice warning" role="status">${ic("alert", "s16")}<div class="tx">已重新查看原会话，仍未读到持久终态，不会判定为失败，未发起新的运行。</div></div>`;
+      } else if (r.reason) {
+        const isErr = r.kind === "failed" || r.kind === "failed-partial";
+        noticeHtml = `<div class="ui-notice ${isErr ? "error" : "warning"}" role="status">${ic(isErr ? "circle-alert" : "alert", "s16")}<div class="tx">${esc(r.reason)}</div></div>`;
+      } else if (r.reconcileNote) {
+        noticeHtml = `<div class="ui-notice info" role="status">${ic("info", "s16")}<div class="tx">${esc(r.reconcileNote)}</div></div>`;
+      }
 
       const rerunBanner = ctx === "result" && state.result.reRunNotice
         ? `<div class="ui-notice info" role="status">${ic("play", "s16")}<div class="tx">${esc(state.result.reRunNotice)}</div></div>`
         : "";
 
-      // 核心内容块（正式报告 / 摘要 / 纯答复 / 停止 / 运行中）
+      // 核心内容块（正式报告 / 独立摘要 / 纯答复 / 停止 / 运行中 / 跳过）
       let primaryHtml = "";
-      if (r.kind === "active") {
-        primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>当前进展</b></div><p>任务正在本机执行，可打开会话查看过程或停止本次运行。</p></div>`;
-      } else if (r.kind === "stopped") {
+      if (r.kind === "active" && eff.phase !== "stopped") {
+        primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>当前进展</b></div><p>${eff.phase === "stopping" ? "正在等待本机运行确认停止，结果将更新在同一条记录。" : eff.phase === "stop-failed" ? "原运行仍可能在进行，可再次点击停止或打开会话。" : "任务正在本机执行，可打开会话查看过程或停止本次运行。"}</p></div>`;
+      } else if (r.kind === "stopped" || (r.kind === "active" && eff.phase === "stopped")) {
         primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>执行结果</b></div><p>这一轮已由你停止，未生成报告文件。</p></div>`;
-      } else if (r.kind === "answer-only" || (isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo"))) {
+      } else if (r.kind === "skipped") {
+        primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>执行结果</b></div><p>上一次尚未结束，本次已跳过，不计入成功分母（模拟）。</p></div>`;
+      } else if (r.kind === "answer-only" || (isCheckedOk && ["pending-check", "checking-demo"].includes(r.kind))) {
         const reply = r.replyText || "定时任务测试成功";
         primaryHtml = `
           <div>
@@ -2024,7 +2166,7 @@
             <div class="ef-reply-box">${esc(reply)}</div>
             <p class="ef-kv-sub" style="margin-top:6px">本次未生成报告文件</p>
           </div>`;
-      } else if (r.kind === "partial") {
+      } else if (r.kind === "late-success") {
         const mainReportCard = authVerified
           ? `<div class="ef-card">
               <div class="ef-card-h">
@@ -2034,7 +2176,7 @@
               </div>
               <p>${esc(r.reportMeta)}</p>
             </div>`
-          : `<div class="ui-notice warning" role="status">${ic("alert", "s16")}<div class="tx">项目目录中的同名报告尚未完成归属与授权核对，当前不作为本次正式报告展示。</div></div>`;
+          : `<div class="ui-notice warning" role="status">${ic("alert", "s16")}<div class="tx">项目目录中的同名报告尚未完成归属与授权核实，当前不作为本次正式报告展示，目录内其他文件亦不展开。</div></div>`;
         primaryHtml = `
           ${mainReportCard}
           <div class="ef-card">
@@ -2046,22 +2188,24 @@
             <p>${esc(r.summaryMeta)}</p>
           </div>`;
       } else if (r.kind === "ok") {
-        primaryHtml = `<div class="ef-card">
-          <div class="ef-card-h">
-            <b>${esc(r.reportTitle)}</b>
-            <span class="ui-badge success">正式报告</span>
-            <span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-open-pv="${r.files[0].id}" data-ctx="${ctx}">预览</button></span>
-          </div>
-          <p>${esc(r.reportMeta)}</p>
-        </div>`;
+        primaryHtml = r.files.length
+          ? `<div class="ef-card">
+              <div class="ef-card-h">
+                <b>${esc(r.reportTitle)}</b>
+                <span class="ui-badge success">正式报告</span>
+                <span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-open-pv="${r.files[0].id}" data-ctx="${ctx}">预览</button></span>
+              </div>
+              <p>${esc(r.reportMeta)}</p>
+            </div>`
+          : `<div class="ef-card"><div class="ef-card-h"><b>执行结果</b></div><p>本次运行已完成，详细内容已脱敏。</p></div>`;
       }
 
-      // 交付文件列表（无自由文本路径链接）
+      // 已核实交付文件列表（无自由文本路径链接）
       const visibleFiles = r.files.filter((f) => authVerified || !f.requiresAuth);
       const filesHtml = visibleFiles.length
         ? `<div>
-            <div class="ef-sec-label"><span>相关文件</span><span class="faint num">${visibleFiles.length}</span></div>
-            <div class="sg" role="list" aria-label="本次相关文件">
+            <div class="ef-sec-label"><span>已核实文件</span><span class="faint num">${visibleFiles.length}</span></div>
+            <div class="sg" role="list" aria-label="本次已核实文件">
               ${visibleFiles.map((f) => `<div class="ef-file-row" role="listitem">
                 ${ic(f.icon, "s16 muted")}
                 <div class="tx">
@@ -2070,6 +2214,28 @@
                 </div>
                 <div class="acts">
                   <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-open-pv="${f.id}" data-ctx="${ctx}">预览</button>
+                </div>
+              </div>`).join("")}
+            </div>
+          </div>`
+        : "";
+
+      // 受权目录视图下的其他文件（未核实归属，仅静态列示，不可点击预览）
+      const folderItems = r.hasRunDir && authVerified && Array.isArray(r.folderItems) ? r.folderItems : [];
+      const folderHtml = folderItems.length
+        ? `<div>
+            <div class="ef-sec-label">
+              <span>目录内其他文件</span>
+              <span class="faint num">${folderItems.length}</span>
+              <span class="ui-badge outline">已授权目录视图</span>
+              <span class="end"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-noop-feedback="已在访达中打开已授权目录">${ic("folder-open", "s14")}在访达中显示</button></span>
+            </div>
+            <div class="sg" role="list" aria-label="目录内其他未核实文件" data-unverified-folder>
+              ${folderItems.map((fi) => `<div class="ef-file-row is-static" role="listitem">
+                ${ic("file-sheet", "s16 faint")}
+                <div class="tx">
+                  <div class="nm"><span>${esc(fi.name)}</span><span class="ui-badge outline">未核实归属</span></div>
+                  <div class="sub"><span>${esc(fi.meta)}</span></div>
                 </div>
               </div>`).join("")}
             </div>
@@ -2115,6 +2281,7 @@
         </dl>
         ${primaryHtml}
         ${filesHtml}
+        ${folderHtml}
         ${diagHtml}`;
     }
 
@@ -2226,16 +2393,16 @@
 
     const taskId = ctx === "runs" ? state.runs.taskId : (RUNS[state.result.key]?.taskId || "standup");
     const task = TASKS.find((t) => t.id === taskId) || TASKS[0];
-    const isRunning = ctx === "runs" && task.id === "standup" && state.runs.showActive;
+    const activeKey = getActiveKey(task, ctx);
+    const activeEff = activeKey ? getEffectiveRun(activeKey, ctx) : null;
+    const isRunning = Boolean(activeEff && activeEff.bucketKind === "running");
     const isPaused = !task.enabled || state.runs.pauseAll;
-    const history = task.history.map((k) => RUNS[k]);
-    const okCount = history.filter((r) => r.kind === "ok" || r.kind === "answer-only" || (ctx === "runs" ? state.runs.checkedOk.has(r.key) : state.result.checkedOk.has(r.key)) && r.kind !== "partial").length;
-    const avgText = task.id === "standup" ? "3 分 3 秒" : (okCount > 0 ? "15 秒" : "—");
+    const stats = computeStats(task, ctx);
     const tab = ctx === "runs" ? state.runs.tab : "runs";
 
     let tabBody = "";
     if (tab === "runs") {
-      tabBody = renderRunTable(task, ctx, ctx === "runs" ? state.runs.sheetKey : state.result.key);
+      tabBody = renderRunTable(task, ctx, ctx === "runs" ? state.runs.sheetKey : state.result.key, stats);
     } else if (tab === "content") {
       tabBody = `<div class="sg padded">
         <div class="ui-field"><label class="ui-label" for="ef-edit-name">名称</label><div class="ui-input"><input id="ef-edit-name" value="${esc(task.name)}" /></div></div>
@@ -2260,7 +2427,7 @@
           <div class="ui-entity">
             <span class="ui-logo lg quiet">${ic("clock", "s20")}</span>
             <div class="tx">
-              <h2>${esc(task.name)}${isRunning ? statusEl("running", "运行中 00:08", "pill") : isPaused ? statusEl("idle", "已暂停", "pill") : ""}</h2>
+              <h2>${esc(task.name)}${isRunning ? statusEl(activeEff.tone, activeEff.phase === "stopping" ? "正在停止" : activeEff.phase === "stop-failed" ? "停止未确认" : `运行中 ${activeEff.r.duration}`, "pill") : isPaused ? statusEl("idle", "已暂停", "pill") : ""}</h2>
               <div class="sub">
                 <span class="num">${ic("clock", "s12")}${esc(task.schedule)}</span>
                 <span>${ic("monitor", "s12")}本机</span>
@@ -2269,16 +2436,18 @@
             </div>
             <div class="acts">
               <button type="button" class="ui-switch" role="switch" aria-label="启用" aria-checked="${task.enabled}" data-toggle-task="${task.id}"></button>
-              ${isRunning
-                ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${ctx}">${ic("square", "s14")}停止本次</button>`
-                : `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}">${ic("play", "s14")}立即运行</button>`}
+              ${isRunning && activeEff.phase === "stopping"
+                ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" disabled aria-busy="true">${ic("loader", "s12 spin")}正在停止</button>`
+                : isRunning
+                  ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${activeKey}" data-ctx="${ctx}">${ic("square", "s14")}停止本次</button>`
+                  : `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}" data-ctx="${ctx}">${ic("play", "s14")}立即运行</button>`}
               <button type="button" class="ui-iconbtn bordered" aria-label="任务更多操作" aria-haspopup="menu" aria-expanded="false" data-task-menu="${task.id}">${ic("more", "s14")}</button>
             </div>
           </div>
           <dl class="ui-kv" style="--kv-cols:3">
             <div><dt>下次运行</dt><dd class="num">${esc(isPaused ? "已暂停" : task.next)}</dd></div>
-            <div><dt>已结束成功</dt><dd class="num">${history.length ? `${okCount} / ${history.length}` : "还没运行过"}</dd>${history.length ? `<div class="ef-kv-sub">含已停止，不含跳过</div>` : ""}</div>
-            <div><dt>成功平均用时</dt><dd class="num">${esc(avgText)}</dd>${history.length ? `<div class="ef-kv-sub">仅计已完成</div>` : ""}</div>
+            <div><dt>已结束成功</dt><dd class="num">${stats.finished ? `${stats.ok} / ${stats.finished}` : stats.total ? "尚无已结束记录" : "还没运行过"}</dd>${stats.total ? `<div class="ef-kv-sub">含停止，不含跳过与待确认</div>` : ""}</div>
+            <div><dt>成功平均用时</dt><dd class="num">${esc(stats.avgText)}</dd>${stats.total ? `<div class="ef-kv-sub">仅计有记录的已完成</div>` : ""}</div>
           </dl>
           <div class="ui-tabs ef-tabs-gap" role="tablist" aria-label="任务详情">
             <button type="button" class="ui-tab" role="tab" tabindex="${tab === "runs" ? 0 : -1}" aria-selected="${tab === "runs"}" data-auto-tab="runs">运行记录</button>
@@ -2308,37 +2477,17 @@
     const curHtml = state.result.diagCurrentCount === 0
       ? `<div class="sr-row"><div class="l"><div class="t">当前没有未恢复的问题</div></div><div class="r">${statusEl("success", "正常")}</div></div>`
       : `<div class="sr-row"><div class="l"><div class="t">官方 MCP 目录</div><div class="s">未能解析来源返回的内容</div></div><div class="r"><a href="#connections" class="ui-btn ui-btn--secondary ui-btn--sm">前往查看</a></div></div>`;
-    const histRows = [
-      { title: "每日站会摘要", time: "12-15 21:34", detail: "读取执行结果时连接中断", target: "r-1215-2134", href: "#result" },
-      { title: "每日站会摘要", time: "12-15 09:00", detail: "传输中断，已保存部分结果", target: "r-1215-0900", href: "#result" },
-      { title: "定时回复核验", time: "12-16 02:30", detail: "曾发生传输中断，已核实答复", target: "t-1216-0230", href: "#result" },
-      { title: "官方 MCP 目录", time: "12-16 02:39", detail: "来源返回内容未能解析", target: "", href: "#connections" },
-    ];
     document.getElementById("mount-diag").innerHTML = `
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px">
         <div>
           <div class="sg-title">未恢复问题</div>
           <div class="sg">${curHtml}</div>
+        </div>
+        <div>
           <div class="sg-title">诊断工具</div>
           <div class="sg">
             <div class="sr-row"><div class="l"><div class="t">导出诊断日志</div></div><div class="r"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="已生成脱敏诊断日志">${ic("download", "s14")}导出</button></div></div>
             <div class="sr-row"><div class="l"><div class="t">重启本地引擎</div></div><div class="r"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="演示环境未重启引擎">${ic("refresh", "s14")}重启</button></div></div>
-          </div>
-        </div>
-        <div>
-          <div class="sg-title">最近失败记录</div>
-          <div class="sg">
-            ${histRows.map((h) => `<div class="sr-row">
-              <div class="l">
-                <div class="t"><span>${esc(h.title)}</span><span class="ui-badge outline">历史</span></div>
-                <div class="s"><span class="num">${esc(h.time)}</span> ${esc(h.detail)}</div>
-              </div>
-              <div class="r">
-                ${h.target
-                  ? `<a href="#result" class="ui-btn ui-btn--ghost ui-btn--sm" data-jump-res="${h.target}">查看结果</a>`
-                  : `<a href="#connections" class="ui-btn ui-btn--ghost ui-btn--sm">查看来源</a>`}
-              </div>
-            </div>`).join("")}
           </div>
         </div>
       </div>`;
@@ -2350,7 +2499,7 @@
     const c = state.conv;
     const chatSide = `<aside class="cs" aria-label="项目与会话">
       <div class="cs-h">
-        <img class="mark" src="${BRAND_SRC}" alt="" />
+        <img class="mark" src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" />
         <b>Code Puppy</b>
         <span class="grow"></span>
         <button type="button" class="ui-iconbtn" aria-label="新对话" data-conv-mode-btn="reconcile">${ic("pencil", "s14")}</button>
@@ -2360,7 +2509,7 @@
         <div class="cs-sec"><span class="grow">项目</span><button type="button" class="ui-iconbtn sm" aria-label="添加项目">${ic("plus", "s14")}</button></div>
         <div class="cs-item">${ic("folder-open", "s14")}<span class="lbl">默认项目</span></div>
         <button type="button" class="cs-item sub ef-side-btn${c.mode === "timeline" ? " is-on" : ""}" data-conv-mode-btn="timeline"><span class="lbl">工具安装与校验</span><span class="meta">12-09</span></button>
-        <button type="button" class="cs-item sub ef-side-btn${c.mode === "reconcile" && c.reconcileStep === "found" ? " is-on" : ""}" data-conv-mode-btn="reconcile"><span class="lbl">新对话核对样本</span><span class="meta">刚刚</span></button>
+        <button type="button" class="cs-item sub ef-side-btn${c.mode === "reconcile" && c.reconcileStep === "found" ? " is-on" : ""}" data-conv-mode-btn="reconcile"><span class="lbl">新对话核实样本</span><span class="meta">刚刚</span></button>
         <button type="button" class="cs-item sub ef-side-btn" data-conv-mode-btn="timeline"><span class="lbl">每日站会摘要</span><span class="meta">昨天</span></button>
       </div>
     </aside>`;
@@ -2372,7 +2521,7 @@
         ? `<div class="ef-tlv"><div class="tlv-in">
             <div class="ef-turn">
               <div class="msg-user">请回复确认口令</div>
-              <div class="ef-msg-meta">已与原提交核对，仅保留一条消息</div>
+              <div class="ef-msg-meta">已与原提交核实，仅保留一条消息</div>
             </div>
             <div class="msg-ai"><p>已收到，确认完成。</p></div>
           </div></div>`
@@ -2380,7 +2529,7 @@
             <h2>开始新对话</h2>
             <div class="ef-hero-box">
               ${recStep === "checking"
-                ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在核对刚才的发送是否已受理，输入内容已保留，暂不重复创建会话。</div></div>`
+                ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在核实刚才的发送是否已受理，输入内容已保留，暂不重复创建会话。</div></div>`
                 : `<div class="ui-notice error" role="alert">${ic("circle-alert", "s16")}<div class="tx">确认未受理，未创建重复会话。</div><div class="acts"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-rec-step="checking">重新发送</button></div></div>`}
               <div class="ui-composer">
                 <textarea class="ef-ta" rows="2" aria-label="输入消息" readonly>请回复确认口令</textarea>
@@ -2388,12 +2537,12 @@
                   <button type="button" class="cbtn icon" aria-label="添加附件">${ic("paperclip", "s16")}</button>
                   <span class="grow"></span>
                   <span class="cbtn">默认模型</span>
-                  <button type="button" class="send${recStep === "rejected" ? " is-ready" : ""}" aria-label="${recStep === "checking" ? "正在核对" : "重新发送"}"${recStep === "checking" ? " disabled" : ""} data-rec-step="checking">${ic(recStep === "checking" ? "loader" : "arrow-up", recStep === "checking" ? "s14 spin" : "s16")}</button>
+                  <button type="button" class="send${recStep === "rejected" ? " is-ready" : ""}" aria-label="${recStep === "checking" ? "正在核实" : "重新发送"}"${recStep === "checking" ? " disabled" : ""} data-rec-step="checking">${ic(recStep === "checking" ? "loader" : "arrow-up", recStep === "checking" ? "s14 spin" : "s16")}</button>
                 </div>
               </div>
               <div class="fx-demo" style="justify-content:center;margin:4px 0 0">
-                <span class="ui-seg sm" role="radiogroup" aria-label="首发核对结果">
-                  <button type="button" class="ui-seg-item" role="radio" data-rec-step="checking" aria-checked="${recStep === "checking"}">核对中</button>
+                <span class="ui-seg sm" role="radiogroup" aria-label="首发核实结果">
+                  <button type="button" class="ui-seg-item" role="radio" data-rec-step="checking" aria-checked="${recStep === "checking"}">核实中</button>
                   <button type="button" class="ui-seg-item" role="radio" data-rec-step="found" aria-checked="${recStep === "found"}">已受理并进入</button>
                   <button type="button" class="ui-seg-item" role="radio" data-rec-step="rejected" aria-checked="${recStep === "rejected"}">确认未受理</button>
                 </span>
@@ -2403,25 +2552,33 @@
       mainHtml = `<div class="main ef-main-cq">${body}</div>`;
     } else {
       const liveMap = {
-        unchecked: { tone: "idle", label: "未在本次检查", sub: "" },
-        connected: { tone: "success", label: "已连接", sub: "02:41 检查" },
-        offline: { tone: "error", label: "已离线", sub: "02:41 检查" },
+        unchecked: { tone: "idle", label: "未观测到" },
+        loading: { tone: "running", label: "读取中" },
+        connected: { tone: "success", label: "已连接" },
+        removed: { tone: "cancelled", label: "已移除" },
+        error: { tone: "error", label: "读取失败" },
+        offline: { tone: "error", label: "已离线" },
       };
-      const live = liveMap[c.liveConn];
+      const live = liveMap[c.liveConn] || liveMap.unchecked;
       const dockStatus = c.genState === "running"
         ? `<div class="ef-dock-status" role="status">${statusEl("running", "正在生成回答")}</div>`
         : c.genState === "stopping"
-          ? `<div class="ef-dock-status" role="status">${statusEl("pending", "正在停止")}<span class="end"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-conv-finish-stop>模拟中断完成</button></span></div>`
-          : `<div class="ef-dock-status" role="status">${statusEl("cancelled", "这一轮已中断")}<span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-resume>继续生成</button></span></div>`;
+          ? `<div class="ef-dock-status" role="status">${statusEl("pending", "正在停止")}<span class="end"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-conv-finish-stop>模拟中断完成</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-conv-fail-stop>模拟停止失败</button></span></div>`
+          : c.genState === "stop-failed"
+            ? `<div class="ef-dock-status" role="alert">${statusEl("error", "停止未确认")}<span>尚未收到中断确认，请重试停止</span><span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-stop>停止生成</button><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-conv-finish-stop>模拟中断完成</button></span></div>`
+            : `<div class="ef-dock-status" role="status">${statusEl("cancelled", "这一轮已中断")}<span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-resume>继续生成</button></span></div>`;
 
       const queueHtml = c.queued.length
-        ? `<div class="ui-queue" aria-label="待接入消息">
-            ${c.queued.map((q, i) => `<div class="ui-queue-i is-steer">
-              <span class="no">${i + 1}</span>
-              <span class="q-text">${esc(q.text)}</span>
-              <span class="ui-badge info">将在下一步接入</span>
-              <button type="button" class="ui-iconbtn sm menu-t" aria-label="待接入消息操作" aria-haspopup="menu" aria-expanded="false" data-queue-menu="${q.id}">${ic("more", "s14")}</button>
-            </div>`).join("")}
+        ? `<div class="ui-queue" aria-label="待发送消息">
+            ${c.queued.map((q, i) => {
+              const isSteer = q.mode !== "queue";
+              return `<div class="ui-queue-i${isSteer ? " is-steer" : ""}">
+                <span class="no">${i + 1}</span>
+                <span class="q-text">${esc(q.text)}</span>
+                <span class="ui-badge ${isSteer ? "info" : "outline"}">${isSteer ? "将在下一步接入" : "本轮结束后发送"}</span>
+                <button type="button" class="ui-iconbtn sm menu-t" aria-label="待发送消息操作" aria-haspopup="menu" aria-expanded="false" data-queue-menu="${q.id}">${ic("more", "s14")}</button>
+              </div>`;
+            }).join("")}
           </div>`
         : "";
 
@@ -2486,7 +2643,7 @@
                   </div>
                   <div class="ef-install-fact">
                     <span class="k">当前连接</span>
-                    <span class="v">${statusEl(live.tone, live.label)}${live.sub ? `<span class="faint num">${esc(live.sub)}</span>` : ""}</span>
+                    <span class="v">${statusEl(live.tone, live.label)}</span>
                   </div>
                 </div>
               </div>
@@ -2501,10 +2658,10 @@
                   <li class="ui-step-i ok"><span>步骤 5–9</span><span>完成提交与校验</span></li>
                 </ol>` : ""}
               </div>
-              <div class="msg-ai"><p>扩展已提交，当前可继续使用。</p></div>
+              <div class="msg-ai"><p>扩展已提交安装，当次操作已结束。</p></div>
             </div>
 
-            <!-- A4 · 两条连续空回合，正常文档流互不重叠，各自绑定「修改后再试」 -->
+            <!-- A4 · 两条连续空回合，正常文档流互不重叠，沿用 REQ-160 已批文案，「修改后再试」仅聚焦输入框 -->
             <div class="ef-turn">
               <div class="msg-user">hi</div>
               <div class="ef-msg-meta num">22:36</div>
@@ -2512,9 +2669,9 @@
                 ${ic("circle-alert", "s16")}
                 <div class="tx">
                   <b>模型没有返回内容</b>
-                  <span>22:36 回合，未收到明确错误原因</span>
+                  <span>可能未通过内容安全审核，也可能是模型或网络异常</span>
                 </div>
-                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:36" data-edit-text="hi">修改后再试</button>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:36">修改后再试</button>
               </div>
             </div>
             <div class="ef-turn">
@@ -2524,22 +2681,22 @@
                 ${ic("circle-alert", "s16")}
                 <div class="tx">
                   <b>模型没有返回内容</b>
-                  <span>22:37 回合，未收到明确错误原因</span>
+                  <span>可能未通过内容安全审核，也可能是模型或网络异常</span>
                 </div>
-                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:37" data-edit-text="请再试一次">修改后再试</button>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:37">修改后再试</button>
               </div>
             </div>
 
             <!-- A4 · 长代码与宽表局部横滚，不带动整个时间线横滚 -->
             <div class="ef-turn">
               <div class="msg-ai">
-                <p>长命令与排版核对结果。</p>
+                <p>长命令与排版检查结果。</p>
               </div>
               <div class="ui-code ef-tl-code">
                 <div class="ui-code-h"><span>shell</span><span class="acts"><button type="button" class="ui-iconbtn sm" aria-label="复制代码" data-noop-feedback="已复制代码">${ic("copy", "s12")}</button></span></div>
                 <pre tabindex="0" aria-label="长命令代码" data-local-scroll>${esc(longCmd)}</pre>
               </div>
-              <div class="ef-tl-tbl" tabindex="0" aria-label="排版核对表" data-local-scroll>
+              <div class="ef-tl-tbl" tabindex="0" aria-label="排版检查表" data-local-scroll>
                 <table>
                   <thead><tr><th>检查项</th><th>栏宽</th><th>字号</th><th>横滚范围</th><th>状态</th></tr></thead>
                   <tbody>
@@ -2550,6 +2707,10 @@
                 </table>
               </div>
             </div>
+            ${c.sentTurns.map((s) => `<div class="ef-turn" data-sent-turn="${esc(s.id)}">
+              <div class="msg-user">${esc(s.text)}</div>
+              <div class="ef-msg-meta">${esc(s.note)}</div>
+            </div>`).join("")}
           </div>
         </div>
         <div class="dock">
@@ -2557,13 +2718,12 @@
             ${dockStatus}
             ${queueHtml}
             <div class="ui-composer">
-              ${c.editTarget ? `<div class="ef-edit-target"><span>正在修改 <span class="num">${esc(c.editTarget.time)}</span> 的消息，不改动后续历史</span><span class="grow"></span><button type="button" class="ui-iconbtn sm" aria-label="取消修改" data-clear-edit>${ic("x", "s12")}</button></div>` : ""}
               <textarea class="ef-ta" rows="2" aria-label="输入消息" placeholder="继续输入消息…" data-conv-draft>${esc(c.draft)}</textarea>
               <div class="row">
                 <button type="button" class="cbtn icon" aria-label="添加附件">${ic("paperclip", "s16")}</button>
                 <span class="grow"></span>
                 <span class="cbtn">默认模型</span>
-                ${c.genState === "running"
+                ${c.genState === "running" || c.genState === "stop-failed"
                   ? `<button type="button" class="send is-stop" aria-label="停止生成" data-conv-stop>${ic("square", "s14")}</button>`
                   : c.genState === "stopping"
                     ? `<button type="button" class="send" aria-label="正在停止" disabled>${ic("loader", "s14 spin")}</button>`
@@ -2589,17 +2749,16 @@
   }
 
   /* ── 4 · #connections ── */
-  function renderPdfRows() {
+  function pdfFeedback() {
     const h = state.hub;
-    const pdfTesting = h.pdfState === "testing";
-    const pdfSubCls = h.pdfState === "ok" ? " ok" : h.pdfState === "fail" ? " err" : "";
-    const pdfSub = pdfTesting
-      ? "正在测试连接…"
-      : h.pdfState === "ok"
-        ? "刚刚测试 通过 02:49"
-        : h.pdfState === "fail"
-          ? "刚刚测试 未通过 02:49"
-          : h.pdfLast;
+    if (h.pdfState === "testing") return { testing: true, cls: "", text: "正在测试连接…", tone: "success", status: "已连接 1 个工具" };
+    if (h.pdfState === "ok") return { testing: false, cls: " ok", text: "本次测试通过", tone: "success", status: "已连接 1 个工具" };
+    if (h.pdfState === "fail") return { testing: false, cls: " err", text: "本次测试失败，组件未能响应连接请求", tone: "error", status: "连接失败" };
+    return { testing: false, cls: "", text: h.pdfLast, tone: "success", status: "已连接 1 个工具" };
+  }
+
+  function renderPdfRows() {
+    const pf = pdfFeedback();
     const rows = [
       { id: "word", b: "word", name: "Word", ds: "读写文档与批注", tools: 2 },
       { id: "excel", b: "excel", name: "Excel", ds: "读写工作簿与表格", tools: 3 },
@@ -2614,12 +2773,12 @@
           <div class="ds">${esc(r.ds)}</div>
         </div>
         <div class="st">
-          <div>${statusEl("success", `已连接 ${r.tools} 个工具`)}</div>
-          ${r.isPdf ? `<div class="st-sub${pdfSubCls}" data-pdf-feedback>${esc(pdfSub)}</div>` : ""}
+          <div>${r.isPdf ? statusEl(pf.tone, pf.status) : statusEl("success", `已连接 ${r.tools} 个工具`)}</div>
+          ${r.isPdf ? `<div class="st-sub${pf.cls}" data-pdf-feedback>${esc(pf.text)}</div>` : ""}
         </div>
         <div class="act">
           ${r.isPdf
-            ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pdfTesting ? " is-loading" : ""}"${pdfTesting ? " disabled" : ""} data-test-pdf>测试连接</button>`
+            ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pf.testing ? " is-loading" : ""}"${pf.testing ? " disabled" : ""} data-test-pdf>测试连接</button>`
             : `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="${esc(r.name)} 保持已连接">测试连接</button>`}
         </div>
         <div class="sw"><button type="button" class="ui-switch" role="switch" aria-label="启用 ${esc(r.name)}" aria-checked="true"></button></div>
@@ -2648,22 +2807,22 @@
     let mainHtml = "";
     if (h.page === "agents") {
       const mcpNotice = h.mcpStatus === "retrying"
-        ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在重试官方 MCP 目录，其余来源结果已保留。</div></div>`
+        ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在按原词重试，其余来源已显示结果保留。</div></div>`
         : h.mcpStatus === "ok"
-          ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">官方 MCP 目录已恢复，共返回 28 条结果。</div></div>`
+          ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已按原词重新检索，官方 MCP 目录已返回，合法条目已纳入列表（模拟）。</div></div>`
           : `<div class="ui-notice warning" role="status">
               ${ic("alert", "s16")}
               <div class="tx">
-                <div>官方 MCP 目录未能解析返回内容，其余来源结果已保留</div>
+                <div>官方 MCP 目录未能解析返回内容，其余来源已显示结果保留</div>
                 ${h.mcpDiagOpen ? `<div class="ef-kv-sub" style="margin-top:6px">来源 官方 MCP 目录，状态 200，阶段 列表记录校验，请求标识已脱敏</div>` : ""}
               </div>
               <div class="acts">
                 <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-toggle-mcp-diag aria-expanded="${h.mcpDiagOpen}">${h.mcpDiagOpen ? "收起诊断" : "诊断"}</button>
-                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-retry-mcp>${ic("refresh", "s12")}重试此来源</button>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-retry-mcp>${ic("refresh", "s12")}按原词重试</button>
               </div>
             </div>`;
 
-      const extCount = h.mcpStatus === "ok" ? 28 : 25;
+      const extCount = h.mcpStatus === "ok" ? "含官方目录" : "25";
       mainHtml = `<div class="main on-subtle ef-main-cq">
         <div class="page">
           <div class="page-in fluid">
@@ -2704,6 +2863,11 @@
               ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在查找其余来源，全部返回前不判定为空结果。</div></div>`
               : `<div class="ef-source-notice">${mcpNotice}</div>
                 <div class="ef-catalog">
+                  ${h.mcpStatus === "ok" ? `<div class="ef-dir">
+                    <span class="ui-logo quiet">${ic("compass", "s18")}</span>
+                    <div class="tx"><div class="nm"><span class="mono">com.4xciv/explore</span><span class="ui-badge src">官方 MCP 目录</span></div><div class="ds">公开目录已证合法标识示例（模拟）</div></div>
+                    <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
+                  </div>` : ""}
                   <div class="ef-dir">
                     <span class="ui-logo quiet">${ic("search", "s18")}</span>
                     <div class="tx"><div class="nm"><span>代码结构检索</span><span class="ui-badge src">社区目录</span></div><div class="ds">按符号与引用定位仓库文件</div></div>
@@ -2721,7 +2885,7 @@
                   </div>
                   <div class="ef-dir">
                     <span class="ui-logo quiet">${ic("eye", "s18")}</span>
-                    <div class="tx"><div class="nm"><span>配置模式核对</span><span class="ui-badge src">开放目录</span></div><div class="ds">核对本地配置文件结构与字段</div></div>
+                    <div class="tx"><div class="nm"><span>配置模式检查</span><span class="ui-badge src">开放目录</span></div><div class="ds">检查本地配置文件结构与字段</div></div>
                     <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
                   </div>
                 </div>`}
@@ -2776,15 +2940,7 @@
     syncSeg("[data-hub-page]", h.page);
 
     // 配套独立对比卡：PDF 重测反馈
-    const pdfTesting = h.pdfState === "testing";
-    const pdfSubCls = h.pdfState === "ok" ? " ok" : h.pdfState === "fail" ? " err" : "";
-    const pdfSub = pdfTesting
-      ? "正在测试连接…"
-      : h.pdfState === "ok"
-        ? "刚刚测试 通过 02:49"
-        : h.pdfState === "fail"
-          ? "刚刚测试 未通过 02:49"
-          : h.pdfLast;
+    const pf = pdfFeedback();
     document.getElementById("mount-pdf-cmp").innerHTML = `<div class="sg">
       <div class="ef-conn-row">
         <span class="ui-logo sm">${br("pdf", "s16")}</span>
@@ -2793,12 +2949,12 @@
           <div class="ds">提取文本与页面内容</div>
         </div>
         <div class="act-wrap">
-          <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pdfTesting ? " is-loading" : ""}"${pdfTesting ? " disabled" : ""} data-test-pdf>测试连接</button>
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pf.testing ? " is-loading" : ""}"${pf.testing ? " disabled" : ""} data-test-pdf>测试连接</button>
           <button type="button" class="ui-switch" role="switch" aria-label="启用 PDF" aria-checked="true"></button>
         </div>
         <div class="st">
-          <div>${statusEl("success", "已连接 1 个工具")}</div>
-          <div class="st-sub${pdfSubCls}" data-pdf-feedback-cmp>${esc(pdfSub)}</div>
+          <div>${statusEl(pf.tone, pf.status)}</div>
+          <div class="st-sub${pf.cls}" data-pdf-feedback-cmp>${esc(pf.text)}</div>
         </div>
       </div>
       <div class="ef-conn-row">
@@ -2918,20 +3074,69 @@
     if (input) input.focus();
   }
 
+  function startNewRunForTask(taskId, ctx, fromRun) {
+    const task = TASKS.find((t) => t.id === taskId) || TASKS[0];
+    if (ctx === "runs") {
+      const prevKey = state.runs.activeByTask[task.id];
+      if (prevKey && state.runs.activePhase[prevKey] === "stopped" && !task.history.includes(prevKey)) {
+        task.history.unshift(prevKey);
+      }
+      const curPhase = prevKey ? state.runs.activePhase[prevKey] : null;
+      if (!prevKey || curPhase === "stopped") {
+        state.runs.newRunsAdded += 1;
+        const key = `live-${task.id}-${state.runs.newRunsAdded}`;
+        RUNS[key] = {
+          key, taskId: task.id, taskName: task.name,
+          started: "刚刚", fullTime: "2026-12-16 刚刚",
+          tone: "running", label: "运行中", kind: "active", simulated: true,
+          duration: "00:01", durationSec: null, durationLong: "已用 1 秒", exec: "本机",
+          summary: "正在运行（模拟）",
+          hasSession: true, hasRunDir: false,
+          diag: { scope: "当前运行（模拟）", stage: "执行中", category: "正常进行", at: "刚刚", link: "已关联本次运行与会话" },
+          files: [],
+        };
+        state.runs.activeByTask[task.id] = key;
+        state.runs.activePhase[key] = "running";
+      }
+      state.runs.taskId = task.id;
+      state.runs.mode = "task";
+      state.runs.tab = "runs";
+      if (state.runs.filter === "cloud") state.runs.filter = "all";
+      renderRuns();
+    } else {
+      const src = fromRun || RUNS[state.result.key];
+      state.result.reRunNotice = src
+        ? `已为「${task.name}」发起新的运行，${src.started} 原记录保持不变。`
+        : `已为「${task.name}」发起新的运行，原记录保持不变。`;
+      renderResult();
+    }
+    announce(`已为「${task.name}」发起新的运行`);
+  }
+
+  function setAutoStopPhase(runKey, ctx, phase) {
+    const bucket = ctx === "runs" ? state.runs : state.result;
+    bucket.activePhase[runKey] = phase;
+    if (ctx === "runs") renderRuns();
+    else renderResult();
+    announce(phase === "stopping" ? "正在停止本次运行" : phase === "stopped" ? "已停止本次运行" : "停止未能生效，请重试或打开会话");
+  }
+
   function buildRunMenu(runKey, ctx) {
     const r = RUNS[runKey];
-    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const eff = getEffectiveRun(runKey, ctx);
     const entries = [];
-    if (r.kind === "active") {
+    if (r.kind === "active" && eff.phase !== "stopped") {
       entries.push({ icon: "arrow-up-right", label: "打开会话", run: () => { location.hash = "#conversation"; } });
-      entries.push({ icon: "square", label: "停止本次", danger: true, run: () => { state.runs.showActive = false; renderRuns(); announce("已停止本次运行"); } });
+      if (eff.phase !== "stopping") {
+        entries.push({ icon: "square", label: "停止本次", danger: true, run: () => setAutoStopPhase(runKey, ctx, "stopping") });
+      }
       return entries;
     }
-    if (["partial", "failed", "pending-check", "checking-demo"].includes(r.kind) && !checkingSet.has(runKey)) {
+    if (["pending-check", "checking-demo", "late-success"].includes(r.kind) && !eff.isChecking && !eff.isCheckedOk) {
       entries.push({
         icon: "refresh",
-        label: "核对结果",
-        sub: "只读取原会话与文件，不重新执行",
+        label: "重新查看",
+        sub: "只读取原会话与文件，不会重新运行",
         run: () => startRecheck(runKey, ctx),
       });
     }
@@ -2944,41 +3149,36 @@
     entries.push({ sep: true });
     entries.push({
       icon: "play",
-      label: "重新执行",
+      label: "重新运行",
       sub: "发起一次新的运行，不覆盖本次记录",
-      run: () => {
-        if (ctx === "runs") {
-          state.runs.showActive = true;
-          state.runs.taskId = "standup";
-          renderRuns();
-        } else {
-          state.result.reRunNotice = `已发起一次新的运行，${r.started} 历史记录保持不变。`;
-          renderResult();
-        }
-        announce("已发起新的运行");
-      },
+      run: () => startNewRunForTask(r.taskId, ctx, r),
     });
     return entries;
   }
 
   function startRecheck(runKey, ctx) {
-    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
-    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
-    checkedOkSet.delete(runKey);
-    checkingSet.add(runKey);
+    const bucket = ctx === "runs" ? state.runs : state.result;
+    bucket.checkedOk.delete(runKey);
+    bucket.checkedStillPending.delete(runKey);
+    bucket.checking.add(runKey);
     if (ctx === "runs") renderRuns();
     else { state.result.reRunNotice = ""; renderResult(); }
-    announce("正在核对原运行结果");
+    announce("正在重新查看原运行结果");
   }
 
   function finishRecheck(runKey, ctx) {
-    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
-    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
-    checkingSet.delete(runKey);
-    checkedOkSet.add(runKey);
+    const r = RUNS[runKey];
+    const bucket = ctx === "runs" ? state.runs : state.result;
+    bucket.checking.delete(runKey);
+    if (r && r.recheckOutcome === "still-pending") {
+      bucket.checkedStillPending.add(runKey);
+      announce("已重新查看，仍未读到持久终态");
+    } else {
+      bucket.checkedOk.add(runKey);
+      announce("已重新查看，原运行已完成");
+    }
     if (ctx === "runs") renderRuns();
     else renderResult();
-    announce("核对完成");
   }
 
   function triggerPdfTest() {
@@ -2988,9 +3188,9 @@
     announce("正在测试 PDF 连接");
     setTimeout(() => {
       state.hub.pdfState = state.hub.pdfOutcome === "ok" ? "ok" : "fail";
-      state.hub.pdfLast = state.hub.pdfState === "ok" ? "上次测试 02:49 通过" : "上次测试 02:49 未通过";
+      state.hub.pdfLast = state.hub.pdfState === "ok" ? "本次测试通过" : "本次测试失败，组件未能响应连接请求";
       renderConnections();
-      announce(state.hub.pdfState === "ok" ? "PDF 连接测试通过" : "PDF 连接测试未通过");
+      announce(state.hub.pdfState === "ok" ? "PDF 本次测试通过" : "PDF 本次测试失败");
     }, 500);
   }
 
@@ -3047,7 +3247,16 @@
       return;
     }
     if (el.hasAttribute("data-runs-toggle-active")) {
-      state.runs.showActive = !state.runs.showActive;
+      const tid = state.runs.taskId;
+      if (state.runs.activeByTask[tid]) {
+        delete state.runs.activeByTask[tid];
+      } else if (tid === "standup") {
+        state.runs.activeByTask.standup = "r-1216-0900";
+        state.runs.activePhase["r-1216-0900"] = "running";
+      } else {
+        startNewRunForTask(tid, "runs");
+        return;
+      }
       renderRuns();
       return;
     }
@@ -3099,17 +3308,19 @@
       return;
     }
     if (el.dataset.runNow) {
-      state.runs.taskId = "standup";
-      state.runs.showActive = true;
-      renderRuns();
-      announce("已发起新的运行");
+      startNewRunForTask(el.dataset.runNow, el.dataset.ctx || "runs");
       return;
     }
     if (el.dataset.stopActive) {
-      state.runs.showActive = false;
-      renderRuns();
-      if (el.dataset.stopActive === "result") { state.result.key = "t-1216-0232"; renderResult(); }
-      announce("已停止本次运行");
+      setAutoStopPhase(el.dataset.stopActive, el.dataset.ctx || "runs", "stopping");
+      return;
+    }
+    if (el.dataset.finishAutoStop) {
+      setAutoStopPhase(el.dataset.finishAutoStop, el.dataset.ctx || "runs", "stopped");
+      return;
+    }
+    if (el.dataset.failAutoStop) {
+      setAutoStopPhase(el.dataset.failAutoStop, el.dataset.ctx || "runs", "stop-failed");
       return;
     }
     if (el.dataset.rowMenu) {
@@ -3171,6 +3382,13 @@
         state.result.checking.add("t-1216-0231");
         state.result.checkedOk.delete("t-1216-0231");
       }
+      if (el.dataset.resKey === "r-1216-0900") {
+        state.result.activePhase["r-1216-0900"] = "running";
+      }
+      if (el.dataset.resKey === "r-1215-2134") {
+        state.result.checking.delete("r-1215-2134");
+        state.result.checkedStillPending.delete("r-1215-2134");
+      }
       renderResult();
       return;
     }
@@ -3215,12 +3433,6 @@
       renderConnections();
       return;
     }
-    if (el.dataset.jumpRes) {
-      state.result.key = el.dataset.jumpRes;
-      state.result.previewFile = null;
-      renderResult();
-      return;
-    }
     if (el.hasAttribute("data-jump-conv")) {
       location.hash = "#conversation";
       return;
@@ -3236,22 +3448,33 @@
     if (el.dataset.recStep) { state.conv.reconcileStep = el.dataset.recStep; renderConversation(); return; }
     if (el.hasAttribute("data-toggle-steps")) { state.conv.stepsOpen = !state.conv.stepsOpen; renderConversation(); return; }
     if (el.dataset.editTurn) {
-      state.conv.editTarget = { time: el.dataset.editTurn, text: el.dataset.editText };
-      state.conv.draft = el.dataset.editText;
-      renderConversation();
       const ta = document.querySelector("[data-conv-draft]");
-      if (ta) ta.focus();
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+      announce("已将焦点移回输入框，现有草稿与历史保持不变");
       return;
     }
-    if (el.hasAttribute("data-clear-edit")) { state.conv.editTarget = null; state.conv.draft = ""; renderConversation(); return; }
     if (el.hasAttribute("data-conv-stop")) { state.conv.genState = "stopping"; renderConversation(); announce("正在停止当前回答"); return; }
+    if (el.hasAttribute("data-conv-fail-stop")) { state.conv.genState = "stop-failed"; renderConversation(); announce("停止未能生效，请重试停止"); return; }
     if (el.hasAttribute("data-conv-finish-stop")) { state.conv.genState = "stopped"; renderConversation(); announce("这一轮已中断"); return; }
     if (el.hasAttribute("data-conv-resume")) { state.conv.genState = "running"; renderConversation(); announce("继续生成"); return; }
     if (el.dataset.queueMenu) {
       const qid = el.dataset.queueMenu;
       const item = state.conv.queued.find((q) => q.id === qid);
       openMenu(el, [
-        { icon: "arrow-up", label: "立即发送", sub: "中断当前输出并立刻发送", run: () => { state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); state.conv.genState = "stopping"; renderConversation(); announce("已发起立即发送"); } },
+        { icon: "arrow-up", label: "立即发送", sub: "中断当前输出并立刻发送", run: () => {
+          if (item) {
+            state.conv.sentTurns = [...state.conv.sentTurns, { id: item.id, text: item.text, note: "已立即发送" }];
+          }
+          state.conv.queued = state.conv.queued.filter((q) => q.id !== qid);
+          state.conv.genState = "stopping";
+          renderConversation();
+          const tlv = document.querySelector("#mount-conversation [data-tlv-scroll]");
+          if (tlv) tlv.scrollTop = tlv.scrollHeight;
+          announce("已发起立即发送");
+        } },
         { icon: "undo", label: "退回编辑", run: () => { if (item) state.conv.draft = item.text; state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); renderConversation(); } },
         { sep: true },
         { icon: "trash", label: "移除", danger: true, run: () => { state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); renderConversation(); } },
@@ -3290,8 +3513,13 @@
     if (el.hasAttribute("data-conv-reset")) {
       state.conv = {
         mode: "timeline", reconcileStep: "checking", liveConn: "unchecked", stepsOpen: false,
-        genState: "running", queued: [{ id: "q1", text: "停在第 10 条即可" }], draft: "",
-        editTarget: null, railTab: "files", filesFilter: "produced", filesScope: "session",
+        genState: "running",
+        queued: [
+          { id: "q1", text: "停在第 10 条即可", mode: "steer" },
+          { id: "q2", text: "完成后整理成要点", mode: "queue" },
+        ],
+        sentTurns: [], draft: "",
+        railTab: "files", filesFilter: "produced", filesScope: "session",
         previewOpen: false, writeCount: 0, simBusy: false, highlightFile: false,
       };
       renderConversation();
@@ -3331,7 +3559,7 @@
     if (el.hasAttribute("data-retry-mcp")) {
       state.hub.mcpStatus = "retrying";
       renderConnections();
-      announce("正在重试官方 MCP 目录");
+      announce("正在按原词重试，其余来源已显示结果保留");
       setTimeout(() => {
         state.hub.mcpStatus = state.hub.mcpStatus === "retrying" ? "ok" : "failed";
         renderConnections();

@@ -49,7 +49,7 @@ const { createReloadCoordinator } = await import("./reload-coordinator")
 const { engineClient } = await import("./engine-client")
 const { saveAutomation, getAutomation, readAutomationState, automationsRoot } = await import("./codepuppy-automations")
 mock.module("./cloud-ipc", () => ({ waitForSessionCloudRuns: async () => {} }))
-const { startAutomationScheduler, runAutomationNow, stopAutomationRun } = await import("./automation-scheduler")
+const { startAutomationScheduler, runAutomationNow, stopAutomationRun, automationActiveRun } = await import("./automation-scheduler")
 const { initAutomationLlm, llmParseAutomation } = await import("./automation-llm")
 const listeners: Array<(event: { data: unknown }) => void> = []
 let mainHost: CodePuppySidecarHost
@@ -574,6 +574,8 @@ test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧",
     const record = getAutomation(job.id)!.lastRun!
     expect(record).toEqual({
       at: expect.any(String),
+      // 每条运行记录带调度器分配的原运行身份(DESIGN-desktop-execution-feedback §4.1)。
+      runId: expect.stringMatching(/^auto-unattended-not-ready-/),
       status: "failed",
       summary: expect.any(String),
       reasonCode: "automation-run-not-ready",
@@ -622,7 +624,8 @@ test("同一主引擎并发的交互会话表单不会被自动化取消", async
       expect(getAutomation(job.id)!.lastRun!.status).toBe("ok")
       expect((await client.form.list({ location: { directory } })).data.map(item => item.id)).toEqual([form.id])
     } finally {
-      stopAutomationRun(job.id)
+      const activeRun = automationActiveRun(job.id)
+      if (activeRun) stopAutomationRun(job.id, activeRun.runId)
       await run
       for (const leftover of (await client.form.list({ location: { directory } })).data)
         if (leftover.id !== form.id) await client.session.form.cancel({ sessionID: leftover.sessionID, formID: leftover.id }, { headers: { "x-opencode-directory": encodeURIComponent(directory) } })

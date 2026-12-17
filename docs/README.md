@@ -310,7 +310,8 @@ status.
 | `⚠️ 缺 id` | [design/2026-11-18-ui-refresh/audit.md](design/2026-11-18-ui-refresh/audit.md) | ⚠️ 缺 summary | draft |
 | `UI-2026-12-04-ux-v2-samples-self-check` | [design/2026-12-04-ux-v2-samples/self-check.md](design/2026-12-04-ux-v2-samples/self-check.md) | 42 单元组件画廊与核心界面样张的渲染自检、能力保留矩阵、红线审计,以及跨模型审计后的增量修正。 | approved |
 | `UI-2026-12-07-1994-ux-convergence-self-check` | [design/2026-12-07-1994-ux-convergence/self-check.md](design/2026-12-07-1994-ux-convergence/self-check.md) | 排队消息单一菜单、扩展安装与授权流程、统一三键审批与「工具与网络」设置、外壳滚动与纯净预览四组样张的渲染自检、组件映射、能力保留与待 owner 判断项。 | approved |
-| `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
+| `UI-2026-12-10-037-ux-frames-self-check` | [design/2026-12-10-037-ux-frames/self-check.md](design/2026-12-10-037-ux-frames/self-check.md) | 多连接器扩展包详情（头部 + 唯一一排页签：连接器、工具、技能、助手、调用记录）、定制中心技能 / 助手频道列表与技能 / 助手详情、启动页、右栏代码/Markdown/图片预览的渲染自检、组件映射、状态覆盖与待 owner 判断项；r1 统一扩展包信息层级与权限下拉几何，r2 把技能、助手两个频道与详情纳入同一套写法。 | approved |
+| `UI-desktop-page-map` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | 桌面各页面的现行设计、批准增量及实现入口。 | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | ⚠️ 缺 summary | ? |
@@ -392,10 +393,11 @@ status.
 | `SPEC-child-process-write-fence` | [specs/child-process-write-fence/spec.md](specs/child-process-write-fence/spec.md) | 连接器与语言服务的子进程也受写入范围约束；用户亲手打开的项目当场可写、不重启引擎（v2）；包管理器安装依赖、批准过的项目外文件夹、全局安装与用户级配置文件在围栏下可用（v4）；命令运行中被拦下、报错写出了被拦位置的写入，事后弹出同一张批准卡（v7）；直接在主目录下新建的那一个文件夹或文件可经同一张卡批准（v8）；文档用的 LibreOffice 运行时助手改不了（v9）；保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-cloud-job-desktop-notifications` | [specs/cloud-job-desktop-notifications/spec.md](specs/cloud-job-desktop-notifications/spec.md) | 用户能收到任务结果并在桌面设置里关闭通知。 | approved |
 | `PLAN-cloud-job-form-preflight` | [specs/cloud-job-form-preflight/plan.md](specs/cloud-job-form-preflight/plan.md) | alpha-code#1686 一段:拷入 AccountStatusV1、主进程只读预检 IPC、组件库卡片与名称 — 值列表(账户弹层改用)、两种发送框的预检区与按钮行右移 | active |
+| `PLAN-computer-use` | [specs/computer-use/plan.md](specs/computer-use/plan.md) | alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。 | active |
 | `DESIGN-connector-launchers` | [specs/connector-launchers/design.md](specs/connector-launchers/design.md) | 统一连接器启动器与固定文件准备；v2 接纳两平台文档 Node 读取及受管第一方 MCP 的运行期按 ID 准备，核验声明身份与逐调用进度归属。 | frozen |
 | `PLAN-connector-launchers` | [specs/connector-launchers/plan.md](specs/connector-launchers/plan.md) | 固定文件下载、随包运行时、持久准备、连接器呈现和受管调用的分片计划与实施证据。 | active |
 | `SPEC-connector-launchers` | [specs/connector-launchers/spec.md](specs/connector-launchers/spec.md) | 用户安装连接器后，不用自己装 Python、Node 或别的开发工具就能连上；连不上时应用先自己处理，处理不了的写明原因并给一个动作，或交给助手排查。 | approved |
-| `DESIGN-connector-local-reach` | [specs/connector-local-reach/design.md](specs/connector-local-reach/design.md) | alpha-code#2000（0.3.6）——两类今天跑不起来的本机连接器：经随机端口、连接文件或本机套接字找应用的桥接（C4），与只发布容器镜像的连接器（C11）。内核 revision 7 新增 appEndpoints（按应用标识）与 container；C4 的授权 = 该应用（按 bundle identifier，排除 Code Puppy 自己的进程树）此刻开着的本机端点，启动与每次使用前各取一次原子快照核对；C11 不运行 docker 命令行，由 main 直接经 Docker Engine API 按钉住的安装计划建固定规格的容器、代理它的 stdio，出网经每次尝试一个的中继到既有策略代理；摘要经策略代理解析，安装计划保留钉住的包、提交时不再转换。 | draft |
+| `DESIGN-connector-local-reach` | [specs/connector-local-reach/design.md](specs/connector-local-reach/design.md) | alpha-code#2000（0.3.6）——两类今天跑不起来的本机连接器：经随机端口、连接文件或本机套接字找应用的桥接（C4），与只发布容器镜像的连接器（C11）。内核 revision 7 新增 appEndpoints（按应用标识）与 container；C4 的授权 = 该应用（按 bundle identifier，排除 Code Puppy 自己的进程树）此刻开着的本机端点，启动与每次使用前各取一次原子快照核对；C11 不运行 docker 命令行，由 main 直接经 Docker Engine API 按钉住的安装计划建固定规格的容器、代理它的 stdio，出网经每次尝试一个的中继到既有策略代理；摘要经策略代理解析，安装计划保留钉住的包、提交时不再转换。 | approved |
 | `SPEC-connector-workspace-following` | [specs/connector-workspace-following/spec.md](specs/connector-workspace-following/spec.md) | 连接器跟随当前会话所在项目目录，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-context-injection-budgets` | [specs/context-injection-budgets/spec.md](specs/context-injection-budgets/spec.md) | 应用注入的对话内容有明确大小上限，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-conversation-overlays` | [specs/conversation-overlays/spec.md](specs/conversation-overlays/spec.md) | 统一对话浮层交互，并让用户批准工具时还能翻看时间线。 | approved |
@@ -405,6 +407,8 @@ status.
 | `PLAN-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/plan.md](specs/data-sovereignty-migration-i45/plan.md) | S14 A–D 的文件边界、原子接线顺序及身份、恢复、WAL、凭据、配置隔离和清空的正反证据。 | active |
 | `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | approved |
 | `PLAN-desktop-cloud-standardization` | [specs/desktop-cloud-standardization/plan.md](specs/desktop-cloud-standardization/plan.md) | alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；#1897 把桌面云能力从云 MCP 切到 10 个原生 cloud_* 插件工具与主进程 HTTP，退役云连接器并加上四层感知对齐门；#1898 落三面代理、四市场中继、签名目录推进与模型目录热更新；跨仓规格与设计只给链接。 | active |
+| `DESIGN-desktop-execution-feedback` | [specs/desktop-execution-feedback/design.md](specs/desktop-execution-feedback/design.md) | 按原操作身份核实受理、执行和产出，让运行历史、会话与定制中心从既有事实来源恢复。 | approved |
+| `SPEC-desktop-execution-feedback` | [specs/desktop-execution-feedback/spec.md](specs/desktop-execution-feedback/spec.md) | 用户能核实原操作、打开本次已产生的结果，并按实际结局继续。 | approved |
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/design.md](specs/desktop-sole-authority-and-ux/design.md) | 将扩展操作与就绪投影分离，冻结唯一配置与能力蒸馏、快照索引、脱敏隔离、权限租约、收件箱及无标题预览的跨层契约。 | approved |
 | `PLAN-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/plan.md](specs/desktop-sole-authority-and-ux/plan.md) | 覆盖 | active |

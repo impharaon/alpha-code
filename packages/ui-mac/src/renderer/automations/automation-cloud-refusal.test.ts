@@ -26,6 +26,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type * as Runtime from "./automation-refusal-test-runtime"
+import { rendererRunRecord } from "../../shared/automation-types"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 
@@ -1077,6 +1078,20 @@ describe("#1951 运行记录按 target 给入口", () => {
     expect(buttonsIn(legacy!)).not.toContain("查看结果")
   })
 
+  // R1 审计 #1:回执丢失后原输入迟到受理,原会话里还排着那条输入 —— 清单里那一次是主进程投影过的(rendererRunRecord),
+  // 行上不能有进入原会话的入口;撤清、结算之后的那一次照常可打开。
+  test("迟到受理后打开原行:待确认与未撤清的那一次不给「打开会话」;已结算且已撤清的那一次照常给", async () => {
+    const target = (sessionID: string) => ({ kind: "local-session" as const, engine: "interactive" as const, sessionID })
+    const association = (n: number) => ({ directory: "/Users/tester/proj-a", sessionId: `ses_late_${n}`, promptId: `msg_late_${n}`, activation: "requested" as const })
+    const unconfirmed = { at: "2026-12-03T09:00:00.000Z", runId: "auto-late-3", status: "unconfirmed" as const, stage: "stage" as const, association: association(3), target: target("ses_late_3") }
+    const stoppedNotCleaned = { at: "2026-12-02T09:00:00.000Z", runId: "auto-late-2", status: "stopped" as const, stage: "stage" as const, association: association(2), target: target("ses_late_2") }
+    const cleaned = { at: "2026-12-01T09:00:00.000Z", runId: "auto-late-1", status: "failed" as const, association: association(1), target: target("ses_late_1") }
+    const [pending, stopped, settled] = await openHistory([unconfirmed, stoppedNotCleaned, cleaned].map(rendererRunRecord))
+    expect(buttonsIn(pending!)).not.toContain("打开会话")
+    expect(buttonsIn(stopped!)).not.toContain("打开会话")
+    expect(buttonsIn(settled!)).toContain("打开会话")
+  })
+
   test("「查看结果」⇒ 侧栏:状态一行 + 交付清单;点「打开」交给窗口登记的产物打开方式(目录 = 任务项目,runId = 作业 id)", async () => {
     runtime.queueCloudStatus({ schema_version: 1, job_id: "job_7", status: "completed", autonomy: "pipeline", progress: { phase: "done" }, artifact_ids: ["art_1"], error: null })
     const report = { id: "art_1", name: "report.pdf", mime: "application/pdf", size: 12 }
@@ -1181,7 +1196,7 @@ describe("#shell-automations 任务详情", () => {
   })
 
   test("停止本次:本机任务在跑时页头是「停止本次」与运行中的已用时,点了交给 main 停这一次;没在跑时是「立即运行」", async () => {
-    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000 }
+    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000, activeRun: { runId: "auto-live-run", progress: { status: "running" as const, stage: "wait" as const } } }
     await openTask([running], "auto-live")
     const header = query(".cp-auto-page .ui-entity")
     expect(text(header.querySelector(".title-row .ui-status"))).toMatch(/^运行中 02:1[45]$/)
@@ -1193,11 +1208,12 @@ describe("#shell-automations 任务详情", () => {
 
     // main 停下这一次后,清单里这条不再在跑,运行记录多一条「已停止」。
     const at = new Date().toISOString()
-    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, lastRun: { at, status: "stopped" as const, durationMs: 140_000 }, history: [{ at, status: "stopped" as const, durationMs: 140_000 }] }])
+    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, activeRun: null, lastRun: { at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }, history: [{ at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }] }])
     click(stop)
     await flush()
     await flush()
-    expect(runtime.stopCalls()).toEqual(["auto-live"])
+    // 停的是正在跑的那一次(同一 runId),不是这个任务的任意一次。
+    expect(runtime.stopCalls()).toEqual(["auto-live/auto-live-run"])
     expect(runtime.runNowCalls()).toEqual([])
     expect(document.querySelector("[data-automation-stop]")).toBeNull()
     expect(text(query("[data-automation-run-now='auto-live']"))).toBe("立即运行")

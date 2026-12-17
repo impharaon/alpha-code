@@ -9,7 +9,15 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
 import { buildEngineServerOptions } from "./engine-server-options"
 import { engineClient } from "./engine-client"
-import { promptAndWait } from "./engine-session-turn"
+import {
+  activateStagedInput,
+  cancelStagedInput,
+  probeStagedInput,
+  promptAndWait,
+  readAutomationTurnResult,
+  stageAutomationInput,
+} from "./engine-session-turn"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { engineProjectTrust } from "./engine-project-trust"
 
 const sandbox = engineSandbox()
@@ -95,5 +103,81 @@ describe("OpenCode 2 上的「发一条、等跑完、拿回复」", () => {
     const early = (await client.message.list({ sessionID, order: "desc", limit: 50 })) as { data: Array<{ type: string; content?: Array<{ type: string; text?: string }> }> }
     expect(early.data.some((message) => message.type === "assistant" && message.content?.some((item) => item.text === REPLY))).toBe(false)
     await client.experimental.session.wait({ sessionID })
+  }, 60_000)
+})
+
+// DESIGN-desktop-execution-feedback §4.1:调度器停启判据所依赖的引擎事实,用生产的分步函数对真引擎逐条钉住。
+describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读取(§4.1 受理与启动边界)", () => {
+  const staged = async () => {
+    const ref = { sessionID: await freshSession(), promptID: SessionMessage.ID.create() }
+    await stageAutomationInput(client, { ...ref, text: "hello", runId: "auto-cp-run" }, undefined)
+    return ref
+  }
+
+  test("queue + resume:false 只暂存:模型不被调用,收件箱里是同 ID 的 queue 项,消息里还没有它", async () => {
+    model.status = 200
+    const calls = model.calls
+    const ref = await staged()
+    await Bun.sleep(600)
+    expect(model.calls).toBe(calls)
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "pending", delivery: "queue" })
+    await cancelStagedInput(client, ref, undefined)
+  }, 60_000)
+
+  test("同项切 steer 才唤起:跑完后精确读到原输入之后的结局与回复;已送达的项再切档回冲突,不重建", async () => {
+    model.status = 200
+    const ref = await staged()
+    expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+    await client.experimental.session.wait({ sessionID: ref.sessionID })
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
+    expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded", reply: REPLY })
+    expect(await activateStagedInput(client, ref, undefined)).toBe("not-pending")
+    const messages = (await client.message.list({ sessionID: ref.sessionID, order: "asc" })).data
+    expect(messages.filter((message) => message.type === "user").map((message) => (message as { metadata?: unknown }).metadata)).toEqual([{ codepuppyAutomationRunId: "auto-cp-run" }])
+  }, 60_000)
+
+  // R1 审计 #2:切档回执丢在生效之前时,原项仍是 queue —— 这时 wait 立刻回来、会话里没有任何结算,看着像「跑完了」;
+  // 但迟到的 PATCH 一落到引擎就照常唤起它。所以 wait 返回空闲与 PATCH 回执都不能当作放槽依据,只能看确切读到的原项。
+  test("切档没生效时 wait 立刻返回、没有结算,原项仍排在 queue;迟到的 PATCH 落地后照常唤起执行", async () => {
+    model.status = 200
+    const calls = model.calls
+    const ref = await staged()
+    await client.experimental.session.wait({ sessionID: ref.sessionID })
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "pending", delivery: "queue" })
+    expect(await readAutomationTurnResult(client, ref, undefined)).toEqual({ settled: false })
+    expect(model.calls).toBe(calls)
+    expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+    await client.experimental.session.wait({ sessionID: ref.sessionID })
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
+    expect(model.calls).toBeGreaterThan(calls)
+    expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded" })
+  }, 60_000)
+
+  test("唤起之前撤回:原输入不在了,迟到的 PATCH 回冲突、无可启动项,模型一次都没被调用", async () => {
+    const calls = model.calls
+    const ref = await staged()
+    await cancelStagedInput(client, ref, undefined)
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "absent" })
+    expect(await activateStagedInput(client, ref, undefined)).toBe("not-pending")
+    await Bun.sleep(600)
+    expect(model.calls).toBe(calls)
+  }, 60_000)
+
+  test("已送达后的 DELETE 也回 204 ⇒ 精确读仍是已送达(不能凭 204 放槽);按原会话中断后结局不是成功", async () => {
+    model.status = 200
+    model.delayMs = 3_000
+    try {
+      const ref = await staged()
+      expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+      for (let i = 0; i < 100 && (await probeStagedInput(client, ref, undefined)).kind !== "delivered"; i++) await Bun.sleep(20)
+      await cancelStagedInput(client, ref, undefined)
+      expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
+      await client.session.interrupt({ sessionID: ref.sessionID })
+      await client.experimental.session.wait({ sessionID: ref.sessionID })
+      const result = await readAutomationTurnResult(client, ref, undefined)
+      expect(result.settled && result.outcome).not.toBe("succeeded")
+    } finally {
+      model.delayMs = 400
+    }
   }, 60_000)
 })

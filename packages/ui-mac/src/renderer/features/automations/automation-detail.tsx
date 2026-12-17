@@ -65,6 +65,8 @@ function resultText(record: AutomationRunRecord): string {
       return "上一次还没跑完，这次跳过了"
     case "skipped-cap":
       return "今天的运行次数到上限了，这次跳过了"
+    case "unconfirmed":
+      return "结果待确认"
     default:
       if (record.blocked) return automationRunBlockCopy(record.blocked)
       return automationActionCopy(record.reasonCode) ?? "没能完成"
@@ -132,7 +134,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     setStopping(true)
     try {
       // 已经自己跑完的(not-running)不用说什么:清单刷新后这里就换回「立即运行」。
-      await window.api.automations.stop(task().id)
+      const runId = task().activeRun?.runId
+      if (runId) await window.api.automations.stop(task().id, runId)
     } catch {
       toast.error(t("codepuppy.auto.stopFailed"), "请再试一次。")
     } finally {
@@ -242,7 +245,8 @@ export function AutomationDetail(props: { task: ListedTask; onDeleted: () => voi
     open({ serverKey: key, url: connection!.url }, sessionID)
   }
 
-  const history = () => task().history ?? []
+  // 正在跑的那一次在结算前已有一条同 runId 的记录:运行行代表它,历史里不重复列出。
+  const history = () => (task().history ?? []).filter((record) => !task().running || !record.runId || record.runId !== task().activeRun?.runId)
   const stats = createMemo(() => runStats(history()))
   const runRows = createMemo<RunRow[]>(() => {
     const listed = showAll() ? history() : history().slice(0, RECENT)

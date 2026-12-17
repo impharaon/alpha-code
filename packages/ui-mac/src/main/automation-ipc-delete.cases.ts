@@ -58,7 +58,13 @@ mock.module("./codepuppy-installs", () => ({ codepuppyGlobalRoot: () => ROOT }))
 mock.module("./codepuppy-user-workspace", () => ({ ensureUserWorkspaceDir: () => {}, mirrorRunArtifacts: () => {} }))
 mock.module("./automation-scheduler", () => ({
   automationRunningSince: () => null,
+  automationActiveRun: () => null,
   stopAutomationRun: () => ({ ok: false, code: "automation-stop-not-running", reason: "unused" }),
+  // 补核原样回磁盘上那一条(未投影):IPC 出口自己负责去掉不可交互的目标。
+  recheckAutomationRun: async (id: string, runId: string) => {
+    const record = auto.getAutomation(id)?.history?.find((entry) => entry.runId === runId)
+    return record ? { ok: true, record } : { ok: false, code: "automation-run-unknown", reason: "unused" }
+  },
   getPlannedFireAt: () => null,
   isAutomationRunning: () => false,
   rearmAutomations: () => {},
@@ -569,4 +575,28 @@ test("[复审 2-4] 全部暂停 / 恢复完全做成 ⇒ 之前记着的没改�
   expect(auto.readAutomationState().uncompensated ?? {}).toEqual({})
   expect(pausedOnDisk()).toBe(true)
   auto.writeAutomationState({ ...auto.readAutomationState(), pausedAll: false })
+})
+
+// DESIGN-desktop-execution-feedback §4.1 暂存会话的边界(R1 审计 #1):待确认、或原暂存输入还没撤清的运行,内部会话 ID 与原输入 ID
+// 只留在主进程 —— 应用重启后读到磁盘上的这两种记录同样如此。清单与补核回执都经同一个出口投影;已结算且已撤清的照常可打开。
+test("R1 #1 清单与补核回执不交出待确认 / 未撤清那一次的原会话与原输入 ID;已结算的照常交出", async () => {
+  const association = (n: number) => ({ directory: ROOT, sessionId: `ses_hidden_${n}`, promptId: `msg_hidden_${n}`, activation: "requested" as const })
+  const target = (n: number) => ({ kind: "local-session" as const, engine: "interactive" as const, sessionID: `ses_hidden_${n}` })
+  const unconfirmed = { at: "2026-12-16T01:00:00.000Z", runId: "auto-r1-a", status: "unconfirmed" as const, stage: "stage" as const, association: association(1), target: target(1) }
+  const notCleaned = { at: "2026-12-16T00:30:00.000Z", runId: "auto-r1-b", status: "stopped" as const, stage: "stage" as const, association: { ...association(2), endRequest: "user-stop" as const }, target: target(2) }
+  const settled = { at: "2026-12-16T00:00:00.000Z", runId: "auto-r1-c", status: "ok" as const, association: association(3), target: target(3) }
+  expect(auto.saveAutomation(taskOf("r1-hidden", { execution: "local", history: [unconfirmed, notCleaned, settled], lastRun: unconfirmed })).ok).toBe(true)
+  const listed = (await invoke("automations-list")) as { tasks: AutomationTask[] }
+  const task = listed.tasks.find((entry) => entry.id === "r1-hidden")!
+  const wire = JSON.stringify(task)
+  for (const hidden of ["ses_hidden_1", "msg_hidden_1", "ses_hidden_2", "msg_hidden_2"]) expect(wire.includes(hidden)).toBe(false)
+  expect(task.history!.map((record) => record.runId)).toEqual(["auto-r1-a", "auto-r1-b", "auto-r1-c"])
+  expect(task.history![0]).toMatchObject({ status: "unconfirmed", stage: "stage" })
+  expect(task.history![2]).toMatchObject({ target: { sessionID: "ses_hidden_3" }, association: { promptId: "msg_hidden_3" } })
+  const rechecked = (await invoke("automations-recheck", "r1-hidden", "auto-r1-b")) as { ok: true; record: Record<string, unknown> }
+  expect(rechecked.ok).toBe(true)
+  expect(JSON.stringify(rechecked.record).includes("ses_hidden_2")).toBe(false)
+  expect(rechecked.record).toMatchObject({ status: "stopped", stage: "stage" })
+  // 磁盘上的原记录不受投影影响(主进程补核仍用它)。
+  expect(auto.getAutomation("r1-hidden")!.history![0]!.association!.promptId).toBe("msg_hidden_1")
 })

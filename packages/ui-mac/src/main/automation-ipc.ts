@@ -4,7 +4,7 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron"
 import { getLogger } from "./logging"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
-import { applyAutomationEdit, type AutomationEdit, type AutomationGlobalState, type AutomationTask } from "../shared/automation-types"
+import { applyAutomationEdit, rendererRunRecord, rendererTask, type AutomationEdit, type AutomationGlobalState, type AutomationTask } from "../shared/automation-types"
 import {
   deleteAutomation,
   getAutomation,
@@ -13,7 +13,7 @@ import {
   saveAutomation,
   writeAutomationState,
 } from "./codepuppy-automations"
-import { automationRunningSince, getPlannedFireAt, isAutomationRunning, rearmAutomations, runAutomationNow, stopAutomationRun } from "./automation-scheduler"
+import { automationActiveRun, automationRunningSince, getPlannedFireAt, isAutomationRunning, rearmAutomations, recheckAutomationRun, runAutomationNow, stopAutomationRun } from "./automation-scheduler"
 import { llmParseAutomation } from "./automation-llm"
 import {
   deleteCloudSchedule,
@@ -96,10 +96,11 @@ async function saveTask(task: AutomationTask) {
 export function registerAutomationIpcHandlers() {
   ipcMain.handle("automations-list", () => ({
     tasks: listAutomations().map((t) => ({
-      ...t,
+      ...rendererTask(t),
       nextFireAt: getPlannedFireAt(t.id),
       running: isAutomationRunning(t.id),
       runningSince: automationRunningSince(t.id),
+      activeRun: automationActiveRun(t.id),
     })),
     state: readAutomationState(),
     loginItem: app.getLoginItemSettings().openAtLogin,
@@ -195,8 +196,14 @@ export function registerAutomationIpcHandlers() {
   // A2(REQ-024):手动立即运行(不改 next-fire;占并发位;计日 cap)。
   ipcMain.handle("automations-run-now", (_e: IpcMainInvokeEvent, id: string) => runAutomationNow(String(id)))
 
-  // 「停止本次」:停这条任务此刻在本机的那一次运行;结果随 run-finished 事件回到界面。
-  ipcMain.handle("automations-stop", (_e: IpcMainInvokeEvent, id: string) => stopAutomationRun(String(id)))
+  // 「停止本次」:只停这条任务此刻在本机、runId 对得上的那一次运行;结果随 run-finished 事件回到界面。
+  ipcMain.handle("automations-stop", (_e: IpcMainInvokeEvent, id: string, runId: string) => stopAutomationRun(String(id), String(runId)))
+
+  // 「重新查看」:按原 runId 只读补核这次运行(不发新的提交);「重新运行」仍走 automations-run-now。
+  ipcMain.handle("automations-recheck", async (_e: IpcMainInvokeEvent, id: string, runId: string) => {
+    const result = await recheckAutomationRun(String(id), String(runId))
+    return result.ok ? { ok: true as const, record: rendererRunRecord(result.record) } : result
+  })
 
   // A2(REQ-024):LLM 辅助解析(规则解析失败时的兜底;临时会话一次抽取后删除)。
   ipcMain.handle("automations-nl-llm", (_e: IpcMainInvokeEvent, text: string, projectDir: string) =>

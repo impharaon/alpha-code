@@ -59,7 +59,7 @@ review_after: 2026-12-09
 运行期资格与真源过滤共用 main 登记表及 4/5/5b 判据;围栏内不能自签本类,恢复、重载、深链接和引擎消息不登记。
 这是[2026-11-19 已批准的 v2 增量](../specs/child-process-write-fence/design.md)对旧 I1「只能收紧不能加宽」事实前提的替代;
 原始勘破与 U2 决定书保留其历史语境。实际代码、签名包正反臂及界面证据范围见
-[当前架构](../architecture/2026-09-09-req159-process-fence.md)与[实施验据](../specs/child-process-write-fence/plan.md)。
+[当前架构](../architecture/2026-09-09-req159-process-fence.md)与[实施验据（固定版本）](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/child-process-write-fence/plan.md)。
 
 原固定写根仍以当时 §8.2 的 W 行实测为基础;其中 7 行经逐行消融证明**不放行即致命**(4 行让引擎起不来 · `<alphaGlobalRoot>`
 让注入整份丢失 · `/dev/ptmx` 让终端 500 · `<HOME>/.npm` **静默失败**:provider 装不上而 health 仍 200)。

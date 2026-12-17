@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { resolve } from "node:path"
 
 const here = fileURLToPath(new URL(".", import.meta.url))
-const out = resolve(process.argv[2] ?? resolve(here, "../../../docs/evidence/2026-10-10-req229-230-visual/shots"))
+const out = resolve(process.argv[2] ?? resolve(here, "../../../docs/verification/2026-10-10-req229-230-visual/shots"))
 const frameFile = resolve(here, "../../../docs/design/2026-10-10-timeline-process-fold/frame.html")
 mkdirSync(out, { recursive: true })
 

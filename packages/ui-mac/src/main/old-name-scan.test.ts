@@ -23,7 +23,7 @@
 //     随包签名目录快照 `resources/catalog-v2/snapshot.json` 及其 meta、各处 `testvectors/`(契约测试向量,由生产方生成,
 //     例如 `src/main/testvectors/` 是 alpha-web 只读镜像,见该目录 SOURCE.md)。改它们的字节 = 破坏锁或签名;旧名由各自的生产方改。
 //   · 改名工具自己的输入:映射表、本登记表、改名脚本(按定义写满旧名)。
-//   · 历史存档不在「现行文档」里:`docs/verification`、`docs/audits`、`docs/evidence`、
+//   · 历史存档不在「现行文档」里:`docs/verification`、`docs/audits`、
 //     `docs/archive`、`docs/retrospectives`、`docs/design/` 下带日期的历史稿、ADR、CHANGELOG。
 //
 // ── 文件名这一层(#1570 审计 F1)────────────────────────────────────────────────────

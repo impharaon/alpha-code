@@ -1051,14 +1051,15 @@ test("原输入已送达、回合静止却读不到原回合结算:连读几轮�
   engine.noIdle = true
   expect(saveAutomation(notifiedTask("unsettled-a")).ok).toBe(true)
   expect(saveAutomation(notifiedTask("unsettled-b")).ok).toBe(true)
-  const startedAt = Date.now()
   const first = runAutomationNow("unsettled-a")
   const second = runAutomationNow("unsettled-b")
   expect(await first).toEqual({ ok: true })
-  // 让出运行位靠的是有限的几轮读取,不是单次时限(这里是 5 分钟)。
-  expect(Date.now() - startedAt).toBeLessThan(10_000)
   const pending = getAutomation("unsettled-a")!.lastRun!
   expect(pending).toMatchObject({ status: "unconfirmed", stage: "result" })
+  // 让出运行位靠的是有限的几轮读取(3 轮结局读取),不是单次时限(这里是 5 分钟):时限收尾会先中断原会话。
+  const routes = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === pending.runId).map((entry) => entry.fields.route)
+  expect(routes.filter((route) => route === "session.messages")).toHaveLength(3)
+  expect(routes).not.toContain("session.interrupt")
   expect(notices).toEqual([])
   engine.noIdle = undefined
   expect(await second).toEqual({ ok: true })

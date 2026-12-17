@@ -64,6 +64,8 @@ import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
 import { pushToast } from "./Toast"
 import { previewSend, stageSend, type PendingSendPreview } from "./pending-sends"
+import { emptyLaunchContent, launchRecord, sameLaunchContent, updateLaunch, type LaunchContent, type LaunchSeed, type LaunchSession } from "./first-send-launch"
+import { sessionDraftStash } from "../stores/session-drafts"
 import { persistComposerDraft, persistedComposerDraft } from "./composer-draft-persist"
 import type { CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { mintSessionID, promptSubmission, type PromptSubmission } from "../services/engine-client"
@@ -1001,13 +1003,6 @@ let attachmentSeq = 0
 const nextAttachmentId = () => `att-${++attachmentSeq}`
 // I-18:「新对话」草稿的本机留存只在本次启动第一个挂上的首页 / 新对话页输入框里取回一次。
 let homeDraftRestored = false
-/** 首页 / 新对话首发的会话落点:建好之前就铸好 id(`created` = 引擎已确认建成)。 */
-type LaunchSession = { serverKey: string | undefined; directory: string; sessionID: string; created: boolean }
-/**
- * 首发提交关联(DESIGN-desktop-execution-feedback §4.3):按草稿所有者(`draftId`)存在组件之外 —— 发送在途时输入框重挂,
- * 新实例接手同一次提交(同一会话 id、同一 messageID),暂不确定时再按发送仍是原来那一次;受理后即清。
- */
-const launchSubmissions = new Map<string, { session?: LaunchSession; submission?: PromptSubmission }>()
 
 type ReadState<T> = { status: "ready"; data: T } | { status: "error" }
 const readState = <T,>(promise: Promise<T>): Promise<ReadState<T>> =>
@@ -1060,7 +1055,16 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   let disposed = false
   // #2000 F6:输入框里这份草稿的代号;换草稿就前进。在途的发送落定时据此判断草稿还是不是它的。
   let draftEpoch = 0
-  const [text, setText] = createSignal(props.initialText ?? "")
+  // DESIGN-desktop-execution-feedback §4.3:首发记录由草稿所有者持有(见 first-send-launch)。没有输入框挂着时它代管草稿,
+  // 这里取回(取后即删);宿主自己的暂存已经交回内容时以宿主的为准。
+  const launchKey = props.mode === "home" ? props.draftId : undefined
+  const heldDraft = ((): LaunchContent | undefined => {
+    const held = untrack(() => launchRecord(launchKey))?.draft
+    if (!held) return undefined
+    updateLaunch(launchKey, { draft: undefined })
+    return props.initialText || props.initialMentions?.length || props.initialAttachments?.length ? undefined : held
+  })()
+  const [text, setText] = createSignal(heldDraft?.text ?? props.initialText ?? "")
   const [sending, setSending] = createSignal(false)
   // REQ-160 AC2(`#1353`):本机词表命中、因而没有发给引擎的那一段正文。
   // 已批稿 `docs/design/2026-09-19-req160-send-blocked-notice/design.md` §3:
@@ -1092,17 +1096,15 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // 只重投递消息(同一 messageID,引擎幂等 + 只读对账)、不重建 session。同一服务器换血(sidecar 重启)
   // 不放弃它:会话还在库里,忘掉它重试就会多建一个空壳、换一个 messageID。换了服务器或目录视为放弃;
   // 引擎回 session-not-found(会话真的没了)也放弃,下一次老实重建。
-  const launchKey = props.mode === "home" ? props.draftId : undefined
-  let homePendingSession: LaunchSession | undefined = launchKey ? launchSubmissions.get(launchKey)?.session : undefined
+  let homePendingSession: LaunchSession | undefined = untrack(() => launchRecord(launchKey))?.session
   // `#1918`(DESIGN-v033 §4.7):上一次未确认受理的提交快照。内容与落点不变再按发送 = 同一 messageID(引擎幂等);
   // 一改即作废重铸。只在引擎确认受理之后清掉。
-  let pendingSubmission: PromptSubmission | undefined = launchKey ? launchSubmissions.get(launchKey)?.submission : undefined
-  /** 首发关联写回草稿所有者那一份(见 `launchSubmissions`)。 */
-  const keepLaunch = () => {
-    if (!launchKey) return
-    if (homePendingSession || pendingSubmission) launchSubmissions.set(launchKey, { session: homePendingSession, submission: pendingSubmission })
-    else launchSubmissions.delete(launchKey)
-  }
+  let pendingSubmission: PromptSubmission | undefined = untrack(() => launchRecord(launchKey))?.submission
+  /** 首发关联写回草稿所有者那一份(见 first-send-launch)。 */
+  const keepLaunch = () => updateLaunch(launchKey, { session: homePendingSession, submission: pendingSubmission })
+  /** 这份草稿的首发记录(响应式):别的实例发起的首发在路上 / 核实中时,这里同样不能再发。 */
+  const launch = () => launchRecord(launchKey)
+  const launchBusy = () => !sending() && (launch()?.phase === "sending" || launch()?.phase === "verifying")
   // REQ-125 C558:卸载时把当前草稿交回宿主(seam dock 按身份暂存),避免门翻转卸载丢草稿。
   // 仅当发送在途**且文本仍等于已提交快照**(未编辑,正在交付)才跳过——否则切走再翻回会「复活」
   // 已发送文本、用户再发 = 重复发送。textarea 在途仍可编辑:改成不同内容即新草稿,照常捕获(不丢)。
@@ -1113,6 +1115,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     // #663:卸载后本实例**不再动任何东西** —— 读完的工单由接手方处理(见 trackRead)。已死的实例
     // 继续往暂存里写整份快照,会把活着那个实例的快照覆盖掉,那正是「回来得比读完早」时丢附件的路。
     disposed = true
+    // 首发:草稿所有者代管离开时输入框里的那份(首页没有别的暂存;在途未改的那份它本来就记着)。
+    if (launchKey && untrack(launch)) updateLaunch(launchKey, { draft: { text: text(), mentions: mentions(), attachments: attachments() } })
     if (sending() && text() === submittedText) return
     props.onDraftCapture?.(text())
     props.onDraftSnapshot?.({
@@ -1131,7 +1135,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   // until the new generation is healthy. This separates availability from presentation: a
   // routine renewal no longer inserts/removes the "Syncing…" row and shifts the whole composer.
   const [runtimeUnavailable, setRuntimeUnavailable] = createSignal(false)
-  const [mentions, setMentions] = createSignal<MentionPart[]>([...(props.initialMentions ?? [])])
+  const [mentions, setMentions] = createSignal<MentionPart[]>([...(heldDraft?.mentions ?? props.initialMentions ?? [])])
   const [composing, setComposing] = createSignal(false)
   let taRef: HTMLTextAreaElement | undefined
   const isImeComposing = (e: KeyboardEvent) => e.isComposing || composing() || e.keyCode === 229
@@ -1141,7 +1145,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      入口三通道:弹窗「添加附件」→ 隐藏 <input type=file>;textarea 粘贴;整框拖拽。
      不合规(类型/超限/读盘/暂存失败)在附件条里以卡片如实说明,绝不静默丢(C28 —— 旧「文件和文件夹」行正是静默吞);
      只有超出总数上限仍是 toast(没有卡可放)。 */
-  const [attachments, setAttachments] = createSignal<ComposerAttachment[]>([...(props.initialAttachments ?? [])])
+  const [attachments, setAttachments] = createSignal<ComposerAttachment[]>([...(heldDraft?.attachments ?? props.initialAttachments ?? [])])
   // REQ-236 `#1553`:已存到本机的文档属于存进去的那个实例目录;目录换了(新对话页切目录)读取工具就够不着它,
   // 改成可重试的失败卡,不带着一个读不到的路径发出去。
   createEffect(() => {
@@ -1395,6 +1399,93 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     }),
   )
 
+  /* ── 首发的受理、只读核实与交接(DESIGN-desktop-execution-feedback §4.3)。记录由草稿所有者持有(first-send-launch),
+        发起这次首发的实例可能已经卸载,所以这里的每一步都以记录为准,而不以「我是不是发起者」为准。 */
+  /** 回执没拿到时按原服务器、原会话、原 messageID 只读核实:读到 ⇒ 已受理;读不到或读失败只是「没证实」。不切模型、不重发。 */
+  const verifyLaunch = async (session: LaunchSession, messageID: string) => {
+    const c = props.projects.sdk()
+    if (!c || session.serverKey !== props.serverKey?.()) return false
+    try {
+      const found = await c.session.get(session.sessionID)
+      return found.directory === session.directory && (await c.session.landed(session.sessionID, messageID))
+    } catch {
+      return false
+    }
+  }
+  /** 已受理(或核实读到了):登记开局选择,输入框里的内容按草稿版本清理或移交,然后交接进会话。 */
+  const handOffLaunch = (sessionID: string, seed: LaunchSeed, submitted?: LaunchContent) => {
+    homePendingSession = undefined
+    pendingSubmission = undefined
+    // #570 / #884:这条消息用的档位与只读档就是新会话的开局档位,#1560 r1:显式选的模型同理 —— 都用提交那一刻的快照。
+    // #891:登记用的钥匙必须与会话页 adopt 时算出的逐字节相同(同一个 `identityKey`,三段都取提交时快照);
+    // serverKey 缺席就不登记,让新会话老实回默认档,而不是记到一把没人认领的钥匙下面。
+    const seedKey = seed.serverKey ? identityKey({ serverKey: seed.serverKey, directory: seed.directory, sessionID }) : undefined
+    if (seedKey) {
+      seedComposerAgentScope(seedKey, seed.agent)
+      seedComposerPermScope(seedKey, seed.perm)
+      if (seed.explicitModel) rememberExplicitModel(seedKey, seed.explicitModel)
+    }
+    const record = untrack(launch)
+    // 没有输入框挂着时由所有者代管的那份若已改过,它是新草稿:随交接移交给新会话。
+    const held = record?.draft
+    if (held && seedKey && record?.submitted && !sameLaunchContent(held, record.submitted) && !emptyLaunchContent(held))
+      sessionDraftStash.capture(seedKey, { text: held.text, mentions: [...held.mentions], attachments: [...held.attachments], pendingReads: [] })
+    // 还挂着的输入框按这一刻清理自己(见下方 effect;没有草稿所有者时就是本实例),然后交接;#894:落点与登记取自同一份提交时快照。
+    if (launchKey) updateLaunch(launchKey, { draft: undefined, phase: undefined, preview: undefined, admitted: { token: {}, carryKey: seedKey } })
+    else settleOwnContent(submitted, seedKey)
+    props.onSubmitted?.(sessionID, { serverKey: seed.serverKey, directory: seed.directory })
+    updateLaunch(launchKey, undefined)
+  }
+  // 首发受理那一刻(发起者可能是已卸载的上一个实例):输入框里还是按下发送那一份就清掉;改过了是新草稿,移交给新会话、不拿走。
+  const settleOwnContent = (submitted: LaunchContent | undefined, carryKey: string | undefined) => {
+    const mine: LaunchContent = { text: text(), mentions: mentions(), attachments: attachments() }
+    if (submitted && !sameLaunchContent(mine, submitted) && !emptyLaunchContent(mine)) {
+      if (!carryKey) return // 没处移交就原样留在这里(此时也不会跳走)。
+      sessionDraftStash.capture(carryKey, { text: mine.text, mentions: [...mine.mentions], attachments: [...mine.attachments], pendingReads: [] })
+    }
+    setBlockedSend(undefined)
+    setText("")
+    setMentions([])
+    setAttachments([])
+  }
+  let settledAdmission: object | undefined
+  createEffect(() => {
+    const admitted = launch()?.admitted
+    if (!admitted || admitted.token === settledAdmission) return
+    settledAdmission = admitted.token
+    untrack(() => settleOwnContent(launch()?.submitted, admitted.carryKey))
+  })
+  // 重挂的首页 / 新对话页:别的实例发起的首发还在路上时同样显示刚发出的那条;没受理就撤下(受理时随交接走,不闪回问候语)。
+  createEffect(
+    on(
+      () => (launch()?.phase === "sending" && !sending() ? launch()?.preview : undefined),
+      (preview, previous) => {
+        if (preview) props.onHomeSending?.(preview)
+        else if (previous && !untrack(launch)?.admitted) props.onHomeSending?.(undefined)
+      },
+    ),
+  )
+  // 重新进来时,上一次回执没拿到的那次首发先只读核实:读到了直接进会话,读不到仍待核实(不重发)。
+  onMount(() => {
+    const record = untrack(launch)
+    const session = record?.session
+    const submission = record?.submission
+    const seed = record?.seed
+    if (record?.phase !== "unconfirmed" || !session || !submission || !seed) return
+    updateLaunch(launchKey, { phase: "verifying" })
+    void verifyLaunch(session, submission.messageID).then((landed) => {
+      if (untrack(launch)?.submission !== submission || untrack(launch)?.phase !== "verifying") return
+      if (!landed) return void updateLaunch(launchKey, { phase: "unconfirmed" })
+      markStartupTimeline("renderer.send.settled", { mode: props.mode, messageID: submission.messageID, outcome: "admitted", reason: "verified" })
+      handOffLaunch(session.sessionID, seed)
+    })
+  })
+  /** 输入框上方那一条首发状态(只在回执没拿到之后出现)。 */
+  const launchNotice = () => {
+    const phase = launch()?.phase
+    return phase === "verifying" || phase === "unconfirmed" ? phase : undefined
+  }
+
   const permissionHistoryReady = () => props.sessionDock?.messagesReady?.() ?? (!props.sessionDock?.messages || props.sessionDock.messages() !== undefined)
   createEffect(() => {
     const scope = composerScopeKey()
@@ -1603,7 +1694,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       (!needsPlatform || platformPermission() === "ready") &&
       // 谓词 2:引擎里没有这个直连节点就发不出去,按钮如实关闭(行内另有告知)。
       !byokNotRegistered() &&
-      !sending()
+      !sending() &&
+      !launchBusy()
     )
   })
 
@@ -2123,7 +2215,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   }
 
   const submit = async () => {
-    if ((!text().trim() && reviewCommentList().length === 0) || sending() || !permissionHistoryReady()) return
+    if ((!text().trim() && reviewCommentList().length === 0) || sending() || launchBusy() || !permissionHistoryReady()) return
     const dir = props.directory()
     if (!dir) {
       props.onNeedWorkspace?.()
@@ -2234,9 +2326,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const submissionGeneration = runtimeGenerationEpoch
     const interrupted = () => submissionGeneration !== runtimeGenerationEpoch
     submittedText = text() // 已提交文本快照(在途未编辑判据)
+    // 按下这一刻的整份内容:受理后只清它;等待期间新写 / 新附上的属于新草稿,不被旧回执拿走(DESIGN §4.3)。
+    const submittedContent: LaunchContent = { text: text(), mentions: mentions(), attachments: attachments() }
     // 重挂过的输入框接手草稿所有者那一份首发关联(在途的上一个实例可能已经写过它)。
+    const kept = untrack(launch)
     if (launchKey) {
-      const kept = launchSubmissions.get(launchKey)
       homePendingSession = kept?.session
       pendingSubmission = kept?.submission
     }
@@ -2267,8 +2361,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         ? stageSend(submittedSessionID, req.parts, { ...sendOptions, command: !!routeSlash(body) })
         : undefined
     // 首页 / 新对话首发:会话还没建,刚发出的那条先交给宿主页;建好会话后 startChat 以同一 messageID 接手。
-    let homePreview = props.mode === "home" && !!props.onHomeSending
-    if (homePreview) props.onHomeSending?.(previewSend(req.parts, sendOptions))
+    const preview = props.mode === "home" ? previewSend(req.parts, sendOptions) : undefined
+    let homePreview = !!preview && !!props.onHomeSending
+    if (homePreview) props.onHomeSending?.(preview)
+    // 受理后这次发送不再把输入框里的文字写回本机留存(卸载了的实例尤其不能,见 finally)。
+    let admittedNow = false
     // I-18:按下发送即清掉本机留存的草稿;没确认受理时在 finally 写回。
     const persistKey = draftPersistKey()
     if (persistKey) persistComposerDraft(persistKey, "")
@@ -2303,9 +2400,36 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       await whenSettled(submittedServerKey, dir)
       if (interrupted()) return
       if (props.mode === "home" && homeSession) {
+        const seed: LaunchSeed = {
+          serverKey: submittedServerKey,
+          directory: dir,
+          agent: submittedAgent,
+          perm: submittedPerm,
+          ...(submittedExplicitModel ? { explicitModel: submittedExplicitModel } : {}),
+        }
+        // 上一次回执没拿到的同一次提交:先按原会话、原 messageID 只读核实,读到了直接进会话 —— 不切模型、不再 POST。
+        const recheck = kept?.phase === "unconfirmed" && kept.submission === submission
         pendingSubmission = submission
         homePendingSession = homeSession
-        keepLaunch()
+        updateLaunch(launchKey, {
+          session: homeSession,
+          submission,
+          submitted: submittedContent,
+          seed,
+          preview,
+          phase: recheck ? "verifying" : "sending",
+          admitted: undefined,
+        })
+        if (recheck) {
+          if (await verifyLaunch(homeSession, submission.messageID)) {
+            admittedNow = true
+            homePreview = false
+            settled("admitted", "verified")
+            handOffLaunch(homeSession.sessionID, seed, submittedContent)
+            return
+          }
+          updateLaunch(launchKey, { phase: "sending" })
+        }
         const started = await props.projects.startChat(dir, body, req.parts.slice(1), {
           messageID: submission.messageID,
           model: req.model,
@@ -2326,42 +2450,29 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
           // 原会话与提交身份 —— 重试回到原会话只读对账。只有会话真的没了才放弃它。
           if (started.kind === "definite" && started.error === "session-not-found") homePendingSession = undefined
           keepLaunch()
+          // 回执没拿到 ≠ 没受理(DESIGN §4.3):先按原会话、原 messageID 只读核实一次,读到了就照常进会话。
+          if (started.kind === "ambiguous" && !interrupted()) {
+            updateLaunch(launchKey, { phase: "verifying" })
+            if (await verifyLaunch(homeSession, submission.messageID)) {
+              admittedNow = true
+              homePreview = false
+              settled("admitted", "verified")
+              handOffLaunch((homePendingSession ?? homeSession).sessionID, seed, submittedContent)
+              return
+            }
+          }
+          // 核实也没读到(或换血打断):待核实,下次按发送 / 重新进来先核实;明确未受理:走既有可编辑恢复。
+          updateLaunch(launchKey, { phase: started.kind === "ambiguous" ? "unconfirmed" : undefined, preview: undefined })
           settled(interrupted() ? "interrupted" : started.kind, started.kind === "ambiguous" ? started.cause : started.error)
-          // 换血打断的那一次已由恢复提示说明,不再叠一条发送失败。
-          if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
+          // 换血打断的那一次已由恢复提示说明;待核实的那一次由输入框上方的状态说明,都不再叠一条发送失败。
+          if (!interrupted() && started.kind === "definite") pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
           return
         }
         // 引擎已确认受理:这是事实,换血不撤回它 —— 照常清草稿、进入会话,否则用户再按一次就是重复发送。
-        const id = started.sessionID
-        // 整条链(含消息投递)成功落定:不再是待重试的孤儿,清掉记账。
-        homePendingSession = undefined
-        pendingSubmission = undefined
-        keepLaunch()
+        admittedNow = true
         settled("admitted")
-        // #570:这条消息用的档位就是新会话的开局档位 —— 不交给它,跳进会话页的瞬间 chip 熄灭、
-        // 第二条消息掉回默认档,而用户明明在首页把计划模式开着发出了第一条。
-        // #884:只读档同理 —— 第一条**已经**是以只读发出去的(req.agent = codepuppy-readonly),
-        // 跳进会话页却回到「请求审批」,等于我们背着用户把它关了。
-        // 用上面的提交快照,不重读 signal:这一行跑在 await 之后,signal 可能早已易主(见那段注释)。
-        // #891:登记用的钥匙必须与会话页 adopt 时算出的**逐字节相同** —— 同一个 `identityKey`,
-        // 三段都取提交那一刻的快照。serverKey 缺席就不登记:与其记到一把没人认领的钥匙下面,
-        // 不如让新会话老实回默认档(用户看得见 chip 熄灭,而不是被静默记到别的会话名下)。
-        const seedKey = submittedServerKey
-          ? identityKey({ serverKey: submittedServerKey, directory: dir, sessionID: id })
-          : undefined
-        if (seedKey) {
-          seedComposerAgentScope(seedKey, submittedAgent)
-          seedComposerPermScope(seedKey, submittedPerm)
-          // #1560 r1:首页的显式选择就是新会话的显式选择 —— 少了它,第二条消息又让推荐模型赢回来。
-          if (submittedExplicitModel) rememberExplicitModel(seedKey, submittedExplicitModel)
-        }
-        setText("")
-        setMentions([])
-        setAttachments([])
-        // #894:落点快照与上面的 `seedKey` 取自**同一份**提交时快照 —— 登记用哪把钥匙,就跳到
-        // 哪个 server。两处若各读各的,首页开的档位会记在 A 而人被送到 B。
         homePreview = false // 跳进会话页,刚发出的那条由会话时间线接手(同一 messageID),不撤。
-        props.onSubmitted?.(id, { serverKey: submittedServerKey, directory: dir })
+        handOffLaunch(started.sessionID, seed, submittedContent)
         return
       }
       // session 模式
@@ -2401,7 +2512,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             ...(typeof assistantMessageID === "string" && assistantMessageID ? { assistantMessageID } : {}),
             ...(slashSource ? { source: slashSource } : {}),
           })
-          if (ownDraft()) {
+          admittedNow = true
+          if (ownDraft() && sameLaunchContent({ text: text(), mentions: mentions(), attachments: attachments() }, submittedContent)) {
             setText("")
             setMentions([])
           }
@@ -2445,13 +2557,17 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       unstage = undefined
       // `#1958`:只清发送那一刻拍下、且此后没被改过的评论;失败或中断走不到这里,评论保留可再发。
       if (commentsKey) sessionReviewComments.consume(commentsKey, claim)
+      admittedNow = true
       if (!ownDraft()) return
-      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。
+      // 引擎已确认受理:换血打断也照常清草稿(受理是事实;留着草稿,再按一次就是重复发送)。只清按下发送那一份 ——
+      // 等待期间新写 / 新附上的是下一条草稿,不被这条的回执拿走(DESIGN-desktop-execution-feedback §4.3)。
       pendingSubmission = undefined
       setBlockedSend(undefined)
-      setText("")
-      setMentions([])
-      setAttachments([])
+      if (sameLaunchContent({ text: text(), mentions: mentions(), attachments: attachments() }, submittedContent)) {
+        setText("")
+        setMentions([])
+        setAttachments([])
+      }
       // 忙态由 live status typed 通道驱动,这里不再乐观置位。
     } catch {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
@@ -2462,7 +2578,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         setSending(false)
         submittedText = undefined // 落定后复位:成功已清空、失败保留,此后一律按草稿捕获
         // 没发出去(文字还留在输入框):写回本机留存;发出去了文字已清空,这里写的是空串 = 不留。
-        if (persistKey && persistKey === draftPersistKey()) persistComposerDraft(persistKey, text())
+        // 已卸载的实例受理之后不写回(它手里那份已由交接清理或移交,写回 = 重载后复活已发出的文字)。
+        if (persistKey && persistKey === draftPersistKey()) persistComposerDraft(persistKey, disposed && admittedNow ? "" : text())
       }
     }
   }
@@ -2594,6 +2711,19 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             <span class="a-comp-send-blocked-why">{t("codepuppy.composer.sendBlockedWhy")}</span>
           </div>
         </Match>
+        {/* DESIGN-desktop-execution-feedback §4.3 · 样张 #conversation「新会话首发核实」:回执没拿到不是发送失败。 */}
+        <Match when={launchNotice()}>
+          {(phase) => (
+            <div class="a-comp-model-status" role="status" data-codepuppy-launch={phase()}>
+              <Show when={phase() === "verifying"}>
+                <span class="a-comp-model-spin" aria-hidden="true" />
+              </Show>
+              <span class="a-comp-model-status-tx">
+                {phase() === "verifying" ? t("codepuppy.composer.launchVerifying") : t("codepuppy.composer.launchUnconfirmed")}
+              </span>
+            </div>
+          )}
+        </Match>
         <Match when={modelChainState() === "error"}>
           <div class="a-comp-model-alert" role="alert">
             <span>{t("codepuppy.composer.modelChainFailed")}</span>
@@ -2697,15 +2827,18 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         <Show
           when={running()}
           fallback={
-            <Tooltip label={t("codepuppy.composer.send")}>
+            <Tooltip label={launchNotice() === "verifying" ? t("codepuppy.composer.verifying") : t("codepuppy.composer.send")}>
               <button
                 class="a-comp-send"
                 data-ready={canSend() ? "" : undefined}
                 disabled={!canSend()}
+                aria-busy={launchNotice() === "verifying" ? "true" : undefined}
                 onClick={() => void submit()}
-                aria-label={t("codepuppy.composer.send")}
+                aria-label={launchNotice() === "verifying" ? t("codepuppy.composer.verifying") : t("codepuppy.composer.send")}
               >
-                <ArrowUp />
+                <Show when={launchNotice() === "verifying"} fallback={<ArrowUp />}>
+                  <Icon name="loader" size={14} class="spin" />
+                </Show>
               </button>
             </Tooltip>
           }

@@ -312,6 +312,8 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       return sessions.map(toSession)
     },
     get: async (sessionID: string) => toSession(await api.session.get({ sessionID })),
+    /** 只读核实一次提交是否已受理(收件箱 / 精确读消息 / 核实期间的事件,§4.3);读不到 ≠ 没受理。绝不重发。 */
+    landed: (sessionID: string, messageID: string) => admittedAfterAll(sessionID, messageID),
     /** `id` 由调用方预先铸好时,引擎按它回用:同一 id 再建回的是同一个会话(core `Session.create`)。 */
     create: async (input: { id?: string; directory?: string; parentID?: string; title?: string }) =>
       toSession(

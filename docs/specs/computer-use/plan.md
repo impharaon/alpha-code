@@ -1,7 +1,7 @@
 ---
 id: PLAN-computer-use
 title: 桌面操控实施计划
-summary: alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。
+summary: 本仓切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。
 kind: plan
 status: active
 spec: impharaon/alpha-work:SPEC-computer-use

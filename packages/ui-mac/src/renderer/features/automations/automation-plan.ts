@@ -45,7 +45,17 @@ export function planFromSchedule(schedule: AutomationSchedule): Plan {
   return { ...DEFAULT_PLAN, frequency: "custom", custom: schedule }
 }
 
-/** 表单 → 周期。几个下拉给出的值都合法,不会产出无效周期。 */
+const BY_DAY_FREQUENCIES: ReadonlySet<Frequency> = new Set(["daily", "workdays", "weekly", "monthly"])
+
+/**
+ * 表单能不能落成周期:按天的几档要选好时刻(AC-09:一句话里写了越界时刻时「几点」留空,等用户在原控件里重选)。
+ * 不能时不调 {@link scheduleFromPlan}。
+ */
+export function planReady(plan: Plan): boolean {
+  return !BY_DAY_FREQUENCIES.has(plan.frequency) || /^\d{2}:\d{2}$/.test(plan.time)
+}
+
+/** 表单 → 周期。几个下拉给出的值都合法,不会产出无效周期;「几点」还空着时先看 {@link planReady}。 */
 export function scheduleFromPlan(plan: Plan): AutomationSchedule {
   const [hour, minute] = plan.time.split(":").map((part) => parseInt(part, 10))
   switch (plan.frequency) {
@@ -77,10 +87,10 @@ export function frequencyOptions(plan: Plan): SelectOption<Frequency>[] {
   return plan.frequency === "custom" ? [...options, { value: "custom", label: customLabel(plan) }] : options
 }
 
-/** 半小时一档;当前值不在档上时也列出来(一句话里写的 9:15)。 */
+/** 半小时一档;当前值不在档上时也列出来(一句话里写的 9:15)。空着(待重选)不列。 */
 export function timeOptions(current: string): SelectOption<string>[] {
   const values = Array.from({ length: 48 }, (_, index) => `${pad(Math.floor(index / 2))}:${index % 2 ? "30" : "00"}`)
-  if (!values.includes(current)) values.push(current)
+  if (current && !values.includes(current)) values.push(current)
   return values.sort().map((value) => ({ value, label: value }))
 }
 

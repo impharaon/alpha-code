@@ -11,8 +11,8 @@ export type PlanDraft = { plan: Plan; execution: Execution; projectDir: string; 
 
 export type PlanRowKey = "time" | "execution" | "project" | "notify"
 
-/** 一行自己的保存状态(详情的「设置」页逐行自动保存;新建表单不传)。 */
-export type RowState = { status?: SaveStatus; error?: string; onRetry?: () => void }
+/** 一行自己的保存状态(详情的「设置」页逐行自动保存);`alert` = 整行标红(新建表单里时刻待重选)。 */
+export type RowState = { status?: SaveStatus; error?: string; onRetry?: () => void; alert?: boolean }
 
 export const projectName = (dir: string) => dir.split("/").filter(Boolean).pop() ?? dir
 
@@ -72,7 +72,7 @@ export function PlanRows(props: {
               <Select size="sm" hideLabel label="间隔" value={String(plan().everyMinutes)} options={intervalOptions(plan().everyMinutes)} onChange={(value) => setPlan({ everyMinutes: Number(value) })} />
             </Show>
             <Show when={BY_DAY.has(plan().frequency)}>
-              <Select size="sm" hideLabel label="几点" value={plan().time} options={timeOptions(plan().time)} onChange={(time) => setPlan({ time })} />
+              <Select size="sm" hideLabel label="几点" placeholder="请选择时刻" value={plan().time || undefined} options={timeOptions(plan().time)} onChange={(time) => setPlan({ time })} />
             </Show>
           </span>
         }

@@ -9,7 +9,7 @@ import { canonicalJson, parseImageReference, pinContainerImages, pluginRelativeP
 import type { DockerStateV1 } from "./container-connectors"
 import { catalogPackageDigest } from "./catalog-package-digest"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
-import { ONE_LOCAL_CONNECTOR_NEEDED, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded, sourceCommandFailure, type ConnectorDeclarationV1, type CreatedPluginDraftV1, type InstallConnectsV1, type InstallSourceRefV1 } from "../shared/plugin-install"
 import type { PackageScope } from "./packages-store/packages"
 
 import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
@@ -78,11 +78,7 @@ function loopbackPort(entry: PluginPackageV2["entries"][number]): number | undef
 export type { DockerStateV1 }
 /** `docker` (DESIGN-connector-local-reach C-1/C-2): given only when a candidate runs in a container — main's Docker state now. */
 export type SourceSearchResultV1 = { searchId: string; query: string; sources: SourceStatusV1[]; candidates: CandidateV1[]; docker?: DockerStateV1 }
-export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
-export function allPluginSourcesSucceeded(sources: readonly SourceStatusV1[] | undefined): boolean {
-  return !!sources && sources.every((source) => source.status === "ok") &&
-    PLUGIN_SOURCE_ORDER.every((required) => sources.some((source) => source.source === required))
-}
+export { PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded }
 
 const MARKETPLACES = [
   { source: "claude-marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", manifest: ".claude-plugin/marketplace.json" },

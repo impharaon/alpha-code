@@ -236,7 +236,8 @@ last_reviewed: 2026-12-16
 | AC-13（来源） | `tc/plugin-source-results.cases.ts`：来源错误显示阶段与可复制脱敏摘要；`problems-entry.test.ts`：恢复后当前问题清除 | integration | 摘要含原始响应或恢复后仍列出即失败 |
 
 ### 偏离记录
-暂无
+- 检索合并与来源诊断实际落在 `ui/renderer/extensions/plugin-source-results.tsx`（`extension-hub.tsx` 只接线）；阶段文案键在 `ext-package-presentation.ts`，文案在 `i18n/zh.ts`、`en.ts`。
+- `PLUGIN_SOURCE_ORDER` 与 `allPluginSourcesSucceeded` 从依赖 Node 的 `ui/main/plugin-sources.ts` 移到 `ui/shared/plugin-install.ts`，main 原样导出，renderer 用同一判定（规则不变）。
 
 ## X 跨段取证与真机（设计 §4.6、spec 报告覆盖 9.2/9.4）
 

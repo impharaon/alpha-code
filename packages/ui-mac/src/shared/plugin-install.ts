@@ -1,4 +1,5 @@
 import type { ConnectorApp, ConnectorSetup, EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
+import type { PluginSourceIdV1, SourceStatusV1 } from "../main/plugin-sources"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
 /** #2000: what the installer declares for the package's one local connector (a source candidate's or the user's own plugin's). */
@@ -173,4 +174,11 @@ export function isInstallOutcomeV1(input: unknown): input is InstallOutcomeV1 {
     return input.notRunning === undefined && ["unknown-id", "source-unreachable", "source-changed", "invalid-draft", "not-searched", "transaction-failed", "consent-required"].includes(String(input.code))
   }
   return exact(input, ["ok", "packageId", "displayName", "source", "installed", "notRunning", "alreadyInstalled", "resolvedToCatalog"]) && nonempty(input.packageId) && typeof input.displayName === "string" && validSource(input.source) && Array.isArray(input.notRunning) && validPackageGraphAnnotations({ notRunning: input.notRunning }) && Array.isArray(input.installed) && input.installed.every((item: unknown) => exact(item, ["kind", "hostName", "sourceName"]) && ["skill", "mcp", "command", "agent"].includes(String(item.kind)) && nonempty(item.hostName) && typeof item.sourceName === "string") && (input.alreadyInstalled === undefined || input.alreadyInstalled === true) && (input.resolvedToCatalog === undefined || typeof input.resolvedToCatalog === "string")
+}
+
+/** The five sources one search asks, in main's order; the renderer reads the same completeness rule (B5 / AC-11). */
+export const PLUGIN_SOURCE_ORDER: readonly PluginSourceIdV1[] = ["catalog", "claude-marketplace", "codex-marketplace", "opencode-npm", "mcp-registry"]
+export function allPluginSourcesSucceeded(sources: readonly SourceStatusV1[] | undefined): boolean {
+  return !!sources && sources.every((source) => source.status === "ok") &&
+    PLUGIN_SOURCE_ORDER.every((required) => sources.some((source) => source.source === required))
 }

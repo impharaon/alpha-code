@@ -316,3 +316,100 @@ test("third-party entries without artwork use the customization center's visible
   expect(icon.textContent).toBe("P")
   expect(icon.style.background).not.toBe("")
 })
+
+// B5 / AC-11:官方目录的现场名字(`$.servers[3].server.name = "com.4xciv/explore"`,2026-12-17 公开查询)放进已录制的
+// "blender" 页面第 4 条,其余字节不动;真 main 解析后与同页邻居一起出现在列表里。
+const { fixtureRoot } = await import("../test-fixtures/plugin-helper/fixture")
+const { join } = await import("node:path")
+const blenderPage = await Bun.file(join(fixtureRoot, "registry/blender-registry-search.json")).json()
+const registryPage = (name: string) => ({ ...blenderPage, servers: blenderPage.servers.map((entry: { server: Record<string, unknown> }, index: number) => index === 3 ? { ...entry, server: { ...entry.server, name } } : entry) })
+const registrySearch = (page: unknown) => createPluginSources({ catalog: async () => [], fetch: (url) => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?") ? Promise.resolve(Response.json(page)) : fixtureFetch(url) })
+
+test("B5 AC-11 the observed digit-led official MCP entry renders beside its page neighbours", async () => {
+  const sources = registrySearch(registryPage("com.4xciv/explore"))
+  const node = mount({ query: "blender", search: (query, progress) => sources.searchSources(query, progress) })
+  await flush()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  await flush()
+  const shown = [...node.querySelectorAll("[data-source-candidate]")].map(row => row.getAttribute("data-source-candidate"))
+  expect(shown).toContain("mcp-registry:com.4xciv/explore@1.3.0")
+  for (const neighbour of blenderPage.servers.slice(0, 3)) expect(shown).toContain(`mcp-registry:${neighbour.server.name}@${neighbour.server.version}`)
+  expect(node.querySelector("[data-source-failure]")).toBeNull()
+})
+
+test("B5 AC-11 retrying the same query keeps the other sources' shown results until each settles again", async () => {
+  const calls: { progress?: (result: SourceSearchResultV1) => void; resolve: (answer: SourceSearchResultV1) => void }[] = []
+  const node = mount({ search: (_query, progress) => new Promise(resolve => calls.push({ progress, resolve })) })
+  await flush()
+  const first = structuredClone(recorded)
+  first.sources[4] = { source: "mcp-registry", status: "failed", reason: "format", detail: "Registry namespace is invalid" }
+  calls[0]!.resolve(first)
+  await flush()
+  expect(node.querySelector('[data-source-failure="mcp-registry"]')).not.toBeNull()
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(recorded.candidates.length)
+  node.querySelector<HTMLButtonElement>('[data-source-failure="mcp-registry"] [data-source-retry]')!.click()
+  await flush()
+  // The retry has not heard from any source yet: everything that was shown stays, the retry says so, nothing claims empty.
+  expect(calls).toHaveLength(2)
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(recorded.candidates.length)
+  expect(node.querySelector("[data-source-retrying]")?.textContent).toBe("正在按原词重试，其余来源已显示的结果保留。")
+  expect(node.textContent).not.toContain("本次查询没有匹配条目")
+  // Only the catalog has answered this time: the Claude marketplace row from the earlier answer is still there, once.
+  calls[1]!.progress?.({ ...structuredClone(recorded), sources: [recorded.sources[0]!], candidates: recorded.candidates.filter(candidate => candidate.source === "catalog") })
+  await flush()
+  expect([...node.querySelectorAll("[data-source-candidate]")].map(row => row.getAttribute("data-source-candidate"))).toEqual(recorded.candidates.map(candidate => candidate.id))
+  calls[1]!.resolve(structuredClone(recorded))
+  await flush()
+  expect(node.querySelector("[data-source-failure]")).toBeNull()
+  expect(node.querySelector("[data-source-retrying]")).toBeNull()
+  expect([...node.querySelectorAll("[data-source-candidate]")].map(row => row.getAttribute("data-source-candidate"))).toEqual(recorded.candidates.map(candidate => candidate.id))
+})
+
+test("B5 AC-11 a changed query shows only its own results, never the previous query's", async () => {
+  const [query, setQuery] = solid.createSignal("playwright")
+  const pending = new Map<string, (answer: SourceSearchResultV1) => void>()
+  const node = document.createElement("div")
+  document.body.append(node)
+  disposers.push(web.render(() => solid.createComponent(PluginSourceResults, { get query() { return query() }, search: (value) => new Promise(resolve => pending.set(value, resolve)), install: async () => ({ ok: false, code: "unknown-id", detail: "fixture" }), installedMenu: () => undefined }), node))
+  await flush()
+  pending.get("playwright")!(structuredClone(recorded))
+  await flush()
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(recorded.candidates.length)
+  setQuery("context7")
+  await new Promise(resolve => setTimeout(resolve, 260))
+  await flush()
+  expect(node.querySelectorAll("[data-source-candidate]")).toHaveLength(0)
+  expect(node.querySelector("[data-source-retrying]")).toBeNull()
+})
+
+test("B5 AC-11 no-match needs all five sources settled; one source still missing is not an empty search", async () => {
+  const answer = structuredClone(recorded)
+  answer.candidates = []
+  answer.sources = answer.sources.slice(0, 4).map(source => ({ source: source.source, status: "ok" as const, matched: 0, skipped: 0 }))
+  const node = mount({ search: async () => answer })
+  await flush()
+  expect(node.textContent).not.toContain("本次查询没有匹配条目")
+})
+
+test("B5 AC-13 a real Registry format failure shows its stage, reason, time and reference, and copies that redacted line", async () => {
+  const failed = await registrySearch(registryPage("com.-xciv/explore")).searchSources("blender")
+  const writes: string[] = []
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { writes.push(text) } } })
+  const node = mount({ query: "blender", search: async () => failed })
+  await flush()
+  const notice = node.querySelector('[data-source-failure="mcp-registry"]')!
+  expect(notice.textContent).toContain("官方 MCP")
+  expect(notice.textContent).toContain("未能解析来源返回的内容，请重试。")
+  // Collapsed by default: main's detail is not shown until the user asks for the diagnosis.
+  expect(notice.textContent).not.toContain("Registry namespace is invalid")
+  notice.querySelector<HTMLButtonElement>("[data-source-diagnose]")!.click()
+  await flush()
+  const line = notice.querySelector("[data-source-diagnostic]")!.textContent!
+  expect(line).toMatch(new RegExp(`^来源 官方 MCP，阶段 校验返回内容，原因 Registry namespace is invalid，记录时刻 \\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z，参考号 ${failed.searchId}`))
+  notice.querySelector<HTMLButtonElement>("[data-source-copy]")!.click()
+  await flush()
+  expect(writes).toHaveLength(1)
+  expect(line.startsWith(writes[0]!)).toBe(true)
+  expect(writes[0]).not.toContain("blender")
+  expect(notice.querySelector("[data-source-copy]")!.textContent).toContain("已复制脱敏诊断")
+})

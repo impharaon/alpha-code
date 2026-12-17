@@ -4,7 +4,7 @@ title: web search 工具失败面接管:websearch.ts / mcp-websearch.ts 两文�
 status: accepted
 date: 2026-07-25
 related: [ADR-004, ADR-009, ADR-029, ADR-033]
-issue: https://github.com/jinjunnn/alpha-code/issues/489
+issue: https://github.com/impharaon/alpha-code/issues/489
 ---
 
 > **状态:accepted(owner 2026-07-25 拍板「走 ADR-029 L3 文件级 exclude」,#489 单向门决策)。**

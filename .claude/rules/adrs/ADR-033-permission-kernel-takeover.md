@@ -4,7 +4,7 @@ title: Permission 内核接管:REQ-090 #433 的 permission 引擎/契约面走 L
 status: accepted
 date: 2026-07-21
 related: [ADR-004, ADR-020, ADR-029, REQ-090]
-issue: https://github.com/jinjunnn/alpha-code/issues/456
+issue: https://github.com/impharaon/alpha-code/issues/456
 ---
 
 > **状态:accepted(owner 2026-07-21 拍板「批准接管」,#456 单向门决策)。** 本 ADR 把
@@ -14,8 +14,8 @@ issue: https://github.com/jinjunnn/alpha-code/issues/456
 
 ## 背景
 
-1. **REQ-090 产品所有权**要求 alpha 拥有 permission 确认/授权表面。[#433](https://github.com/jinjunnn/alpha-code/issues/433)/PR [#437](https://github.com/jinjunnn/alpha-code/pull/437)(squash `fd357d58`,2026-07-20)实现了 permission 引擎收编:admission 冻结快照、sha256 fingerprint、DecisionReceipt、幂等 reply、409、DB 持久化——实现 AC3/AC8。
-2. **但它以 L4 执行**:直接编辑仍在同步的上游文件(`packages/{core,server,opencode,sdk}` 内 21 个),而 [[ADR-029]] 铁律规定 **L4(直接编辑同步中的文件)永不设立**。因此 north-star guard(零上游编辑)对这 21 个文件长期报红,一直被 `--admin` 盖着,直到 PR #455 的 path-filter 暴露(见 [#456](https://github.com/jinjunnn/alpha-code/issues/456))。
+1. **REQ-090 产品所有权**要求 alpha 拥有 permission 确认/授权表面。[#433](https://github.com/impharaon/alpha-code/issues/433)/PR [#437](https://github.com/impharaon/alpha-code/pull/437)(squash `fd357d58`,2026-07-20)实现了 permission 引擎收编:admission 冻结快照、sha256 fingerprint、DecisionReceipt、幂等 reply、409、DB 持久化——实现 AC3/AC8。
+2. **但它以 L4 执行**:直接编辑仍在同步的上游文件(`packages/{core,server,opencode,sdk}` 内 21 个),而 [[ADR-029]] 铁律规定 **L4(直接编辑同步中的文件)永不设立**。因此 north-star guard(零上游编辑)对这 21 个文件长期报红,一直被 `--admin` 盖着,直到 PR #455 的 path-filter 暴露(见 [#456](https://github.com/impharaon/alpha-code/issues/456))。
 3. **21 文件 = 一个提交 = 一个决定**:审计确认这 21 个 delta 全部由 `fd357d58` 引入,是一次**真实的主权收编**(非意外漏改)。正确处置既不是天真「只改守卫」,也不是天真「全退回 seam」,而是按审计三分:被接管表面走 L3、生成文件整类修守卫口径、可避免连带退回 upstream。
 
 ## 决策
@@ -71,7 +71,7 @@ opencode **存在** permission 接缝(`plugin/src/index.ts:261` 的 `permission.
 - `schema/src/agent.ts` = 收编的共享类型连带(`AgentID` 抽到新 `agent-id.ts`[alpha 新增/Added],被 `schema/permission.ts` 依赖;退回会造成 AgentID 双定义,故随收编例外);
 - `schema/test/contract-hygiene.test.ts` 随源;`client/src/generated{,-effect}/**` 生成随源。
 
-处置(本 PR):`UPSTREAM_PATHS` **扩入 `packages/{protocol,schema,client}`**(补全守卫口径),并对上述 7 文件加 `:(exclude)`,与 §1/§4 同机制。跟踪:[#456](https://github.com/jinjunnn/alpha-code/issues/456)。
+处置(本 PR):`UPSTREAM_PATHS` **扩入 `packages/{protocol,schema,client}`**(补全守卫口径),并对上述 7 文件加 `:(exclude)`,与 §1/§4 同机制。跟踪:[#456](https://github.com/impharaon/alpha-code/issues/456)。
 
 ## 后果
 

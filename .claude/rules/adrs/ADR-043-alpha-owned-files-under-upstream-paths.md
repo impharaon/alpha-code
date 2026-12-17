@@ -11,7 +11,7 @@ review_after: 2027-08-23
 related: [ADR-004, ADR-005, ADR-029, ADR-033, ADR-035, ADR-038, ADR-041, "alpha-code:#971", "alpha-code:#1079", "alpha-code:#1085"]
 ---
 
-> **状态:accepted(owner 2026-08-23 在 [#1079](https://github.com/jinjunnn/alpha-code/issues/1079)
+> **状态:accepted(owner 2026-08-23 在 [#1079](https://github.com/impharaon/alpha-code/issues/1079)
 > 拍 `CHOICE=2`「结构性规则」)。** 本 ADR 不新增任何上游接管、不放宽北极星:它修的是守卫
 > **辖区**的一处错划 —— 一批**从来不是上游的**文件被当成上游文件在守。
 

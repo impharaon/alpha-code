@@ -4,7 +4,7 @@ title: 引擎代次切换是一次独立变更 —— 独立票、独立决策�
 status: accepted
 date: 2026-07-28
 related: [ADR-029, ADR-033, ADR-035, ADR-036]
-issue: https://github.com/jinjunnn/alpha-code/issues/652
+issue: https://github.com/impharaon/alpha-code/issues/652
 ---
 
 > 本 ADR 立的是一条**类级规矩**,不是一次路径选择。哪条链走哪代引擎由各自的 ADR 裁决
@@ -136,5 +136,5 @@ PR#666 即按此登记:`takeover-adapter-coexistence.test.ts` 增列委派到
 - 🔁 本 ADR 只管形状,不管选择。选择归各链路自己的 ADR;会话发送归 [[ADR-036]],其重新迁移
   到 v2 的三条准入判据见该 ADR §决策 3。
 - 🌐 组合级的同类条款(任何仓的运行时/引擎代次替换独立成票)由
-  [alpha-work `governance/delivery-standard.md`](https://github.com/jinjunnn/alpha-work/blob/main/governance/delivery-standard.md)
+  [alpha-work `governance/delivery-standard.md`](https://github.com/impharaon/alpha-work/blob/main/governance/delivery-standard.md)
   承载,本 ADR 是 alpha-code 侧的落地面,不复制其正文。

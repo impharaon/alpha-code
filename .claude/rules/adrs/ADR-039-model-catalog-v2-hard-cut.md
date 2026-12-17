@@ -140,7 +140,7 @@ JSON Schema 表达不了的两条语义落在客户端：`pricing_basis_model_id
 - 两个**不夹带**的既存缺陷，记在这里免得下次当成本次回归：`models-platform-live` 没有 renderer 调用方；
   `alpha-models.json` 的 `defaultModel` 被两处以不同语义消费。
 - REQ-127 的跨仓方案与验收由
-  [alpha-work#45](https://github.com/jinjunnn/alpha-work/issues/45) 统一追踪。
+  [alpha-work#45](https://github.com/impharaon/alpha-work/issues/45) 统一追踪。
 
 ## 修订（2026-12-03，`#1896`）：同一路径的后续两次硬切，V2→V3 与 V3→V4
 

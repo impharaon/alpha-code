@@ -9,11 +9,11 @@ owners:
 last_reviewed: 2026-09-17
 review_after: 2027-03-17
 related: [ADR-002, ADR-015, ADR-025, ADR-029, ADR-031, ADR-036, ADR-037, ADR-043, ADR-044, "alpha-work:REQ-121", "alpha-code:#427", "alpha-code:#424", "alpha-code:#425"]
-issue: https://github.com/jinjunnn/alpha-code/issues/427
+issue: https://github.com/impharaon/alpha-code/issues/427
 ---
 
 > **状态:accepted(owner 2026-09-17 批准;§5 仍为 proposed)。** 本 ADR 是 [[ADR-029]] §3 要求的**逐案主权 ADR**,回答
-> [#427](https://github.com/jinjunnn/alpha-code/issues/427):长期记忆怎样自动进入对话,而不改上游核心代码。
+> [#427](https://github.com/impharaon/alpha-code/issues/427):长期记忆怎样自动进入对话,而不改上游核心代码。
 > 结论是**不需要接管任何上游文件**(L0),所以它不开单向门、不放弃任何白嫖面 —— 拍板的代价是可回滚的。
 > 唯一 owner 级的部分是 §5(v2 迁移后的形态),那里只写 proposed,不自行 accepted。
 > 地面真相与探针输出在

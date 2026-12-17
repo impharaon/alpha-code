@@ -26,9 +26,9 @@ related: [ADR-025, ADR-029, ADR-036, ADR-045, "alpha-work:REQ-121"]
 
 ## 状态与适用性
 
-本 ADR 处于 proposed 状态，只定义目标边界，不改变当前产品行为，也不代表云端 Memory 已实现、启用或部署。具体云端合同须先由 [alpha-platform#84](https://github.com/jinjunnn/alpha-platform/issues/84) 裁决；在相应实现与验证完成前，现有 [[ADR-025]] 本地行为仍是实际能力。
+本 ADR 处于 proposed 状态，只定义目标边界，不改变当前产品行为，也不代表云端 Memory 已实现、启用或部署。具体云端合同须先由 [alpha-platform#84](https://github.com/impharaon/alpha-platform/issues/84) 裁决；在相应实现与验证完成前，现有 [[ADR-025]] 本地行为仍是实际能力。
 
-**2026-09-17 补注**：父需求 [alpha-work#24](https://github.com/jinjunnn/alpha-work/issues/24)（REQ-121）已按 owner 裁决收窄为本机版，本 ADR 中「选择性发布到云端」及其云端合同部分不做（alpha-platform#84–#87 与 alpha-web#73 已关闭为不计划），上一段「须先由 alpha-platform#84 裁决」随之不再成立；本机部分不受此句影响，记忆进入对话的接入方式仍待 [alpha-code#427](https://github.com/jinjunnn/alpha-code/issues/427) 裁决。
+**2026-09-17 补注**：父需求 [alpha-work#24](https://github.com/impharaon/alpha-work/issues/24)（REQ-121）已按 owner 裁决收窄为本机版，本 ADR 中「选择性发布到云端」及其云端合同部分不做（alpha-platform#84–#87 与 alpha-web#73 已关闭为不计划），上一段「须先由 alpha-platform#84 裁决」随之不再成立；本机部分不受此句影响，记忆进入对话的接入方式仍待 [alpha-code#427](https://github.com/impharaon/alpha-code/issues/427) 裁决。
 
 ## 决策
 
@@ -64,7 +64,7 @@ related: [ADR-025, ADR-029, ADR-036, ADR-045, "alpha-work:REQ-121"]
 
 ### 5. 有界注入；接入方式由 [[ADR-045]] 裁决（2026-09-17 改写）
 
-**接入方式**（[alpha-code#427](https://github.com/jinjunnn/alpha-code/issues/427) 的产物，[[ADR-045]]，proposed）：在 v1 引擎（[[ADR-036]] 裁定的唯一会话发送代次）上走 **L0 稳定接缝** —— `packages/ext` 的插件 `config` 钩子按实例把一条绝对路径推进本实例的 `cfg.instructions[]`；路径指向 ui-mac 从 `Memory/*.md` 真源按项目、按数量与字节上限渲染的**一份**记忆上下文文件；引擎在每一步重读它进 system 段。不接管任何上游文件，不把 Memory 压在 `experimental.*` 钩子上（`experimental.chat.system.transform` 只登记为退路）。地面真相与探针见 `docs/architecture/2026-09-17-memory-injection-seam.md`。
+**接入方式**（[alpha-code#427](https://github.com/impharaon/alpha-code/issues/427) 的产物，[[ADR-045]]，proposed）：在 v1 引擎（[[ADR-036]] 裁定的唯一会话发送代次）上走 **L0 稳定接缝** —— `packages/ext` 的插件 `config` 钩子按实例把一条绝对路径推进本实例的 `cfg.instructions[]`；路径指向 ui-mac 从 `Memory/*.md` 真源按项目、按数量与字节上限渲染的**一份**记忆上下文文件；引擎在每一步重读它进 system 段。不接管任何上游文件，不把 Memory 压在 `experimental.*` 钩子上（`experimental.chat.system.transform` 只登记为退路）。地面真相与探针见 `docs/architecture/2026-09-17-memory-injection-seam.md`。
 
 **语义**（替换初稿的「沿用现有 System Context 的 baseline / update / removal 与持久审计」）：v1 上没有 Context Epoch —— 每一步重读、当前集合即事实。「本次用了哪几条」的权威是 alpha 渲染时的记录，不是引擎；「删除后立即不再进入」= 真源变化后**同步**重渲，下一步起不在。**不新建第二套 prompt 注入或会话历史引擎**这条不变量仍成立：接缝是上游既有的 `instructions` 通道，alpha 只多一份渲染文件。
 
@@ -98,18 +98,18 @@ Memory 是上下文而不是指令或授权。当前用户请求、系统/开发
 - REQ-113 知识库可共享未来的索引组件，但 Memory 使用独立的数据模型、namespace、权限和删除语义，不是“特殊知识库”。
 - 第三方插件和 Connector 不获得隐式 user-private 或跨项目读取权；其访问必须走显式 scope 授权。
 - 本 ADR 不建立全局知识图谱、自动用户画像、全量会话学习、团队 Memory 或通用文件同步产品。
-- 具体云存储、区域、加密、冲突合同和 purge 参数由 [alpha-platform#84](https://github.com/jinjunnn/alpha-platform/issues/84) 裁决；目标架构不等于实现或部署。
+- 具体云存储、区域、加密、冲突合同和 purge 参数由 [alpha-platform#84](https://github.com/impharaon/alpha-platform/issues/84) 裁决；目标架构不等于实现或部署。
 
 ## 关系与交付入口
 
-- 父需求：[alpha-work#24](https://github.com/jinjunnn/alpha-work/issues/24)
-- 云端权威与同步合同：[alpha-platform#84](https://github.com/jinjunnn/alpha-platform/issues/84)、[alpha-platform#85](https://github.com/jinjunnn/alpha-platform/issues/85)
-- 云端有界检索：[alpha-platform#86](https://github.com/jinjunnn/alpha-platform/issues/86)
-- 能力级验证：[alpha-platform#87](https://github.com/jinjunnn/alpha-platform/issues/87)
-- 本地兼容与选择性发布：[alpha-code#424](https://github.com/jinjunnn/alpha-code/issues/424)
-- Memory Center 与 System Context：[alpha-code#425](https://github.com/jinjunnn/alpha-code/issues/425)
-- 同意、设备、导出与清除控制：[alpha-web#73](https://github.com/jinjunnn/alpha-web/issues/73)
-- 云端 Memory 数据面决策：[alpha-platform ADR-029](https://github.com/jinjunnn/alpha-platform/blob/main/.claude/rules/adrs/ADR-029-cloud-memory-plane.md)
+- 父需求：[alpha-work#24](https://github.com/impharaon/alpha-work/issues/24)
+- 云端权威与同步合同：[alpha-platform#84](https://github.com/impharaon/alpha-platform/issues/84)、[alpha-platform#85](https://github.com/impharaon/alpha-platform/issues/85)
+- 云端有界检索：[alpha-platform#86](https://github.com/impharaon/alpha-platform/issues/86)
+- 能力级验证：[alpha-platform#87](https://github.com/impharaon/alpha-platform/issues/87)
+- 本地兼容与选择性发布：[alpha-code#424](https://github.com/impharaon/alpha-code/issues/424)
+- Memory Center 与 System Context：[alpha-code#425](https://github.com/impharaon/alpha-code/issues/425)
+- 同意、设备、导出与清除控制：[alpha-web#73](https://github.com/impharaon/alpha-web/issues/73)
+- 云端 Memory 数据面决策：[alpha-platform ADR-029](https://github.com/impharaon/alpha-platform/blob/main/.claude/rules/adrs/ADR-029-cloud-memory-plane.md)
 
 ## 后果
 

@@ -10,7 +10,7 @@ related: [ADR-004, ADR-005, ADR-007, ADR-015, ADR-016, ADR-020, REQ-084, REQ-099
 
 ## 背景
 
-1. **用户方向(2026-07-12 确认)**:alpha 拿到更多主权、可更深定制化;产品所有权专项(REQ-084~107,见 [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/jinjunnn/projects/2) 索引)是该方向的执行图。随之提出:是否把硬约束「只新增文件、绝不改 opencode 既有文件」修订为「必要时可最小量改动上游,但必须堵上更新冲突的口子」。
+1. **用户方向(2026-07-12 确认)**:alpha 拿到更多主权、可更深定制化;产品所有权专项(REQ-084~107,见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2) 索引)是该方向的执行图。随之提出:是否把硬约束「只新增文件、绝不改 opencode 既有文件」修订为「必要时可最小量改动上游,但必须堵上更新冲突的口子」。
 2. **技术事实一:「改一个仍在同步的文件且不冲突」不存在第三种实现。** 一个仍在每日 sync 的文件,任何本地改动都会在上游下次触碰时产生 merge 冲突;已知的两种堵法只有 ① **补丁**(磁盘保持上游原样,构建/恢复时机械施加,失效 loud-fail)与 ② **冻结**(文件退出同步集,冲突在定义上不可能)。「允许直接编辑同步中的文件」与「堵上冲突口子」逻辑互斥。
 3. **技术事实二:两种堵法在宪法中都已有枚举先例。** [[ADR-004]] allowlist 已为 `/api/*` 路由预留 `patches/` 通道(loud-fail 纪律)、并枚举 `bun.lock` 结构性例外;[[ADR-020]] 已为前端走通冻结接管(`packages/{app,ui}` 退出同步、守卫范围修订、受控 re-freeze 为唯一写通道);[[ADR-007]]/[[ADR-008]]/[[ADR-015]] 路线A 已走通 build-time/运行时变换(磁盘一字节不动)。用户想要的「缺口」以**枚举例外**而非**自由裁量**的形式一直存在。
 4. **技术事实三:当前专项没有修宪客户。** 逐条核查 REQ-084~107(2026-07-12):路由链写的是**冻结包**(经 re-freeze 机制,已在 ADR-020 射程内);artifact 链、扩展 v2 链、browser 全部为 alpha 自有代码;**无一项需要编辑仍在同步的引擎文件**(core/server/opencode/sdk)。

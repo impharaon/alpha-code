@@ -4,7 +4,7 @@ title: 会话发送保持单一引擎代次:全部走 v1 promptAsync,v2 durable 
 status: accepted
 date: 2026-07-28
 related: [ADR-002, ADR-029, ADR-033]
-issue: https://github.com/jinjunnn/alpha-code/issues/652
+issue: https://github.com/impharaon/alpha-code/issues/652
 ---
 
 > **状态:accepted(owner 2026-07-28 拍板)。** 本 ADR 记录的是一个**方向裁决**,不是一次实现细节:
@@ -16,7 +16,7 @@ issue: https://github.com/jinjunnn/alpha-code/issues/652
 1. **REQ-125 C7(`5bf362ffa`,2026-07-24)把会话页的后续消息改路由到 v2 durable 输入队列**
    (`c.v2.session.prompt`),而首页新会话入口(`use-projects.startChat`)仍走 v1
    `session.promptAsync`。同一个会话因此**跨了两个引擎代次**:第一条 v1、第二条起 v2。
-2. **结果是主交互回路断裂**([#652](https://github.com/jinjunnn/alpha-code/issues/652),P0,打包版实测):
+2. **结果是主交互回路断裂**([#652](https://github.com/impharaon/alpha-code/issues/652),P0,打包版实测):
    v2 的 POST 回 200 并受理(`{"admittedSeq":…,"delivery":"steer"}`),随即 2 毫秒内
    `session.next.step.failed`,`Provider request failed with HTTP 401`。**全库统计:v2 受理 8 次、
    started 8 次、failed 8 次,零成功。** 且 alpha 的 store 里没有任何 `session.next.*` 的 reducer,

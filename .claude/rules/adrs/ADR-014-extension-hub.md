@@ -8,7 +8,7 @@ related: [ADR-002, ADR-003, ADR-006, ADR-008, ADR-009]
 
 > **2026-07-05 v3 转 accepted**(REQ-016 S16 桌面真机批,证据 [audits/2026-07-05-req016-realmachine-batch/verify.md](../../../docs/audits/2026-07-05-req016-realmachine-batch/verify.md)):prod 签名+公证包实测 —— skill/MCP/agent/plugin **四类 in-app 安装→免重启桥(`~/.alpha` 真源 + `~/.opencode/<类>` symlink)→已安装态→卸载净除**全通;vendored 插件字节级零网络(与打包资产一致);A6 env dump 证第三方 MCP 子进程零密钥泄漏(解 R3 门控)。**转正过程中发现并修复 P1 真机 bug**:已安装 tab 卸载/更新对账本条目静默失败(Solid store Proxy 未 unwrap 过 contextBridge → 结构化克隆抛错被 void 吞),修复见 `use-extensions.ts` + 回归锁测。剩余真机项(迁移开门/卸 uv 像素/git 真克隆/dispose 打断)为增强验证,不阻断转正。
 
-> 配套设计:`docs/design/2026-06-22-arch-extension-hub.md`(v2,经 /app:design-arch);build:见 [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/jinjunnn/projects/2)。
+> 配套设计:`docs/design/2026-06-22-arch-extension-hub.md`(v2,经 /app:design-arch);build:见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2)。
 > 状态 `trial`(2026-06-22):design-arch 完成 → 用户选 A→design→C(跳过 plan-review)→ MVP 已实现(Phase ①②③⑤⑥,Plugin 门控)并 typecheck+build 通过。**待 Mac 端像素核验 + Phase ④ 后转 `accepted`。**
 
 ## 背景
@@ -32,7 +32,7 @@ related: [ADR-002, ADR-003, ADR-006, ADR-008, ADR-009]
 - ⚠️ "MCP catalog/镜像感知安装"是净新增维护面(对策:先内置 3-5 条、小而精);plugin 装包需重启 + 中国区 egress(对策:内置资源 + V2 npmmirror);新增主进程 IPC 写 config = 新攻击面(对策:§4 的路径/字段/命令/URL 白名单)。
 - 🔭 待 plan-review 确认:① MVP 是 MCP-first(本设计)还是全量;② Agent/Command 进市场 tab 否;③ F9 串台默认开关;④ 远程 catalog 是否依赖 alpha-web(C)。
 - 修订:2026-06-22 经 design-arch Round1/Round2 瘦身,产出权威设计 `docs/design/2026-06-22-arch-extension-hub.md`(v2)。
-- 修订:2026-06-23 — 核实实现已超本 ADR 所述 MVP:**create skill/agent 表单 + plugin 安装实际已发**(commit `59c0786`,非"降级 V1+ roadmap")。本次补齐 V1+ roadmap 的 **builtin-skill 安装(E1b)**:`resources/skills/<key>` 资产 + electron-builder `extraResources` + 主进程 `installBuiltinSkill`(按 `builtinAssetKey` 复制进用户 scanned skills 目录,白名单+防逃逸)+ IPC/preload/渲染层全链路;种 2 条 alpha 自写 MIT 技能(`alpha-upstream-sync`/`safe-refactor`)。官方 4 条 Apache-2.0 仍待内容打包(现诚实失败,非占位)。详见 [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues) 的 E1b。
+- 修订:2026-06-23 — 核实实现已超本 ADR 所述 MVP:**create skill/agent 表单 + plugin 安装实际已发**(commit `59c0786`,非"降级 V1+ roadmap")。本次补齐 V1+ roadmap 的 **builtin-skill 安装(E1b)**:`resources/skills/<key>` 资产 + electron-builder `extraResources` + 主进程 `installBuiltinSkill`(按 `builtinAssetKey` 复制进用户 scanned skills 目录,白名单+防逃逸)+ IPC/preload/渲染层全链路;种 2 条 alpha 自写 MIT 技能(`alpha-upstream-sync`/`safe-refactor`)。官方 4 条 Apache-2.0 仍待内容打包(现诚实失败,非占位)。详见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 的 E1b。
 - 修订:2026-06-24 — 新增**浏览器自动化连接器**(backlog E14):catalog 加 `mcp:playwright`(`npx -y @playwright/mcp`,Apache-2.0,Microsoft 官方,`category:dev`),补 `webfetch` 抓不动 JS 动态站点的能力缺口。**零代码新增**——安装/预检/持久/启停链路全复用既有(`npx` 已在命令白名单)。决策:本地 `npx` 优先 + **仅定制中心可装(不进 `injectAlphaConfig` 预设)**。实测定论(2026-07-22;证据:[D5 Playwright-kernel 实测](../../../docs/verification/2026-07-22-d5-playwright-kernel/verify.md)):默认无 `--browser` 参数时使用系统 Chrome,首次 navigate 下载 0 字节;显式 `--browser chromium` 时首次 navigate 从 `cdn.playwright.dev` 下载约 268 MB;系统无 Chrome、下载或启动失败均响亮报错,不会静默回退或伪装成功。默认 `installSpec.command` 与 `runtimeDep` 确认保持原样。中国区弱网格(需 `sudo pfctl`)与无 Chrome 安装态(需 Chrome-less box)的真机确认仍由用户后续补测。**给用户的浏览器面板(Phase B)不在此 ADR,单独走定位关。**
 
 ## 修订(2026-07-04,v3 —— 全类型通用化,S12/REQ-018,权威设计 `docs/design/2026-07-04-extension-hub-v3-universal.md`)

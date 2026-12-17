@@ -12,7 +12,7 @@
 
 ## 分支与同步(ADR-005)
 - `dev` = `anomalyco/opencode:dev` 只读镜像(永远 fast-forward);`alpha` = `dev` + 自有新增,是默认分支,自有代码只在这里。
-- 自动:`.github/workflows/sync-upstream.yml` 每天同步 dev → merge 进 alpha。手动:`gh repo sync impharaon/alpha-code --branch dev` → `git checkout alpha && git merge dev`。
+- 自动:`.github/workflows/sync-upstream.yml` 原每天同步 dev → merge 进 alpha,现已手动停用(`disabled_manually`)。手动:`gh repo sync impharaon/alpha-code --branch dev` → `git checkout alpha && git merge dev`。
 
 ## 界面
 - 改界面先读 `docs/design/PAGE-MAP.md`(各面状态、代码入口、当前稿)与 `docs/design/system/`;契约见 `docs/design/system/contributing.md`,稿件模型见 `docs/design/README.md`。

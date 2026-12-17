@@ -205,7 +205,7 @@ last_reviewed: 2026-12-16
 ## H 定制中心检索、来源区分与连接测试（AC-11、AC-12、AC-13 来源入口）
 
 - 依据：SPEC v1 AC-11、AC-12、AC-13（BR-10、BR-11、BR-12）；设计 §4.5 第 2、3 条、§4.2 第 4 条（来源故障）、§4.6 第 6 行；样张 `#connections`。依赖 T 的 `hub-install-card.tsx` 已合入。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：PHASE: IMPLEMENT — 3ce6358cb9 • orchestrator Codex GPT-6 • 通过。
 
 ### 改动
 | 文件 | 改什么 |

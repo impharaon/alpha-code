@@ -1148,7 +1148,8 @@ function registryRecord(value: Json): { server: Record<string, Json> & { name: s
   if (!isRecord(value._meta) || !isRecord(value._meta["io.modelcontextprotocol.registry/official"])) throw new SourceError("format", "Registry publication metadata is missing")
   const github = namespace[0]!.match(/^io\.github\.([A-Za-z0-9][A-Za-z0-9-]*)$/)
   const publisher: CandidateV1["publisher"] = github ? { kind: "github", account: github[1]! }
-    : /^(?:[a-z][a-z0-9-]*\.)+[a-z][a-z0-9-]*$/.test(namespace[0]!) ? { kind: "domain", domain: namespace[0]!.split(".").reverse().join(".").replace(/^mcp\./, "") } : undefined
+    // B5: reverse-domain labels below the top level are RFC 1123 host labels, which may start with a digit (`com.4xciv`).
+    : /^[a-z][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+$/.test(namespace[0]!) ? { kind: "domain", domain: namespace[0]!.split(".").reverse().join(".").replace(/^mcp\./, "") } : undefined
   if (!publisher) throw new SourceError("format", "Registry namespace is invalid")
   return { server, publisher }
 }

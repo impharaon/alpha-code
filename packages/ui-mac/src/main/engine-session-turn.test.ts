@@ -62,3 +62,31 @@ test("云任务交付与回流结束前不读取最终回复，结束后重新�
     expect(waits).toBeGreaterThanOrEqual(2)
   } finally { delivery.resolve(false); await turn }
 })
+
+// SPEC-desktop-execution-feedback AC-03 / BR-03(DESIGN §4.2 第 1 条):读结果只看原输入到下一条人工输入之间。用户打开原会话追问后,
+// 最新的空闲与回复属于那一轮,不能当成这次运行的结局;合成的「继续」不切断原回合;原输入在更早一页也能翻到。
+test("读结果止于下一条人工输入:追问那一轮不算这次运行;合成的继续仍归原回合;翻页找到原输入", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  const newestFirst = [
+    { id: "msg_i3", type: "idle", outcome: "failed", error: { type: "provider.x", message: "追问那一轮失败" } },
+    { id: "msg_a3", type: "assistant", content: [{ type: "text", text: "追问的回复" }] },
+    { id: "msg_human", type: "user", text: "再改一下" },
+    { id: "msg_i2", type: "idle", outcome: "succeeded" },
+    { id: "msg_a2", type: "assistant", content: [{ type: "text", text: "站会摘要已写好" }] },
+    { id: "msg_continue", type: "user", text: "继续", metadata: { codepuppyContinue: true } },
+    { id: "msg_i1", type: "idle", outcome: "succeeded" },
+    { id: "msg_prompt", type: "user", text: "原输入" },
+  ]
+  const calls: unknown[] = []
+  const client = {
+    message: {
+      list: async (args: { cursor?: string }) => {
+        calls.push(args)
+        // 两页:第二页才有原输入。
+        return args.cursor ? { data: newestFirst.slice(4), cursor: {} } : { data: newestFirst.slice(0, 4), cursor: { next: "page-2" } }
+      },
+    },
+  }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "站会摘要已写好" })
+  expect(calls).toHaveLength(2)
+})

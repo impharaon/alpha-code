@@ -80,7 +80,7 @@ last_reviewed: 2026-12-16
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 
 - 依据：SPEC v1 AC-03、AC-04、AC-09、AC-13（BR-03、BR-04、BR-09、BR-12）；设计 §4.1 末段（统计）、§4.2 第 1～4 条；样张 `#runs` `#result`。依赖 R1 的记录类型与补核 IPC。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：`3ce6358cb9` · 编排器 Codex GPT-6 · 通过。交接：R1 原作者（`1e2e4d8d26`）只续做通知隔离与校验；本段由独立实施 lane 在 `1e2e4d8d26` 上接手，直接消费 R1 的记录类型、`automations-stop/recheck` 与 `runStats`。
 
 ### 改动
 | 文件 | 改什么 |
@@ -116,7 +116,8 @@ last_reviewed: 2026-12-16
 | AC-13（运行） | `automations-page.browser.test.ts`：失败/待确认运行显示阶段、时间、参考号，有确实关联才给会话/交付入口 | integration | 无关联时出现跳转或阶段缺失即失败 |
 
 ### 偏离记录
-暂无
+- 2026-12-16 · 同次结果的原回合界定与回复提取放在新模块 `ui/renderer/features/automations/run-result.ts`（用例 `run-result.fast.test.ts`），文件仍由 `readLocalArtifacts` 扫描：其加 `writes`（`created` | `created-or-updated`）与 `root`（只扫根会话原回合）两个参数，文件页签缺省不变。原因：既有用例钉住文件页签不认编辑已有文件，改成全局认会改变「本次产出」· 本提交。
+- 2026-12-16 · `resolveAutomationView` 增 `{ kind: "empty" }`（当前筛选下零项且不是「全部 + 一条都没有」）；主区 `automations-page.tsx` 按样张 `#runs` 云端空筛选给空态 · 本提交。
 
 ## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
 

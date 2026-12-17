@@ -11,7 +11,7 @@ import { refreshAutomations } from "../../automations/automation-list"
 import { Badge, Button, FilterBar, FilterChip, Icon, InlineNotice, PageScaffold, SettingGroup, Textarea, type IconName } from "../../design-system"
 import { t } from "../../i18n"
 import type { AuthState } from "../../../preload/types"
-import { DEFAULT_PLAN, planFromSchedule, scheduleFromPlan, upcomingLabel, upcomingRuns } from "./automation-plan"
+import { DEFAULT_PLAN, planFromSchedule, planReady, scheduleFromPlan, upcomingLabel, upcomingRuns } from "./automation-plan"
 import { PlanRows, type PlanDraft } from "./automation-plan-rows"
 
 type Template = { name: string; icon: IconName; text: string }
@@ -46,15 +46,24 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
     .catch(() => {})
 
   const parsed = createMemo(() => parseAutomationText(text()))
-  /** 句子里认出新的时间时,「时间」一行跟着换;用户随后手动改的时间在句子不变时留着。 */
+  /**
+   * 句子里认出新的时间时,「时间」一行跟着换;用户随后手动改的时间在句子不变时留着。
+   * 句子里写了越界时刻(AC-09):周期照认,「几点」清空等用户在原控件里重选 —— 不折成 09:00、不交给 AI、不留上一次的预览。
+   */
   let lastHeard = ""
   const hear = (value: string) => {
     setText(value)
     setError("")
     const result = parseAutomationText(value)
-    const heard = result.schedule ? describeSchedule(result.schedule) : ""
-    if (heard && heard !== lastHeard) setDraft((current) => ({ ...current, plan: planFromSchedule(result.schedule!) }))
+    const invalid = result.time.kind === "invalid-time" ? value.slice(result.time.start, result.time.end) : undefined
+    const heard = result.schedule ? (invalid ? `invalid:${result.schedule.kind === "cron" ? result.schedule.expr : ""}:${invalid}` : describeSchedule(result.schedule)) : ""
+    if (heard && heard !== lastHeard) setDraft((current) => ({ ...current, plan: invalid ? { ...planFromSchedule(result.schedule!), time: "" } : planFromSchedule(result.schedule!) }))
     lastHeard = heard
+  }
+  /** 句子里越界的时刻片段;用户在原控件里选好时刻后不再标出(画面上的计划就是要保存的)。 */
+  const badTime = () => {
+    const time = parsed().time
+    return time.kind === "invalid-time" && !planReady(draft().plan) ? text().slice(time.start, time.end) : undefined
   }
   const useTemplate = (template: Template) => {
     hear(template.text)
@@ -67,7 +76,9 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
     const name = ai?.name ?? (templateName() && templates().some((item) => item.name === templateName() && item.text === text()) ? templateName()! : prompt.slice(0, 24))
     return { prompt, name: name || t("codepuppy.auto.untitled") }
   }
-  const upcoming = createMemo(() => upcomingRuns(scheduleFromPlan(draft().plan), new Date()))
+  const upcoming = createMemo(() => (planReady(draft().plan) ? upcomingRuns(scheduleFromPlan(draft().plan), new Date()) : []))
+  /** 画面上实际要保存的计划(句子认出了时间时回显;时刻待重选时不回显)。 */
+  const heardPlan = () => (parsed().schedule && planReady(draft().plan) ? describeSchedule(scheduleFromPlan(draft().plan)) : undefined)
 
   const recognize = async () => {
     setRecognizing(true)
@@ -97,6 +108,7 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
     if (!prompt.trim()) return setError(t("codepuppy.auto.errPrompt"))
     if (!draft().projectDir) return setError(t("codepuppy.auto.errDir"))
     const value = draft()
+    if (!planReady(value.plan)) return
     const task: AutomationTask = {
       id: `auto-${crypto.randomUUID().slice(0, 8)}`,
       name: name.trim(),
@@ -128,8 +140,17 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
 
   return (
     <PageScaffold title="新建自动化" variant="centered">
-      <Textarea label="要定时做的事" value={text()} onChange={hear} rows={3} placeholder={t("codepuppy.auto.nlPlaceholder")} class="cp-auto-sentence" />
-      <Show when={text().trim() && !parsed().schedule && recognized()?.forText !== text()}>
+      <Textarea
+        label="要定时做的事"
+        value={text()}
+        onChange={hear}
+        rows={3}
+        placeholder={t("codepuppy.auto.nlPlaceholder")}
+        class="cp-auto-sentence"
+        error={badTime() ? `未识别的时刻「${badTime()}」，请在下方重新选择，不会自动改为 09:00` : undefined}
+        description={heardPlan() ? `已识别为 ${heardPlan()}` : undefined}
+      />
+      <Show when={text().trim() && !parsed().schedule && parsed().time.kind !== "invalid-time" && recognized()?.forText !== text()}>
         <p class="cp-auto-heard">
           没认出时间，可在下面选，或
           <Button size="xs" variant="ghost" icon="zap" loading={recognizing()} onClick={() => void recognize()}>
@@ -154,6 +175,7 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
           signedIn={auth().status === "logged-in"}
           platformMode={auth().status === "logged-in" && auth().mode === "platform"}
           onSignIn={() => void window.api.auth.start()}
+          row={(key) => (key === "time" && !planReady(draft().plan) ? { alert: true } : undefined)}
         />
       </SettingGroup>
       <Show when={upcoming().length > 0}>
@@ -178,7 +200,12 @@ export function AutomationNewForm(props: { projectDir?: string; onCreated: (id: 
         <Button variant="secondary" onClick={() => props.onCancel()}>
           取消
         </Button>
-        <Button variant="primary" loading={saving()} onClick={() => void create()}>
+        <Button
+          variant="primary"
+          loading={saving()}
+          disabledReason={planReady(draft().plan) ? undefined : { message: "选好时刻后即可创建" }}
+          onClick={() => void create()}
+        >
           创建
         </Button>
       </div>

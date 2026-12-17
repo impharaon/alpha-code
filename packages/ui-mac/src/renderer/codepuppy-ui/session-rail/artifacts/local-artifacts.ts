@@ -7,7 +7,7 @@
 import type { Message, Part, ToolPart } from "../../../../shared/engine-types"
 import { normalizePosixPath } from "../../../../shared/attachment-path"
 import { DOCUMENT_WORK_DIR, documentArtifactFromMetadata, documentOutcomeFromMetadata, type DocumentOutcome } from "../../../../../../util/src/codepuppy-document"
-import { isDocumentTool, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
+import { isDocumentTool, openTargetOf, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
 import { splitViewerPath, viewerPlanFor } from "../files/file-viewer-core"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "../../../stores/session-tree"
 
@@ -63,8 +63,14 @@ function isDocument(path: string): boolean {
 
 type Candidate = { path: string; document: boolean; receipt?: LocalArtifact["receipt"] }
 
+/**
+ * 哪些写入算交付:文件页签「本次产出」只认写成的(新建 / 覆写);一次自动化运行的同次结果还认它修改过的已有文件
+ * (完成的 `edit`、`patch` 的 `update`;删除与正文里提到的路径都不算 —— DESIGN-desktop-execution-feedback §4.2)。
+ */
+export type LocalWriteScope = "created" | "created-or-updated"
+
 /** 一条工具 part 写成的候选路径(未判目录、未判类型之外的准入都在这里)。 */
-function candidatesOf(part: ToolPart): Candidate[] {
+function candidatesOf(part: ToolPart, writes: LocalWriteScope = "created"): Candidate[] {
   if (part.state.status !== "completed") return []
   if (isDocumentTool(part)) {
     const artifact = documentArtifactFromMetadata(part.state.metadata)
@@ -85,11 +91,16 @@ function candidatesOf(part: ToolPart): Candidate[] {
     const path = typeof input.path === "string" ? input.path : typeof input.filePath === "string" ? input.filePath : undefined
     return path ? [{ path, document: false }] : []
   }
+  if (dispatch.kind === "edit" && writes === "created-or-updated") {
+    const path = openTargetOf(part)
+    return path ? [{ path, document: false }] : []
+  }
   if (dispatch.kind === "apply_patch") {
     const files = (part.state.metadata as { files?: unknown } | undefined)?.files
     if (!Array.isArray(files)) return []
+    const counted = (type: unknown) => type === "add" || (writes === "created-or-updated" && type === "update")
     return files.flatMap((file: { type?: unknown; relativePath?: unknown } | null) =>
-      file?.type === "add" && typeof file.relativePath === "string" ? [{ path: file.relativePath, document: false }] : [],
+      counted(file?.type) && typeof file?.relativePath === "string" ? [{ path: file.relativePath, document: false }] : [],
     )
   }
   return []
@@ -119,6 +130,7 @@ export function scanLocalArtifacts(
   directory: string,
   sessionID: string,
   messages: readonly SessionMessageWithParts[],
+  writes: LocalWriteScope = "created",
 ): LocalArtifactScan {
   const items: LocalArtifact[] = []
   const children: string[] = []
@@ -131,7 +143,7 @@ export function scanLocalArtifacts(
         if (child && !children.includes(child)) children.push(child)
         const end = (part.state as { time?: { end?: unknown } }).time?.end
         if (typeof end !== "number" || !Number.isFinite(end)) continue
-        for (const candidate of candidatesOf(part)) {
+        for (const candidate of candidatesOf(part, writes)) {
           const path = admittedPath(directory, candidate)
           if (!path) continue
           items.push({ path, name: splitViewerPath(path).name, writtenAt: end, sessionID, partID: part.id, ...(candidate.receipt ? { receipt: candidate.receipt } : {}) })
@@ -173,18 +185,24 @@ export function mergeLocalArtifacts(scans: readonly (readonly LocalArtifact[])[]
 /**
  * 本次对话的全量本机产物:读当前会话 → 扫描 → 按子代理调用逐层读子会话(深度上限 SCOPE_ANCESTRY_MAX_DEPTH,已访问集合防环)→ 合并。
  * 任一会话读失败 ⇒ reject(调用方显示失败,不出半份清单)。
+ * `options.root`:只扫根会话里这一段(一次自动化运行的原回合;子会话只沿这一段里的子代理调用读);`options.writes` 见 {@link LocalWriteScope}。
  */
 export async function readLocalArtifacts(
   directory: string,
   sessionID: string,
   messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>,
+  options: { writes?: LocalWriteScope; root?: (messages: readonly SessionMessageWithParts[]) => readonly SessionMessageWithParts[] } = {},
 ): Promise<LocalArtifact[]> {
   const visited = new Set([sessionID])
   const scans: LocalArtifact[][] = []
   const touched: LocalArtifactScan["touched"] = []
   let level = [sessionID]
+  const read = async (id: string) => {
+    const messages = await messagesOf(id)
+    return id === sessionID && options.root ? options.root(messages) : messages
+  }
   for (let depth = 0; level.length > 0 && depth <= SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
-    const results = await Promise.all(level.map(async (id) => scanLocalArtifacts(directory, id, await messagesOf(id))))
+    const results = await Promise.all(level.map(async (id) => scanLocalArtifacts(directory, id, await read(id), options.writes)))
     level = []
     for (const scan of results) {
       scans.push(scan.items)

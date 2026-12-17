@@ -38,8 +38,11 @@ export function automationMatchesFilter(task: { execution?: "local" | "cloud" },
   return value === "cloud" ? task.execution === "cloud" : task.execution !== "cloud"
 }
 
-/** 自动化主区此刻显示什么:新建表单,或某条任务的详情。左栏写(点任务 / 点「+」),主区读。 */
-export type AutomationView = { kind: "new" } | { kind: "task"; id: string }
+/**
+ * 自动化主区此刻显示什么:新建表单、某条任务的详情,或当前筛选下一条都没有(`empty`)。
+ * 左栏写(点任务 / 点「+」 / 切筛选),主区读。
+ */
+export type AutomationView = { kind: "new" } | { kind: "task"; id: string } | { kind: "empty" }
 
 const [view, setView] = createSignal<AutomationView | undefined>()
 
@@ -53,7 +56,10 @@ export function showAutomation(value: AutomationView | undefined): void {
 }
 
 /**
- * 主区实际显示的视图:选定的那条任务已经不在(删了)或还没选过 ⇒ 当前筛选下的第一条任务;一条任务都没有 ⇒ 新建表单。
+ * 主区实际显示的视图(AC-09 / BR-09:主区、操作对象与左栏可见选择一致,与左栏用同一个 `automationMatchesFilter`):
+ * - 点了「+」⇒ 新建表单;
+ * - 选定的那条任务在当前筛选下可见 ⇒ 它;不在(删了、或被筛掉)⇒ 当前筛选下的第一条;
+ * - 当前筛选下一条都没有 ⇒ `empty`(不回退到筛选外的任务);一条任务都没有且看的是全部 ⇒ 新建表单(原有入口)。
  * 清单还在读时返回 undefined(不先闪一下新建表单)。左栏据此高亮当前任务。
  */
 export function resolveAutomationView(
@@ -62,10 +68,12 @@ export function resolveAutomationView(
 ): AutomationView | undefined {
   const chosen = view()
   if (chosen?.kind === "new") return chosen
-  if (chosen?.kind === "task" && tasks.some((task) => task.id === chosen.id)) return chosen
+  const visible = tasks.filter((task) => automationMatchesFilter(task, filter()))
+  if (chosen?.kind === "task" && visible.some((task) => task.id === chosen.id)) return chosen
   if (loading) return undefined
-  const first = tasks.find((task) => automationMatchesFilter(task, filter())) ?? tasks[0]
-  return first ? { kind: "task", id: first.id } : { kind: "new" }
+  const first = visible[0]
+  if (first) return { kind: "task", id: first.id }
+  return tasks.length === 0 && filter() === "all" ? { kind: "new" } : { kind: "empty" }
 }
 
 /**

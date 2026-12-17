@@ -249,6 +249,8 @@ status.
 | `UI-2026-12-10-037-ux-frames-self-check` | [design/2026-12-10-037-ux-frames/self-check.md](design/2026-12-10-037-ux-frames/self-check.md) | 多连接器扩展包详情（头部 + 唯一一排页签：连接器、工具、技能、助手、调用记录）、定制中心技能 / 助手频道列表与技能 / 助手详情、启动页、右栏代码/Markdown/图片预览的渲染自检、组件映射、状态覆盖与待 owner 判断项；r1 统一扩展包信息层级与权限下拉几何，r2 把技能、助手两个频道与详情纳入同一套写法。 | approved |
 | `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
+| `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
+| `⚠️ 缺 id` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/current/artifact-workbench/components.md](design/current/artifact-workbench/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/assemble-popup/components.md](design/current/assemble-popup/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/automations/components.md](design/current/automations/components.md) | ⚠️ 缺 summary | active |

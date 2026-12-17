@@ -1,7 +1,7 @@
 ---
 id: PLAN-computer-use
 title: 桌面操控实施计划
-summary: alpha-code 切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。
+summary: 本仓切片 A（内核 KR9、随包签名 cua-driver、桥接服务、CuaDaemonHost、三档权限、无图省截屏与四层感知面）与切片 B（屏蔽 install_ffmpeg、钉住含 package:computer-use 的五包预装种子、主进程模块体积基线）的文件、顺序、风险与证明。
 kind: plan
 status: active
 spec: impharaon/alpha-work:SPEC-computer-use
@@ -227,4 +227,4 @@ last_reviewed: 2026-12-14
 
 2026-12-14 · PR 门第 2 批修复（合入 `origin/alpha` 之后首次跑到的两条）：
 - `packages/ui-mac/src/main/keychain-boot-order.test.ts`：变异副本的锚点跟上 `index.ts` 现在的 electron 导入行（切片 A 为缺权引导加了 `systemPreferences`）。
-- `packages/ui-mac/src/main/bootstrap-launch-parity.engine.cases.ts` 与 `packages/ui-mac/src/main/bootstrap-launch-parity.record.json`：按文件头已有的「产品改动另记出处」写法记下 `#2010`（SPEC-computer-use BR-04，owner U-04「确认」），记录文件由生产启动实跑一次重写（临时写入行已删）。diff 只有新增、没有删改：只读档一条 `mcp:codepuppy-computer-use:*` deny，以及 19 个只读观察工具在各档的身份放行与 `tool-policy-default` 免问条目，没有别的动作。
+- `packages/ui-mac/src/main/bootstrap-launch-parity.engine.cases.ts` 与 `packages/ui-mac/src/main/bootstrap-launch-parity.record.json`：按文件头已有的「产品改动另记出处」写法记下 `#2010`（impharaon/alpha-work:SPEC-computer-use BR-04，owner U-04「确认」），记录文件由生产启动实跑一次重写（临时写入行已删）。diff 只有新增、没有删改：只读档一条 `mcp:codepuppy-computer-use:*` deny，以及 19 个只读观察工具在各档的身份放行与 `tool-policy-default` 免问条目，没有别的动作。

@@ -4,8 +4,8 @@ title: 云任务表单在提交前显示额度与准入 实施计划
 summary: alpha-code#1686 一段:拷入 AccountStatusV1、主进程只读预检 IPC、组件库卡片与名称 — 值列表(账户弹层改用)、两种发送框的预检区与按钮行右移
 kind: plan
 status: active
-spec: SPEC-cloud-job-form-preflight
-design: DESIGN-cloud-job-form-preflight
+spec: impharaon/alpha-work:SPEC-cloud-job-form-preflight
+design: impharaon/alpha-work:DESIGN-cloud-job-form-preflight
 owners: [alpha-code desktop maintainers]
 last_reviewed: 2026-11-13
 ---
@@ -17,8 +17,8 @@ last_reviewed: 2026-11-13
 ## 段一:两种云发送框的提交前预检(alpha-code 半场)
 
 - 依据:
-  - 规格 [SPEC-cloud-job-form-preflight v2](https://github.com/impharaon/alpha-work/blob/aaea6a4/docs/specs/cloud-job-form-preflight/spec.md)(owner 2026-11-13 批准;本段只消费「体验约定」与 AC-02)。AC-02 原文:「Code Puppy 两类云表单在发起前调用该路由,显示额度、余额、「额度用完后用余额付」开关与首步准入结论;预留额如实标为预留而非报价;拒绝时给出原因与下一步」。
-  - 设计 [DESIGN-cloud-job-form-preflight](https://github.com/impharaon/alpha-work/blob/aaea6a4/docs/specs/cloud-job-form-preflight/design.md) @ alpha-work `aaea6a4`:§4.1 `AccountStatusV1`、§4.4(IPC、状态表、字段表、按钮行、组件、取数时机、身份与乱序)、§5、§8、§10。
+  - 规格 [impharaon/alpha-work:SPEC-cloud-job-form-preflight v2](https://github.com/impharaon/alpha-work/blob/aaea6a4/docs/specs/cloud-job-form-preflight/spec.md)(owner 2026-11-13 批准;本段只消费「体验约定」与 AC-02)。AC-02 原文:「Code Puppy 两类云表单在发起前调用该路由,显示额度、余额、「额度用完后用余额付」开关与首步准入结论;预留额如实标为预留而非报价;拒绝时给出原因与下一步」。
+  - 设计 [impharaon/alpha-work:DESIGN-cloud-job-form-preflight](https://github.com/impharaon/alpha-work/blob/aaea6a4/docs/specs/cloud-job-form-preflight/design.md) @ alpha-work `aaea6a4`:§4.1 `AccountStatusV1`、§4.4(IPC、状态表、字段表、按钮行、组件、取数时机、身份与乱序)、§5、§8、§10。
   - 契约:alpha-platform 合并提交 `491707f`(`contracts/v1/alpha-wire-contracts.schema.json` 的 `$defs/AccountStatusV1` 与 producer fixture `contracts/v1/fixtures/producer/account-status.json`);路由已在生产(alpha-cloud `c18151f0`)。
   - 界面稿(owner 2026-11-13 批准):alpha-code `a35bb81c26`(分支 `design/1686-cloud-form-preflight`,**未并入 alpha、无 PR**)——现行稿 `docs/design/current/customization-center/design.html#cloud-preflight`、增量稿 `docs/design/2026-11-13-1686-cloud-form-preflight-r3/frame.html`(含文案表与「给实现」表)、组件稿 `docs/design/2026-11-13-library-card-kv/frame.html`、`docs/design/system/components.md` 的 Pending 两行。
   - Issue [alpha-code#1686](https://github.com/impharaon/alpha-code/issues/1686);基线 `origin/alpha` @ `ee8dfa0c27`。

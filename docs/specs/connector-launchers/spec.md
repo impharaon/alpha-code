@@ -20,7 +20,7 @@ last_reviewed: 2026-11-26
 - 意图：impharaon/alpha-work `docs/intents/INT-extensions.md` I-22、I-23（owner 2026-11-25 至 11-26，U-05 至 U-10）；`docs/intents/INT-execution.md` I-18（第三方固定文件经香港入口）。
 - owner 原话：「这个好像不是通用的解决方案吧，这样是不是每增加一个code puppy 官方的插件包，都需要设置好环境。如果用户安装第三方的插件，也遇到这种问题，不应该报错了之吧。」（U-06）；「一般 macos 都是 3.9.6 所以这个问题要被处理。」「这两个都授权。」（U-07）；Python 的下载「是否可以使用我们香港的lightsail 的端点连接github下载」（U-08）；「其余已授权的规格： 按照你的建议即可。」（U-09）；批准本规格（U-10）。
 - 讨论与试验：同仓 `docs/intents/discussions/INT-extensions.md` 的 P-01 至 P-05 与各节的实测（启动器试验在「2026-11-25 四续」）。
-- 相关规格：本仓 SPEC-error-message-lifetime（「未恢复的问题」入口显示每条的原因和可做的操作，BR-02、BR-06，不变）、SPEC-child-process-write-fence（写入围栏）、SPEC-tool-network-egress（联网批准）；impharaon/alpha-work SPEC-domestic-cloud-connectivity（香港入口）。
+- 相关规格：本仓 SPEC-error-message-lifetime（「未恢复的问题」入口显示每条的原因和可做的操作，BR-02、BR-06，不变）、SPEC-child-process-write-fence（写入围栏）、SPEC-tool-network-egress（联网批准）；impharaon/alpha-work:SPEC-domestic-cloud-connectivity（香港入口）。
 
 ## 用户与范围
 
@@ -39,8 +39,8 @@ last_reviewed: 2026-11-26
   - 改变连接器的权限、写入围栏与联网围栏的规则。
 - 假设与依赖：
   - 应用自带的那份 Python（办公连接器用的）不能借给第三方连接器：它带着应用的签名，系统不允许它加载别人的本机模块（实测）。所以另装一份。
-  - 香港入口放行 Python 安装包，由 impharaon/alpha-work SPEC-domestic-cloud-connectivity v4 的 BR-09 规定（同日批准）。
-  - 连接器自己的包仍从 PyPI、npm 下载，不经香港入口（INT-execution I-18 的三类划分）。
+  - 香港入口放行 Python 安装包，由 impharaon/alpha-work:SPEC-domestic-cloud-connectivity v4 的 BR-09 规定（同日批准）。
+  - 连接器自己的包仍从 PyPI、npm 下载，不经香港入口（impharaon/alpha-work:INT-execution I-18 的三类划分）。
 - 范围取舍：
   - Python 一侧用 uv。
   - Node 一侧用官方的 Node 加 npm，不采用 bun：第三方连接器都是按 `npx` 写的，行为完全一致的只有它；bun 更小、启动更快，但试验只验证到握手（讨论 P-05）。
@@ -68,13 +68,13 @@ last_reviewed: 2026-11-26
 - **BR-01** 应用自带 Python 一侧和 Node 一侧的启动器。在没有装任何开发工具的电脑上，官方目录里用这两种启动器的连接器，以及用户自己添加的用这两种启动器的第三方连接器，都能启动 —— I-23（U-06、U-07），P-01、P-03。
 - **BR-02** 电脑上没有合适的 Python 时，启动器自动装一份，不需要用户操作；这一份能加载第三方的本机模块 —— I-22（U-07），P-03。
 - **BR-03** 启动器下载、安装和缓存的东西（Python、包、缓存）都放在应用自己的数据目录里，在写入围栏内可写 —— I-22，P-01。
-- **BR-04** Python 的安装包经我们自己的入口下载，国内不开代理也能下完；入口不可用时自动改从原始来源下载 —— I-23（U-08），P-04；SPEC-domestic-cloud-connectivity。
+- **BR-04** Python 的安装包经我们自己的入口下载，国内不开代理也能下完；入口不可用时自动改从原始来源下载 —— I-23（U-08），P-04；impharaon/alpha-work:SPEC-domestic-cloud-connectivity。
 - **BR-05** 用户电脑上已有的同名工具不影响结果：不管有没有、版本新旧，连接器都能启动 —— P-01。
 - **BR-06** 首次启动需要下载时显示「正在准备」与进度，不算失败；网络慢时继续等，不因超过连接时限而判失败 —— P-02。
 - **BR-07** 连不上时，应用自己能处理的直接处理，不打扰用户：自动重试、换下载来源、用自带的启动器 —— I-23（U-06），P-02。
 - **BR-08** 需要用户的，写明原因并给一个可点的动作，原因与动作按「体验约定」的表 —— I-23（U-06），P-02。
 - **BR-09** 归不了类的失败，用户可以一键交给对话里的助手：启动命令、退出码、报错原文一并带过去 —— I-23（U-06「不应该报错了之」），P-02。
-- **BR-10** 以上在 Windows 上同样成立 —— impharaon/alpha-work INT-safety U-34「还需要考虑 windows 系统，现在没发 windows 包后续是需要发的」。
+- **BR-10** 以上在 Windows 上同样成立 —— impharaon/alpha-work:INT-safety U-34「还需要考虑 windows 系统，现在没发 windows 包后续是需要发的」。
 - **BR-11** 已经准备好的连接器再次启动不依赖网络：断网或网络很慢时照常连上，启动时间不因网络变长 —— P-05（试验：`npx` 默认每次启动都联系 npm 的服务器，出现过 77 秒）。
 
 ## 用户会碰到的限制
@@ -109,4 +109,4 @@ last_reviewed: 2026-11-26
 
 | 版本 | 日期 | 自查（模型） | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 2026-11-26 | Claude Fable 5.2：BR 与 AC 一一对应；限制四条都有出处 | owner | 对「这四份是否批准」答「批准」（impharaon/alpha-work INT-extensions U-10）。提请批准时列明了：应用自带 uv 与官方 Node 加 npm，安装包约大 45 MB；Docker、git 和其它语言的工具不随包。 | 无 |
+| 1 | 2026-11-26 | Claude Fable 5.2：BR 与 AC 一一对应；限制四条都有出处 | owner | 对「这四份是否批准」答「批准」（impharaon/alpha-work:INT-extensions U-10）。提请批准时列明了：应用自带 uv 与官方 Node 加 npm，安装包约大 45 MB；Docker、git 和其它语言的工具不随包。 | 无 |

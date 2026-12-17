@@ -17,7 +17,7 @@ last_reviewed: 2026-11-13
 
 ## 段一:信任只来自确认框(alpha-code#1709)
 
-- 依据:Issue [alpha-code#1709](https://github.com/impharaon/alpha-code/issues/1709) 正文 2026-11-13T04:16:22Z 版(「处置」与「回归验证」四条;已定勿重开:不放项目目录、旧记录不迁移且重新确认一次、确认框外观不变);意图 INT-safety I-11。无 spec、无 design.md:Issue 把存放位置、身份绑定与读取通道交给本计划写明。并行票 alpha-code#1708(分支 `fix/project-engine-plugin-consent`)。
+- 依据:Issue [alpha-code#1709](https://github.com/impharaon/alpha-code/issues/1709) 正文 2026-11-13T04:16:22Z 版(「处置」与「回归验证」四条;已定勿重开:不放项目目录、旧记录不迁移且重新确认一次、确认框外观不变);意图 impharaon/alpha-work:INT-safety I-11。无 spec、无 design.md:Issue 把存放位置、身份绑定与读取通道交给本计划写明。并行票 alpha-code#1708(分支 `fix/project-engine-plugin-consent`)。
 - 核对:`1cba887070` · 编排器(Claude Fable 5.2)· 通过。裁决:第三个消费方(项目 agent 的控制字段)在范围内,与插件、项目 MCP 同样把门、单独证明;U1 只删括号,不加新位置的说明;U2 本票不加撤销界面,只在记录层证明撤销,「用户没法撤销项目信任」由编排器记为意图条目;U3 原地读算现有通道,另须证明围栏内在记录路径或其父目录建的符号链接不会被跟随成「已同意」;U4 接受(规范目录 + inode),写进仓库的架构文档,Windows 无围栏作为已知限制写在同一处;旧 `extensionsConsent` 三处读方全部停读,不删用户文件,main 不再写。
 
 ### 1 现状:谁读、谁写、谁被它把门
@@ -149,7 +149,7 @@ last_reviewed: 2026-11-13
 ### 待核对
 
 - U1 弹框文案与「文案不变」冲突。`ext-ipc.ts:595` 写着「本决定按项目记录一次(存于本项目 `.codepuppy/prefs.json`),之后不再重复询问。」改完后括号里的话是错的,而 Issue 正文与派发书都要求文案不变。选项:(a) 一字不改,用户被告知记录在项目里,去改那个文件不起作用;(b) 只删括号,成为「本决定按项目记录一次,之后不再重复询问。」;(c) 括号换成「存于 Code Puppy 本机,不在项目里」。建议 (b):改动最小、说的是真话、不加新概念,外观、按钮、时机都不变。实施会话不自己选,等核对。
-- U2 「撤销后不再生效」没有用户入口。今天没有撤销界面:preload 只暴露 `trustCheck`(`preload/index.ts:269`),定制中心只显示 consent-denied(`renderer/extensions/use-extensions.ts:193-207`)。今天用户还能手改项目 prefs,改完后连这条路也没了。本计划只在记录层证明撤销生效(写端改成 denied 或删条目,下次重载起不加载),不加界面(Issue「界面影响:复用」)。如果要让用户能撤销,建议作为意图条目回 INT-safety。
+- U2 「撤销后不再生效」没有用户入口。今天没有撤销界面:preload 只暴露 `trustCheck`(`preload/index.ts:269`),定制中心只显示 consent-denied(`renderer/extensions/use-extensions.ts:193-207`)。今天用户还能手改项目 prefs,改完后连这条路也没了。本计划只在记录层证明撤销生效(写端改成 denied 或删条目,下次重载起不加载),不加界面(Issue「界面影响:复用」)。如果要让用户能撤销,建议作为意图条目回 impharaon/alpha-work:INT-safety。
 - U3 通道认定。本计划把「main 派生的环境根 + 原地读 main 写的真源文件」当作启动配置通道(先例 `mcp-server-records.ts:20-25`)。如果核对认为只有「注入内容」或「parentPort 消息」才算,备选是 fork 时注入名单,代价是同意后要重启引擎才生效(时机变了),需要另行裁决。
 - U4 身份比现有的「规范路径」多一项 inode(理由见第 2 节)。这是本计划的选择,请核对。
 

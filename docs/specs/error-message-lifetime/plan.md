@@ -19,7 +19,7 @@ last_reviewed: 2026-11-12
 - 规格 `SPEC-error-message-lifetime` v1(owner 2026-11-12 批准),取 `spec/error-message-lifetime` @ `a962a66cd8` 的 `docs/specs/error-message-lifetime/spec.md`;AC-01…AC-11、BR-01…BR-05 原文以该文件为准,本计划不改写。
 - 设计稿:`docs/design/current/shell-sidebar/design.html` @ `089669ea00` 锚点 `#problems`、`#toast-lifetime`(子帧 `frames/problems.html`、`frames/toast-lifetime.html`,渲染与类名在 `frames/error-lifetime.js` / `frames/error-lifetime.css`);增量稿 `docs/design/2026-11-12-error-message-lifetime/frame.html` @ `244a7c26ec`。无 design.md。
 - Issue [alpha-code#1687](https://github.com/impharaon/alpha-code/issues/1687);基线分支 `engine/1662-opencode2` @ `df748c16e7`。
-- 现状事实:[INT-error-message-lifetime 讨论记录](https://github.com/impharaon/alpha-work/blob/main/docs/intents/discussions/INT-error-message-lifetime.md)(alpha-code@039f7715e1 盘点)。本计划在 `df748c16e7` 上补核的三条见各段「风险」。
+- 现状事实:[impharaon/alpha-work:INT-error-message-lifetime 讨论记录](https://github.com/impharaon/alpha-work/blob/main/docs/intents/discussions/INT-error-message-lifetime.md)(alpha-code@039f7715e1 盘点)。本计划在 `df748c16e7` 上补核的三条见各段「风险」。
 
 路径相对 `packages/ui-mac/src/renderer/`。
 

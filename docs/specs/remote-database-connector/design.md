@@ -24,7 +24,7 @@ last_reviewed: 2026-11-12
 
 - Spec:[SPEC-remote-database-connector v1](https://github.com/impharaon/alpha-code/blob/c01ea149199e6697c4cd6bd0cdfdb710404f9ff2/docs/specs/remote-database-connector/spec.md)(owner 2026-11-12 批准;首批 = PostgreSQL 与 MySQL、只读、只做 macOS)。
 - 覆盖:AC-01 至 AC-08 全部。
-- 引用、不复制:[SPEC-tool-network-egress v1](../tool-network-egress/spec.md) BR-01(代理单一注册表授权、未知 host:port 拒绝)、BR-02(围栏覆盖 sidecar 全部派生进程)、BR-03(代理不在不回退直连);[SPEC-official-readonly-connectors v1](https://github.com/impharaon/alpha-work/blob/f5ad266ef294aa23e448be1e0b7ed6728346e21b/docs/specs/official-readonly-connectors/spec.md) BR-02(现有 SQLite 只读连接器)。
+- 引用、不复制:[SPEC-tool-network-egress v1](../tool-network-egress/spec.md) BR-01(代理单一注册表授权、未知 host:port 拒绝)、BR-02(围栏覆盖 sidecar 全部派生进程)、BR-03(代理不在不回退直连);[impharaon/alpha-work:SPEC-official-readonly-connectors v1](https://github.com/impharaon/alpha-work/blob/f5ad266ef294aa23e448be1e0b7ed6728346e21b/docs/specs/official-readonly-connectors/spec.md) BR-02(现有 SQLite 只读连接器)。
 - 背景:INT-safety/I-08;原票 alpha-code#1514 2026-10-13 的五个问题(精确放行还是代理隧道、防模型/项目配置借道、放行生命周期、seatbelt 规则如何生成与测试、Windows/Linux 现状),逐一在 §4、§6、§10 作答。
 - 待 owner:O-1(确认文案与真实放行范围,见 §10)。设计在 A、B 两个选项下相同,只差文案。
 

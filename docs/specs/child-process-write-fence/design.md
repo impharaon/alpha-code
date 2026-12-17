@@ -1053,7 +1053,7 @@ R1 的反向材料必须进入同一真实入口证明：改写/删除 launcher�
 | --- | --- | --- |
 | C-1｜R6 接缝增量（第 7 项） | `WriteScopeReply.result.targets[].outcome` 增加 `"fixed"`：目标命中经 R7 验证的 R3 固定 global/user-config 表而可写。`"writable"` 保留给其余可写来源（/tmp、缓存、本运行已批准目录）。ext 的 evaluate hook 只在全部目标都是 `"fixed"` 时不再问 external_directory；其余情形保持 BR-08 原行为。两端（`codepuppy-sidecar-messages.ts` 的 parser/build 与 HubBridge 调用）在同一 R6 raise 内同步。 | R6 原文「固定 global/user-config 文件不额外问 external_directory……表外写目标的目录批准保留 BR-08 行为」；现有 `writable` 混合了固定表与其它来源，ext 无法区分，按现状会把 /tmp、缓存一并放过，超出 R6。只是让实现符合已冻结的决定，不新增步骤。 |
 | C-2｜H3 接缝增量（第 12 项） | `PackageManagerCommand` 增加 `unset: readonly string[]`：源码里 `unset NAME` 以及真实 shell 启动时丢弃的继承名（如 bash/sh 的 `OLDPWD`），main 在 spawn 前从快照环境删除。`PWD` 的值取起始目录的物理路径（与真实 shell 一致），仍用现有 assignment 表达。 | 冻结的 `PackageManagerAssignment` 只能设值，无法表达删除，brew 环境因此与真实 shell 不同；补一个删除列表是最小形状。 |
-| C-3｜第 8 项：维持已声明残留 | 围栏内可写的 `/opt/homebrew/bin` 中被替换的程序，会在围栏外 brew 的 post_install 阶段经用户 PATH 运行（实施车道真实探针已证实：`formula.rb:1745-1747` 以 `ORIGINAL_PATHS` 设 PATH，`PLANTED_TOOL_RAN git`）。这正是 R1-P0 已记的「其它工具链软链可被 v4 bin allow 改写并供 brew 调用」，本增量不加机制。探针证据记在 plan.md「代码审查 R1 修正轮」第 8 项；收窄提议作为 pending 条目回到 alpha-work INT-safety。 | §5 / R1-P0 已声明的残留；新证据只把推断变成观察，没有改变后果，不重开冻结裁决。 |
+| C-3｜第 8 项：维持已声明残留 | 围栏内可写的 `/opt/homebrew/bin` 中被替换的程序，会在围栏外 brew 的 post_install 阶段经用户 PATH 运行（实施车道真实探针已证实：`formula.rb:1745-1747` 以 `ORIGINAL_PATHS` 设 PATH，`PLANTED_TOOL_RAN git`）。这正是 R1-P0 已记的「其它工具链软链可被 v4 bin allow 改写并供 brew 调用」，本增量不加机制。探针证据记在 plan.md「代码审查 R1 修正轮」第 8 项；收窄提议作为 pending 条目回到 impharaon/alpha-work:INT-safety。 | §5 / R1-P0 已声明的残留；新证据只把推断变成观察，没有改变后果，不重开冻结裁决。 |
 
 # v4.1 增量｜Cargo 使用真实 Home 的缓存与锁（SPEC v6）
 
@@ -1242,14 +1242,14 @@ K1/K2 不变：档位/审批照旧，固定位置仍只在 R1，消费者不推�
 **传播核对**：`rg -n 'goInstallBin|GOBIN|\.bun/|BUN_INSTALL' docs/specs --glob design.md` 只命中本设计；#1760 无独立 Go/Bun 全局位置规则，共享位置权威仍为 R1。遗留：F-b 的字段名 `bunInstall`/`xdgCacheHome` 是本记录对「携带 XDG_CACHE_HOME/BUN_INSTALL」的具体化；用户已设 GOBIN 时的投影形态及 Bun 根还原的真实入口证据仍归 #1759 实施证明。
 
 
-# v6 增量｜命令运行中被拦下的写入事后批准（SPEC v7，INT-safety I-55）
+# v6 增量｜命令运行中被拦下的写入事后批准（SPEC v7，impharaon/alpha-work:INT-safety I-55）
 
 **状态：R1 已处置并修订，待编排者冻结。** designer Claude Opus 5.5 受编排者委派起草（送审稿 `555fef4e9d`）；R1 独立审查的 6 项 Major 均按编排者裁决修正，见 §10「R1 审查及处置」，不声称修订稿又获复审。前文 v2–v5、v4.1–v4.5 的决定与收据不变。本增量新增 AB1–AB5，并给 R6 回答增加结果值 `ineligible` 与字段 `realDirectory`（§4.2），其余接缝原样消费：没有新 IPC 通道、新消息类型、新原生能力或引擎改动。
 
 ## 1. 基线
 
 - 已批准输入：SPEC-child-process-write-fence **v7**，[提交 `10bae65505` 的规格](https://github.com/impharaon/alpha%2Dcode/blob/10bae6550580c18ab767b344b08b8f42665a1608/docs/specs/child-process-write-fence/spec.md)（同目录 [当前规格](spec.md)）。覆盖 BR-11、AC-13，以及 BR-06 的 v7 句、限制段 v7 行、Windows 段 v7 句。
-- 依据：owner 2026-11-27 U-44 批准 impharaon/alpha-work INT-safety I-55，原话见规格「来源」v7 条。I-55 自己列的代价「需要先确认能从系统沙箱的拒绝记录可靠认出路径」由本增量 §2 回答。
+- 依据：owner 2026-11-27 U-44 批准 impharaon/alpha-work:INT-safety I-55，原话见规格「来源」v7 条。I-55 自己列的代价「需要先确认能从系统沙箱的拒绝记录可靠认出路径」由本增量 §2 回答。
 - 读码基线 `a56d861523`（本分支起点）。`origin/alpha@8c38a1c8a8` 移动了 `packages/ext/src/policy/index.ts` 的行号，本节引用的几段内容没有变（`git diff a56d861523 8c38a1c8a8` 对 `evaluateDirectoryWrite`、`readWriteScope`、`attachWriteDenied`、`needs-approval` 无改动行）；在 8c38a1c8a8 上的行号写在分号后。
 - 体验：沿用 BR-08 的批准卡（`PermissionDialog.tsx` 的目录写入分支）与既有工具结果说明；不新增页面、按钮或设计稿。
 
@@ -1507,14 +1507,14 @@ export const WRITE_APPROVED_RETRY_NOTE =
 
 **交接收据**：依据 SPEC v7 `10bae65505`、设计 v6 送审稿 `555fef4e9d` 与 R1 审查（Codex gpt-6.1-sol，FIX-THEN-MERGE，6 Major）。designer Claude Opus 5.5 按编排者处置修订 §4.1–§4.5、§5、§6、§10，新增 §2 AB-P12 与 §4.3.1 AB5；核对插件适配层、core 权限请求的中断与 reject 连带、ADR-038 期限、后台 shell 路径、`toolCallKey` 与脚本化模型入口的现有符号；每项依赖能力都映射到现有符号或本节明确的 raise（§4.5）。下一步：编排者决定冻结，再交 #1759 实施车道写 plan.md 切片。只改 design.md，未实现、未推送。
 
-# v7 增量｜直接在主目录下新建的文件夹或文件可批准（SPEC v8，INT-safety I-56）
+# v7 增量｜直接在主目录下新建的文件夹或文件可批准（SPEC v8，impharaon/alpha-work:INT-safety I-56）
 
 **状态：R1 已处置并修订，待编排者冻结。** designer Claude Opus 5.5 受编排者委派起草（送审稿 `72373945f1`）；R1 独立审查的 1 项 Major、1 项 Minor 与证明义务补充，都已按编排者裁决修正，见 §10「R1 审查及处置」，不声称修订稿又经过复审。前文 v2–v6 各增量的决定与收据不变。本增量新增 NP1–NP7：一份「批准范围」判定（NP1）供 R6、R4、tracker 与 planner 共用；新路径不预建、直接签发；换代时携带。没有新 IPC 通道、新消息类型、新原生能力或引擎改动；R6 回答每个 target 增一个键 `kind`（R1-F1），`realDirectory` 的含义扩为「批准这个目标会变为可写的真实位置」。R1 审查的处置见 §10。
 
 ## 1. 基线
 
 - 已批准输入：SPEC-child-process-write-fence **v8**，[提交 `87bbb7a14a` 的规格](https://github.com/impharaon/alpha%2Dcode/blob/87bbb7a14a5b2af212da6df174cfbf09f4a50009/docs/specs/child-process-write-fence/spec.md)（同目录 [当前规格](spec.md)）。覆盖 BR-08 的 v8 句、BR-11 的 v8 修订、AC-08 第一种情形的 v8 修订、AC-13 的 v8 修订、AC-14，以及限制段 v8 行。
-- 依据：owner 2026-11-27 U-46 批准 impharaon/alpha-work INT-safety I-56，问题与选项原文见规格「来源」v8 条。「主目录里已经存在的不算」取自选项原文「新建」「其他位置照旧不能写」。
+- 依据：owner 2026-11-27 U-46 批准 impharaon/alpha-work:INT-safety I-56，问题与选项原文见规格「来源」v8 条。「主目录里已经存在的不算」取自选项原文「新建」「其他位置照旧不能写」。
 - 读码基线 `aedea8af9f`（`origin/alpha`，含 I-55 实施 `91a3b4f0c8`）。并行修复 `fix/1759-home-direct-card`（`a34b8093f7`，未合并）让 `evaluateDirectoryWrite` 对 `ineligible` 不出写前卡；本增量照原样消费它：新路径不再答 `ineligible`，照常出卡；主目录里已有的位置仍答 `ineligible`，仍不出卡。
 - 体验：沿用 BR-08 的批准卡；卡上点名的决定见 §4.6（NP6）。不新增页面、按钮或设计稿。
 
@@ -1777,7 +1777,7 @@ export const WRITE_APPROVED_RETRY_NOTE =
 
 **交接收据**：依据 SPEC v8 `87bbb7a14a`（U-46 批准的 I-56）与读码基线 `aedea8af9f`，消费未合并的修复分支 `a34b8093f7`。designer Claude Opus 5.5 新增本增量 §1–§10；跑了真 `sandbox-exec` 探针 NP-P07（约 15 分钟，探针目录已删除）；每项依赖能力都映射到现有符号或本节明确的 raise（§4.8）。R1（Codex gpt-6.1-sol，FIX-THEN-FREEZE）之后，按编排者处置修订了 §4.1、§4.2、§4.3、§4.4、§4.8、§5、§6 和 §10，NP-V 一句、本增量状态行与 frontmatter 也随之更新；§4.8 的映射仍然成立：R6 增 `kind` 与 AB3 写卡片目标，是同一个既有 raise 的两端。下一步：编排者决定冻结，再交 #1759 实施车道写 plan.md 切片。R1 修订只改 design.md，未实现、未推送。
 
-# v8 增量｜文档用的 LibreOffice 运行时助手改不了（SPEC v9，INT-safety I-58）
+# v8 增量｜文档用的 LibreOffice 运行时助手改不了（SPEC v9，impharaon/alpha-work:INT-safety I-58）
 
 **状态：已冻结。** designer Claude Opus 5.5 受编排者委派起草（送审稿 `33a2ec3a08`）；R1 独立审查只提两项 Minor，都按编排者裁决修正，编排者随后冻结，见 §10「R1 审查及处置」。不声称修订稿又经过复审。前文 v2–v7、v4.1–v4.5 的决定与收据不变。本增量新增 RT1、RT2 两项：文档运行时的位置只由一处给出，LibreOffice 暂存副本挪进程序目录（RT1）；程序目录作为一条 `subpath` 走既有的「main 自有程序身份」拒写通道（RT2）。R6、R4、ext、引擎、原生模块与 profile 类型都不改；没有新的用户可见状态、IPC 通道或消息。
 
@@ -1971,7 +1971,7 @@ const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtim
 | --- | --- | --- | --- |
 | 把 `homebrewFence` 改名为它装的概念（main 自有程序身份） | 名字自 v5 起就不贴切（`server.ts:460` 已装 helper 二进制）；行为没有差别 | 改名要动 profile 类型、渲染器、计划器与全部测试夹具，超出 AC-15 | 这条通道再加第四类条目时 |
 | 旧版本留下的 `<根>/libreoffice-candidate-*` 不再被清理 | 只有旧版本在准备途中被强退才会留下，每份约 800 MB；只占磁盘，不影响功能 | 按 owner 原则，不为旧版本记录做迁移 | owner 要清理时经 intent 提出 |
-| 数据目录里运行时之外的位置，改文件工具照旧可写 | 探针里，生产解析器把 `<userData>/other.txt` 读成 `writable`（W3）：「全部批准」档直接写入；「请求审批」档出的是引擎自己的 `external_directory` 卡（推，未跑真引擎） | 简报写明「数据目录的其它位置」不在本增量范围 | 编排者按 delivery-review §5 路由；有独立价值，回到 INT-safety |
+| 数据目录里运行时之外的位置，改文件工具照旧可写 | 探针里，生产解析器把 `<userData>/other.txt` 读成 `writable`（W3）：「全部批准」档直接写入；「请求审批」档出的是引擎自己的 `external_directory` 卡（推，未跑真引擎） | 简报写明「数据目录的其它位置」不在本增量范围 | 编排者按 delivery-review §5 路由；有独立价值，回到 impharaon/alpha-work:INT-safety |
 | 市场查找子进程（`renderCommandSourceProfile`）不带这条拒写 | 它带的只有 CF 与 C1，不带 `homebrewFence`（`process-fence-profile.ts:468-477`）；它不是助手运行的命令 | BR-12 只说助手的命令与改文件工具 | 无 |
 
 **仍属推断或未验证**：探针用的是 `sandbox-exec` 包着系统 shell、Homebrew Node v26.13.1 和真 LibreOffice，不是生产的签名 Electron sidecar；后者归实施证明（§6 第 1、3、4 条）。改文件工具那一臂用 Node 的 `writeFileSync` 代替引擎写盘：引擎写文件就是 `fs.writeFile`（v7 NP-P05，`packages/core/src/environment/local.ts:48-52`），但这一臂没有经过引擎。R6 的作答是用生产的解析与覆盖函数离线算出的，没有跑 `readWriteScope`。渲染用的是手写的作业 profile 与 `fonts.conf`，形状取自 `prepareDocumentProfile`（`shared/document-runtime-fonts.ts:19-69`）；随包字体目录与真正的 `render_document.py`、`recalculate.py` 没有跑。Excel 重算只跑了 xlsx→PDF 转换，没有跑重算宏。RT1 只是读码得出的决定，还没有实现。没有 owner 待决项。

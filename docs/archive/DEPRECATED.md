@@ -46,7 +46,6 @@ content is recoverable at commit
 | `PLAN-upgrade-fewer-takeovers` | `docs/specs/upgrade-fewer-takeovers/plan.md` | 实施计划已交付完成（I-05 切片已合入）；切片顺序、文件清单与逐片证明表不再作现行文档 | `docs/specs/upgrade-fewer-takeovers/design.md` | [aa3382b5b7](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/upgrade-fewer-takeovers/plan.md) |
 | `PLAN-upgrade-ui-contract` | `docs/specs/upgrade-ui-contract/plan.md` | 实施计划已交付完成（#1697 已关闭）；切片顺序、文件清单与逐片证明表不再作现行文档 | `docs/specs/upgrade-ui-contract/design.md` | [aa3382b5b7](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/upgrade-ui-contract/plan.md) |
 | `PLAN-upstream-upgrade-readiness` | `docs/specs/upstream-upgrade-readiness/plan.md` | 实施计划已交付完成（I-02/I-03/I-08/I-09 切片已合入）；切片顺序、文件清单与逐片证明表不再作现行文档 | 无同目录替代；交付结果见 Issue 与代码 | [aa3382b5b7](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/upstream-upgrade-readiness/plan.md) |
-| `PLAN-video-understanding` | `docs/specs/video-understanding/plan.md` | 实施计划已交付完成（#1775 已关闭）；切片顺序、文件清单与逐片证明表不再作现行文档 | 无同目录替代；交付结果见 Issue 与代码 | [aa3382b5b7](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/video-understanding/plan.md) |
 
 | Former path or namespace | Class | Disposition | Promoted authority |
 | --- | --- | --- | --- |

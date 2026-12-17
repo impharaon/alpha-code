@@ -187,8 +187,10 @@ test("#2021 speech results recognized before digital-silence handling are recogn
  const runtime=await createVideoRuntime(invocation,{signal:new AbortController().signal,meta:undefined,ensure:async()=>({ok:false,error:"network"})})
  const pins=(await import("../../resources/pinned-files.json")).default
  // The recipe 0.3.8/0.3.9 published their persistent results under (one algorithm id for every kind).
- const before=(kind:"speech"|"frames"|"media")=>digest(JSON.stringify({algorithm:"video-local-v1",pins:pins.files.filter(pin=>(pin.target === "any" || pin.target === platform) && (kind === "speech" ? pin.family === "speech-model" : pin.family === "ffmpeg" || kind === "frames" && platform === "win32-x64" && pin.family === "ocr-model")).map(pin=>[pin.id,pin.sha256]),native:kind === "media" ? {} : native[kind]}))
+ const before=(kind:"speech"|"frames"|"media",algorithm="video-local-v1")=>digest(JSON.stringify({algorithm,pins:pins.files.filter(pin=>(pin.target === "any" || pin.target === platform) && (kind === "speech" ? pin.family === "speech-model" : pin.family === "ffmpeg" || kind === "frames" && platform === "win32-x64" && pin.family === "ocr-model")).map(pin=>[pin.id,pin.sha256]),native:kind === "media" ? {} : native[kind]}))
  expect(runtime.recipe.speech).not.toBe(before("speech"))
+ // 0.3.10 (#2021) published speech under video-local-v2; its speaker labels predate #2023's clustering and are recognized again.
+ expect(runtime.recipe.speech).not.toBe(before("speech","video-local-v2"))
  expect(runtime.recipe.frames).toBe(before("frames"))
  expect(runtime.recipe.media).toBe(before("media"))
 })

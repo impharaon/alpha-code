@@ -315,6 +315,8 @@ describe("engine sync: live projection into the directory store", () => {
       if (status.type !== "busy") return [status.type]
       return [status.phase ? `${status.phase.kind}${"toolCallID" in status.phase ? `:${status.phase.toolCallID}` : ""}` : "busy"]
     })
+  const inboxSeen = (seen: Array<{ event: EngineEvent }>, inboxID: string) =>
+    seen.some(({ event }) => event.type === "session.inbox.enqueued" && (event.properties as { inboxID?: string }).inboxID === inboxID)
   const enqueue = (engine: ReturnType<typeof fakeEngine>, inboxID: string, type = "user", sessionID = S) =>
     engine.push({ type: "session.inbox.enqueued", created: 2_000, location: { directory: D }, data: { sessionID, inboxID, item: { type, data: { text: "queued" } } } })
 
@@ -325,7 +327,7 @@ describe("engine sync: live projection into the directory store", () => {
     event("session.retry.scheduled", { attempt: 1, at: 9_000, error: { message: "overloaded" } })
     await waitFor(() => state.session_status[S]?.type === "retry", "retry")
     enqueue(engine, "msg_q")
-    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_q"), "queued bubble")
+    await waitFor(() => inboxSeen(seen, "msg_q"), "queued send projected")
     expect(state.session_status[S]?.type).toBe("retry")
     expect(statusesOf(seen)).toEqual(["awaiting-first-token", "retry"])
 
@@ -334,9 +336,31 @@ describe("engine sync: live projection into the directory store", () => {
     const bootstrapped = await connected(running)
     expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
     enqueue(running, "msg_r")
-    await waitFor(() => !!bootstrapped.state.message[S]?.some((message) => message.id === "msg_r"), "queued bubble on a running session")
+    await waitFor(() => inboxSeen(bootstrapped.seen, "msg_r"), "queued send on a running session projected")
     expect(bootstrapped.state.session_status[S]).toEqual({ type: "busy" })
     expect(statusesOf(bootstrapped.seen)).toEqual([])
+  })
+
+  // SPEC-desktop-execution-feedback AC-06(DESIGN §4.3):原轮被停止(或结束)之后,它迟到的流 / 工具帧不把会话重新标成生成中;
+  // 下一轮开始照常进入阶段,下一条仍可发送。变异验证:去掉 settled 判断 ⇒ 迟到帧把状态翻回 busy,本条转红。
+  test("after a turn is interrupted, late frames of that turn do not mark it generating again; the next turn still does", async () => {
+    const { engine, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "a" })
+    await waitFor(() => statusesOf(seen).at(-1) === "streaming", "streaming")
+    event("session.execution.interrupted", {})
+    await waitFor(() => state.session_status[S]?.type === "idle", "interrupted")
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "late" })
+    event("session.tool.input.started", { assistantMessageID: "msg_a", id: "call_late" })
+    event("session.inbox.delivery.changed", { inboxID: "msg_none", delivery: "queue" })
+    await waitFor(() => seen.some(({ event }) => event.type === "session.inbox.delivery.changed"), "late frames processed")
+    expect(state.session_status[S]?.type).toBe("idle")
+    expect(statusesOf(seen)).toEqual(["awaiting-first-token", "streaming", "idle"])
+
+    event("session.execution.started", {})
+    await waitFor(() => state.session_status[S]?.type === "busy", "next turn")
+    expect(statusesOf(seen).at(-1)).toBe("awaiting-first-token")
   })
 
   test("#1946 only a user send admits an idle session; cancelling the only queued send before it starts returns it to idle", async () => {
@@ -353,7 +377,7 @@ describe("engine sync: live projection into the directory store", () => {
     enqueue(engine, "msg_a2")
     await waitFor(() => statusesOf(seen).length === 1, "admitted")
     engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a1" } })
-    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_a1"), "first cancel applied")
+    await waitFor(() => seen.some(({ event }) => event.type === "session.inbox.cancelled" && (event.properties as { inboxID?: string }).inboxID === "msg_a1"), "first cancel applied")
     expect(state.session_status[S]?.type).toBe("busy")
     engine.push({ type: "session.inbox.cancelled", location: { directory: D }, data: { sessionID: S, inboxID: "msg_a2" } })
     await waitFor(() => state.session_status[S]?.type === "idle", "idle after the last cancel")
@@ -389,30 +413,32 @@ describe("engine sync: live projection into the directory store", () => {
     sync.dispose()
   })
 
-  test("a queued inbox input shows at once and is replaced by the delivered message, not duplicated", async () => {
-    const { engine, sync, state, event } = await connected()
+  // SPEC-desktop-execution-feedback AC-06(DESIGN §4.3):排着的输入只在停靠区(它自己读收件箱),送达后才进时间线,同一条不在两处各显示一次。
+  test("a queued inbox input stays out of the timeline until it is delivered, then shows exactly once", async () => {
+    const { engine, sync, state, seen, event } = await connected()
     engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
     event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" } } })
-    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_z"), "queued bubble")
-    expect((state.part.msg_z?.[0] as { text?: string } | undefined)?.text).toBe("later")
+    await waitFor(() => seen.some(({ event }) => event.type === "session.inbox.enqueued"), "enqueue reached the dock's subscription")
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_a"), "the running turn")
+    expect(state.message[S]!.some((message) => message.id === "msg_z")).toBe(false)
 
     engine.state.messages = [...engine.state.messages, { ...user("msg_z", "later"), time: { created: 9 } }]
     event("session.inbox.delivered", { inboxID: "msg_z" })
     await waitFor(() => state.message[S]?.find((message) => message.id === "msg_z")?.time.created === 9, "delivered message")
     expect(state.message[S]!.filter((message) => message.id === "msg_z")).toHaveLength(1)
 
-    // 冷打开同一会话:收件箱里排着的从读取接口来。
+    // 冷打开同一会话:收件箱里排着的只给停靠区(读取接口不把它当消息)。
     engine.state.inbox = [{ id: "msg_q", type: "user", payload: { text: "queued" }, time: { created: 10 } }]
     const page = await sync.client.session.messages(S, { limit: 20 })
-    expect(page.messages.map((item) => item.info.id)).toContain("msg_q")
+    expect(page.messages.map((item) => item.info.id)).not.toContain("msg_q")
     sync.dispose()
   })
 
-  test("a cancelled queued input leaves the timeline; a delivery change refreshes the page", async () => {
-    const { engine, sync, state, event } = await connected()
+  test("a cancelled or re-queued input never enters the timeline; a delivery change refreshes the page", async () => {
+    const { engine, sync, state, seen, event } = await connected()
     engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
     event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" } } })
-    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_z"), "queued bubble")
+    await waitFor(() => seen.some(({ event }) => event.type === "session.inbox.enqueued"), "enqueue")
 
     const reads = () => engine.calls.filter((call) => call.path === `/api/session/${S}/message`).length
     const before = reads()
@@ -420,10 +446,9 @@ describe("engine sync: live projection into the directory store", () => {
     await waitFor(() => reads() > before, "snapshot after delivery change")
 
     event("session.inbox.cancelled", { inboxID: "msg_z" })
-    await waitFor(() => !state.message[S]?.some((message) => message.id === "msg_z"), "cancelled bubble removed")
-    // 撤回的那条改回输入框后重新排队:同一 id 再出现,不被「已发过」挡掉。
     event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later, edited" } } })
-    await waitFor(() => (state.part.msg_z?.[0] as { text?: string } | undefined)?.text === "later, edited", "re-queued bubble")
+    await waitFor(() => seen.filter(({ event }) => event.type === "session.inbox.enqueued").length === 2, "re-queued")
+    expect(state.message[S]?.some((message) => message.id === "msg_z") ?? false).toBe(false)
     sync.dispose()
   })
 

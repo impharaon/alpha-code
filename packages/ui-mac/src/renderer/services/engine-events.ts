@@ -15,7 +15,7 @@ import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories,
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
-import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toQueued, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
+import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
 
 export type EngineEmit = (directory: string, event: EngineEvent) => void
 
@@ -94,6 +94,8 @@ export function createProjector(
   const statuses = new Map<string, "idle" | "busy" | "retry">()
   /** `#1946`:会话 → 正在跑的工具调用;还有一个在跑,阶段就停在 running-tool。 */
   const tools = new Map<string, Set<string>>()
+  /** 回合已结束(含用户停止)的会话:原轮迟到的流 / 工具帧不把它重新标成生成中,下一轮开始才清(DESIGN-desktop-execution-feedback §4.3)。 */
+  const settled = new Set<string>()
 
   const withProgress = (source: readonly SessionMessageInfo[]) =>
     progress.size === 0
@@ -156,10 +158,10 @@ export function createProjector(
         fileChanges(directory, sessionID, anchor.from, diff)
       }
     }
-    const pending = toQueued(sessionID, page.context, [...(queued.get(sessionID)?.values() ?? [])])
+    // DESIGN-desktop-execution-feedback §4.3:时间线只投影已送达的消息;排着的输入由停靠区自己读收件箱呈现,不在两处各显示一次。
     const replaced = delivered.get(sessionID)
     delivered.delete(sessionID)
-    for (const { info, parts } of [...withTurnDiffs(listed, turnDiffs), ...pending]) {
+    for (const { info, parts } of withTurnDiffs(listed, turnDiffs)) {
       const replacing = !!replaced?.has(info.id)
       if (replacing) emit(directory, { type: "message.removed", properties: { sessionID, messageID: info.id } })
       if (remember(`message:${info.id}`, info) || replacing) emit(directory, { type: "message.updated", properties: { info } })
@@ -249,13 +251,17 @@ export function createProjector(
       phases.delete(sessionID)
       tools.delete(sessionID)
       statuses.set(sessionID, type === "session.retry.scheduled" ? "retry" : "idle")
+      if (type !== "session.retry.scheduled") settled.add(sessionID)
       return
     }
+    if (type === "session.execution.started") settled.delete(sessionID)
     // 只有用户的发送准入空闲会话:合成条目(不续跑的切计划、空闲时子任务完成)不一定开回合;忙碌会话的排队条目由停靠区呈现。
     if (type === "session.inbox.enqueued") {
       if (data.item?.type !== "user" || phases.has(sessionID) || !(await confirmedIdle(sessionID))) return
+      settled.delete(sessionID)
       return enter(directory, sessionID, { kind: "admitted", since })
     }
+    if (settled.has(sessionID)) return
     const previous = phases.get(sessionID)
     const next = nextPhase(sessionID, type, data, previous, since)
     if (!next || (next.kind === previous?.kind && next.kind !== "running-tool")) return
@@ -349,11 +355,9 @@ export function createProjector(
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
       delivered.set(sessionID, (delivered.get(sessionID) ?? new Set()).add(data.inboxID))
     }
-    // 排着的输入被撤回(删掉、改回输入框):它投影出的那条用户消息一起撤掉,不留在时间线上。
+    // 排着的输入被撤回(删掉、改回输入框):停靠区随撤回事件移行;时间线本来就没有它。
     if (type === "session.inbox.cancelled" && queued.get(sessionID)?.delete(data.inboxID)) {
       if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
-      emitted.delete(`message:${data.inboxID}`)
-      emit(directory, { type: "message.removed", properties: { sessionID, messageID: data.inboxID } })
       // `#1946`:准入后、开跑前撤回了最后一条排着的发送 ⇒ 不会有回合,回到空闲(不是回合结束,不发 session.idle)。
       if (phases.get(sessionID)?.kind === "admitted" && !queued.has(sessionID)) {
         phases.delete(sessionID)

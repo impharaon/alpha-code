@@ -9,7 +9,7 @@ import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
-import { baseID, CONTINUE_METADATA_KEY, queuedUserMessage, syntheticText, todosOf, toMessages, toPrompt, toQueued, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
+import { baseID, CONTINUE_METADATA_KEY, syntheticText, todosOf, toMessages, toPrompt, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
 
 // ── 服务器连接身份 ─────────────────────────────────────────────────────────────────────────────
 export const ServerConnection = {
@@ -388,16 +388,15 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       await api.session.revert.clear({ sessionID })
       return toSession(await api.session.get({ sessionID }))
     },
-    /** 最近 `limit` 条(或全部)+ 收件箱里排着的 + 最近一个回合的改动;`before` 翻更早的页。取不到收件箱 / 改动不让会话打不开。 */
+    /** 最近 `limit` 条(或全部)+ 最近一个回合的改动;`before` 翻更早的页。取不到改动不让会话打不开。排着的输入不在这里:
+     *  停靠区自己读收件箱,时间线只投影已送达的消息(DESIGN-desktop-execution-feedback §4.3)。 */
     async messages(sessionID: string, input: { limit?: number; before?: string } = {}) {
       const page = await recentMessages(api, sessionID, { limit: input.limit, cursor: input.before })
       const listed = toMessages(sessionID, page.context).filter((item) => page.ids.has(baseID(item.info.id)))
       if (input.before) return { messages: listed, next: page.next }
-      const inbox = await api.session.inbox.list({ sessionID }).catch((error) => (console.error("[engine] inbox read failed", sessionID, error), []))
-      const queued = toQueued(sessionID, page.context, inbox.flatMap((item) => queuedUserMessage(item) ?? []))
       const anchor = turnAnchor(listed, page.context)
       const diff = anchor ? await api.session.diff({ sessionID, from: anchor.from }).catch((error) => void console.error("[engine] turn diff failed", sessionID, error)) : undefined
-      const messages = [...(anchor && diff ? withTurnDiffs(listed, new Map([[anchor.attach, diff]])) : listed), ...queued]
+      const messages = anchor && diff ? withTurnDiffs(listed, new Map([[anchor.attach, diff]])) : listed
       return { messages, next: page.next, diff: diff ?? undefined }
     },
     /** 清单 = 最近一次 todowrite 的输入;从最近一页往前找到即停(`#1692`)。 */

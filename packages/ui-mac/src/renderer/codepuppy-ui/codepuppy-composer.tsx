@@ -2101,13 +2101,22 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     })
   })
 
+  // DESIGN-desktop-execution-feedback §4.3:停止请求归原会话。按下即「正在停止」;停止回执之后等原会话不再生成才收起,
+  // 停止确定失败时撤掉「正在停止」、停止按钮回来,用户仍可再停。
+  const [stopping, setStopping] = createSignal<string | undefined>()
+  createEffect(() => {
+    const sid = stopping()
+    if (sid && (props.sessionID?.() !== sid || !running())) setStopping(undefined)
+  })
   const abort = async () => {
     const c = props.projects.sdk()
     const sid = props.sessionID?.()
-    if (!c || !sid) return
+    if (!c || !sid || stopping() === sid) return
+    setStopping(sid)
     try {
       await abortUserTurn(props.sessionDock?.messages?.(), () => c.session.abort(sid))
     } catch {
+      if (stopping() === sid) setStopping(undefined)
       pushToast({ kind: "error", title: t("codepuppy.composer.abortFailed") })
     }
   }
@@ -2691,16 +2700,25 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
             </Tooltip>
           }
         >
-          <Tooltip label={t("codepuppy.composer.stopGenerating")}>
-            <button
-              class="a-comp-send a-comp-stop"
-              data-ready
-              onClick={() => void abort()}
-              aria-label={t("codepuppy.composer.stopGenerating")}
-            >
-              <StopSquare />
-            </button>
-          </Tooltip>
+          <Show
+            when={stopping() !== props.sessionID?.()}
+            fallback={
+              <button class="a-comp-send" data-stopping="" disabled aria-busy="true" aria-label={t("codepuppy.composer.stopping")}>
+                <Icon name="loader" size={14} class="spin" />
+              </button>
+            }
+          >
+            <Tooltip label={t("codepuppy.composer.stopGenerating")}>
+              <button
+                class="a-comp-send a-comp-stop"
+                data-ready
+                onClick={() => void abort()}
+                aria-label={t("codepuppy.composer.stopGenerating")}
+              >
+                <StopSquare />
+              </button>
+            </Tooltip>
+          </Show>
         </Show>
       </div>
     </div>

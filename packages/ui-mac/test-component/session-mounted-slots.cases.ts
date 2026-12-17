@@ -234,6 +234,9 @@ type Scene = {
   cancelGate?: Promise<void>
   /** U07:撤回排队输入时引擎回这个失败状态(不撤回)。 */
   cancelStatus?: number
+  /** 停止这一轮的请求挂在这里,直到测试放行;放行时按 `interruptStatus` 答(缺席 = 成功)。 */
+  interruptGate?: Promise<void>
+  interruptStatus?: number
   /** 引擎答得出模型:目录就绪、平台模型清单、会话在用的模型;输入框经原生客户端读到,模型芯片显示模型名。 */
   models?: boolean
   /** 用户自己加的服务商(会话里那一轮用的就是它的模型);缺席 = 还没加。 */
@@ -285,6 +288,10 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
   return [
     ...(scene.models ? modelRoutes : []),
     ["GET", /^\/api\/session\/active$/, () => json({ data: scene.active })],
+    ["POST", /^\/api\/session\/([^/]+)\/interrupt$/, async () => {
+      await scene.interruptGate
+      return scene.interruptStatus ? json({ message: "busy" }, scene.interruptStatus) : json({})
+    }],
     ["GET", /^\/api\/project$/, () => json(scene.projects ?? [])],
     ["GET", /^\/api\/session$/, () => json({ data: [...(scene.roots ?? [SESSION]).map((id) => session(id)), session(CHILD, SESSION)], cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
@@ -692,6 +699,41 @@ describe("停止回答的快捷键", () => {
     await waitFor(() => expect(workspace(busy.host)?.querySelector(".a-comp-stop")).toBeTruthy())
     press()
     await waitFor(() => expect(interrupts(busy.engine)).toHaveLength(1))
+  })
+})
+
+// SPEC-desktop-execution-feedback AC-06(DESIGN §4.3,样张 #conversation):按下停止即见「正在停止」;停止没成功时停止按钮回来,
+// 仍可再停;停止成功后等原轮结束才回到发送。变异验证:撤掉输入框的 stopping 状态 ⇒ 按下之后仍是停止按钮,本组第一条断言转红。
+describe("AC-06 停止生成的即时反馈与失败恢复", () => {
+  const SLOW = 15_000
+  const stopButton = (host: HTMLElement) => workspace(host)?.querySelector<HTMLButtonElement>(".a-comp-stop")
+  const stoppingButton = (host: HTMLElement) => workspace(host)?.querySelector<HTMLButtonElement>("[data-stopping]")
+  test("按下即「正在停止」;停止失败恢复停止按钮;再停成功,原轮结束后回到发送", async () => {
+    let release!: () => void
+    const scene = { ...defaultScene(), models: true, interruptGate: new Promise<void>((next) => (release = next)), interruptStatus: 503 }
+    const { host, engine } = await mountShell(scene)
+    const frame = (type: string) => engine.push({ type, location: { directory: DIRECTORY }, data: { sessionID: SESSION } })
+    await waitFor(() => expect(workspace(host)?.querySelector("textarea")).toBeTruthy(), SLOW)
+    frame("session.execution.started")
+    await waitFor(() => expect(stopButton(host)).toBeTruthy(), SLOW)
+    click(stopButton(host)!)
+    await tick()
+    expect(stoppingButton(host)?.getAttribute("aria-label")).toBe("正在停止")
+    expect(stoppingButton(host)?.disabled).toBe(true)
+    expect(stopButton(host)).toBeFalsy()
+
+    release()
+    await waitFor(() => expect(stopButton(host)).toBeTruthy(), SLOW)
+    expect(stoppingButton(host)).toBeFalsy()
+
+    scene.interruptGate = undefined
+    scene.interruptStatus = undefined
+    click(stopButton(host)!)
+    await waitFor(() => expect(engine.calls.filter((call) => call.path === `/api/session/${SESSION}/interrupt`)).toHaveLength(2))
+    await tick()
+    expect(stoppingButton(host)).toBeTruthy()
+    frame("session.execution.interrupted")
+    await waitFor(() => expect(workspace(host)?.querySelector(".a-comp-send:not(.a-comp-stop):not([data-stopping])")).toBeTruthy(), SLOW)
   })
 })
 

@@ -54,6 +54,11 @@ export function fakeEngine(extra: EngineRoute[] = []) {
     ["GET", /^\/api\/session$/, () => json({ data: state.sessions, cursor: {} })],
     ["GET", /^\/api\/session\/active$/, () => json({ data: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: [...(state.messages[m[1]!] ?? [])].reverse(), cursor: {} })],
+    // 2.x 按 id 读一条消息(`session.message.get`);没有这条回 MessageNotFoundError。
+    ["GET", /^\/api\/session\/([^/]+)\/message\/([^/]+)$/, (_, m) => {
+      const found = (state.messages[m[1]!] as Array<{ id?: string }> | undefined)?.find((message) => message.id === m[2])
+      return found ? json({ data: found }) : json({ _tag: "MessageNotFoundError", messageID: m[2], message: "not found" }, 404)
+    }],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => json({ data: [] })],
     ["GET", /^\/api\/permission\/request$/, () => json({ data: state.permissions })],
     ["GET", /^\/api\/form$/, () => json({ data: state.forms })],

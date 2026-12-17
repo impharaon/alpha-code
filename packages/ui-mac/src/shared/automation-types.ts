@@ -91,6 +91,26 @@ export interface AutomationRunRecord {
   blocked?: AutomationRunBlock
 }
 
+/**
+ * 交给界面(清单、运行事件、补核回执)的运行记录(DESIGN-desktop-execution-feedback §4.1 暂存会话的边界):待确认、或原暂存
+ * 输入还没撤清(带 stage)的那一次,内部会话 ID、原输入 ID 与可进入的会话目标只留在主进程 —— 此时打开原会话再发一句,
+ * 会唤起那条还排着的原输入。已结算且已撤清的照常交出。
+ */
+export function rendererRunRecord(record: AutomationRunRecord): AutomationRunRecord {
+  if (record.status !== "unconfirmed" && !record.stage) return record
+  const { association: _association, target: _target, ...visible } = record
+  return visible
+}
+
+/** 任务交给界面前,历史与最近一次都按 {@link rendererRunRecord} 投影。 */
+export function rendererTask<T extends { lastRun?: AutomationRunRecord; history?: AutomationRunRecord[] }>(task: T): T {
+  return {
+    ...task,
+    ...(task.lastRun ? { lastRun: rendererRunRecord(task.lastRun) } : {}),
+    ...(task.history ? { history: task.history.map(rendererRunRecord) } : {}),
+  }
+}
+
 export interface AutomationTask {
   id: string
   name: string

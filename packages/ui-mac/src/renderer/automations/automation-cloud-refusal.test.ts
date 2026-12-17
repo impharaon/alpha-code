@@ -26,6 +26,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type * as Runtime from "./automation-refusal-test-runtime"
+import { rendererRunRecord } from "../../shared/automation-types"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 
@@ -1075,6 +1076,20 @@ describe("#1951 运行记录按 target 给入口", () => {
     expect(buttonsIn(cloud!)).toContain(zh["codepuppy.auto.openRun"])
     expect(buttonsIn(legacy!)).not.toContain("打开会话")
     expect(buttonsIn(legacy!)).not.toContain("查看结果")
+  })
+
+  // R1 审计 #1:回执丢失后原输入迟到受理,原会话里还排着那条输入 —— 清单里那一次是主进程投影过的(rendererRunRecord),
+  // 行上不能有进入原会话的入口;撤清、结算之后的那一次照常可打开。
+  test("迟到受理后打开原行:待确认与未撤清的那一次不给「打开会话」;已结算且已撤清的那一次照常给", async () => {
+    const target = (sessionID: string) => ({ kind: "local-session" as const, engine: "interactive" as const, sessionID })
+    const association = (n: number) => ({ directory: "/Users/tester/proj-a", sessionId: `ses_late_${n}`, promptId: `msg_late_${n}`, activation: "requested" as const })
+    const unconfirmed = { at: "2026-12-03T09:00:00.000Z", runId: "auto-late-3", status: "unconfirmed" as const, stage: "stage" as const, association: association(3), target: target("ses_late_3") }
+    const stoppedNotCleaned = { at: "2026-12-02T09:00:00.000Z", runId: "auto-late-2", status: "stopped" as const, stage: "stage" as const, association: association(2), target: target("ses_late_2") }
+    const cleaned = { at: "2026-12-01T09:00:00.000Z", runId: "auto-late-1", status: "failed" as const, association: association(1), target: target("ses_late_1") }
+    const [pending, stopped, settled] = await openHistory([unconfirmed, stoppedNotCleaned, cleaned].map(rendererRunRecord))
+    expect(buttonsIn(pending!)).not.toContain("打开会话")
+    expect(buttonsIn(stopped!)).not.toContain("打开会话")
+    expect(buttonsIn(settled!)).toContain("打开会话")
   })
 
   test("「查看结果」⇒ 侧栏:状态一行 + 交付清单;点「打开」交给窗口登记的产物打开方式(目录 = 任务项目,runId = 作业 id)", async () => {

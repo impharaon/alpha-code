@@ -42,7 +42,7 @@ import type {
   LocalAutomationRunProgress,
   LocalRunAssociation,
 } from "../shared/automation-types"
-import { automationRunBlockCopy } from "../shared/automation-types"
+import { automationRunBlockCopy, rendererRunRecord } from "../shared/automation-types"
 import { nextFire, rescheduleAfterGap } from "../shared/automation-schedule"
 import { getAutomation, listAutomations, readAutomationState, recordAutomationRun } from "./codepuppy-automations"
 import { writeRunFiles } from "./codepuppy-workdir"
@@ -266,7 +266,7 @@ function settleRecord(task: AutomationTask, record: AutomationRunRecord): Automa
     notification.on("click", () => { const win = BrowserWindow.getAllWindows()[0]; win?.show(); win?.focus() })
     notification.show()
   }
-  if (merged) broadcast({ type: "run-finished", taskId: task.id, record: stored })
+  if (merged) broadcast({ type: "run-finished", taskId: task.id, record: rendererRunRecord(stored) })
   return stored
 }
 
@@ -525,7 +525,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
       if (placed === "absent" || placed === "unreachable")
         return { at, runId, status: "unconfirmed", stage: "stage", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
       unreceipted.delete(runId)
-      if (placed === "delivered") return await waitAndSettle(engine, ref)
+      if (placed !== "queued") return await superviseActivated(engine, ref)
     }
 
     // ── 唤起:启动意图与 PATCH 在同一个同步段里发出,停止若已先登记就不再发。
@@ -533,23 +533,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     association = { ...association, activation: "requested" }
     setStage("activate")
     persistPending()
-    let activation: "activated" | "not-pending" | "unknown"
-    try { activation = await runStep(runId, "session.inbox.update", () => activateStagedInput(engine, ref!, controller.signal), String) }
-    catch { activation = "unknown" }
-    if (endRequest) return await endAfterActivation(engine, ref)
-    if (activation !== "activated") {
-      const placed = await locateStaged(engine, ref, controller.signal)
-      if (endRequest) return await endAfterActivation(engine, ref)
-      if (placed === "unreachable") return await holdUntilReachable(engine, ref)
-      if (placed === "absent")
-        return { at, runId, status: "failed", durationMs: duration(), association, ...sessionTarget(ref.sessionID), summary: "原输入已不在引擎里,这次运行没有开始" }
-      if (placed === "queued") {
-        // PATCH 没生效(断连在送达之前):同一项再切一次档,仍只此一条输入。
-        try { await runStep(runId, "session.inbox.update", () => activateStagedInput(engine, ref!, controller.signal), String) } catch {}
-        if (endRequest) return await endAfterActivation(engine, ref)
-      }
-    }
-    return await waitAndSettle(engine, ref)
+    await activate(engine, ref)
+    return await superviseActivated(engine, ref)
   } catch (error) {
     if (endRequest) return ref ? await endAfterActivation(engine, ref) : endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
     return await failedRecord(engine, error)
@@ -621,20 +606,38 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     return endedRecord(task, { at, runId, association, durationMs: duration(), stage }, "engine-exit", interrupted)
   }
 
-  /** 唤起之后通道断开:运行位继续占着(引擎上可能还在跑),等恢复、停止或时限。 */
-  async function holdUntilReachable(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
-    while (!endRequest) {
-      await pause(1_000, controller.signal)
-      if (endRequest) break
-      const placed = await locateStaged(engine, ref, controller.signal)
-      if (placed === "absent") return { at, runId, status: "failed", durationMs: duration(), association, ...sessionTarget(ref.sessionID), summary: "原输入已不在引擎里,这次运行没有开始" }
-      if (placed !== "unreachable") return await waitAndSettle(engine, ref)
-    }
-    return await endAfterActivation(engine, ref)
+  /** 把同一项切成 steer。回执不作数(PATCH 可能没生效、也可能迟到生效),下一步只看确切读到的原项状态。 */
+  async function activate(engine: EngineClient, ref: StagedInputRef): Promise<void> {
+    await runStep(runId, "session.inbox.update", () => activateStagedInput(engine, ref, controller.signal), String).catch(() => undefined)
   }
 
-  /** 等回合跑完并精确读结局;等待断开就重试(运行位不放),读结果读不到就记待确认并让出运行位。 */
-  async function waitAndSettle(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
+  /**
+   * 唤起之后:运行位一直占着,直到确切读到原项 ① 已送达且原输入之后有空闲结算,或 ② 已不在且没送达(迟到的 PATCH 无项可启动)。
+   * 原项还排在 queue = PATCH 没生效(回执可能丢在路上、之后迟到):再切一次档,不凭回执、不凭 wait 返回空闲让出;
+   * 已是 steer 就等引擎取走;读不到就等通道恢复。停止 / 时限 / 换代各按原因收尾,时限也是这一步的上限。
+   */
+  async function superviseActivated(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
+    while (true) {
+      if (endRequest) return await endAfterActivation(engine, ref)
+      const placed = await locateStaged(engine, ref, controller.signal)
+      if (endRequest) return await endAfterActivation(engine, ref)
+      if (placed === "absent")
+        return { at, runId, status: "failed", durationMs: duration(), association, ...sessionTarget(ref.sessionID), summary: "原输入已不在引擎里,这次运行没有开始" }
+      if (placed === "delivered") {
+        const settled = await waitAndSettle(engine, ref)
+        if (settled) return settled
+        continue
+      }
+      if (placed === "queued") await activate(engine, ref)
+      await pause(placed === "unreachable" ? 1_000 : 300, controller.signal)
+    }
+  }
+
+  /**
+   * 原输入已送达:等回合跑完并按原输入精确读结局。等待断开就重试(运行位不放);原输入之后还没有空闲结算 ⇒ undefined(继续监管);
+   * 结局读不到就记待确认并让出运行位(回合已经跑完,不会再开始)。
+   */
+  async function waitAndSettle(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord | undefined> {
     while (true) {
       try {
         await runStep(runId, "session.wait", () => waitAutomationTurn(engine, ref.sessionID, controller.signal, (id, signal) => waitCloudRuns(engine, id, signal), (next) => setStage(next)))
@@ -645,14 +648,18 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
         if (endRequest) return await endAfterActivation(engine, ref)
       }
     }
-    await elicitation?.stop()
     setStage("result")
     let result: AutomationTurnResult | undefined
     for (let attempt = 0; attempt < RESULT_READ_ATTEMPTS && !result; attempt++) {
       try { result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, controller.signal), resultOutcome) }
       catch { if (endRequest) return await endAfterActivation(engine, ref); await pause(500, controller.signal) }
     }
-    if (!result || !result.settled) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
+    if (!result) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
+    if (!result.settled) {
+      await pause(300, controller.signal)
+      return undefined
+    }
+    await elicitation?.stop()
     if (result.outcome === "succeeded") return okRecord(task, { at, runId, association, durationMs: duration() }, result.reply)
     if (endRequest) return endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
     return await failedRecord(engine, undefined, result)
@@ -708,13 +715,39 @@ export async function recheckAutomationRun(taskId: string, runId: string): Promi
   return { ok: true, record: await recheckRecord(task, record, RECHECK_READY_MS) }
 }
 
-/** 启动、唤醒与每次运行结束后:把所有待确认 / 还要撤回原输入的记录各补核一次。 */
+/**
+ * 启动、唤醒与每次运行结束后:把所有待确认 / 还要撤回原输入的记录各补核一次。补核之后仍没结清的(引擎暂时读不到、迟到的原输入
+ * 还可能在这一代里到达、原回合还在跑),按退避再补一次,直到结清 —— 通道一恢复就按原 ID 读回,迟到受理的原输入随即撤回。
+ */
 export async function recheckUnsettledRuns(): Promise<void> {
+  let unsettled = false
   for (const task of listAutomations()) {
     for (const record of task.history ?? []) {
-      if (record.runId && (record.status === "unconfirmed" || record.stage)) await recheckRecord(task, record, undefined).catch(() => record)
+      if (!record.runId || (record.status !== "unconfirmed" && !record.stage) || active?.runId === record.runId) continue
+      const after = await recheckRecord(task, record, undefined).catch(() => record)
+      if (after.status === "unconfirmed" || after.stage) unsettled = true
     }
   }
+  if (recheckRetry) clearTimeout(recheckRetry)
+  recheckRetry = undefined
+  if (!unsettled) {
+    recheckAttempt = 0
+    return
+  }
+  recheckRetry = setTimeout(() => {
+    recheckRetry = undefined
+    void recheckUnsettledRuns()
+  }, recheckRetryMs[Math.min(recheckAttempt++, recheckRetryMs.length - 1)])
+  recheckRetry.unref?.()
+}
+
+let recheckRetry: ReturnType<typeof setTimeout> | undefined
+let recheckAttempt = 0
+let recheckRetryMs = [1_000, 2_000, 5_000, 15_000, 60_000]
+
+/** 测试用:换补核退避序列(用例里不让后台补核与别的用例抢同一个假引擎)。 */
+export function setRecheckRetryForTests(delays: number[]): void {
+  recheckRetryMs = delays
 }
 
 /** `readyWithinMs`:「重新查看」不无限等引擎就绪(没就绪就原样返回);后台补核等到就绪为止。 */

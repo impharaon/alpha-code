@@ -136,6 +136,23 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(messages.filter((message) => message.type === "user").map((message) => (message as { metadata?: unknown }).metadata)).toEqual([{ codepuppyAutomationRunId: "auto-cp-run" }])
   }, 60_000)
 
+  // R1 审计 #2:切档回执丢在生效之前时,原项仍是 queue —— 这时 wait 立刻回来、会话里没有任何结算,看着像「跑完了」;
+  // 但迟到的 PATCH 一落到引擎就照常唤起它。所以 wait 返回空闲与 PATCH 回执都不能当作放槽依据,只能看确切读到的原项。
+  test("切档没生效时 wait 立刻返回、没有结算,原项仍排在 queue;迟到的 PATCH 落地后照常唤起执行", async () => {
+    model.status = 200
+    const calls = model.calls
+    const ref = await staged()
+    await client.experimental.session.wait({ sessionID: ref.sessionID })
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "pending", delivery: "queue" })
+    expect(await readAutomationTurnResult(client, ref, undefined)).toEqual({ settled: false })
+    expect(model.calls).toBe(calls)
+    expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+    await client.experimental.session.wait({ sessionID: ref.sessionID })
+    expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
+    expect(model.calls).toBeGreaterThan(calls)
+    expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded" })
+  }, 60_000)
+
   test("唤起之前撤回:原输入不在了,迟到的 PATCH 回冲突、无可启动项,模型一次都没被调用", async () => {
     const calls = model.calls
     const ref = await staged()

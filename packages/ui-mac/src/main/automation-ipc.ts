@@ -4,7 +4,7 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron"
 import { getLogger } from "./logging"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
-import { applyAutomationEdit, type AutomationEdit, type AutomationGlobalState, type AutomationTask } from "../shared/automation-types"
+import { applyAutomationEdit, rendererRunRecord, rendererTask, type AutomationEdit, type AutomationGlobalState, type AutomationTask } from "../shared/automation-types"
 import {
   deleteAutomation,
   getAutomation,
@@ -96,7 +96,7 @@ async function saveTask(task: AutomationTask) {
 export function registerAutomationIpcHandlers() {
   ipcMain.handle("automations-list", () => ({
     tasks: listAutomations().map((t) => ({
-      ...t,
+      ...rendererTask(t),
       nextFireAt: getPlannedFireAt(t.id),
       running: isAutomationRunning(t.id),
       runningSince: automationRunningSince(t.id),
@@ -200,7 +200,10 @@ export function registerAutomationIpcHandlers() {
   ipcMain.handle("automations-stop", (_e: IpcMainInvokeEvent, id: string, runId: string) => stopAutomationRun(String(id), String(runId)))
 
   // 「重新查看」:按原 runId 只读补核这次运行(不发新的提交);「重新运行」仍走 automations-run-now。
-  ipcMain.handle("automations-recheck", (_e: IpcMainInvokeEvent, id: string, runId: string) => recheckAutomationRun(String(id), String(runId)))
+  ipcMain.handle("automations-recheck", async (_e: IpcMainInvokeEvent, id: string, runId: string) => {
+    const result = await recheckAutomationRun(String(id), String(runId))
+    return result.ok ? { ok: true as const, record: rendererRunRecord(result.record) } : result
+  })
 
   // A2(REQ-024):LLM 辅助解析(规则解析失败时的兜底;临时会话一次抽取后删除)。
   ipcMain.handle("automations-nl-llm", (_e: IpcMainInvokeEvent, text: string, projectDir: string) =>

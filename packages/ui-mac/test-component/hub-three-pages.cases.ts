@@ -3331,6 +3331,22 @@ test("C2 AC-12 the detail's 测试连接 shows checking before the state is read
   // The header word says the same: one 检查中 in the row, one in the header, no 部分就绪 0 / N.
   expect(leavesSaying("检查中", q("[data-package-detail]")!).length).toBeGreaterThanOrEqual(2)
   expect(q("[data-package-detail]")?.textContent).not.toContain("部分就绪")
+  // main's real shape when this round could not read the engine and the connector has no known state yet: the projection exists
+  // (observation unavailable, loaded unknown). Still 检查中 in the row and the header, never 正在连接 or 部分就绪 0 / 1.
+  const unread = { auth: { kind: "not_required" }, connection: { kind: "connecting" }, loaded: "unknown" }
+  projections = [{ ...statusOf(entry.id, "unknown", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "unread round" }] }), readiness: unread, observation: "unavailable", displayName: "GitHub" }]
+  refreshHub()
+  await waitFor(() => expect(row()?.textContent).toContain("unread round"))
+  expect(q('[data-package-detail] .ui-status.pill')?.getAttribute("data-status")).toBe("running")
+  expect(row()?.textContent).toContain("检查中")
+  expect(row()?.textContent).not.toContain("正在连接")
+  expect(q('[data-package-detail] .ui-status.pill')?.textContent).toBe("检查中")
+  expect(q("[data-package-detail]")?.textContent).not.toContain("部分就绪")
+  // The engine itself reporting the connector as starting is an observation: that one says 正在连接.
+  projections = [{ ...statusOf(entry.id, "connecting", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "engine says starting" }] }), readiness: unread, displayName: "GitHub" }]
+  refreshHub()
+  await waitFor(() => expect(row()?.textContent).toContain("正在连接"))
+  expect(q('[data-package-detail] .ui-status.pill')?.textContent).toBe("部分就绪 0 / 1 个连接器可用")
   projections = [connected()]
   refreshHub()
   await waitFor(() => expect(row()?.textContent).toContain("已连接"))
@@ -3378,10 +3394,37 @@ test("AC-12 an installed-package list still being read shows reading, never zero
   expect(q('[data-group-id="installed"]')?.textContent).toContain("读取中")
   expect(document.body.textContent).not.toContain(zh["codepuppy.ext.empty"])
   expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
+  // The sidebar list itself: reading, never 还没有安装扩展包 before the first read.
+  expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…")
+  expect(q("#sidebar-host [data-installed-loading]")?.getAttribute("aria-busy")).toBe("true")
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
   release()
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
   expect(q("[data-packages-loading]")).toBeNull()
   await waitFor(() => expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("1"))
+  expect(q("#sidebar-host [data-installed-loading]")).toBeNull()
+  expect(q('#sidebar-host section[aria-label="已安装扩展包"] .cs-item')).toBeInstanceOf(HTMLElement)
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
+})
+
+// AC-12:什么都没装 —— 第一次读完之前左栏说「读取中…」,读完才说「还没有安装扩展包」并给出 0;读不到是第三种样子。
+test("AC-12 an empty installed list says reading until the first read, then empty with 0", async () => {
+  reset()
+  let release!: () => void
+  installedPackagesPending = new Promise((resolve) => (release = resolve))
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  await waitFor(() => expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…"))
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
+  expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")
+  expect(q("#sidebar-host")?.textContent).not.toContain("读不到已安装列表")
+  release()
+  await waitFor(() => expect(q("#sidebar-host")?.textContent).toContain("还没有安装扩展包"))
+  expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("0")
+  expect(q("#sidebar-host [data-installed-loading]")).toBeNull()
 })
 
 // C2 / AC-12:同名助手(自己建的 build 与应用自带的 build)在搜索结果里各带来源,菜单按钮的名字也分得开;助手菜单按 Esc 只收起菜单、

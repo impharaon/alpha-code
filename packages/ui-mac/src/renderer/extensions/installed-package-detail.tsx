@@ -22,7 +22,7 @@ import { PackageCapabilitiesSection, CloudEntryForm } from "./package-capabiliti
 import { ConnectorCallLog } from "./connector-call-log"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import { connectorAttemptCopy, HubIc, PackageLogo } from "./ext-presentation"
-import { installedPackagePresentation } from "./ext-package-presentation"
+import { connectorAuthWord, connectorChecking, connectorReady, connectorStateWord, installedPackagePresentation, packageHeaderState } from "./ext-package-presentation"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { projectionFor } from "./extension-status-client"
 import type { ExtensionsApi } from "./use-extensions"
@@ -152,44 +152,12 @@ export function InstalledPackageDetail(props: {
     )
     if (remaining.length !== tested().size) setTested(new Set(remaining))
   })
-  const ready = (connector: ExtensionComponentStatus) =>
-    connector.enabled &&
-    connector.connection.kind === "connected" &&
-    (connector.auth.kind === "not_required" || connector.auth.kind === "authenticated")
-  const enabled = () => connectors().filter((item) => item.enabled)
-  const readyCount = () => enabled().filter(ready).length
-  const headerText = () =>
-    props.pack.desiredState === "disabled"
-      ? "已停用"
-      : connectors().length && enabled().length === 0
-        ? "全部停用"
-        : connectors().length && !status()
-          ? "检查中"
-          : connectors().length
-          ? readyCount() === enabled().length
-            ? "已就绪"
-            : `部分就绪 ${readyCount()} / ${enabled().length} 个连接器可用`
-          : "已就绪"
-  const authWord = (connector: ExtensionComponentStatus) =>
-    ({ none: "免授权", secret: "API 令牌", oauth: "网页登录", "local-app": "本机应用" })[connector.authKind ?? "none"]
-  /** AC-12:这个包的连接状态还没读到 —— 不说「未连接」,说正在检查。 */
-  const checking = (connector: ExtensionComponentStatus) => connector.enabled && !status()
-  const stateWord = (connector: ExtensionComponentStatus) =>
-    !connector.enabled
-      ? "已停用"
-      : checking(connector)
-        ? "检查中"
-        : connector.auth.kind === "needs_api_key"
-        ? "待填密钥"
-        : ["needs_auth", "auth_expired", "client_config_error"].includes(connector.auth.kind)
-          ? "待登录"
-          : ready(connector)
-            ? "已连接"
-            : connector.waitingAppName
-              ? `等待打开 ${connector.waitingAppName}`
-              : connector.connection.kind === "connecting"
-                ? "正在连接"
-                : "未连接"
+  const ready = connectorReady
+  const header = () => packageHeaderState({ packageDisabled: props.pack.desiredState === "disabled", connectors: connectors(), projection: status() })
+  const authWord = connectorAuthWord
+  /** AC-12:启用了但这个包还没有一次有效观测 —— 说「检查中」(规则在 connectorChecking)。 */
+  const checking = (connector: ExtensionComponentStatus) => connectorChecking(connector, status())
+  const stateWord = (connector: ExtensionComponentStatus) => connectorStateWord(connector, checking(connector))
   const openKey = (connector: ExtensionComponentStatus, chain = false) =>
     setDialog({ ...key(), kind: "key", connector, chain })
   const openLogin = (connector: ExtensionComponentStatus, chain = false) =>
@@ -682,19 +650,7 @@ export function InstalledPackageDetail(props: {
         }
         badge={
           <span data-detail-status={status()?.display.state}>
-            <StatusIndicator
-              status={
-                props.pack.desiredState === "disabled" || (connectors().length > 0 && enabled().length === 0)
-                  ? "idle"
-                  : connectors().length > 0 && !status()
-                    ? "running"
-                    : enabled().length === readyCount()
-                    ? "success"
-                    : "warning"
-              }
-              label={headerText()}
-              variant="pill"
-            />
+            <StatusIndicator status={header().tone} label={header().text} variant="pill" />
           </span>
         }
         meta={

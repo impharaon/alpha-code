@@ -239,7 +239,8 @@ last_reviewed: 2026-12-16
 - 检索合并与来源诊断实际落在 `ui/renderer/extensions/plugin-source-results.tsx`（`extension-hub.tsx` 只接线）；阶段文案键在 `ext-package-presentation.ts`，文案在 `i18n/zh.ts`、`en.ts`。
 - `PLUGIN_SOURCE_ORDER` 与 `allPluginSourcesSucceeded` 从依赖 Node 的 `ui/main/plugin-sources.ts` 移到 `ui/shared/plugin-install.ts`，main 原样导出，renderer 用同一判定（规则不变）。
 - 连接测试回执类型 `ConnectorAttemptV1` 与 `PackageActionResult.attempts` 落在 `ui/shared/extension-status-projection.ts`（preload 已引用该类型，通道不变）。
-- 已安装区另触及：`ext-presentation.tsx`（本次结果文案共用一处；行上「更多」菜单 Esc 只收起菜单并把焦点还给按钮）、`builtin-controls-panel.tsx`（搜索时系统内置条目也带来源标签，菜单按钮名带来源与名字）、`features/extensions/extensions-sidebar.tsx`（首次读到前左栏计数显示「…」不显示 0）、`extension-hub.css`（本次结果一行的样式）。
+- 已安装区另触及：`ext-presentation.tsx`（本次结果文案共用一处；行上「更多」菜单 Esc 只收起菜单并把焦点还给按钮）、`builtin-controls-panel.tsx`（搜索时系统内置条目也带来源标签，菜单按钮名带来源与名字）、`features/extensions/extensions-sidebar.tsx`（首次读到前左栏计数显示「…」不显示 0，列表显示「读取中…」，读完才可能是「还没有安装扩展包」；读不到另成一态）、`extension-hub.css`（本次结果一行的样式）。
+- 已装包详情的连接器状态词、头部状态与「检查中」判定（未读到投影，或本轮没读到引擎且该条无已知稳态）作为纯函数移到 `ext-package-presentation.ts`，`installed-package-detail.tsx` 只调用（审计 R1 后：模块体积回到 800 行内）。
 - `tc/hub-three-pages.cases.ts` 的「review B7」用例把来源检索替身改成 main 的真实形状（五个来源都结算成功、零候选）：旧替身零来源也判无匹配，正是 AC-11 要去掉的判定。
 
 ## X 跨段取证与真机（设计 §4.6、spec 报告覆盖 9.2/9.4）

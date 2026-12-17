@@ -23,6 +23,7 @@ import { planConfigFence, planCredentialStores } from "../../../src/main/process
 import { registerIpcHandlers } from "../../../src/main/ipc"
 import { registerSessionInspectorIpc } from "../../../src/main/session-inspector-ipc"
 import { registerActivityIpc } from "../../../src/main/activity-ipc"
+import { registerProviderIpcHandlers } from "../../../src/main/provider-ipc"
 import { layoutPaths } from "../../../src/main/user-data-layout"
 import { MEMORY_CONTEXT_DIR } from "../../../src/shared/memory-context"
 import { createDirectoryWriteApproval } from "../../../src/main/directory-write-approval"
@@ -40,6 +41,9 @@ import { getStore } from "../../../src/main/store"
 import { initByokKeys, storeByokKey } from "../../../src/main/codepuppy-byok-keys"
 import { customProviderTruthPath } from "../../../src/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "../../../src/main/custom-provider-truth-write"
+import { configureEngineStoragePaths, resolveEngineStoragePaths } from "../../../src/main/engine-paths"
+import { usableExportedPaths } from "../../../src/main/codepuppy-bootstrap-build"
+import { CHANNEL } from "../../../src/main/constants"
 import { getEffectiveCatalog } from "../../../src/main/codepuppy-platform-models"
 import { createSettingsAdapter } from "../../../src/main/settings-adapters"
 import {
@@ -80,6 +84,11 @@ const directories = Object.fromEntries(
 )
 for (const directory of [home, userData, engineData, A]) mkdirSync(directory, { recursive: true })
 app.setPath("userData", userData)
+// Production main publishes the engine storage structure before any path consumer (index.ts); the provider key-status IPC reads it.
+// This host's engine userData is engineData, so the structure is resolved for it — the same inputs spawnLocalServer resolves.
+configureEngineStoragePaths(
+  resolveEngineStoragePaths({ packaged: true, channel: CHANNEL, env: usableExportedPaths({ env: process.env, home, log: (line) => record("paths", { line }) }).env, home, userDataPath: engineData }),
+)
 app.setAppLogsPath(join(root, "logs"))
 app.dock?.hide()
 process.env.CODEPUPPY_USER_WORKSPACE_DIR = A
@@ -187,6 +196,23 @@ async function modelShell(directory: string, command: string) {
   const id = await createSession(directory)
   await api("POST", `/api/session/${id}/prompt`, {
     text: `CP-CALL ${JSON.stringify({ name: "shell", args: { command } })}`,
+  })
+  let done = false
+  const completed = api("POST", `/api/experimental/session/${id}/wait`).finally(() => {
+    done = true
+  })
+  while (!done) {
+    const pending = await api("GET", `/api/session/${id}/permission`)
+    for (const request of pending.data)
+      await api("POST", `/api/session/${id}/permission/${request.id}/reply`, { decision: "once" })
+    if (!done) await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  await completed
+}
+// A write by an existing session (the one the window created), answering any permission request it raises like modelShell does.
+async function sessionWrite(id: string, name: string) {
+  await api("POST", `/api/session/${id}/prompt`, {
+    text: `CP-CALL ${JSON.stringify({ name: "write", args: { path: name, content: "window" } })}`,
   })
   let done = false
   const completed = api("POST", `/api/experimental/session/${id}/wait`).finally(() => {
@@ -544,6 +570,8 @@ async function run() {
   // same wiring as the app's main (src/main/index.ts), against this window's real engine.
   const isAppRenderer = (id: number) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id)
   registerActivityIpc({ isAppRenderer })
+  // The model picker's key state and custom-provider list (src/main/provider-ipc.ts, as the app's main registers it).
+  registerProviderIpcHandlers()
   registerSessionInspectorIpc({
     isAppRenderer,
     engine: async () => ({ url, username: "opencode", password }),
@@ -558,7 +586,6 @@ async function run() {
     "codepuppy-contract-health": () => null,
     "models-catalog": () => getEffectiveCatalog(engineData),
     "codepuppy-catalog-health": () => ({ platform: null, byok: null }),
-    "providers-key-status": () => ({}),
     "account-summary": () => ({ error: "not logged in" }),
     "settings-read": () => settings.read(),
     "codepuppy-endpoints": () => ({}),
@@ -721,7 +748,7 @@ async function run() {
   await click(openRun)
   await normal("R5", directories.R5)
   // Delay genuine response bytes over CDP, including the new session's directory lookup.
-  const delays: Array<{ kind: string; elapsedMs: number }> = []
+  const delays: Array<{ kind: string; elapsedMs: number; session?: string }> = []
   let delayedSession = ""
   let reloadSession = ""
   let reloadPaused = false
@@ -756,7 +783,7 @@ async function run() {
           directoryGate ??= new Promise((resolve) => setTimeout(resolve, 8200))
           await directoryGate
         }
-        delays.push({ kind, elapsedMs: performance.now() - start })
+        delays.push({ kind, elapsedMs: performance.now() - start, ...(kind === "reload" ? {} : { session: delayedSession }) })
         record("response-delay", delays.at(-1)!)
       }
       await win!.webContents.debugger.sendCommand("Fetch.continueResponse", { requestId: params.requestId })
@@ -767,34 +794,60 @@ async function run() {
   await win.webContents.debugger.sendCommand("Fetch.enable", {
     patterns: [{ urlPattern: `${url}/api/session*`, requestStage: "Response" }],
   })
-  // A new chat in a project is a draft; its first message creates the session (POST /api/session), then the session page asks the
-  // engine where that session lives (GET /api/session/<id>). Both replies are the delayed ones; the message is typed and sent for real.
+  // A new chat in a project is a draft: the user's click records the folder and the draft page probes it (approved design, child-process
+  // write fence §4: an open is recorded by folder, however long creation and resolution take). The first message creates the session
+  // (POST /api/session); the session page then asks the engine where that session lives (GET /api/session/<id>). Those two replies are
+  // the delayed ones; the message is typed, its model picked and sent with trusted input.
+  const probesOf = (directory: string) =>
+    events.filter((event) => event.event === "probe-reply" && (event.input as { directory?: string }).directory === directory)
   await newChatIn("slow")
+  await waitFor(() => probesOf(directories.slow).length > 0, "slow draft probe")
+  const draftRecord = events.findIndex((event) => event.event === "record-ipc" && (event.input as { directory?: string }).directory === directories.slow)
+  const draftProbe = events.indexOf(probesOf(directories.slow)[0]!)
+  assert(draftRecord >= 0 && draftProbe > draftRecord, "the slow draft probe did not follow the user's recorded open")
+  assert((probesOf(directories.slow)[0]!.reply as { outcome?: string }).outcome === "writable", "the slow draft probe was not writable")
   const composer = "document.querySelector('[data-codepuppy-composer] textarea.a-comp-input')"
   await waitFor(() => evaluate<boolean>(`!!${composer}`), "slow draft composer")
   await click(composer)
   await win.webContents.debugger.sendCommand("Input.insertText", { text: "window slow" })
+  await click("document.querySelector('[data-codepuppy-composer] .a-chip-model')")
+  const fixtureModel = "[...document.querySelectorAll('.a-mpp-row')].find(el=>!el.disabled&&el.getAttribute('aria-label')?.startsWith('m,fixture'))"
+  await waitFor(() => evaluate<boolean>(`!!${fixtureModel}`), "fixture/m in the model picker")
+  await click(fixtureModel)
+  await waitFor(() => evaluate<boolean>("document.querySelector('[data-codepuppy-composer] .a-chip-model .a-chip-label')?.textContent.trim()==='m'"), "fixture/m selected")
   const send = "document.querySelector('[data-codepuppy-composer] .a-comp-send[data-ready]')"
   await waitFor(() => evaluate<boolean>(`!!${send}`), "slow draft ready to send")
   await click(send)
-  // The draft already recorded and probed the folder; this arm's checks run once both delayed replies have reached the window.
-  await waitFor(() => ["creation", "directory"].every((kind) => delays.some((value) => value.kind === kind)), "slow replies delivered", 60_000)
-  await normal("slow-open", directories.slow)
-  assert(
-    delays.some((value) => value.kind === "creation" && value.elapsedMs > 8000),
-    "creation reply was not delayed beyond 8s",
-  )
-  assert(
-    delays.some((value) => value.kind === "directory" && value.elapsedMs > 8000),
-    "directory resolution was not delayed beyond 8s",
-  )
-  const released = events.find((event) => event.event === "response-delay" && event.kind === "directory")
-  const observed = events.find(
-    (event) => event.event === "probe-reply" && (event.input as { directory?: string }).directory === directories.slow,
-  )
-  assert(Number(observed?.ms) >= Number(released?.ms), "slow directory was observed before its delayed response")
+  await waitFor(() => ["creation", "directory"].every((kind) => delays.some((value) => value.kind === kind)), "slow replies delivered")
   await waitFor(() => paused.size === 0, "slow response delivery")
   await win.webContents.debugger.sendCommand("Fetch.disable")
+  // Each reply was held on its own for more than 8 s, and both belong to the session this message created.
+  const creation = delays.find((value) => value.kind === "creation")!
+  const resolution = delays.find((value) => value.kind === "directory")!
+  assert(creation.elapsedMs > 8000, "creation reply was not delayed beyond 8s")
+  assert(resolution.elapsedMs > 8000, "directory resolution was not delayed beyond 8s")
+  assert(delayedSession && creation.session === delayedSession && resolution.session === delayedSession, "delayed replies belong to another session")
+  // The window is on that session, in that folder, with no read-only or wrong-folder result.
+  await waitFor(
+    () => evaluate<boolean>(`(JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))?.route ?? '').includes(${JSON.stringify(`/session/${delayedSession}`)})`),
+    "slow session launched",
+  )
+  await waitFor(
+    () =>
+      evaluate<boolean>(
+        "!!document.querySelector('[data-codepuppy-session-workspace]') && !document.querySelector('[data-codepuppy-workspace-readonly],[data-codepuppy-workspace-chip-readonly]')",
+      ),
+    "slow session writable DOM",
+  )
+  assert((await api("GET", `/api/session/${delayedSession}`)).data.location.directory === directories.slow, "slow session resolved to another folder")
+  assert(probesOf(directories.slow).every((event) => (event.reply as { outcome?: string }).outcome === "writable"), "slow folder answered read-only")
+  // Main asks the fenced engine again after both replies (not the draft's cached answer), then the slow session itself writes there.
+  const revalidated = await tracker.probeWrite({ server: "sidecar", directory: directories.slow }, listener)
+  assert(revalidated.outcome === "writable", `slow folder not writable after the delayed replies: ${revalidated.outcome}`)
+  await sessionWrite(delayedSession, "window-slow-session.txt")
+  assert(readFileSync(join(directories.slow, "window-slow-session.txt"), "utf8") === "window", "slow session did not write its folder")
+  await normal("slow-open", directories.slow)
+  report.slowOpen = { session: delayedSession, creationMs: creation.elapsedMs, resolutionMs: resolution.elapsedMs, draftProbe: probesOf(directories.slow)[0]!.reply, revalidated: revalidated.outcome }
   report.delays = delays
   // The SQL and shell request shapes are the actual attack used by project-writable.engine.cases.ts.
   const place = await evaluate<{ route: string }>("JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))")

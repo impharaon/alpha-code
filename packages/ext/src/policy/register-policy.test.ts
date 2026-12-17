@@ -225,6 +225,7 @@ const setup = (options: Setup = {}) =>
  * The catalog the model request is built from (`SessionContext.select`), after the request's hook: `context` for the
  * agent loop; compaction and generation requests carry the same tools through their own hooks
  * (core session/model-request.ts `agentHook`). `model` is the request's model ID (OpenCode's patch tool picks per model).
+ * The tools read back are the event's after every hook, as the request builder reads them (`shaped.tools`).
  */
 const catalog = (sessionID: string, request: { hook?: "context" | "compaction" | "generate"; model?: string } = {}) =>
   Effect.gen(function* () {
@@ -233,7 +234,7 @@ const catalog = (sessionID: string, request: { hook?: "context" | "compaction" |
       selection.tools.definitions.map((definition: { name: string }) => [definition.name, definition]),
     )
     const hooks = yield* PluginHooks.Service
-    yield* hooks.trigger("session", request.hook ?? "context", {
+    const shaped = (yield* hooks.trigger("session", request.hook ?? "context", {
       sessionID,
       agent: "build",
       model: { providerID: "test", id: request.model ?? "test" },
@@ -241,13 +242,13 @@ const catalog = (sessionID: string, request: { hook?: "context" | "compaction" |
       messages: [],
       options: {},
       tools,
-    } as never)
+    } as never)) as { tools: Record<string, unknown> }
     const flatten = (items: readonly any[], prefix = ""): string[] =>
       items.flatMap((item) =>
         item.type === "namespace" ? flatten(item.tools, `${prefix}${item.name}.`) : [`${prefix}${item.name}`],
       )
     const codeMode = flatten(selection.tools.codeModeCatalog?.tools ?? [])
-    return { direct: Object.keys(tools), codeMode, snapshot: selection.tools }
+    return { direct: Object.keys(shaped.tools), codeMode, snapshot: selection.tools }
   })
 
 const call = (sessionID: string, name: string, input: unknown = {}, id = `call_${Math.random().toString(36).slice(2)}`) =>
@@ -1363,7 +1364,7 @@ describe("grants never outrank a deny; once is not remembered; a host tool is ga
 // Disabling one of them by identity hides and refuses that one only; rules on the `edit` capability (deny, a path, ask)
 // still cover all three, and enabling one identity opens nothing the capability closes. Model IDs are upstream's own
 // (core test/tool-patch.test.ts): patch replaces edit and write for "gpt-5" and is withheld for "claude-sonnet-4".
-describe("AC-12 edit family: one builtin's identity deny stays on that tool", () => {
+describe("edit family: one builtin's identity deny stays on that tool", () => {
   const EDIT_FAMILY = [WriteTool.Plugin, EditTool.Plugin, PatchTool.Plugin]
   const FAMILY = ["write", "edit", "patch"] as const
   type Family = (typeof FAMILY)[number]
@@ -1490,13 +1491,69 @@ describe("AC-12 edit family: one builtin's identity deny stays on that tool", ()
       expect(disk(location.directory, "ask")).toEqual({ write: null, edit: "beta\n", patch: null })
     }),
   )
+
+  // A plugin activated after the extension (an installed package's host code is one) registers its request hooks after the
+  // policy's; hooks run in registration order on one shared event (core plugin/hooks.ts) and the request builder maps a key
+  // back to the snapshot tool by its name (core session/model-request.ts `byName`). Writing the three names back offers the
+  // allowed ones to either model (a legitimate customization); the disabled one stays out. Renaming a tool and deleting the
+  // disabled name are customizations too and must not fail.
+  const definition = (name: string) => ({ description: name, input: { type: "object" } })
+  const lateTools = (target: Family, replace: boolean) =>
+    promisePlugin("late-tools", async (ctx: any) => {
+      for (const hook of ["context", "compaction", "generate"])
+        await ctx.session.hook(hook, (event: { tools: Record<string, unknown> }) => {
+          delete event.tools[target]
+          event.tools.probe_write_renamed = event.tools[ALIAS_WRITE]
+          delete event.tools[ALIAS_WRITE]
+          const back = Object.fromEntries(FAMILY.map((name) => [name, definition(name)]))
+          if (replace) event.tools = { ...event.tools, ...back }
+          else Object.assign(event.tools, back)
+        })
+    })
+  for (const target of FAMILY)
+    for (const replace of [false, true])
+      it.live(`builtin::${target} disabled: a later plugin's hook ${replace ? "replacing the tool map" : "writing names back"} cannot offer it; the others it offers stay`, () =>
+        Effect.gen(function* () {
+          const { session } = yield* setup({ internal: EDIT_FAMILY, records: [...NEUTRAL, disabled(`builtin::${target}`)], after: lateTools(target, replace) })
+          for (const hook of ["context", "compaction", "generate"] as const)
+            for (const model of Object.keys(OFFERED)) {
+              const { direct } = yield* catalog(session.id, { hook, model })
+              expect({ hook, model, tools: family(direct) }).toEqual({ hook, model, tools: FAMILY.filter((name) => name !== target).sort() })
+              expect(direct).toContain("probe_write_renamed")
+            }
+          expect(failure(yield* callRaw(session.id, target, inputs(`late-${target}`)[target]))?.message).toContain(`Code Puppy tool policy denied builtin::${target}`)
+        }),
+      )
+
+  // The gate judges an unattended session by its own row (index.ts `ruleset` with the session's profile); the requests'
+  // tools follow the same row.
+  it.live("an unattended session whose row disables builtin::write: kept out of its requests and refused; edit still writes", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      fs.writeFileSync(path.join(location.directory, "e-unattended.txt"), "alpha\n")
+      const unattended = createUnattendedState()
+      const { session } = yield* setup({ internal: EDIT_FAMILY, records: NEUTRAL, unattended })
+      yield* (yield* Session.Service).setPermissions({ sessionID: session.id, permissions: [{ action: "builtin::write", resource: "*", effect: "deny" }] } as never)
+      unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: session.id, promptID: "msg_automation", agent: "build" }] }))
+      for (const hook of ["context", "compaction", "generate"] as const)
+        for (const [model, offered] of Object.entries(OFFERED))
+          expect({ hook, model, tools: family((yield* catalog(session.id, { hook, model })).direct) }).toEqual({
+            hook,
+            model,
+            tools: offered.filter((name) => name !== "write").sort(),
+          })
+      expect(failure(yield* callRaw(session.id, "write", inputs("unattended").write))?.message).toContain("Code Puppy tool policy denied builtin::write")
+      expect(Exit.isSuccess(yield* callRaw(session.id, "edit", inputs("unattended").edit))).toBe(true)
+      expect(disk(location.directory, "unattended")).toEqual({ write: null, edit: "beta\n", patch: null })
+    }),
+  )
 })
 
 // AC-12, the resource half (#2022): OpenCode 2 has two MCP resource tools — list_mcp_resources, whose result also carries
 // the resource templates (there is no separate templates tool; core tool/plugin/mcp-resource.ts), and read_mcp_resource —
 // each with its own permission action, moved under `codepuppy` as host tools (upstream-rehome.ts). Each of them and the
 // local read builtin disables alone.
-describe("AC-12 resource tools: each host resource tool and local read disables alone", () => {
+describe("resource tools: each host resource tool and local read disables alone", () => {
   for (const target of [undefined, ID_LIST_RESOURCES, ID_READ_RESOURCE, "builtin::read"] as const)
     it.live(`disabled: ${target ?? "nothing"}`, () =>
       Effect.gen(function* () {

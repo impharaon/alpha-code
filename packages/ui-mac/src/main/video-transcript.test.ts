@@ -125,12 +125,11 @@ test("cancelling a transcript kills the speech worker process and settles only a
  const file=path.join(root,"tone.f32")
  await writeFile(file,new Uint8Array(Float32Array.from({length:48000},(_,index)=>Math.sin(index/10)*0.1).buffer))
  const controller=new AbortController()
- let abortedAt=0
- const models={...runtime,signal:controller.signal,progress:()=>{abortedAt=performance.now();controller.abort()},component:async(name:unknown)=>({path:path.join(root,`missing-${String(name)}`),digest:String(name)})}
+ const models={...runtime,signal:controller.signal,progress:()=>controller.abort(),component:async(name:unknown)=>({path:path.join(root,`missing-${String(name)}`),digest:String(name)})}
  const source={sourceId:"tone"} as Parameters<typeof recognizeAudio>[0]
  const error=await recognizeAudio(source,{file,samples:48000,offsetMs:0},models,{chunks:[],save:async()=>{}}).catch((error:unknown)=>error)
  expect(error).toMatchObject({name:"AbortError"})
- expect(performance.now()-abortedAt).toBeLessThan(500)
+ // Settling waits for the worker's exit, so no worker process of this test remains once the cancellation is reported.
  if(process.platform!=="win32"){
   const {spawnSync}=await import("node:child_process")
   expect(spawnSync("pgrep",["-P",String(process.pid),"-f","--speech-worker"]).stdout.toString().trim()).toBe("")

@@ -3,6 +3,7 @@
 
 import { createSignal } from "solid-js"
 import type { PreviewRequest } from "../features/preview"
+import type { SessionMessageWithParts } from "../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 const [open, setOpen] = createSignal(false)
 
@@ -114,4 +115,24 @@ export function registerRunArtifactOpener(opener: RunArtifactOpener): () => void
 
 export function runArtifactOpener(): RunArtifactOpener | undefined {
   return artifactOpener()
+}
+
+/**
+ * 读一段本机自动化会话的全量消息(结果抽屉读这次运行的同次回复与文件,DESIGN-desktop-execution-feedback §4.2):后台自动化连接的
+ * 只读客户端由外壳给(鉴权由外壳的连接带上,面板不持有),只读、不唤醒、不加入服务器清单。登记点同 RunArtifactOpener。
+ */
+export type AutomationSessionReader = (connection: { serverKey: string; url: string }, sessionID: string) => Promise<readonly SessionMessageWithParts[]>
+
+const [sessionReader, setSessionReader] = createSignal<AutomationSessionReader | undefined>()
+
+/** 登记读取方式;返回撤销函数(只撤销自己登记的那一个)。 */
+export function registerAutomationSessionReader(reader: AutomationSessionReader): () => void {
+  setSessionReader(() => reader)
+  return () => {
+    if (sessionReader() === reader) setSessionReader(undefined)
+  }
+}
+
+export function automationSessionReader(): AutomationSessionReader | undefined {
+  return sessionReader()
 }

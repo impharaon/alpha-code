@@ -120,8 +120,8 @@ export type AutomationTurnResult =
   | { settled: false }
 
 /** 人工输入:用户发的消息(引擎合成的「继续」不算)或用户执行的终端命令;下一条人工输入开始的是后续回合。 */
-const humanInput = (message: Listed & { metadata?: Record<string, unknown> }) =>
-  (message.type === "user" && message.metadata?.codepuppyContinue !== true) || message.type === "shell"
+// 会话里跑的 shell 命令不接管在册运行(无人值守 AC-06),也不切原回合:只有用户消息(引擎合成的继续除外)算人工输入。
+const humanInput = (message: Listed & { metadata?: Record<string, unknown> }) => message.type === "user" && message.metadata?.codepuppyContinue !== true
 
 /** 从新到旧翻页找原输入;返回比它新、且在下一条人工输入之前的那段(新在前)。原输入不在会话里 ⇒ undefined。读不到直接抛。 */
 async function originalTurnDesc(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<Listed[] | undefined> {

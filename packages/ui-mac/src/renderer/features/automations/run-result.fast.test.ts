@@ -46,3 +46,16 @@ test("暂存未唤起、停止后原输入还要撤回的运行不给会话入�
   expect(openableRunSession({ target })).toBe("ses")
   expect(openableRunSession({ target: { kind: "cloud-job", jobId: "j" } })).toBeUndefined()
 })
+
+test("会话里跑的 shell 命令(用户消息 + `${id}:assistant` bash 回执)不切原回合;之后的回复与文件仍归这次运行", async () => {
+  const shell: SessionMessageWithParts[] = [
+    user("msg_prompt", text("这是无人值守的定时任务…")),
+    user("msg_sh", text("printf shell-interjection")),
+    assistant("msg_sh:assistant"),
+    assistant("msg_a1", write("report.md", 10), text("已写好")),
+  ]
+  expect(originalTurn(shell, "msg_prompt").map((message) => message.info.id)).toEqual(["msg_prompt", "msg_sh", "msg_sh:assistant", "msg_a1"])
+  const result = await readRunResult({ directory: DIR, sessionID: "ses", promptId: "msg_prompt" }, async () => shell)
+  expect(result.reply).toBe("已写好")
+  expect(result.files.map((file) => file.path)).toEqual(["report.md"])
+})

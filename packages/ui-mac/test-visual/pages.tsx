@@ -102,6 +102,8 @@ const fixtureTasks = [
       { at: new Date().toISOString(), status: "ok", durationMs: 149_000, summary: "找到 3 处未处理的 TODO，已列成清单", target: { kind: "local-session", engine: "automation", sessionID: "ses_a1" } },
       { at: new Date(Date.now() - 86_400_000).toISOString(), status: "failed", durationMs: 41_000, summary: "x", reasonCode: "automation-run-not-ready" },
       { at: new Date(Date.now() - 2 * 86_400_000).toISOString(), status: "stopped", durationMs: 63_000, summary: "已手动停止" },
+      // execution-feedback #runs:很长的一行摘要也只占一行,「查看结果」照样在右边、点得开。
+      { at: new Date(Date.now() - 3 * 86_400_000).toISOString(), status: "ok", durationMs: 95_000, summary: "汇总了 orbit-web 与 weekly-report 两个项目本周所有未处理的 TODO、FIXME 与待评审的变更，并按负责人和截止日期分组写成一份清单，附上每一处的文件位置与上下文说明" },
     ] },
   { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report" }, prompt: "周报", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
   { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web" }, prompt: "清理", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
@@ -131,6 +133,11 @@ Object.defineProperty(window, "api", {
       return { ok: true }
     },
     stop: async () => ({ ok: true }),
+    // automations-page.browser.test.ts 断言新建表单保存的计划就是画面上显示的那一个:存下来供它读。
+    save: async (task: unknown) => {
+      ;((window as unknown as { __saveCalls?: unknown[] }).__saveCalls ??= []).push(task)
+      return { ok: true }
+    },
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   workspaceDefaultDir: async () => "/Users/me/default-ws",

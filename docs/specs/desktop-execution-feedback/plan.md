@@ -116,6 +116,11 @@ last_reviewed: 2026-12-16
 ### 偏离记录
 - 2026-12-16 · 同次结果的原回合界定与回复提取放在新模块 `ui/renderer/features/automations/run-result.ts`（用例 `run-result.fast.test.ts`），文件仍由 `readLocalArtifacts` 扫描：其加 `writes`（`created` | `created-or-updated`）与 `root`（只扫根会话原回合）两个参数，文件页签缺省不变。原因：既有用例钉住文件页签不认编辑已有文件，改成全局认会改变「本次产出」· 本提交。
 - 2026-12-16 · `resolveAutomationView` 增 `{ kind: "empty" }`（当前筛选下零项且不是「全部 + 一条都没有」）；主区 `automations-page.tsx` 按样张 `#runs` 云端空筛选给空态 · 本提交。
+- 2026-12-16 · 同次结果在 renderer 读：`automation-state.ts` 加 `registerAutomationSessionReader`，外壳 `index.tsx` 用既有 `server.lookup(...).session.messages` 登记；main 不引 renderer 扫描（四层模块图），也不新增 IPC。结果抽屉为新文件 `features/automations/automation-run-sheet.tsx`（设计系统 `Sheet`/`KeyValueCard`/`CollapsibleGroup`/`DirectoryRow`）· 本提交。
+- 2026-12-16 · 正在跑的那一次不给「打开会话」：按设计 §4.2「沿用活跃行没有可进入会话动作的现状」，样张 `#runs` 活跃行菜单里的「打开会话」未实现；设计优先于样张。样张菜单项的副标题（`sub`）设计系统 `MenuEntry` 无此字段，未加 · 本提交。
+- 2026-12-16 · `PreviewRequest` 的 `session` scope 由会话页 `takePreview(directory, {serverKey, sessionID})` 取用；未建 `test-component/automation-run-route.cases.ts`：路由半场由 `automation-cloud-refusal.test.ts` 的真实点击用例（查看结果 → 抽屉 → 点文件 → 先记工作区、再按原会话绑定预览、打开原会话；别的会话取不走）与 `file-request.test.ts` 承担；无页签时由既有会话打开路径建页签，没有另走 `startChat` · 本提交。
+- 2026-12-16 · 机械同步：`scripts/project-writable-navigation.tsv` 的 R5 引用随「查看结果/更多操作」与抽屉动作移位（`onClick` → `rowMenu` + `actions` ×3），类别仍为 `reference:R5`；`automation-cloud-refusal.test.ts` 的运行中夹具补 `activeRun`（R1 起停止按原 runId，旧夹具无 runId 时停止不会发出）· 本提交。
+- 2026-12-16 · 原回合边界不含会话里的 shell 命令：上一提交把 v2 `shell` 消息算作人工输入，会让无人值守 AC-06（shell 不接管在册运行）的运行结局读成待确认；main `engine-session-turn.ts` 与 renderer `run-result.ts` 改为同一条规则（renderer 按 `services/engine-shapes.ts` 的 `${id}:assistant` 投影识别 shell），各加一条用例 · 本提交。
 
 ## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
 

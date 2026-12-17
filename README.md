@@ -44,10 +44,10 @@
 ---
 
 > **Code Puppy governance:** active work lives in
-> [Code Puppy Issues](https://github.com/jinjunnn/alpha-code/issues) and
-> [Alpha Delivery](https://github.com/users/jinjunnn/projects/2). Repository
+> [Code Puppy Issues](https://github.com/impharaon/alpha-code/issues) and
+> [Alpha Delivery](https://github.com/users/impharaon/projects/2). Repository
 > documents are indexed at [`docs/README.md`](docs/README.md) and follow the
-> [Alpha documentation standard](https://github.com/jinjunnn/alpha-work/blob/main/governance/documentation-standard.md).
+> [Alpha documentation standard](https://github.com/impharaon/alpha-work/blob/main/governance/documentation-standard.md).
 
 ### Installation
 

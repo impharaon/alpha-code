@@ -85,7 +85,13 @@ export function applyInboxEvent(items: readonly QueuedItem[], sessionID: string,
   }
 }
 
-export function createInboxQueue(input: { api: InboxApi; sessionID: string; onChange: (items: readonly QueuedItem[]) => void }) {
+export function createInboxQueue(input: {
+  api: InboxApi
+  sessionID: string
+  onChange: (items: readonly QueuedItem[]) => void
+  /** 引擎确认撤回了这一条(取消回 204):它在别处的临时显示(时间线的乐观气泡)随之撤下。 */
+  onWithdrawn?: (id: string) => void
+}) {
   let items: readonly QueuedItem[] = []
   /** list 在途时到达的事件先记下,list 落下后按到达顺序重放,避免旧快照盖掉新事件。 */
   let buffered: InboxEvent[] | undefined
@@ -180,6 +186,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
     remove: (id: string) =>
       track(id, async () => {
         await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
         set(items.filter((entry) => entry.id !== id))
       }),
     /**
@@ -192,6 +199,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
         const item = items.find((entry) => entry.id === id)
         if (!item) return undefined
         await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
         set(items.filter((entry) => entry.id !== id))
         const sent = delivered.has(id) || (await input.api.delivered(input.sessionID, id).catch(() => false))
         if (sent || delivered.has(id)) return undefined
@@ -200,7 +208,7 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
       }),
     /** 逐条取消;部分失败时失败的留着,刷新后报第一条原因。 */
     async clear() {
-      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id)))
+      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id).then(() => input.onWithdrawn?.(item.id))))
       const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
       if (rejected) await failed(rejected.reason)
     },

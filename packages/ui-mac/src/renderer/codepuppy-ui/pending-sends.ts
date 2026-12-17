@@ -63,6 +63,24 @@ export function stageSend(sessionID: string, parts: unknown[], options: SendOpti
   return () => void setPending((all) => ({ ...all, [sessionID]: (all[sessionID] ?? []).filter((entry) => entry !== item) }))
 }
 
+// DESIGN-desktop-execution-feedback §4.3:引擎已入队、还没送达的那条由停靠区(排队栏)显示;同 id 的乐观气泡把显示让给它,
+// 送达后回到时间线(随后被持久消息认领),撤回则一并撤下 —— 同一条输入任何时候只在一处出现。
+const [yielded, setYielded] = createSignal<Record<string, ReadonlySet<string>>>({})
+
+/** 停靠区此刻显示着的排队项(按会话整份替换;空 = 不让位)。 */
+export function yieldSendsToQueue(sessionID: string, ids: Iterable<string>) {
+  const next = new Set(ids)
+  const current = yielded()[sessionID]
+  if ((current?.size ?? 0) === next.size && [...next].every((id) => current?.has(id))) return
+  setYielded((all) => ({ ...all, [sessionID]: next }))
+}
+
+/** 排着的那条被撤回(移除 / 退回编辑 / 清空 / 引擎撤回事件):它的乐观气泡一并撤下,不留在时间线上等认领。 */
+export function withdrawSend(sessionID: string, id: string) {
+  if (!pending()[sessionID]?.some((entry) => entry.message.id === id)) return
+  setPending((all) => ({ ...all, [sessionID]: (all[sessionID] ?? []).filter((entry) => entry.message.id !== id) }))
+}
+
 export function failSends(sessionID?: string) {
   const all = pending()
   const ids = sessionID ? [sessionID] : Object.keys(all)
@@ -101,7 +119,10 @@ export function projectPendingSends(sessionID: string, messages: Message[], part
   if (status !== "idle") started.clear()
   awaitingStart.set(sessionID, started)
   if (waiting.length !== queue.length) setPending((all) => ({ ...all, [sessionID]: waiting }))
-  const ids = new Set(waiting.map((item) => item.message.id))
+  // 停靠区正显示着的那几条不在时间线上再出现一次(仍待认领,送达后回到这里)。
+  const queuedHere = yielded()[sessionID]
+  const shown = queuedHere?.size ? waiting.filter((item) => !queuedHere.has(item.message.id)) : waiting
+  const ids = new Set(shown.map((item) => item.message.id))
   return {
     // message.updated 先于 parts:那一帧的空消息藏起来,待认领的气泡照常显示。
     messages: [
@@ -110,9 +131,9 @@ export function projectPendingSends(sessionID: string, messages: Message[], part
           message.role !== "user" ||
           (!ids.has(message.id) && (partsOf(message.id).length || !waiting.some((item) => newer(message, item)))),
       ),
-      ...waiting.map((item) => item.message),
+      ...shown.map((item) => item.message),
     ],
-    partsOf: (id: string) => waiting.find((item) => item.message.id === id)?.parts ?? partsOf(id),
+    partsOf: (id: string) => shown.find((item) => item.message.id === id)?.parts ?? partsOf(id),
     optimistic: new Set([...ids, ...started]) as ReadonlySet<string>,
   }
 }

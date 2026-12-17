@@ -237,6 +237,16 @@ type Scene = {
   /** 停止这一轮的请求挂在这里,直到测试放行;放行时按 `interruptStatus` 答(缺席 = 成功)。 */
   interruptGate?: Promise<void>
   interruptStatus?: number
+  /** 本会话的消息页 / 会话详情读取答这个失败状态(真实中断到达那一刻的随帧读取失败,AC-06)。 */
+  messageReadStatus?: number
+  sessionReadStatus?: number
+  /** 会话里另外落成的消息(在 `turn` 之后);发送进来的那条送达时由用例写进这里。 */
+  messages?: unknown[]
+  /** 引擎收到的发送:入队(收件箱 + `session.inbox.enqueued`)但不送达,送达由用例推事件。 */
+  prompts?: Array<Record<string, unknown>>
+  push?: (event: unknown) => void
+  /** 发送请求挂在这里,直到测试放行(看清「按下即上屏、还没入队」那一刻)。 */
+  promptGate?: Promise<void>
   /** 引擎答得出模型:目录就绪、平台模型清单、会话在用的模型;输入框经原生客户端读到,模型芯片显示模型名。 */
   models?: boolean
   /** 用户自己加的服务商(会话里那一轮用的就是它的模型);缺席 = 还没加。 */
@@ -283,7 +293,9 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
       json({ location: { directory: DIRECTORY }, data: [{ id: catalog.platformProvider.id, name: catalog.platformProvider.name }, ...(scene.custom ? [{ id: scene.custom.provider, name: scene.custom.provider }] : [])] })],
     ["GET", /^\/api\/model$/, () => json({ data: [...platformModels, ...customModels()] })],
     ["GET", /^\/api\/session\/([^/]+)$/, (_, m) =>
-      json({ data: m[1] === CHILD ? session(CHILD, SESSION) : { ...session(m[1]!), model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id } } })],
+      scene.sessionReadStatus && m[1] === SESSION
+        ? json({ message: "unavailable" }, scene.sessionReadStatus)
+        : json({ data: m[1] === CHILD ? session(CHILD, SESSION) : { ...session(m[1]!), model: { providerID: catalog.platformProvider.id, id: catalog.platformModels[0]!.id } } })],
   ]
   return [
     ...(scene.models ? modelRoutes : []),
@@ -294,7 +306,19 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     }],
     ["GET", /^\/api\/project$/, () => json(scene.projects ?? [])],
     ["GET", /^\/api\/session$/, () => json({ data: [...(scene.roots ?? [SESSION]).map((id) => session(id)), session(CHILD, SESSION)], cursor: {} })],
-    ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) => json({ data: m[1] === SESSION ? [...turn].reverse() : [], cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, (_, m) =>
+      scene.messageReadStatus && m[1] === SESSION
+        ? json({ message: "unavailable" }, scene.messageReadStatus)
+        : json({ data: m[1] === SESSION ? [...turn, ...(scene.messages ?? [])].reverse() : [], cursor: {} })],
+    ["POST", /^\/api\/session\/([^/]+)\/prompt$/, async (call: { body: Record<string, unknown> }, m: RegExpMatchArray) => {
+      await scene.promptGate
+      const body = call.body
+      ;(scene.prompts ??= []).push(body)
+      const item = { type: "user", payload: { text: body.text }, delivery: body.delivery }
+      scene.inbox = [...scene.inbox, { id: body.id, ...item, time: { created: 6 } }]
+      scene.push?.({ type: "session.inbox.enqueued", location: { directory: DIRECTORY }, data: { sessionID: m[1], inboxID: body.id, item } })
+      return json({ data: { id: body.id } })
+    }],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
     // 撤回一条排队输入:只改收件箱,不推任何引擎事件 —— 排队栏要靠动作做完后的重读更新。
     ["DELETE", /^\/api\/session\/([^/]+)\/inbox\/([^/]+)$/, async (_, m) => {
@@ -306,7 +330,8 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
     // 「退回编辑」撤回后确认这条没送达:没送达的排队项在会话里查不到同 id 的消息(#1994)。
     ["GET", /^\/api\/session\/([^/]+)\/message\/([^/]+)$/, (_, m) => json({ _tag: "MessageNotFoundError", messageID: m[2], message: "not found" }, 404)],
     ["GET", /^\/api\/session\/([^/]+)\/diff$/, (_, m) => json({ data: m[1] === SESSION ? scene.diffs : [] })],
-    ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => json({ data: m[1] === CHILD ? session(CHILD, SESSION) : session(m[1]!) })],
+    ["GET", /^\/api\/session\/([^/]+)$/, (_, m) =>
+      scene.sessionReadStatus && m[1] === SESSION ? json({ message: "unavailable" }, scene.sessionReadStatus) : json({ data: m[1] === CHILD ? session(CHILD, SESSION) : session(m[1]!) })],
     ["GET", /^\/api\/form$/, () => json({ data: scene.forms })],
     ["GET", /^\/api\/pty$/, () => json({ data: scene.ptys })],
     ["GET", /^\/api\/pty\/([^/]+)$/, (_, m) => json({ data: (scene.ptys as Array<{ id: string }>).find((pty) => pty.id === m[1]) })],
@@ -734,6 +759,89 @@ describe("AC-06 停止生成的即时反馈与失败恢复", () => {
     expect(stoppingButton(host)).toBeTruthy()
     frame("session.execution.interrupted")
     await waitFor(() => expect(workspace(host)?.querySelector(".a-comp-send:not(.a-comp-stop):not([data-stopping])")).toBeTruthy(), SLOW)
+  })
+
+  // 真实中断到了,但随这一帧的消息页 / 会话详情读取失败:停止与忙闲照样结算,用户能发下一条;详情由各自既有的读取恢复。
+  // 变异验证:回合结束时随帧读取失败就整帧放弃(不发空闲)⇒ 停在「正在停止」,两条都红。
+  for (const failing of ["messageReadStatus", "sessionReadStatus"] as const) {
+    test(`真实中断到达时${failing === "messageReadStatus" ? "消息页" : "会话详情"}读取 503:不卡在「正在停止」,可以发下一条`, async () => {
+      const scene: Scene = { ...defaultScene(), models: true }
+      const { host, engine } = await mountShell(scene)
+      const frame = (type: string) => engine.push({ type, location: { directory: DIRECTORY }, data: { sessionID: SESSION } })
+      await waitFor(() => expect(workspace(host)?.querySelector("textarea")).toBeTruthy(), SLOW)
+      frame("session.execution.started")
+      await waitFor(() => expect(stopButton(host)).toBeTruthy(), SLOW)
+      click(stopButton(host)!)
+      await waitFor(() => expect(engine.calls.filter((call) => call.path === `/api/session/${SESSION}/interrupt`)).toHaveLength(1))
+      await tick()
+      expect(stoppingButton(host)).toBeTruthy()
+      scene[failing] = 503
+      frame("session.execution.interrupted")
+      await waitFor(() => expect(workspace(host)?.querySelector(".a-comp-send:not(.a-comp-stop):not([data-stopping])")).toBeTruthy(), SLOW)
+      const input = workspace(host)!.querySelector<HTMLTextAreaElement>("textarea")!
+      input.value = "下一条"
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+      await waitFor(() => expect(workspace(host)?.querySelector<HTMLButtonElement>(".a-comp-send:not(.a-comp-stop)")?.disabled).toBe(false), SLOW)
+    })
+  }
+})
+
+// SPEC-desktop-execution-feedback AC-06(DESIGN §4.3):空闲时发送先上屏;引擎入队但还没送达时只在排队栏显示一次,撤回后两处都没有,
+// 送达后只在时间线显示一次。时间线与停靠区同时挂着,按用户看得见的两处计数。
+// 变异验证:乐观气泡不按同 id 让位 ⇒ 入队后显示两次;撤回不撤乐观气泡 ⇒ 撤回后时间线还留一条。
+describe("AC-06 待送输入在时间线与排队栏之间只显示一处", () => {
+  const SLOW = 15_000
+  const SENT = "空闲时发的一句"
+  const timelineCount = (host: HTMLElement) => [...host.querySelectorAll("[data-codepuppy-timeline-row='user']")].filter((row) => text(row).includes(SENT)).length
+  const queueCount = (host: HTMLElement) =>
+    [...(workspace(host)?.querySelectorAll('section[aria-label="排队的输入"] li.ui-queue-i') ?? [])].filter((row) => text(row).includes(SENT)).length
+  const displays = (host: HTMLElement) => ({ timeline: timelineCount(host), queue: queueCount(host) })
+  async function sendWhileIdle() {
+    let release!: () => void
+    const scene: Scene = { ...defaultScene(), models: true, inbox: [], promptGate: new Promise<void>((next) => (release = next)) }
+    const shell = await mountShell(scene)
+    scene.push = (event) => shell.engine.push(event as never)
+    const input = () => workspace(shell.host)!.querySelector<HTMLTextAreaElement>("textarea")!
+    await waitFor(() => expect(workspace(shell.host)?.querySelector("textarea")).toBeTruthy(), SLOW)
+    input().value = SENT
+    input().dispatchEvent(new Event("input", { bubbles: true }))
+    const send = () => workspace(shell.host)?.querySelector<HTMLButtonElement>(".a-comp-send:not(.a-comp-stop)")
+    await waitFor(() => expect(send()?.disabled).toBe(false), SLOW)
+    click(send()!)
+    // 按下即上屏:还没入队,只在时间线。
+    await waitFor(() => expect(displays(shell.host)).toEqual({ timeline: 1, queue: 0 }), SLOW)
+    release()
+    // 引擎入队、还没送达:只在排队栏。
+    await waitFor(() => expect(scene.prompts).toHaveLength(1), SLOW)
+    await waitFor(() => expect(displays(shell.host)).toEqual({ timeline: 0, queue: 1 }), SLOW)
+    return { ...shell, scene, id: String(scene.prompts![0]!.id) }
+  }
+
+  test("入队一处(排队栏)→ 撤回零处", async () => {
+    const { host } = await sendWhileIdle()
+    click(workspace(host)!.querySelector('section[aria-label="排队的输入"] [aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "移除"))
+    await waitFor(() => expect(displays(host)).toEqual({ timeline: 0, queue: 0 }), SLOW)
+    for (let round = 0; round < 10; round++) await tick()
+    expect(displays(host)).toEqual({ timeline: 0, queue: 0 })
+  })
+
+  test("入队一处(排队栏)→ 引擎撤回事件零处", async () => {
+    const { host, engine, scene, id } = await sendWhileIdle()
+    scene.inbox = []
+    engine.push({ type: "session.inbox.cancelled", location: { directory: DIRECTORY }, data: { sessionID: SESSION, inboxID: id } })
+    await waitFor(() => expect(displays(host)).toEqual({ timeline: 0, queue: 0 }), SLOW)
+  })
+
+  test("入队一处(排队栏)→ 送达一处(时间线)", async () => {
+    const { host, engine, scene, id } = await sendWhileIdle()
+    scene.inbox = []
+    scene.messages = [{ id, type: "user", text: SENT, time: { created: 6 } }]
+    engine.push({ type: "session.inbox.delivered", location: { directory: DIRECTORY }, data: { sessionID: SESSION, inboxID: id } })
+    await waitFor(() => expect(displays(host)).toEqual({ timeline: 1, queue: 0 }), SLOW)
+    for (let round = 0; round < 10; round++) await tick()
+    expect(displays(host)).toEqual({ timeline: 1, queue: 0 })
   })
 })
 

@@ -385,8 +385,13 @@ export function createProjector(
       staged.delete(sessionID)
       if (pending && pending.boundary === data.to) for (const messageID of pending.ids) emit(directory, { type: "message.removed", properties: { sessionID, messageID } })
     }
-    const context = SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type) ? await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type)) : undefined
-    if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
+    // DESIGN-desktop-execution-feedback §4.3:回合结束(含真实中断)独立结算忙闲与停止控件 —— 随这一帧的消息页 / 会话详情读取
+    // 失败只影响各自的详情(由下一帧快照与重新同步恢复),不把会话卡在「正在停止」或生成中。
+    const turnEnd = TURN_END_EVENTS.has(type)
+    const settleRead = <T,>(read: Promise<T>) =>
+      turnEnd ? read.catch((error) => void (signal?.aborted || console.error("[engine] turn-end read failed", type, sessionID, error))) : read
+    const context = SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type) ? await settleRead(snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))) : undefined
+    if (SESSION_INFO_EVENTS.has(type)) await settleRead(sessionInfo(directory, sessionID, "session.updated"))
 
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })

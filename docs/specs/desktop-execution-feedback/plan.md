@@ -80,6 +80,7 @@ last_reviewed: 2026-12-16
 - 2026-12-16 · 为按原快照写回与写盘结果（#5、#6）新增 `ui/main/automation-run-records.ts`，记录构造从调度器移入，调度器回到 800 行以下；`ui/main/codepuppy-workdir.ts` 加只读 `readRunFile`；`recordAutomationRun` 返回 `written`。`ui/main` 目录合计仍高于棘轮基线，基线未改 · `78789d2b87`。
 - 2026-12-16 · #7、#9：`AutomationRunRecord` 加 `observed`（最近一次故障的阶段与时间，结算后保留）；RUN 步骤日志的 `responded` 改为 `headers: arrived | none`，由 `observedFetch` 在请求边界记录，不再从 Transport 推断；`waitAutomationTurn` 的 `onStage` 改为逐请求的 `step`，新增路由 `cloud.runs`、`session.job.list`，每步带阶段与轮次 · `d583857e81`。
 - 2026-12-16 · #8：终态提醒归属在锚前读不到输入时逐页读取（`engine-events.ts` 的 `settledOwner`）。`engine-sync.test.ts` 的假引擎改为新的在前、按 limit/cursor 分页，不带 limit 或按 asc 读时行为不变。交互发送与 `recentMessages` 未改 · `b4e1f4c47f`。
+- 2026-12-17 · 与 R2 同次结果读取（原回合止于下一条人工输入）合并后，真引擎 `unattended-run.engine.cases.ts` 的「AC-06 消息插话」超时。原因是人工插话落在原回合执行中，原输入与插话之间没有空闲结算，读取恒为未结算，调度器对已送达的原输入一直占着运行位，后面的运行全部排在它后面。现改为：已送达且回合静止却连续 3 轮读不到结算 ⇒ 记待确认并让出运行位，由后台补核按原 ID 读；停止收尾同样设上限。`moderation-automation.cases.ts` 的假引擎新建会话时清掉同 ID 的旧消息，并新增让出与补核结清的用例。合并 R2 的读取后，真引擎宿主 20/20、moderation 宿主 44/44；插话之后原运行该怎么结算由 R2 的读取决定 · `3d9d6ce713`。
 
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 

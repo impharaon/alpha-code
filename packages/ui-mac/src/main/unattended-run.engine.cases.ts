@@ -574,6 +574,8 @@ test("无通道时不发 prompt,删空会话并记未就绪,每日计数照旧",
     const record = getAutomation(job.id)!.lastRun!
     expect(record).toEqual({
       at: expect.any(String),
+      // 每条运行记录带调度器分配的原运行身份(DESIGN-desktop-execution-feedback §4.1)。
+      runId: expect.stringMatching(/^auto-unattended-not-ready-/),
       status: "failed",
       summary: expect.any(String),
       reasonCode: "automation-run-not-ready",

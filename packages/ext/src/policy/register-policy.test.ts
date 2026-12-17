@@ -50,6 +50,7 @@ import {
 import { policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
 import { attachDirectoryDisplay } from "./display"
 import { projectPluginContext, trackMcpNamespaces } from "../plugin-fanout"
+import { registerUpstreamRehome } from "../upstream-rehome"
 import { createToolPolicyStore, defaultPolicyBaseDir } from "./resolver"
 import { canonicalJsonDigest, savePolicyDocument } from "./store"
 import { randomUUID } from "node:crypto"
@@ -220,18 +221,22 @@ const setup = (options: Setup = {}) =>
     return { session, registration, release: () => registration?.dispose() }
   })
 
-/** The catalog the model request is built from (`SessionContext.select`), after the context hook. */
-const catalog = (sessionID: string) =>
+/**
+ * The catalog the model request is built from (`SessionContext.select`), after the request's hook: `context` for the
+ * agent loop; compaction and generation requests carry the same tools through their own hooks
+ * (core session/model-request.ts `agentHook`). `model` is the request's model ID (OpenCode's patch tool picks per model).
+ */
+const catalog = (sessionID: string, request: { hook?: "context" | "compaction" | "generate"; model?: string } = {}) =>
   Effect.gen(function* () {
     const selection = yield* (yield* SessionContext.Service).select(sessionID)
     const tools: Record<string, unknown> = Object.fromEntries(
       selection.tools.definitions.map((definition: { name: string }) => [definition.name, definition]),
     )
     const hooks = yield* PluginHooks.Service
-    yield* hooks.trigger("session", "context", {
+    yield* hooks.trigger("session", request.hook ?? "context", {
       sessionID,
       agent: "build",
-      model: { providerID: "test", id: "test" },
+      model: { providerID: "test", id: request.model ?? "test" },
       system: [],
       messages: [],
       options: {},
@@ -1196,14 +1201,17 @@ const policyStore = Effect.gen(function* () {
 
 /**
  * OpenCode 2's own MCP resource tools (tool/plugin/mcp-resource.ts) over a recording MCP runtime: what each call asked
- * the runtime for is what the implementation received.
+ * the runtime for is what the implementation received. A server's listing carries one template, built the way the MCP
+ * layer builds it (core mcp/index.ts `ResourceTemplate.make`) from what core's stdio fixture server answers to
+ * `resources/templates/list` (core test/fixture/codepuppy-mcp-startup-stdio.ts).
  */
 const resourceRuntime = () => {
   const seen = { lists: [] as string[], reads: [] as string[] }
   const runtime = Mcp.Service.of({
     servers: () => Effect.succeed([]),
     resourceCatalog: () => Effect.succeed({ resources: [], templates: [] }),
-    resources: (input: { server: string }) => Effect.sync(() => (seen.lists.push(input.server), { resources: [], templates: [] })),
+    resources: (input: { server: string }) =>
+      Effect.sync(() => (seen.lists.push(input.server), { resources: [], templates: [Mcp.ResourceTemplate.make({ server: input.server, name: "page", uriTemplate: "docs://{page}" })] })),
     readResource: (input: { server: string; uri: string }) =>
       Effect.sync(() => (seen.reads.push(`${input.server}:${input.uri}`), { server: input.server, uri: input.uri, contents: [{ type: "text", uri: input.uri, text: "r" }] })),
   } as never)
@@ -1348,6 +1356,178 @@ describe("grants never outrank a deny; once is not remembered; a host tool is ga
       expect(seen.lists).toEqual(["any"])
     }),
   )
+})
+
+// AC-12 (#2022; tool-identity baseline §5, SPEC-tool-permission-policy AC-03/05/12): OpenCode 2 registers write, edit and
+// patch as direct tools under one whole-tool permission action, `edit` (core tool/plugin write.ts, edit.ts, patch.ts).
+// Disabling one of them by identity hides and refuses that one only; rules on the `edit` capability (deny, a path, ask)
+// still cover all three, and enabling one identity opens nothing the capability closes. Model IDs are upstream's own
+// (core test/tool-patch.test.ts): patch replaces edit and write for "gpt-5" and is withheld for "claude-sonnet-4".
+describe("AC-12 edit family: one builtin's identity deny stays on that tool", () => {
+  const EDIT_FAMILY = [WriteTool.Plugin, EditTool.Plugin, PatchTool.Plugin]
+  const FAMILY = ["write", "edit", "patch"] as const
+  type Family = (typeof FAMILY)[number]
+  const OFFERED: Readonly<Record<string, readonly Family[]>> = { "claude-sonnet-4": ["edit", "write"], "gpt-5": ["patch"] }
+  const inputs = (tag: string): Record<Family, unknown> => ({
+    write: { path: `w-${tag}.txt`, content: "written\n" },
+    edit: { path: `e-${tag}.txt`, oldString: "alpha", newString: "beta" },
+    patch: { patchText: `*** Begin Patch\n*** Add File: p-${tag}.txt\n+patched\n*** End Patch` },
+  })
+  /** What each tool's target file holds afterwards; null when it does not exist. */
+  const disk = (directory: string, tag: string) =>
+    Object.fromEntries(
+      ([["write", `w-${tag}.txt`], ["edit", `e-${tag}.txt`], ["patch", `p-${tag}.txt`]] as const).map(([tool, file]) => {
+        const target = path.join(directory, file)
+        return [tool, fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null]
+      }),
+    )
+  const RAN = { write: "written\n", edit: "beta\n", patch: "patched\n" }
+  const UNTOUCHED = { write: null, edit: "alpha\n", patch: null }
+  const family = (names: readonly string[]) => names.filter((name) => (FAMILY as readonly string[]).includes(name)).sort()
+  /** The same identity deny as a user record (document axis) and as an agent rule on the canonical identity (ruleset axis). */
+  const denials = (target: Family): [string, Pick<Setup, "records" | "rules">][] => [
+    ["user record", { records: [...NEUTRAL, disabled(`builtin::${target}`)] }],
+    ["agent rule", { records: NEUTRAL, rules: [ALLOW_ALL, { action: `builtin::${target}`, resource: "*", effect: "deny" }] }],
+  ]
+
+  for (const target of FAMILY)
+    for (const [label, denial] of denials(target)) {
+      it.live(`${label} disables builtin::${target}: gone from every request kind and model; the other two stay`, () =>
+        Effect.gen(function* () {
+          const { session } = yield* setup({ internal: EDIT_FAMILY, ...denial })
+          for (const hook of ["context", "compaction", "generate"] as const)
+            for (const [model, offered] of Object.entries(OFFERED))
+              expect({ hook, model, tools: family((yield* catalog(session.id, { hook, model })).direct) }).toEqual({
+                hook,
+                model,
+                tools: offered.filter((name) => name !== target).sort(),
+              })
+        }),
+      )
+
+      it.live(`${label} disables builtin::${target}: refused by name, nothing written; the other two write the disk`, () =>
+        Effect.gen(function* () {
+          const location = yield* Location.Service
+          const tag = `${target}-${label.replace(" ", "-")}`
+          fs.writeFileSync(path.join(location.directory, `e-${tag}.txt`), "alpha\n")
+          const { session } = yield* setup({ internal: EDIT_FAMILY, ...denial })
+          for (const tool of FAMILY) {
+            const exit = yield* callRaw(session.id, tool, inputs(tag)[tool])
+            if (tool === target) expect(failure(exit)?.message).toContain(`Code Puppy tool policy denied builtin::${target}`)
+            else expect({ tool, ok: Exit.isSuccess(exit) }).toEqual({ tool, ok: true })
+          }
+          expect(yield* (yield* Permission.Service).list()).toEqual([])
+          expect(disk(location.directory, tag)).toEqual({ ...RAN, [target]: UNTOUCHED[target] })
+        }),
+      )
+    }
+
+  it.live("the edit capability denied: all three hidden and refused; enabling one identity does not reopen it", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      fs.writeFileSync(path.join(location.directory, "e-capability.txt"), "alpha\n")
+      const { session } = yield* setup({
+        internal: EDIT_FAMILY,
+        records: [
+          ...NEUTRAL,
+          // Builtins carry the constant application binding (identity.ts `APP_BUILTIN_BINDING_DIGEST`), written out here.
+          { selector: { level: "tool", canonical: "builtin::write" }, state: "enabled", bindingDigest: canonicalJsonDigest({ kind: "codepuppy-app-builtin" }) },
+        ],
+        rules: [ALLOW_ALL, { action: "edit", resource: "*", effect: "deny" }],
+      })
+      for (const model of Object.keys(OFFERED)) expect(family((yield* catalog(session.id, { model })).direct)).toEqual([])
+      for (const tool of FAMILY) expect(Exit.isFailure(yield* callRaw(session.id, tool, inputs("capability")[tool]))).toBe(true)
+      expect(disk(location.directory, "capability")).toEqual(UNTOUCHED)
+    }),
+  )
+
+  it.live("builtin::write disabled beside a path rule on the edit capability: the rule still holds for edit and patch", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      fs.mkdirSync(path.join(location.directory, "locked"), { recursive: true })
+      fs.writeFileSync(path.join(location.directory, "locked", "e-path.txt"), "alpha\n")
+      fs.writeFileSync(path.join(location.directory, "e-path.txt"), "alpha\n")
+      const { session } = yield* setup({
+        internal: EDIT_FAMILY,
+        records: [...NEUTRAL, disabled("builtin::write")],
+        rules: [ALLOW_ALL, { action: "edit", resource: "locked/*", effect: "deny" }],
+      })
+      expect(failure(yield* callRaw(session.id, "edit", { path: "locked/e-path.txt", oldString: "alpha", newString: "beta" }))).toBeDefined()
+      expect(failure(yield* callRaw(session.id, "patch", { patchText: "*** Begin Patch\n*** Add File: locked/p-path.txt\n+patched\n*** End Patch" }))).toBeDefined()
+      expect(failure(yield* callRaw(session.id, "write", { path: "w-path.txt", content: "written\n" }))?.message).toContain("builtin::write")
+      expect(Exit.isSuccess(yield* callRaw(session.id, "edit", { path: "e-path.txt", oldString: "alpha", newString: "beta" }))).toBe(true)
+      expect(fs.readFileSync(path.join(location.directory, "locked", "e-path.txt"), "utf8")).toBe("alpha\n")
+      expect(fs.existsSync(path.join(location.directory, "locked", "p-path.txt"))).toBe(false)
+      expect(fs.existsSync(path.join(location.directory, "w-path.txt"))).toBe(false)
+      expect(fs.readFileSync(path.join(location.directory, "e-path.txt"), "utf8")).toBe("beta\n")
+    }),
+  )
+
+  it.live("builtin::write disabled beside an ask on the edit capability: edit asks before writing; write is refused unasked", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const file = path.join(location.directory, "e-ask.txt")
+      fs.writeFileSync(file, "alpha\n")
+      const { session } = yield* setup({
+        internal: EDIT_FAMILY,
+        records: [...NEUTRAL, disabled("builtin::write")],
+        rules: [ALLOW_ALL, { action: "edit", resource: "*", effect: "ask" }],
+      })
+      const permission = yield* Permission.Service
+      expect(failure(yield* callRaw(session.id, "write", inputs("ask").write))?.message).toContain("builtin::write")
+      expect(yield* permission.list()).toEqual([])
+      const declined = yield* Effect.forkChild(callRaw(session.id, "edit", inputs("ask").edit))
+      const [request] = yield* pending
+      expect(request?.action).toBe("edit")
+      expect(fs.readFileSync(file, "utf8")).toBe("alpha\n")
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      expect(Exit.isFailure(yield* E.Fiber.join(declined))).toBe(true)
+      expect(fs.readFileSync(file, "utf8")).toBe("alpha\n")
+      const approved = yield* Effect.forkChild(callRaw(session.id, "edit", inputs("ask").edit))
+      const [again] = yield* pending
+      yield* permission.reply({ requestID: again!.id, reply: "once" })
+      expect(Exit.isSuccess(yield* E.Fiber.join(approved))).toBe(true)
+      expect(disk(location.directory, "ask")).toEqual({ write: null, edit: "beta\n", patch: null })
+    }),
+  )
+})
+
+// AC-12, the resource half (#2022): OpenCode 2 has two MCP resource tools — list_mcp_resources, whose result also carries
+// the resource templates (there is no separate templates tool; core tool/plugin/mcp-resource.ts), and read_mcp_resource —
+// each with its own permission action, moved under `codepuppy` as host tools (upstream-rehome.ts). Each of them and the
+// local read builtin disables alone.
+describe("AC-12 resource tools: each host resource tool and local read disables alone", () => {
+  for (const target of [undefined, ID_LIST_RESOURCES, ID_READ_RESOURCE, "builtin::read"] as const)
+    it.live(`disabled: ${target ?? "nothing"}`, () =>
+      Effect.gen(function* () {
+        const location = yield* Location.Service
+        fs.writeFileSync(path.join(location.directory, "r.txt"), "readable\n")
+        const { seen, plugin } = resourceRuntime()
+        const { session } = yield* setup({
+          internal: [plugin, ReadTool.Plugin],
+          records: [...NEUTRAL, ...(target ? [disabled(target)] : [])],
+          inside: (ctx) => registerUpstreamRehome(ctx),
+        })
+        const { direct, codeMode } = yield* catalog(session.id)
+        expect(codeMode.filter((name) => name.includes("mcp_resource")).sort()).toEqual(
+          [["codepuppy.list_mcp_resources", ID_LIST_RESOURCES], ["codepuppy.read_mcp_resource", ID_READ_RESOURCE]]
+            .filter(([, canonical]) => canonical !== target)
+            .map(([name]) => name),
+        )
+        expect(direct.includes("read")).toBe(target !== "builtin::read")
+        const listed = yield* codeModeCall(session.id, "codepuppy.list_mcp_resources", { server: "docs" })
+        if (target === ID_LIST_RESOURCES) {
+          expect(listed).toContain(ID_LIST_RESOURCES)
+          expect(seen.lists).toEqual([])
+        } else expect(listed).toContain('"uriTemplate":"docs://{page}"')
+        const read = yield* codeModeCall(session.id, "codepuppy.read_mcp_resource", { server: "docs", uri: "docs://intro" })
+        if (target === ID_READ_RESOURCE) expect(read).toContain(ID_READ_RESOURCE)
+        expect(seen.reads).toEqual(target === ID_READ_RESOURCE ? [] : ["docs:docs://intro"])
+        const local = yield* callRaw(session.id, "read", { path: "r.txt" })
+        if (target === "builtin::read") expect(failure(local)?.message).toContain("builtin::read")
+        else expect(JSON.stringify(local)).toContain("readable")
+      }),
+    )
 })
 
 // #1129 E6 for subtask commands (#1666 Unit E): `/review` with `subtask: true` creates a child session without any tool

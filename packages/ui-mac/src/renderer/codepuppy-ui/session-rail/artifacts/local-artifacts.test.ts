@@ -193,13 +193,29 @@ describe("同次结果:created-or-updated + 原回合那一段", () => {
     expect(items.map((item) => item.path)).toEqual(["child.md", "report.md"])
     expect(reads).not.toContain("ses_late")
   })
+  // 子会话里每次子代理调用都先落一条提示(真引擎 sessions.prompt 在调用返回前受理)。
+  const prompt = (id: string, created: number, text = "You are a subagent spawned by another session."): SessionMessageWithParts => ({
+    info: { id, sessionID: "ses_c", role: "user", time: { created } } as never,
+    parts: [{ id: `${id}-t`, sessionID: "ses_c", messageID: id, type: "text", text } as Part],
+  })
+  const reply = (id: string, ...parts: Part[]): SessionMessageWithParts => ({ info: { id, sessionID: "ses_c", role: "assistant" } as never, parts })
   test("人工追问续用同一个子会话:只认原回合那次子代理调用时段里子会话写的,后来续用写的不归这次运行", async () => {
     const original = page(write("report.md", 10), subagent("ses_c", 12))
     const followUp = page(subagent("ses_c", 32))
     // 同一个子会话:11 写在原回合那次调用(11→12)里;31 写在人工追问续用它的那次调用(31→32)里。
-    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: page(edit("child.md", 11), write("later-child.md", 31)) }
+    const child = [prompt("c_p1", 11), reply("c_a1", edit("child.md", 11)), prompt("c_p2", 31, "再改一版"), reply("c_a2", write("later-child.md", 31))]
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: child }
     const items = await readLocalArtifacts(DIR, "ses", async (id) => pages[id]!, { writes: "created-or-updated", root: () => original })
     expect(items.map((item) => item.path)).toEqual(["child.md", "report.md"])
+  })
+  test("后台子代理:调用一受理就返回(11→12),子会话之后才写完的文件仍归这次;后来续用它的那一轮写的不归", async () => {
+    const original = page(write("report.md", 10), subagent("ses_c", 12))
+    const followUp = page(subagent("ses_c", 41))
+    // 后台子代理的提示可能晚于调用返回才送达(13);它在调用返回之后写了 bg.md(20)。之后人工追问续用它写了 later.md(41)。
+    const child = [prompt("c_p1", 13), reply("c_a1", write("bg.md", 20)), prompt("c_p2", 40, "再加一节"), reply("c_a2", write("later.md", 41))]
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: child }
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => pages[id]!, { writes: "created-or-updated", root: () => original })
+    expect(items.map((item) => item.path)).toEqual(["bg.md", "report.md"])
   })
   test("子代理调用没有完整时段(还在跑)⇒ 证明不了归属,不读它的子会话", async () => {
     const running = tool("subagent", { status: "running", input: { agent: "general" }, metadata: { sessionID: "ses_c", sessionId: "ses_c" }, time: { start: 11 } }, { display: builtin("subagent") })

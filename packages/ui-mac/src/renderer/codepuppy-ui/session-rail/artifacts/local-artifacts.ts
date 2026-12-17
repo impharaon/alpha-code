@@ -207,14 +207,38 @@ function submissionsOf(messages: readonly SessionMessageWithParts[]): Map<string
   return found
 }
 
-/** 只留完成时刻落在这些时段里的工具调用(扫描只看工具调用)。 */
+/**
+ * 人工输入:用户消息里有一段不是引擎合成的文字(合成的回流 / 继续标 `synthetic`)。会话里跑的 shell 命令投影成
+ * 「用户消息 + 紧随的 `${id}:assistant` bash 回执」(services/engine-shapes.ts):它不接管在册运行,也不切原回合,
+ * 与 main 读结局(engine-session-turn.ts)同一条规则。子代理调用交给子会话的提示同样是一条人工输入。
+ */
+export function humanInput(message: SessionMessageWithParts, index: number, messages: readonly SessionMessageWithParts[]): boolean {
+  if (message.info.role !== "user") return false
+  if (messages[index + 1]?.info.id === `${message.info.id}:assistant`) return false
+  return message.parts.some((part) => part.type === "text" && !(part as { synthetic?: boolean }).synthetic)
+}
+
+/**
+ * 只留这些时段里子会话完成的工具调用(扫描只看工具调用)。一个时段从调用开始,到子会话里这次提示之后的下一条人工输入为止
+ * (以消息先后为准):后台子代理在调用返回之后仍在原回合里写,照样归这次;后来续用这个子会话的那一轮不归它。
+ * 这次提示 = 调用开始之后子会话里的第一条人工输入;下一条 = 其后、且晚于调用结束才出现的那条。
+ */
 function withinWindows(messages: readonly SessionMessageWithParts[], windows: readonly Window[]): SessionMessageWithParts[] {
-  return messages.map((message) => ({
+  const prompts = messages.flatMap((message, index) => {
+    const created = (message?.info as { time?: { created?: unknown } } | undefined)?.time?.created
+    return humanInput(message, index, messages) && finite(created) ? [{ index, created }] : []
+  })
+  const bounds = windows.map((window) => {
+    const own = prompts.findIndex((prompt) => prompt.created >= window.start)
+    const next = prompts.find((prompt, i) => i > own && prompt.created > window.end)
+    return { ...window, before: next?.index ?? Infinity }
+  })
+  return messages.map((message, index) => ({
     ...message,
     parts: (message?.parts ?? []).filter((part) => {
       if (part?.type !== "tool") return false
       const end = timeOf(part)?.end
-      return finite(end) && windows.some((window) => end >= window.start && end <= window.end)
+      return finite(end) && bounds.some((bound) => end >= bound.start && (end <= bound.end || index < bound.before))
     }),
   }))
 }

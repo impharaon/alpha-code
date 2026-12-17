@@ -4,18 +4,7 @@
 // 零 DOM、零 window.api;读消息由调用方给。
 import type { AutomationRunRecord } from "../../../shared/automation-types"
 import { PROJECT_HIDDEN_DIR } from "../../../shared/project-hidden-dir"
-import { readLocalArtifacts, type LocalArtifact, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
-
-/**
- * 人工输入:用户消息里有一段不是引擎合成的文字(合成的回流 / 继续标 `synthetic`)。会话里跑的 shell 命令投影成
- * 「用户消息 + 紧随的 `${id}:assistant` bash 回执」(services/engine-shapes.ts):它不接管在册运行,也不切原回合,
- * 与 main 读结局(engine-session-turn.ts)同一条规则。
- */
-function humanInput(message: SessionMessageWithParts, index: number, messages: readonly SessionMessageWithParts[]): boolean {
-  if (message.info.role !== "user") return false
-  if (messages[index + 1]?.info.id === `${message.info.id}:assistant`) return false
-  return message.parts.some((part) => part.type === "text" && !(part as { synthetic?: boolean }).synthetic)
-}
+import { humanInput, readLocalArtifacts, type LocalArtifact, type SessionMessageWithParts } from "../../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 /**
  * 原回合:原输入那条到下一条人工输入之前。`promptId` 缺席(旧记录)时,本机运行的会话是这次运行新建的,第一条人工输入就是

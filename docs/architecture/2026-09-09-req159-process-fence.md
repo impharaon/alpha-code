@@ -249,7 +249,7 @@ U1 只出了 arm64,并明写将来出 Intel / universal 时若漏第二份,x64 �
   不是修复:登录 shell 的写入面仍然结构上枚举不了(基线 I3)。
 - 用户亲手打开启动集合外的合格项目后,由 main 当场签发、sidecar 消费,已有终端/MCP 和之后的助手写工具都可写;未放行目录仍拒写。
   2026-11-19 的签名、hardened-runtime G0 验过已有/新 child、另一目录零落盘、绑定回放、自签 50 臂与两个坏 profile 对照。
-  每臂文件、pid、顺序与耗时见[实施验据](../specs/child-process-write-fence/plan.md)。
+  每臂文件、pid、顺序与耗时见[实施验据（固定版本）](https://github.com/impharaon/alpha-code/blob/aa3382b5b719bb17964ff336099f64f4f5917f9f/docs/specs/child-process-write-fence/plan.md)。
 - 项目深链接已由 main 递送并由 renderer 缓冲,现有消费者只挂在 `LegacyLayout`;默认 `NewLayout` 不消费该缓冲
   (`packages/codepuppy-app/src/pages/layout-new.tsx:10`)。此能力属于编排者记录的 pending intent,不在本变更补齐。
   深链交付和 tab 写回不产生写资格;spec v3 的 AC-08 以恢复出目录被改写的会话到达未登记目录,显示说明后经「打开项目」选中,同代同 renderer 当场可写。

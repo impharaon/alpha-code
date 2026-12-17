@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 
-test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、切档没生效时空闲不算结算、同项唤起、撤回与精确读取(engine-session-turn.cases.ts,8 条)", () => {
+test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、切档没生效时空闲不算结算、同项唤起、跨页读原回合、原输入被编辑移走即待确认、撤回与精确读取(engine-session-turn.cases.ts,10 条)", () => {
   const result = Bun.spawnSync({
     cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "engine-session-turn.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
@@ -12,7 +12,7 @@ test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引�
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
   expect(output.match(/(\d+) fail\b/)?.[1], output).toBe("0")
-  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("8")
+  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("10")
 }, 300_000)
 
 // I-05 契约 C(design upgrade-fewer-takeovers §4):引擎记下的失败原因可能带 Code Puppy 的登记码前缀
@@ -89,6 +89,19 @@ test("读结果止于下一条人工输入:追问那一轮不算这次运行;合
   }
   expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "站会摘要已写好" })
   expect(calls).toHaveLength(2)
+})
+
+test("原输入已不在会话里(编辑重发移走):翻完所有页也找不到 ⇒ 待确认,不拿最新一页里人工回合的结局冒充这次运行", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  // 最新一页是人工回合:结算成功、带回复 —— 退回读最新一页就会把它记成原运行的「已完成」。
+  const pages = [
+    { data: [{ id: "msg_i9", type: "idle", outcome: "succeeded" }, { id: "msg_a9", type: "assistant", content: [{ type: "text", text: "人工回合的回复" }] }, { id: "msg_edit", type: "user", text: "改过的输入" }], cursor: { next: "page-2" } },
+    { data: [{ id: "msg_i0", type: "idle", outcome: "failed" }], cursor: {} },
+  ]
+  const calls: Array<{ cursor?: string }> = []
+  const client = { message: { list: async (args: { cursor?: string }) => (calls.push(args), args.cursor ? pages[1] : pages[0]) } }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: false })
+  expect(calls.map((call) => call.cursor ?? "first")).toEqual(["first", "page-2"])
 })
 
 test("会话里跑的 shell 命令不切原回合(无人值守 AC-06):它之后的回复与空闲仍是这次运行的结局", async () => {

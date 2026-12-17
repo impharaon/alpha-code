@@ -101,7 +101,10 @@ mock.module("./engine-client", () => ({
         // [#1592] 引擎建不出临时会话(2.x 客户端对非 2xx 抛 ClientError)。
         if (engine.down) throw new Error("UnexpectedStatus")
         engine.created.push(args)
-        return { id: `sess-${engine.created.length}` }
+        const id = `sess-${engine.created.length}`
+        // 新建的会话里没有消息:用例之间会话号会重复,上一个用例送达的原输入不留在这个新会话里(引擎按原输入找回合)。
+        for (const key of engine.delivered) if (key.startsWith(`${id}/`)) engine.delivered.delete(key)
+        return { id }
       },
       prompt: async (args: { sessionID: string; id?: string; delivery?: "queue" | "steer"; resume?: boolean }) => {
         engine.prompted.push(args)

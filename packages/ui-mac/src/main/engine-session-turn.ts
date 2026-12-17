@@ -117,8 +117,10 @@ export type AutomationTurnResult =
   | { settled: true; outcome: string; reply: string; reason?: string; errorType?: string }
   | { settled: false }
 
-/** 人工输入:用户发的消息(引擎合成的「继续」不算)或用户执行的终端命令;下一条人工输入开始的是后续回合。 */
-// 会话里跑的 shell 命令不接管在册运行(无人值守 AC-06),也不切原回合:只有用户消息(引擎合成的继续除外)算人工输入。
+/**
+ * 人工输入:用户发的消息(引擎合成的「继续」不算);下一条人工输入开始的是后续回合。会话里跑的 shell 命令不接管在册运行
+ * (无人值守 AC-06),也不切原回合。
+ */
 const humanInput = (message: Listed & { metadata?: Record<string, unknown> }) => message.type === "user" && message.metadata?.codepuppyContinue !== true
 
 /** 从新到旧翻页找原输入;返回比它新、且在下一条人工输入之前的那段(新在前)。原输入不在会话里 ⇒ undefined。读不到直接抛。 */
@@ -146,11 +148,12 @@ async function originalTurnDesc(client: EngineClient, ref: StagedInputRef, signa
 
 /**
  * 精确读原输入之后的结局(DESIGN-desktop-execution-feedback §4.2):只看原输入到下一条人工输入之间,用户后来在原会话里追问的
- * 那一轮不算这次运行。原回合里还没有空闲结算 ⇒ `settled: false`。原输入不在消息里(旧会话)时退回读最新一页。读不到直接抛。
+ * 那一轮不算这次运行。原回合里还没有空闲结算 ⇒ `settled: false`。原输入不在消息里(编辑重发移走了它,或还没送达)同样
+ * `settled: false` —— 记录保持待确认,不拿最新一页(那可能是人工回合)冒充这次运行的结局。读不到直接抛。
  */
 export async function readAutomationTurnResult(client: EngineClient, ref: StagedInputRef, signal: AbortSignal | undefined): Promise<AutomationTurnResult> {
-  const turn = await originalTurnDesc(client, ref, signal)
-  const messages = turn ?? ((await client.message.list({ sessionID: ref.sessionID, order: "desc", limit: 50 }, { signal })) as { data: Listed[] }).data
+  const messages = await originalTurnDesc(client, ref, signal)
+  if (!messages) return { settled: false }
   const idle = messages.find((message) => message.type === "idle")
   if (!idle) return { settled: false }
   const reason = idle.error?.message ? (parseFailureCode(idle.error.message)?.text ?? idle.error.message) : undefined

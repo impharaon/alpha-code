@@ -153,6 +153,53 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded" })
   }, 60_000)
 
+  // DESIGN §4.2 / R1 审计 #4:结局只从原输入到下一条人工输入之间读;原运行与人工回合结局相反,读错一段就记反。
+  test("原输入在第一页之外:原运行成功、之后多轮人工追问且最后一轮失败 ⇒ 翻页读到原运行的成功,不是人工回合的失败", async () => {
+    model.status = 200
+    model.delayMs = 0
+    try {
+      const ref = await staged()
+      expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+      await client.experimental.session.wait({ sessionID: ref.sessionID })
+      for (let i = 0; i < 20; i++) {
+        await client.session.prompt({ sessionID: ref.sessionID, text: `再看一眼 ${i}` })
+        await client.experimental.session.wait({ sessionID: ref.sessionID })
+      }
+      model.status = 400
+      await client.session.prompt({ sessionID: ref.sessionID, text: "最后再改一下" })
+      await client.experimental.session.wait({ sessionID: ref.sessionID })
+      const newest = (await client.message.list({ sessionID: ref.sessionID, order: "desc", limit: 50 })).data as Array<{ id: string; type: string; outcome?: string }>
+      expect(newest.some((message) => message.id === ref.promptID), "原输入应在第一页之外").toBe(false)
+      expect(newest.find((message) => message.type === "idle")?.outcome).toBe("failed")
+      expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded", reply: REPLY })
+    } finally {
+      model.status = 200
+      model.delayMs = 400
+    }
+  }, 120_000)
+
+  test("原输入被编辑重发移走(revert 到原输入再发):最新是失败的人工回合 ⇒ 待确认,不拿它结算原运行", async () => {
+    model.status = 200
+    model.delayMs = 0
+    try {
+      const ref = await staged()
+      expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
+      await client.experimental.session.wait({ sessionID: ref.sessionID })
+      expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded" })
+      await client.session.revert.stage({ sessionID: ref.sessionID, messageID: ref.promptID })
+      model.status = 400
+      await client.session.prompt({ sessionID: ref.sessionID, text: "改过的输入" })
+      await client.experimental.session.wait({ sessionID: ref.sessionID })
+      const all = (await client.message.list({ sessionID: ref.sessionID, order: "desc", limit: 50 })).data as Array<{ id: string; type: string; outcome?: string }>
+      expect(all.some((message) => message.id === ref.promptID), "编辑重发后原输入应已移走").toBe(false)
+      expect(all.find((message) => message.type === "idle")?.outcome).toBe("failed")
+      expect(await readAutomationTurnResult(client, ref, undefined)).toEqual({ settled: false })
+    } finally {
+      model.status = 200
+      model.delayMs = 400
+    }
+  }, 60_000)
+
   test("唤起之前撤回:原输入不在了,迟到的 PATCH 回冲突、无可启动项,模型一次都没被调用", async () => {
     const calls = model.calls
     const ref = await staged()

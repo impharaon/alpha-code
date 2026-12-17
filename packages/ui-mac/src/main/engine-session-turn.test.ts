@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 
-test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、同项唤起、撤回与精确读取(engine-session-turn.cases.ts,7 条)", () => {
+test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、切档没生效时空闲不算结算、同项唤起、撤回与精确读取(engine-session-turn.cases.ts,8 条)", () => {
   const result = Bun.spawnSync({
     cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "engine-session-turn.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
@@ -12,7 +12,7 @@ test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引�
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
   expect(output.match(/(\d+) fail\b/)?.[1], output).toBe("0")
-  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("7")
+  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("8")
 }, 300_000)
 
 // I-05 契约 C(design upgrade-fewer-takeovers §4):引擎记下的失败原因可能带 Code Puppy 的登记码前缀

@@ -238,6 +238,7 @@ last_reviewed: 2026-12-16
 ### 偏离记录
 - 检索合并与来源诊断实际落在 `ui/renderer/extensions/plugin-source-results.tsx`（`extension-hub.tsx` 只接线）；阶段文案键在 `ext-package-presentation.ts`，文案在 `i18n/zh.ts`、`en.ts`。
 - `PLUGIN_SOURCE_ORDER` 与 `allPluginSourcesSucceeded` 从依赖 Node 的 `ui/main/plugin-sources.ts` 移到 `ui/shared/plugin-install.ts`，main 原样导出，renderer 用同一判定（规则不变）。
+- 连接测试回执类型 `ConnectorAttemptV1` 与 `PackageActionResult.attempts` 落在 `ui/shared/extension-status-projection.ts`（preload 已引用该类型，通道不变）。
 
 ## X 跨段取证与真机（设计 §4.6、spec 报告覆盖 9.2/9.4）
 

@@ -77,8 +77,13 @@ export type InstallReference =
 export type InstallResult =
   | { status: "installed"; packageId: string; scopeKey: string; operationId: string; nextAction: "none" | "prompt_api_key" | "prompt_oauth" }
   | { status: "failed"; code: "unknown_entry" | "invalid_package" | "source_changed" | "denied" | "io" }
+/**
+ * C2 / AC-12:一次「测试连接」里某个组件的本次结果,取自同一次收敛在它实际适用的位置上的观测。
+ * 有一处明确失败就是 failed(原因只用观测带回的);全部位置都连上才是 connected;其余(等待中、未载入、无可归属的观测)是 unconfirmed。
+ */
+export type ConnectorAttemptV1 = { componentId: string; outcome: "connected" | "failed" | "unconfirmed"; reason?: string }
 export type PackageActionResult =
-  | { ok: true; status: ExtensionStatusProjectionV1 }
+  | { ok: true; status: ExtensionStatusProjectionV1; attempts?: readonly ConnectorAttemptV1[] }
   | { ok: false; code: "not_found" | "conflict" | "invalid_input" | "credential_rejected" | "io"; message?: string }
 export type ConnectorAuthFailureCode = "invalid_client" | "unrecognized_client_id" | "access_denied" | "expired" | "cancelled" | "transport"
 export type ConnectorAuthFailure = { code: ConnectorAuthFailureCode; message: string }

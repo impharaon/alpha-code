@@ -28,7 +28,7 @@ import { mcpPluginTargetPath, readMcpLeafStrict, validateServer } from "./ext-co
 import { projectScopeIdentity } from "./packages-store/queries"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
-import type { ExtensionConvergence, ExtensionTarget } from "../shared/extension-status-projection"
+import type { ConnectorAttemptV1, ExtensionConvergence, ExtensionTarget } from "../shared/extension-status-projection"
 import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
 
 import { officialRuntimeParent } from "./official-connector-recipes"
@@ -36,7 +36,23 @@ import { officialAvailabilityPublished, settleOfficialConnectorCredential } from
 import { credentialReferenceGuard, planCredentialStores } from "./process-fence-plan"
 import { fenceRealpath } from "./process-fence-profile"
 
-export type PackageMcpActivationV1 = { directory: string; name: string; status: string; detail?: string }
+/** `owner`:applyAt 这一处实际选中的已装包图、它的范围与图节点(C2);没有选中任何安装记录时缺席。 */
+export type PackageMcpActivationV1 = { directory: string; name: string; status: string; detail?: string; owner?: { packageId: string; scopeKey: string; componentId: string } }
+
+const ATTEMPT_FAILED = new Set(["failed", "disabled", "needs_auth", "needs_client_registration", "unavailable"])
+
+/**
+ * C2 / AC-12:同一次收敛的结果按(包、范围、图节点)归到组件,同名的其它范围被筛掉。一处明确失败 ⇒ failed,原因只取观测带回的;
+ * 至少一处、且全部都连上 ⇒ connected;其余 ⇒ unconfirmed。
+ */
+export function connectorAttemptsOf(results: readonly PackageMcpActivationV1[], key: { packageId: string; scopeKey: string }, componentIds: readonly string[]): ConnectorAttemptV1[] {
+  return componentIds.map((componentId) => {
+    const mine = results.filter((result) => result.owner?.packageId === key.packageId && result.owner.scopeKey === key.scopeKey && result.owner.componentId === componentId)
+    const failed = mine.find((result) => ATTEMPT_FAILED.has(result.status))
+    if (failed) return { componentId, outcome: "failed", ...(failed.detail ? { reason: failed.detail } : {}) }
+    return mine.length && mine.every((result) => result.status === "connected") ? { componentId, outcome: "connected" } : { componentId, outcome: "unconfirmed" }
+  })
+}
 
 export type ManagedMcpConvergenceDeps = {
   purpose?: EnginePurpose
@@ -243,9 +259,12 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps, supersede
   try {
     const client = engineClient(await deps.awaitServer())
     const directories = scope === "all" ? [...new Set([directory, ...(await client.debug.location.list()).map(location => location.directory)])] : [...scope]
-    results = await Promise.all(directories.map(target => {
+    results = await Promise.all(directories.map(async target => {
       const selected = inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target) && item.record.desiredState === "enabled") ?? inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target)) ?? inputs.find(item => !item.graph?.effect && item.record.desiredState === "enabled") ?? inputs.find(item => !item.graph?.effect)
-      return applyAt(client, target, name, selected?.record, selected?.graph, selected?.inputs ?? missing, restart)
+      const result = await applyAt(client, target, name, selected?.record, selected?.graph, selected?.inputs ?? missing, restart)
+      const graph = selected?.graph
+      const node = graph && [graph.root, ...graph.children].find(item => item.kind === "mcp" && item.name === name)
+      return graph && node ? { ...result, owner: { packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "", componentId: node.componentId } } : result
     }))
   } catch { results = [{ directory, name, status: "unavailable", detail: "Engine is unavailable; installed content is retained" }] }
   for (const { record, graph } of candidates) {

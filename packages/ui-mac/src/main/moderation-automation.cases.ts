@@ -38,6 +38,10 @@ const engine: {
   delivered: Set<string>
   /** 一次性故障:POST 在受理后 / 受理前断开;PATCH、读取断开。 */
   faults: { prompt?: "after-admit" | "before-admit"; update?: "after-apply" | "before-apply"; read?: number; wait?: number; list?: number }
+  /** 原回合在引擎里的结局(缺省:被中断过即 interrupted,否则 succeeded)。 */
+  outcome?: string
+  /** 会话建好之后(测试在这一刻改磁盘权限等)。 */
+  onCreate?: () => void
   /** 之后还有几次 PATCH 在生效之前断开(唤起回执丢失、重试也被吞的那一段)。 */
   updateDrops?: number
   /** 断在生效之前的那次 PATCH,迟到后才落到引擎(原项已不在就回冲突,不重建)。 */
@@ -56,7 +60,7 @@ const notices: Array<{ title: string; body: string }> = []
 /** 主进程结构日志(§4.6 RUN 观测的判据读它)。 */
 const logs: Array<{ message: string; fields: Record<string, unknown> }> = []
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
-const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
+const runFiles: Array<{ dir: string; runId: string; files: Record<string, string> }> = []
 
 /** 主进程发给窗口的 `automation-event`:自动化左栏只在收到它时刷新(DESIGN-v033-shell-layout-a11y §4.4)。 */
 const sent: Array<{ channel: string; event: unknown }> = []
@@ -86,10 +90,11 @@ mock.module("./logging", () => ({ getLogger: () => ({ log: (message: string, fie
 mock.module("./codepuppy-installs", () => ({ codepuppyGlobalRoot: () => ROOT }))
 mock.module("./codepuppy-user-workspace", () => ({ saveVisibleOutputs: () => {} }))
 mock.module("./codepuppy-workdir", () => ({
-  writeRunFiles: (_dir: string, runId: string, files: Record<string, string>) => {
-    runFiles.push({ runId, files })
+  writeRunFiles: (dir: string, runId: string, files: Record<string, string>) => {
+    runFiles.push({ dir, runId, files })
     return { ok: true as const, dir: join(ROOT, "runs", runId) }
   },
+  readRunFile: (dir: string, runId: string, name: string) => runFiles.findLast((entry) => entry.dir === dir && entry.runId === runId && entry.files[name])?.files[name],
 }))
 // `#1667`:main 经 OpenCode 2 的客户端(engine-client.ts)打引擎 —— 建会话直接返回会话、非 2xx 抛错;回复由
 // engine-session-turn.ts 从 prompt → wait → 消息列表(新的在前)里读。替身照这个形状。
@@ -101,6 +106,7 @@ mock.module("./engine-client", () => ({
         // [#1592] 引擎建不出临时会话(2.x 客户端对非 2xx 抛 ClientError)。
         if (engine.down) throw new Error("UnexpectedStatus")
         engine.created.push(args)
+        engine.onCreate?.()
         return { id: `sess-${engine.created.length}` }
       },
       prompt: async (args: { sessionID: string; id?: string; delivery?: "queue" | "steer"; resume?: boolean }) => {
@@ -179,7 +185,7 @@ mock.module("./engine-client", () => ({
         const interrupted = engine.interrupted.some((entry) => (entry as { sessionID: string }).sessionID === args.sessionID)
         return {
           data: [
-            { type: "idle", outcome: interrupted ? "interrupted" : "succeeded" },
+            { type: "idle", outcome: engine.outcome ?? (interrupted ? "interrupted" : "succeeded") },
             { type: "assistant", content: [{ type: "text", text: "done" }] },
             { id: original, type: "user" },
           ],
@@ -192,7 +198,7 @@ mock.module("./engine-client", () => ({
 const { initModerationKeywords, resetModerationKeywordsForTests, MODERATION_BLOCKED_REASON } = await import(
   "./moderation-keywords"
 )
-const { saveAutomation, getAutomation, readAutomationState, writeAutomationState, recordAutomationRun } = await import("./codepuppy-automations")
+const { saveAutomation, getAutomation, readAutomationState, writeAutomationState, recordAutomationRun, automationsRoot } = await import("./codepuppy-automations")
 mock.module("./cloud-ipc", () => ({ waitForSessionCloudRuns: async () => {} }))
 const { startAutomationScheduler, runAutomationNow, rearmAutomations, automationRunningSince, automationActiveRun, stopAutomationRun, interruptAutomationRun, waitForAutomationIdle, getPlannedFireAt, recheckAutomationRun, setRecheckRetryForTests } = await import("./automation-scheduler")
 // 后台补核退避在用例之间默认不触发(它会与别的用例抢同一个假引擎的一次性故障);需要它的用例自己换短序列。
@@ -559,8 +565,10 @@ test("FIFO 排队、同任务去重，热重载在当前任务后优先完成", 
   expect(syncedDirectories.at(-1)).toEqual([])
 })
 
-test("主引擎重启中断运行，留失败记录并释放 FIFO", async () => {
+// R1 审计 #3:换代本身不是结局的证据 —— 原回合可能在旧代已经跑完。先记待确认并释放 FIFO,补核按原回合事实结算。
+test("主引擎重启中断运行:释放 FIFO、先记待确认(不写失败);引擎记下原回合被中断后,补核结算为失败", async () => {
   resetModerationKeywordsForTests()
+  freshRun()
   expect(saveAutomation(makeTask("engine-restart", "任务")).ok).toBe(true)
   const entered = Promise.withResolvers<void>()
   engine.onWait = signal => new Promise((_resolve, reject) => {
@@ -569,13 +577,19 @@ test("主引擎重启中断运行，留失败记录并释放 FIFO", async () => 
   })
   const run = runAutomationNow("engine-restart")
   await entered.promise
+  // 换代期间引擎读不到(后台补核也读不到),原回合在引擎里记成被中断。
+  engine.faults.read = 1_000
+  engine.outcome = "interrupted"
   interruptAutomationRun()
   try { await run }
   finally { engine.onWait = undefined }
-  expect(getAutomation("engine-restart")!.lastRun).toMatchObject({ status: "failed", summary: "主引擎已重启，本次任务已中断。" })
+  const pending = getAutomation("engine-restart")!.lastRun!
+  expect(pending).toMatchObject({ status: "unconfirmed", association: { endRequest: "engine-exit" } })
   expect(automationRunningSince("engine-restart")).toBeNull()
+  engine.faults.read = 0
+  const settled = await recheckAutomationRun("engine-restart", pending.runId!)
+  expect(settled).toMatchObject({ ok: true, record: { status: "failed", summary: "主引擎已重启，本次任务已中断。" } })
 })
-
 
 // Integration: real scheduler, store and timer dispatch; only the engine wait is held.
 test("once 任务运行与排队时重排不重复，完成后不再补跑", async () => {
@@ -642,6 +656,8 @@ function freshRun() {
   engine.lateAdmit = undefined
   engine.lateUpdate = undefined
   engine.updateDrops = undefined
+  engine.outcome = undefined
+  engine.onCreate = undefined
   engine.onWait = undefined
   engine.onPrompt = undefined
   notices.length = 0
@@ -769,9 +785,9 @@ test("AC-02 唤起之后停止:先撤回同一项、精确读到已送达再中�
   expect(notices).toEqual([])
 })
 
-test("AC-02 停止收尾时引擎读不到:运行位继续占着,不凭停止宣称已停下;引擎换代后这一代的运行责任结束", async () => {
+test("AC-02 停止收尾时引擎读不到:运行位继续占着;停止意图先落盘,换代时缺证记待确认、不发失败通知;原回合其实已在旧代完成 ⇒ 补核记成功、通知一次", async () => {
   freshRun()
-  expect(saveAutomation(makeTask("stop-dark", "任务")).ok).toBe(true)
+  expect(saveAutomation(notifiedTask("stop-dark")).ok).toBe(true)
   const entered = Promise.withResolvers<void>()
   engine.onWait = (signal) => new Promise((_resolve, reject) => {
     entered.resolve()
@@ -781,14 +797,48 @@ test("AC-02 停止收尾时引擎读不到:运行位继续占着,不凭停止宣
   await entered.promise
   engine.faults.read = 1_000
   expect(stopActive("stop-dark")).toEqual({ ok: true })
+  expect(getAutomation("stop-dark")!.lastRun).toMatchObject({ status: "unconfirmed", association: { endRequest: "user-stop" } })
   await Bun.sleep(1_500)
   expect(automationRunningSince("stop-dark"), "读不到原输入时不能放运行位").not.toBeNull()
   expect(automationActiveRun("stop-dark")?.progress.status).toBe("stopping")
   interruptAutomationRun()
   await run
-  engine.faults.read = 0
-  expect(getAutomation("stop-dark")!.lastRun).toMatchObject({ status: "failed", summary: "主引擎已重启，本次任务已中断。" })
+  const pending = getAutomation("stop-dark")!.lastRun!
+  expect(pending).toMatchObject({ status: "unconfirmed", stage: "stop", association: { endRequest: "user-stop" } })
   expect(automationRunningSince("stop-dark")).toBeNull()
+  expect(notices).toEqual([])
+  // 新一代引擎读得到了:原回合在旧代已经跑完(没被中断)⇒ 保留完成结果,通知一次;再读回不重复。
+  engine.faults.read = 0
+  expect(await recheckAutomationRun("stop-dark", pending.runId!)).toMatchObject({ ok: true, record: { status: "ok", runId: pending.runId } })
+  expect(notices).toHaveLength(1)
+  await recheckAutomationRun("stop-dark", pending.runId!)
+  expect(notices).toHaveLength(1)
+})
+
+test("AC-02 停止后已中断但结局读断、随后换代:记待确认;补核读到原回合被中断 ⇒ 记已停止,手动停止不通知", async () => {
+  freshRun()
+  expect(saveAutomation(notifiedTask("stop-read-drop")).ok).toBe(true)
+  const entered = Promise.withResolvers<void>()
+  engine.onWait = (signal) =>
+    engine.interrupted.length
+      ? Promise.resolve()
+      : new Promise((_resolve, reject) => {
+          entered.resolve()
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+        })
+  const run = runAutomationNow("stop-read-drop")
+  await entered.promise
+  engine.faults.list = 1_000
+  expect(stopActive("stop-read-drop")).toEqual({ ok: true })
+  await until(() => engine.interrupted.length > 0, "interrupt sent")
+  await Bun.sleep(300)
+  interruptAutomationRun()
+  await run
+  const pending = getAutomation("stop-read-drop")!.lastRun!
+  expect(pending).toMatchObject({ status: "unconfirmed", association: { endRequest: "user-stop" } })
+  engine.faults.list = 0
+  expect(await recheckAutomationRun("stop-read-drop", pending.runId!)).toMatchObject({ ok: true, record: { status: "stopped", summary: "已手动停止" } })
+  expect(notices).toEqual([])
 })
 
 test("AC-02 到达原有时限(唤起之后):同样撤回、中断后记 timeout,结局通知一次", async () => {
@@ -966,6 +1016,97 @@ test("AC-02 回执丢失后原输入迟到受理:撤清之前原会话、原输�
   expect(rendererRunRecord(checked.record).target).toMatchObject({ kind: "local-session", sessionID: sessionId })
   expect(rendererTask(getAutomation("late-open")!).lastRun!.target).toMatchObject({ sessionID: sessionId })
   expect(engine.updates.filter((update) => update.inboxID === promptId)).toHaveLength(0)
+})
+
+test("R1 #5 结果读断后任务改了项目与指令:补核仍写回原项目的原 run 目录,status.json 记取槽时的指令", async () => {
+  freshRun()
+  runFiles.length = 0
+  // 运行里读三次 + 运行结束后的那次后台补核都读不到。
+  engine.faults.list = 4
+  expect(saveAutomation(notifiedTask("snap-1")).ok).toBe(true)
+  expect(await runAutomationNow("snap-1")).toEqual({ ok: true })
+  const pending = getAutomation("snap-1")!.lastRun!
+  expect(pending).toMatchObject({ status: "unconfirmed", stage: "result" })
+  await until(() => engine.faults.list === 0, "background recheck read")
+  await Bun.sleep(50)
+  const otherProject = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-r1-moved-"))
+  expect(saveAutomation({ ...getAutomation("snap-1")!, target: { projectDir: otherProject }, prompt: "改过的指令" }).ok).toBe(true)
+  expect(await recheckAutomationRun("snap-1", pending.runId!)).toMatchObject({ ok: true, record: { status: "ok" } })
+  const writes = runFiles.filter((entry) => entry.runId === pending.runId)
+  expect(writes.length).toBeGreaterThan(1)
+  expect(writes.every((entry) => entry.dir === PROJECT)).toBe(true)
+  const final = JSON.parse(writes.at(-1)!.files["status.json"]!) as { status: string; prompt: string }
+  expect(final).toMatchObject({ status: "ok", prompt: "每天把测试跑一遍并写个小结" })
+  expect(runFiles.some((entry) => entry.dir === otherProject)).toBe(false)
+})
+
+/** 主进程对这次运行的结算写入尝试(日志里的那一行)。 */
+const settleAttempts = (runId: string | undefined) => logs.filter((entry) => entry.message === "automation: run settled" && entry.fields.runId === runId && entry.fields.written === false).length
+
+test("R1 #6 暂存前关联写不进磁盘:不发 POST、删掉空会话、不通知;磁盘恢复后补核按没开始结算,只通知一次", async () => {
+  freshRun()
+  logs.length = 0
+  expect(saveAutomation(notifiedTask("disk-assoc")).ok).toBe(true)
+  const store = automationsRoot()
+  let runId: string | undefined
+  engine.onCreate = () => {
+    runId = getAutomation("disk-assoc")!.lastRun!.runId
+    fs.chmodSync(store, 0o555)
+  }
+  try {
+    expect(await runAutomationNow("disk-assoc")).toEqual({ ok: true })
+    // 运行收尾与随后的后台补核都试过写终态、都没写进去。
+    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only", 10_000)
+  } finally {
+    fs.chmodSync(store, 0o755)
+  }
+  expect(engine.prompted).toHaveLength(0)
+  expect(notices).toEqual([])
+  expect(getAutomation("disk-assoc")!.lastRun).toMatchObject({ runId, status: "unconfirmed", stage: "create" })
+  expect(await recheckAutomationRun("disk-assoc", runId!)).toMatchObject({ ok: true, record: { status: "failed", reasonCode: "automation-run-not-ready" } })
+  expect(notices).toHaveLength(1)
+})
+
+test("R1 #6 存储从一开始就不可写:不发 POST、不通知、不广播磁盘上没有的终态", async () => {
+  freshRun()
+  logs.length = 0
+  sent.length = 0
+  expect(saveAutomation(notifiedTask("disk-none")).ok).toBe(true)
+  const store = automationsRoot()
+  fs.chmodSync(store, 0o555)
+  try {
+    expect(await runAutomationNow("disk-none")).toEqual({ ok: true })
+    await until(() => logs.some((entry) => entry.message === "automation: run settled" && entry.fields.written === false), "settle while the store is read-only", 10_000)
+  } finally {
+    fs.chmodSync(store, 0o755)
+  }
+  expect(engine.prompted).toHaveLength(0)
+  expect(notices).toEqual([])
+  expect(sent.filter((entry) => (entry.event as { type?: string }).type === "run-finished")).toEqual([])
+  expect(getAutomation("disk-none")!.history ?? []).toEqual([])
+})
+
+test("R1 #6 终态写不进磁盘:不通知、磁盘上仍是待确认;恢复后补核按原回合结算,只通知一次", async () => {
+  freshRun()
+  logs.length = 0
+  expect(saveAutomation(notifiedTask("disk-final")).ok).toBe(true)
+  const store = automationsRoot()
+  engine.onWait = async () => { fs.chmodSync(store, 0o555) }
+  let runId: string | undefined
+  try {
+    expect(await runAutomationNow("disk-final")).toEqual({ ok: true })
+    runId = getAutomation("disk-final")!.lastRun!.runId
+    await until(() => settleAttempts(runId) >= 2, "settle attempts while the store is read-only", 10_000)
+  } finally {
+    fs.chmodSync(store, 0o755)
+    engine.onWait = undefined
+  }
+  expect(notices).toEqual([])
+  expect(getAutomation("disk-final")!.lastRun).toMatchObject({ runId, status: "unconfirmed", stage: "activate" })
+  expect(await recheckAutomationRun("disk-final", runId!)).toMatchObject({ ok: true, record: { status: "ok" } })
+  expect(notices).toHaveLength(1)
+  await recheckAutomationRun("disk-final", runId!)
+  expect(notices).toHaveLength(1)
 })
 
 test("§4.1 停止只认 runId:旧按钮带着别的 runId 停不到这一次", async () => {

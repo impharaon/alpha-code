@@ -113,22 +113,29 @@ export function saveAutomation(task: AutomationTask): { ok: true } | ({ ok: fals
 /**
  * 按 runId 原位合并一次运行记录(DESIGN-desktop-execution-feedback §4.1):同一次运行只有一条记录,开始、转待确认、
  * 结算与补核都更新这一条;已知终态不被待确认盖回去。读、改、写之间不等任何东西(与改动队列的约定相同,见 automation-ipc)。
- * 没有 runId 的记录(旧形状)照旧插在最前。返回合并前那一条与落盘的那一条;任务已删除返回 null。
+ * 没有 runId 的记录(旧形状)照旧插在最前。返回合并前那一条、磁盘上此刻那一条与这次是否真的写进去;任务已删除返回 null。
  */
-export function recordAutomationRun(taskId: string, record: AutomationRunRecord): { previous?: AutomationRunRecord; stored: AutomationRunRecord } | null {
+export function recordAutomationRun(
+  taskId: string,
+  record: AutomationRunRecord,
+): { previous?: AutomationRunRecord; stored: AutomationRunRecord; written: boolean } | null {
   const task = getAutomation(taskId)
   if (!task) return null
   const history = [...(task.history ?? [])]
   const index = record.runId ? history.findIndex((entry) => entry.runId === record.runId) : -1
   const previous = index >= 0 ? history[index] : undefined
-  if (previous && previous.status !== "unconfirmed" && record.status === "unconfirmed") return { previous, stored: previous }
+  if (previous && previous.status !== "unconfirmed" && record.status === "unconfirmed") return { previous, stored: previous, written: false }
   if (index >= 0) history[index] = record
   else history.unshift(record)
   task.history = history.slice(0, AUTOMATION_DEFAULTS.historyKeep)
   task.lastRun = task.history[0]
   const saved = saveAutomation(task)
-  if (!saved.ok) getLogger().warn("automation: history write failed", saved.reason)
-  return { ...(previous ? { previous } : {}), stored: record }
+  // 没写进去:磁盘上仍是合并前那一条(或没有),调用方据 written 决定发不发请求、发不发通知。
+  if (!saved.ok) {
+    getLogger().warn("automation: history write failed", saved.reason)
+    return { ...(previous ? { previous } : {}), stored: previous ?? record, written: false }
+  }
+  return { ...(previous ? { previous } : {}), stored: record, written: true }
 }
 
 export function deleteAutomation(id: string): { ok: true } | { ok: false; reason: string } {

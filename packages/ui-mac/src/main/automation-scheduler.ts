@@ -14,7 +14,6 @@ import { readAutomationDenial } from "./automation-run-outcome"
 import { watchAutomationElicitations } from "./automation-elicitation"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { unattendedRuns } from "./codepuppy-unattended"
-import { join } from "node:path"
 import { BrowserWindow, Notification, powerMonitor } from "electron"
 // CLIENT subpath(纯 fetch,main 的 Node 环境同样适用;v2 barrel 的 Node-only 依赖问题是 renderer 限定)
 import { randomBytes } from "node:crypto"
@@ -45,10 +44,9 @@ import type {
 import { automationRunBlockCopy, rendererRunRecord } from "../shared/automation-types"
 import { nextFire, rescheduleAfterGap } from "../shared/automation-schedule"
 import { getAutomation, listAutomations, readAutomationState, recordAutomationRun } from "./codepuppy-automations"
-import { writeRunFiles } from "./codepuppy-workdir"
-import { saveVisibleOutputs } from "./codepuppy-user-workspace"
 import { getLogger } from "./logging"
 import { probeOutcome, resultOutcome, runStep } from "./automation-run-observe"
+import { endedRecord, okRecord, recordedSnapshot, sessionTarget, snapshotOf, writeFailedRun, writeStagedRun, type EndRequest } from "./automation-run-records"
 import { moderationBlocks } from "./moderation-keywords"
 
 export interface AutomationServerInfo {
@@ -57,7 +55,6 @@ export interface AutomationServerInfo {
   password: string | null
 }
 
-type EndRequest = NonNullable<LocalRunAssociation["endRequest"]>
 
 /** 此刻占着本机运行位的那一次运行(串行,最多一个)。 */
 type ActiveRun = {
@@ -258,15 +255,17 @@ function newRunId(taskId: string, at: Date): string {
  */
 function settleRecord(task: AutomationTask, record: AutomationRunRecord): AutomationRunRecord {
   const merged = recordAutomationRun(task.id, record)
+  const written = merged?.written === true
   const stored = merged?.stored ?? record
-  const transitioned = (!merged?.previous || merged.previous.status === "unconfirmed") && merged?.stored === record
-  getLogger().log("automation: run settled", { runId: stored.runId, status: stored.status, stage: stored.stage, reasonCode: stored.reasonCode, transitioned })
+  // 通知只消费已落盘的转换:没写进去时磁盘上仍是待确认,之后补核读回再通知那一次。
+  const transitioned = written && (!merged?.previous || merged.previous.status === "unconfirmed")
+  getLogger().log("automation: run settled", { runId: record.runId, status: record.status, stage: record.stage, reasonCode: record.reasonCode, transitioned, written })
   if (transitioned && stored.status !== "unconfirmed" && stored.status !== "stopped" && task.notify.system) {
     const notification = new Notification({ title: `⏱ ${task.name}`, body: stored.summary ?? (stored.status === "ok" ? "已完成" : "运行失败") })
     notification.on("click", () => { const win = BrowserWindow.getAllWindows()[0]; win?.show(); win?.focus() })
     notification.show()
   }
-  if (merged) broadcast({ type: "run-finished", taskId: task.id, record: rendererRunRecord(stored) })
+  if (written) broadcast({ type: "run-finished", taskId: task.id, record: rendererRunRecord(stored) })
   return stored
 }
 
@@ -342,74 +341,8 @@ function untilAborted(signal: AbortSignal): Promise<undefined> {
 const RESULT_READ_ATTEMPTS = 3
 const STAGE_PROBE_ATTEMPTS = 3
 
-function writeOkRun(task: AutomationTask, runId: string, at: string, sessionID: string, reply: string) {
-  const directory = task.target.projectDir
-  const saved = writeRunFiles(directory, runId, {
-    "report.md": reply || "(空回复)",
-    "status.json": JSON.stringify(
-      { taskId: task.id, name: task.name, runId, sessionID, at, finishedAt: new Date().toISOString(), status: "ok", schedule: task.schedule, prompt: task.prompt },
-      null,
-      2,
-    ),
-  })
-  if (!saved.ok) getLogger().warn("automation: run dir write failed", saved.reason)
-  // REQ-071/ADR-025:目标 = ~/Alpha 的任务,把 report.md 镜像到可见区 Outputs(best-effort)。
-  if (saved.ok) saveVisibleOutputs(directory, runId, [{ name: "report.md", from: join(saved.dir, "report.md") }])
-  return saved.ok ? saved.dir : undefined
-}
-
-function writeFailedRun(task: AutomationTask, runId: string, at: string, sessionID: string | undefined, status: string, error: string) {
-  // 失败也留痕(best-effort):status.json 进 run 目录,方便详情页回溯。
-  const saved = writeRunFiles(task.target.projectDir, runId, {
-    "status.json": JSON.stringify(
-      { taskId: task.id, name: task.name, runId, sessionID, at, finishedAt: new Date().toISOString(), status, error, prompt: task.prompt },
-      null,
-      2,
-    ),
-  })
-  return saved.ok ? saved.dir : undefined
-}
-
-const sessionTarget = (sessionID: string | undefined) =>
-  sessionID ? { target: { kind: "local-session" as const, engine: "interactive" as const, sessionID } } : {}
-
-function okRecord(task: AutomationTask, base: { at: string; runId: string; association: LocalRunAssociation; durationMs?: number }, reply: string): AutomationRunRecord {
-  const sessionID = base.association.sessionId!
-  const firstLine = reply.split("\n").find((l) => l.trim()) ?? ""
-  return {
-    at: base.at,
-    runId: base.runId,
-    status: "ok",
-    ...(base.durationMs === undefined ? {} : { durationMs: base.durationMs }),
-    association: base.association,
-    ...sessionTarget(sessionID),
-    runDir: writeOkRun(task, base.runId, base.at, sessionID, reply),
-    summary: firstLine.slice(0, 120),
-  }
-}
-
-/** 停止 / 时限 / 换代收尾后的终态:原因各自保留(BR-02)。 */
-function endedRecord(
-  task: AutomationTask,
-  base: { at: string; runId: string; association: LocalRunAssociation; durationMs?: number; stage?: AutomationObservationStage },
-  request: EndRequest,
-  interrupted: string | undefined,
-): AutomationRunRecord {
-  const status = request === "user-stop" ? "stopped" : request === "deadline" ? "timeout" : "failed"
-  const summary = request === "user-stop" ? "已手动停止" : request === "deadline" ? `超过 ${task.budget.maxDurationMin} 分钟,已中断` : (interrupted ?? "主引擎已重启，本次任务已中断。")
-  const sessionID = base.association.sessionId
-  return {
-    at: base.at,
-    runId: base.runId,
-    status,
-    ...(base.durationMs === undefined ? {} : { durationMs: base.durationMs }),
-    association: base.association,
-    ...(base.stage ? { stage: base.stage } : {}),
-    ...sessionTarget(sessionID),
-    runDir: writeFailedRun(task, base.runId, base.at, sessionID, status, summary),
-    summary,
-  }
-}
+/** 运行记录写不进磁盘:不发会生效的请求(没有可补核的关联),这次运行没有开始。 */
+const RUN_RECORD_UNWRITABLE = "运行记录写不进去,这次运行没有开始"
 
 /**
  * 一次本机运行的生命周期(DESIGN-desktop-execution-feedback §4.1)。返回已结算或待确认的记录;待确认时运行位照样让出
@@ -418,7 +351,8 @@ function endedRecord(
 async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Promise<AutomationRunRecord> {
   const started = run.since
   const runId = run.runId
-  const directory = task.target.projectDir
+  const snapshot = snapshotOf(task)
+  const directory = snapshot.directory
   let association: LocalRunAssociation = { directory, activation: "not-requested" }
   let stage: AutomationObservationStage = "create"
   const controller = new AbortController()
@@ -435,7 +369,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     run.progress = { status: endRequest ? "stopping" : "running", stage }
     if (changed) publish()
   }
-  const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association })
+  /** 待确认记录落盘;返回是否真的写进去(没写进去就不发会生效的请求)。 */
+  const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association })?.written === true
   // 结束等待:停止意图先登记再送达;换代优先于先前的停止(引擎已经不在,原运行责任随这一代结束)。
   run.end = (request, reason) => {
     if (request === "engine-exit") {
@@ -446,6 +381,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     if (endRequest && request !== "engine-exit") return
     endRequest = request === "engine-exit" && endRequest ? endRequest : request
     association = { ...association, endRequest: endRequest }
+    // 停止意图先落盘:之后结局缺证、引擎换代或应用重启,补核都按这次停止结算(手动停止不通知)。
+    persistPending()
     run.progress = { status: "stopping", stage }
     publish()
     controller.abort()
@@ -498,7 +435,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     ref = { sessionID: created.id, promptID: SessionMessage.ID.create() }
     association = { ...association, sessionId: ref.sessionID, promptId: ref.promptID }
     if (!await unattendedRuns.register(ref.sessionID, { agent, promptID: ref.promptID }, controller.signal)) {
-      if (endRequest) return endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
+      if (endRequest) return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
       await engine.session.remove({ sessionID: ref.sessionID }).catch(() => {})
       return { at, runId, status: "failed", summary: "automation run not ready", reasonCode: "automation-run-not-ready" }
     }
@@ -506,7 +443,11 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
 
     // ── 暂存原输入:关联先落盘,只发一次业务 POST,不唤起执行。
     setStage("stage")
-    persistPending()
+    if (!persistPending()) {
+      await engine.session.remove({ sessionID: ref.sessionID }).catch(() => {})
+      return { at, runId, status: "failed", durationMs: duration(), summary: RUN_RECORD_UNWRITABLE }
+    }
+    writeStagedRun(snapshot, runId, at)
     let staged: "yes" | "unknown" = "unknown"
     try {
       const input = { ...ref, runId, text: `这是无人值守的定时任务，当前没有人在屏幕前回答问题。\n请直接完成任务并报告结果；需要确认的操作按已保存权限处理。\n\n${task.prompt}` }
@@ -532,11 +473,16 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     if (endRequest) return await endBeforeActivation(engine, ref)
     association = { ...association, activation: "requested" }
     setStage("activate")
-    persistPending()
+    if (!persistPending()) {
+      // 启动意图没落盘就不发 PATCH:撤回原输入,撤不清的留给补核(磁盘上仍是暂存阶段的那一条)。
+      association = { ...association, activation: "not-requested" }
+      const cleaned = (await withdrawOnce(engine, ref)) && !unreceipted.has(runId)
+      return { at, runId, status: "failed", durationMs: duration(), association, ...(cleaned ? {} : { stage: "stage" as const }), summary: RUN_RECORD_UNWRITABLE }
+    }
     await activate(engine, ref)
     return await superviseActivated(engine, ref)
   } catch (error) {
-    if (endRequest) return ref ? await endAfterActivation(engine, ref) : endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
+    if (endRequest) return ref ? await endAfterActivation(engine, ref) : endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
     return await failedRecord(engine, error)
   } finally {
     await elicitation?.stop()
@@ -564,7 +510,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   /** 唤起之前结束:原输入只会暂存、不会自己开始,运行位立刻让出;能撤回就撤回,撤不到(或回执还没拿到)留给补核。 */
   async function endBeforeActivation(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
     const cleaned = (await withdrawOnce(engine, ref)) && !unreceipted.has(runId)
-    return endedRecord(task, { at, runId, association, durationMs: duration(), ...(cleaned ? {} : { stage: "stage" as const }) }, endRequest!, interrupted)
+    return endedRecord(snapshot, { at, runId, association, durationMs: duration(), ...(cleaned ? {} : { stage: "stage" as const }) }, endRequest!, interrupted)
   }
 
   /** 撤回原输入并读一次确认:已不在 / 已送达都算撤回结论已知。限时,不阻塞让出运行位。 */
@@ -579,31 +525,34 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   }
 
   /**
-   * 唤起之后结束(停止 / 时限):先撤回同一项,再精确读。已送达则按原会话中断并等引擎静止;仍在等待就再撤;读不到就等通道恢复。
-   * 不凭 204 或时限宣称已停下;引擎换代时这一代的运行责任随之结束。实际完成先发生则保留完成结果。
+   * 唤起之后结束(停止 / 时限 / 换代):先撤回同一项,再精确读。已送达则按原会话中断、等引擎静止、按原输入读结局;仍在等待就再撤;
+   * 读不到就等通道恢复。不凭 204、不凭时限、不凭读失败宣称结局 —— 只有确切读到的事实决定终态;实际完成先发生则保留完成结果。
+   * 这一代引擎退出时还没拿到事实:记待确认并保留已落盘的停止意图,补核按原回合事实结算(引擎上已完成的照样记成功)。
    */
   async function endAfterActivation(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
     setStage("stop")
-    if (!engineExited && association.activation === "requested") {
-      while (!engineExited) {
-        try {
-          await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, engineGone.signal))
-          const state = await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, engineGone.signal), probeOutcome)
-          if (state.kind === "pending") { await pause(200, engineGone.signal); continue }
-          if (state.kind === "delivered") {
-            await runStep(runId, "session.interrupt", () => engine.session.interrupt({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
-            await runStep(runId, "session.wait", () => engine.experimental.session.wait({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
-            const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, engineGone.signal), resultOutcome).catch(() => undefined)
-            if (result?.settled && result.outcome === "succeeded") return okRecord(task, { at, runId, association, durationMs: duration() }, result.reply)
-          }
-          return endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
-        } catch {
-          await pause(1_000, engineGone.signal)
-        }
+    if (association.activation !== "requested") {
+      // 没发过 PATCH:原输入只会暂存、不会自己开始,换代之后也一样 —— 这次运行没有开始是确切的。
+      if (!engineExited) return await endBeforeActivation(engine, ref)
+      return endedRecord(snapshot, { at, runId, association, durationMs: duration(), stage: "stage" }, endRequest!, interrupted)
+    }
+    while (!engineExited) {
+      try {
+        await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, engineGone.signal))
+        const state = await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, engineGone.signal), probeOutcome)
+        if (state.kind === "pending") { await pause(200, engineGone.signal); continue }
+        if (state.kind === "absent") return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
+        await runStep(runId, "session.interrupt", () => engine.session.interrupt({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
+        await runStep(runId, "session.wait", () => engine.experimental.session.wait({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
+        const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, engineGone.signal), resultOutcome)
+        if (!result.settled) { await pause(200, engineGone.signal); continue }
+        if (result.outcome === "succeeded") return okRecord(snapshot, { at, runId, association, durationMs: duration() }, result.reply)
+        return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
+      } catch {
+        await pause(1_000, engineGone.signal)
       }
     }
-    if (!engineExited) return await endBeforeActivation(engine, ref)
-    return endedRecord(task, { at, runId, association, durationMs: duration(), stage }, "engine-exit", interrupted)
+    return { at, runId, status: "unconfirmed", stage, durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
   }
 
   /** 把同一项切成 steer。回执不作数(PATCH 可能没生效、也可能迟到生效),下一步只看确切读到的原项状态。 */
@@ -660,8 +609,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
       return undefined
     }
     await elicitation?.stop()
-    if (result.outcome === "succeeded") return okRecord(task, { at, runId, association, durationMs: duration() }, result.reply)
-    if (endRequest) return endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
+    if (result.outcome === "succeeded") return okRecord(snapshot, { at, runId, association, durationMs: duration() }, result.reply)
+    if (endRequest) return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest, interrupted)
     return await failedRecord(engine, undefined, result)
   }
 
@@ -692,7 +641,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
       durationMs: duration(),
       ...(association.sessionId ? { association } : {}),
       ...sessionTarget(sessionID),
-      runDir: writeFailedRun(task, runId, at, sessionID, "failed", summary),
+      runDir: writeFailedRun(snapshot, runId, at, sessionID, "failed", summary),
       summary,
       ...(blocked ? { blocked } : {}),
     }
@@ -780,6 +729,7 @@ async function recheck(task: AutomationTask, record: AutomationRunRecord, readyW
   const engine = engineClient(server)
   const ref = { sessionID: association.sessionId, promptID: association.promptId }
   const signal = AbortSignal.timeout(RECHECK_READY_MS)
+  const snapshot = recordedSnapshot(task.id, association.directory, runId)
   const probe = () => runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, signal), probeOutcome).catch(() => undefined)
   let state = await probe()
   if (!state) return record
@@ -796,13 +746,13 @@ async function recheck(task: AutomationTask, record: AutomationRunRecord, readyW
   if (record.status !== "unconfirmed") return settleRecord(task, { ...record, stage: undefined })
   if (state.kind === "absent") {
     const request = association.endRequest
-    if (request) return settleRecord(task, endedRecord(task, { ...base, association }, request, undefined))
+    if (request) return settleRecord(task, endedRecord(snapshot, { ...base, association }, request, undefined))
     return settleRecord(task, { ...base, status: "failed", association, ...sessionTarget(ref.sessionID), summary: "原输入没有送达引擎,这次运行没有开始" })
   }
   const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, signal), resultOutcome).catch(() => undefined)
   if (!result?.settled) return record
-  if (result.outcome === "succeeded") return settleRecord(task, okRecord(task, { ...base, association }, result.reply))
-  if (association.endRequest) return settleRecord(task, endedRecord(task, { ...base, association }, association.endRequest, undefined))
+  if (result.outcome === "succeeded") return settleRecord(task, okRecord(snapshot, { ...base, association }, result.reply))
+  if (association.endRequest) return settleRecord(task, endedRecord(snapshot, { ...base, association }, association.endRequest, undefined))
   const summary = `engine turn ${result.outcome}${result.reason ? `: ${result.reason}` : ""}`
-  return settleRecord(task, { ...base, status: "failed", association, ...sessionTarget(ref.sessionID), runDir: writeFailedRun(task, runId, record.at, ref.sessionID, "failed", summary), summary })
+  return settleRecord(task, { ...base, status: "failed", association, ...sessionTarget(ref.sessionID), runDir: writeFailedRun(snapshot, runId, record.at, ref.sessionID, "failed", summary), summary })
 }

@@ -212,6 +212,8 @@ last_reviewed: 2026-11-26
 
 PLAN 阶段暂无；r3 实施的必要文件接线、测试层级调整和待组件实测边界见下方实施记录。样本许可/外部数据说明链接是取证来源，最终夹具须固定实物版本和摘要；未取得的新说话人/六页/法语长片样本及测量不列为已经通过。
 
+2026-12-17 · #2023/#2028（AC-04、AC-05）：r3 记录里「同一独立服务内的原生推理 worker」改为该服务派生的子进程（`process.execPath` + IPC 传入参数）——在 sherpa 原生异步分说话人运行中终止工作线程会让整个视频服务以 `Napi::Error` 中止；取消时 SIGKILL 并等子进程退出后才结束，音频缓存删除前句柄已关。处理顺序改为先分说话人（跳过 ≥2 s 精确数字静音区，原生分段回调按有效采样折算实时进度）、再 VAD + 完整覆盖识别；说话人按多窗口声纹两段聚类（冻结阈值 0.175），逐字稿词尾不跨进下一人轮次、编号按首次出现在正文的顺序。语音配方升为 `video-local-v3`。一次性实测（重建的 `dist-video` + 安装包 Node + 固定模型，空缓存，MCP stdio 带 progressToken）：ntchr 18.0 s、2 个标签、`verify-video.ts --case speakers` 0.9842 PASS，进度 38 条（分说话人中间值 11 条）且单调；oxxwk 14.6 s、2 个标签、0.9837 PASS，进度 41 条（中间值 11 条）。60 分钟中/英/法首次用时由编排器另行实测。
+
 ## D3 按需组件、固定文件与分发
 
 - 依据：impharaon/alpha-work:SPEC-video-understanding v1 @ `25afeda6285b66b3de9d83531fa2e5a6cafa468f`，AC-15/18 及 AC-01/04/09/14/16/17 的组件与分发段；视频设计 §4.2/§5/§6 D3/§10 @ `870002ed698f1a83efa9d6ecb359ea5a0d0d41af`；本仓 launcher 设计 `VIDEO-L1-v2`、`FIRST-PARTY-NODE-v2.1` @ `a586b16fca`；固定文件设计 L2 @ impharaon/alpha-work `982e258` 的 `docs/specs/domestic-cloud-connectivity/design.md` §4.11/§10；#1775 r4 续派。

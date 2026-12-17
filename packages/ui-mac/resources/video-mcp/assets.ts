@@ -74,8 +74,9 @@ export async function createVideoRuntime(
     if ((await fileDigest(absolute)) !== expected)
       fail("component_download_failed", "A bundled video dependency failed its content check.")
   }
-  // Speech v2 (#2021): digitally silent windows no longer keep recognizer text, so transcripts published under v1 are
-  // recognized again; frame and clip results did not change and keep their v1 recipes.
+  // Speech v2 (#2021): digitally silent windows no longer keep recognizer text. Speech v3 (#2023): speakers come from
+  // the two-stage clustering, so transcripts published under v1/v2 are recognized again; frame and clip results did
+  // not change and keep their v1 recipes.
   const algorithms = { speech: "video-local-v3", frames: "video-local-v1", media: "video-local-v1" } as const
   const recipe = Object.fromEntries((["speech","frames","media"] as const).map(kind=>[kind,digest(JSON.stringify({algorithm:algorithms[kind],pins:pins.files.filter(pin=>(pin.target === "any" || pin.target === platform) && (kind === "speech" ? pin.family === "speech-model" : pin.family === "ffmpeg" || kind === "frames" && platform === "win32-x64" && pin.family === "ocr-model")).map(pin=>[pin.id,pin.sha256]),native:kind === "media" ? {} : bundled.buildIdentities[kind]}))])) as VideoRuntime["recipe"]
   const runtime: VideoRuntime = {

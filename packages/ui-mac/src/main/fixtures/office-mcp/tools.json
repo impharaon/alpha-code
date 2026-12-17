@@ -628,8 +628,8 @@
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "video-mcp/server.js": "aa11cb534178bd86b767f77013e6f3719aafdd02170fba7e10c04499950a5f6b",
-        "video-mcp/speech-worker.js": "86df813675e5cdfe88dfc8f0a5e881722aebaf91181e18e072e7f5b01ec81663",
+        "video-mcp/server.js": "b6adf5ba5e4fed5e3a010741c323d45dc5c711900c1b01f5451402987d769a6c",
+        "video-mcp/speech-worker.js": "4316b8602ad3338367504ddab2ded494f6404abf8a0ddb8c3188a561ebada04f",
         "video-mcp/runtime.json": "693d90cba5063be84c4265bc4e1c82e9e253aa3bb90f062760a90baebc7d787e",
         "video-mcp/build.lock.json": "1bf6f0f80560c0f99ff1def0241fef4cd0c76cba12ba43927fcb8b5654f3fa86",
         "video-mcp/helpers/vision": "79cc60fd94abeb3cc8750bb84472667cbfd548b03561570bac1d2ab9bb86c1dc",

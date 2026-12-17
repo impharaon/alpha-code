@@ -25,3 +25,7 @@ dist-cua-mcp/server.js rebuilt with bundleCuaMcpServer() and only the cua-mcp/se
 and resources/video-mcp/assets.ts moves the speech recipe to video-local-v2; dist-video rebuilt with build-video-mcp.ts buildVideoMcp() and
 only the video-mcp/server.js and video-mcp/speech-worker.js digests updated. The rows they replaced did not match a build of the 0.3.9
 sources either: that build is byte-identical to the shipped 0.3.9 server.js (9aa07404…) and speech-worker.js (1fd193e3…).
+2026-12-17 (#2023, #2028): resources/video-mcp/speech-worker.ts runs as a child process (diarization first with native progress, two-stage
+speaker clustering), resources/video-mcp/audio.ts spawns it over IPC and resources/video-mcp/assets.ts moves the speech recipe to
+video-local-v3; dist-video rebuilt with build-video-mcp.ts buildVideoMcp() and only the video-mcp/server.js and video-mcp/speech-worker.js
+digests updated.

@@ -59,6 +59,8 @@ function EntryTail(props: { projection: ExtensionStatusProjectionV1 | undefined 
 export function ExtensionsSidebar(props: { projectDir?: string; server?: () => ServerInfo | undefined; onSearch: () => void; searchShortcut?: string }) {
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [failed, setFailed] = createSignal(false)
+  /** AC-12:第一次读到已安装清单之前不显示「0」。 */
+  const [loaded, setLoaded] = createSignal(false)
   const status = useExtensionStatus(() => props.projectDir)
   // 连接器的状态变化(连上、要登录、启动失败)由引擎事件流报告,main 不另发变更:和右边的列表(use-extensions)读同一条流、
   // 在同样的事件上重读,左栏与列表才是同一个词。
@@ -79,6 +81,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
       const entries = installedEntries(packages, ledger, props.projectDir)
       setInstalled(entries ?? [])
       setFailed(entries === undefined)
+      setLoaded(true)
     } catch {
       if (mine === generation) setFailed(true)
     }
@@ -107,7 +110,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
             />
           )}
         </For>
-        <SidebarSection title="已安装扩展包" actions={<Show when={!failed()}><span class="num" data-installed-count="">{installed().length}</span></Show>}>
+        <SidebarSection title="已安装扩展包" actions={<Show when={!failed()}><span class="num" data-installed-count="" aria-busy={loaded() ? undefined : "true"}>{loaded() ? installed().length : "…"}</span></Show>}>
           <Show
             when={!failed()}
             fallback={

@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js"
 import type { InstalledPackageV1 } from "../../preload/types"
 import type { EngineApi } from "../../shared/engine-types"
-import type { ExtensionComponentStatus, ConnectorAuthFailure } from "../../shared/extension-status-projection"
+import type { ExtensionComponentStatus, ConnectorAuthFailure, ConnectorAttemptV1 } from "../../shared/extension-status-projection"
 import {
   Badge,
   Button,
@@ -21,7 +21,7 @@ import { t } from "../i18n"
 import { PackageCapabilitiesSection, CloudEntryForm } from "./package-capabilities"
 import { ConnectorCallLog } from "./connector-call-log"
 import { extIpc, extensionsIpc } from "./ext-ipc"
-import { HubIc, PackageLogo } from "./ext-presentation"
+import { connectorAttemptCopy, HubIc, PackageLogo } from "./ext-presentation"
 import { installedPackagePresentation } from "./ext-package-presentation"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { projectionFor } from "./extension-status-client"
@@ -89,6 +89,9 @@ export function InstalledPackageDetail(props: {
   const [error, setError] = createSignal("")
   const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set())
   const [tested, setTested] = createSignal<ReadonlySet<string>>(new Set())
+  /** C2 / AC-12:每个连接器最近一次「测试连接」的本次结果(main 从同一次收敛取的);换包或换范围即不再适用。 */
+  const [attempts, setAttempts] = createSignal<ReadonlyMap<string, ConnectorAttemptV1>>(new Map())
+  createEffect(on(owner, () => setAttempts(new Map()), { defer: true }))
   type Dialog =
     | { kind: "key"; connector?: ExtensionComponentStatus; chain?: boolean }
     | { kind: "oauth"; connector: ExtensionComponentStatus; chain?: boolean; failure?: ConnectorAuthFailure }
@@ -160,17 +163,23 @@ export function InstalledPackageDetail(props: {
       ? "已停用"
       : connectors().length && enabled().length === 0
         ? "全部停用"
-        : connectors().length
+        : connectors().length && !status()
+          ? "检查中"
+          : connectors().length
           ? readyCount() === enabled().length
             ? "已就绪"
             : `部分就绪 ${readyCount()} / ${enabled().length} 个连接器可用`
           : "已就绪"
   const authWord = (connector: ExtensionComponentStatus) =>
     ({ none: "免授权", secret: "API 令牌", oauth: "网页登录", "local-app": "本机应用" })[connector.authKind ?? "none"]
+  /** AC-12:这个包的连接状态还没读到 —— 不说「未连接」,说正在检查。 */
+  const checking = (connector: ExtensionComponentStatus) => connector.enabled && !status()
   const stateWord = (connector: ExtensionComponentStatus) =>
     !connector.enabled
       ? "已停用"
-      : connector.auth.kind === "needs_api_key"
+      : checking(connector)
+        ? "检查中"
+        : connector.auth.kind === "needs_api_key"
         ? "待填密钥"
         : ["needs_auth", "auth_expired", "client_config_error"].includes(connector.auth.kind)
           ? "待登录"
@@ -200,12 +209,18 @@ export function InstalledPackageDetail(props: {
     setBusy((current) => new Set([...current, connector.componentId]))
     setError("")
     setTested((current) => new Set([...current, connector.componentId]))
+    const settle = (attempt: ConnectorAttemptV1) => setAttempts((current) => new Map([...current, [connector.componentId, attempt]]))
+    const unconfirmed: ConnectorAttemptV1 = { componentId: connector.componentId, outcome: "unconfirmed" }
     try {
       const result = await extensionsIpc()?.reconnect(target)
       if (identity !== owner()) return
       if (!result?.ok) setError(t("codepuppy.ext.reconnectFailed"))
+      settle((result?.ok ? result.attempts?.find((attempt) => attempt.componentId === connector.componentId) : undefined) ?? unconfirmed)
     } catch {
-      if (identity === owner()) setError(t("codepuppy.ext.reconnectFailed"))
+      if (identity === owner()) {
+        setError(t("codepuppy.ext.reconnectFailed"))
+        settle(unconfirmed)
+      }
     } finally {
       if (identity === owner()) setBusy((current) => new Set([...current].filter((id) => id !== connector.componentId)))
     }
@@ -229,6 +244,12 @@ export function InstalledPackageDetail(props: {
     } finally {
       if (identity === owner()) setBusy((current) => new Set([...current].filter((id) => id !== connector.componentId)))
     }
+  }
+  /** C2 / AC-12:测试进行中、本次通过、本次失败(有原因如实给)、未取得本次结果 —— 只说这一次测试。 */
+  const attemptLine = (connector: ExtensionComponentStatus): { outcome: string; text: string; detail?: string } | undefined => {
+    if (busy().has(connector.componentId) && tested().has(connector.componentId)) return { outcome: "testing", text: t("codepuppy.ext.attemptTesting") }
+    const attempt = attempts().get(connector.componentId)
+    return attempt ? { outcome: attempt.outcome, ...connectorAttemptCopy(attempt) } : undefined
   }
   const action = (connector: ExtensionComponentStatus): JSX.Element => (
     <Show when={connector.enabled || connectorItems(connector).length > 0} fallback={<span class="faint">已停用</span>}>
@@ -471,7 +492,7 @@ export function InstalledPackageDetail(props: {
                           </div>
                           <div class="st">
                             <StatusIndicator
-                              status={!connector.enabled ? "idle" : ready(connector) ? "success" : "warning"}
+                              status={!connector.enabled ? "idle" : checking(connector) ? "running" : ready(connector) ? "success" : "warning"}
                               label={stateWord(connector)}
                             />
                             <Show when={ready(connector)}>
@@ -483,6 +504,14 @@ export function InstalledPackageDetail(props: {
                             </Show>
                             <Show when={connector.auth.kind === "authenticated" && connector.auth.accountLabel}>
                               {(label) => <span class="faint">{String(label())}</span>}
+                            </Show>
+                            <Show when={attemptLine(connector)}>
+                              {(line) => (
+                                <span class="package-attempt" data-connector-attempt={line().outcome} role="status">
+                                  {line().text}
+                                  <Show when={line().detail}>{(detail) => <span class="faint">{detail()}</span>}</Show>
+                                </span>
+                              )}
                             </Show>
                           </div>
                           <span class="act">{action(connector)}</span>
@@ -657,7 +686,9 @@ export function InstalledPackageDetail(props: {
               status={
                 props.pack.desiredState === "disabled" || (connectors().length > 0 && enabled().length === 0)
                   ? "idle"
-                  : enabled().length === readyCount()
+                  : connectors().length > 0 && !status()
+                    ? "running"
+                    : enabled().length === readyCount()
                     ? "success"
                     : "warning"
               }

@@ -3,10 +3,10 @@ id: SPEC-desktop-execution-feedback
 title: 桌面执行反馈与结果恢复
 summary: 用户能核实原操作、打开本次已产生的结果，并按实际结局继续。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-12-16
 owners: [owner]
 last_reviewed: 2026-12-16
 ---
@@ -18,7 +18,7 @@ last_reviewed: 2026-12-16
 ## 来源
 
 - 2026-12-16 Code Puppy 0.3.9 真机报告 A1–A4、B1–B6、C1–C2 及部分观察。产品对照基线 `ecaa3ed993`，发布基线 `fbce98bef8`。三个本机运行和两个新对话首发均有持久成功记录，原入口曾显示失败。历史站会存在已核实的同次写入，也有无法确认终态的样本。
-- 2026-12-16 owner 会话「根据这份报告，分 scope 逐个排查根因，派发子codex agent 进行分析根因，claude 负责审计，然后制定合理的spec/design。处理到所有的问题。」此句授权起草。本稿为新增行为草案。
+- 2026-12-16 owner 会话「根据这份报告，分 scope 逐个排查根因，派发子codex agent 进行分析根因，claude 负责审计，然后制定合理的spec/design。处理到所有的问题。」正式批准见下方批准记录。
 - 已批准基线覆盖首发、队列操作、单一预览、当前问题、无人值守权限与交付边界。以下只补本次缺口，验收映射注明复用项。依据包括 #2000 第 13、20e、27、28、30、31 项、#2004 第 23 项及 #2018 时间线专项。见 [桌面专项返工 #2000](https://github.com/impharaon/alpha-code/issues/2000)、[0.3.6 范围 #2004](https://github.com/impharaon/alpha-code/issues/2004) 和 [0.3.9 时间线工作 #2018](https://github.com/impharaon/alpha-code/issues/2018)。
 
 ## 用户与范围
@@ -34,7 +34,7 @@ last_reviewed: 2026-12-16
 2. 从首页或新对话草稿用按钮或键盘首发，确认已送达后进入原对话。还无法核实的提交可回到原草稿或原对话继续查看。生成中提交的消息显示实际接入时点。点停止即看到正在停止，结算后显示实际结果。空回答提示跟随该回合，点「修改后再试」把焦点放回原对话输入框。
 3. 在文件页签选「本次产出」或进入目录，查看预览后回到原位置。旧安装卡展示当次结果；定制中心显示当前连接状态，并在一次连接测试结束后给出本次反馈。
 4. 搜索时保留当前词已经找到的结果。来源报错可从该处重试。诊断与恢复的当前问题随恢复消失。要看当时发生了什么，从原运行、对话或当前搜索的对应来源查看。
-5. 草案样张供本稿共同审阅，复用现有页面、组件与唯一预览。见 [运行表](../../design/2026-12-16-execution-feedback/frames.html#runs)、[运行详情](../../design/2026-12-16-execution-feedback/frames.html#result)、[对话](../../design/2026-12-16-execution-feedback/frames.html#conversation) 和 [连接](../../design/2026-12-16-execution-feedback/frames.html#connections)。
+5. 2026-12-16 批准的样张版本为 `f5d585758b`，复用现有页面、组件与唯一预览。见 [运行表](../../design/2026-12-16-execution-feedback/frames.html#runs)、[运行详情](../../design/2026-12-16-execution-feedback/frames.html#result)、[对话](../../design/2026-12-16-execution-feedback/frames.html#conversation) 和 [连接](../../design/2026-12-16-execution-feedback/frames.html#connections)。[页面设计地图](../../design/PAGE-MAP.md#2026-12-16-执行反馈增量) 标明实施范围。
 
 ## 业务规则
 
@@ -94,12 +94,13 @@ last_reviewed: 2026-12-16
 
 ## 批准记录
 
-适用范围是当前桌面端草案。已批准规格仍由各自的正式版本记录批准。
+本规格 v1 的行为基线是 `21f5f6d17c`，同批批准的样张基线是 `f5d585758b`。
 
 | 版本 | 日期 | 自查（模型） | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
-| 草案 v0，第一轮吸收 | 2026-12-16 | Codex gpt-6.1-sol 高完成作者核对。Claude Opus 5.5 与 Gemini 4 Carbon 高独立审阅快照 `198495f8b1bb`，均建议修正后通过 | 待批准 | — | 处置与补证见下文 |
+| 草案 v0，第一轮吸收 | 2026-12-16 | Codex gpt-6.1-sol 高完成作者核对。Claude Opus 5.5 与 Gemini 4 Carbon 高独立审阅快照 `198495f8b1bb`，均建议修正后通过 | 待批准（审阅时） | — | 处置与补证见下文 |
+| v1 | 2026-12-16 | 采用第一轮吸收后的 `21f5f6d17c` 及样张 `f5d585758b` | owner | 「批准，按这版 spec/design 和 UI 样张继续，分 scope 逐个派发 Claude 主刀开发，Codex 负责独立审计，主 session 只做编排。所有问题处理完后再用 computer use 全面跑一轮真机回归测试。」 | 现场补证见上表，全面真机回归在各范围处理完成后执行 |
 
 - 吸收 AC-01／02 的通知去重、原运行安全收尾及队列可继续，AC-03 的原回合交付归属，AC-05 的两个首发入口，AC-09 的真机原句，AC-11 的公开已证样本。工作区归属、受理凭据及串行收尾的技术做法交由技术设计验证。
 - 域名接受范围以本次已证样本和既有安装校验为边界。当前诊断与原记录沿用现有职责。等待时限、会话保留和审批沿用现有约定。
-- 首个传输断点、首发路由与实际报错出口、性能分段原因、历史中继载荷、历史开卡时连接投影仍按上表补证。样张链接是草案参考，随规格提交 owner 审阅。
+- 首个传输断点、首发路由与实际报错出口、性能分段原因、历史中继载荷、历史开卡时连接投影仍按上表补证。

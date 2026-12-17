@@ -1,10 +1,12 @@
 ---
+id: UI-desktop-page-map
+summary: 桌面各页面的现行设计、批准增量及实现入口。
 title: alpha-code page / surface map
 kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-12-13
+last_reviewed: 2026-12-16
 review_after: 2027-01-16
 ---
 
@@ -98,6 +100,17 @@ packs live only on 扩展包 (installed global / current project groups and a ti
 agents are gone. Skill and agent detail reuse the pack detail's header, meta row
 and one row of tabs; read-only permissions sit in a 128px column aligned with the
 pack detail's permission menus.
+
+### 2026-12-16 执行反馈增量
+
+Owner 于 2026-12-16 批准[桌面执行反馈与结果恢复 v1](../specs/desktop-execution-feedback/spec.md)及样张 `f5d585758b`。下表是实施时使用的现行设计入口，增量范围以各行列出的交互为准。页面其余部分沿用上面的已批准样张与各页现行设计。批准原话见[规格批准记录](../specs/desktop-execution-feedback/spec.md#批准记录)。
+
+| 页面 | 批准样张 | 本次覆盖 |
+| --- | --- | --- |
+| 自动化 | [运行表](2026-12-16-execution-feedback/frames.html#runs) | 运行状态、计数、结果入口、任务筛选与计划时间校验 |
+| 自动化与设置 | [运行结果](2026-12-16-execution-feedback/frames.html#result) · [当前诊断](2026-12-16-execution-feedback/frames.html#result-diagnostics) | 同次回答和文件、重新查看与重新运行、原故障入口及当前未恢复问题 |
+| 首页、新对话、输入框、时间线与右栏 | [对话](2026-12-16-execution-feedback/frames.html#conversation) | 首发、插入和停止反馈、空回答与宽内容、本次产出筛选、历史安装状态 |
+| 定制中心 | [连接](2026-12-16-execution-feedback/frames.html#connections) | 来源报错与按原词重试、同名助手来源与范围、加载和本次连接测试结果 |
 
 ## Status legend
 

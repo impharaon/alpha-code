@@ -28,16 +28,19 @@
 .pv-native-doc-loading { position: absolute; inset: 0; padding: var(--a-space-3); pointer-events: none; }
 /* #2000 窄右栏开着预览时的页签栏:按页签栏自身宽度收紧,位置先让给预览页签的文件名(0.3.9 实机右栏 324px 时 sample.md
  * 整个看不见)。只收间距、隐去常驻页签里与文字重复的图标;页签的文字、角标、运行点、次序,预览页签的类型图标与 ×,
- * 「预览 | 源码」与「⋯」都在。页签栏宽 ≥ 520px 或没开预览时不变。容器只设在页签头上,不影响面板里的定位。 */
+ * 「预览 | 源码」与「⋯」都在。页签栏宽 ≥ 520px 或没开预览时不变。容器只设在页签头上,不影响面板里的定位。
+ * 生产入口里本文件先于 components.css 加载:覆写设计系统的规则特异性要更高,不靠先后。
+ * 紧的一档用到右栏 399px(页签栏 398px;默认 400px 不进这一档):宽一档带上审查角标与终端运行点要约 385–393px,
+ * 原先 360px 的分界让 360–390px 落进更松的一档,反而放不下。 */
 .pv-rail-root > .ui-tabs-root > .ui-tabs-h { container: pv-rail-tabs / inline-size; }
 @container pv-rail-tabs (width < 520px) {
   .ui-tabs-h > .ui-tabs:has(> .ui-tab.shrink) { gap: var(--a-space-2); }
   .ui-tabs-h > .ui-tabs:has(> .ui-tab.shrink) > .ui-tab:not(.shrink) > svg { display: none; }
 }
-@container pv-rail-tabs (width < 360px) {
+@container pv-rail-tabs (width < 399px) {
   .ui-tabs-h > .ui-tabs:has(> .ui-tab.shrink) { gap: var(--a-space-1); }
   .ui-tabs-h > .ui-tabs:has(> .ui-tab.shrink) > .ui-tab { gap: var(--a-space-1); }
   .ui-tabs-h > .ui-tabs > .ui-tab.shrink > .x { margin-left: 0; }
-  .ui-tabs-h > .ui-tabs-acts .ui-seg-item { padding: 0 var(--a-space-1); }
+  .ui-tabs-h > .ui-tabs-acts > .ui-seg.sm > .ui-seg-item { padding: 0 var(--a-space-1); }
   .ui-tabs-h > .ui-tabs-acts > .ui-iconbtn { width: var(--a-space-6); }
 }

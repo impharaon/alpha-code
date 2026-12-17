@@ -104,6 +104,31 @@ export function catalogRules(
   return rules
 }
 
+/**
+ * Keeps `names` out of one request's tools after every later hook (#2022). Request hooks run in registration order on one
+ * shared event (packages/core/src/plugin/hooks.ts), and the request builder takes a key back to the snapshot tool by its
+ * name (packages/core/src/session/model-request.ts `byName`), so a plugin ordered after the policy could write a removed
+ * name back, in place or by replacing the map. As `holdAsk` does for an ask (gate.ts), `tools` becomes an accessor fixed
+ * on the event: each read drops the held names first; any other change a hook makes stands.
+ */
+function holdOut(event: { tools: Record<string, unknown> }, names: ReadonlySet<string>) {
+  if (names.size === 0) return
+  let tools = event.tools
+  const read = () => {
+    if (tools) for (const name of names) delete tools[name]
+    return tools
+  }
+  read()
+  Object.defineProperty(event, "tools", {
+    get: read,
+    set: (next: Record<string, unknown>) => {
+      tools = next
+    },
+    enumerable: true,
+    configurable: false,
+  })
+}
+
 export interface CatalogDeps {
   readonly packageAgent?: (agent: string) => PackageAgentPolicy | undefined
   /** Facts for every registered tool (current registry). */
@@ -169,16 +194,22 @@ export function createCatalog(deps: CatalogDeps) {
     tailActive: () => tail === "active",
     /** The agent's rules before Code Puppy's; undefined until the tail transform has seen the agent. */
     configured: (agent: string) => configured.get(agent),
-    /** `session.hook.context` body. */
+    /** Request hook body (`context`, `compaction`, `generate`): what it removes stays out of the request (`holdOut`). */
     async prune(event: { tools: Record<string, unknown> }, denied: (name: string) => Promise<boolean>) {
       const registeredNow = await ensureTail()
       // Tools registered after the first prompt (an MCP server that connected later) get their rules now (review R1 #1).
       if (!registeredNow) await refresh()
+      const held = new Set<string>()
       for (const name of Object.keys(event.tools)) {
         if (name === CODE_MODE_TOOL) continue
-        if (await denied(name)) delete event.tools[name]
+        if (await denied(name)) held.add(name)
       }
-      if ((registeredNow || tail !== "active") && CODE_MODE_TOOL in event.tools) delete event.tools[CODE_MODE_TOOL]
+      // A disabled edit-family tool stays in the snapshot (`EDIT_FAMILY`), also when an earlier hook already took it out of
+      // this request (the patch tool's per-model choice), so a later hook could name it again.
+      for (const facts of tools)
+        if (deniedByIdentityOnly(facts) && !held.has(facts.technicalId) && (await denied(facts.technicalId))) held.add(facts.technicalId)
+      if (registeredNow || tail !== "active") held.add(CODE_MODE_TOOL)
+      holdOut(event, held)
     },
   }
 }

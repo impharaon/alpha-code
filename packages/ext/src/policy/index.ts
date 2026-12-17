@@ -446,14 +446,17 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   })
 
   // Every model request that carries tools (agent loop, compaction, generation; core session/model-request.ts) drops the
-  // denied ones: a builtin edit-family tool denied by identity is still in the snapshot (catalog.ts `EDIT_FAMILY`).
-  const pruneDenied = (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) =>
-    catalog.prune(event, async (name) => {
+  // denied ones: a builtin edit-family tool denied by identity is still in the snapshot (catalog.ts `EDIT_FAMILY`). The
+  // rules are the ones `decide` judges this session's calls by (an unattended session reads its own row).
+  const pruneDenied = async (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) => {
+    const selected = await profile(event.sessionID, event.agent)
+    await catalog.prune(event, async (name) => {
       const facts = await factsFor(name)
       if (!facts) return true
-      const [snapshot, rules] = await Promise.all([store.snapshot(), ruleset(event.sessionID, event.agent, undefined, { tool: name, input: undefined })])
+      const [snapshot, rules] = await Promise.all([store.snapshot(), ruleset(event.sessionID, event.agent, selected, { tool: name, input: undefined })])
       return effectiveFor(facts, snapshot, rules).action === "deny"
     })
+  }
   await context.session.hook("compaction", pruneDenied)
   await context.session.hook("generate", pruneDenied)
 

@@ -305,3 +305,26 @@ last_reviewed: 2026-12-16
 
 ### 偏离记录
 暂无
+
+## 整合（`codex/qa16-integrated`）
+
+### 偏离记录
+- 2026-12-17 · 整合树的跨段双审计（Codex GPT-6.1-Sol、Agy Gemini 4 Carbon，依据 `7315873193..2448cdcf3e`，两方都判 FIX-THEN-MERGE）合并成 7 条接缝，编排器全部接受，由 Claude Opus 5.5 在 `f1bdfea064` 上逐条修复；每条用例都先在旧代码上确认为红：
+  1. AC-13（两方都报：Codex Minor、Agy Major）：`automation-run-sheet.tsx` 的诊断读已保存的 `observed`，补核结算后屏上和复制内容仍写「出问题的环节」「出问题的时刻（UTC）」· `d8e23e60c5`。
+  2. AC-06（Codex）：`engine-events.ts` 在回合结束时逐页回读通知归属；这一步失败（如 503）时只记日志、归属按未知处理，照常结算空闲与停止。未知归属不发空闲完成提醒；出错提醒按设计 §4.1 照发 · `c1ef80f669`。
+  3. AC-02（Codex）：`automation-scheduler.ts` 中，持久记录 `association.endRequest === "user-stop"` 的运行即使补核为成功也不发系统通知。`moderation-automation.cases.ts` 原来断言这条通知存在，改为断言没有通知 · `99867c36ae`。
+  4. AC-05（Codex）：`codepuppy-composer.tsx` 在首发的本机内容审核 await 之前，先把 launch 记录登记为 `sending`，这样切走时组件卸载照常暂存草稿；审核拦下或提前返回时，还原登记前的阶段。没有选择「审核前写 submitted」：那样会留下一个陈旧的 submitted，被之后对更早一次提交的核实误清 · `d6438c2e72`。
+  5. AC-03（Codex）：`local-artifacts.ts` 中，后台子代理在父调用结束后写的文件仍算同一次；边界改为子会话里该调用之后的下一条人工输入（按有限的创建时间），续用同一子会话的人工追问仍排除。`humanInput` 从 `run-result.ts` 移到 `local-artifacts.ts`，两处共用 · `ac7728bc12`。
+  6. AC-10 / AC-12（Agy，一条 Major 一条 Minor）：
+     - `extension-status-word.ts`：冷启动时还没有观测（`observation: unavailable` + `loaded: unknown`）写「检查中」，状态键用 `checking_connection`，避开包行更新检查已占用的 `checking` 锚点。
+     - 新增 `extensionSettling`：`connecting` 只在 `observation === current` 时算在途。`extension-hub.tsx`、安装卡和 `package-stage.tsx`（同一判据的第三处，原表未列）共用它。
+     - 安装卡的「在定制中心查看」与 `runExtensionProblemAction` 带上 `packageScopeOf(pack)`；`extension-problem-action.ts` 的选项增 `scope`。
+     - 安装卡对未观测的状态仍写「未观测到」（T 段已批的 AC-10 用例）· `8e16c61a98`。
+  7. AC-06（Agy）：只带附件（音视频或文档）的排队消息。
+     - `inbox-queue.ts` 的 `QueuedItem` 增 `attachments`；转换用 `engine-shapes.ts` 新增的 `messageAttachmentOf` / `promptFileUrl`，与已送达消息同一套。
+     - 停靠区显示附件名（`queuedLabel`）；「退回编辑」经 `composer-attachments-core.ts` 的 `composerAttachmentsOf` 把附件放回输入框。
+     - `codepuppy-composer.tsx` 的草稿端口 `write` 增可选附件；`session-composer-dock.tsx`、`codepuppy-session-workspace.tsx`、`session-dock.tsx` 负责接线。
+     - `session-preview-surfaces.cases.ts` 的夹具补 `attachments: []`（机械同步）· `1888305c36`。
+- 宿主表计数：main `moderation-automation` 44（不变）；renderer `new-session-workspace` 83 → 85、`hub-install-card` 22 → 24、`hub-three-pages` 97 → 98、`session-mounted-slots` 24 → 25。
+- 模块体积：本轮 `src/main` 只净增 2 行（`automation-scheduler.ts`）。`tree packages/ui-mac/src/main` 实测 69317，基线 68542，超出 775 行，其中 773 行在整合前就已存在；仍只告警，不拦截。
+- 没有跑的真引擎用例：`composer-tier-matrix`（只用到未改的 `createProjector`）、`engine-config-fence` 与 `codepuppy-reasoning-badge-parity`（只导入 `engine-shapes` 的类型），本轮改动不经过它们。

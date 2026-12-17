@@ -160,6 +160,7 @@ const committed = (): HubRequestRecord => ({
   packageId: PACKAGE_ID,
 })
 const word = (host: HTMLElement) => host.querySelector("[data-install-word]")?.textContent
+const outcomeOf = (host: HTMLElement) => host.querySelector("[data-install-outcome]")?.textContent?.replace("当次安装", "")
 const buttons = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).map((button) => button.textContent)
 
 // #2000(冻结稿 #hub-in-chat):安装中 → 正在生效 → 已启用;头一行「安装扩展 <名称>」+「本地 / 云端 · 来源」,下面「连接器 · N 个工具」+ 一个词 +「在定制中心查看」。
@@ -284,7 +285,9 @@ test("A4 missing both identities fails an unconfirmed result; running search rep
   const h = harness(null)
   const host = mount(row({ requestId: undefined, phase: "completed", result: "submitted; result pending" }))
   await flush()
-  expect(word(host)).toBe("未能安装")
+  // 执行反馈 AC-10:没有回执的结果是未确认,不判为失败。
+  expect(outcomeOf(host)).toBe("未确认")
+  expect(host.textContent).not.toContain("未能安装")
   expect(h.reads).toHaveLength(0)
   const searching = mount(row({ requestId: undefined, operation: "search", name: "playwright" }))
   await flush()
@@ -374,7 +377,9 @@ test("R12 B2 missing installed projection uses localized connecting or failure s
     const h = harness(removed ? committed() : null, [])
     const host = mount(row({ phase: "completed", packageId: removed ? PACKAGE_ID : undefined, result: removed ? "Package was removed" : "not installed: source-unreachable" }))
     await flush()
-    expect(word(host)).toBe("未能安装")
+    // 执行反馈 AC-10:已提交的安装不因当前包被移除改判为「未能安装」—— 当次结局与当前连接分开写。
+    expect(word(host)).toBe(removed ? "已移除" : "未能安装")
+    if (removed) expect(outcomeOf(host)).toBe("已提交安装")
     expect(host.textContent).not.toContain("not installed:")
     expect(host.textContent).not.toContain("正在安装")
     expect(host.textContent).not.toContain("正在生效")
@@ -388,8 +393,10 @@ test("R12 B2 missing installed projection uses localized connecting or failure s
     harness(null, [])
     const host = mount(row({ phase: "completed", packageId: undefined, result }))
     await flush()
-    expect(word(host)).toBe("未能安装")
-    expect(host.querySelector('[data-state="installing"]')).toBeNull()
+    // 没有回执的已结束调用:结局未确认,当前连接无从观测;都不写成「正在连接」。
+    expect(outcomeOf(host)).toBe("未确认")
+    expect(word(host)).toBe("未观测到")
+    expect(host.querySelector('[data-install-state="installing"]')).toBeNull()
     expect(host.textContent).not.toContain(result)
     disposers.pop()!()
   }
@@ -507,10 +514,73 @@ test("failed and connecting installs without request metadata never show raw dia
     expect(failed.textContent).toContain("工具配置不完整")
     expect(failed.textContent).not.toContain("not installed:")
     expect(failed.textContent).not.toContain("loopbackPorts")
+    // 执行反馈 AC-10(B4):已结束的调用只有「正在连接」的历史输出时不再永远转圈,结局按未确认处理。
     const connecting = mount(row({ unverified, requestId: undefined, phase: "completed", result: "installed; connecting (next: details)" }))
     await flush()
-    expect(word(connecting)).toBe("正在连接工具")
-    expect(connecting.querySelector(".ui-tool-h [data-status]")?.getAttribute("data-status")).toBe("running")
+    expect(connecting.textContent).not.toContain("正在连接工具")
+    expect(connecting.querySelector(".ui-tool-h [data-status]")?.getAttribute("data-status")).toBe("idle")
+    expect(connecting.querySelector("[data-install-state]")?.getAttribute("data-install-state")).not.toBe("installing")
     expect(connecting.textContent).not.toContain("installed;")
   }
+})
+
+// 执行反馈 AC-10(样张 #conversation「历史安装卡」):重开一条已提交安装的历史(请求的内存记录已不在),
+// 当次结局按当次回执;当前连接按包账本与投影的实际观测:可用 / 已移除 / 读取中 / 读取失败 / 未知。
+test("执行反馈 AC-10 历史已提交安装:当次结局不随当前状态改变,当前连接五态各按实际观测;只有安装进度的历史是未确认", async () => {
+  const history = () => row({ phase: "completed", packageId: PACKAGE_ID, stage: "committed", result: "installed; available" })
+  const live = (host: HTMLElement) => host.querySelector("[data-install-live]")?.getAttribute("data-install-live")
+
+  const available = harness(null)
+  available.change({ projections: [status("enabled", { components: connected(4) })] })
+  let host = mount(history())
+  await flush()
+  expect(outcomeOf(host)).toBe("已提交安装")
+  expect(word(host)).toBe("已启用")
+  expect(live(host)).toBe("enabled")
+  disposers.pop()!()
+
+  const removed = harness(null, [])
+  host = mount(history())
+  await flush()
+  expect(outcomeOf(host)).toBe("已提交安装")
+  expect(word(host)).toBe("已移除")
+  expect(host.textContent).not.toContain("未能安装")
+  expect(host.textContent).not.toContain("正在连接工具")
+  const reads = removed.reads.length
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  await flush()
+  expect(removed.reads).toHaveLength(reads)
+  disposers.pop()!()
+
+  harness(null)
+  ;(window as unknown as { api: { ext: { installedPackages: () => Promise<unknown> } } }).api.ext.installedPackages = () => new Promise(() => {})
+  host = mount(history())
+  await flush()
+  expect(outcomeOf(host)).toBe("已提交安装")
+  expect(word(host)).toBe("读取中")
+  disposers.pop()!()
+
+  harness(null)
+  ;(window as unknown as { api: { ext: { installedPackages: () => Promise<unknown> } } }).api.ext.installedPackages = async () => ({ ok: false, reason: "ledger unreadable" })
+  host = mount(history())
+  await flush()
+  expect(outcomeOf(host)).toBe("已提交安装")
+  expect(word(host)).toBe("读取失败")
+  expect(host.textContent).not.toContain("ledger unreadable")
+  disposers.pop()!()
+
+  harness(null)
+  host = mount(history())
+  await flush()
+  expect(outcomeOf(host)).toBe("已提交安装")
+  expect(word(host)).toBe("未观测到")
+  disposers.pop()!()
+
+  // 只有安装进度(submitted)而没有终态的历史:结局未确认,不写「正在连接」;当前连接仍按观测。
+  harness(null)
+  host = mount(row({ phase: "completed", packageId: PACKAGE_ID, stage: "submitted", result: "submitted; result pending" }))
+  await flush()
+  expect(outcomeOf(host)).toBe("未确认")
+  expect(host.querySelector("[data-install-state]")?.getAttribute("data-install-state")).not.toBe("installing")
+  expect(host.textContent).not.toContain("正在连接工具")
 })

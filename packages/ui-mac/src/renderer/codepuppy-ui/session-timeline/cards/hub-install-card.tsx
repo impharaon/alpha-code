@@ -26,6 +26,8 @@ type Facts = {
   pack?: InstalledPackageV1
   projection?: ExtensionStatusProjectionV1
   error?: string
+  /** 至少读完过一次(包账本 + 投影);没读完之前当前连接写「读取中」。 */
+  read?: true
 }
 
 /** 卡上那一行的全部内容;`state` 挂在卡上(测试与读屏的锚点)。 */
@@ -38,6 +40,10 @@ type Card = {
   title?: string
   sub?: string
   pill?: { tone: Status; text: string }
+  /** 执行反馈 AC-10:当次安装的结局(只来自当次回执);有它时 pill 是「当前连接」,两者分开显示。 */
+  outcome?: { state: "committed" | "unconfirmed"; tone: Status; text: string }
+  /** 当前连接的观测状态(读取中 / 读取失败 / 未观测到 / 已移除 / 投影的状态词),测试与读屏的锚点。 */
+  live?: string
   lines: string[]
   source?: string
   /** #2000:装好的包在哪里运行(main 给的同一事实);还没装上时不知道,不写。 */
@@ -102,7 +108,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
         setHeld(undefined)
         setReconnectFailed(false)
         setRefreshFacts(() => async () => {})
-        if (call.operation === "search" || (!call.requestId && !call.packageId)) return
+        if (call.operation === "search" || (!call.requestId && !call.packageId)) return void setFacts({ record: null, read: true })
         let alive = true
         let revision = 0
         let timer: ReturnType<typeof setTimeout> | undefined
@@ -112,7 +118,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
           const next = await (async (): Promise<Facts> => {
             const record = call.requestId ? await extIpc.hubRequest(call.requestId) : null
             const packageId = record?.packageId ?? call.packageId
-            if (!packageId) return { record }
+            if (!packageId) return { record, read: true }
             const directory = intents.cloudDirectory
             const [packages, projections] = await Promise.all([
               extIpc.installedPackages(),
@@ -124,11 +130,13 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
               pack,
               projection: pack && Array.isArray(projections) ? projectionOf(projections, pack) : undefined,
               ...(!packages.ok ? { error: packages.reason } : {}),
+              read: true as const,
             }
           })().catch(
             (error: unknown): Facts => ({
               record: null,
               error: error instanceof Error ? error.message : String(error),
+              read: true,
             }),
           )
           if (!alive || current !== revision) return
@@ -163,7 +171,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     if (call.unverified)
       return call.phase === "error" || call.result?.startsWith("not installed:")
         ? { ...base, state: "failed", tone: "error", pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") }, lines: [installFailureReason(call.result)], unverified: true }
-        : call.phase === "running" || call.result?.startsWith("installed; connecting")
+        : call.phase === "running"
           ? { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在连接工具" }, unverified: true }
           : { ...base, state: "result", tone: "idle", title: t("codepuppy.timeline.hub.unverified"), unverified: true }
     // 等你允许 / 已拒绝:卡上写名称与真实来源(执行闸记在调用上的那一个);来源不认识就不写。
@@ -176,7 +184,7 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") },
       lines: [installFailureReason(call.result)],
     }
-    if (record?.stage === "failed") {
+    if (record?.stage === "failed" || call.stage === "failed") {
       const outcome = record.outcome && !record.outcome.ok ? record.outcome : undefined
       return {
         ...base,
@@ -188,11 +196,31 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
         action: outcome && FIND_AGAIN.has(outcome.code) ? { label: "在定制中心查找", run: () => openExtHubAt("connectors") } : undefined,
       }
     }
-    if (record?.stage === "submitted" || (!pack && (call.phase === "running" || /^installed\b/i.test(call.result ?? ""))))
+    // 执行反馈 AC-10:当次安装的结局只认当次回执 —— 工具结算写回的阶段,或同一请求还在的实时记录;
+    // 当前没有包、包已删、请求记录过期或状态读不到都不改它。进行中只认同一请求确实在途的证据。
+    const committed = call.stage === "committed" || record?.stage === "committed"
+    if (!committed && (record?.stage === "submitted" || call.phase === "running"))
       return { ...base, state: "installing", tone: "running", pill: { tone: "running", text: "正在连接工具" } }
-    if (!pack) return { ...base, state: "failed", tone: "error", pill: { tone: "error", text: t("codepuppy.timeline.hub.installFailed") }, lines: [call.result === "Package was removed" ? "已移除" : installFailureReason(call.result)] }
-    const presentation = installedPackagePresentation(pack)
+    const outcome: Card["outcome"] = committed
+      ? { state: "committed", tone: "success", text: "已提交安装" }
+      : { state: "unconfirmed", tone: "idle", text: "未确认" }
+    // 当前连接:定制中心同一份包账本与连接投影,读取中 / 读取失败 / 缺席各自如实写。
+    const packageId = record?.packageId ?? call.packageId
     const word: ExtensionStatusWord | undefined = current.projection ? extensionStatusWord(current.projection) : undefined
+    const live: { state: string; tone: Status; text: string } = !current.read
+      ? { state: "loading", tone: "running", text: "读取中" }
+      : current.error
+        ? { state: "error", tone: "error", text: "读取失败" }
+        : !packageId
+          ? { state: "unchecked", tone: "idle", text: "未观测到" }
+          : !pack
+            ? { state: "removed", tone: "cancelled", text: "已移除" }
+            : word
+              ? { state: word.state, tone: word.tone, text: word.text }
+              : { state: "unchecked", tone: "idle", text: "未观测到" }
+    const tone: Status = committed ? live.tone : "idle"
+    if (!pack) return { ...base, state: outcome.state, tone, outcome, live: live.state, pill: { tone: live.tone, text: live.text } }
+    const presentation = installedPackagePresentation(pack)
     const tools = toolCountOf(current.projection)
     const section = packageSections(pack)[0]
     const projection = current.projection
@@ -200,9 +228,11 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     return {
       ...base,
       state: word?.state ?? "installed",
-      tone: word?.tone ?? "idle",
+      tone,
       sub: tools > 0 ? `${kindLabel(pack)} · ${tools} 个工具` : kindLabel(pack),
-      pill: word ? { tone: word.tone, text: word.text } : undefined,
+      outcome,
+      live: live.state,
+      pill: { tone: live.tone, text: live.text },
       lines: presentation.notRunning.map((item) => `${safeText(item.sourceName)}：${t(item.reasonKey)}`),
       source: t(presentation.sourceKey),
       ...(pack.runs ? { runs: pack.runs } : {}),
@@ -291,10 +321,34 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
               <small role="alert">{t("codepuppy.ext.reconnectFailed")}</small>
             </Show>
           </span>
-          <Show when={card().pill}>
-            {(pill) => (
-              <span data-install-word="">
-                <StatusIndicator status={pill().tone} label={pill().text} variant="pill" />
+          <Show
+            when={card().outcome}
+            fallback={
+              <Show when={card().pill}>
+                {(pill) => (
+                  <span data-install-word="">
+                    <StatusIndicator status={pill().tone} label={pill().text} variant="pill" />
+                  </span>
+                )}
+              </Show>
+            }
+          >
+            {(outcome) => (
+              <span class="a-tl-install-facts">
+                <span class="a-tl-install-fact" data-install-outcome={outcome().state}>
+                  <span class="k">当次安装</span>
+                  <StatusIndicator status={outcome().tone} label={outcome().text} variant="pill" />
+                </span>
+                <Show when={card().pill}>
+                  {(pill) => (
+                    <span class="a-tl-install-fact" data-install-live={card().live}>
+                      <span class="k">当前连接</span>
+                      <span data-install-word="">
+                        <StatusIndicator status={pill().tone} label={pill().text} variant="pill" />
+                      </span>
+                    </span>
+                  )}
+                </Show>
               </span>
             )}
           </Show>

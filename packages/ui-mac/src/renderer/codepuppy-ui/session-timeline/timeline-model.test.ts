@@ -2036,6 +2036,28 @@ describe("A4 trusted hub parts become main-backed timeline cards", () => {
     expect(again.find(row => row.kind === "hubInstall")?.key).toBe(result.key)
   })
 
+  // 执行反馈 AC-10:当次安装结局只认工具结算时写回的阶段(committed / failed);只有安装进度(submitted)的历史留作未确认。
+  test("执行反馈 AC-10 the persisted install stage rides on the card: committed and failed stay, submitted-only history keeps submitted, unverified carries none", () => {
+    const install = (metadata: Record<string, unknown>, verified = true) =>
+      toolPart("install", "a", "unrelated-alias", {
+        ...(verified ? { display: display("install") } : {}),
+        state: { status: "completed", input: { id: "candidate-main-id" }, output: "installed; available", title: "install", time: { start: 1, end: 2 }, metadata },
+      })
+    const cardOf = (part: ToolPart) => {
+      const row = turn(part).find(row => row.kind === "hubInstall")
+      if (row?.kind !== "hubInstall") throw Error("no hub card")
+      return row.install
+    }
+    expect(cardOf(install({ requestId: "r1", stage: "committed", packageId: "p1" }))).toMatchObject({ stage: "committed", packageId: "p1", phase: "completed" })
+    expect(cardOf(install({ requestId: "r1", stage: "failed" })).stage).toBe("failed")
+    expect(cardOf(install({ requestId: "r1", stage: "submitted" })).stage).toBe("submitted")
+    expect(cardOf(install({ requestId: "r1", stage: "awaiting-approval" })).stage).toBeUndefined()
+    expect(cardOf(install({ requestId: "r1" })).stage).toBeUndefined()
+    // 未核验的同名工具写下的阶段不作数(#1994 A4)。
+    const forged = install({ requestId: "r1", stage: "committed" }, false)
+    expect(turn(forged).find(row => row.kind === "hubInstall")).toBeUndefined()
+  })
+
   // I-10 / 编排器裁决:等待审批与被拒绝的安装都写明要装的名称(本次调用记下的 install),绝不拿候选编号当名字。
   test("I-10 an install awaiting approval names the package and never the candidate id; a declined one is marked declined", () => {
     const metadata = { install: { name: "GitHub", source: "catalog" }, stage: "awaiting-approval" }

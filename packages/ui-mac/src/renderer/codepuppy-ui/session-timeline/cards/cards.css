@@ -179,6 +179,26 @@
   font-size: var(--a-text-sm);
 }
 
+/* 执行反馈 AC-10(样张 #conversation「历史安装卡」):当次安装结局与当前连接分两行,各自一个状态词。 */
+.a-tl-install-facts {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-end;
+}
+
+.a-tl-install-fact {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.a-tl-install-fact .k {
+  color: var(--a-text-tertiary);
+  font-size: var(--a-text-xs);
+}
+
 /* ── 1576 详情底部:来源 · 位置(与开发者详情同一行,左写来源位置、右放开关)── */
 .a-tc-prov {
   padding: 7px 12px;

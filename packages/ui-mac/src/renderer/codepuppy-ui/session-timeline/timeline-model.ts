@@ -197,6 +197,8 @@ export type TimelineHubInstall = {
   source?: string
   /** #1994:这次调用没有已核验的显示快照 —— 卡照画,来源只说「待核实」。 */
   unverified?: true
+  /** 执行反馈 AC-10:工具结算时写回 metadata 的安装阶段(当次回执);历史卡的安装结局只认它,不拿当前包状态覆盖。 */
+  stage?: "submitted" | "committed" | "failed"
 }
 
 /** 引擎对用户拒绝的工具调用写下的固定原因(packages/core/src/session/runner/step.ts 的 declines)。 */
@@ -235,6 +237,7 @@ function hubInstallOf(part: ToolPart): TimelineHubInstall | undefined {
     ...(result?.ok ? { result: result.value } : {}),
     ...(approval ? { approval } : {}),
     ...(typeof recordedSource === "string" ? { source: recordedSource } : {}),
+    ...(metadata?.stage === "submitted" || metadata?.stage === "committed" || metadata?.stage === "failed" ? { stage: metadata.stage } : {}),
   }
 }
 

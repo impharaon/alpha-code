@@ -1286,6 +1286,38 @@ describe("SPEC-desktop-execution-feedback 结果抽屉", () => {
     expect(runtime.runNowCalls()).toEqual([])
   })
 
+  test("AC-13 运行中遇到故障、补核后已结算 ⇒ 诊断(屏上与复制的文本)仍写出当时的环节与 UTC 时刻", async () => {
+    const run = {
+      at: "2026-12-10T01:17:00.000Z",
+      status: "ok" as const,
+      runId: "run_fault",
+      observed: { stage: "result" as const, at: "2026-12-10T01:19:05.000Z" },
+      target: R2_TARGET,
+      association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const },
+    }
+    runtime.queueSessionPages({ ses_r2: R2_SESSION })
+    const copiedText: string[] = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copiedText.push(value) },
+    })
+    await openTask([{ ...localTask("auto-fault"), history: [run], lastRun: run }], "auto-fault")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    press(query("[data-automation-diagnostics] .ui-collapse-h"))
+    await flush()
+    const diagnostics = text(sheet.querySelector("[data-automation-diagnostics]"))
+    expect(diagnostics).toContain("读取结果")
+    expect(diagnostics).toContain("2026-12-10 01:19:05 UTC")
+    click(buttonIn(sheet, "复制脱敏诊断"))
+    await flush()
+    expect(copiedText).toHaveLength(1)
+    expect(copiedText[0]).toContain("出问题的环节:读取结果")
+    expect(copiedText[0]).toContain("出问题的时刻:2026-12-10 01:19:05 UTC")
+  })
+
   test("AC-03 旧记录(没有关联)跑在 A,任务后来改到 B ⇒ 同次文件按原会话的目录 A 读(绝对路径回执不被过滤),点文件记 A、预览请求绑 A 与原会话", async () => {
     const A = "/Users/tester/proj-a-old"
     const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, target: R2_TARGET }

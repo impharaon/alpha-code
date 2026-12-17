@@ -159,6 +159,13 @@ export function AutomationRunSheet(props: {
             : `${runStatus(current).label}${current.status === "ok" ? "" : `:${props.failureText}`}`,
       },
       { label: "记录时刻", value: utcText(current.at) },
+      // 运行中观察到的故障:结算后 stage 已清,环节与时刻只在 observed 里(AC-13)。
+      ...(current.observed
+        ? [
+            { label: "出问题的环节", value: STAGE_COPY[current.observed.stage] },
+            { label: "出问题的时刻", value: utcText(current.observed.at) },
+          ]
+        : []),
       { label: "参考号", value: current.runId ?? "这条旧记录没有参考号" },
       { label: "关联线索", value: session() ? "已关联原会话" : current.runDir ? "已关联运行目录" : "没有可打开的关联" },
     ]

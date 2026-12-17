@@ -1818,6 +1818,40 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
     })
   }
 
+  // 变异验证:卸载时只在首发记录已存在才代管草稿 ⇒ 审核还在途时切走,被拒后回来原文与附件都没了。
+  for (const entry of ["home", "draft"] as const) {
+    test(`${entryName(entry)}:首发在本机内容审核时切走、随后审核拦下 ⇒ 回来原文${entry === "draft" ? "与附件" : ""}仍在,没有发出去`, async () => {
+      const draftId = "draft-ac05-moderation"
+      setLiveDrafts([draftId])
+      if (entry === "draft") newSessionDraftStash.capture(draftId, { text: "", mentions: [], attachments: [attachment("att-1", "one.png")], pendingReads: [] })
+      const checking = Promise.withResolvers<boolean>()
+      const checked: string[] = []
+      window.api.moderation.check = (body: string) => (checked.push(body), checking.promise)
+      const api = projectsApi([project("alpha-code", "/ws/a")])
+      const first = mountEntry(entry, api, draftId)
+      await typeIn(first.host, "审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(first.host)).toEqual(["one.png"])
+      send(first.host, "button")
+      await until(() => checked.length === 1)
+      first.dispose()
+
+      const again = mountEntry(entry, api, draftId)
+      for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+      expect(textarea(again.host)!.value).toBe("审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      // 审核还没回来:原来那一次仍在路上,重挂的输入框不能再发一次。
+      for (let i = 0; i < 40; i++) await flush()
+      expect(sendButton(again.host).disabled).toBe(true)
+      checking.resolve(true)
+      await until(() => !sendButton(again.host).disabled)
+      expect(textarea(again.host)!.value).toBe("审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      expect(startChatCalls).toHaveLength(0)
+      expect(handedOff()).toBe(0)
+      again.dispose()
+    })
+  }
+
   // 变异验证:受理后无条件清空输入框 ⇒ 等待期间新写的那句被清掉,新会话的草稿暂存里也没有它。
   for (const entry of ["home", "draft"] as const) {
     for (const remount of [false, true]) {

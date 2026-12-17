@@ -2371,6 +2371,11 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     // I-18:按下发送即清掉本机留存的草稿;没确认受理时在 finally 写回。
     const persistKey = draftPersistKey()
     if (persistKey) persistComposerDraft(persistKey, "")
+    // 首发:在第一个 await(本机内容审核)之前就记成「在路上」—— 审核期间切走,卸载时由草稿所有者代管原文与附件,
+    // 重挂的输入框也不会再发一次;审核拦下或别的原因没走到下面登记这次提交时,在 finally 退回原来的状态(AC-05)。
+    const launchPhaseBefore = kept?.phase
+    let launchRegistered = false
+    if (launchKey) updateLaunch(launchKey, { phase: "sending" })
     setSending(true)
     try {
       // REQ-160 AC2(`#1353`):发给引擎之前,先在本机对着已同步的违规关键词表查一遍。
@@ -2413,6 +2418,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         const recheck = kept?.phase === "unconfirmed" && kept.submission === submission
         pendingSubmission = submission
         homePendingSession = homeSession
+        launchRegistered = true
         updateLaunch(launchKey, {
           session: homeSession,
           submission,
@@ -2574,6 +2580,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     } catch {
       if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
     } finally {
+      if (launchKey && !launchRegistered) updateLaunch(launchKey, { phase: launchPhaseBefore })
       unstage?.()
       if (homePreview) props.onHomeSending?.(undefined)
       if (ownDraft()) {

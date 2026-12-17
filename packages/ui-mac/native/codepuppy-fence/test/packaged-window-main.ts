@@ -777,6 +777,8 @@ async function run() {
   const send = "document.querySelector('[data-codepuppy-composer] .a-comp-send[data-ready]')"
   await waitFor(() => evaluate<boolean>(`!!${send}`), "slow draft ready to send")
   await click(send)
+  // The draft already recorded and probed the folder; this arm's checks run once both delayed replies have reached the window.
+  await waitFor(() => ["creation", "directory"].every((kind) => delays.some((value) => value.kind === kind)), "slow replies delivered", 60_000)
   await normal("slow-open", directories.slow)
   assert(
     delays.some((value) => value.kind === "creation" && value.elapsedMs > 8000),

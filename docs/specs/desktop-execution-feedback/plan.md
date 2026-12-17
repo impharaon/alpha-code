@@ -166,7 +166,7 @@ last_reviewed: 2026-12-16
 ## T 读看位置、文件位置、历史安装与搜索焦点（AC-07、AC-08、AC-10、AC-14、AC-13 回合入口）
 
 - 依据：SPEC v1 AC-07、AC-08、AC-10、AC-14、AC-13（BR-07、BR-08、BR-10、BR-12）；设计 §4.2 第 4 条（回合故障）、§4.4、§4.5 第 1 条；样张 `#conversation`。依赖 R2 的 `local-artifacts.ts` 与预览 `session` scope、M 的 composer 不再变动。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：IMPLEMENT — 3ce6358cb9 • orchestrator Codex GPT-6 • 通过。
 
 ### 改动
 | 文件 | 改什么 |

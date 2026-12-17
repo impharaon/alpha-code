@@ -28,6 +28,7 @@ import {
   waitAutomationTurn,
   type AutomationTurnResult,
   type StagedInputRef,
+  type TurnWaitStep,
 } from "./engine-session-turn"
 import type {
   AutomationEvent,
@@ -45,7 +46,7 @@ import { automationRunBlockCopy, rendererRunRecord } from "../shared/automation-
 import { nextFire, rescheduleAfterGap } from "../shared/automation-schedule"
 import { getAutomation, listAutomations, readAutomationState, recordAutomationRun } from "./codepuppy-automations"
 import { getLogger } from "./logging"
-import { probeOutcome, resultOutcome, runStep } from "./automation-run-observe"
+import { observedFetch, probeOutcome, resultOutcome, runStep } from "./automation-run-observe"
 import { endedRecord, okRecord, recordedSnapshot, sessionTarget, snapshotOf, writeFailedRun, writeStagedRun, type EndRequest } from "./automation-run-records"
 import { moderationBlocks } from "./moderation-keywords"
 
@@ -369,8 +370,17 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     run.progress = { status: endRequest ? "stopping" : "running", stage }
     if (changed) publish()
   }
+  let observed: AutomationRunRecord["observed"]
+  let faulting = false
   /** 待确认记录落盘;返回是否真的写进去(没写进去就不发会生效的请求)。 */
-  const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association })?.written === true
+  const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association, ...(observed ? { observed } : {}) })?.written === true
+  /** 进入故障时记下当时的阶段与时间并落盘(持续断线不反复写);之后补核、重开都还能从原记录看到。 */
+  const observeFault = () => {
+    if (faulting) return
+    faulting = true
+    observed = { stage, at: new Date().toISOString() }
+    persistPending()
+  }
   // 结束等待:停止意图先登记再送达;换代优先于先前的停止(引擎已经不在,原运行责任随这一代结束)。
   run.end = (request, reason) => {
     if (request === "engine-exit") {
@@ -406,7 +416,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     return { at, runId, status: "failed", association, summary: "runtime-unavailable", reasonCode: "automation-run-not-ready" }
   }
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
-  const engine = engineClient(server)
+  const engine = engineClient(server, observedFetch)
   // owner 2026-12-09「定时任务全部按照 自动 档。」:每次运行都用自动档助手,任务文件里存过的档位不读。
   const agent = "build"
   let moderated = false
@@ -495,11 +505,13 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     for (let attempt = 0; attempt < STAGE_PROBE_ATTEMPTS; attempt++) {
       try {
         const state = await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, signal), probeOutcome)
+        faulting = false
         if (state.kind === "delivered") return "delivered"
         if (state.kind === "pending") return state.delivery === "queue" ? "queued" : "steered"
         if (attempt === STAGE_PROBE_ATTEMPTS - 1) return "absent"
       } catch {
         if (signal.aborted) return "unreachable"
+        observeFault()
         if (attempt === STAGE_PROBE_ATTEMPTS - 1) return "unreachable"
       }
       await pause(500, signal)
@@ -549,6 +561,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
         if (result.outcome === "succeeded") return okRecord(snapshot, { at, runId, association, durationMs: duration() }, result.reply)
         return endedRecord(snapshot, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
       } catch {
+        observeFault()
         await pause(1_000, engineGone.signal)
       }
     }
@@ -587,12 +600,20 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
    * 结局读不到就记待确认并让出运行位(回合已经跑完,不会再开始)。
    */
   async function waitAndSettle(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord | undefined> {
+    // 逐请求记路由、阶段与第几轮等待:首轮等待已返回、断在作业列表或第二轮等待,日志里各是各的。
+    const step: TurnWaitStep = async (route, next, pass, call) => {
+      setStage(next)
+      const value = await runStep(runId, route, call, undefined, { stage: next, pass })
+      faulting = false
+      return value
+    }
     while (true) {
       try {
-        await runStep(runId, "session.wait", () => waitAutomationTurn(engine, ref.sessionID, controller.signal, (id, signal) => waitCloudRuns(engine, id, signal), (next) => setStage(next)))
+        await waitAutomationTurn(engine, ref.sessionID, controller.signal, (id, signal) => waitCloudRuns(engine, id, signal), step)
         break
       } catch {
         if (endRequest) return await endAfterActivation(engine, ref)
+        observeFault()
         await pause(1_000, controller.signal)
         if (endRequest) return await endAfterActivation(engine, ref)
       }
@@ -601,7 +622,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     let result: AutomationTurnResult | undefined
     for (let attempt = 0; attempt < RESULT_READ_ATTEMPTS && !result; attempt++) {
       try { result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, controller.signal), resultOutcome) }
-      catch { if (endRequest) return await endAfterActivation(engine, ref); await pause(500, controller.signal) }
+      catch { if (endRequest) return await endAfterActivation(engine, ref); observeFault(); await pause(500, controller.signal) }
     }
     if (!result) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
     if (!result.settled) {
@@ -726,7 +747,7 @@ async function recheck(task: AutomationTask, record: AutomationRunRecord, readyW
   const ready = awaitServer(association.directory).catch(() => undefined)
   const server = await (readyWithinMs === undefined ? ready : Promise.race([ready, scheduler.wait(readyWithinMs).then(() => undefined)]))
   if (!server) return record
-  const engine = engineClient(server)
+  const engine = engineClient(server, observedFetch)
   const ref = { sessionID: association.sessionId, promptID: association.promptId }
   const signal = AbortSignal.timeout(RECHECK_READY_MS)
   const snapshot = recordedSnapshot(task.id, association.directory, runId)

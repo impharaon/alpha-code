@@ -37,7 +37,7 @@ const engine: {
   inbox: Map<string, InboxItem[]>
   delivered: Set<string>
   /** 一次性故障:POST 在受理后 / 受理前断开;PATCH、读取断开。 */
-  faults: { prompt?: "after-admit" | "before-admit"; update?: "after-apply" | "before-apply"; read?: number; wait?: number; list?: number }
+  faults: { prompt?: "after-admit" | "before-admit"; update?: "after-apply" | "before-apply"; read?: number; wait?: number; list?: number; jobs?: number }
   /** 原回合在引擎里的结局(缺省:被中断过即 interrupted,否则 succeeded)。 */
   outcome?: string
   /** 会话建好之后(测试在这一刻改磁盘权限等)。 */
@@ -168,7 +168,12 @@ mock.module("./engine-client", () => ({
       },
     },
     experimental: {
-      job: { list: async () => [] },
+      job: {
+        list: async () => {
+          if (engine.faults.jobs) { engine.faults.jobs--; throw dropped() }
+          return []
+        },
+      },
       session: {
         wait: async (_args: unknown, options?: { signal?: AbortSignal }) => {
           if (engine.faults.wait) { engine.faults.wait--; throw dropped() }
@@ -914,14 +919,27 @@ test("§4.6 RUN 观测:同一 runId 关联每次 SDK 调用的路由、起止、
   expect(progress).toEqual(["stage", "activate", "wait", "background", "wait", "result"])
   const steps = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === runId).map((entry) => entry.fields)
   // 切档之后再精确读一次原项:读到已送达才等回合(回执不作数)。
-  expect(steps.map((step) => step.route)).toEqual(["session.create", "session.prompt", "session.inbox.probe", "session.inbox.update", "session.inbox.probe", "session.wait", "session.messages"])
-  // 回执中断:POST 路由失败、应答没到;随后精确读到暂存的同一项,再切档。
-  expect(steps[1]).toMatchObject({ route: "session.prompt", outcome: "error", responded: false })
+  expect(steps.map((step) => step.route)).toEqual([
+    "session.create",
+    "session.prompt",
+    "session.inbox.probe",
+    "session.inbox.update",
+    "session.inbox.probe",
+    "session.wait",
+    "cloud.runs",
+    "session.job.list",
+    "session.wait",
+    "session.messages",
+  ])
+  // 回执中断:POST 路由失败、请求边界上没拿到响应头;随后精确读到暂存的同一项,再切档。
+  expect(steps[1]).toMatchObject({ route: "session.prompt", outcome: "error", headers: "none" })
   expect(typeof steps[1]!.cause).toBe("string")
   expect(steps[2]).toMatchObject({ outcome: "pending:queue" })
   expect(steps[3]).toMatchObject({ outcome: "activated" })
   expect(steps[4]).toMatchObject({ outcome: "delivered" })
-  expect(steps[6]).toMatchObject({ outcome: "settled:succeeded" })
+  // 等回合逐请求记:首轮等待、后台作业(云任务与作业列表)、第二轮等待。
+  expect(steps.slice(5, 9).map((step) => [step.stage, step.pass, step.headers])).toEqual([["wait", 1, "arrived"], ["background", 1, "arrived"], ["background", 1, "arrived"], ["wait", 2, "arrived"]])
+  expect(steps[9]).toMatchObject({ outcome: "settled:succeeded" })
   for (const step of steps) expect(typeof step.startedAt === "number" && typeof step.ms === "number").toBe(true)
   const stages = logs.filter((entry) => entry.message === "automation: run stage" && entry.fields.runId === runId).map((entry) => entry.fields.stage)
   expect(stages).toEqual(["stage", "activate", "wait", "background", "wait", "result"])
@@ -930,6 +948,93 @@ test("§4.6 RUN 观测:同一 runId 关联每次 SDK 调用的路由、起止、
   expect(written.includes("每天把测试跑一遍")).toBe(false)
   expect(written.includes(PROJECT)).toBe(false)
   expect(written.includes("每日巡检")).toBe(false)
+})
+
+test("R1 #9 首轮等待已返回、断在作业列表或第二轮等待:日志按实际请求各记路由、阶段与第几轮;R1 #7 运行记录保存最近一次故障的阶段与时间,结算后仍在", async () => {
+  freshRun()
+  logs.length = 0
+  engine.faults.jobs = 1
+  let waits = 0
+  let pendingDuringRun: unknown
+  engine.onWait = async () => {
+    waits++
+    if (waits === 2) pendingDuringRun = getAutomation("observed-9")!.lastRun
+    if (waits === 3) throw dropped()
+  }
+  expect(saveAutomation(notifiedTask("observed-9")).ok).toBe(true)
+  expect(await runAutomationNow("observed-9")).toEqual({ ok: true })
+  const runId = getAutomation("observed-9")!.lastRun!.runId!
+  const waitRoutes = new Set(["session.wait", "cloud.runs", "session.job.list"])
+  const steps = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === runId && waitRoutes.has(String(entry.fields.route))).map((entry) => entry.fields)
+  expect(steps.map((step) => [step.route, step.stage, step.pass, step.outcome])).toEqual([
+    ["session.wait", "wait", 1, "ok"],
+    ["cloud.runs", "background", 1, "ok"],
+    ["session.job.list", "background", 1, "error"],
+    ["session.wait", "wait", 1, "ok"],
+    ["cloud.runs", "background", 1, "ok"],
+    ["session.job.list", "background", 1, "ok"],
+    ["session.wait", "wait", 2, "error"],
+    ["session.wait", "wait", 1, "ok"],
+    ["cloud.runs", "background", 1, "ok"],
+    ["session.job.list", "background", 1, "ok"],
+    ["session.wait", "wait", 2, "ok"],
+  ])
+  // 运行中:作业列表断开那一刻的阶段与时间已经落盘(此时引擎恢复前重开也读得到)。
+  expect(pendingDuringRun).toMatchObject({ runId, status: "unconfirmed", observed: { stage: "background" } })
+  const settled = getAutomation("observed-9")!.lastRun!
+  expect(settled).toMatchObject({ runId, status: "ok", observed: { stage: "wait" } })
+  expect(Number.isNaN(Date.parse(settled.observed!.at))).toBe(false)
+  expect(notices).toHaveLength(1)
+})
+
+test("R1 #9 响应头事实取自请求边界:读正文时断开记 headers arrived,连接被拒记 none(两者都是 Transport)", async () => {
+  const { OpenCode } = await import("@opencode/client")
+  const { observedFetch, runStep } = await import("./automation-run-observe")
+  const http = await import("node:http")
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" })
+    response.write('[{"id":')
+    setTimeout(() => response.socket?.destroy(), 20)
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  logs.length = 0
+  try {
+    const client = OpenCode.make({ baseUrl, fetch: observedFetch })
+    await expect(runStep("r1-9-headers", "session.job.list", () => client.experimental.job.list({ sessionID: "ses_probe" }))).rejects.toMatchObject({ name: "ClientError", reason: "Transport" })
+  } finally {
+    await new Promise((resolve) => server.close(() => resolve(undefined)))
+  }
+  const refused = OpenCode.make({ baseUrl, fetch: observedFetch })
+  await expect(runStep("r1-9-headers", "session.wait", () => refused.experimental.session.wait({ sessionID: "ses_probe" }))).rejects.toMatchObject({ name: "ClientError", reason: "Transport" })
+  const steps = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === "r1-9-headers").map((entry) => entry.fields)
+  expect(steps).toMatchObject([
+    { route: "session.job.list", outcome: "error", headers: "arrived", cause: "ClientError.Transport" },
+    { route: "session.wait", outcome: "error", headers: "none", cause: "ClientError.Transport" },
+  ])
+})
+
+test("R1 #7 一次性任务读结局与首轮后台补核都失败、同代引擎恢复:后台退避补核按原 ID 自己结清,只通知一次,原记录保留故障阶段与时间", async () => {
+  freshRun()
+  logs.length = 0
+  setRecheckRetryForTests([50])
+  try {
+    // 运行内读结局 3 次 + 首轮后台补核 1 次都断开;之后通道恢复。
+    engine.faults.list = 4
+    const task = { ...notifiedTask("recover-1"), schedule: { kind: "once" as const, at: new Date(Date.now() + 3_600_000).toISOString() } }
+    expect(saveAutomation(task).ok).toBe(true)
+    expect(await runAutomationNow("recover-1")).toEqual({ ok: true })
+    const runId = getAutomation("recover-1")!.lastRun!.runId!
+    await until(() => getAutomation("recover-1")!.lastRun!.status === "ok", "background recheck settles after recovery", 10_000)
+    const record = getAutomation("recover-1")!.lastRun!
+    expect(record).toMatchObject({ runId, status: "ok", observed: { stage: "result" } })
+    expect(record.stage).toBeUndefined()
+    expect(notices).toHaveLength(1)
+    // 结清来自两轮后台补核(第一轮还读不到),不是手动「重新查看」。
+    expect(logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === runId && entry.fields.route === "session.messages").length).toBe(5)
+  } finally {
+    setRecheckRetryForTests([3_600_000])
+  }
 })
 
 /** 等到条件成立(有上限,超时即失败)。 */

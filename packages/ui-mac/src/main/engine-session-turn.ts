@@ -90,26 +90,28 @@ export async function probeStagedInput(client: EngineClient, ref: StagedInputRef
   return (await delivered()) ? { kind: "delivered" } : { kind: "absent" }
 }
 
-/** 等这次运行的回合跑到空闲(含后台作业与云任务回流后的续轮)。`onStage` 报告此刻在等哪一段。 */
+/** 等待回合时的一次请求:路由、在等回合还是后台作业、第几轮等待。调用方据此逐请求记录(DESIGN §4.6 RUN 观测)。 */
+export type TurnWaitStep = <T>(route: "session.wait" | "cloud.runs" | "session.job.list", stage: "wait" | "background", pass: number, call: () => Promise<T>) => Promise<T>
+
+/** 等这次运行的回合跑到空闲(含后台作业与云任务回流后的续轮)。每个请求经 `step` 发出。 */
 export async function waitAutomationTurn(
   client: EngineClient,
   sessionID: string,
   signal: AbortSignal | undefined,
   waitCloudRuns: (sessionID: string, signal?: AbortSignal) => Promise<boolean>,
-  onStage: (stage: "wait" | "background") => void = () => {},
+  step: TurnWaitStep = (_route, _stage, _pass, call) => call(),
 ): Promise<void> {
+  let pass = 0
   while (true) {
-    onStage("wait")
-    await client.experimental.session.wait({ sessionID }, { signal })
-    onStage("background")
-    const cloudPending = await waitCloudRuns(sessionID, signal)
-    const jobs = await client.experimental.job.list({ sessionID, status: "running", descendants: true }, { signal })
+    pass++
+    await step("session.wait", "wait", pass, () => client.experimental.session.wait({ sessionID }, { signal }))
+    const cloudPending = await step("cloud.runs", "background", pass, () => waitCloudRuns(sessionID, signal))
+    const jobs = await step("session.job.list", "background", pass, () => client.experimental.job.list({ sessionID, status: "running", descendants: true }, { signal }))
     if (!jobs.length && !cloudPending) break
     await scheduler.wait(100, { signal })
   }
-  onStage("wait")
   // 云任务回流可能刚刚提交了下一轮;再等受理后的轮次完成。
-  await client.experimental.session.wait({ sessionID }, { signal })
+  await step("session.wait", "wait", pass + 1, () => client.experimental.session.wait({ sessionID }, { signal }))
 }
 
 /** 原输入之后的回合结局:`settled: false` = 原输入之后还没有空闲结算(还没跑完,或引擎在半途退出)。 */

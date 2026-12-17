@@ -78,6 +78,8 @@ export interface AutomationRunRecord {
   stage?: AutomationObservationStage
   /** 本机运行与引擎的关联;在第一个可能生效的请求之前写入。 */
   association?: LocalRunAssociation
+  /** 运行中最近一次观察到的故障:停在哪一步、何时(脱敏事实);结算之后仍保留,原运行记录可回看(AC-13)。 */
+  observed?: { stage: AutomationObservationStage; at: string }
   durationMs?: number
   /** 可打开的结果;缺席 = 这次没有可打开的结果。旧记录(只有会话字段)不迁移、不推断,一律不可打开。 */
   target?: AutomationRunTarget

@@ -125,7 +125,8 @@ export function recordAutomationRun(
   const index = record.runId ? history.findIndex((entry) => entry.runId === record.runId) : -1
   const previous = index >= 0 ? history[index] : undefined
   if (previous && previous.status !== "unconfirmed" && record.status === "unconfirmed") return { previous, stored: previous, written: false }
-  if (index >= 0) history[index] = record
+  // 已观察到的故障随同一次运行保留:结算记录不带它时沿用磁盘上那一条的。
+  if (index >= 0) history[index] = previous?.observed && !record.observed ? { ...record, observed: previous.observed } : record
   else history.unshift(record)
   task.history = history.slice(0, AUTOMATION_DEFAULTS.historyKeep)
   task.lastRun = task.history[0]

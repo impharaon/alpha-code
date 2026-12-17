@@ -830,10 +830,17 @@ test("AC-01 结果暂读不到:记待确认、无失败通知;「重新查看」
 test("§4.6 RUN 观测:同一 runId 关联每次 SDK 调用的路由、起止、应答与归类原因,和阶段、结局对齐;不带提示正文或目录路径", async () => {
   freshRun()
   logs.length = 0
+  sent.length = 0
   engine.faults.prompt = "after-admit"
   expect(saveAutomation(notifiedTask("observed-1")).ok).toBe(true)
   expect(await runAutomationNow("observed-1")).toEqual({ ok: true })
   const runId = getAutomation("observed-1")!.lastRun!.runId!
+  // 运行中的阶段随 run-progress 推给窗口(同一 runId),窗口据它重读清单。
+  const progress = sent.flatMap(({ event }) => {
+    const frame = event as { type?: string; runId?: string; progress?: { stage: string } }
+    return frame.type === "run-progress" && frame.runId === runId ? [frame.progress!.stage] : []
+  })
+  expect(progress).toEqual(["stage", "activate", "wait", "background", "wait", "result"])
   const steps = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === runId).map((entry) => entry.fields)
   expect(steps.map((step) => step.route)).toEqual(["session.create", "session.prompt", "session.inbox.probe", "session.inbox.update", "session.wait", "session.messages"])
   // 回执中断:POST 路由失败、应答没到;随后精确读到暂存的同一项,再切档。

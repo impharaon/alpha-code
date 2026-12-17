@@ -427,10 +427,13 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   let engineExited = false
   const engineGone = new AbortController()
   const publish = () => broadcast({ type: "run-progress", taskId: task.id, runId, progress: run.progress })
+  // 阶段换了就推一次(左栏与主区据 automation-event 重读清单里的 activeRun.progress)。
   const setStage = (next: AutomationObservationStage) => {
-    if (next !== stage) getLogger().log("automation: run stage", { runId, stage: next, at: Date.now() })
+    const changed = next !== stage
+    if (changed) getLogger().log("automation: run stage", { runId, stage: next, at: Date.now() })
     stage = next
     run.progress = { status: endRequest ? "stopping" : "running", stage }
+    if (changed) publish()
   }
   const persistPending = () => recordAutomationRun(task.id, { at, runId, status: "unconfirmed", stage, association })
   // 结束等待:停止意图先登记再送达;换代优先于先前的停止(引擎已经不在,原运行责任随这一代结束)。
@@ -596,7 +599,6 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
    */
   async function endAfterActivation(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
     setStage("stop")
-    publish()
     if (!engineExited && association.activation === "requested") {
       while (!engineExited) {
         try {

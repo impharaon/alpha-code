@@ -544,6 +544,37 @@ describe("停靠区挂在会话页的输入框上方(真外壳 + 假引擎)", ()
     await waitFor(() => expect(workspace(host)!.querySelector('section[aria-label="排队的输入"]')).toBeNull())
     expect(document.activeElement).toBe(input())
   })
+
+  // `#2026` + AC-06:只有附件、没有文字的排队消息 —— 排队栏写附件的文件名(不是空行);退回编辑时附件随草稿回到输入框。
+  // 引擎收件箱里正文是空串,媒体附件在 payload.files(发送时的 data: URI 被引擎拆成 mime + data)。
+  test("AC-06 an attachment-only queued message shows its file names, and 退回编辑 puts the attachments back into the composer", async () => {
+    const encode = (value: unknown) => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(value))))
+    const media = { kind: "video", path: "/Users/tester/Movies/会议录像.mp4", name: "会议录像.mp4", bytes: 4096, durationMs: 60_000 }
+    const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    const files = [
+      { name: "codepuppy-media.json", mime: "text/plain", data: encode(media), source: { type: "inline" } },
+      { name: "白板.png", mime: "image/png", data: PNG, source: { type: "inline" } },
+    ]
+    const { host } = await mountShell({ ...defaultScene(), inbox: [{ id: "inb_media", type: "user", payload: { text: "", files }, delivery: "queue", time: { created: 5 } }] })
+    const bar = () => workspace(host)?.querySelector('section[aria-label="排队的输入"]')
+    await waitFor(() => expect(bar()?.textContent).toContain("会议录像.mp4、白板.png"))
+    await waitFor(() => expect(workspace(host)?.querySelector("textarea")).not.toBeNull())
+    const input = () => workspace(host)!.querySelector<HTMLTextAreaElement>("textarea")!
+    input().value = "先看这两个"
+    input().dispatchEvent(new Event("input", { bubbles: true }))
+    click(bar()!.querySelector('[aria-label="排队消息操作"]'))
+    await waitFor(() => expect(document.querySelector("[role='menu']:not([data-closed])")).not.toBeNull())
+    click([...document.querySelectorAll("[role='menu']:not([data-closed]) [role='menuitem']")].find((item) => text(item) === "退回编辑"))
+    await waitFor(() => expect(bar()).toBeNull())
+    const names = () => [...workspace(host)!.querySelectorAll(".a-comp-att .a-comp-att-name")].map((el) => el.textContent)
+    await waitFor(() => expect(names()).toEqual(["会议录像.mp4", "白板.png"]))
+    expect(input().value).toBe("先看这两个")
+    // 草稿暂存是窗口级的:收尾时清空这份草稿,不把附件留给下一条用例的同一个会话。
+    for (const remove of [...workspace(host)!.querySelectorAll(".a-comp-att .a-comp-att-x")]) click(remove)
+    input().value = ""
+    input().dispatchEvent(new Event("input", { bubbles: true }))
+    await waitFor(() => expect(names()).toEqual([]))
+  })
 })
 
 describe("切换会话各自保留未发送的草稿", () => {

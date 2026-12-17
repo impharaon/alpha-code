@@ -247,9 +247,9 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               registerComposerFocus={composerFocus.register}
               registerComposerModelPicker={composerModelPicker.register}
               selectReviewComment={jumpToReviewComment}
-              requestEdit={(text) => {
+              requestEdit={(text, attachments) => {
                 const key = identityKey(current()?.identity)
-                if (key) setEditRequest({ identityKey: key, revision: ++composerRequestRevision, text })
+                if (key) setEditRequest({ identityKey: key, revision: ++composerRequestRevision, text, ...(attachments?.length ? { attachments } : {}) })
               }}
             />
           )}

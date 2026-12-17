@@ -1332,7 +1332,7 @@ describe("输入框上方的停靠区", () => {
           },
         ],
         onElicitationReply: async (_r: unknown, reply: unknown) => void replies.push(reply),
-        queued: [{ id: "q1", text: "再查一下华南", delivery: "queue", created: 1 }],
+        queued: [{ id: "q1", text: "再查一下华南", attachments: [], delivery: "queue", created: 1 }],
         onQueuedAction: (id: string, action: string) => void queued.push(`${action}:${id}`),
       }),
     )

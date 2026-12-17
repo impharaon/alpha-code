@@ -4,7 +4,7 @@
 import type { SessionInfo, SessionInboxInfo, SessionMessageAssistant, SessionMessageInfo, SessionStructuredError } from "@opencode/client/promise"
 import { isNetFailureLayer, parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { MEDIA_ATTACHMENT_PART_NAME, mediaAttachmentPart, STAGED_ATTACHMENT_PART_NAME, stagedAttachmentPart } from "../../../../ext/src/staged-attachment-part"
-import { MEDIA_METADATA_KEY, mediaAttachmentOf } from "../../shared/media-attachment"
+import { MEDIA_METADATA_KEY, mediaAttachmentOf, type MediaAttachment } from "../../shared/media-attachment"
 import { ATTACHMENT_METADATA_KEY, type StagedAttachmentMeta } from "../../shared/attachment-path"
 import type { AssistantMessage, FilePart, Message, MessageError, MessageWithParts, Part, Session, Todo, ToolPart, UserMessage } from "../../shared/engine-types"
 
@@ -184,7 +184,7 @@ function projectMessages(sessionID: string, source: readonly SessionMessageInfo[
           type: "file",
           mime: file.mime,
           filename: file.name,
-          url: file.source.type === "uri" ? file.source.uri : `data:${file.mime};base64,${file.data}`,
+          url: promptFileUrl(file),
           source: file.mention
             ? { type: "file", text: { value: file.mention.text, start: file.mention.start, end: file.mention.end }, path: file.mention.text.startsWith("@") ? file.mention.text.slice(1) : (file.name ?? file.mention.text) }
             : undefined,
@@ -271,20 +271,38 @@ export function stagedAttachmentOf(file: { filename?: string; url?: string }): S
   }
 }
 
-function restoreAttachment(part: Part): Part {
-  if (part.type !== "file") return part
-  const restored = (metadata: Record<string, unknown>): Part => ({ id: part.id, sessionID: part.sessionID, messageID: part.messageID, type: "text", text: "", synthetic: true, metadata })
-  if (part.filename === MEDIA_ATTACHMENT_PART_NAME) {
-    const data = dataOf(part.url)
+/** 用户消息 / 收件箱条目里一个附件的地址:内联的字节写成 `data:` URI。 */
+export function promptFileUrl(file: { mime: string; data: string; source: { type: string; uri?: string } }): string {
+  return file.source.type === "uri" && file.source.uri ? file.source.uri : `data:${file.mime};base64,${file.data}`
+}
+
+/** 一个附件读回的样子:暂存文档与音视频按固定文件名认出(只带元数据),其余是地址原样的文件(图片 / 文本内联)。 */
+export type MessageAttachment =
+  | { kind: "document"; meta: StagedAttachmentMeta }
+  | { kind: "media"; media: MediaAttachment }
+  | { kind: "file"; name?: string; mime: string; url: string }
+
+export function messageAttachmentOf(file: { filename?: string; mime: string; url: string }): MessageAttachment {
+  if (file.filename === MEDIA_ATTACHMENT_PART_NAME) {
+    const data = dataOf(file.url)
     try {
       const media = data ? mediaAttachmentOf({ [MEDIA_METADATA_KEY]: JSON.parse(utf8FromBase64(data)) }) : undefined
-      return media ? restored({ [MEDIA_METADATA_KEY]: media }) : part
+      if (media) return { kind: "media", media }
     } catch {
-      return part
+      // 坏的媒体元数据:按普通文件留着
     }
   }
-  const meta = stagedAttachmentOf(part)
-  return meta ? restored({ [ATTACHMENT_METADATA_KEY]: meta }) : part
+  const meta = stagedAttachmentOf(file)
+  if (meta) return { kind: "document", meta }
+  return { kind: "file", ...(file.filename ? { name: file.filename } : {}), mime: file.mime, url: file.url }
+}
+
+function restoreAttachment(part: Part): Part {
+  if (part.type !== "file") return part
+  const attachment = messageAttachmentOf(part)
+  if (attachment.kind === "file") return part
+  const metadata = attachment.kind === "media" ? { [MEDIA_METADATA_KEY]: attachment.media } : { [ATTACHMENT_METADATA_KEY]: attachment.meta }
+  return { id: part.id, sessionID: part.sessionID, messageID: part.messageID, type: "text", text: "", synthetic: true, metadata }
 }
 
 // ── 工具 part:2.x 内建工具的键 → 工具卡读的键 ────────────────────────────────────────────────────

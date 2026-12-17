@@ -17,6 +17,7 @@ import {
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../../shared/office-advisories"
 
 import { MEDIA_METADATA_KEY, MEDIA_EXTENSIONS, mediaKindOf, type MediaAttachment, type MediaAttachmentResult } from "../../shared/media-attachment"
+import type { MessageAttachment } from "../services/engine-shapes"
 
 export type AttachmentKind = "image" | "text" | "document" | "video" | "audio"
 
@@ -158,6 +159,23 @@ export function revalidateStagedDirectory(atts: readonly ComposerAttachment[], d
 /** 附件卡「重新读取」:把消息里记录的同一个暂存附件放回输入框(不重新暂存;`directory` = 会话实例目录,metadata 原样)。 */
 export function stagedComposerAttachment(meta: StagedAttachmentMeta, directory: string): ComposerAttachment {
   return { id: `staged:${meta.path}`, name: meta.name, size: meta.size, kind: "document", mime: meta.mime, reader: meta.reader, directory, path: meta.path }
+}
+
+/**
+ * 排队消息「退回编辑」:它带着的附件放回输入框(不重新读盘、不重新暂存)。文档按原暂存记录(`directory` = 会话实例目录),
+ * 音视频按原路径,图片与文本按原内联地址;别的文件不是输入框的附件,不放回。`idPrefix` 让 id 在渲染进程内唯一。
+ */
+export function composerAttachmentsOf(attachments: readonly MessageAttachment[], directory: string, idPrefix: string): ComposerAttachment[] {
+  return attachments.flatMap((attachment, index): ComposerAttachment[] => {
+    const id = `${idPrefix}:${index}`
+    if (attachment.kind === "document") return [{ ...stagedComposerAttachment(attachment.meta, directory), id }]
+    if (attachment.kind === "media") return [{ id, size: attachment.media.bytes, ...attachment.media }]
+    const name = attachment.name ?? "附件"
+    const size = Math.floor(((attachment.url.split(",")[1] ?? "").replace(/=+$/, "").length * 3) / 4)
+    if (IMAGE_MIME.has(attachment.mime)) return [{ id, name, size, kind: "image", mime: attachment.mime, url: attachment.url }]
+    if (attachment.mime === "text/plain") return [{ id, name, size, kind: "text", mime: "text/plain", url: attachment.url }]
+    return []
+  })
 }
 
 /** 提交用的 parts。图片 / 文本 = file part;文档 = synthetic 空文本 + metadata(引擎不把空文本发给模型,message-v2.ts);失败卡不发。 */

@@ -3,7 +3,7 @@
 // 自上而下:子助手进度卡 → 连接器提问卡(SchemaForm,含多选)→ 通用表单卡(FormFieldsForm,§4.1)→ 普通待批准操作卡 → 排队的后续输入。
 // 普通审批停靠在这里,不拦住阅读;只有确实需要明确同意的事项(由调用方给出 `consent`)才用阻断式对话框。
 // 判断与提交都交给既有权威(审批账本、引擎收件箱、MCP 回复通道),这里只呈现与转发用户的选择。
-import { createSignal, For, Show, type JSX } from "solid-js"
+import { createSignal, For, mapArray, Show, type JSX } from "solid-js"
 import {
   ApprovalDockCard,
   Button,
@@ -25,7 +25,7 @@ import {
 import type { ApprovalRequest, FormRequest, McpElicitationReply, McpElicitationRequest } from "../../../shared/engine-types"
 import { acceptReply, elicitationSchema, externalFields } from "./elicitation"
 import { FormFieldsForm } from "./form-fields-form"
-import type { QueuedItem } from "./inbox-queue"
+import { queuedLabel, type QueuedItem } from "./inbox-queue"
 import "./session-dock.css"
 
 export type SubagentCard = {
@@ -85,6 +85,8 @@ export function approvalTitle(action: string) {
 }
 
 export function SessionDock(props: SessionDockProps) {
+  // 排队栏的行按条目各映射一次:没变的条目留着原来那一行(展开着的菜单不随别的条目进出而收起)。
+  const queuedInputs = mapArray(() => props.queued ?? [], (item) => ({ id: item.id, text: queuedLabel(item), delivery: item.delivery }))
   return (
     <div class="sd-dock" aria-label="待处理事项">
       <For each={props.subagents ?? []}>{(card) => <SubagentProgress card={card} />}</For>
@@ -96,7 +98,7 @@ export function SessionDock(props: SessionDockProps) {
         {(request, index) => <ApprovalCard request={request} index={index()} total={props.approvals!.length} risk={props.riskOf?.(request)} source={props.sourceOf?.(request.sessionID)} onDecide={props.onApprovalDecide} />}
       </For>
       <QueuedInputsBar
-        items={props.queued ?? []}
+        items={queuedInputs()}
         pending={props.queuedPending}
         errors={props.queuedErrors}
         onAction={(id, action) => props.onQueuedAction?.(id, action)}

@@ -919,7 +919,7 @@ export type ComposerSessionDockApi = {
   /** `#1588` AC3:登记「打开模型选择器」,返回注销函数;缺席 = 不登记(回合错误卡不出「换模型」)。 */
   registerModelPicker?: (open: () => void) => () => void
   /** `#1994` design §4.6:登记「读 / 写我的草稿」(排队消息退回编辑时与最新草稿合并),返回注销函数;缺席 = 不登记。 */
-  registerDraft?: (port: { read: () => string; write: (text: string) => void }) => () => void
+  registerDraft?: (port: { read: () => string; write: (text: string, attachments?: readonly ComposerAttachment[]) => void }) => () => void
   /** `#1958`:点评论标签 —— 选中审查页签并跳到那一行(过期评论只到文件卡);缺席 = 标签只可移除。 */
   selectReviewComment?: (comment: ReviewLineComment, outdated: boolean) => void
 }
@@ -1537,9 +1537,20 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     // `#1994`:排队消息「退回编辑」在取消成功后才读这里的草稿,合并结果写回(光标落在末尾)。
     const unregisterDraft = props.sessionDock?.registerDraft?.({
       read: () => text(),
-      write: (value) => {
+      write: (value, incoming) => {
         setText(value)
         setBlockedSend(undefined)
+        // 退回的那一条带着附件:合进输入框眼下的附件(超出上限的如实说)。
+        if (incoming?.length) {
+          const merged = mergeAttachments(attachments(), incoming)
+          setAttachments(merged.next)
+          if (merged.rejected.length)
+            pushToast({
+              kind: "error",
+              title: t("codepuppy.composer.attachmentsRejected"),
+              detail: merged.rejected.map((item) => `${item.name}: ${attachmentReason(item.reason)}`).join("; "),
+            })
+        }
         if (taRef) {
           taRef.value = value
           taRef.setSelectionRange(value.length, value.length)

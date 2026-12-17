@@ -8,6 +8,7 @@ import { createStore, produce } from "solid-js/store"
 import { createEffect, onCleanup, type Accessor } from "solid-js"
 import type { EngineEvent, ModelSelection as ModelRef, Session } from "../../shared/engine-types"
 import { classifySendFailure, type EngineClient, type SendFailure } from "../services/engine-client"
+import { baseID, queuedUserMessage, toMessages } from "../services/engine-shapes"
 import type { McpAuthenticator } from "../extensions/package-account-auth"
 import type { SidecarGenerationState } from "../../preload/types"
 import { projectLabel } from "./route"
@@ -576,9 +577,14 @@ export function useCodePuppyProjects(
     const c = client
     if (!c) return undefined
     try {
+      // DESIGN-desktop-execution-feedback §4.3 保留义务:共享消息读只给已送达的,复制另读收件箱补上排着的输入。先读收件箱、
+      // 再读消息页:中间恰好送达的那条读消息页时已在,不会两边都错过;两边都有的按 id 只留已送达那份。
+      const inbox = await c.api.session.inbox.list({ sessionID: id }).catch(() => [])
       const { messages } = await c.session.messages(id)
+      const delivered = new Set(messages.map((m) => baseID(m.info.id)))
+      const queued = toMessages(id, inbox.flatMap((item) => (delivered.has(item.id) ? [] : (queuedUserMessage(item) ?? []))))
       const blocks: string[] = []
-      for (const m of messages) {
+      for (const m of [...messages, ...queued]) {
         const role = m.info.role
         const text = m.parts
           .flatMap((p) => (p.type === "text" ? [p.text] : []))

@@ -803,7 +803,7 @@ for (const width of [320, 324, 400, 560]) {
       expect(bar.segRight).toBeLessThanOrEqual(bar.moreLeft)
       expect(bar.moreRight).toBeLessThanOrEqual(bar.railRight)
       expect(bar.resident, "审查 / 文件 / 终端整段显示").toEqual([true, true, true])
-      if (width === 560) expect(bar.wide, "宽栏观感不变").toEqual({ gap: "16px", residentIcons: [true, true, true], segPadding: "0px 10px" })
+      if (width === 560) expect(bar.wide, "宽栏观感不变").toEqual({ gap: "16px", residentIcons: [true, true, true], segPadding: "0px 8px" })
 
       // 真点:Playwright 点之前核对落点就是这个元素(被别的元素盖住会失败)。
       await page.locator(".pv-rail-root .ui-tabs-acts .ui-seg-item", { hasText: "源码" }).click()

@@ -172,3 +172,70 @@ describe("localArtifactsRevision", () => {
     expect(localArtifactsRevision(DIR, "ses", () => page(write("a.md", 1)))).toBe("a.md@1")
   })
 })
+
+// SPEC-desktop-execution-feedback AC-03 / BR-03(DESIGN §4.2 第 1 条):一次自动化运行的同次交付还认它修改过的已有文件
+// (完成的 edit、patch 的 update);删除不算;只扫根会话里原回合那一段,后来人工追问那一轮写的不归它。文件页签缺省不变。
+describe("同次结果:created-or-updated + 原回合那一段", () => {
+  const edit = (filePath: string, end: number, status = "completed") =>
+    tool("edit", { status, input: { filePath }, metadata: {}, time: { start: end - 1, end } }, { display: builtin("edit") })
+  test("created-or-updated 认 edit 与 patch update,不认删除与未完成的;缺省(文件页签)仍只认写成的", () => {
+    const parts = page(edit("README.md", 5), edit("draft.md", 6, "error"), patchAdd([{ relativePath: "old.md", type: "update" }, { relativePath: "gone.md", type: "delete" }, { relativePath: "new.md", type: "add" }], 7))
+    expect(scanLocalArtifacts(DIR, "ses", parts, "created-or-updated").items.map((item) => item.path)).toEqual(["README.md", "old.md", "new.md"])
+    expect(scanLocalArtifacts(DIR, "ses", parts).items.map((item) => item.path)).toEqual(["new.md"])
+  })
+  test("root 只扫根会话里那一段;子会话只沿那一段里的子代理调用读", async () => {
+    const original = page(write("report.md", 10), subagent("ses_c", 11))
+    const followUp = page(write("later.md", 30), subagent("ses_late", 31))
+    // 子会话的写入在子代理调用的时段里完成(调用 10→11)。
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: page(edit("child.md", 11)), ses_late: page(write("late-child.md", 32)) }
+    const reads: string[] = []
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => (reads.push(id), pages[id]!), { writes: "created-or-updated", root: () => original })
+    expect(items.map((item) => item.path)).toEqual(["child.md", "report.md"])
+    expect(reads).not.toContain("ses_late")
+  })
+  // 子会话里每次子代理调用都先落一条提示(真引擎 sessions.prompt 在调用返回前受理)。
+  const prompt = (id: string, created: number, text = "You are a subagent spawned by another session."): SessionMessageWithParts => ({
+    info: { id, sessionID: "ses_c", role: "user", time: { created } } as never,
+    parts: [{ id: `${id}-t`, sessionID: "ses_c", messageID: id, type: "text", text } as Part],
+  })
+  const reply = (id: string, ...parts: Part[]): SessionMessageWithParts => ({ info: { id, sessionID: "ses_c", role: "assistant" } as never, parts })
+  test("人工追问续用同一个子会话:只认原回合那次子代理调用时段里子会话写的,后来续用写的不归这次运行", async () => {
+    const original = page(write("report.md", 10), subagent("ses_c", 12))
+    const followUp = page(subagent("ses_c", 32))
+    // 同一个子会话:11 写在原回合那次调用(11→12)里;31 写在人工追问续用它的那次调用(31→32)里。
+    const child = [prompt("c_p1", 11), reply("c_a1", edit("child.md", 11)), prompt("c_p2", 31, "再改一版"), reply("c_a2", write("later-child.md", 31))]
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: child }
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => pages[id]!, { writes: "created-or-updated", root: () => original })
+    expect(items.map((item) => item.path)).toEqual(["child.md", "report.md"])
+  })
+  test("后台子代理:调用一受理就返回(11→12),子会话之后才写完的文件仍归这次;后来续用它的那一轮写的不归", async () => {
+    const original = page(write("report.md", 10), subagent("ses_c", 12))
+    const followUp = page(subagent("ses_c", 41))
+    // 后台子代理的提示可能晚于调用返回才送达(13);它在调用返回之后写了 bg.md(20)。之后人工追问续用它写了 later.md(41)。
+    const child = [prompt("c_p1", 13), reply("c_a1", write("bg.md", 20)), prompt("c_p2", 40, "再加一节"), reply("c_a2", write("later.md", 41))]
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: [...original, ...followUp], ses_c: child }
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => pages[id]!, { writes: "created-or-updated", root: () => original })
+    expect(items.map((item) => item.path)).toEqual(["bg.md", "report.md"])
+  })
+  test("子代理调用没有完整时段(还在跑)⇒ 证明不了归属,不读它的子会话", async () => {
+    const running = tool("subagent", { status: "running", input: { agent: "general" }, metadata: { sessionID: "ses_c", sessionId: "ses_c" }, time: { start: 11 } }, { display: builtin("subagent") })
+    const original = page(write("report.md", 10), running)
+    const reads: string[] = []
+    const items = await readLocalArtifacts(DIR, "ses", async (id) => (reads.push(id), id === "ses" ? original : page(write("child.md", 12))), { writes: "created-or-updated", root: () => original })
+    expect(items.map((item) => item.path)).toEqual(["report.md"])
+    expect(reads).toEqual(["ses"])
+  })
+  test("单次运行:某个子会话读失败 ⇒ 报告它、根会话与别的子会话照常;根会话读失败仍整体失败", async () => {
+    const original = page(write("report.md", 10), subagent("ses_bad", 12), subagent("ses_ok", 14))
+    const pages: Record<string, SessionMessageWithParts[]> = { ses: original, ses_ok: page(write("ok.md", 13)) }
+    const unread: string[] = []
+    const messagesOf = async (id: string) => {
+      if (!pages[id]) throw new Error(`read ${id} failed`)
+      return pages[id]!
+    }
+    const items = await readLocalArtifacts(DIR, "ses", messagesOf, { writes: "created-or-updated", root: () => original, onUnreadChild: (id) => void unread.push(id) })
+    expect(items.map((item) => item.path)).toEqual(["ok.md", "report.md"])
+    expect(unread).toEqual(["ses_bad"])
+    await expect(readLocalArtifacts(DIR, "ses_missing", messagesOf, { root: (messages) => messages, onUnreadChild: () => {} })).rejects.toThrow("read ses_missing failed")
+  })
+})

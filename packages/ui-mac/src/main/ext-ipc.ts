@@ -121,7 +121,7 @@ import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
 import { capturedPluginAdmission, createSourceInstaller, installCatalogFromSource, installedConnectorDeclaration } from "./install-from-source"
 import { createPackageDeclarationResolver } from "./package-declarations"
-import { createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, packageMcpNamesFor } from "./package-mcp-activation"
+import { connectorAttemptsOf, createManagedMcpConvergence, extensionTargetsOf, managedMcpNamesOf, packageMcpNamesFor } from "./package-mcp-activation"
 import { credentialsPublished } from "./sidecar-credentials"
 
 
@@ -1294,10 +1294,12 @@ ipcMain.handle("extensions-reconnect", productHandler(async (_event: IpcMainInvo
   if (!key) return { ok: false, code: "invalid_input" }
   const graph = ledgerGraphOf(key)
   if (!graph) return { ok: false, code: "not_found" }
-  const names = [graph.root, ...graph.children].filter(node => node.kind === "mcp" && (key.componentId === undefined || node.componentId === key.componentId)).map(node => node.name)
-  if (!names.length) return { ok: false, code: "not_found" }
-  await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(names, graph.effect?.projectPath, { restart: true }))
-  return actionResult(key)
+  const nodes = [graph.root, ...graph.children].filter(node => node.kind === "mcp" && (key.componentId === undefined || node.componentId === key.componentId))
+  if (!nodes.length) return { ok: false, code: "not_found" }
+  const results = await packageOperations.run({ targetKey: key.packageId, scopeKey: key.scopeKey }, "reconnecting", () => convergeManagedMcp(nodes.map(node => node.name), graph.effect?.projectPath, { restart: true }))
+  // C2 / AC-12:本次测试的结果就是这一次收敛的观测,不另查一遍;没有可归属的观测就是未确认。
+  const result = await actionResult(key)
+  return result.ok ? { ...result, attempts: connectorAttemptsOf(results, key, nodes.map(node => node.componentId)) } : result
 }))
 
 ipcMain.handle("extensions-reset-oauth-client", productHandler(async (_event: IpcMainInvokeEvent, input: unknown): Promise<PackageActionResult> => {

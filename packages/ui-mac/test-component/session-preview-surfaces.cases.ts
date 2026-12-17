@@ -1049,6 +1049,185 @@ describe("右栏唯一预览", () => {
       delete api.cloud
     }
   })
+
+  // 执行反馈 AC-08:生产会话页(SessionWorkspaceShell → SessionRightRail → FilesPanel),同步 store 接假引擎。路由与生产同形:
+  // 会话之间切换时会话页留着、按身份换右栏;「新建对话」把整棵会话页卸下。文件页签的选择(筛选、产出范围、目录)经同值身份
+  // 更新、同一次写入的两路通知、预览往返、审查与终端往返、新建对话再回来都还在;另一会话各用各的。时间线的本机交付卡与文件
+  // 列表打开的是同一个文件(同一条预览历史)。
+  test("执行反馈 AC-08 文件筛选、产出范围与目录按会话留在会话页:新建对话卸下再回来、同值身份更新、写入去重、同目标预览、审查与终端往返", async () => {
+    const shell = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell")
+    const panelState = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    const { TimelineLocalDeliveries } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/tool-cards")
+    const { TimelineIntentsContext } = await import("../src/renderer/codepuppy-ui/session-timeline/cards/timeline-intents")
+    const { reviewPathOf } = await import("../src/renderer/services/workspace-path")
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    const DIR = "/ac08"
+    const node = (path: string, type: "file" | "directory" = "file") => ({ name: path.split("/").pop()!, path, absolute: `${DIR}/${path}`, type, ignored: false })
+    let written = false
+    const reads: string[] = []
+    const listDir = async (_directory: string, sub: string) => {
+      reads.push(sub)
+      return sub === "" ? [node("docs", "directory"), node("README.md")] : [node("docs/a.md"), ...(written ? [node("docs/b.md")] : [])]
+    }
+    const engine = fakeEngine()
+    const server = fakeEngineServer(engine)
+    type Route = { kind: "session"; sessionID: string } | { kind: "newSession" }
+    const [route, setRoute] = createSignal<Route>({ kind: "session", sessionID: "ac08-a" })
+    const [title, setTitle] = createSignal("任务")
+    const [activity, setActivity] = createSignal<"idle" | "running">("idle")
+    const sessionID = () => {
+      const current = route()
+      return current.kind === "session" ? current.sessionID : undefined
+    }
+    // 每次挂上会话页都是新的预览 store(生产 = CodePuppySessionWorkspace 自建);用例记下当前那一份。
+    let store!: ReturnType<typeof preview.createPreviewStore>
+    const panel = (name: string) => {
+      const element = document.createElement("div")
+      element.setAttribute("data-test-panel", name)
+      element.textContent = name === "review" ? "审查内容" : "终端内容"
+      return element
+    }
+    const sessionPage = () => {
+      store = preview.createPreviewStore()
+      const live = {
+        current: () => ({ identity: { serverKey: "local", directory: DIR, sessionID: sessionID() ?? "" }, project: DIR, title: title(), activity: activity() }),
+        accepts: () => true,
+      }
+      return createComponent(shell.SessionWorkspaceShell, {
+        live,
+        preview: store,
+        files: { listDir },
+        panels: { review: () => panel("review"), terminal: () => panel("terminal") },
+        // 时间线的本机交付卡,经会话页时间线同一条入口(session-timeline.tsx 的 openWorkspaceFile:先证明是工作区内的相对路径)。
+        timeline: (rail: { openFileViewer: (file: string) => void }) =>
+          createComponent(TimelineIntentsContext.Provider, {
+            value: {
+              openWorkspaceFile: (intent: { path: string }) => {
+                const relative = reviewPathOf(intent.path, DIR)
+                if (relative !== undefined) rail.openFileViewer(relative)
+              },
+            },
+            get children() {
+              return createComponent(TimelineLocalDeliveries, { row: { kind: "localDeliveries", key: "localDeliveries:u1", rev: "1", files: [{ path: `${DIR}/docs/b.md`, name: "b.md" }] } as never })
+            },
+          }),
+      })
+    }
+    const settle = async (rounds = 10) => {
+      for (let i = 0; i < rounds; i++) await flush(2)
+    }
+    const filesFilter = () => host.querySelector(".pv-files")?.getAttribute("data-files-filter")
+    const segment = (label: string) => [...host.querySelectorAll("[role='radio'], .ui-seg-item")].find((item) => text(item) === label)
+    try {
+      mount(() => {
+        // 路由分支(生产 renderer/index.tsx 的 Switch):只在「是不是会话页」变化时挂上 / 卸下会话页。
+        const onSession = solid.createMemo(() => route().kind === "session")
+        return createComponent(EngineProviders, {
+          server,
+          get children() {
+            return (() => (onSession() ? sessionPage() : null)) as never
+          },
+        })
+      })
+      for (let i = 0; i < 200 && engine.connections() < 1; i++) await flush(5)
+      panelState.setRightPanelOpen(true)
+      store.selectTab("files")
+      await settle()
+      expect(treeRows()).toEqual(["docs", "README.md"])
+      click(treeRow("docs"))
+      await settle()
+      expect(treeRows()).toEqual(["a.md"])
+      const tree = host.querySelector("[role='tree']")
+
+      // 忙闲与改标题:同一会话的新快照对象,文件页签不重挂、目录不回根。
+      setTitle("改过的标题")
+      setActivity("running")
+      await flush()
+      setActivity("idle")
+      await settle()
+      expect(treeRows()).toEqual(["a.md"])
+      expect(host.querySelector("[role='tree']") === tree).toBe(true)
+
+      // 同一次写入的两路通知(本机保存、引擎的文件变动):重读当前目录,新文件只出现一次,仍在原目录。
+      written = true
+      const before = reads.length
+      window.dispatchEvent(new CustomEvent("codepuppy:workspace-file-saved", { detail: { directory: DIR, relPath: "docs/b.md" } }))
+      await settle(20)
+      const afterSave = reads.length
+      engine.push({ type: "filesystem.changed", location: { directory: DIR }, data: { file: "docs/b.md", event: "add" } })
+      await settle(20)
+      // 两路通知各自让当前目录重读了一次,列表里 b.md 仍只有一行。
+      expect(reads.slice(before, afterSave)).toEqual(["docs"])
+      expect(reads.slice(afterSave)).toEqual(["docs"])
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+
+      // 从列表打开 b.md,再点时间线卡上的 b.md:同一个预览目标,预览历史仍只有一条。
+      click(treeRow("b.md"))
+      await settle()
+      expect(store.tab()).toBe("preview")
+      expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: { serverKey: "local", directory: DIR }, relPath: "docs/b.md" }])
+      click([...host.querySelectorAll("[data-codepuppy-timeline-row='localDeliveries'] button")].find((button) => text(button) === "b.md"))
+      await settle()
+      expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: { serverKey: "local", directory: DIR }, relPath: "docs/b.md" }])
+      expect(host.querySelector("[data-preview-source='WorkspaceFile']")).not.toBeNull()
+
+      // 回到审查、终端,都还能用;再回文件仍在原目录。
+      store.selectTab("review")
+      await settle()
+      expect(text(host.querySelector("[data-test-panel='review']"))).toBe("审查内容")
+      store.selectTab("terminal")
+      await settle()
+      expect(text(host.querySelector("[data-test-panel='terminal']"))).toBe("终端内容")
+      store.selectTab("files")
+      await settle()
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+
+      // 本次产出 + 项目全部。
+      click(segment("本次产出"))
+      await settle()
+      host.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      await flush()
+      click([...document.querySelectorAll("[role='option']")].find((option) => text(option).includes("项目全部")))
+      await settle()
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+
+      // 新建对话:整棵会话页卸下。
+      setRoute({ kind: "newSession" })
+      await settle()
+      expect(host.querySelector("[data-codepuppy-session-workspace]")).toBeNull()
+
+      // 进入 B:各用各的,默认视图。
+      setRoute({ kind: "session", sessionID: "ac08-b" })
+      await settle()
+      store.selectTab("files")
+      await settle()
+      expect(filesFilter()).toBe("all")
+      expect(treeRows()).toEqual(["docs", "README.md"])
+
+      // 切回 A(会话页留着、右栏按身份换):筛选、范围与目录都回来。
+      setRoute({ kind: "session", sessionID: "ac08-a" })
+      await settle()
+      store.selectTab("files")
+      await settle()
+      expect(filesFilter()).toBe("produced")
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+      click(segment("全部"))
+      await settle()
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+
+      // B 仍是它自己的默认视图。
+      setRoute({ kind: "session", sessionID: "ac08-b" })
+      await settle()
+      store.selectTab("files")
+      await settle()
+      expect(filesFilter()).toBe("all")
+      expect(treeRows()).toEqual(["docs", "README.md"])
+    } finally {
+      panelState.setRightPanelOpen(false)
+      delete api.runArtifacts
+    }
+  })
 })
 
 describe("输入框上方的停靠区", () => {
@@ -1153,7 +1332,7 @@ describe("输入框上方的停靠区", () => {
           },
         ],
         onElicitationReply: async (_r: unknown, reply: unknown) => void replies.push(reply),
-        queued: [{ id: "q1", text: "再查一下华南", delivery: "queue", created: 1 }],
+        queued: [{ id: "q1", text: "再查一下华南", attachments: [], delivery: "queue", created: 1 }],
         onQueuedAction: (id: string, action: string) => void queued.push(`${action}:${id}`),
       }),
     )

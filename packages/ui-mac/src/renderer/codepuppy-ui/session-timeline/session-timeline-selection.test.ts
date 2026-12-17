@@ -201,3 +201,166 @@ test("AC2 选中文字后，折叠展开、文件/产物、复制/编辑及滚�
     await page.context().close()
   }
 }, 30_000)
+
+// ── 执行反馈 AC-07(SPEC-desktop-execution-feedback):两次空回答随各自回合、按钮可命中、宽内容在块内横滚 ──
+type Box = { top: number; bottom: number; left: number; right: number }
+
+async function openA4(width: number) {
+  const page = await browser.newPage({ viewport: { width, height: 700 } })
+  page.setDefaultTimeout(10_000)
+  page.on("pageerror", (error) => console.error(error.message))
+  await page.route("**/*", (route) =>
+    new URL(route.request().url()).hostname === "127.0.0.1" ? route.continue() : route.abort(),
+  )
+  await page.goto(`${baseURL}/?sample=a4`)
+  await page.locator("[data-codepuppy-timeline-row='empty-turn']").nth(1).waitFor()
+  // Markdown 引擎按窗口挂卸,首屏还会贴底:反复把早先成功轮滚进视口,直到代码块与表格真的渲染出来。
+  await page.waitForFunction(
+    () => {
+      document.querySelector(".a-tl-ai")?.scrollIntoView({ block: "start" })
+      return !!document.querySelector(".a-tl-ai pre code") && !!document.querySelector(".a-tl-ai table")
+    },
+    undefined,
+    { polling: 200, timeout: 20_000 },
+  )
+  await page.evaluate(() => document.fonts.ready)
+  return page
+}
+
+// 两次空回答与各自的用户气泡(「hi」「请再试一次」)在视口里的位置,同一次读取。
+async function turnGeometry(page: Page) {
+  return page.evaluate(() => {
+    const box = (element: Element): Box => {
+      const rect = element.getBoundingClientRect()
+      return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right }
+    }
+    const bubbles = [...document.querySelectorAll(".a-tl-bubble")]
+    const bubble = (text: string) => box(bubbles.find((element) => element.textContent?.trim() === text)!)
+    const rows = [...document.querySelectorAll("[data-codepuppy-timeline-row='empty-turn']")].map(box)
+    return { hi: bubble("hi"), retry: bubble("请再试一次"), rows }
+  })
+}
+
+function expectOwnTurns(geometry: Awaited<ReturnType<typeof turnGeometry>>) {
+  const [first, second] = geometry.rows
+  expect(geometry.rows).toHaveLength(2)
+  expect(first!.top).toBeGreaterThanOrEqual(geometry.hi.bottom - 0.5)
+  expect(first!.bottom).toBeLessThanOrEqual(geometry.retry.top + 0.5)
+  expect(second!.top).toBeGreaterThanOrEqual(geometry.retry.bottom - 0.5)
+  expect(first!.bottom).toBeLessThanOrEqual(second!.top + 0.5)
+}
+
+// 按钮中心点命中的就是按钮本身(不被覆盖、不关指针)。
+async function buttonHit(page: Page, index: number) {
+  const button = page.locator("[data-codepuppy-timeline-row='empty-turn'] button").nth(index)
+  await button.scrollIntoViewIfNeeded()
+  return button.evaluate((element) => {
+    const rect = element.getBoundingClientRect()
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)
+    return { hit: !!hit && (hit === element || element.contains(hit)), x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+  })
+}
+
+test("AC-07 两次空回答随各自回合移动:滚动、折叠步骤、改栏宽后各归其轮,按钮中心可命中", async () => {
+  const page = await openA4(1100)
+  try {
+    expectOwnTurns(await turnGeometry(page))
+    const scroller = page.locator(".a-tl-scroll")
+    // 回合与提示同步移动:提示与所属气泡的相对距离不随滚动、折叠改变。
+    const offset = async () => {
+      const geometry = await turnGeometry(page)
+      return [Math.round(geometry.rows[0]!.top - geometry.hi.bottom), Math.round(geometry.rows[1]!.top - geometry.retry.bottom)]
+    }
+    const before = await offset()
+    for (const top of [120, 100_000, 0]) {
+      await scroller.evaluate((element, top) => (element.scrollTop = top), top)
+      expectOwnTurns(await turnGeometry(page))
+      expect(await offset()).toEqual(before)
+    }
+    await page.locator(".a-tl-pf-sum").first().click()
+    await page.locator(".a-tl-pf-sum").first().click()
+    expectOwnTurns(await turnGeometry(page))
+    expect(await offset()).toEqual(before)
+    for (const index of [0, 1]) expect((await buttonHit(page, index)).hit).toBe(true)
+    await page.setViewportSize({ width: 560, height: 700 })
+    expectOwnTurns(await turnGeometry(page))
+    for (const index of [0, 1]) expect((await buttonHit(page, index)).hit).toBe(true)
+    console.log("AC-07 empty turns: own-turn geometry at scroll 0/120/end, fold toggle, 1100→560px; button centre hit PASS")
+  } finally {
+    await page.context().close()
+  }
+}, 30_000)
+
+test("AC-07 鼠标或键盘点「修改后再试」:焦点回到输入框,草稿与历史不变", async () => {
+  const page = await openA4(1100)
+  try {
+    const composer = page.locator("#composer")
+    const history = () => page.locator(".a-tl-bubble").allTextContents()
+    const original = await history()
+    // R1 审计 #6:行内用设计系统的次级小按钮与图标(不是手画的控件),文案原样。
+    const parts = await page.locator("[data-codepuppy-timeline-row='empty-turn']").first().evaluate((row) => ({
+      button: (row.querySelector("button")?.className ?? "").split(" "),
+      icon: (row.querySelector("svg")?.getAttribute("class") ?? "").split(" "),
+      text: row.textContent,
+    }))
+    expect(parts.button).toEqual(expect.arrayContaining(["ui-btn", "ui-btn--secondary", "ui-btn--xs", "a-tl-int-continue"]))
+    expect(parts.icon).toEqual(expect.arrayContaining(["ic", "a-tl-empty-icon"]))
+    expect(parts.text).toBe("模型没有返回内容可能未通过内容安全审核，也可能是模型或网络异常修改后再试")
+    const point = await buttonHit(page, 0)
+    await page.mouse.click(point.x, point.y)
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("composer")
+    expect(await composer.inputValue()).toBe("未发送的草稿")
+    await page.locator("[data-codepuppy-timeline-row='empty-turn'] button").nth(1).focus()
+    await page.keyboard.press("Enter")
+    expect(await page.evaluate(() => document.activeElement?.id)).toBe("composer")
+    expect(await composer.inputValue()).toBe("未发送的草稿")
+    expect(await history()).toEqual(original)
+    expect(await page.locator("[data-codepuppy-timeline-row='empty-turn']").count()).toBe(2)
+    console.log("AC-07 retry focus: mouse + Enter → composer, draft and history unchanged PASS")
+  } finally {
+    await page.context().close()
+  }
+}, 30_000)
+
+test.each([1100, 560])(
+  "AC-07 宽代码与表格在各自块内横滚到右端,时间线正文整体不横移(视口 %ipx)",
+  async (width) => {
+    const page = await openA4(width)
+    try {
+      await page.locator(".a-tl-ai table").evaluate((element) => element.scrollIntoView({ block: "center" }))
+      const result = await page.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>(".a-tl-scroll")!
+        const pre = document.querySelector<HTMLElement>(".a-tl-ai pre")!
+        const table = document.querySelector<HTMLElement>(".a-tl-ai table")!
+        const scrollBox = table.scrollWidth > table.clientWidth ? table : (table.parentElement as HTMLElement)
+        pre.scrollLeft = pre.scrollWidth
+        scrollBox.scrollLeft = scrollBox.scrollWidth
+        const view = scroller.getBoundingClientRect()
+        const cells = [...table.querySelectorAll("td")]
+        const lastCell = cells[cells.length - 1]!.getBoundingClientRect()
+        const tableBox = scrollBox.getBoundingClientRect()
+        const after = [...document.querySelectorAll(".a-tl-ai p")].find((element) => element.textContent?.includes("后续正文"))!
+        const afterBox = after.getBoundingClientRect()
+        return {
+          timelineOverflow: scroller.scrollWidth - scroller.clientWidth,
+          preOverflow: pre.scrollWidth - pre.clientWidth,
+          preAtEnd: Math.abs(pre.scrollLeft + pre.clientWidth - pre.scrollWidth) <= 1,
+          tableOverflow: scrollBox.scrollWidth - scrollBox.clientWidth,
+          lastCellVisible: lastCell.right <= tableBox.right + 1 && lastCell.left >= tableBox.left - 1,
+          afterInside: afterBox.left >= view.left - 1 && afterBox.right <= view.right + 1,
+        }
+      })
+      expect(result.timelineOverflow).toBeLessThanOrEqual(0)
+      expect(result.preOverflow).toBeGreaterThan(0)
+      expect(result.preAtEnd).toBe(true)
+      // 宽栏里表格能靠换行放下;窄栏放不下时由表格自己横滚,时间线不动。
+      if (width <= 560) expect(result.tableOverflow).toBeGreaterThan(0)
+      expect(result.lastCellVisible).toBe(true)
+      expect(result.afterInside).toBe(true)
+      console.log(`AC-07 wide content @${width}px: ${JSON.stringify(result)}`)
+    } finally {
+      await page.context().close()
+    }
+  },
+  30_000,
+)

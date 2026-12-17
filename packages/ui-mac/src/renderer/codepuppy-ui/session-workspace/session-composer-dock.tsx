@@ -18,6 +18,7 @@ import { createPendingRequests, type PendingRequestRef } from "../../stores/pend
 import { shellMode } from "../../shell/mode"
 import { cancelForm, replyForm } from "../../services/engine-approvals"
 import { sessionDraftStash } from "../../stores/session-drafts"
+import { withdrawSend, yieldSendsToQueue } from "../pending-sends"
 import { replyElicitation as sendElicitationReply } from "../../services/engine-mcp-signin"
 import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
@@ -38,6 +39,7 @@ import {
 import { SessionDock, createInboxQueue, inboxApiOf, inboxEventOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
 import { SessionQuestionCard } from "./session-question-card"
 import type { ComposerDraftSnapshot } from "../new-session-draft-stash"
+import { composerAttachmentsOf, mergeAttachments, type ComposerAttachment } from "../composer-attachments-core"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
 import { identityKey } from "./session-workspace-core"
 import type { CodePuppySessionLiveContext } from "./session-workspace-shell"
@@ -56,7 +58,7 @@ export function SessionComposerDock(props: {
   /** `#1588` AC3:workspace「打开模型选择器」通道的登记口,原样交给 composer;缺席 = 不登记。 */
   registerComposerModelPicker?: (open: () => void) => () => void
   /** 排队消息「退回编辑」在输入框没登记草稿口时的退路:撤回这一条,原文放回输入框;缺席 = 只走草稿口。 */
-  requestEdit?: (text: string) => void
+  requestEdit?: (text: string, attachments?: readonly ComposerAttachment[]) => void
   /** `#1958`:输入框评论标签的跳回(选中审查页签、到那一行),原样交给 composer;缺席 = 标签不可点。 */
   selectReviewComment?: ComposerSessionDockApi["selectReviewComment"]
 }) {
@@ -198,7 +200,8 @@ export function SessionComposerDock(props: {
         setQueuedErrors(new Map())
         setInbox(undefined)
         if (!sessionID) return
-        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
+        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued, onWithdrawn: (id) => withdrawSend(sessionID, id) })
+        onCleanup(() => yieldSendsToQueue(sessionID, []))
         onCleanup(queue.onPending(setQueuedPending))
         let reading = false
         let again = false
@@ -222,6 +225,7 @@ export function SessionComposerDock(props: {
         onCleanup(
           sync.on((_directory, event) => {
             const inboxEvent = inboxEventOf(event)
+            if (inboxEvent?.type === "session.inbox.cancelled" && inboxEvent.data.sessionID === sessionID) withdrawSend(sessionID, inboxEvent.data.inboxID)
             if (inboxEvent) return queue.apply(inboxEvent)
             if (event.type !== "session.status" && event.type !== "message.updated" && event.type !== "message.removed") return
             const properties = event.properties as { sessionID?: string; info?: { sessionID?: string } }
@@ -231,8 +235,13 @@ export function SessionComposerDock(props: {
       },
     ),
   )
+  // DESIGN-desktop-execution-feedback §4.3:排队栏显示着的那几条,时间线上同 id 的乐观气泡让位(同一条只在一处出现)。
+  createEffect(() => {
+    const sessionID = identity()?.sessionID
+    if (sessionID) yieldSendsToQueue(sessionID, queued().map((item) => item.id))
+  })
   /** 输入框登记的草稿口与聚焦口(#1994 design §4.6「退回编辑」):取消成功之后才读草稿,合并后写回并聚焦。 */
-  let composerDraft: { read: () => string; write: (text: string) => void } | undefined
+  let composerDraft: { read: () => string; write: (text: string, attachments?: readonly ComposerAttachment[]) => void } | undefined
   let composerFocus: (() => void) | undefined
   /** 排队栏的动作(立即发送 / 退回编辑 / 移除 / 清空):做完立刻重读收件箱,排队栏不等下一条引擎事件才更新。 */
   const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>, failure: { id: string; message: string }) => {
@@ -278,21 +287,23 @@ export function SessionComposerDock(props: {
         }
         if (!composerDraft && !props.requestEdit) return
         let stashed: ComposerDraftSnapshot | undefined
-        const merged = await queue.takeBack(id, () => {
+        const back = await queue.takeBack(id, () => {
           if (current() && composerDraft) return composerDraft.read()
           stashed = draftStash.restore(originKey)
           return stashed?.text ?? ""
         })
-        if (merged === undefined) return
+        if (back === undefined) return
+        // 这一条带着的附件随原文回到草稿(文档的暂存路径相对的是原会话的目录)。
+        const attachments = composerAttachmentsOf(back.attachments, origin!.directory, `queued:${id}`)
         if (current()) {
           if (composerDraft) {
-            composerDraft.write(merged)
+            composerDraft.write(back.text, attachments)
             composerFocus?.()
             return
           }
-          if (!stashed) return props.requestEdit?.(merged)
+          if (!stashed) return props.requestEdit?.(back.text, attachments)
         }
-        draftStash.capture(originKey, { mentions: [], attachments: [], pendingReads: [], ...stashed, text: merged })
+        draftStash.capture(originKey, { mentions: [], pendingReads: [], ...stashed, attachments: mergeAttachments(stashed?.attachments ?? [], attachments).next, text: back.text })
       },
       { id, message: "没能退回编辑" },
     )

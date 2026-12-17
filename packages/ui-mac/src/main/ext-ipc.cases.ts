@@ -117,15 +117,23 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
     await installPackage(ledger.store, userDataPath, { manifest: { ...pkg.manifest, entries: [first, { ...first, id: "mcp:beta", sourceName: "beta" }] }, scope: "global", readFile: async file => Bun.file(join(pkg.root, file)).bytes() })
     const convergence = await import("./package-mcp-activation")
     const calls: { names: readonly string[]; directory?: string; restart?: boolean }[] = []
-    const spy = spyOn(convergence, "createManagedMcpConvergence").mockImplementation(() => async (names, directory, options) => { calls.push({ names, directory, restart: options?.restart }); return [] })
+    // C2 / AC-12: the convergence reports beta's own observation and a same-named connector of another scope; only beta's counts.
+    const spy = spyOn(convergence, "createManagedMcpConvergence").mockImplementation(() => async (names, directory, options) => {
+      calls.push({ names, directory, restart: options?.restart })
+      return names.flatMap(name => [
+        { directory: userDataPath, name, status: "failed", detail: "[codepuppy:spawn_failed] exited 1", owner: { packageId: pkg.manifest.id, scopeKey: "", componentId: "mcp:beta" } },
+        { directory: join(userDataPath, "project"), name, status: "connected", owner: { packageId: pkg.manifest.id, scopeKey: "other-scope", componentId: "mcp:beta" } },
+      ])
+    })
     try {
       registerExtIpcHandlers(userDataPath, "dev", async () => { throw Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined, undefined, undefined, id => id === 1)
       const main = {}
       const event = { sender: { id: 1, mainFrame: main }, senderFrame: main }
       const graph = packageView().packageGraphs.find(item => item.packageId === pkg.manifest.id)!
       const target = graph.children.find(item => item.componentId === "mcp:beta")!
-      await handlers.get("extensions-reconnect")!(event, { packageId: graph.packageId, scopeKey: "", componentId: target.componentId })
+      const result = await handlers.get("extensions-reconnect")!(event, { packageId: graph.packageId, scopeKey: "", componentId: target.componentId })
       expect(calls).toEqual([{ names: [target.name], directory: undefined, restart: true }])
+      expect(result).toMatchObject({ ok: true, attempts: [{ componentId: "mcp:beta", outcome: "failed", reason: "[codepuppy:spawn_failed] exited 1" }] })
       expect(await handlers.get("extensions-reconnect")!(event, { packageId: graph.packageId, scopeKey: "", componentId: "missing" })).toMatchObject({ ok: false, code: "not_found" })
       expect(calls).toHaveLength(1)
     } finally { spy.mockRestore() }

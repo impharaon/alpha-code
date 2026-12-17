@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test"
 import { join } from "node:path"
 
-test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到(engine-session-turn.cases.ts,3 条)", () => {
+test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引擎的原因、不等就读不到;自动化原输入暂存不执行、切档没生效时空闲不算结算、同项唤起、跨页读原回合、原输入被编辑移走即待确认、撤回与精确读取(engine-session-turn.cases.ts,10 条)", () => {
   const result = Bun.spawnSync({
     cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "engine-session-turn.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
@@ -12,7 +12,7 @@ test("prompt → wait → 读回复:成功拿到模型的话、失败抛出引�
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
   expect(output.match(/(\d+) fail\b/)?.[1], output).toBe("0")
-  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("3")
+  expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("10")
 }, 300_000)
 
 // I-05 契约 C(design upgrade-fewer-takeovers §4):引擎记下的失败原因可能带 Code Puppy 的登记码前缀
@@ -61,4 +61,57 @@ test("云任务交付与回流结束前不读取最终回复，结束后重新�
     expect(await turn).toBe("done")
     expect(waits).toBeGreaterThanOrEqual(2)
   } finally { delivery.resolve(false); await turn }
+})
+
+// SPEC-desktop-execution-feedback AC-03 / BR-03(DESIGN §4.2 第 1 条):读结果只看原输入到下一条人工输入之间。用户打开原会话追问后,
+// 最新的空闲与回复属于那一轮,不能当成这次运行的结局;合成的「继续」不切断原回合;原输入在更早一页也能翻到。
+test("读结果止于下一条人工输入:追问那一轮不算这次运行;合成的继续仍归原回合;翻页找到原输入", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  const newestFirst = [
+    { id: "msg_i3", type: "idle", outcome: "failed", error: { type: "provider.x", message: "追问那一轮失败" } },
+    { id: "msg_a3", type: "assistant", content: [{ type: "text", text: "追问的回复" }] },
+    { id: "msg_human", type: "user", text: "再改一下" },
+    { id: "msg_i2", type: "idle", outcome: "succeeded" },
+    { id: "msg_a2", type: "assistant", content: [{ type: "text", text: "站会摘要已写好" }] },
+    { id: "msg_continue", type: "user", text: "继续", metadata: { codepuppyContinue: true } },
+    { id: "msg_i1", type: "idle", outcome: "succeeded" },
+    { id: "msg_prompt", type: "user", text: "原输入" },
+  ]
+  const calls: unknown[] = []
+  const client = {
+    message: {
+      list: async (args: { cursor?: string }) => {
+        calls.push(args)
+        // 两页:第二页才有原输入。
+        return args.cursor ? { data: newestFirst.slice(4), cursor: {} } : { data: newestFirst.slice(0, 4), cursor: { next: "page-2" } }
+      },
+    },
+  }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "站会摘要已写好" })
+  expect(calls).toHaveLength(2)
+})
+
+test("原输入已不在会话里(编辑重发移走):翻完所有页也找不到 ⇒ 待确认,不拿最新一页里人工回合的结局冒充这次运行", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  // 最新一页是人工回合:结算成功、带回复 —— 退回读最新一页就会把它记成原运行的「已完成」。
+  const pages = [
+    { data: [{ id: "msg_i9", type: "idle", outcome: "succeeded" }, { id: "msg_a9", type: "assistant", content: [{ type: "text", text: "人工回合的回复" }] }, { id: "msg_edit", type: "user", text: "改过的输入" }], cursor: { next: "page-2" } },
+    { data: [{ id: "msg_i0", type: "idle", outcome: "failed" }], cursor: {} },
+  ]
+  const calls: Array<{ cursor?: string }> = []
+  const client = { message: { list: async (args: { cursor?: string }) => (calls.push(args), args.cursor ? pages[1] : pages[0]) } }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: false })
+  expect(calls.map((call) => call.cursor ?? "first")).toEqual(["first", "page-2"])
+})
+
+test("会话里跑的 shell 命令不切原回合(无人值守 AC-06):它之后的回复与空闲仍是这次运行的结局", async () => {
+  const { readAutomationTurnResult } = await import("./engine-session-turn")
+  const newestFirst = [
+    { id: "msg_i1", type: "idle", outcome: "succeeded" },
+    { id: "msg_a1", type: "assistant", content: [{ type: "text", text: "已写好" }] },
+    { id: "msg_sh", type: "shell", command: "printf shell-interjection", status: "completed" },
+    { id: "msg_prompt", type: "user", text: "原输入" },
+  ]
+  const client = { message: { list: async () => ({ data: newestFirst, cursor: {} }) } }
+  expect(await readAutomationTurnResult(client as never, { sessionID: "ses", promptID: "msg_prompt" }, undefined)).toEqual({ settled: true, outcome: "succeeded", reply: "已写好" })
 })

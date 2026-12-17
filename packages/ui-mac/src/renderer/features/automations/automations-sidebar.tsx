@@ -44,6 +44,7 @@ export function automationRowStatus(task: ListedAutomation, pausedAll: boolean):
   if (last === "ok") return "success"
   if (last === "skipped-overlap" || last === "skipped-cap") return "warning"
   if (last === "stopped") return "cancelled"
+  if (last === "unconfirmed") return "pending"
   return "error"
 }
 

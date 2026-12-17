@@ -916,6 +916,98 @@ test("#2021 首页正文为空、只附了音视频:startChat 照样把附件投
 })
 
 // PNG bytes reused from attachment-cards.cases.ts; SSE envelope follows the existing #882 fixture.
+// SPEC-desktop-execution-feedback AC-05(DESIGN §4.3):首发的会话 id 在按下发送时铸好,经真 startChat → 真原生客户端
+// 透传给 `POST /api/session`。建会话的回执丢了 ⇒ 精确读回同一个 id、同一目录落成才继续,只有一个会话;
+// 读不回的歧义报成「暂不确定」而不是「明确未受理」,调用方据此保留同一个 id 再试。
+// 变异验证:去掉 createLanded 的精确读回(回执丢失直接报失败)⇒ 第一段转红;歧义也报 selection-failed ⇒ 第二段转红。
+test("AC-05 首发建会话:回执丢失时按预铸 id 精确读回、只建一个会话;读不回 ⇒ 暂不确定,不当作明确未受理", async () => {
+  const created: Array<{ id?: string; directory?: string }> = []
+  const landed: Record<string, ReturnType<typeof sessionInfo>> = {}
+  let land = true
+  engine = fakeEngine([
+    ["POST", /^\/api\/session$/, (call) => {
+      const body = call.body as { id?: string; location?: { directory?: string } }
+      created.push({ id: body.id, directory: body.location?.directory })
+      if (land && body.id && !landed[body.id]) landed[body.id] = sessionInfo(body.id, body.location?.directory ?? "", "git-alpha", "", 1)
+      throw new TypeError("socket hang up")
+    }],
+    ["GET", /^\/api\/session\/(ses[^/]*)$/, (_, m) =>
+      landed[m[1]!] ? Response.json({ data: landed[m[1]!] }) : Response.json({ _tag: "SessionNotFoundError", message: "not found" }, { status: 404 })],
+    ...engineRoutes(),
+  ])
+  const { api } = mountHook(60_000)
+  await waitFor(() => expect(api.sdk()).toBeDefined())
+
+  const started = await api.startChat("/repos/alpha-code", "首发这一句", [], { messageID: "msg_ac05_lost", sessionID: "ses_ac05_lost" })
+  expect(started).toEqual({ sessionID: "ses_ac05_lost" })
+  expect(created).toEqual([{ id: "ses_ac05_lost", directory: "/repos/alpha-code" }])
+  expect(engineWrites().filter((write) => write.path.endsWith("/prompt")).map((write) => write.path)).toEqual(["/api/session/ses_ac05_lost/prompt"])
+
+  // 建会话的连接断了且读不回这个 id:可能已建也可能没建 ⇒ 暂不确定,不进会话。
+  engine.calls.splice(0)
+  land = false
+  const unknown = await api.startChat("/repos/alpha-code", "第二句", [], { messageID: "msg_ac05_unknown", sessionID: "ses_ac05_unknown_never" })
+  expect(unknown).toEqual({ kind: "ambiguous", cause: "transport" })
+  expect(engineWrites().filter((write) => write.path.endsWith("/prompt"))).toEqual([])
+})
+
+// DESIGN-desktop-execution-feedback §4.3 保留义务:时间线只投影已送达的消息,但侧栏「复制对话内容」照样带上排着的输入;
+// 复制途中恰好送达(收件箱读完、或消息页读完那一刻它从收件箱移进消息)既不漏也不重。
+// 变异验证:复制不读收件箱 ⇒ 第一段转红;不按 id 去重 ⇒ 第二、四段重复;先读消息页再读收件箱 ⇒ 第三段漏掉那一句。
+test("§4.3 侧栏复制对话内容:排着的输入照样复制;复制途中恰好送达不漏不重", async () => {
+  const userMessage = (id: string, text: string, created: number) => ({ id, type: "user", text, time: { created } })
+  const messages: unknown[] = [
+    userMessage("msg_copy_u1", "第一句", 1),
+    { id: "msg_copy_a1", type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content: [{ type: "text", text: "第一答" }], time: { created: 2 } },
+  ]
+  let inbox: unknown[] = [{ id: "msg_copy_q1", type: "user", payload: { text: "排着的一句" }, delivery: "queue", time: { created: 5 } }]
+  let onInboxRead = () => {}
+  let onMessageRead = () => {}
+  engine = fakeEngine([
+    ["GET", /^\/api\/session\/ses_copy\/inbox$/, () => {
+      const data = inbox
+      onInboxRead()
+      return Response.json({ data })
+    }],
+    ["GET", /^\/api\/session\/ses_copy\/message$/, (call) => {
+      const data = call.query.get("order") === "asc" ? [...messages] : [...messages].reverse()
+      onMessageRead()
+      return Response.json({ data, cursor: {} })
+    }],
+    ["GET", /^\/api\/session\/ses_copy\/diff$/, () => Response.json({ data: [] })],
+    ...engineRoutes(),
+  ])
+  const { api } = mountHook(60_000)
+  await waitFor(() => expect(api.sdk()).toBeDefined())
+  const expected = "## 用户\n第一句\n\n## 助手\n第一答\n\n## 用户\n排着的一句"
+
+  expect(await api.copySession("ses_copy")).toBe(expected)
+
+  // 收件箱读到它之后才送达:消息页里已经有它。
+  const deliver = () => {
+    inbox = []
+    messages.push(userMessage("msg_copy_q1", "排着的一句", 5))
+  }
+  onInboxRead = () => {
+    deliver()
+    onInboxRead = () => {}
+  }
+  expect(await api.copySession("ses_copy")).toBe(expected)
+
+  // 消息页读完那一刻送达(先读消息页再读收件箱就两边都错过):照样在。
+  messages.pop()
+  inbox = [{ id: "msg_copy_q1", type: "user", payload: { text: "排着的一句" }, delivery: "queue", time: { created: 5 } }]
+  onMessageRead = () => {
+    if (inbox.length) deliver()
+    onMessageRead = () => {}
+  }
+  expect(await api.copySession("ses_copy")).toBe(expected)
+
+  // 已送达却仍在收件箱里读到(两边都有):只复制一次。
+  inbox = [{ id: "msg_copy_q1", type: "user", payload: { text: "排着的一句" }, delivery: "queue", time: { created: 5 } }]
+  expect(await api.copySession("ses_copy")).toBe(expected)
+})
+
 const pendingImage = {
   type: "file",
   mime: "image/png",
@@ -985,3 +1077,4 @@ test("#1642 AC3 session.error 按会话撤销且只提示一次,sidecar 换代�
   expect(document.querySelectorAll(".a-toast")).toHaveLength(1)
   expect(document.querySelector(".a-toast")?.textContent).toContain(zh["codepuppy.composer.sendFailed"])
 })
+

@@ -639,6 +639,92 @@ describe("外壳", () => {
     expect(opened).toEqual(["s1"])
   })
 
+  test("执行反馈 AC-14:在对话草稿里按 ⌘K,焦点同一拍落进搜索框;立即粘贴的中文进搜索框、草稿不变;Esc 回草稿,回车交结果定位", async () => {
+    ;(window as unknown as { api: unknown }).api = {
+      automations: NO_AUTOMATIONS,
+      auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    const project = {
+      id: "p1",
+      worktree: "/work/app",
+      name: "app",
+      directories: ["/work/app"],
+      sessions: [{ id: "s1", title: "修复登录", directory: "/work/app", projectID: "p1", updated: Date.now() }],
+      loaded: true,
+    }
+    const projects = { store: { projects: [project], ready: true, error: false }, reload: async () => {} } as never
+    const opened: string[] = []
+    const draft = document.createElement("textarea")
+    draft.setAttribute("aria-label", "会话输入框")
+    draft.value = "原草稿内容"
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => draft,
+                onOpenSession: (session) => opened.push(session.id),
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    const shortcut = () =>
+      draft.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))
+    // 浏览器把粘贴落在此刻的焦点元素上:先派发 paste,再按默认动作写进去。
+    const pasteChinese = (value: string) => {
+      const target = document.activeElement as HTMLElement
+      target.dispatchEvent(new Event("paste", { bubbles: true, cancelable: true }))
+      typeInto(target, value)
+      return target
+    }
+    draft.focus()
+    shortcut()
+    const input = document.querySelector(".ui-cmdk-q") as HTMLInputElement
+    expect(input).not.toBeNull()
+    // 同一拍(不等任何定时器)焦点已在搜索框。
+    expect(document.activeElement).toBe(input)
+    expect(pasteChinese("修复")).toBe(input)
+    expect(input.value).toBe("修复")
+    expect(draft.value).toBe("原草稿内容")
+    await flush(5)
+    expect(document.activeElement).toBe(input)
+    key(input, "Escape")
+    await flush(5)
+    // 真窗口里由退场动画结束触发卸载;卸载后 Kobalte 在下一个宏任务里还焦点。
+    document.querySelector("[data-command-palette]")?.dispatchEvent(Object.assign(new Event("animationend"), { animationName: "" }))
+    await flush(5)
+    expect(document.querySelector(".ui-cmdk-q")).toBeNull()
+    expect(document.activeElement).toBe(draft)
+    expect(draft.value).toBe("原草稿内容")
+
+    shortcut()
+    expect(document.activeElement).toBe(document.querySelector(".ui-cmdk-q"))
+    const again = pasteChinese("修复") as HTMLInputElement
+    await flush(5)
+    key(again, "Enter")
+    await flush(5)
+    expect(opened).toEqual(["s1"])
+    expect(draft.value).toBe("原草稿内容")
+  })
+
   test("自动化与定制中心在新外壳的主区里挂得上(不在旧 AppInterface 里,也不借冻结 provider)", async () => {
     // 没列出的窗口能力一律给「空回答」:订阅类返回撤销函数,其余异步返回 undefined。本条只看两个面板挂没挂进主区。
     const permissive = (name: string): unknown =>

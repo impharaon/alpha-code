@@ -1187,6 +1187,28 @@ test("#2000 registry results are ranked like the other sources and carry where t
   ])
 })
 
+// B5 / AC-11: the official Registry's search for "explore" (2026-12-17 ~01:56 UTC, HTTP 200, 30 records) carried
+// `$.servers[3].server.name = "com.4xciv/explore"` — a string version and the official publication block, its second
+// reverse-domain label starting with a digit — and the whole source failed at that record. The raw page was not kept, so the
+// recorded "blender" page stands in: records 0–2 stay as recorded and record 3 takes the observed name, nothing else changed.
+test("B5 a digit-led label below the top level is a valid Registry namespace; its page neighbours stay and a broken record still fails the source", async () => {
+  const recorded = await Bun.file(join(fixtureRoot, "registry/blender-registry-search.json")).json()
+  const observed = { ...recorded, servers: recorded.servers.map((entry: { server: Record<string, unknown> }, index: number) => index === 3 ? { ...entry, server: { ...entry.server, name: "com.4xciv/explore" } } : entry) }
+  const registryPage = (page: unknown) => (url: string) => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?") ? Promise.resolve(Response.json(page)) : fixtureFetch(url)
+  const result = await (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: registryPage(observed) }).searchSources("blender")
+  expect(result.sources.at(-1)).toEqual({ source: "mcp-registry", status: "ok", matched: 11, skipped: 0 })
+  const registry = result.candidates.filter((entry) => entry.source === "mcp-registry")
+  expect(registry.find((entry) => entry.name === "com.4xciv/explore")).toMatchObject({ publisher: { kind: "domain", domain: "4xciv.com" }, upstream: { serverName: "com.4xciv/explore", version: "1.3.0" } })
+  for (const neighbour of recorded.servers.slice(0, 3)) expect(registry.some((entry) => entry.name === neighbour.server.name)).toBe(true)
+  // A digit-led top-level label, a label led by "-", and a name with no namespace are still broken: the source fails whole.
+  for (const name of ["4com.xciv/explore", "com.-xciv/explore", "explore"]) {
+    const broken = { ...recorded, servers: recorded.servers.map((entry: { server: Record<string, unknown> }, index: number) => index === 3 ? { ...entry, server: { ...entry.server, name } } : entry) }
+    const failed = await (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: registryPage(broken) }).searchSources("blender")
+    expect(failed.sources.at(-1)).toMatchObject({ source: "mcp-registry", status: "failed", reason: "format" })
+    expect(failed.candidates.some((entry) => entry.source === "mcp-registry")).toBe(false)
+  }
+})
+
 // #2000: a search made before an app restart stays installable after it — the candidate ID names its exact source.
 test("#2000 registry, npm and marketplace candidates from an earlier app run resolve, verify and capture after a restart", async () => {
   const before = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: fixtureFetch })

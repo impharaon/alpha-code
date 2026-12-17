@@ -6,7 +6,7 @@
 // 启动引导、深链、恢复入口与各监视器挂在窗口上,与路由无关地常驻。
 import * as Sentry from "@sentry/solid"
 import { useNavigate, useLocation } from "@solidjs/router"
-import { createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
+import { batch, createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
 import { render } from "solid-js/web"
 import pkg from "../../package.json"
 import { hrefFor, type DeepLinkBatch, type DeepLinkDelivery, type Route } from "../shared/route-manifest"
@@ -31,7 +31,7 @@ import { requestPreview } from "./features/preview"
 import { SessionInfo } from "./features/memory"
 import { settingsStore } from "./features/settings"
 import { RestoredMemoryRouter, rememberRoute } from "./reload-place"
-import { automationRunOpener, registerRunArtifactOpener } from "./automations/automation-state"
+import { automationRunOpener, registerAutomationSessionReader, registerRunArtifactOpener } from "./automations/automation-state"
 import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEventListener } from "./deep-link-bridge"
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
@@ -384,6 +384,21 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       void startChat(directory)
     }),
   )
+  // 自动化结果抽屉读这次运行的同次回复与文件(DESIGN-desktop-execution-feedback §4.2):后台自动化连接的一次性只读客户端,不入清单、不改活动服务器。
+  onCleanup(
+    registerAutomationSessionReader({
+      messages: (connection, sessionID) =>
+        server
+          .lookup({ type: "http", http: { url: connection.url } })
+          .session.messages(sessionID)
+          .then((page) => page.messages),
+      directory: (connection, sessionID) =>
+        server
+          .lookup({ type: "http", http: { url: connection.url } })
+          .session.get(sessionID)
+          .then((session) => session.directory),
+    }),
+  )
   // 活动胶囊「回到对话」的第二步:用户在浏览的服务器没有这段对话时,看后台自动化引擎有没有;有就经自动化会话的打开方式打开。
   // 连接在点击时读(自动化引擎每次启动换端口);鉴权头由 main 补,renderer 不持有口令。
   const openAutomationSession = async (sessionID: string) => {
@@ -526,8 +541,12 @@ function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsAp
               promoteDraft={(session) => {
                 const key = props.serverKey()
                 if (!key) return
-                tabs.promoteDraft(draftId, { server: key, sessionId: session.sessionId })
-                navigate(hrefFor.session(key, session.sessionId), { replace: true })
+                // DESIGN-desktop-execution-feedback §4.3:路由与页签同一拍换 —— 先换页签再导航会有一拍「草稿页签已无、路由还在草稿」,
+                // 工作区目录跟着置空,对话叶与终端整棵重挂。
+                batch(() => {
+                  navigate(hrefFor.session(key, session.sessionId), { replace: true })
+                  tabs.promoteDraft(draftId, { server: key, sessionId: session.sessionId })
+                })
               }}
             />
           </SurfaceBoundary>

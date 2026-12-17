@@ -7,7 +7,7 @@
 import type { Message, Part, ToolPart } from "../../../../shared/engine-types"
 import { normalizePosixPath } from "../../../../shared/attachment-path"
 import { DOCUMENT_WORK_DIR, documentArtifactFromMetadata, documentOutcomeFromMetadata, type DocumentOutcome } from "../../../../../../util/src/codepuppy-document"
-import { isDocumentTool, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
+import { isDocumentTool, openTargetOf, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
 import { splitViewerPath, viewerPlanFor } from "../files/file-viewer-core"
 import { SCOPE_ANCESTRY_MAX_DEPTH } from "../../../stores/session-tree"
 
@@ -63,8 +63,14 @@ function isDocument(path: string): boolean {
 
 type Candidate = { path: string; document: boolean; receipt?: LocalArtifact["receipt"] }
 
+/**
+ * 哪些写入算交付:文件页签「本次产出」只认写成的(新建 / 覆写);一次自动化运行的同次结果还认它修改过的已有文件
+ * (完成的 `edit`、`patch` 的 `update`;删除与正文里提到的路径都不算 —— DESIGN-desktop-execution-feedback §4.2)。
+ */
+export type LocalWriteScope = "created" | "created-or-updated"
+
 /** 一条工具 part 写成的候选路径(未判目录、未判类型之外的准入都在这里)。 */
-function candidatesOf(part: ToolPart): Candidate[] {
+function candidatesOf(part: ToolPart, writes: LocalWriteScope = "created"): Candidate[] {
   if (part.state.status !== "completed") return []
   if (isDocumentTool(part)) {
     const artifact = documentArtifactFromMetadata(part.state.metadata)
@@ -85,11 +91,16 @@ function candidatesOf(part: ToolPart): Candidate[] {
     const path = typeof input.path === "string" ? input.path : typeof input.filePath === "string" ? input.filePath : undefined
     return path ? [{ path, document: false }] : []
   }
+  if (dispatch.kind === "edit" && writes === "created-or-updated") {
+    const path = openTargetOf(part)
+    return path ? [{ path, document: false }] : []
+  }
   if (dispatch.kind === "apply_patch") {
     const files = (part.state.metadata as { files?: unknown } | undefined)?.files
     if (!Array.isArray(files)) return []
+    const counted = (type: unknown) => type === "add" || (writes === "created-or-updated" && type === "update")
     return files.flatMap((file: { type?: unknown; relativePath?: unknown } | null) =>
-      file?.type === "add" && typeof file.relativePath === "string" ? [{ path: file.relativePath, document: false }] : [],
+      counted(file?.type) && typeof file?.relativePath === "string" ? [{ path: file.relativePath, document: false }] : [],
     )
   }
   return []
@@ -119,6 +130,7 @@ export function scanLocalArtifacts(
   directory: string,
   sessionID: string,
   messages: readonly SessionMessageWithParts[],
+  writes: LocalWriteScope = "created",
 ): LocalArtifactScan {
   const items: LocalArtifact[] = []
   const children: string[] = []
@@ -131,7 +143,7 @@ export function scanLocalArtifacts(
         if (child && !children.includes(child)) children.push(child)
         const end = (part.state as { time?: { end?: unknown } }).time?.end
         if (typeof end !== "number" || !Number.isFinite(end)) continue
-        for (const candidate of candidatesOf(part)) {
+        for (const candidate of candidatesOf(part, writes)) {
           const path = admittedPath(directory, candidate)
           if (!path) continue
           items.push({ path, name: splitViewerPath(path).name, writtenAt: end, sessionID, partID: part.id, ...(candidate.receipt ? { receipt: candidate.receipt } : {}) })
@@ -170,30 +182,120 @@ export function mergeLocalArtifacts(scans: readonly (readonly LocalArtifact[])[]
     .sort((a, b) => b.writtenAt - a.writtenAt || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 }
 
+type Window = { start: number; end: number }
+const timeOf = (part: ToolPart) => (part.state as { time?: { start?: unknown; end?: unknown } }).time
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+
+/**
+ * 一段消息里子代理调用确实把活交给子会话的时段(开始、结束都有的那几次调用)。子会话可能被后来的人工追问续用,
+ * 单次运行只认这些时段里子会话完成的写入;没有完整时段的调用证明不了归属,它的子会话不读。
+ */
+function submissionsOf(messages: readonly SessionMessageWithParts[]): Map<string, Window[]> {
+  const found = new Map<string, Window[]>()
+  for (const message of messages)
+    for (const part of message?.parts ?? []) {
+      if (part?.type !== "tool") continue
+      try {
+        const child = taskCardInfoOf(part).childSessionID
+        const time = timeOf(part)
+        if (!child || !finite(time?.start) || !finite(time?.end)) continue
+        found.set(child, [...(found.get(child) ?? []), { start: time.start, end: time.end }])
+      } catch {
+        // 形状异常的 part:跳过
+      }
+    }
+  return found
+}
+
+/**
+ * 人工输入:用户消息里有一段不是引擎合成的文字(合成的回流 / 继续标 `synthetic`)。会话里跑的 shell 命令投影成
+ * 「用户消息 + 紧随的 `${id}:assistant` bash 回执」(services/engine-shapes.ts):它不接管在册运行,也不切原回合,
+ * 与 main 读结局(engine-session-turn.ts)同一条规则。子代理调用交给子会话的提示同样是一条人工输入。
+ */
+export function humanInput(message: SessionMessageWithParts, index: number, messages: readonly SessionMessageWithParts[]): boolean {
+  if (message.info.role !== "user") return false
+  if (messages[index + 1]?.info.id === `${message.info.id}:assistant`) return false
+  return message.parts.some((part) => part.type === "text" && !(part as { synthetic?: boolean }).synthetic)
+}
+
+/**
+ * 只留这些时段里子会话完成的工具调用(扫描只看工具调用)。一个时段从调用开始,到子会话里这次提示之后的下一条人工输入为止
+ * (以消息先后为准):后台子代理在调用返回之后仍在原回合里写,照样归这次;后来续用这个子会话的那一轮不归它。
+ * 这次提示 = 调用开始之后子会话里的第一条人工输入;下一条 = 其后、且晚于调用结束才出现的那条。
+ */
+function withinWindows(messages: readonly SessionMessageWithParts[], windows: readonly Window[]): SessionMessageWithParts[] {
+  const prompts = messages.flatMap((message, index) => {
+    const created = (message?.info as { time?: { created?: unknown } } | undefined)?.time?.created
+    return humanInput(message, index, messages) && finite(created) ? [{ index, created }] : []
+  })
+  const bounds = windows.map((window) => {
+    const own = prompts.findIndex((prompt) => prompt.created >= window.start)
+    const next = prompts.find((prompt, i) => i > own && prompt.created > window.end)
+    return { ...window, before: next?.index ?? Infinity }
+  })
+  return messages.map((message, index) => ({
+    ...message,
+    parts: (message?.parts ?? []).filter((part) => {
+      if (part?.type !== "tool") return false
+      const end = timeOf(part)?.end
+      return finite(end) && bounds.some((bound) => end >= bound.start && (end <= bound.end || index < bound.before))
+    }),
+  }))
+}
+
 /**
  * 本次对话的全量本机产物:读当前会话 → 扫描 → 按子代理调用逐层读子会话(深度上限 SCOPE_ANCESTRY_MAX_DEPTH,已访问集合防环)→ 合并。
  * 任一会话读失败 ⇒ reject(调用方显示失败,不出半份清单)。
+ * `options.root`:只扫根会话里这一段(一次自动化运行的原回合);这时子会话只读这一段里子代理调用的时段(见 {@link submissionsOf}),
+ * 且给了 `options.onUnreadChild` 时,子会话读失败只报告、不拖累根会话与别的子会话。`options.writes` 见 {@link LocalWriteScope}。
  */
 export async function readLocalArtifacts(
   directory: string,
   sessionID: string,
   messagesOf: (sessionID: string) => Promise<readonly SessionMessageWithParts[]>,
+  options: {
+    writes?: LocalWriteScope
+    root?: (messages: readonly SessionMessageWithParts[]) => readonly SessionMessageWithParts[]
+    onUnreadChild?: (sessionID: string) => void
+  } = {},
 ): Promise<LocalArtifact[]> {
+  const bounded = options.root !== undefined
   const visited = new Set([sessionID])
+  const windows = new Map<string, Window[]>()
   const scans: LocalArtifact[][] = []
   const touched: LocalArtifactScan["touched"] = []
   let level = [sessionID]
+  const read = async (id: string) => {
+    const messages = await messagesOf(id)
+    if (id === sessionID) return options.root ? options.root(messages) : messages
+    return bounded ? withinWindows(messages, windows.get(id) ?? []) : messages
+  }
   for (let depth = 0; level.length > 0 && depth <= SCOPE_ANCESTRY_MAX_DEPTH; depth += 1) {
-    const results = await Promise.all(level.map(async (id) => scanLocalArtifacts(directory, id, await messagesOf(id))))
+    const results = await Promise.all(
+      level.map(async (id) => {
+        try {
+          const messages = await read(id)
+          return { messages, scan: scanLocalArtifacts(directory, id, messages, options.writes) }
+        } catch (error) {
+          if (id === sessionID || !bounded || !options.onUnreadChild) throw error
+          options.onUnreadChild(id)
+          return undefined
+        }
+      }),
+    )
     level = []
-    for (const scan of results) {
-      scans.push(scan.items)
-      touched.push(...scan.touched)
-      for (const child of scan.childSessionIDs)
+    for (const result of results) {
+      if (!result) continue
+      scans.push(result.scan.items)
+      touched.push(...result.scan.touched)
+      const proven = bounded ? submissionsOf(result.messages) : undefined
+      for (const child of proven ? proven.keys() : result.scan.childSessionIDs) {
+        if (proven) windows.set(child, [...(windows.get(child) ?? []), ...proven.get(child)!])
         if (!visited.has(child)) {
           visited.add(child)
           level.push(child)
         }
+      }
     }
   }
   return mergeLocalArtifacts(scans, touched)

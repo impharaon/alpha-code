@@ -26,6 +26,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type * as Runtime from "./automation-refusal-test-runtime"
+import { rendererRunRecord } from "../../shared/automation-types"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 
@@ -521,6 +522,19 @@ async function deleteFromMenu(): Promise<void> {
   await flush()
 }
 
+/** 运行表一行的「更多操作」菜单里按文字找菜单项(先按下触发器)。 */
+async function rowMenuItem(row: Element, label: string): Promise<HTMLElement> {
+  press(row.querySelector("button[aria-label^='更多操作']")!)
+  await flush()
+  // 关过的菜单可能还在退场:取最后打开的那一份。
+  const item = [...document.querySelectorAll<HTMLElement>("[role='menuitem']")].findLast((el) => text(el) === label)
+  if (!item) throw new Error(`「更多操作」里没有「${label}」`)
+  return item
+}
+
+/** 本机运行的结果抽屉(挂在 body 下)。 */
+const runSheet = () => document.querySelector<HTMLElement>("[data-automation-run-sheet]")
+
 const enabledSwitch = () => query<HTMLInputElement>(".cp-auto-page input[aria-label='启用']")
 
 describe("[#994] 删除 / 开关在云端失败时给出说明", () => {
@@ -873,7 +887,7 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(document.body.textContent).not.toContain("name/schedule/prompt")
   })
 
-  test("运行记录:已知原因码出人话;没有码的失败只写「没能完成」,原文(scheduler not started / JSON)不上屏;失败的行给「重试」", async () => {
+  test("运行记录:已知原因码出人话;没有码的失败只写「没能完成」,原文(scheduler not started / JSON)不上屏;失败的行在「更多操作」里给「重新运行」", async () => {
     const history = [
       { at: "2026-10-30T00:00:00.000Z", status: "failed" as const, summary: "scheduler not started", reasonCode: "automation-run-not-ready" as const },
       { at: "2026-10-29T00:00:00.000Z", status: "failed" as const, summary: "模型未返回可解析的 JSON" },
@@ -885,7 +899,7 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     expect(result(rows[0]!)).toContain("应用未就绪，本次未运行")
     expect(result(rows[1]!)).toContain("没能完成")
     expect(document.querySelector(".cp-auto-page tbody")!.textContent).not.toMatch(/scheduler|JSON/)
-    click(buttonIn(rows[1]!, "重试"))
+    press(await rowMenuItem(rows[1]!, "重新运行"))
     await flush()
     expect(runtime.runNowCalls()).toEqual(["auto-fail"])
   })
@@ -926,11 +940,11 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
     expect(rows).toHaveLength(4)
     const result = (row: Element) => text(row.querySelectorAll("td")[3])
-    // 结果一栏里还有失败行的「重试」。
-    expect(result(rows[0]!)).toBe("「read」需要确认。请先将这项操作设为“始终允许”，或在工具设置中“启用”后再运行任务。重试")
-    expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。重试")
-    expect(result(rows[2]!)).toBe("这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。重试")
-    expect(result(rows[3]!)).toBe("运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。重试")
+    // 结果一栏只放原因;重新运行在「操作」一栏的「更多操作」里(SPEC-desktop-execution-feedback AC-03)。
+    expect(result(rows[0]!)).toBe("「read」需要确认。请先将这项操作设为“始终允许”，或在工具设置中“启用”后再运行任务。")
+    expect(result(rows[1]!)).toBe("「elicitor」要补充信息,运行时没人能填。")
+    expect(result(rows[2]!)).toBe("这条任务没有发出去:没有通过内容安全审核。修改任务内容后可以重新运行。")
+    expect(result(rows[3]!)).toBe("运行到一半没有通过内容安全审核,任务停下了。修改任务内容后可以重新运行。")
   })
 
   test("每个本地动作码在 en 下是英文人话(不含中文),不认识的码回落 undefined", () => {
@@ -1007,9 +1021,15 @@ test("R5 automation-history open records the task directory before navigating; l
     recorded.push(input)
     return new Promise((resolve) => { release = () => resolve({ recorded: true }) })
   }
+  // 旧记录没有关联:落点以原会话自己所在的目录为准(这里就是任务的项目)。
+  runtime.queueSessionDirectories({ ses_history: task.target.projectDir })
   await openTask([task], "history-open")
   expect(recorded).toEqual([])
-  click(query(".cp-auto-page tbody button[aria-label='打开会话']"))
+  // 运行行「查看结果」⇒ 结果抽屉 ⇒「打开会话」(SPEC-desktop-execution-feedback AC-03)。
+  click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+  await flush()
+  expect(recorded).toEqual([])
+  click(buttonIn(runSheet()!, "打开会话"))
   await flush()
   expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: task.target.projectDir }])
   expect(runtime.openedRuns).toEqual([])
@@ -1066,15 +1086,65 @@ async function openHistory(history: unknown[]): Promise<HTMLElement[]> {
 const buttonsIn = (el: Element) => [...el.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? text(b))
 
 describe("#1951 运行记录按 target 给入口", () => {
-  test("本机会话 ⇒「打开会话」;云作业 ⇒「查看结果」(打开文件夹照旧);只有 sessionID 的旧记录两样都不给", async () => {
+  // SPEC-desktop-execution-feedback AC-03:每一行都在时间与状态旁给固定的「查看结果」;入口按 target 分流。
+  test("每一行都有「查看结果」;本机会话 ⇒ 结果抽屉里有「打开会话」;云作业 ⇒ 云作业结果;只有 sessionID 的旧记录抽屉里不给「打开会话」", async () => {
     const [local, cloud, legacy] = await openHistory([LOCAL_RUN, CLOUD_RUN, LEGACY_RUN])
-    expect(buttonsIn(local!)).toContain("打开会话")
-    expect(buttonsIn(local!)).not.toContain("查看结果")
-    expect(buttonsIn(cloud!)).toContain("查看结果")
-    expect(buttonsIn(cloud!)).not.toContain("打开会话")
-    expect(buttonsIn(cloud!)).toContain(zh["codepuppy.auto.openRun"])
-    expect(buttonsIn(legacy!)).not.toContain("打开会话")
-    expect(buttonsIn(legacy!)).not.toContain("查看结果")
+    for (const row of [local!, cloud!, legacy!]) expect(buttonsIn(row)).toContain("查看结果")
+    expect(buttonsIn(local!)).not.toContain("打开会话")
+
+    // 云作业的运行目录在「更多操作」里。
+    press(await rowMenuItem(cloud!, "在访达中显示"))
+    await flush()
+
+    click(buttonIn(legacy!, "查看结果"))
+    await flush()
+    expect(buttonsIn(runSheet()!)).not.toContain("打开会话")
+    click(buttonIn(runSheet()!.closest(".ui-sheet")!, "关闭"))
+    await flush()
+    expect(runSheet()).toBeNull()
+
+    click(buttonIn(local!, "查看结果"))
+    await flush()
+    expect(buttonsIn(runSheet()!)).toContain("打开会话")
+  })
+
+  // R1 审计 #1:回执丢失后原输入迟到受理,原会话里还排着那条输入 —— 清单里那一次是主进程投影过的(rendererRunRecord),
+  // 不能有进入原会话的入口;撤清、结算之后的那一次照常可打开。AC-03 起「打开会话」只在结果抽屉与行的「更多操作」里,
+  // 两处都逐行查;已结算那一行在两处都给,是两条否定断言的正向对照(入口整个没了时它先红)。
+  test("迟到受理后打开原行:待确认与未撤清的那一次不给「打开会话」;已结算且已撤清的那一次照常给", async () => {
+    const target = (sessionID: string) => ({ kind: "local-session" as const, engine: "interactive" as const, sessionID })
+    const association = (n: number) => ({ directory: "/Users/tester/proj-a", sessionId: `ses_late_${n}`, promptId: `msg_late_${n}`, activation: "requested" as const })
+    const unconfirmed = { at: "2026-12-03T09:00:00.000Z", runId: "auto-late-3", status: "unconfirmed" as const, stage: "stage" as const, association: association(3), target: target("ses_late_3") }
+    const stoppedNotCleaned = { at: "2026-12-02T09:00:00.000Z", runId: "auto-late-2", status: "stopped" as const, stage: "stage" as const, association: association(2), target: target("ses_late_2") }
+    const cleaned = { at: "2026-12-01T09:00:00.000Z", runId: "auto-late-1", status: "failed" as const, association: association(1), target: target("ses_late_1") }
+    const [pending, stopped, settled] = await openHistory([unconfirmed, stoppedNotCleaned, cleaned].map(rendererRunRecord))
+    const sheetOffers = async (row: HTMLElement) => {
+      click(buttonIn(row, "查看结果"))
+      await flush()
+      expect(runSheet(), "结果抽屉没打开").not.toBeNull()
+      const offered = buttonsIn(runSheet()!).includes("打开会话")
+      click(buttonIn(runSheet()!.closest(".ui-sheet")!, "关闭"))
+      await flush()
+      expect(runSheet()).toBeNull()
+      return offered
+    }
+    const menuOffers = async (row: HTMLElement) => {
+      press(row.querySelector("button[aria-label^='更多操作']")!)
+      for (let i = 0; i < 5 && !document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      const open = [...document.querySelectorAll<HTMLElement>("[role='menu']:not([data-closed]) [role='menuitem']")]
+      expect(open.length, "「更多操作」菜单没打开").toBeGreaterThan(0)
+      const offered = open.some((item) => text(item) === "打开会话")
+      press(row.querySelector("button[aria-label^='更多操作']")!)
+      for (let i = 0; i < 5 && document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      expect(document.querySelector("[role='menu']:not([data-closed])"), "「更多操作」菜单没关上").toBeNull()
+      return offered
+    }
+    expect(await sheetOffers(pending!), "待确认那一次的结果抽屉给了「打开会话」").toBe(false)
+    expect(await sheetOffers(stopped!), "未撤清那一次的结果抽屉给了「打开会话」").toBe(false)
+    expect(await sheetOffers(settled!), "已结算那一次的结果抽屉没给「打开会话」").toBe(true)
+    expect(await menuOffers(pending!), "待确认那一次的「更多操作」给了「打开会话」").toBe(false)
+    expect(await menuOffers(stopped!), "未撤清那一次的「更多操作」给了「打开会话」").toBe(false)
+    expect(await menuOffers(settled!), "已结算那一次的「更多操作」没给「打开会话」").toBe(true)
   })
 
   test("「查看结果」⇒ 侧栏:状态一行 + 交付清单;点「打开」交给窗口登记的产物打开方式(目录 = 任务项目,runId = 作业 id)", async () => {
@@ -1145,6 +1215,229 @@ describe("#1951 运行记录按 target 给入口", () => {
   })
 })
 
+// ── SPEC-desktop-execution-feedback AC-03 / AC-13:本机运行的结果抽屉 ─────────────────────────────────────
+// 同次回复与已核实文件读原会话的原回合(DESIGN §4.2);点文件走真实点击路径:先记工作区,再把预览绑在原会话、打开原会话。
+
+type MessageFixture = { info: { id: string; role: "user" | "assistant" }; parts: unknown[] }
+const R2_DISPLAY = { identity: { source: "builtin", origin: "", name: "write" }, technicalId: "write", authority: { kind: "not-asserted" }, location: { kind: "local" } }
+const r2Text = (value: string, synthetic = false) => ({ id: `t-${value}`, type: "text", text: value, ...(synthetic ? { synthetic: true } : {}) })
+const r2Write = (path: string, end: number) => ({ id: `w-${path}`, type: "tool", tool: "write", callID: path, state: { status: "completed", input: { path, filePath: path, content: "x" }, metadata: {}, time: { start: end - 1, end } }, display: R2_DISPLAY })
+const R2_SESSION: MessageFixture[] = [
+  { info: { id: "msg_prompt", role: "user" }, parts: [r2Text("这是无人值守的定时任务…")] },
+  { info: { id: "msg_a1", role: "assistant" }, parts: [r2Write("standup/2026-12-10.md", 10), r2Text("站会摘要已写好")] },
+  { info: { id: "msg_human", role: "user" }, parts: [r2Text("再改一下标题")] },
+  { info: { id: "msg_a2", role: "assistant" }, parts: [r2Write("later.md", 30), r2Text("改好了")] },
+]
+const R2_TARGET = { kind: "local-session" as const, engine: "automation" as const, sessionID: "ses_r2" }
+
+describe("SPEC-desktop-execution-feedback 结果抽屉", () => {
+  test("AC-03 查看结果 ⇒ 原回合的回复与已核实文件(人工追问后的文件不算);点文件 ⇒ 先记工作区,再按原会话绑定预览并打开原会话", async () => {
+    const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, durationMs: 90_000, runId: "run_r2", target: R2_TARGET, association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const } }
+    runtime.queueSessionPages({ ses_r2: R2_SESSION })
+    const recorded: unknown[] = []
+    window.api.recordWorkspaceOpen = async (input) => {
+      recorded.push(input)
+      return { recorded: true }
+    }
+    await openTask([{ ...localTask("auto-r2"), history: [run], lastRun: run }], "auto-r2")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    expect(text(sheet.querySelector("[data-automation-reply]"))).toBe("站会摘要已写好")
+    expect([...sheet.querySelectorAll("[data-automation-open-file]")].map((el) => el.getAttribute("data-automation-open-file"))).toEqual(["standup/2026-12-10.md"])
+
+    click(query("[data-automation-open-file='standup/2026-12-10.md']"))
+    await flush()
+    expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: runtime.DEFAULT_DIR }])
+    expect(runtime.openedRuns).toEqual([{ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534", sessionID: "ses_r2" }])
+    // 预览请求绑在原会话:别的会话取不走,原会话取得到。
+    expect(runtime.takePreview(runtime.DEFAULT_DIR, { serverKey: "http://127.0.0.1:65534", sessionID: "ses_other" })).toBeUndefined()
+    expect(runtime.takePreview(runtime.DEFAULT_DIR, { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" })).toEqual({ kind: "WorkspaceFile", relPath: "standup/2026-12-10.md" })
+  })
+
+  test("AC-13 待确认的运行 ⇒ 写明停在哪一步、UTC 时刻与参考号;暂存未唤起不给打开会话;「重新查看」按原 runId 只读补核", async () => {
+    const run = {
+      at: "2026-12-10T01:17:00.000Z",
+      status: "unconfirmed" as const,
+      runId: "run_pending",
+      stage: "wait" as const,
+      target: R2_TARGET,
+      association: { directory: runtime.DEFAULT_DIR, sessionId: "ses_r2", activation: "not-requested" as const },
+    }
+    await openTask([{ ...localTask("auto-r2p"), history: [run], lastRun: run }], "auto-r2p")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    const sheet = runSheet()!
+    expect(buttonsIn(sheet)).not.toContain("打开会话")
+    // 诊断按样张折叠着;展开后列出阶段、UTC 时刻与参考号。
+    press(query("[data-automation-diagnostics] .ui-collapse-h"))
+    await flush()
+    const diagnostics = text(sheet.querySelector("[data-automation-diagnostics]"))
+    expect(diagnostics).toContain("2026-12-10 01:17:00 UTC")
+    expect(diagnostics).toContain("run_pending")
+    expect(sheet.textContent).toContain(`停在「`)
+
+    runtime.queueRecheck({ ok: true, record: { ...run, status: "ok", summary: "补核后已完成" } })
+    click(query("[data-automation-recheck='run_pending']"))
+    await flush()
+    await flush()
+    expect(runtime.recheckCalls()).toEqual([["auto-r2p", "run_pending"]])
+    expect(runtime.runNowCalls()).toEqual([])
+  })
+
+  test("AC-13 运行中遇到故障、补核后已结算 ⇒ 诊断(屏上与复制的文本)仍写出当时的环节与 UTC 时刻", async () => {
+    const run = {
+      at: "2026-12-10T01:17:00.000Z",
+      status: "ok" as const,
+      runId: "run_fault",
+      observed: { stage: "result" as const, at: "2026-12-10T01:19:05.000Z" },
+      target: R2_TARGET,
+      association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const },
+    }
+    runtime.queueSessionPages({ ses_r2: R2_SESSION })
+    const copiedText: string[] = []
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (value: string) => void copiedText.push(value) },
+    })
+    await openTask([{ ...localTask("auto-fault"), history: [run], lastRun: run }], "auto-fault")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    press(query("[data-automation-diagnostics] .ui-collapse-h"))
+    await flush()
+    const diagnostics = text(sheet.querySelector("[data-automation-diagnostics]"))
+    expect(diagnostics).toContain("读取结果")
+    expect(diagnostics).toContain("2026-12-10 01:19:05 UTC")
+    click(buttonIn(sheet, "复制脱敏诊断"))
+    await flush()
+    expect(copiedText).toHaveLength(1)
+    expect(copiedText[0]).toContain("出问题的环节:读取结果")
+    expect(copiedText[0]).toContain("出问题的时刻:2026-12-10 01:19:05 UTC")
+  })
+
+  test("AC-03 旧记录(没有关联)跑在 A,任务后来改到 B ⇒ 同次文件按原会话的目录 A 读(绝对路径回执不被过滤),点文件记 A、预览请求绑 A 与原会话", async () => {
+    const A = "/Users/tester/proj-a-old"
+    const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, target: R2_TARGET }
+    runtime.queueSessionDirectories({ ses_r2: A })
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_prompt", role: "user" }, parts: [r2Text("这是无人值守的定时任务…")] },
+        { info: { id: "msg_a1", role: "assistant" }, parts: [r2Write(`${A}/standup/old.md`, 10), r2Text("旧项目里写好了")] },
+      ],
+    })
+    const recorded: unknown[] = []
+    window.api.recordWorkspaceOpen = async (input) => (recorded.push(input), { recorded: true })
+    await openTask([{ ...localTask("auto-moved"), target: { projectDir: "/Users/tester/proj-b-now" }, history: [run], lastRun: run }], "auto-moved")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    expect([...runSheet()!.querySelectorAll("[data-automation-open-file]")].map((el) => el.getAttribute("data-automation-open-file"))).toEqual(["standup/old.md"])
+    click(query("[data-automation-open-file='standup/old.md']"))
+    await flush()
+    expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: A }])
+    expect(runtime.pendingPreview()).toEqual({ directory: A, target: { kind: "WorkspaceFile", relPath: "standup/old.md" }, session: { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" } })
+    expect(runtime.takePreview("/Users/tester/proj-b-now", { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" })).toBeUndefined()
+    expect(runtime.takePreview(A, { serverKey: "http://127.0.0.1:65534", sessionID: "ses_r2" })).toEqual({ kind: "WorkspaceFile", relPath: "standup/old.md" })
+  })
+
+  test("AC-03 / AC-13 原会话读到、某个子任务的会话读不到 ⇒ 回复与其余已核实文件照常,单独说明读不到的子任务;失败记录里的原始报错不上屏", async () => {
+    const subagent = (child: string, end: number) => ({ id: `sa-${child}`, type: "tool", tool: "subagent", callID: child, state: { status: "completed", input: { agent: "general" }, metadata: { sessionID: child, sessionId: child }, time: { start: end - 1, end } }, display: { ...R2_DISPLAY, identity: { ...R2_DISPLAY.identity, name: "subagent" }, technicalId: "subagent" } })
+    const run = {
+      at: "2026-12-10T01:17:00.000Z",
+      status: "failed" as const,
+      summary: "ENOENT: no such file or directory, open '/Users/tester/secret/token.txt'",
+      runId: "run_kid",
+      target: R2_TARGET,
+      association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const },
+    }
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_prompt", role: "user" }, parts: [r2Text("这是无人值守的定时任务…")] },
+        { info: { id: "msg_a1", role: "assistant" }, parts: [r2Write("standup/root.md", 10), subagent("ses_kid", 12), r2Text("主回复还在")] },
+      ],
+    })
+    await openTask([{ ...localTask("auto-kid"), history: [run], lastRun: run }], "auto-kid")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    expect(text(sheet.querySelector("[data-automation-reply]"))).toBe("主回复还在")
+    expect([...sheet.querySelectorAll("[data-automation-open-file]")].map((el) => el.getAttribute("data-automation-open-file"))).toEqual(["standup/root.md"])
+    expect(text(sheet.querySelector("[data-automation-unread]"))).toContain("有 1 个子任务的记录暂时读不到")
+    expect(document.body.textContent).not.toContain("/Users/tester/secret")
+  })
+
+  test("AC-03 原输入已被编辑重发移走 ⇒ 说明找不到原输入,不拿之后的回复与文件冒充这次运行", async () => {
+    const run = { at: "2026-12-10T01:17:00.000Z", status: "ok" as const, runId: "run_edit", target: R2_TARGET, association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const } }
+    runtime.queueSessionPages({
+      ses_r2: [
+        { info: { id: "msg_edit", role: "user" }, parts: [r2Text("改过的输入")] },
+        { info: { id: "msg_b1", role: "assistant" }, parts: [r2Write("later.md", 30), r2Text("人工回合的回复")] },
+      ],
+    })
+    await openTask([{ ...localTask("auto-edit"), history: [run], lastRun: run }], "auto-edit")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    await flush()
+    const sheet = runSheet()!
+    expect(sheet.querySelector("[data-automation-original-missing]")).not.toBeNull()
+    expect(sheet.querySelector("[data-automation-reply]")).toBeNull()
+    expect(sheet.querySelector("[data-automation-open-file]")).toBeNull()
+    expect(sheet.textContent).not.toContain("人工回合的回复")
+  })
+
+  test("AC-01 手动「重新查看」仍待确认、随后后台补核结算 ⇒ 提示跟着同一条记录改成已结算,不留「仍没读到」", async () => {
+    const pending = { at: "2026-12-10T01:17:00.000Z", status: "unconfirmed" as const, runId: "run_late", stage: "result" as const }
+    const task = { ...localTask("auto-late"), history: [pending], lastRun: pending }
+    await openTask([task], "auto-late")
+    click(buttonIn(query(".cp-auto-page tbody tr"), "查看结果"))
+    await flush()
+    runtime.queueRecheck({ ok: true, record: pending })
+    click(query("[data-automation-recheck='run_late']"))
+    await flush()
+    await flush()
+    expect(runSheet()!.textContent).toContain("仍没读到最终结果")
+    const settled = { at: pending.at, status: "ok" as const, runId: "run_late", summary: "迟到的结果" }
+    runtime.queueListedTasks([{ ...task, history: [settled], lastRun: settled }])
+    await runtime.refreshAutomations()
+    await flush()
+    expect(runSheet()!.textContent).not.toContain("仍没读到最终结果")
+    expect(runSheet()!.textContent).toContain("已重新查看原运行：已完成")
+  })
+
+  test("AC-03 运行目录:正是原项目里这次运行的目录 ⇒ 交给 main 守卫复验 status.json 后显示;已移走 ⇒ 说明没打开;目录对不上 ⇒ 不交给 main,直接说明;待确认记录按任务项目复核", async () => {
+    const run = (runId: string, runDir: string) => ({ at: `2026-12-10T01:1${runId.length % 10}:00.000Z`, status: "ok" as const, runId, runDir, target: R2_TARGET, association: { directory: runtime.DEFAULT_DIR, promptId: "msg_prompt", activation: "requested" as const } })
+    const good = run("run_dir", `${runtime.DEFAULT_DIR}/.codepuppy/runs/run_dir`)
+    const stray = run("run_stray", "/Users/tester/elsewhere/.codepuppy/runs/run_stray")
+    // 待确认的记录 main 不带关联:任务项目只当候选根,与调度器写下的 runDir 逐字对上才交给 main。
+    const pending = { at: "2026-12-10T01:30:00.000Z", status: "unconfirmed" as const, runId: "run_pending", runDir: `${runtime.DEFAULT_DIR}/.codepuppy/runs/run_pending` }
+    await openTask([{ ...localTask("auto-dir"), history: [good, stray, pending], lastRun: good }], "auto-dir")
+    const rows = [...document.querySelectorAll(".cp-auto-page tbody tr")]
+    press(await rowMenuItem(rows[0]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls).toEqual([[runtime.DEFAULT_DIR, ".codepuppy/runs/run_dir/status.json"]])
+    expect(sonnerToasts()).toEqual([])
+
+    runtime.queueReveal({ ok: false, code: "not-found" })
+    press(await rowMenuItem(rows[0]!, "在访达中显示"))
+    await flush()
+    expect(sonnerToasts().map((toast) => toast.title)).toContain("这次运行的目录已不在原处或无法访问，没有打开。")
+
+    press(await rowMenuItem(rows[1]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls).toHaveLength(2)
+    expect(sonnerToasts().filter((toast) => toast.title === "这次运行的目录已不在原处或无法访问，没有打开。")).toHaveLength(2)
+
+    press(await rowMenuItem(rows[2]!, "在访达中显示"))
+    await flush()
+    expect(runtime.revealCalls.at(-1)).toEqual([runtime.DEFAULT_DIR, ".codepuppy/runs/run_pending/status.json"])
+    expect(runtime.revealCalls).toHaveLength(3)
+  })
+})
+
 // ── #shell-automations 主区:任务详情与新建表单(owner 第 28 项)──────────────────────────────────────────
 // 过去主区是「全部任务」列表 + 一句话输入 + 编辑表单 + 运行历史的散列;现在按样张:左栏选中的任务的详情(页头、三个关键数字、
 // 运行记录 / 任务内容 / 设置),或新建表单(一句话、模板、计划设置卡、接下来三次运行、取消 / 创建)。
@@ -1166,14 +1459,15 @@ describe("#shell-automations 任务详情", () => {
     expect(header.querySelector("[data-automation-stop]")).toBeNull()
     expect(header.querySelector("button[aria-label='更多']")).not.toBeNull()
 
-    expect([...document.querySelectorAll(".cp-auto-page .ui-kv dt")].map((dt) => text(dt))).toEqual(["下次运行", "近 3 次成功", "平均用时"])
-    expect(kv("近 3 次成功")).toBe("2 / 3")
-    expect(kv("平均用时")).toBe("2 分 31 秒")
+    // SPEC-desktop-execution-feedback AC-04:成功率只按已结束记录算,口径写在格子里。
+    expect([...document.querySelectorAll(".cp-auto-page .ui-kv dt")].map((dt) => text(dt))).toEqual(["下次运行", "已结束成功", "成功平均用时"])
+    expect(kv("已结束成功")).toContain("2 / 3")
+    expect(kv("成功平均用时")).toContain("2 分 31 秒")
     // 本月花费:账户的用量里没有按任务分的花费 ⇒ 不显示这一格(不放一个空值)。
     expect(document.querySelector(".cp-auto-page .ui-kv")!.textContent).not.toContain("花费")
 
     expect([...document.querySelectorAll(".cp-auto-page [role='tab']")].map((tab) => text(tab))).toEqual(["运行记录", "任务内容", "设置"])
-    expect([...document.querySelectorAll(".cp-auto-page thead th")].map((th) => text(th))).toEqual(["开始时间", "状态", "用时", "结果", ""])
+    expect([...document.querySelectorAll(".cp-auto-page thead th")].map((th) => text(th))).toEqual(["开始时间", "状态", "用时", "结果", "操作"])
     const first = [...document.querySelectorAll(".cp-auto-page tbody tr")][0]!.querySelectorAll("td")
     expect(text(first[1])).toBe("已完成")
     expect(text(first[2])).toBe("02:29")
@@ -1181,7 +1475,7 @@ describe("#shell-automations 任务详情", () => {
   })
 
   test("停止本次:本机任务在跑时页头是「停止本次」与运行中的已用时,点了交给 main 停这一次;没在跑时是「立即运行」", async () => {
-    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000 }
+    const running = { ...localTask("auto-live"), running: true, runningSince: Date.now() - 134_000, activeRun: { runId: "auto-live-run", progress: { status: "running" as const, stage: "wait" as const } } }
     await openTask([running], "auto-live")
     const header = query(".cp-auto-page .ui-entity")
     expect(text(header.querySelector(".title-row .ui-status"))).toMatch(/^运行中 02:1[45]$/)
@@ -1193,11 +1487,12 @@ describe("#shell-automations 任务详情", () => {
 
     // main 停下这一次后,清单里这条不再在跑,运行记录多一条「已停止」。
     const at = new Date().toISOString()
-    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, lastRun: { at, status: "stopped" as const, durationMs: 140_000 }, history: [{ at, status: "stopped" as const, durationMs: 140_000 }] }])
+    runtime.queueListedTasks([{ ...running, running: false, runningSince: null, activeRun: null, lastRun: { at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }, history: [{ at, runId: "auto-live-run", status: "stopped" as const, durationMs: 140_000 }] }])
     click(stop)
     await flush()
     await flush()
-    expect(runtime.stopCalls()).toEqual(["auto-live"])
+    // 停的是正在跑的那一次(同一 runId),不是这个任务的任意一次。
+    expect(runtime.stopCalls()).toEqual(["auto-live/auto-live-run"])
     expect(runtime.runNowCalls()).toEqual([])
     expect(document.querySelector("[data-automation-stop]")).toBeNull()
     expect(text(query("[data-automation-run-now='auto-live']"))).toBe("立即运行")

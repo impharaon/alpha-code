@@ -256,6 +256,16 @@ describe("honest actions go through the same guards", () => {
     expect(shellCalls.showItemInFolder).toEqual([abs])
   })
 
+  // SPEC-desktop-execution-feedback AC-03 / DESIGN §4.2:自动化运行目录入口经同一守卫复验原项目里这次运行的 status.json。
+  test("automation run folder: present ⇒ reveal shows it; moved away ⇒ not-found and the shell is never touched", () => {
+    const abs = write(".codepuppy/runs/auto-1/status.json", "{}")
+    expect(revealWorkspaceFile(root, ".codepuppy/runs/auto-1/status.json")).toEqual({ ok: true })
+    expect(shellCalls.showItemInFolder).toEqual([abs])
+    fs.renameSync(path.join(root, ".codepuppy/runs/auto-1"), path.join(outside, "auto-1"))
+    expect(revealWorkspaceFile(root, ".codepuppy/runs/auto-1/status.json")).toEqual({ ok: false, code: "not-found" })
+    expect(shellCalls.showItemInFolder).toEqual([abs])
+  })
+
   test("save-copy copies the proven file to the user-picked destination; cancel is ok/no-op", async () => {
     write("src.txt", "COPY ME")
     const dest = path.join(outside, "copy.txt")

@@ -33,7 +33,7 @@ import type { CodePuppySessionIdentity } from "../session-workspace/session-work
 import { hubToolSubjectOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
 import { DOCUMENT_WORK_DIR } from "../../../../../util/src/codepuppy-document"
 import { localWritesOf } from "../session-rail/artifacts/local-artifacts"
-import { redactText } from "./cards/tool-redactor"
+import { redactMessage, redactText } from "./cards/tool-redactor"
 import { attachmentRev, timelineAttachmentsOf, type TimelineAttachment, type TimelineAttachmentContext } from "./timeline-attachments"
 
 export type { TimelineAttachment, TimelineAttachmentRead } from "./timeline-attachments"
@@ -197,6 +197,10 @@ export type TimelineHubInstall = {
   source?: string
   /** #1994:这次调用没有已核验的显示快照 —— 卡照画,来源只说「待核实」。 */
   unverified?: true
+  /** 执行反馈 AC-10:工具结算时写回 metadata 的安装阶段(当次回执);历史卡的安装结局只认它,不拿当前包状态覆盖。 */
+  stage?: "submitted" | "committed" | "failed"
+  /** 执行反馈 AC-10:已核验调用入参里的安装范围(缺省 = 所有项目)。只写「本项目」,卡按 (包, 范围) 读当前那一份。 */
+  scope?: "this-project"
 }
 
 /** 引擎对用户拒绝的工具调用写下的固定原因(packages/core/src/session/runner/step.ts 的 declines)。 */
@@ -235,6 +239,8 @@ function hubInstallOf(part: ToolPart): TimelineHubInstall | undefined {
     ...(result?.ok ? { result: result.value } : {}),
     ...(approval ? { approval } : {}),
     ...(typeof recordedSource === "string" ? { source: recordedSource } : {}),
+    ...(metadata?.stage === "submitted" || metadata?.stage === "committed" || metadata?.stage === "failed" ? { stage: metadata.stage } : {}),
+    ...(operation === "install" && input?.scope === "this-project" ? { scope: "this-project" as const } : {}),
   }
 }
 
@@ -1188,9 +1194,12 @@ export function turnErrorOf(
     failure.code === "route_usage_stopped" ? "routeStopped" : failure.code === "account_allowance_exhausted" ? "allowance" : undefined
   // `#1588`:围栏拒绝(`#1382`)与分层联网失败(`#1572`)先认,保持它们的呈现 —— 围栏拒绝本身就是 403。
   const cause = egressDenied || netLayer || netUnattributed ? undefined : (registered ?? turnErrorCauseOf(failed.error.name, statusCode))
+  // 执行反馈 R1 审计 #5:原文是引擎 / 模型商给的自由文本,可能带凭据或本机路径 —— 呈现前与工具卡同一份脱敏;
+  // 原因、状态码与出路只从上面的结构化字段来,不受影响。脱敏失败整段不显示。
+  const shown = redactMessage(raw, TURN_ERROR_MAX_CHARS)
   return {
     name: failed.error.name,
-    message: boundedText(raw, TURN_ERROR_MAX_CHARS).text,
+    message: shown.ok ? shown.value : "",
     ...(egressDenied ? { egressDenied } : {}),
     ...(netLayer ? { netLayer } : {}),
     ...(netHost ? { netHost } : {}),

@@ -819,7 +819,9 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     const last = rows.at(-1)!
     if (last.kind !== "turnError") throw new Error("expected turnError row")
     expect(last.name).toBe("ApiError")
-    expect(last.message.length).toBe(TURN_ERROR_MAX_CHARS)
+    // 有界。执行反馈 R1 #5 起截断走工具卡同一份脱敏:切点回退到最近的空白,回看窗口里没有空白就丢掉这一窗 —— 不显示半截 token。
+    expect(last.message.length).toBeLessThanOrEqual(TURN_ERROR_MAX_CHARS)
+    expect(last.message.length).toBeGreaterThanOrEqual(TURN_ERROR_MAX_CHARS - 512)
 
     expect(
       turnErrorOf([
@@ -2034,6 +2036,46 @@ describe("A4 trusted hub parts become main-backed timeline cards", () => {
     expect(result.install).toMatchObject({ operation: "install", requestId: "request_install", packageId: "package-main-id", result: "submitted; result pending" })
     const again = reuseTimelineRows(turn(install), turn(install))
     expect(again.find(row => row.kind === "hubInstall")?.key).toBe(result.key)
+  })
+
+  // 执行反馈 AC-10:当次安装结局只认工具结算时写回的阶段(committed / failed);只有安装进度(submitted)的历史留作未确认。
+  test("执行反馈 AC-10 the persisted install stage rides on the card: committed and failed stay, submitted-only history keeps submitted, unverified carries none", () => {
+    const install = (metadata: Record<string, unknown>, verified = true) =>
+      toolPart("install", "a", "unrelated-alias", {
+        ...(verified ? { display: display("install") } : {}),
+        state: { status: "completed", input: { id: "candidate-main-id" }, output: "installed; available", title: "install", time: { start: 1, end: 2 }, metadata },
+      })
+    const cardOf = (part: ToolPart) => {
+      const row = turn(part).find(row => row.kind === "hubInstall")
+      if (row?.kind !== "hubInstall") throw Error("no hub card")
+      return row.install
+    }
+    expect(cardOf(install({ requestId: "r1", stage: "committed", packageId: "p1" }))).toMatchObject({ stage: "committed", packageId: "p1", phase: "completed" })
+    expect(cardOf(install({ requestId: "r1", stage: "failed" })).stage).toBe("failed")
+    expect(cardOf(install({ requestId: "r1", stage: "submitted" })).stage).toBe("submitted")
+    expect(cardOf(install({ requestId: "r1", stage: "awaiting-approval" })).stage).toBeUndefined()
+    expect(cardOf(install({ requestId: "r1" })).stage).toBeUndefined()
+    // 未核验的同名工具写下的阶段不作数(#1994 A4)。
+    const forged = install({ requestId: "r1", stage: "committed" }, false)
+    expect(turn(forged).find(row => row.kind === "hubInstall")).toBeUndefined()
+  })
+
+  // 执行反馈 AC-10(R1 审计 #3):卡按这次调用入参里的安装范围读包账本那一份;缺省是所有项目。
+  test("执行反馈 AC-10 the verified call's install scope rides on the card; the default stays all projects", () => {
+    const install = (input: Record<string, unknown>) =>
+      toolPart("install", "a", "unrelated-alias", {
+        display: display("install"),
+        state: { status: "completed", input, output: "installed; available", title: "install", time: { start: 1, end: 2 }, metadata: { requestId: "r1", stage: "committed", packageId: "p1" } },
+      })
+    const cardOf = (part: ToolPart) => {
+      const row = turn(part).find(row => row.kind === "hubInstall")
+      if (row?.kind !== "hubInstall") throw Error("no hub card")
+      return row.install
+    }
+    expect(cardOf(install({ id: "candidate-main-id", scope: "this-project" })).scope).toBe("this-project")
+    expect(cardOf(install({ id: "candidate-main-id", scope: "all-projects" })).scope).toBeUndefined()
+    expect(cardOf(install({ id: "candidate-main-id" })).scope).toBeUndefined()
+    expect(cardOf(install({ id: "candidate-main-id", scope: "elsewhere" })).scope).toBeUndefined()
   })
 
   // I-10 / 编排器裁决:等待审批与被拒绝的安装都写明要装的名称(本次调用记下的 install),绝不拿候选编号当名字。

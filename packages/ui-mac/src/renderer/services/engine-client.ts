@@ -3,12 +3,13 @@
 // session-cache.ts 的 2.x 做法(`#1668`、`#1669`、`#1692`、REQ-125 C7、REQ-142),去掉 v1 URL 拦截那一层。
 // 本模块不读 stores;同一服务器一个原生客户端(shared/engine-types.ts makeEngineApi)(事件流在客户端内共享一条连接,`#1669` G2)。
 import type { AgentInfo, CommandInfo, FileSystemEntry, ModelDefaultOutput, ModelListOutput, ProviderListOutput, SessionMessageInfo } from "@opencode/client/promise"
+import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { makeEngineApi, type EngineApi } from "../../shared/engine-types"
 import type { Agent, Command, EngineInternalDirectories, FileContent, FileNode, MessageWithParts, Part, Path, Project, Provider, ProviderList, ServerConnection as Conn, Session, Todo } from "../../shared/engine-types"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
-import { baseID, CONTINUE_METADATA_KEY, queuedUserMessage, syntheticText, todosOf, toMessages, toPrompt, toQueued, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
+import { baseID, CONTINUE_METADATA_KEY, syntheticText, todosOf, toMessages, toPrompt, toSession, turnAnchor, withTurnDiffs, type PromptPartInput } from "./engine-shapes"
 
 // ── 服务器连接身份 ─────────────────────────────────────────────────────────────────────────────
 export const ServerConnection = {
@@ -186,6 +187,8 @@ export type PromptAdmission = { admitted: true } | { admitted: false; failure: S
 
 /** 引擎按 messageID 幂等、先到者赢(core session.ts):同一份提交重发不会重复入队。 */
 export const mintMessageID = (): string => SessionMessage.ID.create()
+/** 新会话的 id 在按下发送时就铸好(DESIGN-desktop-execution-feedback §4.3):引擎按已有 id 回用,回执丢失再发同一 id 不会多建一个会话。 */
+export const mintSessionID = (): string => SessionID.create()
 
 /** 提交快照(composer 与首页 startChat 共用):内容(含落点)不变复用同一 messageID,一改即重铸。 */
 export type PromptSubmission = {
@@ -257,7 +260,14 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
     if (model) await api.session.switchModel({ sessionID, model: { providerID: model.providerID, id: model.modelID, ...(variant ? { variant } : {}) } })
   }
 
-  /** 歧义失败后的只读对账:收件箱含该 id、最新一页消息含该 id、或对账期间事件流上出现它的入队/投递 ⇒ 已受理。绝不重发。 */
+  /** 精确读这一条消息(DESIGN-desktop-execution-feedback §4.3):读到 ⇒ 已落成;查无此条或读失败都只是「没证实」,不当作没受理。 */
+  const messageLanded = (sessionID: string, messageID: string) =>
+    api.session.message.get({ sessionID, messageID }).then(
+      () => true,
+      () => false,
+    )
+
+  /** 歧义失败后的只读对账:收件箱含该 id、会话里精确读到同 id 的消息、或对账期间事件流上出现它的入队/投递 ⇒ 已受理。绝不重发。 */
   async function admittedAfterAll(sessionID: string, messageID: string) {
     const watch = new AbortController()
     let seen = false
@@ -270,8 +280,7 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
     try {
       const inbox = await api.session.inbox.list({ sessionID }).catch(() => [])
       if (inbox.some((item) => item.id === messageID)) return true
-      const page = await api.message.list({ sessionID, order: "desc" }).catch(() => undefined)
-      return !!page?.data.some((message) => message.id === messageID) || seen
+      return (await messageLanded(sessionID, messageID)) || seen
     } finally {
       watch.abort()
     }
@@ -303,8 +312,18 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       return sessions.map(toSession)
     },
     get: async (sessionID: string) => toSession(await api.session.get({ sessionID })),
-    create: async (input: { directory?: string; parentID?: string; title?: string }) =>
-      toSession(await api.session.create({ ...at(input.directory), ...(input.parentID ? { parentID: input.parentID } : {}), ...(input.title ? { title: input.title } : {}) })),
+    /** 只读核实一次提交是否已受理(收件箱 / 精确读消息 / 核实期间的事件,§4.3);读不到 ≠ 没受理。绝不重发。 */
+    landed: (sessionID: string, messageID: string) => admittedAfterAll(sessionID, messageID),
+    /** `id` 由调用方预先铸好时,引擎按它回用:同一 id 再建回的是同一个会话(core `Session.create`)。 */
+    create: async (input: { id?: string; directory?: string; parentID?: string; title?: string }) =>
+      toSession(
+        await api.session.create({
+          ...(input.id ? { id: input.id as never } : {}),
+          ...at(input.directory),
+          ...(input.parentID ? { parentID: input.parentID } : {}),
+          ...(input.title ? { title: input.title } : {}),
+        }),
+      ),
     async update(sessionID: string, input: { title?: string; archived?: boolean }) {
       await api.session.update({ sessionID, ...input })
       return toSession(await api.session.get({ sessionID }))
@@ -371,16 +390,15 @@ export function createEngineClient(conn: Conn.Any, options: EngineClientOptions 
       await api.session.revert.clear({ sessionID })
       return toSession(await api.session.get({ sessionID }))
     },
-    /** 最近 `limit` 条(或全部)+ 收件箱里排着的 + 最近一个回合的改动;`before` 翻更早的页。取不到收件箱 / 改动不让会话打不开。 */
+    /** 最近 `limit` 条(或全部)+ 最近一个回合的改动;`before` 翻更早的页。取不到改动不让会话打不开。排着的输入不在这里:
+     *  停靠区自己读收件箱,时间线只投影已送达的消息(DESIGN-desktop-execution-feedback §4.3)。 */
     async messages(sessionID: string, input: { limit?: number; before?: string } = {}) {
       const page = await recentMessages(api, sessionID, { limit: input.limit, cursor: input.before })
       const listed = toMessages(sessionID, page.context).filter((item) => page.ids.has(baseID(item.info.id)))
       if (input.before) return { messages: listed, next: page.next }
-      const inbox = await api.session.inbox.list({ sessionID }).catch((error) => (console.error("[engine] inbox read failed", sessionID, error), []))
-      const queued = toQueued(sessionID, page.context, inbox.flatMap((item) => queuedUserMessage(item) ?? []))
       const anchor = turnAnchor(listed, page.context)
       const diff = anchor ? await api.session.diff({ sessionID, from: anchor.from }).catch((error) => void console.error("[engine] turn diff failed", sessionID, error)) : undefined
-      const messages = [...(anchor && diff ? withTurnDiffs(listed, new Map([[anchor.attach, diff]])) : listed), ...queued]
+      const messages = anchor && diff ? withTurnDiffs(listed, new Map([[anchor.attach, diff]])) : listed
       return { messages, next: page.next, diff: diff ?? undefined }
     },
     /** 清单 = 最近一次 todowrite 的输入;从最近一页往前找到即停(`#1692`)。 */

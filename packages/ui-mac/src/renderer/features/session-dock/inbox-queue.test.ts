@@ -1,6 +1,7 @@
 // 排队的后续输入(AC-14、#1994 AC-05):收件箱 list ∪ 实时事件;立即发送 = steer + 打断续跑、移除 = 取消、退回编辑 = 取消后与最新草稿合并。
 import { describe, expect, test } from "bun:test"
-import { applyInboxEvent, createInboxQueue, type InboxApi, type InboxEvent, type QueuedItem } from "./inbox-queue"
+import { mediaAttachmentPart, stagedAttachmentPart } from "../../../../../ext/src/staged-attachment-part"
+import { applyInboxEvent, createInboxQueue, queuedLabel, type InboxApi, type InboxEvent, type QueuedItem } from "./inbox-queue"
 
 const enqueued = (inboxID: string, text: string, sessionID = "s1"): InboxEvent => ({
   type: "session.inbox.enqueued",
@@ -70,7 +71,7 @@ describe("createInboxQueue", () => {
     const { calls, queue } = await loaded([{ id: "q1", text: "一" }])
     await queue.sendNow("q1")
     expect(calls).toEqual(["steer:q1", "interrupt:s1"])
-    expect(queue.items()).toEqual([{ id: "q1", text: "一", delivery: "steer", created: 1 }])
+    expect(queue.items()).toEqual([{ id: "q1", text: "一", attachments: [], delivery: "steer", created: 1 }])
     queue.apply({ type: "session.inbox.delivered", data: { sessionID: "s1", inboxID: "q1" } })
     expect(queue.items()).toEqual([])
   })
@@ -118,7 +119,7 @@ describe("createInboxQueue", () => {
     }
     await expect(queue.sendNow("q1")).rejects.toThrow("interrupt failed")
     expect(calls).toEqual(["steer:q1", "queue:q1"])
-    expect(queue.items()).toEqual([{ id: "q1", text: "一", delivery: "queue", created: 1 }])
+    expect(queue.items()).toEqual([{ id: "q1", text: "一", attachments: [], delivery: "queue", created: 1 }])
   })
 
   test("退回编辑:取消完成之后才读草稿,等待期间新输入的字不丢,原文接在草稿后", async () => {
@@ -131,24 +132,29 @@ describe("createInboxQueue", () => {
     draft = "已有,等待时又打的字"
     expect(reads).toEqual([])
     finish()
-    expect(await merged).toBe("已有,等待时又打的字\n原文")
+    expect(await merged).toEqual({ text: "已有,等待时又打的字\n原文", attachments: [] })
     expect(queue.items()).toEqual([])
   })
 
   test("退回编辑:草稿为空时只交回原文", async () => {
     const { queue } = await loaded([{ id: "q1", text: "原文" }])
-    expect(await queue.takeBack("q1", () => "")).toBe("原文")
+    expect(await queue.takeBack("q1", () => "")).toEqual({ text: "原文", attachments: [] })
   })
 
-  test("移除 = 取消、清空 = 逐条取消;移除只靠撤回事件移行", async () => {
-    const { calls, queue } = await loaded([
+  // DESIGN-desktop-execution-feedback §4.3(3D-2):引擎确认撤回即移行,不等下一次读收件箱或撤回事件。
+  test("移除 = 取消、清空 = 逐条取消;引擎确认撤回即移行,不再读一次收件箱", async () => {
+    const { api, calls, queue } = await loaded([
       { id: "q1", text: "一" },
       { id: "q2", text: "二" },
     ])
+    let lists = 0
+    const list = api.list
+    api.list = (sessionID) => (lists++, list(sessionID))
     await queue.remove("q2")
-    expect(queue.items().map((item) => item.id)).toEqual(["q1", "q2"])
+    expect(queue.items().map((item) => item.id)).toEqual(["q1"])
+    expect(lists).toBe(0)
     await queue.clear()
-    expect(calls).toEqual(["cancel:q2", "cancel:q1", "cancel:q2"])
+    expect(calls).toEqual(["cancel:q2", "cancel:q1"])
   })
 
   test("移除失败:不乐观删行,刷新列表并报错", async () => {
@@ -237,6 +243,38 @@ describe("createInboxQueue", () => {
     api.delivered = async () => {
       throw new Error("offline")
     }
-    expect(await queue.takeBack("q1", () => "草稿")).toBe("草稿\n一")
+    expect(await queue.takeBack("q1", () => "草稿")).toEqual({ text: "草稿\n一", attachments: [] })
+  })
+
+  // `#2026` 只有附件、没有文字的发送:引擎收件箱里正文是空串,附件在 payload.files(发送时的 data: URI 被引擎拆成 mime + data)。
+  test("只有附件的排队消息:行上写附件的文件名;退回编辑时附件随草稿交回", async () => {
+    const asPayloadFile = (part: { uri: string; name: string }) => {
+      const [, mime, data] = part.uri.match(/^data:([^;,]*);base64,(.*)$/)!
+      return { name: part.name, mime: mime!, data: data!, source: { type: "inline" } }
+    }
+    const media = { kind: "video" as const, path: "/Users/me/Movies/会议录像.mp4", name: "会议录像.mp4", bytes: 1024, durationMs: 60_000 }
+    const staged = { v: 1 as const, name: "季度报告.pdf", mime: "application/pdf", size: 2048, path: "attachments/季度报告.pdf", reader: "pdf" as const }
+    const files = [asPayloadFile(mediaAttachmentPart(media)), asPayloadFile(stagedAttachmentPart(staged))]
+    const api: InboxApi = {
+      list: async () => [{ id: "q1", type: "user", payload: { text: "", files }, delivery: "queue", time: { created: 1 } }],
+      cancel: async () => {},
+      setDelivery: async () => {},
+      interrupt: async () => {},
+      delivered: async () => false,
+    }
+    const queue = createInboxQueue({ api, sessionID: "s1", onChange: () => {} })
+    await queue.refresh()
+    const [item] = queue.items()
+    expect(queuedLabel(item!)).toBe("会议录像.mp4、季度报告.pdf")
+    expect(await queue.takeBack("q1", () => "我的草稿")).toEqual({
+      text: "我的草稿",
+      attachments: [
+        { kind: "media", media },
+        { kind: "document", meta: staged },
+      ],
+    })
+    // 实时入队事件同样读出附件。
+    const live = applyInboxEvent([], "s1", { type: "session.inbox.enqueued", data: { sessionID: "s1", inboxID: "q2", item: { type: "user", payload: { text: "", files }, delivery: "queue" } }, created: 2 })
+    expect(queuedLabel(live[0]!)).toBe("会议录像.mp4、季度报告.pdf")
   })
 })

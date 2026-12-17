@@ -159,8 +159,16 @@ mock.module("@solidjs/router", () => ({
   useSearchParams: () => [{}, () => {}],
   useNavigate: () => (href: string) => {
     navigateCalls.push(href)
+    handoffDirectories.push(knownSessionDirectory(href))
   },
 }))
+/** DESIGN-desktop-execution-feedback §4.3:交接那一刻新会话的目录是否已记给本窗口(会话页一挂上就有目录,工作区不先置空)。 */
+const handoffDirectories: Array<string | undefined> = []
+const knownSessionDirectory = (href: string) => {
+  const sessionID = href.split("/").at(-1) ?? href
+  return windowWorkspaceStore.useWindowWorkspace().lastSessionDirectory(decodeURIComponent(sessionID))
+}
+const windowWorkspaceStore = await import("../src/renderer/stores/window-workspace")
 const command = { options: () => [], trigger: () => {} }
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({
   useCommand: () => command,
@@ -171,6 +179,9 @@ const { CodePuppyNewSession } = await import("../src/renderer/codepuppy-ui/codep
 const { CodePuppyHome } = await import("../src/renderer/codepuppy-ui/CodePuppyHome")
 const { parseRoute } = await import("../src/shared/route-manifest")
 const { newSessionDraftStash } = await import("../src/renderer/codepuppy-ui/new-session-draft-stash")
+const { resetLaunchesForTests } = await import("../src/renderer/codepuppy-ui/first-send-launch")
+const { sessionDraftStash } = await import("../src/renderer/stores/session-drafts")
+const { identityKey } = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-core")
 const { refreshConfigHealth } = await import("../src/renderer/codepuppy-ui/use-config-health")
 const { ToastViewport } = await import("../src/renderer/codepuppy-ui/Toast")
 const { dict: zh } = await import("../src/renderer/i18n/zh")
@@ -267,6 +278,9 @@ let commandListEntries: Array<Record<string, unknown>> = []
 /** #582:真走了引擎命令通道的调用(斜杠命中注册表时composer 走 session.command,不走 promptAsync)。 */
 const sessionCommandCalls: Array<Record<string, unknown>> = []
 let abortRecorded = false
+/** 只读核实读过哪些 messageID;`landedMessages` = 引擎里确实落成了的那些(回执丢了但消息在)。 */
+const landedReads: string[] = []
+const landedMessages = new Set<string>()
 /** #894:让「会话创建在途」这段窗口真的存在 —— 生产上正是这段时间里用户可以切 server。 */
 let startChatGate: { promise: Promise<void>; release: () => void } | undefined
 function gateStartChat() {
@@ -311,6 +325,12 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
         catalog: { commands: async () => commandListEntries },
         file: { find: async () => [], status: async () => [] },
         session: {
+          // DESIGN-desktop-execution-feedback §4.3:回执没拿到之后的只读核实(按原会话 + 原 messageID 读)。
+          get: async (sessionID: string) => ({ id: sessionID, directory: startChatCalls.at(-1)?.directory }),
+          landed: async (_sessionID: string, messageID: string) => {
+            landedReads.push(messageID)
+            return landedMessages.has(messageID)
+          },
           abort: async () => {
             const { userStoppedTurn } = await import("../src/renderer/codepuppy-ui/session-workspace/user-stopped-turns")
             abortRecorded = userStoppedTurn("msg_stop_loading")
@@ -462,6 +482,7 @@ function DraftLeaf(props: { projects: CodePuppyProjectsApi; draftId?: string; se
         draftId: props.draftId ?? "draft-1",
         promoteDraft: (session: { sessionId: string }) => {
           promoteCalls.push({ server: draft().server, sessionId: session.sessionId })
+          handoffDirectories.push(windowWorkspaceStore.useWindowWorkspace().lastSessionDirectory(session.sessionId))
         },
       })
     },
@@ -489,6 +510,10 @@ beforeEach(() => {
   setDraft({ server: STORE_SERVER_KEY, directory: "/ws/a" })
   promoteCalls.splice(0)
   realTabs = undefined
+  handoffDirectories.splice(0)
+  landedReads.splice(0)
+  landedMessages.clear()
+  resetLaunchesForTests()
   setSandboxStateForTests(undefined)
   resetWorkspaceWritableForTests()
   // DESIGN-v033-core-reliability §4.2(#1920):首页 chip 的显式选择住在窗口级 store,跨挂载存活;每条用例是一个新窗口。
@@ -1621,6 +1646,238 @@ describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚
     expect(startChatOptions[1]!.messageID).toBe(startChatOptions[0]!.messageID)
     home.dispose()
   })
+})
+
+// SPEC-desktop-execution-feedback AC-05(DESIGN §4.3):首页与新对话页,按钮与回车同一条提交。首发记录由草稿所有者持有:
+// 回执丢了先按原会话、原 messageID 只读核实,读到就进会话(不再 POST),读不到是「待核实」而不是发送失败;输入框重挂后原文与附件
+// 原样回来(不用重打),再发仍是原来那一次;明确未受理走既有可编辑恢复;旧回执晚到不拿走等待期间新写的内容。
+describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来那一次提交", () => {
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(".a-comp-send")!
+  const notice = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-codepuppy-launch]")
+  const toastText = () => Array.from(document.querySelectorAll(".a-toast")).map((toast) => toast.textContent ?? "").join("\n")
+  /** 提示是窗口级的(前面用例推的还开着):挂上提示区后先全部关掉,只看本条用例推的。 */
+  async function freshToasts() {
+    mount(() => createComponent(ToastViewport, {}) as HTMLElement)
+    await flush()
+    document.querySelectorAll<HTMLButtonElement>(".a-toast-x").forEach((button) => button.click())
+    await flush()
+    expect(document.querySelectorAll(".a-toast")).toHaveLength(0)
+  }
+  async function typeIn(host: HTMLElement, text: string) {
+    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    type(textarea(host)!, text)
+    for (let i = 0; i < 60 && sendButton(host).disabled; i++) await flush()
+    expect(sendButton(host).disabled).toBe(false)
+  }
+  async function until(check: () => boolean) {
+    for (let i = 0; i < 60 && !check(); i++) await flush()
+    expect(check()).toBe(true)
+  }
+  function send(host: HTMLElement, by: "button" | "enter") {
+    if (by === "button") return sendButton(host).click()
+    textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  }
+  /** 第 `n` 次 startChat 的结局:ambiguous = 回执丢了;definite = 明确未受理;其余照常受理(会话 `session-1`)。 */
+  const outcomes = (base: CodePuppyProjectsApi, plan: Array<"ambiguous" | "definite" | "ok">, landedOnAmbiguous = false) => {
+    let calls = 0
+    return {
+      ...base,
+      startChat: async (...args: Parameters<CodePuppyProjectsApi["startChat"]>) => {
+        const result = await base.startChat(...args)
+        const outcome = plan[calls++] ?? "ok"
+        if (outcome === "ambiguous") {
+          if (landedOnAmbiguous) landedMessages.add(args[3].messageID)
+          return { kind: "ambiguous" as const, cause: "transport" as const }
+        }
+        if (outcome === "definite") return { kind: "definite" as const, error: "selection-failed" as const }
+        return result
+      },
+    } satisfies CodePuppyProjectsApi
+  }
+  const mountEntry = (entry: "home" | "draft", api: CodePuppyProjectsApi, draftId: string) =>
+    entry === "home"
+      ? mountDisposable(() => createComponent(CodePuppyHome, { projects: api, serverKey: () => STORE_SERVER_KEY }))
+      : mountDisposable(() => createComponent(DraftLeaf, { projects: api, draftId }))
+  const handedOff = () => navigateCalls.length + promoteCalls.length
+  const entryName = (entry: "home" | "draft") => (entry === "home" ? "首页" : "新对话页")
+
+  // 变异验证:把首发关联放回组件本地 ⇒ 重挂后再发换了会话 id 与 messageID;去掉记录代管的草稿 ⇒ 首页重挂后原文没了;
+  // 去掉重新进来与再按发送前的只读核实 ⇒ landedReads 少两次。
+  for (const entry of ["home", "draft"] as const) {
+    for (const by of ["button", "enter"] as const) {
+      test(`${entryName(entry)} × ${by === "button" ? "按钮" : "回车"}:回执丢了且读不到 ⇒ 待核实;重挂后原文仍在,先核实再发,仍是原来那一次`, async () => {
+        await freshToasts()
+        const api = outcomes(projectsApi([project("alpha-code", "/ws/a")]), ["ambiguous"])
+        const first = mountEntry(entry, api, `draft-ac05-${by}`)
+        await typeIn(first.host, "暂不确定的首发")
+        send(first.host, by)
+        await until(() => notice(first.host)?.dataset.codepuppyLaunch === "unconfirmed")
+        expect(notice(first.host)!.textContent).toBe(zh["codepuppy.composer.launchUnconfirmed"])
+        expect(toastText()).not.toContain(zh["codepuppy.composer.sendFailed"])
+        expect(landedReads).toEqual([startChatOptions[0]!.messageID])
+        expect(textarea(first.host)!.value).toBe("暂不确定的首发")
+        expect(handedOff()).toBe(0)
+        first.dispose()
+
+        const again = mountEntry(entry, api, `draft-ac05-${by}`)
+        for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+        // 不补输:重挂后的原文就是草稿所有者交回来的那一份。
+        expect(textarea(again.host)!.value).toBe("暂不确定的首发")
+        // 重新进来先只读核实一次,仍读不到 ⇒ 仍待核实,不重发。
+        await until(() => landedReads.length === 2 && notice(again.host)?.dataset.codepuppyLaunch === "unconfirmed")
+        expect(startChatOptions).toHaveLength(1)
+        for (let i = 0; i < 60 && sendButton(again.host).disabled; i++) await flush()
+        send(again.host, by)
+        await until(() => startChatOptions.length === 2)
+        expect(landedReads).toHaveLength(3)
+        const [one, two] = startChatOptions as [NonNullable<(typeof startChatOptions)[number]>, NonNullable<(typeof startChatOptions)[number]>]
+        expect(one.sessionID?.startsWith("ses_")).toBe(true)
+        expect(two.sessionID).toBe(one.sessionID)
+        expect(two.messageID).toBe(one.messageID)
+        expect(two.existingSessionID).toBeUndefined()
+        expect(startChatCalls.map((call) => call.body)).toEqual(["暂不确定的首发", "暂不确定的首发"])
+        await until(() => handedOff() === 1)
+        // 交接那一刻新会话的目录已经记给窗口:会话页一挂上就有目录,不先把工作区置空再重挂。
+        expect(handoffDirectories).toEqual([startChatCalls[1]!.directory])
+        expect(handoffDirectories[0]).toBeTruthy()
+        again.dispose()
+      })
+    }
+  }
+
+  // 变异验证:去掉回执丢失后的只读核实 ⇒ 停在待核实、不进会话;核实读到后仍走 startChat ⇒ startChatCalls 变 2。
+  for (const entry of ["home", "draft"] as const) {
+    test(`${entryName(entry)}:回执丢了但消息已落成 ⇒ 只读核实读到即进入原会话,没有第二次发送`, async () => {
+      const api = outcomes(projectsApi([project("alpha-code", "/ws/a")]), ["ambiguous"], true)
+      const page = mountEntry(entry, api, "draft-ac05-landed")
+      await typeIn(page.host, "已落成的首发")
+      send(page.host, "button")
+      await until(() => handedOff() === 1)
+      expect(startChatCalls).toHaveLength(1)
+      expect(landedReads).toEqual([startChatOptions[0]!.messageID])
+      const sessionID = startChatOptions[0]!.sessionID!
+      if (entry === "home") expect(parseRoute(navigateCalls[0]!)).toMatchObject({ kind: "session", id: sessionID })
+      else expect(promoteCalls[0]!.sessionId).toBe(sessionID)
+      page.dispose()
+    })
+  }
+
+  test("新对话页:待核实后重新进来,只读核实这次读到了 ⇒ 直接进入原会话,不再发送", async () => {
+    const api = outcomes(projectsApi([project("alpha-code", "/ws/a")]), ["ambiguous"])
+    const first = mountEntry("draft", api, "draft-ac05-reentry")
+    await typeIn(first.host, "迟到落成的首发")
+    send(first.host, "enter")
+    await until(() => notice(first.host)?.dataset.codepuppyLaunch === "unconfirmed")
+    first.dispose()
+    landedMessages.add(startChatOptions[0]!.messageID)
+    const again = mountEntry("draft", api, "draft-ac05-reentry")
+    await until(() => promoteCalls.length === 1)
+    expect(promoteCalls[0]!.sessionId).toBe(startChatOptions[0]!.sessionID!)
+    expect(startChatCalls).toHaveLength(1)
+    again.dispose()
+  })
+
+  // 变异验证:卸载时不由草稿所有者代管 ⇒ 重挂后原文与附件都没了;重挂实例不看首发记录 ⇒ 在途时发送按钮可按(会再发一次)。
+  for (const entry of ["home", "draft"] as const) {
+    test(`${entryName(entry)}:首发在途切走再回来,原文${entry === "draft" ? "与附件" : ""}仍在、暂不能再发;明确未受理后可直接重试,仍是原提交`, async () => {
+      await freshToasts()
+      const draftId = "draft-ac05-inflight"
+      setLiveDrafts([draftId])
+      if (entry === "draft") newSessionDraftStash.capture(draftId, { text: "", mentions: [], attachments: [attachment("att-1", "one.png")], pendingReads: [] })
+      const gate = gateStartChat()
+      const api = outcomes(projectsApi([project("alpha-code", "/ws/a")]), ["definite"])
+      const first = mountEntry(entry, api, draftId)
+      await typeIn(first.host, "在途切走的首发")
+      if (entry === "draft") expect(attachmentNames(first.host)).toEqual(["one.png"])
+      send(first.host, "button")
+      await until(() => startChatCalls.length === 1)
+      first.dispose()
+
+      const again = mountEntry(entry, api, draftId)
+      for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+      expect(textarea(again.host)!.value).toBe("在途切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      // 模型链就绪之后仍不能再发(按钮与回车都不行):原来那一次还在路上。
+      for (let i = 0; i < 40; i++) await flush()
+      expect(sendButton(again.host).disabled).toBe(true)
+      send(again.host, "enter")
+      for (let i = 0; i < 10; i++) await flush()
+      expect(startChatCalls).toHaveLength(1)
+      gate.release()
+      await until(() => !sendButton(again.host).disabled)
+      expect(textarea(again.host)!.value).toBe("在途切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      expect(toastText()).toContain(zh["codepuppy.composer.sendFailed"])
+      expect(handedOff()).toBe(0)
+      startChatGate = undefined
+      send(again.host, "button")
+      await until(() => handedOff() === 1)
+      expect(startChatOptions).toHaveLength(2)
+      expect(startChatOptions[1]!.messageID).toBe(startChatOptions[0]!.messageID)
+      again.dispose()
+    })
+  }
+
+  // 变异验证:卸载时只在首发记录已存在才代管草稿 ⇒ 审核还在途时切走,被拒后回来原文与附件都没了。
+  for (const entry of ["home", "draft"] as const) {
+    test(`${entryName(entry)}:首发在本机内容审核时切走、随后审核拦下 ⇒ 回来原文${entry === "draft" ? "与附件" : ""}仍在,没有发出去`, async () => {
+      const draftId = "draft-ac05-moderation"
+      setLiveDrafts([draftId])
+      if (entry === "draft") newSessionDraftStash.capture(draftId, { text: "", mentions: [], attachments: [attachment("att-1", "one.png")], pendingReads: [] })
+      const checking = Promise.withResolvers<boolean>()
+      const checked: string[] = []
+      window.api.moderation.check = (body: string) => (checked.push(body), checking.promise)
+      const api = projectsApi([project("alpha-code", "/ws/a")])
+      const first = mountEntry(entry, api, draftId)
+      await typeIn(first.host, "审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(first.host)).toEqual(["one.png"])
+      send(first.host, "button")
+      await until(() => checked.length === 1)
+      first.dispose()
+
+      const again = mountEntry(entry, api, draftId)
+      for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+      expect(textarea(again.host)!.value).toBe("审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      // 审核还没回来:原来那一次仍在路上,重挂的输入框不能再发一次。
+      for (let i = 0; i < 40; i++) await flush()
+      expect(sendButton(again.host).disabled).toBe(true)
+      checking.resolve(true)
+      await until(() => !sendButton(again.host).disabled)
+      expect(textarea(again.host)!.value).toBe("审核途中切走的首发")
+      if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
+      expect(startChatCalls).toHaveLength(0)
+      expect(handedOff()).toBe(0)
+      again.dispose()
+    })
+  }
+
+  // 变异验证:受理后无条件清空输入框 ⇒ 等待期间新写的那句被清掉,新会话的草稿暂存里也没有它。
+  for (const entry of ["home", "draft"] as const) {
+    for (const remount of [false, true]) {
+      test(`${entryName(entry)}:首发在途时${remount ? "切走回来" : ""}接着写的新内容,旧回执受理后不被清掉,随交接带进新会话`, async () => {
+        const gate = gateStartChat()
+        const api = projectsApi([project("alpha-code", "/ws/a")])
+        let page = mountEntry(entry, api, "draft-ac05-late")
+        await typeIn(page.host, "第一句")
+        send(page.host, "button")
+        await until(() => startChatCalls.length === 1)
+        if (remount) {
+          page.dispose()
+          page = mountEntry(entry, api, "draft-ac05-late")
+          for (let i = 0; i < 20 && !textarea(page.host); i++) await flush()
+          expect(textarea(page.host)!.value).toBe("第一句")
+        }
+        type(textarea(page.host)!, "等待时写的第二句")
+        await flush()
+        gate.release()
+        await until(() => handedOff() === 1)
+        const key = identityKey({ serverKey: STORE_SERVER_KEY, directory: startChatCalls[0]!.directory, sessionID: "session-1" })
+        expect(sessionDraftStash.restore(key)?.text).toBe("等待时写的第二句")
+        page.dispose()
+      })
+    }
+  }
 })
 
 /* ── #925 审计 Major:draft 的生产者不止 codepuppy-sidebar 一个 ────────────────────────────

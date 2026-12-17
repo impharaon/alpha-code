@@ -80,10 +80,10 @@ import { HubEntityDetail } from "./hub-entity-detail"
 import type { HubEntityRefV1 } from "../../shared/hub-entity-detail"
 import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
-import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
+import { connectorAttemptCopy, extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
-import { ACTION_LABEL, extensionStatusWord, rowToneOf } from "./extension-status-word"
-import { Button as UiButton, Icon } from "../design-system"
+import { ACTION_LABEL, extensionSettling, extensionStatusWord, rowToneOf } from "./extension-status-word"
+import { Badge, Button as UiButton, Icon } from "../design-system"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
 import { projectionFor } from "./extension-status-client"
@@ -1680,7 +1680,7 @@ export function ExtensionHub(props: {
           <div class="codepuppy-ext-kit-desc">{a.description ?? t("codepuppy.ext.agentNoDesc")}</div>
         </div>
         <Act>
-          <MoreMenu id={`agent:${a.name}`} items={[{ key: "settings", label: "查看详情", onSelect: () => openAgentDetail(a) }]} />
+          <MoreMenu id={`agent:${a.name}`} label={`本机全局 ${a.name} ${t("codepuppy.ext.more")}`} items={[{ key: "settings", label: "查看详情", onSelect: () => openAgentDetail(a) }]} />
         </Act>
       </div>
     )
@@ -2236,7 +2236,7 @@ export function ExtensionHub(props: {
       return kind ? { label: ACTION_LABEL[kind], kind } : undefined
     }
     const shownAction = () => heldAction() ?? rowAction()
-    const managedSettling = () => { const item = managed(); return !!item && (item.operation.kind !== "idle" || item.display.state === "connecting") }
+    const managedSettling = () => extensionSettling(managed())
     createEffect(() => { if (heldAction() && !inFlight() && !managedSettling()) setHeldAction(undefined) })
     const runManagedAction = async (kind: "authorize" | "configure" | "reconnect" | "retry" | "view") => {
       const item = managed()
@@ -2252,6 +2252,13 @@ export function ExtensionHub(props: {
         } else {
           const result = await extensionsIpc()?.reconnect({ packageId: item.packageId, scopeKey: item.scopeKey }).catch(() => undefined)
           if (!result?.ok) flash(t("codepuppy.ext.reconnectFailed"), "error")
+          // C2 / AC-12:这一次重连的结果(同一次收敛);失败优先说,没有可归属的结果就是未确认。
+          else {
+            const attempts = result.attempts ?? []
+            const attempt = attempts.find((item) => item.outcome === "failed") ?? (attempts.length && attempts.every((item) => item.outcome === "connected") ? attempts[0] : undefined) ?? { componentId: "", outcome: "unconfirmed" as const }
+            const copy = connectorAttemptCopy(attempt)
+            flash(copy.detail ? `${copy.text}（${copy.detail}）` : copy.text, attempt.outcome === "failed" ? "error" : attempt.outcome === "connected" ? "success" : "info")
+          }
         }
       } finally {
         // 连接还在进行时按钮留在原处转圈,投影落定后才放下(见上面的 effect)。
@@ -3119,6 +3126,16 @@ export function ExtensionHub(props: {
                 {/* ░░ 扩展包(#2000,样张 #shell-hub 第四类)░░ 整包只在这里:已安装(全局 / 当前项目)在上,推荐扩展包在下。 */}
                 <Show when={section() === "packages"}>
                   <PackageFeedback />
+                  {/* AC-12:扩展包清单还没读完 —— 说正在读取,不显示「0 个」也不说「还没有安装」。 */}
+                  <Show when={installedPackages.loading && installedPackages() === undefined}>
+                    <Group id="installed" label={t("codepuppy.ext.tabInstalled")} aside={<Badge tone="info"><Icon name="loader" size={12} />{t("codepuppy.ext.packagesReading")}</Badge>}>
+                      <div class="codepuppy-ext-grid" data-packages-loading="" aria-busy="true" aria-label={t("codepuppy.ext.packagesReadingLabel")}>
+                        <div class="codepuppy-ext-skel-row" />
+                        <div class="codepuppy-ext-skel-row" />
+                        <div class="codepuppy-ext-skel-row" />
+                      </div>
+                    </Group>
+                  </Show>
                   <Show when={globalPackages().length > 0}>
                     <InstalledGroup count={globalPackages().length}>
                       <div class="codepuppy-ext-grid" data-group="installed">
@@ -3134,7 +3151,7 @@ export function ExtensionHub(props: {
                     </InstalledGroup>
                   </Show>
                   <RecommendedGroup />
-                  <Show when={ext.store.ready && globalPackages().length + projectPackages().length + recommendedPackages().length === 0}>
+                  <Show when={ext.store.ready && installedPackages()?.ok === true && globalPackages().length + projectPackages().length + recommendedPackages().length === 0}>
                     <p class="codepuppy-ext-man-empty">{t("codepuppy.ext.empty")}</p>
                   </Show>
                 </Show>

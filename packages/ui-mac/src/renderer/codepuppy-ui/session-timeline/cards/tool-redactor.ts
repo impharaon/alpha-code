@@ -88,6 +88,28 @@ export function redactText(raw: string, maxChars: number, maxLines?: number): Re
   }
 }
 
+// 自由文本里的本机绝对路径:本机根目录(或 `~/`、Windows 盘符、`file://`)开头的一整段。只认前面是行首、空白或引号/括号/
+// 等号/逗号的位置,URL 里紧挨主机名的路径不动。工具输出不走这一条(那里路径本身就是内容)。
+const LOCAL_ROOTS = "Users|home|private|var|tmp|Volumes|opt|Library|Applications|System|root|mnt|srv|etc|usr"
+const LOCAL_PATH_IN_TEXT = new RegExp(
+  String.raw`(?<=^|[\s"'\x60(\[<=,])(?:file:\/\/|(?:[A-Za-z]:)?[\\/](?:${LOCAL_ROOTS})(?=[\\/\s"'\x60)\]>,;]|$)|~(?=[\\/])|[A-Za-z]:[\\/])[^\s"'\x60)\]<>,;]*`,
+  "gi",
+)
+
+/**
+ * 错误原文这类自由文本的整段脱敏:先过 redactText(凭据形状,截断在扫描之前),再把本机绝对路径换成 REDACTED_SPAN。
+ * 失败 = { ok: false },调用方整段不显示。
+ */
+export function redactMessage(raw: string, maxChars: number): RedactResult {
+  const result = redactText(raw, maxChars)
+  if (!result.ok) return result
+  try {
+    return { ...result, value: result.value.replace(LOCAL_PATH_IN_TEXT, REDACTED_SPAN) }
+  } catch {
+    return { ok: false }
+  }
+}
+
 /**
  * 结构化 URL 清洗:只认 http(s);删除 userinfo / query / fragment,保留
  * scheme + host(:port)+ 脱敏 pathname。解析失败 / 超长 = { ok: false }。

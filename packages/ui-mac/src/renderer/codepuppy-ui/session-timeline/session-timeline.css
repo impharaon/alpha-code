@@ -217,46 +217,55 @@
   stroke-linejoin: round;
 }
 
-/* REQ-160 AC3:空回合行 —— 复用中断行骨架(.a-tl-interrupted),只多两层文字与盾形图标。
-   顶对齐:次级说明换行时图标与按钮仍跟首行基线走。 */
-.a-tl-empty {
-  align-items: flex-start;
+/* REQ-160 AC3:空回合行;执行反馈 AC-07 起用独立类名 —— 此前与页面空态共用 .a-tl-empty,后者的
+   绝对定位与 pointer-events:none 把它钉在不滚动的根容器上、按钮点不中。现在参与正常文档流,
+   随所属回合移动(样张 #conversation「两条连续空回合」)。 */
+.a-tl-empty-turn {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+  padding: 8px 12px;
+  border: 1px solid var(--a-border-faint);
+  border-radius: var(--a-radius-md);
+  background: var(--a-error-subtle);
+  font-size: var(--a-text-xs);
 }
 
-.a-tl-empty-shield {
+.a-tl-empty-icon {
   flex: none;
-  width: 12px;
-  height: 12px;
-  margin-top: 1px;
-  fill: none;
-  stroke: var(--a-warning);
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  color: var(--a-error);
 }
 
 .a-tl-empty-text {
   display: flex;
+  flex: 1 1 200px;
   min-width: 0;
   flex-direction: column;
   gap: 2px;
 }
 
 .a-tl-empty-fact {
-  color: var(--a-text-secondary);
+  color: var(--a-error-on-subtle);
+  font-size: var(--a-text-base);
+  font-weight: var(--a-weight-medium);
 }
 
 /* 原因是**可能性**不是判决,所以比事实句轻一档 —— 视觉上也不许它读起来像结论。 */
 .a-tl-empty-why {
-  color: var(--a-text-tertiary);
-  font-size: var(--a-text-2xs);
+  color: var(--a-text-secondary);
+  font-size: var(--a-text-xs);
   line-height: 1.5;
 }
 
-.a-tl-empty .a-tl-int-dot,
-.a-tl-empty .a-tl-int-continue,
-.a-tl-empty .a-tl-int-failed {
-  margin-top: 1px;
+/* 「修改后再试」:设计系统的次级小按钮(样张 ui-btn--secondary ui-btn--xs),在行内靠右;外观全由 .ui-btn 给出。 */
+.a-tl-empty-turn .a-tl-int-continue {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.a-tl-empty-turn .a-tl-int-failed {
+  flex-basis: 100%;
 }
 
 .a-tl-int-dot {
@@ -266,7 +275,7 @@
   background: var(--a-text-disabled);
 }
 
-.a-tl-int-continue {
+.a-tl-int-continue:not(.ui-btn) {
   padding: 0;
   border: 0;
   background: transparent;
@@ -278,11 +287,11 @@
 }
 
 /* 明暗两档的 accent-hover 深浅方向相反,悬停只加下划线 —— 两个主题同一读法。 */
-.a-tl-int-continue:hover {
+.a-tl-int-continue:not(.ui-btn):hover {
   text-decoration: underline;
 }
 
-.a-tl-int-continue:focus-visible {
+.a-tl-int-continue:not(.ui-btn):focus-visible {
   outline: none;
   border-radius: var(--a-radius-xs);
   box-shadow: var(--a-ring-focus);
@@ -780,6 +789,54 @@ button.a-tl-cmd-chip:focus-visible {
   border-radius: var(--a-radius-xs);
   background: var(--a-bg-muted);
   font-size: var(--a-text-sm);
+}
+
+/* 执行反馈 AC-07:超宽代码与表格各自承载横滚,正文整体不横移(样张 #conversation「长代码与宽表局部横滚」)。
+   此前 pre / table 没有自己的横向处理,外层 .a-tl-scroll 的 overflow-y:auto 让整条时间线横滚。 */
+.a-tl-ai .a-tl-md-engine pre {
+  max-width: 100%;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--a-border-faint);
+  border-radius: var(--a-radius-md);
+  background: var(--a-bg-subtle);
+  font-family: var(--a-font-mono);
+  font-size: var(--a-text-xs);
+  line-height: 1.6;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.a-tl-ai .a-tl-md-engine table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin: 0 0 10px;
+  overflow-x: auto;
+  border: 1px solid var(--a-border-faint);
+  border-radius: var(--a-radius-md);
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--a-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.a-tl-ai .a-tl-md-engine th,
+.a-tl-ai .a-tl-md-engine td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--a-border-faint);
+  text-align: left;
+  vertical-align: top;
+}
+
+.a-tl-ai .a-tl-md-engine tr:last-child > td {
+  border-bottom: 0;
+}
+
+.a-tl-ai .a-tl-md-engine th {
+  background: var(--a-bg-subtle);
+  font-weight: var(--a-weight-medium);
 }
 
 /* Major-1:离屏 Markdown 行的引擎占位(行高由 min-height 保留的实测值撑起)。 */

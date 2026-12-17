@@ -3,6 +3,7 @@
 
 import { createSignal } from "solid-js"
 import type { PreviewRequest } from "../features/preview"
+import type { SessionMessageWithParts } from "../codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 const [open, setOpen] = createSignal(false)
 
@@ -38,8 +39,11 @@ export function automationMatchesFilter(task: { execution?: "local" | "cloud" },
   return value === "cloud" ? task.execution === "cloud" : task.execution !== "cloud"
 }
 
-/** 自动化主区此刻显示什么:新建表单,或某条任务的详情。左栏写(点任务 / 点「+」),主区读。 */
-export type AutomationView = { kind: "new" } | { kind: "task"; id: string }
+/**
+ * 自动化主区此刻显示什么:新建表单、某条任务的详情,或当前筛选下一条都没有(`empty`)。
+ * 左栏写(点任务 / 点「+」 / 切筛选),主区读。
+ */
+export type AutomationView = { kind: "new" } | { kind: "task"; id: string } | { kind: "empty" }
 
 const [view, setView] = createSignal<AutomationView | undefined>()
 
@@ -53,7 +57,10 @@ export function showAutomation(value: AutomationView | undefined): void {
 }
 
 /**
- * 主区实际显示的视图:选定的那条任务已经不在(删了)或还没选过 ⇒ 当前筛选下的第一条任务;一条任务都没有 ⇒ 新建表单。
+ * 主区实际显示的视图(AC-09 / BR-09:主区、操作对象与左栏可见选择一致,与左栏用同一个 `automationMatchesFilter`):
+ * - 点了「+」⇒ 新建表单;
+ * - 选定的那条任务在当前筛选下可见 ⇒ 它;不在(删了、或被筛掉)⇒ 当前筛选下的第一条;
+ * - 当前筛选下一条都没有 ⇒ `empty`(不回退到筛选外的任务);一条任务都没有且看的是全部 ⇒ 新建表单(原有入口)。
  * 清单还在读时返回 undefined(不先闪一下新建表单)。左栏据此高亮当前任务。
  */
 export function resolveAutomationView(
@@ -62,10 +69,12 @@ export function resolveAutomationView(
 ): AutomationView | undefined {
   const chosen = view()
   if (chosen?.kind === "new") return chosen
-  if (chosen?.kind === "task" && tasks.some((task) => task.id === chosen.id)) return chosen
+  const visible = tasks.filter((task) => automationMatchesFilter(task, filter()))
+  if (chosen?.kind === "task" && visible.some((task) => task.id === chosen.id)) return chosen
   if (loading) return undefined
-  const first = tasks.find((task) => automationMatchesFilter(task, filter())) ?? tasks[0]
-  return first ? { kind: "task", id: first.id } : { kind: "new" }
+  const first = visible[0]
+  if (first) return { kind: "task", id: first.id }
+  return tasks.length === 0 && filter() === "all" ? { kind: "new" } : { kind: "empty" }
 }
 
 /**
@@ -106,4 +115,29 @@ export function registerRunArtifactOpener(opener: RunArtifactOpener): () => void
 
 export function runArtifactOpener(): RunArtifactOpener | undefined {
   return artifactOpener()
+}
+
+/**
+ * 读一段本机自动化会话的全量消息(结果抽屉读这次运行的同次回复与文件,DESIGN-desktop-execution-feedback §4.2):后台自动化连接的
+ * 只读客户端由外壳给(鉴权由外壳的连接带上,面板不持有),只读、不唤醒、不加入服务器清单。登记点同 RunArtifactOpener。
+ */
+export type AutomationSessionReader = {
+  /** 一段会话的全量消息(升序)。 */
+  messages(connection: { serverKey: string; url: string }, sessionID: string): Promise<readonly SessionMessageWithParts[]>
+  /** 这段会话自己所在的目录(旧记录没有关联时,运行的落点以它为准,不用任务现在的项目)。 */
+  directory(connection: { serverKey: string; url: string }, sessionID: string): Promise<string>
+}
+
+const [sessionReader, setSessionReader] = createSignal<AutomationSessionReader | undefined>()
+
+/** 登记读取方式;返回撤销函数(只撤销自己登记的那一个)。 */
+export function registerAutomationSessionReader(reader: AutomationSessionReader): () => void {
+  setSessionReader(() => reader)
+  return () => {
+    if (sessionReader() === reader) setSessionReader(undefined)
+  }
+}
+
+export function automationSessionReader(): AutomationSessionReader | undefined {
+  return sessionReader()
 }

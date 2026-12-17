@@ -2,7 +2,7 @@
 // 授权与填写密钥都打开定制中心里那一个对话框(管理页的 prompt_oauth / prompt_api_key),不另起一套。
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { extIpc, extensionsIpc } from "./ext-ipc"
-import { installedRowKey, openExtHubAt, openPackageManagement, type HubSection } from "./ext-hub-state"
+import { installedRowKey, openExtHubAt, openPackageManagement, type HubSection, type PackageScopeRef } from "./ext-hub-state"
 import type { ExtensionProblemAction } from "./extension-status-word"
 
 /** 原生单条连接器(没有包管理页)的服务名。 */
@@ -18,7 +18,7 @@ const viewConnector = (name: string) => openExtHubAt("connectors", installedRowK
 export async function runExtensionProblemAction(
   item: ExtensionStatusProjectionV1,
   kind: ExtensionProblemAction,
-  options: { section?: HubSection; authenticate?: (connector: string) => Promise<unknown> } = {},
+  options: { section?: HubSection; scope?: PackageScopeRef; authenticate?: (connector: string) => Promise<unknown> } = {},
 ): Promise<void> {
   const connector = nativeConnectorOf(item)
   if (connector && kind === "authorize" && options.authenticate) {
@@ -28,9 +28,11 @@ export async function runExtensionProblemAction(
   if (connector && (kind === "authorize" || kind === "configure" || kind === "view")) return viewConnector(connector)
   if (item.surface === "native" && kind === "view") return openExtHubAt("connectors")
   const section = options.section ?? "connectors"
-  if (kind === "authorize") return openPackageManagement(item.packageId, section, undefined, "prompt_oauth")
-  if (kind === "configure") return openPackageManagement(item.packageId, section, undefined, "prompt_api_key")
-  if (kind === "view") return openPackageManagement(item.packageId, section)
+  // `scope`:同一个包装在全局与项目里时,打开的是这一份(缺席 = 按 id 找第一份)。
+  const scope = options.scope
+  if (kind === "authorize") return openPackageManagement(item.packageId, section, scope, "prompt_oauth")
+  if (kind === "configure") return openPackageManagement(item.packageId, section, scope, "prompt_api_key")
+  if (kind === "view") return openPackageManagement(item.packageId, section, scope)
   const key = { packageId: item.packageId, scopeKey: item.scopeKey }
   const recovered = await (kind === "retry" && item.components.some((component) => component.loaded === "tripped")
     ? extIpc.hostCode.recover({ ...key, action: "retry" }).then((result) => result.ok)
@@ -39,5 +41,5 @@ export async function runExtensionProblemAction(
   if (recovered) return
   if (connector) viewConnector(connector)
   else if (item.surface === "native") openExtHubAt("connectors")
-  else openPackageManagement(item.packageId, section)
+  else openPackageManagement(item.packageId, section, scope)
 }

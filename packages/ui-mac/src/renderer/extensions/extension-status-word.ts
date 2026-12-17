@@ -16,6 +16,7 @@ export type ExtensionStatusWord = {
     | "reconnecting"
     | "removing"
     | "connecting"
+    | "checking_connection"
     | "disabled"
     | "needs_config"
     | "needs_auth"
@@ -71,6 +72,8 @@ export function extensionStatusWord(item: ExtensionStatusProjectionV1): Extensio
     case "updating":
       return word("applying", "running", "正在生效", { busy: true })
   }
+  // AC-12:main 这一轮读不到引擎、这个包也还没有一次有效观测(冷启动)—— 尚未核实,说「检查中」,与详情页同一规则(connectorChecking)。
+  if (item.observation === "unavailable" && item.readiness.loaded === "unknown") return word("checking_connection", "running", "检查中")
   switch (item.display.state) {
     case "disabled":
       return word("disabled", "idle", "已关闭")
@@ -97,6 +100,14 @@ export function extensionStatusWord(item: ExtensionStatusProjectionV1): Extensio
     default:
       return undefined
   }
+}
+
+/**
+ * 投影还在动:本包自己的操作在跑,或引擎这一轮确实观测到它在连。main 读不到引擎时给的「正在连接」(observation 为 unavailable)
+ * 不是观测 —— 不据它一直转圈、一直轮询,也不压住上一次动作的结果。
+ */
+export function extensionSettling(item: ExtensionStatusProjectionV1 | undefined): boolean {
+  return !!item && (item.operation.kind !== "idle" || (item.display.state === "connecting" && item.observation === "current"))
 }
 
 /** 定制中心行上的那个小字的色调(沿用行内状态小字的四档)。 */

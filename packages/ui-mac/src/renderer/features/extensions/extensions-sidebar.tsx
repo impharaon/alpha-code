@@ -59,6 +59,8 @@ function EntryTail(props: { projection: ExtensionStatusProjectionV1 | undefined 
 export function ExtensionsSidebar(props: { projectDir?: string; server?: () => ServerInfo | undefined; onSearch: () => void; searchShortcut?: string }) {
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [failed, setFailed] = createSignal(false)
+  /** AC-12:第一次读到已安装清单之前不显示「0」,也不显示「还没有安装扩展包」;读取中、空、读不到三态分开。 */
+  const [loaded, setLoaded] = createSignal(false)
   const status = useExtensionStatus(() => props.projectDir)
   // 连接器的状态变化(连上、要登录、启动失败)由引擎事件流报告,main 不另发变更:和右边的列表(use-extensions)读同一条流、
   // 在同样的事件上重读,左栏与列表才是同一个词。
@@ -79,6 +81,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
       const entries = installedEntries(packages, ledger, props.projectDir)
       setInstalled(entries ?? [])
       setFailed(entries === undefined)
+      setLoaded(true)
     } catch {
       if (mine === generation) setFailed(true)
     }
@@ -107,7 +110,7 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
             />
           )}
         </For>
-        <SidebarSection title="已安装扩展包" actions={<Show when={!failed()}><span class="num" data-installed-count="">{installed().length}</span></Show>}>
+        <SidebarSection title="已安装扩展包" actions={<Show when={!failed()}><span class="num" data-installed-count="" aria-busy={loaded() ? undefined : "true"}>{loaded() ? installed().length : "…"}</span></Show>}>
           <Show
             when={!failed()}
             fallback={
@@ -118,28 +121,37 @@ export function ExtensionsSidebar(props: { projectDir?: string; server?: () => S
               />
             }
           >
-            <Show when={installed().length > 0} fallback={<EmptyState icon="package" title="还没有安装扩展包" />}>
-              <For each={installed()}>
-                {(entry) => {
-                  const projection = () => projectionOfEntry(entry, status.projections())
-                  const label = () => projection()?.displayName ?? entry.name
-                  const brand = () => brandOf(label(), entry.kind === "package" ? entry.packageId : entry.name)
-                  return (
-                    <SidebarItem
-                      label={label()}
-                      brand={brand()}
-                      icon={brand() ? undefined : KIND_ICON[entry.kind === "package" ? "packages" : entry.sections[0]]}
-                      meta={
-                        <>
-                          <Show when={entry.scope === "project"}>本项目</Show>
-                          <EntryTail projection={projection()} />
-                        </>
-                      }
-                      onSelect={() => open(entry)}
-                    />
-                  )
-                }}
-              </For>
+            <Show
+              when={loaded()}
+              fallback={
+                <span data-installed-loading="" role="status" aria-busy="true" style={{ display: "flex", padding: "var(--a-space-1) var(--a-space-2)" }}>
+                  <StatusIndicator status="running" label="读取中…" />
+                </span>
+              }
+            >
+              <Show when={installed().length > 0} fallback={<EmptyState icon="package" title="还没有安装扩展包" />}>
+                <For each={installed()}>
+                  {(entry) => {
+                    const projection = () => projectionOfEntry(entry, status.projections())
+                    const label = () => projection()?.displayName ?? entry.name
+                    const brand = () => brandOf(label(), entry.kind === "package" ? entry.packageId : entry.name)
+                    return (
+                      <SidebarItem
+                        label={label()}
+                        brand={brand()}
+                        icon={brand() ? undefined : KIND_ICON[entry.kind === "package" ? "packages" : entry.sections[0]]}
+                        meta={
+                          <>
+                            <Show when={entry.scope === "project"}>本项目</Show>
+                            <EntryTail projection={projection()} />
+                          </>
+                        }
+                        onSelect={() => open(entry)}
+                      />
+                    )
+                  }}
+                </For>
+              </Show>
             </Show>
           </Show>
         </SidebarSection>

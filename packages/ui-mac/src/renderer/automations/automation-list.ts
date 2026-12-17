@@ -2,13 +2,15 @@
 // 云端任务换成平台上的真实启停与下次运行(U06)—— 本机调度器不排云端任务,main 清单里它们的
 // 「下次运行」恒为空、开关只是本机记下的意图。
 import { createSignal } from "solid-js"
-import type { AutomationTask } from "../../shared/automation-types"
+import type { AutomationTask, LocalAutomationRunProgress } from "../../shared/automation-types"
 
 export type ListedTask = AutomationTask & {
   nextFireAt: number | null
   running: boolean
   /** 正在运行的这一次从何时开始(毫秒);没在跑时缺席。 */
   runningSince?: number | null
+  /** 正在本机运行的那一次:runId(停止只停它)与过程状态;没在跑时缺席。 */
+  activeRun?: { runId: string; progress: LocalAutomationRunProgress } | null
   /** 平台停用这条云端任务的原因(如连续失败);没停用或不是云端任务时缺席。 */
   cloudDisabledReason?: string | null
   /** 平台上这条云端定时任务此刻开着没有(回读到才有)。 */

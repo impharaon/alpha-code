@@ -67,6 +67,8 @@ import type {
   AutomationTask,
   AutomationSchedule,
   AutomationEdit,
+  AutomationRecheckResult,
+  LocalAutomationRunProgress,
 } from "../shared/automation-types"
 import type {
   CodePuppyModelCatalog,
@@ -172,6 +174,17 @@ export const RENDERER_STARTUP_MARK_NAMES = [
   "renderer.generation.interruption",
   // #2000:点开一段对话 → 画出它的第一帧(session-switch-timing.ts)。
   "renderer.session_switch.painted",
+  // DESIGN-desktop-execution-feedback §4.6(SEND 与性能区间):按下发送(气泡同一拍上屏)→ 受理结局 → 首发交接 →
+  // 引擎受理入队 → 送达 → 模型步骤 → 回合第一段输出(文字 / 推理 / 工具先行)→ 回合结算。只带原操作的 id(提交的
+  // messageID 贯穿各点)、引擎事件时间 eventAt(渲染时点另由 rendererNow 带)、枚举结局与目录有无,不带正文与路径。
+  "renderer.send.submitted",
+  "renderer.send.settled",
+  "renderer.send.handoff",
+  "renderer.turn.accepted",
+  "renderer.turn.delivered",
+  "renderer.turn.step",
+  "renderer.turn.first_output",
+  "renderer.turn.settled",
 ] as const
 export type RendererStartupMarkName = (typeof RENDERER_STARTUP_MARK_NAMES)[number]
 export type StartupTimelineValue = string | number | boolean | null
@@ -1459,7 +1472,7 @@ export type ElectronAPI = {
   automations: {
     connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
-      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null })[]
+      tasks: (AutomationTask & { nextFireAt: number | null; running: boolean; runningSince?: number | null; activeRun?: { runId: string; progress: LocalAutomationRunProgress } | null })[]
       state: AutomationGlobalState
       loginItem: boolean
     }>
@@ -1481,8 +1494,10 @@ export type ElectronAPI = {
     /** A2:立即运行(不改 next-fire;占并发位;计日 cap)。 */
     /** [#1592] 被拒时带本地结构码 `code`(界面按它出文案);`reason` 只是日志串。 */
     runNow: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationRunNowErrorCode; reason: string }>
-    /** 「停止本次」:停这条任务此刻在本机的那一次运行;没在跑时带 `code`。 */
-    stop: (id: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
+    /** 「停止本次」:停这条任务此刻在本机、runId 对得上的那一次运行;没在跑(或已是另一次)时带 `code`。 */
+    stop: (id: string, runId: string) => Promise<{ ok: true } | { ok: false; code: AutomationStopErrorCode; reason: string }>
+    /** 「重新查看」:按原 runId 只读补核这次运行,返回补核后的记录(不发新的提交)。 */
+    recheck: (id: string, runId: string) => Promise<AutomationRecheckResult>
     /** A2:LLM 辅助解析(规则失败时用户显式触发;临时会话一次抽取即删)。 */
     nlLlm: (
       text: string,

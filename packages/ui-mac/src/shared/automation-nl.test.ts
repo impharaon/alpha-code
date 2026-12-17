@@ -113,3 +113,30 @@ describe("#2000 「每个工作日」「每个周末」整段是周期", () => {
     expect(parseAutomationText("每周末 10 点 备份笔记").prompt).toBe("备份笔记")
   })
 })
+
+// SPEC-desktop-execution-feedback AC-09 / BR-09(0.3.9 真机报告 B2):合法时刻原样保留;明确写了越界时刻就指出那一段
+// (原输入 UTF-16 偏移,end 不含),不折成 09:00 当真;省略时刻照旧用默认。
+describe("AC-09 时刻:合法保留、越界指出片段、省略用默认", () => {
+  test("「每个工作日 02:17」「每天下午 3 点 15 分」保留所输入的时刻", () => {
+    expect(parseAutomationText("每个工作日 02:17，检查待处理事项")).toMatchObject({ schedule: { kind: "cron", expr: "17 2 * * 1-5" }, time: { kind: "valid" }, prompt: "检查待处理事项" })
+    expect(parseAutomationText("每天下午 3 点 15 分，整理当天记录")).toMatchObject({ schedule: { kind: "cron", expr: "15 15 * * *" }, time: { kind: "valid" }, prompt: "整理当天记录" })
+  })
+  test("「每天 25:61」⇒ invalid-time 指出原输入里的那一段,片段不进任务指令", () => {
+    const input = "  每天 25:61，汇总当天待处理事项"
+    const result = parseAutomationText(input)
+    expect(result.time).toEqual({ kind: "invalid-time", start: 5, end: 10 })
+    if (result.time.kind !== "invalid-time") throw new Error("unreachable")
+    expect(input.slice(result.time.start, result.time.end)).toBe("25:61")
+    expect(result.prompt).toBe("汇总当天待处理事项")
+    expect(result.matched).toBe("每天")
+  })
+  test("中文钟点越界(24 点、9 点 70 分)同样指出,周期照认", () => {
+    const pm = parseAutomationText("每个工作日 24 点 同步")
+    expect(pm.time.kind).toBe("invalid-time")
+    expect(pm.schedule).toMatchObject({ kind: "cron" })
+    expect(parseAutomationText("每天 9 点 70 分 备份").time.kind).toBe("invalid-time")
+  })
+  test("省略时刻 ⇒ none,仍用原有默认 09:00", () => {
+    expect(parseAutomationText("每天 检查 CI 状态")).toMatchObject({ schedule: { kind: "cron", expr: "0 9 * * *" }, time: { kind: "none" } })
+  })
+})

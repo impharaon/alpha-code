@@ -177,6 +177,18 @@ export function writeRunFiles(
   }
 }
 
+/** 读 run 目录里的一个文本文件(同一 .codepuppy 守卫);读不到返回 undefined,不抛。 */
+export function readRunFile(projectDir: string, runId: string, name: string): string | undefined {
+  if (!isSafeRunId(runId)) return undefined
+  const dir = safeResolveInCodePuppy(projectDir, "runs", runId)
+  if (!dir) return undefined
+  try {
+    return fs.readFileSync(path.join(dir, sanitizeArtifactName(name, "file.txt")), "utf8")
+  } catch {
+    return undefined
+  }
+}
+
 export type SaveRunDeps = {
   status: (jobId: string) => Promise<CloudResult<CloudJobStatus>>
   artifacts: (jobId: string) => Promise<CloudResult<CloudArtifactList>>

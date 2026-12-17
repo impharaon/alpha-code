@@ -5,9 +5,11 @@
 // 「退回编辑」= 取消成功后把原文接到输入框此刻的草稿后面。行只随引擎事件移出,不乐观删行。
 // 只投影用户自己发的排队消息;引擎内部的合成/压缩/搬迁项不在这里出现。
 import type { EngineApi, EngineEvent } from "../../../shared/engine-types"
+import { messageAttachmentOf, promptFileUrl, type MessageAttachment } from "../../services/engine-shapes"
 
 export type InboxDelivery = "steer" | "queue"
-export type QueuedItem = { id: string; text: string; delivery: InboxDelivery; created: number }
+/** `attachments`:这条带着的附件(引擎收件箱 payload.files 读回);只有附件、没有文字的发送也是一条排队消息。 */
+export type QueuedItem = { id: string; text: string; attachments: readonly MessageAttachment[]; delivery: InboxDelivery; created: number }
 
 /** 收件箱事件的最小形状(引擎原生事件的子集)。 */
 export type InboxEvent =
@@ -62,10 +64,28 @@ export function inboxApiOf(api: EngineApi): InboxApi {
   }
 }
 
-function textOf(type: string, payload: unknown): string | undefined {
+type PayloadFile = { mime: string; data: string; source: { type: string; uri?: string }; name?: string; mention?: unknown }
+const payloadFile = (value: unknown): value is PayloadFile => {
+  const file = value as Partial<PayloadFile> | null
+  return !!file && typeof file === "object" && typeof file.mime === "string" && typeof file.data === "string" && !!file.source && typeof file.source.type === "string"
+}
+
+/** 用户自己发的那一条:正文与附件;别的条目给 undefined。 */
+function contentOf(type: string, payload: unknown): Pick<QueuedItem, "text" | "attachments"> | undefined {
   if (type !== "user" || typeof payload !== "object" || payload === null) return undefined
-  const text = (payload as { text?: unknown }).text
-  return typeof text === "string" ? text : undefined
+  const { text, files } = payload as { text?: unknown; files?: unknown }
+  if (typeof text !== "string") return undefined
+  // 带 `mention` 的是正文里 @ 引用的文件,不是附件。
+  const attachments = (Array.isArray(files) ? files : []).filter((file) => payloadFile(file) && !file.mention).map((file) => messageAttachmentOf({ ...(file.name ? { filename: file.name } : {}), mime: file.mime, url: promptFileUrl(file) }))
+  return { text, attachments }
+}
+
+const attachmentName = (attachment: MessageAttachment) =>
+  attachment.kind === "document" ? attachment.meta.name : attachment.kind === "media" ? attachment.media.name : (attachment.name ?? "附件")
+
+/** 排队栏上这一行写什么:正文;只有附件时写附件的文件名。 */
+export function queuedLabel(item: Pick<QueuedItem, "text" | "attachments">): string {
+  return item.text || item.attachments.map(attachmentName).join("、")
 }
 
 /** 一条事件作用到排队列表上;不属于本会话的事件原样返回。 */
@@ -73,9 +93,9 @@ export function applyInboxEvent(items: readonly QueuedItem[], sessionID: string,
   if (event.data.sessionID !== sessionID) return items
   switch (event.type) {
     case "session.inbox.enqueued": {
-      const text = textOf(event.data.item.type, event.data.item.payload)
-      if (text === undefined || items.some((item) => item.id === event.data.inboxID)) return items
-      return [...items, { id: event.data.inboxID, text, delivery: event.data.item.delivery, created: event.created ?? Date.now() }]
+      const content = contentOf(event.data.item.type, event.data.item.payload)
+      if (content === undefined || items.some((item) => item.id === event.data.inboxID)) return items
+      return [...items, { id: event.data.inboxID, ...content, delivery: event.data.item.delivery, created: event.created ?? Date.now() }]
     }
     case "session.inbox.delivered":
     case "session.inbox.cancelled":
@@ -85,7 +105,13 @@ export function applyInboxEvent(items: readonly QueuedItem[], sessionID: string,
   }
 }
 
-export function createInboxQueue(input: { api: InboxApi; sessionID: string; onChange: (items: readonly QueuedItem[]) => void }) {
+export function createInboxQueue(input: {
+  api: InboxApi
+  sessionID: string
+  onChange: (items: readonly QueuedItem[]) => void
+  /** 引擎确认撤回了这一条(取消回 204):它在别处的临时显示(时间线的乐观气泡)随之撤下。 */
+  onWithdrawn?: (id: string) => void
+}) {
   let items: readonly QueuedItem[] = []
   /** list 在途时到达的事件先记下,list 落下后按到达顺序重放,避免旧快照盖掉新事件。 */
   let buffered: InboxEvent[] | undefined
@@ -104,8 +130,8 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
     try {
       const listed = await input.api.list(input.sessionID)
       let next: readonly QueuedItem[] = listed.flatMap((item) => {
-        const text = textOf(item.type, item.payload)
-        return text === undefined ? [] : [{ id: item.id, text, delivery: item.delivery, created: item.time.created }]
+        const content = contentOf(item.type, item.payload)
+        return content === undefined ? [] : [{ id: item.id, ...content, delivery: item.delivery, created: item.time.created }]
       })
       for (const event of buffered) next = applyInboxEvent(next, input.sessionID, event)
       set(next)
@@ -173,9 +199,18 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
           return failed(error)
         })
       }),
-    remove: (id: string) => track(id, () => input.api.cancel(input.sessionID, id).catch(failed)),
     /**
-     * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面;取消失败时不交回,免得同一句发两次。
+     * 移除:引擎确认撤回(回 204)即移行 —— 这一条已不在排队(撤回了,或早已送达),不等下一次读收件箱或撤回事件
+     * (DESIGN-desktop-execution-feedback §4.3,3D-2「移除后立刻更新」)。失败不乐观删行,刷新后交回原错误。
+     */
+    remove: (id: string) =>
+      track(id, async () => {
+        await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
+        set(items.filter((entry) => entry.id !== id))
+      }),
+    /**
+     * 退回编辑:取消成功之后才读草稿(等待期间新打的字不丢),原文接在草稿后面,附件随它一起交回;取消失败时不交回,免得同一句发两次。
      * 引擎对已经送达的那一条取消也回 204:取消之后再确认它没送达(收到过 delivered 事件,或会话里已有这条消息,就不交回)。
      * 确认这一步本身失败时照样交回 —— 原文只在这里,宁可让用户看见再决定,也不悄悄丢掉。
      */
@@ -184,15 +219,16 @@ export function createInboxQueue(input: { api: InboxApi; sessionID: string; onCh
         const item = items.find((entry) => entry.id === id)
         if (!item) return undefined
         await input.api.cancel(input.sessionID, id).catch(failed)
+        input.onWithdrawn?.(id)
         set(items.filter((entry) => entry.id !== id))
         const sent = delivered.has(id) || (await input.api.delivered(input.sessionID, id).catch(() => false))
         if (sent || delivered.has(id)) return undefined
         const draft = readDraft()
-        return draft ? `${draft}\n${item.text}` : item.text
+        return { text: draft && item.text ? `${draft}\n${item.text}` : draft || item.text, attachments: item.attachments }
       }),
     /** 逐条取消;部分失败时失败的留着,刷新后报第一条原因。 */
     async clear() {
-      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id)))
+      const results = await Promise.allSettled(items.map((item) => input.api.cancel(input.sessionID, item.id).then(() => input.onWithdrawn?.(item.id))))
       const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
       if (rejected) await failed(rejected.reason)
     },

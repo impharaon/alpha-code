@@ -247,7 +247,7 @@ status.
 | `UI-2026-12-04-ux-v2-samples-self-check` | [design/2026-12-04-ux-v2-samples/self-check.md](design/2026-12-04-ux-v2-samples/self-check.md) | 42 单元组件画廊与核心界面样张的渲染自检、能力保留矩阵、红线审计,以及跨模型审计后的增量修正。 | approved |
 | `UI-2026-12-07-1994-ux-convergence-self-check` | [design/2026-12-07-1994-ux-convergence/self-check.md](design/2026-12-07-1994-ux-convergence/self-check.md) | 排队消息单一菜单、扩展安装与授权流程、统一三键审批与「工具与网络」设置、外壳滚动与纯净预览四组样张的渲染自检、组件映射、能力保留与待 owner 判断项。 | approved |
 | `UI-2026-12-10-037-ux-frames-self-check` | [design/2026-12-10-037-ux-frames/self-check.md](design/2026-12-10-037-ux-frames/self-check.md) | 多连接器扩展包详情（头部 + 唯一一排页签：连接器、工具、技能、助手、调用记录）、定制中心技能 / 助手频道列表与技能 / 助手详情、启动页、右栏代码/Markdown/图片预览的渲染自检、组件映射、状态覆盖与待 owner 判断项；r1 统一扩展包信息层级与权限下拉几何，r2 把技能、助手两个频道与详情纳入同一套写法。 | approved |
-| `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
+| `UI-desktop-page-map` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | 桌面各页面的现行设计、批准增量及实现入口。 | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `UI-2026-07-22-upload-manifest-225-baseline` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | #225 开工前方案基线（勘破基线 e6507b01）：主进程持有的云上传清单与一次性同意令牌；已由 PR #511 交付，现行契约见 contracts/platform-integration.md。 | frozen |
@@ -335,6 +335,9 @@ status.
 | `SPEC-custom-provider-keychain` | [specs/custom-provider-keychain/spec.md](specs/custom-provider-keychain/spec.md) | 自定义模型密钥由系统安全存储保护，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | approved |
 | `PLAN-desktop-cloud-standardization` | [specs/desktop-cloud-standardization/plan.md](specs/desktop-cloud-standardization/plan.md) | alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；#1897 把桌面云能力从云 MCP 切到 10 个原生 cloud_* 插件工具与主进程 HTTP，退役云连接器并加上四层感知对齐门；#1898 落三面代理、四市场中继、签名目录推进与模型目录热更新；跨仓规格与设计只给链接。 | active |
+| `DESIGN-desktop-execution-feedback` | [specs/desktop-execution-feedback/design.md](specs/desktop-execution-feedback/design.md) | 按原操作身份核实受理、执行和产出，让运行历史、会话与定制中心从既有事实来源恢复。 | approved |
+| `PLAN-desktop-execution-feedback` | [specs/desktop-execution-feedback/plan.md](specs/desktop-execution-feedback/plan.md) | 按 R1、R2、M、T、H 五段及跨段取证，实现 AC-01～AC-14：本机运行的原运行核实与安全收尾、运行结果与计数、首发与停止、读看位置与历史安装、定制中心检索与连接测试。 | active |
+| `SPEC-desktop-execution-feedback` | [specs/desktop-execution-feedback/spec.md](specs/desktop-execution-feedback/spec.md) | 用户能核实原操作、打开本次已产生的结果，并按实际结局继续。 | approved |
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/design.md](specs/desktop-sole-authority-and-ux/design.md) | 将扩展操作与就绪投影分离，冻结唯一配置与能力蒸馏、快照索引、脱敏隔离、权限租约、收件箱及无标题预览的跨层契约。 | approved |
 | `SPEC-desktop-sole-authority-and-ux` | [specs/desktop-sole-authority-and-ux/spec.md](specs/desktop-sole-authority-and-ux/spec.md) | 用户与助手只通过 Code Puppy 管理连接器、技能、助手、规则与权限（对底层 opencode 完全无感），按统一标准流程完成扩展安装与授权、三键权限审批、单下拉排队操作及全栏滚动阅读，不再遭遇整场会话输出隐藏或快照重复解析卡顿。 | approved |

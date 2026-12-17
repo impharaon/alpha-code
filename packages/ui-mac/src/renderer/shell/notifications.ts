@@ -40,9 +40,13 @@ export function soundFor(event: EngineEvent, sounds: CodePuppySettings["sounds"]
   }
 }
 
-/** 子会话(子代理)的完成与出错不提醒,只提醒用户自己发起的那条对话(与原通知同口径)。 */
+/**
+ * 子会话(子代理)的完成与出错不提醒,只提醒用户自己发起的那条对话(与原通知同口径)。
+ * 自动化运行的回合由自动化自己的结局通知负责:完成只提醒归属确定是用户输入的回合,出错不提醒自动化回合(DESIGN-desktop-execution-feedback §4.1)。
+ */
 export function remindsFor(event: EngineEvent, parentOf: (sessionID: string) => string | undefined): boolean {
   if (event.type !== "session.idle" && event.type !== "session.error") return true
+  if (event.type === "session.idle" ? event.properties.owner !== "user" : event.properties.owner === "automation") return false
   const sessionID = (event.properties as { sessionID?: string }).sessionID
   return !sessionID || !parentOf(sessionID)
 }

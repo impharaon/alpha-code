@@ -45,9 +45,41 @@ export function automationRunBlockCopy(block: AutomationRunBlock): string {
   return `运行到一半${MODERATION_BLOCKED_REASON},任务停下了。修改任务内容后可以重新运行。`
 }
 
+/** 运行元数据键:这条原输入属于哪次自动化运行(通用完成/错误提醒据它排除自动化回合,DESIGN-desktop-execution-feedback §4.1)。 */
+export const AUTOMATION_RUN_METADATA_KEY = "codepuppyAutomationRunId"
+
+/**
+ * 本机运行停在观察的哪一步(DESIGN-desktop-execution-feedback §4.1):建会话 / 暂存输入 / 唤起执行 / 等回合 /
+ * 等后台作业 / 读结果 / 停止收尾。待确认记录据它说明「卡在哪一步」;已结算记录带它 = 原暂存输入还要读一次并撤回。
+ */
+export type AutomationObservationStage = "create" | "stage" | "activate" | "wait" | "background" | "result" | "stop"
+
+/** 一次本机运行与引擎的关联:哪个目录、哪段会话、哪条输入,是否已请求唤起,以及为何结束等待。 */
+export type LocalRunAssociation = {
+  directory: string
+  sessionId?: string
+  promptId?: string
+  activation: "not-requested" | "requested"
+  endRequest?: "user-stop" | "deadline" | "engine-exit"
+}
+
+/** 一次运行记录的状态:终态沿用 {@link AutomationRunStatus};`unconfirmed` = 回执或读取中断、结局尚未核实。 */
+export type AutomationRunRecordStatus = AutomationRunStatus | "unconfirmed"
+
+/** 调度器发布的过程状态(不落盘):正在运行 / 正在停止;结算后由运行记录本身表达。 */
+export type LocalAutomationRunProgress = { status: "running" | "stopping"; stage: AutomationObservationStage }
+
 export interface AutomationRunRecord {
   at: string // ISO,触发时刻
-  status: AutomationRunStatus
+  status: AutomationRunRecordStatus
+  /** 调度器取槽时分配的运行 ID(同时是项目内 run 目录名);旧记录缺席,不补写。 */
+  runId?: string
+  /** 待确认时停在哪一步;已结算记录带它表示原暂存输入的读取撤回还没确认完成。 */
+  stage?: AutomationObservationStage
+  /** 本机运行与引擎的关联;在第一个可能生效的请求之前写入。 */
+  association?: LocalRunAssociation
+  /** 运行中最近一次观察到的故障:停在哪一步、何时(脱敏事实);结算之后仍保留,原运行记录可回看(AC-13)。 */
+  observed?: { stage: AutomationObservationStage; at: string }
   durationMs?: number
   /** 可打开的结果;缺席 = 这次没有可打开的结果。旧记录(只有会话字段)不迁移、不推断,一律不可打开。 */
   target?: AutomationRunTarget
@@ -59,6 +91,26 @@ export interface AutomationRunRecord {
   reasonCode?: AutomationRunReasonCode
   /** 被拒或连接器要补充信息而停下的那一步;运行表据它写原因(`#2000`)。 */
   blocked?: AutomationRunBlock
+}
+
+/**
+ * 交给界面(清单、运行事件、补核回执)的运行记录(DESIGN-desktop-execution-feedback §4.1 暂存会话的边界):待确认、或原暂存
+ * 输入还没撤清(带 stage)的那一次,内部会话 ID、原输入 ID 与可进入的会话目标只留在主进程 —— 此时打开原会话再发一句,
+ * 会唤起那条还排着的原输入。已结算且已撤清的照常交出。
+ */
+export function rendererRunRecord(record: AutomationRunRecord): AutomationRunRecord {
+  if (record.status !== "unconfirmed" && !record.stage) return record
+  const { association: _association, target: _target, ...visible } = record
+  return visible
+}
+
+/** 任务交给界面前,历史与最近一次都按 {@link rendererRunRecord} 投影。 */
+export function rendererTask<T extends { lastRun?: AutomationRunRecord; history?: AutomationRunRecord[] }>(task: T): T {
+  return {
+    ...task,
+    ...(task.lastRun ? { lastRun: rendererRunRecord(task.lastRun) } : {}),
+    ...(task.history ? { history: task.history.map(rendererRunRecord) } : {}),
+  }
 }
 
 export interface AutomationTask {
@@ -127,6 +179,9 @@ export type AutomationRunNowErrorCode =
 /** 「停止本次」被拒的本地结构码:这条任务此刻没有在本机运行(已跑完,或从未开始)。 */
 export type AutomationStopErrorCode = "automation-stop-not-running"
 
+/** 「重新查看」按原运行补核的结果:`unknown` = 没有这条任务或这次运行。 */
+export type AutomationRecheckResult = { ok: true; record: AutomationRunRecord } | { ok: false; code: "automation-run-unknown"; reason: string }
+
 /** [#1592] 「用 AI 解析」失败的本地结构码;原始报错只进日志。 */
 export type AutomationParseErrorCode =
   | "automation-parse-no-schedule" // 模型没给出可用的周期
@@ -135,7 +190,9 @@ export type AutomationParseErrorCode =
 
 /** 调度器 → renderer 的推送事件(preload "automation-event" 通道)。 */
 export type AutomationEvent =
-  | { type: "run-started"; taskId: string; at: string }
+  | { type: "run-started"; taskId: string; runId: string; at: string }
+  | { type: "run-progress"; taskId: string; runId: string; progress: LocalAutomationRunProgress }
+  /** 同一 runId 的记录落盘(结算、转待确认、补核后更新)。 */
   | { type: "run-finished"; taskId: string; record: AutomationRunRecord }
   | { type: "tasks-changed" }
 

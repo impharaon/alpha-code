@@ -3,7 +3,7 @@
 import { Show } from "solid-js"
 import { Button, SegmentedControl, Select, SettingRow, Switch, type SaveStatus } from "../../design-system"
 import { t } from "../../i18n"
-import { DOM_OPTIONS, DOW_OPTIONS, frequencyOptions, intervalOptions, timeOptions, type Plan } from "./automation-plan"
+import { DOM_OPTIONS, DOW_OPTIONS, frequencyOptions, intervalOptions, planHasTime, timeOptions, type Plan } from "./automation-plan"
 
 export type Execution = "local" | "cloud"
 
@@ -16,7 +16,6 @@ export type RowState = { status?: SaveStatus; error?: string; onRetry?: () => vo
 
 export const projectName = (dir: string) => dir.split("/").filter(Boolean).pop() ?? dir
 
-const BY_DAY = new Set(["daily", "workdays", "weekly", "monthly"])
 
 export function PlanRows(props: {
   draft: PlanDraft
@@ -71,7 +70,7 @@ export function PlanRows(props: {
             <Show when={plan().frequency === "interval"}>
               <Select size="sm" hideLabel label="间隔" value={String(plan().everyMinutes)} options={intervalOptions(plan().everyMinutes)} onChange={(value) => setPlan({ everyMinutes: Number(value) })} />
             </Show>
-            <Show when={BY_DAY.has(plan().frequency)}>
+            <Show when={planHasTime(plan())}>
               <Select size="sm" hideLabel label="几点" placeholder="请选择时刻" value={plan().time || undefined} options={timeOptions(plan().time)} onChange={(time) => setPlan({ time })} />
             </Show>
           </span>

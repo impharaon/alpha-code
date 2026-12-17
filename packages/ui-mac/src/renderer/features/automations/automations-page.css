@@ -46,6 +46,14 @@
   .cp-auto-runs .ui-table :is(th, td):is(:nth-child(1), :nth-child(2)) { width: 34%; }
   .cp-auto-runs .ui-table :is(th, td):nth-child(5) { width: 32%; }
 }
+/* 再窄(约 960px 窗口放大到 160% 且左栏开着,运行表只剩二百来像素):单元格内容可以换行 —— 时间、状态按需折成两行,
+   「查看结果」与更多按钮一行放不下时更多按钮换到下一行;都留在自己的格子里、点得到。 */
+@container auto-detail (max-width: 360px) {
+  .cp-auto-runs .ui-table td { white-space: normal; padding-left: 6px; padding-right: 6px; }
+  .cp-auto-runs .ui-table :is(th, td):is(:nth-child(1), :nth-child(2)) { width: 30%; }
+  .cp-auto-runs .ui-table :is(th, td):nth-child(5) { width: 40%; padding-left: 4px; padding-right: 4px; }
+  .cp-auto-row-acts { flex-wrap: wrap; row-gap: 2px; }
+}
 @container auto-detail (max-width: 560px) {
   .cp-auto-kv .ui-kv { grid-template-columns: 1fr; }
   .cp-auto-kv .ui-kv > div + div { box-shadow: inset 0 1px 0 var(--a-border-faint); }

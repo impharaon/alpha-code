@@ -108,6 +108,27 @@ const fixtureTasks = [
   { id: "a2", name: "汇总上周提交写成周报", nlText: "", schedule: { kind: "cron", expr: "0 10 * * 1" }, target: { projectDir: "/Users/me/weekly-report" }, prompt: "周报", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: true, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: Date.now() + 5 * 86_400_000, running: false, lastRun: { at: "2026-11-11T09:00:00.000Z", status: "failed", summary: "x" } },
   { id: "a3", name: "清理过期的预览分支", nlText: "", schedule: { kind: "cron", expr: "0 3 1 * *" }, target: { projectDir: "/Users/me/orbit-web" }, prompt: "清理", execution: "local", budget: { maxDurationMin: 15 }, overlapPolicy: "skip", catchUpPolicy: "skip", notify: { system: true }, enabled: false, createdAt: "2026-11-01T00:00:00.000Z", nextFireAt: null, running: false },
 ]
+// execution-feedback #runs 的计数与「查看全部」(?runs=mixed):a1 再加待确认、已跳过、超时与更早的成功,共 13 次;
+// 待确认那一次「重新查看」后变成已完成(只改这一条,计数跟着变)。
+if (params.get("runs") === "mixed") {
+  const hour = 3_600_000
+  const a1 = fixtureTasks[0]!
+  const [latest, ...older] = a1.history
+  a1.history = [
+    latest!,
+    { at: new Date(Date.now() - hour).toISOString(), status: "unconfirmed", runId: "run_u", summary: "没读到最终结果" },
+    { at: new Date(Date.now() - 2 * hour).toISOString(), status: "skipped-overlap", summary: "上一次还在运行，跳过" },
+    ...older,
+    { at: new Date(Date.now() - 4 * 86_400_000).toISOString(), status: "timeout", durationMs: 900_000, summary: "超时" },
+    ...Array.from({ length: 6 }, (_, index) => ({ at: new Date(Date.now() - (5 + index) * 86_400_000).toISOString(), status: "ok", durationMs: 60_000, summary: `第 ${index + 1} 次更早的成功` })),
+  ] as typeof a1.history
+}
+const recheckRecord = async (id: string, runId: string) => {
+  const record = fixtureTasks.find((task) => task.id === id)?.history?.find((item) => (item as { runId?: string }).runId === runId)
+  if (!record) return { ok: false }
+  Object.assign(record, { status: "ok", durationMs: 120_000, summary: "补核后读到：已完成" })
+  return { ok: true, record: { ...record } }
+}
 // #shell-automations 左栏:再加一条正在跑的(两分钟前开始)与一条云端任务,四种第二行都出现。
 const sidebarTasks = [
   ...fixtureTasks,
@@ -121,7 +142,8 @@ Object.defineProperty(window, "api", {
   value: {
   ...stubbed,
   automations: {
-    list: async () => ({ tasks: scene === "automations-sidebar" ? sidebarTasks : fixtureTasks, state: { pausedAll: false }, loginItem: false }),
+    // 每次给一份新拷贝(与真 IPC 一样):「重新查看」改了记录后重新列出,画面拿到的是新对象。
+    list: async () => ({ tasks: structuredClone(scene === "automations-sidebar" ? sidebarTasks : fixtureTasks), state: { pausedAll: false }, loginItem: false }),
     onEvent: () => () => {},
     cloudSync: async () => ({ schedules: null, pulled: { pulled: 0 } }),
     loginItem: async () => ({ openAtLogin: false }),
@@ -139,6 +161,7 @@ Object.defineProperty(window, "api", {
       return { ok: true }
     },
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
+    recheck: recheckRecord,
   },
   workspaceDefaultDir: async () => "/Users/me/default-ws",
   // #topbar-activity 场景:三条在途的后台活动(云端任务名很长、连接器任务、带总量的组件下载)。

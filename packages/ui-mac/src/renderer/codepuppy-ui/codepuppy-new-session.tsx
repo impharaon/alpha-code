@@ -14,6 +14,7 @@
 import { createEffect, createMemo, createSignal, Show, untrack } from "solid-js"
 import { useSearchParams } from "@solidjs/router"
 import { useTabs } from "../stores/tabs"
+import { useWindowWorkspace } from "../stores/window-workspace"
 import { type CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { CodePuppyComposer, ComposerTrayShell } from "./codepuppy-composer"
 import { HomeSendPreview } from "./home-send-preview"
@@ -178,9 +179,12 @@ export function CodePuppyNewSession(props: {
                 onHomeSending={(preview) => setSending(preview)}
                 workspaceChip={workspaceChip()}
                 onSubmitted={(id) => {
-                  // 已经发出去了,没有回访可言:晋升前清掉这条 draft 的暂存。
-                  newSessionDraftStash.forget(props.draftId)
+                  // DESIGN-desktop-execution-feedback §4.3:交接前把草稿的目录记给新会话 —— 会话页一挂上就有目录,
+                  // 不会先落成「草稿已无、会话目录未定」把工作区置空、叶子重挂。
+                  useWindowWorkspace().rememberSessionDirectory(id, dir)
                   props.promoteDraft({ directory: dir, sessionId: id })
+                  // 已经发出去了,没有回访可言:交接之后清掉这条 draft 的暂存。
+                  newSessionDraftStash.forget(props.draftId)
                 }}
               />
             )}

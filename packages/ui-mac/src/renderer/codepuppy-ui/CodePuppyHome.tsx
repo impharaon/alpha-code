@@ -189,6 +189,8 @@ export function CodePuppyHome(props: {
                 // client 不在时 `startChat` 返回 undefined,`onSubmitted` 根本不会被调),
                 // 真到了这里也只说明身份不成立 —— 那时随便跳一个 server 就是在制造上面那个事故。
                 if (!submitted.serverKey) return void setSending(undefined)
+                // DESIGN-desktop-execution-feedback §4.3:先把提交时的目录记给新会话,会话页一挂上就有目录(工作区不先置空)。
+                windowWorkspace.rememberSessionDirectory(id, submitted.directory)
                 navigate(hrefFor.session(submitted.serverKey, id))
               }}
             />

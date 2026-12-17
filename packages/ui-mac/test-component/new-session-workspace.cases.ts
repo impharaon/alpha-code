@@ -156,8 +156,16 @@ mock.module("@solidjs/router", () => ({
   useSearchParams: () => [{}, () => {}],
   useNavigate: () => (href: string) => {
     navigateCalls.push(href)
+    handoffDirectories.push(knownSessionDirectory(href))
   },
 }))
+/** DESIGN-desktop-execution-feedback §4.3:交接那一刻新会话的目录是否已记给本窗口(会话页一挂上就有目录,工作区不先置空)。 */
+const handoffDirectories: Array<string | undefined> = []
+const knownSessionDirectory = (href: string) => {
+  const sessionID = href.split("/").at(-1) ?? href
+  return windowWorkspaceStore.useWindowWorkspace().lastSessionDirectory(decodeURIComponent(sessionID))
+}
+const windowWorkspaceStore = await import("../src/renderer/stores/window-workspace")
 const command = { options: () => [], trigger: () => {} }
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({
   useCommand: () => command,
@@ -459,6 +467,7 @@ function DraftLeaf(props: { projects: CodePuppyProjectsApi; draftId?: string; se
         draftId: props.draftId ?? "draft-1",
         promoteDraft: (session: { sessionId: string }) => {
           promoteCalls.push({ server: draft().server, sessionId: session.sessionId })
+          handoffDirectories.push(windowWorkspaceStore.useWindowWorkspace().lastSessionDirectory(session.sessionId))
         },
       })
     },
@@ -485,6 +494,7 @@ beforeEach(() => {
   setLiveDrafts(["draft-1"])
   setDraft({ server: STORE_SERVER_KEY, directory: "/ws/a" })
   promoteCalls.splice(0)
+  handoffDirectories.splice(0)
   setSandboxStateForTests(undefined)
   resetWorkspaceWritableForTests()
   // DESIGN-v033-core-reliability §4.2(#1920):首页 chip 的显式选择住在窗口级 store,跨挂载存活;每条用例是一个新窗口。
@@ -1675,6 +1685,9 @@ describe("AC-05 首发暂不确定后重挂再发:仍是原来那一次提交", 
         expect(startChatCalls.map((call) => call.body)).toEqual(["暂不确定的首发", "暂不确定的首发"])
         for (let i = 0; i < 30 && navigateCalls.length + promoteCalls.length === 0; i++) await flush()
         expect(navigateCalls.length + promoteCalls.length).toBe(1)
+        // 交接那一刻新会话的目录已经记给窗口:会话页一挂上就有目录,不先把工作区置空再重挂。
+        expect(handoffDirectories).toEqual([startChatCalls[1]!.directory])
+        expect(handoffDirectories[0]).toBeTruthy()
         again.dispose()
       })
     }

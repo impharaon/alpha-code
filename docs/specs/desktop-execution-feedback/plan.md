@@ -161,7 +161,13 @@ last_reviewed: 2026-12-16
 | §4.6 SEND/性能 | 一次性：按 X 段记录脱敏日志片段（命令 + 输出） | one-time | 不适用（取证，不是行为） |
 
 ### 偏离记录
-暂无
+- `ui/renderer/sidebar/use-projects.ts`（同一调用链）：`startChat` 透传预铸会话 id，建会话回执丢失时按 id 精确读回；原表未列。
+- `packages/ui-mac/test-component/fake-engine.fixture.ts`：共享假引擎补 2.x 按 id 读消息的接口，精确对账在各真组件用例里可用。
+- `ui/renderer/services/engine-shapes.ts`：时间线不再投影排队项后删去无人调用的 `toQueued`。
+- `ui/renderer/i18n/{zh,en}.ts`：新增「正在停止」文案；`ui/preload/types.ts`：登记五个 SEND／回合记点名（编排器已批的计划观察）。
+- 未改：`pending-sends.ts`、`stores/tabs.tsx`、`shell/root.tsx`、`inbox-queue.ts`、`session-composer-dock.tsx`、`user-stopped-turns.ts`、`ui/main/startup-timeline.ts`。交接顺序在 `index.tsx` 以同批次换路由与页签，目录先记给新会话由首页／草稿页两处负责。
+- `index.tsx` 的批次顺序没有可挂 `ChatMain` 的现成用例；由「交接那一刻目录已知」的四格用例（撤掉即红）覆盖其直接后果。
+- 3D-2「移除后立刻重读」在本树单跑与宿主行均通过，未复现装配时的红；移除仍按设计 §4.3 以同 ID 撤回事件 + 动作后重读收口，未改语义。
 
 ## T 读看位置、文件位置、历史安装与搜索焦点（AC-07、AC-08、AC-10、AC-14、AC-13 回合入口）
 

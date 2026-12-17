@@ -74,6 +74,8 @@ last_reviewed: 2026-12-16
 - 2026-12-16 · AC-04 的计数领域函数 `runStats`（`ui/renderer/features/automations/automation-plan.ts`）与其用例 `automation-plan.fast.test.ts` 由 R1 交付，原计划在 R2 · 实施派发把「计数领域事实」划给 R1；R2 只做展示 · 本提交。
 - 2026-12-16 · 调度器行为用例落在既有假引擎宿主 `ui/main/moderation-automation.cases.ts`（经 `ui/main/subprocess-cases.test.ts`，生产调度器 + 按真实收件箱语义的假客户端），引擎停启前提落在既有真引擎宿主 `ui/main/engine-session-turn.cases.ts`（经 `engine-session-turn.test.ts`）；`unattended-run.engine.cases.ts` 只同步停止调用签名。原因：同样走生产入口，故障注入可确定且快一个数量级 · 本提交。
 - 2026-12-16 · 既有消费点最小接线：`automation-detail.tsx` 停止带 runId、在跑那一次不在历史重复、`unconfirmed` 写「结果待确认」；`automations-sidebar.tsx` 待确认为 pending。展示设计仍归 R2 · 本提交。
+- 2026-12-16 · 通用提醒归属的判据落在 `ui/renderer/services/engine-sync.test.ts`（真原生客户端 + 生产投影器 + 生产 `remindsFor`，覆盖人工回合、自动化回合与其合成回流、取消先于送达的空结算、自动化失败）与 `ui/renderer/shell/routes.test.ts`，不改 `tc/app-shell.cases.ts`；`root.tsx` 无需改动（它只调 `remindsFor`）。原因：归属在投影里算，在这里能同时看到终态事件 ID、idle 锚与原输入元数据 · 本提交。
+- 2026-12-16 · §4.6 RUN 首个运输断点的观测点由 R1 在调度器内加（`automation: run step / stage / settled` 三类结构日志，同 runId 关联路由、起止、应答是否已到、归类原因与枚举结论），判据在 `moderation-automation.cases.ts` · 本提交。
 
 ## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
 

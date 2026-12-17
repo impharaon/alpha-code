@@ -17,6 +17,7 @@ import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 import { createInboxQueue, inboxEventOf } from "../features/session-dock/inbox-queue"
+import { remindsFor } from "../shell/notifications"
 
 const D = "/work/app"
 const S = "ses_1"
@@ -206,6 +207,66 @@ describe("engine sync: live projection into the directory store", () => {
     expect(seen.some(({ event }) => event.type === "file.watcher.updated" && event.properties.file === "a.txt")).toBe(true)
     expect(seen.filter(({ event }) => event.type === "session.idle")).toHaveLength(1)
     sync.dispose()
+  })
+
+  // DESIGN-desktop-execution-feedback §4.1 系统通知:通用完成/出错提醒按终态 idle 锚前的原输入归属排除自动化回合。
+  describe("turn owner: the idle anchor of the turn-end event and the input before it", () => {
+    const idleOf = (eventID: string, outcome = "succeeded") => ({ id: eventID.replace(/^evt_/, "msg_"), type: "idle", outcome, time: { created: 9 } })
+    const automationInput = (id: string, runId: string) => ({ ...user(id, "定时任务"), metadata: { codepuppyAutomationRunId: runId } })
+    const synthetic = (id: string) => ({ id, type: "synthetic", text: "cloud job finished", time: { created: 5 } })
+    const end = (engine: ReturnType<typeof fakeEngine>, id: string, type = "session.execution.succeeded", extra: Record<string, unknown> = {}) =>
+      engine.push({ id, type, location: { directory: D }, data: { sessionID: S, ...extra } })
+    const owners = (seen: Array<{ event: EngineEvent }>, type: "session.idle" | "session.error") =>
+      seen.flatMap(({ event }) => (event.type === type ? [(event.properties as { owner: string }).owner] : []))
+    const reminds = (seen: Array<{ event: EngineEvent }>) => seen.filter(({ event }) => event.type === "session.idle" || event.type === "session.error").map(({ event }) => remindsFor(event, () => undefined))
+
+    test("a person's own input owns its turn and reminds", async () => {
+      const { engine, seen } = await connected()
+      engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "Hello" }]), idleOf("evt_t1")]
+      end(engine, "evt_t1")
+      await waitFor(() => owners(seen, "session.idle").length === 1, "idle")
+      expect(owners(seen, "session.idle")).toEqual(["user"])
+      expect(reminds(seen)).toEqual([true])
+    })
+
+    test("an automation run's turn, and the synthetic flow-back after it, do not remind; the next human input does", async () => {
+      const { engine, seen } = await connected()
+      engine.state.messages = [automationInput("msg_run", "auto-t-1"), assistant("msg_a", [{ type: "text", text: "dispatched" }]), idleOf("evt_t1")]
+      end(engine, "evt_t1")
+      await waitFor(() => owners(seen, "session.idle").length === 1, "automation idle")
+      engine.state.messages = [...engine.state.messages, synthetic("msg_syn"), assistant("msg_b", [{ type: "text", text: "report" }]), idleOf("evt_t2")]
+      end(engine, "evt_t2")
+      await waitFor(() => owners(seen, "session.idle").length === 2, "flow-back idle")
+      engine.state.messages = [...engine.state.messages, user("msg_h", "thanks"), assistant("msg_c", [{ type: "text", text: "ok" }]), idleOf("evt_t3")]
+      end(engine, "evt_t3")
+      await waitFor(() => owners(seen, "session.idle").length === 3, "human idle")
+      expect(owners(seen, "session.idle")).toEqual(["automation", "automation", "user"])
+      expect(reminds(seen)).toEqual([false, false, true])
+    })
+
+    test("negative: the steer landed but the input was withdrawn before delivery — the empty settlement owns no input and does not remind", async () => {
+      const { engine, seen } = await connected()
+      engine.state.messages = [idleOf("evt_empty")]
+      end(engine, "evt_empty")
+      // A turn end whose anchor is not in the store (no idle message for this event) is not trusted either.
+      engine.state.messages = [user("msg_u", "hi")]
+      end(engine, "evt_missing", "session.execution.interrupted")
+      await waitFor(() => owners(seen, "session.idle").length === 2, "idles")
+      expect(owners(seen, "session.idle")).toEqual(["unknown", "unknown"])
+      expect(reminds(seen)).toEqual([false, false])
+    })
+
+    test("an automation run's failure raises no chat error reminder; a person's failure still does", async () => {
+      const { engine, seen } = await connected()
+      engine.state.messages = [automationInput("msg_run", "auto-t-2"), idleOf("evt_f1", "failed")]
+      end(engine, "evt_f1", "session.execution.failed", { error: { message: "boom" } })
+      await waitFor(() => owners(seen, "session.error").length === 1, "automation error")
+      engine.state.messages = [...engine.state.messages, user("msg_h", "again"), idleOf("evt_f2", "failed")]
+      end(engine, "evt_f2", "session.execution.failed", { error: { message: "boom" } })
+      await waitFor(() => owners(seen, "session.error").length === 2, "human error")
+      expect(owners(seen, "session.error")).toEqual(["automation", "user"])
+      expect(seen.filter(({ event }) => event.type === "session.error").map(({ event }) => remindsFor(event, () => undefined))).toEqual([false, true])
+    })
   })
 
   // `#1946`(DESIGN-v033 §4.8):阶段是 session.status busy 变体的一个字段,只在阶段换了时发一次。

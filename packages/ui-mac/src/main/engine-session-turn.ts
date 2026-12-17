@@ -6,6 +6,7 @@ import { scheduler } from "node:timers/promises"
 // 这一轮的结局在最新那条 `idle` 消息上(`succeeded` / `failed` / `interrupted`,失败带 `error`)。
 // 前提:会话是调用方刚建的(两个入口都是),所以「最新的 idle / assistant」就是这一轮的。
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
+import { AUTOMATION_RUN_METADATA_KEY } from "../shared/automation-types"
 import type { EngineClient } from "./engine-client"
 
 type Content = { type: string; text?: string }
@@ -24,9 +25,6 @@ export class EngineTurnError extends Error {
 
 /** 一次本机运行的原输入:哪段会话、哪条输入 ID(暂存、唤起、撤回、精确读取都指向它)。 */
 export type StagedInputRef = { sessionID: string; promptID: string }
-
-/** 运行元数据:这条原输入属于哪次自动化运行(通用完成提醒据它排除自动化回合,DESIGN-desktop-execution-feedback §4.1)。 */
-export const AUTOMATION_RUN_METADATA_KEY = "codepuppyAutomationRunId"
 
 const tagOf = (error: unknown) => (error && typeof error === "object" ? (error as { _tag?: unknown })._tag : undefined)
 

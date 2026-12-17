@@ -49,6 +49,8 @@ const deliver = (sessionID: string, id: string) => {
 }
 /** 系统通知(标题 + 正文);每个用例自己清空。 */
 const notices: Array<{ title: string; body: string }> = []
+/** 主进程结构日志(§4.6 RUN 观测的判据读它)。 */
+const logs: Array<{ message: string; fields: Record<string, unknown> }> = []
 /** 落盘的 run 文件:`status.json` 的内容就是本票在自动化侧的用户可观察面。 */
 const runFiles: Array<{ runId: string; files: Record<string, string> }> = []
 
@@ -76,7 +78,7 @@ mock.module("electron", () => ({
   },
   powerMonitor: { on: () => {} },
 }))
-mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }) }))
+mock.module("./logging", () => ({ getLogger: () => ({ log: (message: string, fields?: Record<string, unknown>) => void logs.push({ message, fields: fields ?? {} }), warn: () => {}, error: () => {} }) }))
 mock.module("./codepuppy-installs", () => ({ codepuppyGlobalRoot: () => ROOT }))
 mock.module("./codepuppy-user-workspace", () => ({ saveVisibleOutputs: () => {} }))
 mock.module("./codepuppy-workdir", () => ({
@@ -823,6 +825,31 @@ test("AC-01 结果暂读不到:记待确认、无失败通知;「重新查看」
   expect(notices).toHaveLength(1)
   recordAutomationRun("read-drop", { ...pending })
   expect(runsOf("read-drop", pending.runId)[0]!.status).toBe("ok")
+})
+
+test("§4.6 RUN 观测:同一 runId 关联每次 SDK 调用的路由、起止、应答与归类原因,和阶段、结局对齐;不带提示正文或目录路径", async () => {
+  freshRun()
+  logs.length = 0
+  engine.faults.prompt = "after-admit"
+  expect(saveAutomation(notifiedTask("observed-1")).ok).toBe(true)
+  expect(await runAutomationNow("observed-1")).toEqual({ ok: true })
+  const runId = getAutomation("observed-1")!.lastRun!.runId!
+  const steps = logs.filter((entry) => entry.message === "automation: run step" && entry.fields.runId === runId).map((entry) => entry.fields)
+  expect(steps.map((step) => step.route)).toEqual(["session.create", "session.prompt", "session.inbox.probe", "session.inbox.update", "session.wait", "session.messages"])
+  // 回执中断:POST 路由失败、应答没到;随后精确读到暂存的同一项,再切档。
+  expect(steps[1]).toMatchObject({ route: "session.prompt", outcome: "error", responded: false })
+  expect(typeof steps[1]!.cause).toBe("string")
+  expect(steps[2]).toMatchObject({ outcome: "pending:queue" })
+  expect(steps[3]).toMatchObject({ outcome: "activated" })
+  expect(steps[5]).toMatchObject({ outcome: "settled:succeeded" })
+  for (const step of steps) expect(typeof step.startedAt === "number" && typeof step.ms === "number").toBe(true)
+  const stages = logs.filter((entry) => entry.message === "automation: run stage" && entry.fields.runId === runId).map((entry) => entry.fields.stage)
+  expect(stages).toEqual(["stage", "activate", "wait", "background", "wait", "result"])
+  expect(logs.find((entry) => entry.message === "automation: run settled" && entry.fields.runId === runId)?.fields).toMatchObject({ status: "ok", transitioned: true })
+  const written = JSON.stringify(logs)
+  expect(written.includes("每天把测试跑一遍")).toBe(false)
+  expect(written.includes(PROJECT)).toBe(false)
+  expect(written.includes("每日巡检")).toBe(false)
 })
 
 test("§4.1 停止只认 runId:旧按钮带着别的 runId 停不到这一次", async () => {

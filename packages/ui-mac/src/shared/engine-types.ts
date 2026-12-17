@@ -48,6 +48,12 @@ export type Session = {
   revert?: { messageID: string; partID?: string; snapshot?: string }
 }
 
+/**
+ * 一个回合归谁(DESIGN-desktop-execution-feedback §4.1):以终态事件对应的 `idle` 消息为锚,向前找到的持久用户输入带
+ * 自动化运行元数据 ⇒ `automation`;不带 ⇒ `user`;锚或输入找不到 ⇒ `unknown`。通用完成提醒只给 `user`,出错提醒不给 `automation`。
+ */
+export type TurnOwner = "user" | "automation" | "unknown"
+
 export type SessionStatus =
   | { type: "idle" }
   /** `#1946`(DESIGN-v033 §4.8):bootstrap 由 session.active() 得知忙碌时尚无阶段事实,留空直到下一个事件。 */
@@ -380,8 +386,8 @@ export type EngineEventMap = {
   "session.updated": { info: Session }
   "session.deleted": { sessionID: string; info?: Session }
   "session.status": { sessionID: string; status: SessionStatus }
-  "session.idle": { sessionID: string }
-  "session.error": { sessionID: string; error: MessageError }
+  "session.idle": { sessionID: string; owner: TurnOwner }
+  "session.error": { sessionID: string; error: MessageError; owner: TurnOwner }
   "session.usage.updated": { sessionID: string; cost?: number; tokens?: Tokens }
   "session.diff": { sessionID: string; diff: FileDiff[] }
   "message.updated": { info: Message }

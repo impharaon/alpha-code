@@ -45,6 +45,9 @@ export function automationRunBlockCopy(block: AutomationRunBlock): string {
   return `运行到一半${MODERATION_BLOCKED_REASON},任务停下了。修改任务内容后可以重新运行。`
 }
 
+/** 运行元数据键:这条原输入属于哪次自动化运行(通用完成/错误提醒据它排除自动化回合,DESIGN-desktop-execution-feedback §4.1)。 */
+export const AUTOMATION_RUN_METADATA_KEY = "codepuppyAutomationRunId"
+
 /**
  * 本机运行停在观察的哪一步(DESIGN-desktop-execution-feedback §4.1):建会话 / 暂存输入 / 唤起执行 / 等回合 /
  * 等后台作业 / 读结果 / 停止收尾。待确认记录据它说明「卡在哪一步」;已结算记录带它 = 原暂存输入还要读一次并撤回。

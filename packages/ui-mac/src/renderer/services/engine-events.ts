@@ -9,7 +9,9 @@
 //     撤回时删掉;
 //     回退提交删掉的逐条 message.removed;回合边界取逐回合 diff(session.diff + 挂回用户消息 + 文件变化)。
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session, TurnPhase } from "../../shared/engine-types"
+import { SessionMessage } from "@opencode/schema/session-message"
+import { AUTOMATION_RUN_METADATA_KEY } from "../../shared/automation-types"
+import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session, TurnOwner, TurnPhase } from "../../shared/engine-types"
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
 import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
@@ -41,6 +43,24 @@ const SHELL_POLL_MS = 250
 const STREAM_EVENTS = set("session.text.started", "session.text.delta", "session.reasoning.started", "session.reasoning.delta")
 const TOOL_START_EVENTS = set("session.tool.input.started", "session.tool.called")
 const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n" + text.slice(-30_000))
+
+/**
+ * 回合归属(DESIGN-desktop-execution-feedback §4.1):终态事件 `eventID` 对应的 `idle` 消息是锚(引擎以事件 ID 派生它的 ID);
+ * 从锚往前找最近一条用户输入 —— 合成的后继输入(回流、后台作业结果)不算,仍归它之前的那条;用户自己的 shell 输入算人工。
+ * 那条输入带自动化运行元数据 ⇒ automation;锚不在这一页、或锚前没有输入(例如原输入在送达前被撤回,只剩一次空结算)⇒ unknown。
+ */
+export function turnOwner(context: readonly SessionMessageInfo[], eventID: unknown): TurnOwner {
+  if (typeof eventID !== "string" || !eventID) return "unknown"
+  const anchor = SessionMessage.ID.fromEvent(eventID)
+  const at = context.findIndex((message) => message.id === anchor && message.type === "idle")
+  for (let index = at - 1; at > 0 && index >= 0; index--) {
+    const message = context[index]!
+    if (message.type === "shell") return "user"
+    if (message.type !== "user") continue
+    return typeof message.metadata?.[AUTOMATION_RUN_METADATA_KEY] === "string" ? "automation" : "user"
+  }
+  return "unknown"
+}
 
 /**
  * `signal`(DESIGN-v033-core-reliability §4.1,#1919 R1):这条事件流的中止信号。投影里的每次 HTTP 读都带着它,中止即断;
@@ -148,6 +168,7 @@ export function createProjector(
         todo(directory, sessionID, part)
       }
     }
+    return page.context
   }
 
   /** 流式块的 part id:块的语义键在该消息里第几个出现;中途接上的先按存储初始化。 */
@@ -346,15 +367,16 @@ export function createProjector(
       staged.delete(sessionID)
       if (pending && pending.boundary === data.to) for (const messageID of pending.ids) emit(directory, { type: "message.removed", properties: { sessionID, messageID } })
     }
-    if (SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type)) await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))
+    const context = SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type) ? await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type)) : undefined
     if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
 
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
-    if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") } } })
+    const owner = TURN_END_EVENTS.has(type) ? turnOwner(context ?? [], (frame as { id?: unknown }).id) : "unknown"
+    if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") }, owner } })
     if (TURN_END_EVENTS.has(type)) {
       emit(directory, { type: "session.status", properties: { sessionID, status: { type: "idle" } } })
-      emit(directory, { type: "session.idle", properties: { sessionID } })
+      emit(directory, { type: "session.idle", properties: { sessionID, owner } })
     }
   }
 }

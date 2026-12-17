@@ -259,6 +259,7 @@ function settleRecord(task: AutomationTask, record: AutomationRunRecord): Automa
   const merged = recordAutomationRun(task.id, record)
   const stored = merged?.stored ?? record
   const transitioned = (!merged?.previous || merged.previous.status === "unconfirmed") && merged?.stored === record
+  getLogger().log("automation: run settled", { runId: stored.runId, status: stored.status, stage: stored.stage, reasonCode: stored.reasonCode, transitioned })
   if (transitioned && stored.status !== "unconfirmed" && stored.status !== "stopped" && task.notify.system) {
     const notification = new Notification({ title: `⏱ ${task.name}`, body: stored.summary ?? (stored.status === "ok" ? "已完成" : "运行失败") })
     notification.on("click", () => { const win = BrowserWindow.getAllWindows()[0]; win?.show(); win?.focus() })
@@ -413,6 +414,45 @@ function endedRecord(
  * 一次本机运行的生命周期(DESIGN-desktop-execution-feedback §4.1)。返回已结算或待确认的记录;待确认时运行位照样让出
  * (原输入此时不会自己开始),之后按原 runId 补核。
  */
+// ── DESIGN-desktop-execution-feedback §4.6 RUN 观测:同 run 关联每次 SDK 调用 ─────────────────────────────────────
+// 只记 runId、路由、起止、应答是否已到、归类原因与枚举结论;不记提示正文、路径、响应体或错误消息。
+
+type RunRoute =
+  | "session.create"
+  | "session.prompt"
+  | "session.inbox.update"
+  | "session.inbox.cancel"
+  | "session.inbox.probe"
+  | "session.wait"
+  | "session.messages"
+  | "session.interrupt"
+
+/** 应答到没到、归类原因:引擎声明过的错误体 = 应答已到,原因取错误类名;客户端错误按原因(Transport = 应答没到);中止单独记。 */
+export function runStepCause(error: unknown): { responded: boolean; cause: string } {
+  if (error && typeof error === "object") {
+    const { _tag, name, reason } = error as { _tag?: unknown; name?: unknown; reason?: unknown }
+    if (typeof _tag === "string") return { responded: true, cause: _tag }
+    if (name === "ClientError" && typeof reason === "string") return { responded: reason !== "Transport", cause: `ClientError.${reason}` }
+    if (name === "AbortError" || name === "TimeoutError") return { responded: false, cause: name }
+  }
+  return { responded: false, cause: "unknown" }
+}
+
+async function runStep<T>(runId: string, route: RunRoute, call: () => Promise<T>, outcome?: (value: T) => string): Promise<T> {
+  const startedAt = Date.now()
+  try {
+    const value = await call()
+    getLogger().log("automation: run step", { runId, route, startedAt, ms: Date.now() - startedAt, responded: true, outcome: outcome?.(value) ?? "ok" })
+    return value
+  } catch (error) {
+    getLogger().log("automation: run step", { runId, route, startedAt, ms: Date.now() - startedAt, ...runStepCause(error), outcome: "error" })
+    throw error
+  }
+}
+
+const probeOutcome = (state: Awaited<ReturnType<typeof probeStagedInput>>) => (state.kind === "pending" ? `pending:${state.delivery}` : state.kind)
+const resultOutcome = (result: AutomationTurnResult) => (result.settled ? `settled:${result.outcome}` : "unsettled")
+
 async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Promise<AutomationRunRecord> {
   const started = run.since
   const runId = run.runId
@@ -426,6 +466,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   const engineGone = new AbortController()
   const publish = () => broadcast({ type: "run-progress", taskId: task.id, runId, progress: run.progress })
   const setStage = (next: AutomationObservationStage) => {
+    if (next !== stage) getLogger().log("automation: run stage", { runId, stage: next, at: Date.now() })
     stage = next
     run.progress = { status: endRequest ? "stopping" : "running", stage }
   }
@@ -478,14 +519,16 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     }
     // 2.x 的 agent / 模型挂在会话上(prompt 的载荷里没有这两格),建会话时一并给。
     const model = parseModel(task.target.model)
-    const created = await engine.session.create(
-      {
-        location: { directory },
-        title: `⏱ 自动化 · ${task.name}`,
-        agent,
-        ...(model ? { model: { providerID: model.providerID, id: model.modelID } } : {}),
-      },
-      { signal: controller.signal },
+    const created = await runStep(runId, "session.create", () =>
+      engine.session.create(
+        {
+          location: { directory },
+          title: `⏱ 自动化 · ${task.name}`,
+          agent,
+          ...(model ? { model: { providerID: model.providerID, id: model.modelID } } : {}),
+        },
+        { signal: controller.signal },
+      ),
     )
     ref = { sessionID: created.id, promptID: SessionMessage.ID.create() }
     association = { ...association, sessionId: ref.sessionID, promptId: ref.promptID }
@@ -501,7 +544,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     persistPending()
     let staged: "yes" | "unknown" = "unknown"
     try {
-      await stageAutomationInput(engine, { ...ref, runId, text: `这是无人值守的定时任务，当前没有人在屏幕前回答问题。\n请直接完成任务并报告结果；需要确认的操作按已保存权限处理。\n\n${task.prompt}` }, controller.signal)
+      const input = { ...ref, runId, text: `这是无人值守的定时任务，当前没有人在屏幕前回答问题。\n请直接完成任务并报告结果；需要确认的操作按已保存权限处理。\n\n${task.prompt}` }
+      await runStep(runId, "session.prompt", () => stageAutomationInput(engine, input, controller.signal))
       staged = "yes"
     } catch (error) {
       // 引擎明确拒收(声明过的错误体)= 没受理;断连 / 中止 = 回执中断,受理与否未知。
@@ -525,7 +569,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     setStage("activate")
     persistPending()
     let activation: "activated" | "not-pending" | "unknown"
-    try { activation = await activateStagedInput(engine, ref, controller.signal) }
+    try { activation = await runStep(runId, "session.inbox.update", () => activateStagedInput(engine, ref!, controller.signal), String) }
     catch { activation = "unknown" }
     if (endRequest) return await endAfterActivation(engine, ref)
     if (activation !== "activated") {
@@ -536,7 +580,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
         return { at, runId, status: "failed", durationMs: duration(), association, ...sessionTarget(ref.sessionID), summary: "原输入已不在引擎里,这次运行没有开始" }
       if (placed === "queued") {
         // PATCH 没生效(断连在送达之前):同一项再切一次档,仍只此一条输入。
-        try { await activateStagedInput(engine, ref, controller.signal) } catch {}
+        try { await runStep(runId, "session.inbox.update", () => activateStagedInput(engine, ref!, controller.signal), String) } catch {}
         if (endRequest) return await endAfterActivation(engine, ref)
       }
     }
@@ -554,7 +598,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   async function locateStaged(engine: EngineClient, ref: StagedInputRef, signal: AbortSignal): Promise<"queued" | "steered" | "delivered" | "absent" | "unreachable"> {
     for (let attempt = 0; attempt < STAGE_PROBE_ATTEMPTS; attempt++) {
       try {
-        const state = await probeStagedInput(engine, ref, signal)
+        const state = await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, signal), probeOutcome)
         if (state.kind === "delivered") return "delivered"
         if (state.kind === "pending") return state.delivery === "queue" ? "queued" : "steered"
         if (attempt === STAGE_PROBE_ATTEMPTS - 1) return "absent"
@@ -577,8 +621,8 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   async function withdrawOnce(engine: EngineClient, ref: StagedInputRef): Promise<boolean> {
     const signal = AbortSignal.any([AbortSignal.timeout(5_000), engineGone.signal])
     try {
-      await cancelStagedInput(engine, ref, signal)
-      return (await probeStagedInput(engine, ref, signal)).kind !== "pending"
+      await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, signal))
+      return (await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, signal), probeOutcome)).kind !== "pending"
     } catch {
       return false
     }
@@ -594,13 +638,13 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     if (!engineExited && association.activation === "requested") {
       while (!engineExited) {
         try {
-          await cancelStagedInput(engine, ref, engineGone.signal)
-          const state = await probeStagedInput(engine, ref, engineGone.signal)
+          await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, engineGone.signal))
+          const state = await runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, engineGone.signal), probeOutcome)
           if (state.kind === "pending") { await pause(200, engineGone.signal); continue }
           if (state.kind === "delivered") {
-            await engine.session.interrupt({ sessionID: ref.sessionID }, { signal: engineGone.signal })
-            await engine.experimental.session.wait({ sessionID: ref.sessionID }, { signal: engineGone.signal })
-            const result = await readAutomationTurnResult(engine, ref, engineGone.signal).catch(() => undefined)
+            await runStep(runId, "session.interrupt", () => engine.session.interrupt({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
+            await runStep(runId, "session.wait", () => engine.experimental.session.wait({ sessionID: ref.sessionID }, { signal: engineGone.signal }))
+            const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, engineGone.signal), resultOutcome).catch(() => undefined)
             if (result?.settled && result.outcome === "succeeded") return okRecord(task, { at, runId, association, durationMs: duration() }, result.reply)
           }
           return endedRecord(task, { at, runId, association, durationMs: duration() }, endRequest!, interrupted)
@@ -629,7 +673,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
   async function waitAndSettle(engine: EngineClient, ref: StagedInputRef): Promise<AutomationRunRecord> {
     while (true) {
       try {
-        await waitAutomationTurn(engine, ref.sessionID, controller.signal, (id, signal) => waitCloudRuns(engine, id, signal), (next) => setStage(next))
+        await runStep(runId, "session.wait", () => waitAutomationTurn(engine, ref.sessionID, controller.signal, (id, signal) => waitCloudRuns(engine, id, signal), (next) => setStage(next)))
         break
       } catch {
         if (endRequest) return await endAfterActivation(engine, ref)
@@ -641,7 +685,7 @@ async function executeTask(task: AutomationTask, run: ActiveRun, at: string): Pr
     setStage("result")
     let result: AutomationTurnResult | undefined
     for (let attempt = 0; attempt < RESULT_READ_ATTEMPTS && !result; attempt++) {
-      try { result = await readAutomationTurnResult(engine, ref, controller.signal) }
+      try { result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, controller.signal), resultOutcome) }
       catch { if (endRequest) return await endAfterActivation(engine, ref); await pause(500, controller.signal) }
     }
     if (!result || !result.settled) return { at, runId, status: "unconfirmed", stage: "result", durationMs: duration(), association, ...sessionTarget(ref.sessionID) }
@@ -739,12 +783,13 @@ async function recheck(task: AutomationTask, record: AutomationRunRecord, readyW
   const engine = engineClient(server)
   const ref = { sessionID: association.sessionId, promptID: association.promptId }
   const signal = AbortSignal.timeout(RECHECK_READY_MS)
-  let state = await probeStagedInput(engine, ref, signal).catch(() => undefined)
+  const probe = () => runStep(runId, "session.inbox.probe", () => probeStagedInput(engine, ref, signal), probeOutcome).catch(() => undefined)
+  let state = await probe()
   if (!state) return record
   if (state.kind === "pending") {
     // 被放弃的原输入:只读与撤回,不调任何会唤起执行的操作。撤回之后它不会再来(只发过一次 POST)。
-    await cancelStagedInput(engine, ref, signal).catch(() => {})
-    state = await probeStagedInput(engine, ref, signal).catch(() => undefined)
+    await runStep(runId, "session.inbox.cancel", () => cancelStagedInput(engine, ref, signal)).catch(() => {})
+    state = await probe()
     if (!state || state.kind === "pending") return record
     unreceipted.delete(runId)
   }
@@ -757,7 +802,7 @@ async function recheck(task: AutomationTask, record: AutomationRunRecord, readyW
     if (request) return settleRecord(task, endedRecord(task, { ...base, association }, request, undefined))
     return settleRecord(task, { ...base, status: "failed", association, ...sessionTarget(ref.sessionID), summary: "原输入没有送达引擎,这次运行没有开始" })
   }
-  const result = await readAutomationTurnResult(engine, ref, signal).catch(() => undefined)
+  const result = await runStep(runId, "session.messages", () => readAutomationTurnResult(engine, ref, signal), resultOutcome).catch(() => undefined)
   if (!result?.settled) return record
   if (result.outcome === "succeeded") return settleRecord(task, okRecord(task, { ...base, association }, result.reply))
   if (association.endRequest) return settleRecord(task, endedRecord(task, { ...base, association }, association.endRequest, undefined))

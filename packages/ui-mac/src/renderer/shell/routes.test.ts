@@ -30,9 +30,9 @@ describe("shell route handling", () => {
 
 describe("turn notifications", () => {
   const on = { agent: true, permissions: true, errors: true }
-  const idle = { type: "session.idle", properties: { sessionID: "s" } } as never
+  const idle = { type: "session.idle", properties: { sessionID: "s", owner: "user" } } as never
   const asked = { type: "permission.asked", properties: { sessionID: "s", permission: "bash" } } as never
-  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } } as never
+  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } }, owner: "user" } } as never
 
   test("each kind notifies only when its switch is on", () => {
     expect(notificationFor(idle, on)?.kind).toBe("agent")
@@ -54,9 +54,9 @@ describe("turn notifications", () => {
 })
 
 describe("turn sounds", () => {
-  const idle = { type: "session.idle", properties: { sessionID: "s" } } as never
+  const idle = { type: "session.idle", properties: { sessionID: "s", owner: "user" } } as never
   const asked = { type: "permission.asked", properties: { sessionID: "s", permission: "bash" } } as never
-  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } } as never
+  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } }, owner: "user" } } as never
   const sounds = CODEPUPPY_SETTINGS_DEFAULTS.sounds
 
   test("each kind picks the user's clip only when its sound switch is on", () => {
@@ -75,6 +75,17 @@ describe("turn sounds", () => {
     expect(remindsFor(failed, parentOf)).toBe(false)
     expect(remindsFor(asked, parentOf)).toBe(true)
     expect(remindsFor(idle, () => undefined)).toBe(true)
+  })
+
+  // DESIGN-desktop-execution-feedback §4.1:自动化回合由自动化自己的结局通知负责;归属不确定的回合不提醒完成。
+  test("automation-owned turns neither remind completion nor error; an unknown owner never reminds completion", () => {
+    const with_ = (event: { type: string; properties: Record<string, unknown> }, owner: string) => ({ ...event, properties: { ...event.properties, owner } }) as never
+    const idleEvent = { type: "session.idle", properties: { sessionID: "s" } }
+    const errorEvent = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } }
+    expect(remindsFor(with_(idleEvent, "automation"), () => undefined)).toBe(false)
+    expect(remindsFor(with_(idleEvent, "unknown"), () => undefined)).toBe(false)
+    expect(remindsFor(with_(errorEvent, "automation"), () => undefined)).toBe(false)
+    expect(remindsFor(with_(errorEvent, "unknown"), () => undefined)).toBe(true)
   })
 
   test("the clips ship with ui-mac itself, including every default", () => {

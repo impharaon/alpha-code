@@ -11,7 +11,7 @@ related: [ADR-002, ADR-019, B/PA-7, B/PA-22]
 1. **显式通道** —— 云任务 dispatch(`CloudJobEnvelope.input/objective`,经 MCP facade 或 `window.api.cloud.dispatch`);
 2. **隐式通道** —— platform-pays 模型代理:登录默认走平台代付,**每条 prompt(含 agent 读进上下文的文件内容)持续出境**(R7 升级提醒)。
 
-与 [[B16]](parked)分工:**C9 = 技术边界(本 ADR),B16 = 法律同意/告知**。B16 重启时直接消费本 ADR 的挂钩点。
+与 [[B16]]（parked）分工:**C9 = 技术边界(本 ADR),B16 = 法律同意/告知**。B16 重启时直接消费本 ADR 的挂钩点。
 
 ## 决策(全部 alpha 自有文件,零改上游)
 1. **显式通道·diff-only 优先**:凡向云传代码的任务(code-review 等 pipeline),A 侧产出 contract 时**默认 diff-only**(`git diff` 范围),不传全库;「全库/目录上传」不提供(与 NON_GOALS 精神一致,需求出现再议)。dispatch skill 的 contract 模板按此写死。

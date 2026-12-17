@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { spawnSync } from "node:child_process"
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { cachePath, publish } from "../../resources/video-mcp/cache"
@@ -129,9 +130,71 @@ test("cancelling a transcript kills the speech worker process and settles only a
  const source={sourceId:"tone"} as Parameters<typeof recognizeAudio>[0]
  const error=await recognizeAudio(source,{file,samples:48000,offsetMs:0},models,{chunks:[],save:async()=>{}}).catch((error:unknown)=>error)
  expect(error).toMatchObject({name:"AbortError"})
- // Settling waits for the worker's exit, so no worker process of this test remains once the cancellation is reported.
- if(process.platform!=="win32"){
-  const {spawnSync}=await import("node:child_process")
-  expect(spawnSync("pgrep",["-P",String(process.pid),"-f","--speech-worker"]).stdout.toString().trim()).toBe("")
- }
+ // Settling waits for the worker's exit: the decoded audio can be removed at once (Windows refuses while a handle is
+ // open) and no worker process of this test remains.
+ await unlink(file)
+ if(process.platform!=="win32")expect(workers().status).toBe(1)
+})
+
+// pgrep exits 0 when a child of this test still runs the worker, 1 when none does (2 would be a usage error).
+const workers=()=>spawnSync("pgrep",["-P",String(process.pid),"-f","--","--speech-worker"])
+
+test.skipIf(process.platform==="win32")("a worker that dies while its result is being saved rejects the transcript without an unhandled IPC error",async()=>{
+ const {recognizeAudio}=await import("../../resources/video-mcp/audio")
+ const file=path.join(root,"silent-crash.f32")
+ await writeFile(file,new Uint8Array(new Float32Array(48000).buffer))
+ const models={...runtime,component:async(name:unknown)=>({path:path.join(root,`missing-${String(name)}`),digest:String(name)})}
+ const source={sourceId:"silent-crash"} as Parameters<typeof recognizeAudio>[0]
+ const outcome=recognizeAudio(source,{file,samples:48000,offsetMs:0},models,{chunks:[],save:async()=>{
+  // The worker is waiting for this save's reply; it disappears before the reply can be sent.
+  spawnSync("pkill",["-KILL","-P",String(process.pid),"-f","--","--speech-worker"])
+  while(workers().status===0)await Bun.sleep(10)
+ }})
+ await expect(outcome).rejects.toThrow("Speech worker exited")
+})
+
+test("digital-silence regions: only runs of at least 2 s of exact zero split the track, with 0.25 s kept on each side",async()=>{
+ const {nonZeroRegions}=await import("../../resources/video-mcp/speech-worker")
+ const samples=new Float32Array(16000*10)
+ samples.fill(0.1,0,16000)
+ // A 1.5 s exact-zero pause stays inside the region; a single 2^-24 sample after 3 s of zero is still a region.
+ samples.fill(0.1,40000,48000)
+ samples[96000]=2**-24
+ expect(nonZeroRegions(samples)).toEqual([[0,52000],[92000,100001]])
+ expect(nonZeroRegions(new Float32Array(64000))).toEqual([])
+})
+
+test("speaker clustering attributes nobody when no cluster has a measurable voice",async()=>{
+ const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ // Every turn was too short to embed (and one embedding is not finite): diarization cluster numbers are not people.
+ const broken={vector:Float32Array.from({length:16},()=>Number.NaN),weight:1}
+ expect(clusterSpeakers(turns([0,1,2]),[{speaker:0,cleanMs:300,embeddings:[]},{speaker:1,cleanMs:300,embeddings:[broken]},{speaker:2,cleanMs:300,embeddings:[]}])).toEqual([])
+})
+
+test("words spoken while an unattributed voice overlaps a person get no speaker; the rest of that person's turn keeps it",async()=>{
+ const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {composeSegments}=await import("../../resources/video-mcp/audio")
+ // B talks over A for one second and has no clean (non-overlapped) audio to embed.
+ const spans=[{startMs:0,endMs:10000,speaker:0},{startMs:5000,endMs:6000,speaker:1}]
+ const speakers=clusterSpeakers(spans,[voice(0,9000,0),{speaker:1,cleanMs:0,embeddings:[]}])
+ expect(speakers).toEqual([{startMs:0,endMs:5000,speaker:0},{startMs:6000,endMs:10000,speaker:0}])
+ const parts=[{text:"One.",startMs:1000,endMs:2000,language:"en"},{text:"Two.",startMs:5200,endMs:5800,language:"en"},{text:"Three.",startMs:7000,endMs:8000,language:"en"}]
+ expect(composeSegments(parts,speakers,"source").map(segment=>[segment.text,segment.speaker])).toEqual([["One.","speaker-1"],["Two.",null],["Three.","speaker-1"]])
+})
+
+test("under a strong channel bias a short third speaker keeps a label, cross-talk gets none and one person's short turns join up",async()=>{
+ const {clusterSpeakers}=await import("../../resources/video-mcp/speech-worker")
+ const {composeSegments}=await import("../../resources/video-mcp/audio")
+ const bias=1.5
+ // A talks for 100 s; B speaks four 1.8 s turns, each its own diarization cluster between digital silences;
+ // C announces for 5 s; D is 1 s of unrelated cross-talk. Every raw cosine between them is above 0.55.
+ const spans=[
+  {startMs:0,endMs:9000,speaker:0},
+  ...[10000,13000,16000,19000].map((startMs,index)=>({startMs,endMs:startMs+1800,speaker:1+index})),
+  {startMs:22000,endMs:27000,speaker:5},
+  {startMs:28000,endMs:29000,speaker:6},
+ ]
+ const voices=[voice(0,100000,0,{bias}),...[1,2,3,4].map(speaker=>voice(speaker,1800,1,{bias,windows:1,seed:speaker*13})),voice(5,5000,2,{bias,windows:2}),voice(6,1000,3,{bias,windows:1})]
+ const parts=[0,10000,13000,16000,19000,22000,28000].map((startMs,index)=>({text:`Turn ${index}.`,startMs:startMs+100,endMs:startMs+900,language:"en"}))
+ expect(composeSegments(parts,clusterSpeakers(spans,voices),"source").map(segment=>segment.speaker)).toEqual(["speaker-1","speaker-2","speaker-2","speaker-2","speaker-2","speaker-3",null])
 })

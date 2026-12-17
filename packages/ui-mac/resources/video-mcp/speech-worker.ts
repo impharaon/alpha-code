@@ -70,6 +70,8 @@ export type SpeakerVoice = { speaker: number; cleanMs: number; embeddings: { vec
 
 /** Merge threshold of the two-stage speaker clustering, frozen on the speaker calibration recordings (#2023). */
 const MERGE_THRESHOLD = 0.175
+/** Looser distance within which a below-support cluster still joins its nearest dominant speaker. */
+const SUPPORT_THRESHOLD = 0.55
 
 /** The PCM cache is ours; bounded reads avoid readFile's whole-Buffer size limit. */
 export async function readAudioSamples(file:string,count:number){
@@ -100,24 +102,31 @@ export function chunkLanguage(speech: readonly {start:number;end:number}[], star
   return speech.some(span=>span.end > start && span.start < end) ? identify() : undefined
 }
 
-/** Groups diarized clusters into speakers. Clusters with at least 3 s of clean speech merge agglomeratively while the
- * channel-invariant distance (each cluster's own Empirical-Bayes cohesion against the cross-cluster similarity, with
- * an upper confidence bound) stays within the frozen threshold. Speakers below the minimum support join their nearest
- * dominant speaker when similar (cosine >= 0.25); otherwise a >= 3 s cluster stays its own speaker and shorter
- * cross-talk is left unattributed (no span, so its words get no speaker). */
+/** Groups diarized clusters into speakers with the channel-invariant distance: each cluster's own Empirical-Bayes
+ * cohesion against the cross-cluster similarity, with an upper confidence bound, so a recording-wide channel bias that
+ * raises every cosine alike neither merges different people nor splits one person.
+ * 1. Clusters under 3 s first merge among themselves (one person's short turns between digital silences).
+ * 2. Clusters with at least 3 s of clean speech merge agglomeratively within the frozen threshold.
+ * 3. Speakers below the minimum support join their nearest dominant speaker within the looser support threshold;
+ *    otherwise a >= 3 s cluster stays its own speaker and shorter cross-talk is left unattributed.
+ * Where an unattributed or different speaker overlaps a span, that stretch is removed, so words spoken there get no
+ * speaker (design §4.3: overlap stays unknown). */
 export function clusterSpeakers(spans: readonly SpeakerSpan[], voices: readonly SpeakerVoice[]): SpeakerSpan[] {
   if (!spans.length || voices.length <= 1) return [...spans]
   const nodes = voices.map((voice) => {
-    const sum = new Float32Array(voice.embeddings[0]?.vector.length ?? 0)
-    for (const embedding of voice.embeddings)
+    const embeddings = voice.embeddings.filter(
+      (embedding) => embedding.weight > 0 && embedding.vector.every((value) => Number.isFinite(value)),
+    )
+    const sum = new Float32Array(embeddings[0]?.vector.length ?? 0)
+    for (const embedding of embeddings)
       for (let index = 0; index < sum.length; index++) sum[index]! += embedding.weight * embedding.vector[index]!
     return {
       members: [voice.speaker],
       cleanMs: voice.cleanMs,
-      w1: voice.embeddings.reduce((total, embedding) => total + embedding.weight, 0),
-      w2: voice.embeddings.reduce((total, embedding) => total + embedding.weight * embedding.weight, 0),
+      w1: embeddings.reduce((total, embedding) => total + embedding.weight, 0),
+      w2: embeddings.reduce((total, embedding) => total + embedding.weight * embedding.weight, 0),
       sum,
-      unit: voice.embeddings.length ? unit(sum) : undefined,
+      unit: embeddings.length ? unit(sum) : undefined,
     }
   })
   const totalCleanMs = voices.reduce((total, voice) => total + voice.cleanMs, 0)
@@ -132,12 +141,12 @@ export function clusterSpeakers(spans: readonly SpeakerSpan[], voices: readonly 
         )
       : 0.45
   const embedded = nodes.flatMap((node) => (node.unit ? [{ ...node, unit: node.unit }] : []))
-  if (!embedded.length) return [...spans]
-  if (embedded.length === 1)
-    return spans.filter((span) => span.speaker === embedded[0]!.members[0]).map((span) => ({ ...span, speaker: 0 }))
-  const cohesion = (node: (typeof embedded)[number]) =>
+  // No voice could be measured: nobody is attributed rather than numbering diarization clusters as people.
+  if (!embedded.length) return []
+  type Cluster = (typeof embedded)[number]
+  const cohesion = (node: Cluster) =>
     (Math.max(0, dot(node.sum, node.sum) - node.w2) + 2 * prior) / (Math.max(0, node.w1 * node.w1 - node.w2) + 2)
-  const distance = (left: (typeof embedded)[number], right: (typeof embedded)[number]) => {
+  const distance = (left: Cluster, right: Cluster) => {
     const leftCohesion = cohesion(left)
     const rightCohesion = cohesion(right)
     const within = 0.5 * (leftCohesion + rightCohesion)
@@ -147,49 +156,79 @@ export function clusterSpeakers(spans: readonly SpeakerSpan[], voices: readonly 
     const bound = 0.05 * Math.sqrt(Math.max(0, leftSquare * rightSquare - leftCohesion * rightCohesion))
     return (within - across + bound) / Math.max(0.05, 1 - within)
   }
-  const hasMajor = embedded.some((node) => node.cleanMs >= 3000)
-  const clusters = hasMajor ? embedded.filter((node) => node.cleanMs >= 3000) : embedded
-  const minor = hasMajor ? embedded.filter((node) => node.cleanMs < 3000) : []
-  while (clusters.length > 1) {
-    const best = clusters
-      .flatMap((left, i) => clusters.slice(i + 1).map((right, offset) => ({ i, j: i + 1 + offset, value: distance(left, right) })))
-      .reduce((winner, pair) => (pair.value < winner.value ? pair : winner))
-    if (best.value > MERGE_THRESHOLD) break
-    const left = clusters[best.i]!
-    const right = clusters[best.j]!
-    const sum = left.sum.map((value, index) => value + right.sum[index]!)
-    clusters[best.i] = {
-      members: [...left.members, ...right.members],
-      cleanMs: left.cleanMs + right.cleanMs,
-      w1: left.w1 + right.w1,
-      w2: left.w2 + right.w2,
-      sum,
-      unit: unit(sum),
+  const agglomerate = (initial: Cluster[]) => {
+    const clusters = [...initial]
+    while (clusters.length > 1) {
+      const best = clusters
+        .flatMap((left, i) => clusters.slice(i + 1).map((right, offset) => ({ i, j: i + 1 + offset, value: distance(left, right) })))
+        .reduce((winner, pair) => (pair.value < winner.value ? pair : winner))
+      // NaN never merges.
+      if (!(best.value <= MERGE_THRESHOLD)) break
+      const left = clusters[best.i]!
+      const right = clusters[best.j]!
+      const sum = left.sum.map((value, index) => value + right.sum[index]!)
+      clusters[best.i] = {
+        members: [...left.members, ...right.members],
+        cleanMs: left.cleanMs + right.cleanMs,
+        w1: left.w1 + right.w1,
+        w2: left.w2 + right.w2,
+        sum,
+        unit: unit(sum),
+      }
+      clusters.splice(best.j, 1)
     }
-    clusters.splice(best.j, 1)
+    return clusters
   }
+  const coalesced = [
+    ...embedded.filter((node) => node.cleanMs >= 3000),
+    ...agglomerate(embedded.filter((node) => node.cleanMs < 3000)),
+  ]
+  const hasMajor = coalesced.some((node) => node.cleanMs >= 3000)
+  const clusters = agglomerate(hasMajor ? coalesced.filter((node) => node.cleanMs >= 3000) : coalesced)
+  const minor = hasMajor ? coalesced.filter((node) => node.cleanMs < 3000) : []
   const minimumMs = Math.min(10000, 0.05 * totalCleanMs)
   const hasDominant = clusters.some((cluster) => cluster.cleanMs >= minimumMs)
   const dominant = hasDominant ? clusters.filter((cluster) => cluster.cleanMs >= minimumMs) : clusters
   const supported = hasDominant ? clusters.filter((cluster) => cluster.cleanMs < minimumMs) : []
   const mapping = new Map(dominant.flatMap((cluster, index) => cluster.members.map((member) => [member, index] as const)))
-  const nearest = (vector: Float32Array) =>
+  const nearest = (candidate: Cluster) =>
     dominant
-      .map((cluster, index) => ({ index, cosine: dot(vector, cluster.unit) }))
-      .reduce((winner, candidate) => (candidate.cosine > winner.cosine ? candidate : winner))
+      .map((cluster, index) => ({ index, distance: distance(candidate, cluster) }))
+      .reduce((winner, other) => (other.distance < winner.distance ? other : winner))
   let independent = dominant.length
   for (const cluster of supported) {
-    const match = nearest(cluster.unit)
-    const target = match.cosine >= 0.25 ? match.index : independent++
+    const match = nearest(cluster)
+    const target = match.distance <= SUPPORT_THRESHOLD ? match.index : independent++
     for (const member of cluster.members) mapping.set(member, target)
   }
-  for (const node of minor) {
-    const match = nearest(node.unit)
-    if (match.cosine >= 0.25) mapping.set(node.members[0]!, match.index)
+  for (const cluster of minor) {
+    const match = nearest(cluster)
+    if (match.distance <= SUPPORT_THRESHOLD) for (const member of cluster.members) mapping.set(member, match.index)
   }
+  const conflicts = spans.flatMap((left, index) =>
+    spans.slice(index + 1).flatMap((right) => {
+      const startMs = Math.max(left.startMs, right.startMs)
+      const endMs = Math.min(left.endMs, right.endMs)
+      const conflicting = left.speaker !== right.speaker && mapping.get(left.speaker) !== mapping.get(right.speaker)
+      return conflicting && endMs > startMs ? [[startMs, endMs] as const] : []
+    }),
+  )
   return spans.flatMap((span) => {
     const speaker = mapping.get(span.speaker)
-    return speaker === undefined ? [] : [{ ...span, speaker }]
+    if (speaker === undefined) return []
+    return conflicts
+      .reduce<[number, number][]>(
+        (kept, [startMs, endMs]) =>
+          kept.flatMap(([start, end]) =>
+            endMs <= start || startMs >= end
+              ? [[start, end]]
+              : ([[start, Math.min(end, startMs)], [Math.max(start, endMs), end]] as [number, number][]).filter(
+                  (piece) => piece[1] > piece[0],
+                ),
+          ),
+        [[span.startMs, span.endMs]],
+      )
+      .map(([startMs, endMs]) => ({ startMs, endMs, speaker }))
   })
 }
 
@@ -446,7 +485,7 @@ async function recognize(input: WorkerInput) {
 
 /** Runs of at least 2 s of exact digital zero split the track; each kept region retains 0.25 s of padding on both
  * sides, so any non-zero sample, however weak, stays in a region. */
-function nonZeroRegions(samples: Float32Array) {
+export function nonZeroRegions(samples: Float32Array) {
   const minimumRun = 2 * SAMPLE_RATE
   const pad = Math.round(0.25 * SAMPLE_RATE)
   const regions: [number, number][] = []

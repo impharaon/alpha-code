@@ -29,3 +29,6 @@ sources either: that build is byte-identical to the shipped 0.3.9 server.js (9aa
 speaker clustering), resources/video-mcp/audio.ts spawns it over IPC and resources/video-mcp/assets.ts moves the speech recipe to
 video-local-v3; dist-video rebuilt with build-video-mcp.ts buildVideoMcp() and only the video-mcp/server.js and video-mcp/speech-worker.js
 digests updated.
+2026-12-17 (#2023, #2028 r2): review fixes in resources/video-mcp/audio.ts (spawn/IPC failure handling) and speech-worker.ts (speaker
+clustering stage 2 and overlap handling); dist-video rebuilt with buildVideoMcp() and only the video-mcp/server.js and
+video-mcp/speech-worker.js digests updated.

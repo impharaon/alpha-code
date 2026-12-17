@@ -242,13 +242,18 @@ export async function recognizeAudio(
     stdio: ["ignore", "ignore", "pipe", "ipc"],
     windowsHide: true,
   })
-  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-    child.once("close", (code, signal) => resolve({ code, signal })),
-  )
+  const ended = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>()
+  child.once("close", (code, signal) => ended.resolve({ code, signal }))
+  const closed = ended.promise
   let stderr = ""
-  child.stderr!.on("data", (data: Buffer) => (stderr = (stderr + data.toString("utf8")).slice(-2000)))
+  // stderr is null when the process could not be created at all.
+  child.stderr?.on("data", (data: Buffer) => (stderr = (stderr + data.toString("utf8")).slice(-2000)))
+  let settled = false
+  // A reply that completes after the worker was killed or went away is dropped; a send error is never thrown.
+  const send = (message: unknown) => {
+    if (!settled && child.connected) child.send(message as Parameters<typeof child.send>[0], () => {})
+  }
   return new Promise<{ segments: TranscriptSegment[]; assets: string[] }>((resolve, reject) => {
-    let settled = false
     // Every outcome waits for the process to be gone, so its handle on audio.file is closed before the caller removes it.
     const settle = (outcome: () => void) => {
       if (settled) return
@@ -259,7 +264,12 @@ export async function recognizeAudio(
     }
     const cancel = () => settle(() => reject(new DOMException("Media processing cancelled", "AbortError")))
     runtime.signal.addEventListener("abort", cancel, { once: true })
-    child.once("error", (error) => settle(() => reject(error)))
+    // Persistent: a later IPC error must not become an unhandled "error" event in the resident service.
+    child.on("error", (error) => {
+      // A process that was never created may never emit "close".
+      if (child.pid === undefined) ended.resolve({ code: null, signal: null })
+      settle(() => reject(error))
+    })
     void closed.then((exit) =>
       settle(() => reject(new Error(`Speech worker exited ${exit.code ?? exit.signal}${stderr ? `: ${stderr.trim()}` : ""}`))),
     )
@@ -268,18 +278,18 @@ export async function recognizeAudio(
         runtime.signal.throwIfAborted()
         if (message.kind === "chunk" || message.kind === "speakers") {
           await recovery.save(message.kind, message.value)
-          child.send({ kind: "saved" })
+          send({ kind: "saved" })
         }
         if (message.kind === "progress")
           await runtime.progress(message.value as Parameters<VideoRuntime["progress"]>[0])
-        if (message.kind === "whisper") child.send({ kind: "whisper", value: await runtime.component("whisper") })
+        if (message.kind === "whisper") send({ kind: "whisper", value: await runtime.component("whisper") })
         if (message.kind === "result") settle(() => resolve(message.value as { segments: TranscriptSegment[]; assets: string[] }))
         if (message.kind === "error") settle(() => reject(new Error(String(message.value))))
       } catch (error) {
         settle(() => reject(error))
       }
     })
-    child.send({
+    send({
       kind: "init",
       value: {
         sourceId: source.sourceId,

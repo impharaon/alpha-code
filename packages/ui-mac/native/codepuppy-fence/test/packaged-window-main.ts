@@ -974,9 +974,29 @@ async function run() {
   // unregistered directory. Reload is setup; the subsequent picker must not reload again.
   const restoredAlias = join(root, "restored-alias")
   symlinkSync(directories.rewritten, restoredAlias)
+  // The pickers above leave new-chat drafts. AC-08 starts from a real conversation the user opens: the slow-open session (back in
+  // its folder since the honest reload), clicked in the left column under its project — trusted input, no route or storage writes.
+  const opened = (await api("GET", `/api/session/${selected}`)).data
+  assert(opened.location.directory === directories.slow, "slow-open session is not in its folder before AC-08")
+  const openedTitle = String(opened.title)
+  await waitFor(
+    () => evaluate<boolean>(`[...${project("slow")}.querySelectorAll('.cs-item .cs-hit')].filter(el=>el.textContent.trim()===${JSON.stringify(openedTitle)}).length===1`),
+    "slow-open session row",
+  )
+  await click(sessionRow("slow", openedTitle))
+  await waitFor(
+    () =>
+      evaluate<boolean>(
+        `${sessionRow("slow", openedTitle)}?.getAttribute('aria-current')==='page' && !!document.querySelector('[data-codepuppy-session-workspace]') && (JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))?.route ?? '').includes(${JSON.stringify(`/session/`)})`,
+      ),
+    "slow-open session active from the left column",
+  )
   const currentPlace = await evaluate<{ route: string }>("JSON.parse(sessionStorage.getItem('codepuppy.place.v1'))")
   const restoredSession = /\/session\/([^/?]+)/.exec(currentPlace.route)?.[1]
-  assert(restoredSession, "residual session route missing")
+  assert(restoredSession === selected, "the active session is not the one opened from the left column")
+  // Same conversation, same server segment as the window launched it after the first send.
+  assert(currentPlace.route.split("?")[0] === place.route.split("?")[0], "the opened session route differs from the launched one")
+  assert(loads === baseline.loads && engine!.pid === baseline.pid, "opening the session changed the window or engine")
   await rewrite(restoredSession, restoredAlias)
   const beforeRestore = loads
   win.webContents.reload()

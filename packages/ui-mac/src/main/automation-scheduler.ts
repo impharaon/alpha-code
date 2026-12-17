@@ -252,7 +252,7 @@ function newRunId(taskId: string, at: Date): string {
 
 /**
  * 落盘一条运行记录并按结局发系统通知:只有「这次写入把它从待确认(或尚无记录)变成已知终态」才通知一次,
- * 再读回已有终态不再发;待确认不发失败通知,手动停止不通知(BR-01)。
+ * 再读回已有终态不再发;待确认不发失败通知,手动停止(含停止后补核读到已完成)不通知(BR-01)。
  */
 function settleRecord(task: AutomationTask, record: AutomationRunRecord): AutomationRunRecord {
   const merged = recordAutomationRun(task.id, record)
@@ -261,7 +261,9 @@ function settleRecord(task: AutomationTask, record: AutomationRunRecord): Automa
   // 通知只消费已落盘的转换:没写进去时磁盘上仍是待确认,之后补核读回再通知那一次。
   const transitioned = written && (!merged?.previous || merged.previous.status === "unconfirmed")
   getLogger().log("automation: run settled", { runId: record.runId, status: record.status, stage: record.stage, reasonCode: record.reasonCode, transitioned, written })
-  if (transitioned && stored.status !== "unconfirmed" && stored.status !== "stopped" && task.notify.system) {
+  // 手动停止不通知:补核读到原回合其实已完成(结局与产出照常保留)也不发(AC-02)。
+  const userStopped = stored.status === "stopped" || stored.association?.endRequest === "user-stop"
+  if (transitioned && stored.status !== "unconfirmed" && !userStopped && task.notify.system) {
     const notification = new Notification({ title: `⏱ ${task.name}`, body: stored.summary ?? (stored.status === "ok" ? "已完成" : "运行失败") })
     notification.on("click", () => { const win = BrowserWindow.getAllWindows()[0]; win?.show(); win?.focus() })
     notification.show()

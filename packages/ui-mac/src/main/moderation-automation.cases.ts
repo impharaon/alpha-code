@@ -798,7 +798,7 @@ test("AC-02 唤起之后停止:先撤回同一项、精确读到已送达再中�
   expect(notices).toEqual([])
 })
 
-test("AC-02 停止收尾时引擎读不到:运行位继续占着;停止意图先落盘,换代时缺证记待确认、不发失败通知;原回合其实已在旧代完成 ⇒ 补核记成功、通知一次", async () => {
+test("AC-02 停止收尾时引擎读不到:运行位继续占着;停止意图先落盘,换代时缺证记待确认、不发失败通知;原回合其实已在旧代完成 ⇒ 补核记成功、可查看真实结局,手动停止仍不通知", async () => {
   freshRun()
   expect(saveAutomation(notifiedTask("stop-dark")).ok).toBe(true)
   const entered = Promise.withResolvers<void>()
@@ -820,12 +820,13 @@ test("AC-02 停止收尾时引擎读不到:运行位继续占着;停止意图先
   expect(pending).toMatchObject({ status: "unconfirmed", stage: "stop", association: { endRequest: "user-stop" } })
   expect(automationRunningSince("stop-dark")).toBeNull()
   expect(notices).toEqual([])
-  // 新一代引擎读得到了:原回合在旧代已经跑完(没被中断)⇒ 保留完成结果,通知一次;再读回不重复。
+  // 新一代引擎读得到了:原回合在旧代已经跑完(没被中断)⇒ 保留完成结果与停止意图;这次是用户手动停的,不发系统通知(AC-02)。
   engine.faults.read = 0
-  expect(await recheckAutomationRun("stop-dark", pending.runId!)).toMatchObject({ ok: true, record: { status: "ok", runId: pending.runId } })
-  expect(notices).toHaveLength(1)
+  expect(await recheckAutomationRun("stop-dark", pending.runId!)).toMatchObject({ ok: true, record: { status: "ok", runId: pending.runId, association: { endRequest: "user-stop" } } })
+  expect(getAutomation("stop-dark")!.lastRun).toMatchObject({ status: "ok", runId: pending.runId })
+  expect(notices).toEqual([])
   await recheckAutomationRun("stop-dark", pending.runId!)
-  expect(notices).toHaveLength(1)
+  expect(notices).toEqual([])
 })
 
 test("AC-02 停止后已中断但结局读断、随后换代:记待确认;补核读到原回合被中断 ⇒ 记已停止,手动停止不通知", async () => {

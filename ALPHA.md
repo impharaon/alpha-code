@@ -8,17 +8,17 @@
 
 `alpha-code` 只拥有桌面产品与本地运行时集成。关联仓库:
 
-- [`alpha-work`](https://github.com/jinjunnn/alpha-work):产品组合目标、跨仓父需求与治理标准;
-- [`alpha-platform`](https://github.com/jinjunnn/alpha-platform):模型网关、云执行、计量与多租户强制;
-- [`alpha-web`](https://github.com/jinjunnn/alpha-web):公共站点、身份、计费体验与 Catalog;
-- [`alpha-code-plugin`](https://github.com/jinjunnn/alpha-code-plugin):Claude Code plugin 包装与分发。
+- [`alpha-work`](https://github.com/impharaon/alpha-work):产品组合目标、跨仓父需求与治理标准;
+- [`alpha-platform`](https://github.com/impharaon/alpha-platform):模型网关、云执行、计量与多租户强制;
+- [`alpha-web`](https://github.com/impharaon/alpha-web):公共站点、身份、计费体验与 Catalog;
+- [`alpha-code-plugin`](https://github.com/impharaon/alpha-code-plugin):Claude Code plugin 包装与分发。
 
 活跃需求、Bug、任务和验收状态只在
-[`alpha-code` Issues](https://github.com/jinjunnn/alpha-code/issues) 与
-[`Alpha Delivery`](https://github.com/users/jinjunnn/projects/2) 管理。跨仓
+[`alpha-code` Issues](https://github.com/impharaon/alpha-code/issues) 与
+[`Alpha Delivery`](https://github.com/users/impharaon/projects/2) 管理。跨仓
 Outcome 的父 Issue 在 `alpha-work`;本仓只保留本仓拥有的 Issue。长期目标见
 [`.claude/rules/GOALS.md`](.claude/rules/GOALS.md),统一规范见
-[`alpha-work`](https://github.com/jinjunnn/alpha-work/tree/main/governance)。本地
+[`alpha-work`](https://github.com/impharaon/alpha-work/tree/main/governance)。本地
 Markdown 不再复制活跃 backlog、优先级、负责人或 Sprint 状态。
 
 ## 模型:fork + 只增不改
@@ -63,4 +63,4 @@ cd packages/ui-mac && bun run dev    # 开 Mac 应用窗口
 - **自有 `@codepuppy/ext` 必须预 bundle 成自包含 JS**(把 `@opencode-ai/plugin` 内联),否则会撞上同一道 Node 加载生 TS 的墙。见 **ADR-006**。
 
 ## 升级 opencode
-GitHub 网页 **Sync fork**,或 `gh repo sync jinjunnn/alpha-code --branch dev`,或等每日 Action。然后 `git checkout alpha && git merge dev`。详见 `.claude/rules/DECISIONS.md` 的 **ADR-005**。
+GitHub 网页 **Sync fork**,或 `gh repo sync impharaon/alpha-code --branch dev`,或等每日 Action。然后 `git checkout alpha && git merge dev`。详见 `.claude/rules/DECISIONS.md` 的 **ADR-005**。

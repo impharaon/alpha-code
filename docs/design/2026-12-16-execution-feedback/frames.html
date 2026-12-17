@@ -1,0 +1,3492 @@
+<!doctype html>
+<html lang="zh-Hans" data-color-scheme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code Puppy 执行反馈与状态呈现（评审稿 2026-12-16）</title>
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/design-system/components.css" />
+<style>
+  /* ── 画框外评审外壳（不属于产品界面，只消费 --a-* 令牌） ── */
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--a-bg-subtle);
+    color: var(--a-text);
+    font-family: var(--a-font-sans);
+    line-break: strict;
+    overflow-x: hidden;
+  }
+  .fx-bar {
+    position: sticky;
+    top: 0;
+    z-index: 2000;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    min-height: 52px;
+    padding: 8px 20px;
+    background: color-mix(in srgb, var(--a-bg-canvas) 92%, transparent);
+    backdrop-filter: blur(12px);
+    box-shadow: inset 0 -1px 0 var(--a-border);
+  }
+  .fx-bar b {
+    font-size: var(--a-text-md);
+    font-weight: var(--a-weight-semibold);
+    white-space: nowrap;
+  }
+  .fx-bar nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    min-width: 0;
+  }
+  .fx-bar nav a {
+    padding: 5px 10px;
+    border-radius: var(--a-radius-sm);
+    color: var(--a-text-secondary);
+    text-decoration: none;
+    font-size: var(--a-text-sm);
+    white-space: nowrap;
+  }
+  .fx-bar nav a:hover,
+  .fx-bar nav a.is-cur {
+    background: var(--a-overlay-hover);
+    color: var(--a-text);
+    font-weight: var(--a-weight-medium);
+  }
+  .fx-bar .end {
+    margin-left: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .fx-wrap {
+    width: min(1440px, 100%);
+    margin: 0 auto;
+    padding: 24px 0 88px;
+  }
+  .fx-pad {
+    padding-inline: 24px;
+  }
+  .fx-intro h1 {
+    margin: 0 0 8px;
+    font-size: var(--a-text-2xl);
+    font-weight: var(--a-weight-semibold);
+    letter-spacing: -0.015em;
+    line-height: var(--a-leading-tight);
+  }
+  .fx-intro-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+    font-size: var(--a-text-sm);
+    color: var(--a-text-secondary);
+  }
+  .fx-rel {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+    gap: 12px;
+  }
+  .fx-rel > div {
+    padding: 14px 16px;
+    border-radius: var(--a-radius-lg);
+    background: var(--a-bg-canvas);
+    box-shadow: inset 0 0 0 1px var(--a-border);
+    font-size: var(--a-text-sm);
+    color: var(--a-text-secondary);
+    line-height: 1.65;
+  }
+  .fx-rel b {
+    display: block;
+    margin-bottom: 6px;
+    color: var(--a-text);
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-semibold);
+  }
+  .fx-rel ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+  .fx-rel li + li { margin-top: 4px; }
+  .fx-sec {
+    scroll-margin-top: 64px;
+    margin-top: 48px;
+  }
+  .fx-sec-h {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px 12px;
+    margin-bottom: 12px;
+  }
+  .fx-sec-h h2 {
+    margin: 0;
+    font-size: var(--a-text-xl);
+    font-weight: var(--a-weight-semibold);
+  }
+  .fx-sec-h code {
+    font-family: var(--a-font-mono);
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+  }
+  .fx-demo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    margin-bottom: 12px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-secondary);
+  }
+  .fx-demo-grp {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .fx-frame {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+  }
+  .fx-subgrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+    gap: 16px;
+    margin-top: 20px;
+  }
+  .fx-cmp {
+    margin: 0;
+    padding: 16px 20px 20px;
+    border-radius: var(--a-radius-xl);
+    background: var(--a-bg-canvas);
+    box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-sm);
+    min-width: 0;
+  }
+  .fx-cmp > figcaption {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 14px;
+    font-size: var(--a-text-sm);
+    font-weight: var(--a-weight-semibold);
+    color: var(--a-text);
+  }
+  .fx-cmp > figcaption .end {
+    margin-left: auto;
+    display: inline-flex;
+    gap: 6px;
+    font-weight: var(--a-weight-normal);
+  }
+  .fx-cmp.full {
+    grid-column: 1 / -1;
+  }
+
+  /* ── 响应式画框尺寸（在 1440 / 1280 / 960 视口下均为零页面横滚） ── */
+  .ui-root .fr.ef-fr {
+    width: min(1440px, 100%);
+    height: 820px;
+    border-radius: 14px;
+  }
+  .ui-root.is-1280 .fr.ef-fr {
+    width: min(1280px, 100%);
+    height: 760px;
+  }
+  .ui-root.is-narrow .fr.ef-fr {
+    width: min(960px, 100%);
+    height: 780px;
+  }
+  @media (max-width: 1440px) {
+    .ui-root .fr.ef-fr { border-radius: 0; box-shadow: 0 0 0 1px var(--a-border); }
+  }
+  .ui-root.is-narrow .fr.ef-fr { border-radius: 14px; box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-overlay); }
+  .ui-root.is-narrow .fr.ef-fr .cs { width: 220px; }
+  .ui-root.is-narrow .fr.ef-fr .tb-title { left: calc(var(--a-rail-w) + 220px + 16px); }
+  .ui-root.is-narrow .fr.ef-fr .page-in { padding: 24px 20px 36px; }
+  .ui-root.is-narrow .fr.ef-fr .rr { width: 320px; }
+  .ui-root.is-narrow .fr.ef-fr .tlv-in { width: calc(100% - 32px); }
+  .ui-root.is-narrow .fr.ef-fr .dock { padding: 0 16px 14px; }
+  @media (max-width: 1080px) {
+    .ui-root .fr.ef-fr .cs { width: 212px; }
+    .ui-root .fr.ef-fr .page-in { padding: 24px 20px 36px; }
+    .ui-root .fr.ef-fr .rr { width: 320px; }
+  }
+
+  /* ── 减少动态偏好 ── */
+  @media (prefers-reduced-motion: reduce) {
+    .ui-status.running .d::after,
+    .ui-skel,
+    .ui-btn.is-loading::after,
+    .ui-root .spin { animation: none !important; }
+  }
+
+  /* ── 组件增量（均归属既有 design-system 组件，只消费 --a-*） ── */
+
+  /* AppShell / ContextualSidebar 容器查询与细节 */
+  .ef-main-cq {
+    container-type: inline-size;
+    container-name: main;
+  }
+  .ui-root .main.ef-main-split {
+    flex-direction: row;
+  }
+  .ef-main-split > .page {
+    flex: 1;
+    min-width: 0;
+    container-type: inline-size;
+    container-name: main;
+  }
+  .ef-main-split > .page .page-in {
+    padding: 24px 20px 36px;
+  }
+  a.ui-btn,
+  a.ui-badge {
+    text-decoration: none;
+  }
+  .ef-side-btn {
+    width: 100%;
+    text-align: left;
+  }
+  .ui-root .cs-item.two {
+    height: auto;
+    min-height: 44px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+  .ui-root .cs-item.two .stack small {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ui-root .cs-filter .ui-seg-item {
+    min-width: 0;
+    padding: 0 4px;
+    gap: 4px;
+  }
+  .ef-search-btn {
+    width: calc(100% - 20px);
+    text-align: left;
+  }
+  .ui-root .page-in.fluid { max-width: 1000px; }
+  .ui-root .page-in.centered { max-width: 720px; padding: 32px 24px 48px; }
+  .ui-root .ui-entity {
+    flex-wrap: wrap;
+    row-gap: 12px;
+    margin-bottom: 20px;
+  }
+  .ui-root .ui-entity h2 {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ui-root .ui-entity .sub {
+    flex-wrap: wrap;
+    gap: 6px 14px;
+  }
+  .ui-root .ui-entity .sub > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ui-root .ui-entity .acts {
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+  .ef-kv-sub {
+    margin-top: 2px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    font-weight: var(--a-weight-normal);
+  }
+  .ef-kv-wrap .ui-kv dd {
+    white-space: normal;
+  }
+
+  /* Tabs 计数与间距 */
+  .ef-tabs-gap { margin: 20px 0 16px; }
+  .ui-tab .cnt {
+    color: var(--a-text-tertiary);
+    font-weight: var(--a-weight-normal);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* DataTable 增量：自动化运行记录（固定列宽、结果省略、右侧操作不被挤走） */
+  .ef-run-table {
+    width: 100%;
+    table-layout: fixed;
+  }
+  .ef-run-table col.c-time { width: 112px; }
+  .ef-run-table col.c-status { width: 124px; }
+  .ef-run-table col.c-dur { width: 68px; }
+  .ef-run-table col.c-summary { width: auto; }
+  .ef-run-table col.c-act { width: 124px; }
+  .ef-run-table td {
+    height: auto;
+    min-height: 44px;
+    padding: 8px 12px;
+    vertical-align: middle;
+  }
+  .ef-run-table tbody tr {
+    cursor: pointer;
+  }
+  .ef-run-table tbody tr.is-selected td {
+    background: var(--a-overlay-selected);
+  }
+  .ef-run-summary {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ef-run-acts {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    width: 100%;
+  }
+  .ef-run-table td.c-act-cell {
+    padding-left: 6px;
+    padding-right: 8px;
+    text-align: right;
+  }
+  .ef-run-table-foot {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 40px;
+    padding: 8px 12px;
+  }
+  @container main (max-width: 680px) {
+    .ef-run-table col.c-dur,
+    .ef-run-table th.c-dur-h,
+    .ef-run-table td.c-dur-c { display: none; }
+    .ef-run-table col.c-time { width: 104px; }
+    .ef-run-table col.c-status { width: 116px; }
+    .ef-run-table col.c-act { width: 112px; }
+  }
+  @container main (max-width: 520px) {
+    .ef-run-table col.c-summary,
+    .ef-run-table th.c-sum-h,
+    .ef-run-table td.c-sum-c { display: none; }
+    .ef-run-table col.c-time { width: 34%; }
+    .ef-run-table col.c-status { width: 34%; }
+    .ef-run-table col.c-act { width: 32%; }
+  }
+  @container main (max-width: 560px) {
+    .ui-kv { grid-template-columns: 1fr; }
+    .ui-kv > div + div { box-shadow: inset 0 1px 0 var(--a-border-faint); }
+  }
+
+  /* Sheet 增量：本次结果抽屉（承接 CloudJobResultSheet） */
+  .ef-sheet-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: 19;
+    background: var(--a-scrim);
+  }
+  .ef-sheet {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(580px, calc(100% - 16px));
+    z-index: 20;
+    background: var(--a-surface-raised);
+    box-shadow: var(--a-shadow-overlay), inset 1px 0 0 var(--a-border);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .ef-sheet.is-static {
+    position: relative;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    flex: none;
+    width: min(560px, 54%);
+    z-index: 10;
+    box-shadow: inset 1px 0 0 var(--a-border), var(--a-shadow-sm);
+  }
+  .ef-sheet-h {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 52px;
+    padding: 8px 14px 8px 20px;
+    border-bottom: 1px solid var(--a-border-faint);
+    flex: none;
+  }
+  .ef-sheet-h h3 {
+    margin: 0;
+    font-size: var(--a-text-lg);
+    font-weight: var(--a-weight-semibold);
+    min-width: 0;
+  }
+  .ef-sheet-b {
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 14px 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ef-sheet-b > * {
+    flex: none;
+  }
+  .ef-sheet-b .ui-kv {
+    overflow: visible;
+  }
+  .ef-sheet-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .ef-sheet-actions {
+    margin-left: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .ef-card {
+    padding: 12px 14px;
+    border-radius: var(--a-radius-lg);
+    background: var(--a-bg-subtle);
+    box-shadow: inset 0 0 0 1px var(--a-border-faint);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ef-card-h {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .ef-card-h b {
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-semibold);
+    color: var(--a-text);
+  }
+  .ef-card-h .end {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ef-card p {
+    margin: 0;
+    font-size: var(--a-text-base);
+    color: var(--a-text-secondary);
+    line-height: 1.6;
+  }
+  .ef-reply-box {
+    padding: 12px 14px;
+    border-radius: var(--a-radius-md);
+    background: var(--a-surface);
+    box-shadow: inset 0 0 0 1px var(--a-border);
+    color: var(--a-text);
+    font-size: var(--a-text-md);
+    line-height: 1.65;
+  }
+  .ef-sec-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--a-text-sm);
+    font-weight: var(--a-weight-semibold);
+    color: var(--a-text);
+    margin-bottom: 6px;
+  }
+  .ef-file-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    padding: 6px 12px;
+    min-width: 0;
+  }
+  .ef-file-row + .ef-file-row {
+    box-shadow: inset 0 1px 0 var(--a-border-faint);
+  }
+  .ef-file-row .tx {
+    flex: 1;
+    min-width: 0;
+  }
+  .ef-file-row .nm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-medium);
+    color: var(--a-text);
+    word-break: break-word;
+  }
+  .ef-file-row .sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    margin-top: 2px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+  }
+  .ef-file-row .acts {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ef-diag-wrap {
+    border-radius: var(--a-radius-lg);
+    border: 1px solid var(--a-border);
+    background: var(--a-surface);
+    overflow: hidden;
+  }
+  .ef-diag-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: var(--a-text-sm);
+    font-weight: var(--a-weight-medium);
+    color: var(--a-text);
+    text-align: left;
+  }
+  .ef-diag-btn:hover { background: var(--a-overlay-hover); }
+  .ef-diag-body {
+    padding: 12px 14px 14px;
+    border-top: 1px solid var(--a-border-faint);
+    background: var(--a-bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ef-diag-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .ef-preview-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--a-border-faint);
+  }
+  .ef-preview-tbl {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--a-border);
+    border-radius: var(--a-radius-md);
+    background: var(--a-surface);
+  }
+  .ef-preview-tbl table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--a-text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-preview-tbl th,
+  .ef-preview-tbl td {
+    padding: 7px 10px;
+    text-align: left;
+    border-bottom: 1px solid var(--a-border-faint);
+    white-space: nowrap;
+  }
+  .ef-preview-tbl th {
+    background: var(--a-bg-subtle);
+    color: var(--a-text-tertiary);
+    font-weight: var(--a-weight-medium);
+  }
+  .ef-preview-tbl tr:last-child td { border-bottom: 0; }
+
+  /* Form / 新建自动化时间校验（承接 AutomationNewForm） */
+  .ef-mark-bad {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: var(--a-radius-xs);
+    background: var(--a-error-subtle);
+    color: var(--a-error-on-subtle);
+    font-weight: var(--a-weight-medium);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-native-select,
+  .ef-native-time {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--a-radius-sm);
+    border: 0;
+    background: var(--a-surface);
+    box-shadow: inset 0 0 0 1px var(--a-border), var(--a-shadow-xs);
+    color: var(--a-text);
+    font-family: var(--a-font-sans);
+    font-size: var(--a-text-base);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-native-time.is-invalid,
+  .ef-native-select.is-invalid {
+    box-shadow: inset 0 0 0 1px var(--a-error), 0 0 0 3px var(--a-error-subtle);
+  }
+  .ef-upcoming {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 16px;
+    font-size: var(--a-text-sm);
+  }
+  .ef-form-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px 12px;
+    margin-top: 24px;
+  }
+  .ef-disabled-note {
+    font-size: var(--a-text-xs);
+    color: var(--a-error-on-subtle);
+  }
+
+  /* DropdownMenu 锚点定位（与 0.3.7 一致） */
+  .ef-menu-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 399;
+    background: transparent;
+  }
+  .ef-menu-pop {
+    position: fixed;
+    z-index: 400;
+    min-width: 196px;
+    max-width: 260px;
+  }
+  .ui-option.ef-opt-col {
+    height: auto;
+    min-height: 32px;
+    padding: 6px 8px;
+    align-items: flex-start;
+  }
+  .ui-option.ef-opt-col .opt-tx {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+    white-space: normal;
+  }
+  .ui-option.ef-opt-col .opt-sub {
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    line-height: 1.35;
+  }
+
+  /* Timeline 增量：正常流空回合、宽代码/宽表局部横滚、历史安装卡（承接 SessionTimeline / ToolCallCard / Prose） */
+  .ef-tlv {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .ef-tlv .tlv-in {
+    min-width: 0;
+    padding: 16px 0 14px;
+    gap: 12px;
+  }
+  .ef-turn {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+  .ef-turn .msg-ai p {
+    margin: 0 0 6px;
+  }
+  .ef-turn .msg-ai p:last-child {
+    margin-bottom: 0;
+  }
+  .ef-turn .ui-tool-h {
+    height: auto;
+    min-height: 36px;
+    padding: 6px 10px;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .ef-turn .ui-tool-h .acts {
+    white-space: nowrap;
+  }
+  .ui-root .fr.ef-fr[data-mode="chat"] .dock {
+    padding-top: 8px;
+    border-top: 1px solid var(--a-border-faint);
+    background: var(--a-bg-canvas);
+  }
+  .ef-msg-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-empty-turn {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 8px 12px;
+    border-radius: var(--a-radius-md);
+    background: var(--a-error-subtle);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a-error) 22%, transparent);
+    min-width: 0;
+  }
+  .ef-empty-turn > .ic {
+    color: var(--a-error);
+  }
+  .ef-empty-turn > .ui-btn {
+    margin-left: auto;
+  }
+  .ef-empty-turn .tx {
+    flex: 1 1 200px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ef-empty-turn .tx b {
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-medium);
+    color: var(--a-error-on-subtle);
+  }
+  .ef-empty-turn .tx span {
+    font-size: var(--a-text-xs);
+    color: var(--a-text-secondary);
+  }
+  .ef-tl-code {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .ef-tl-code pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    white-space: pre;
+    font-family: var(--a-font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--a-text);
+  }
+  .ef-tl-tbl {
+    min-width: 0;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--a-border);
+    border-radius: var(--a-radius-md);
+    background: var(--a-surface);
+  }
+  .ef-tl-tbl table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: var(--a-text-sm);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-tl-tbl th,
+  .ef-tl-tbl td {
+    padding: 9px 16px;
+    text-align: left;
+    border-bottom: 1px solid var(--a-border-faint);
+    white-space: nowrap;
+  }
+  .ef-tl-tbl th {
+    background: var(--a-bg-subtle);
+    color: var(--a-text-tertiary);
+    font-size: var(--a-text-xs);
+    font-weight: var(--a-weight-medium);
+  }
+  .ef-tl-tbl tr:last-child td { border-bottom: 0; }
+  .ef-install-facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px 16px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--a-border-faint);
+    background: var(--a-bg-subtle);
+  }
+  .ef-install-fact {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .ef-install-fact .k {
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+  }
+  .ef-install-fact .v {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--a-text-sm);
+    color: var(--a-text);
+  }
+  .ef-step-fail {
+    color: var(--a-warning-on-subtle);
+  }
+  .ef-step-i.recovered::before {
+    background: var(--a-warning);
+    box-shadow: none;
+  }
+  .ef-dock-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 6px 10px;
+    border-radius: var(--a-radius-md);
+    background: var(--a-bg-subtle);
+    box-shadow: inset 0 0 0 1px var(--a-border-faint);
+    font-size: var(--a-text-xs);
+    color: var(--a-text-secondary);
+  }
+  .ef-dock-status .end {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ef-edit-target {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px 0;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-secondary);
+  }
+  .ui-composer textarea.ef-ta {
+    display: block;
+    width: 100%;
+    min-height: 48px;
+    padding: 12px 16px 4px;
+    border: 0;
+    background: transparent;
+    color: var(--a-text);
+    font-family: var(--a-font-sans);
+    font-size: var(--a-text-md);
+    line-height: var(--a-leading-normal);
+    resize: none;
+  }
+  .ui-composer textarea.ef-ta::placeholder { color: var(--a-text-tertiary); }
+  .ui-queue-i {
+    height: auto;
+    min-height: 32px;
+    padding: 4px 4px 4px 8px;
+  }
+  .ui-queue-i .q-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ef-hero {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 24px;
+    gap: 16px;
+    min-height: 0;
+  }
+  .ef-hero h2 {
+    margin: 0 0 4px;
+    font-size: var(--a-text-2xl);
+    font-weight: var(--a-weight-medium);
+  }
+  .ef-hero-box {
+    width: min(640px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ef-rr-body {
+    flex: 1;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ef-rr-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .ef-rr-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 10px;
+    border-radius: var(--a-radius-md);
+    text-align: left;
+    background: var(--a-surface);
+    box-shadow: inset 0 0 0 1px var(--a-border-faint);
+  }
+  .ef-rr-item:hover { background: var(--a-overlay-hover); }
+  .ef-rr-item.is-hi {
+    background: var(--a-info-subtle);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--a-info) 30%, transparent);
+  }
+  .ef-rr-item .tx { flex: 1; min-width: 0; }
+  .ef-rr-item .nm { font-size: var(--a-text-sm); font-weight: var(--a-weight-medium); color: var(--a-text); }
+  .ef-rr-item .sub { font-size: var(--a-text-xs); color: var(--a-text-tertiary); margin-top: 2px; }
+
+  /* 定制中心增量（承接 0.3.7 四频道、连接器行、来源标签与 AsyncBoundary） */
+  .ef-catalog {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 24px;
+  }
+  @container main (max-width: 660px) {
+    .ef-catalog { grid-template-columns: 1fr; }
+  }
+  .ef-dir {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 64px;
+    padding: 10px 12px;
+    border-radius: var(--a-radius-lg);
+    background: var(--a-surface);
+    box-shadow: inset 0 0 0 1px var(--a-border);
+    min-width: 0;
+  }
+  .ef-dir .tx { flex: 1; min-width: 0; }
+  .ef-dir .nm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-medium);
+    color: var(--a-text);
+  }
+  .ef-dir .ds {
+    margin-top: 3px;
+    font-size: var(--a-text-sm);
+    color: var(--a-text-secondary);
+    line-height: 1.45;
+  }
+  .ef-dir .act {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    min-width: 36px;
+  }
+  .ef-conn-row {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) minmax(140px, 210px) auto auto;
+    align-items: center;
+    gap: 10px 14px;
+    min-height: 60px;
+    padding: 10px 16px;
+  }
+  .ef-conn-row + .ef-conn-row {
+    box-shadow: inset 0 1px 0 var(--a-border-faint);
+  }
+  .ef-conn-row .tx { min-width: 0; }
+  .ef-conn-row .nm {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--a-text-base);
+    font-weight: var(--a-weight-medium);
+  }
+  .ef-conn-row .ds {
+    margin-top: 2px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+  }
+  .ef-conn-row .st {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .ef-conn-row .st-sub {
+    padding-left: 14px;
+    font-size: var(--a-text-xs);
+    color: var(--a-text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+  .ef-conn-row .st-sub.ok { color: var(--a-success-on-subtle); }
+  .ef-conn-row .st-sub.err { color: var(--a-error-on-subtle); }
+  @container main (max-width: 680px) {
+    .ef-conn-row {
+      grid-template-columns: 32px minmax(0, 1fr) auto;
+    }
+    .ef-conn-row .st { grid-column: 2 / 4; }
+    .ef-conn-row .act { grid-column: 2; justify-self: start; }
+  }
+  .fx-cmp .ef-conn-row {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    padding: 10px 14px;
+  }
+  .fx-cmp .ef-conn-row .st { grid-column: 2 / 4; }
+  .fx-cmp .ef-conn-row .act-wrap { display: inline-flex; align-items: center; gap: 10px; }
+  .ui-badge.auth {
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--a-radius-xs);
+    background: none;
+    box-shadow: inset 0 0 0 1px var(--a-border);
+    color: var(--a-text-secondary);
+    font-weight: var(--a-weight-normal);
+  }
+  .ef-hub-search {
+    width: min(260px, 100%);
+  }
+  .ef-source-notice {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .ef-skel-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+  }
+  .ef-skel-row + .ef-skel-row {
+    box-shadow: inset 0 1px 0 var(--a-border-faint);
+  }
+  .ef-skel-circle {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--a-radius-md);
+    flex: none;
+  }
+  .ef-skel-lines {
+    flex: 1;
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  /* ── 18px 大字号验证模式（在画框内放大正文与控件字号，检验无裁切与零横滚） ── */
+  body.is-18px .fr.ef-fr,
+  body.is-18px .fx-cmp {
+    font-size: 18px;
+  }
+  body.is-18px .fr.ef-fr .ui-table,
+  body.is-18px .fr.ef-fr .msg-ai,
+  body.is-18px .fr.ef-fr .msg-user,
+  body.is-18px .fr.ef-fr .ui-notice,
+  body.is-18px .fr.ef-fr .sr-row .t,
+  body.is-18px .fr.ef-fr .ui-kv dd,
+  body.is-18px .fr.ef-fr .ef-reply-box,
+  body.is-18px .fr.ef-fr .ef-dir .nm,
+  body.is-18px .fr.ef-fr .ef-file-row .nm,
+  body.is-18px .fx-cmp .sr-row .t,
+  body.is-18px .fx-cmp .ef-conn-row .nm {
+    font-size: 18px;
+  }
+  body.is-18px .fr.ef-fr .ui-status,
+  body.is-18px .fr.ef-fr .ui-btn--sm,
+  body.is-18px .fr.ef-fr .ui-btn--xs,
+  body.is-18px .fr.ef-fr .ui-tab,
+  body.is-18px .fr.ef-fr .ui-badge:not(.count),
+  body.is-18px .fr.ef-fr .ef-dir .ds,
+  body.is-18px .fr.ef-fr .ef-tl-tbl table,
+  body.is-18px .fr.ef-fr .ui-queue-i,
+  body.is-18px .fx-cmp .ui-status,
+  body.is-18px .fx-cmp .ui-btn--sm {
+    font-size: 15px;
+    height: auto;
+    min-height: 28px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  body.is-18px .fr.ef-fr .ui-notice > .ic {
+    margin-top: 0.25em;
+  }
+  .ui-root.is-18px .fr.ef-fr {
+    height: 880px;
+  }
+  body.is-18px .fr.ef-fr .ui-table th,
+  body.is-18px .fr.ef-fr .ui-kv dt,
+  body.is-18px .fr.ef-fr .ef-kv-sub,
+  body.is-18px .fr.ef-fr .ui-table-foot,
+  body.is-18px .fr.ef-fr .sr-row .s,
+  body.is-18px .fr.ef-fr .ef-empty-turn .tx span,
+  body.is-18px .fr.ef-fr .ef-conn-row .st-sub {
+    font-size: 14px;
+  }
+  body.is-18px .fr.ef-fr .ui-tabs { height: auto; min-height: 42px; }
+  body.is-18px .fr.ef-fr .ui-seg-item { height: auto; min-height: 28px; padding-top: 3px; padding-bottom: 3px; font-size: 13px; }
+  body.is-18px .fr.ef-fr .ef-run-table col.c-time { width: 136px; }
+  body.is-18px .fr.ef-fr .ef-run-table col.c-status { width: 154px; }
+  body.is-18px .fr.ef-fr .ef-run-table col.c-dur { width: 78px; }
+  body.is-18px .fr.ef-fr .ef-run-table col.c-act { width: 148px; }
+  body.is-18px .fr.ef-fr .ef-run-table td { padding: 10px 8px; }
+  body.is-18px .fr.ef-fr .ef-run-table th { padding: 8px; height: auto; }
+  body.is-18px .fr.ef-fr .cs { width: 256px; }
+  body.is-18px .fr.ef-fr .ui-entity h2 { font-size: 24px; }
+  body.is-18px .fr.ef-fr .ef-conn-row {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+  }
+  body.is-18px .fr.ef-fr .ef-conn-row .st { grid-column: 2 / 4; }
+  body.is-18px .fr.ef-fr .ef-conn-row .act { grid-column: 2; justify-self: start; }
+  body.is-18px.is-narrow .fr.ef-fr .cs { width: 224px; }
+  body.is-18px.is-narrow .fr.ef-fr .ef-run-table col.c-dur,
+  body.is-18px.is-narrow .fr.ef-fr .ef-run-table th.c-dur-h,
+  body.is-18px.is-narrow .fr.ef-fr .ef-run-table td.c-dur-c { display: none; }
+  /* 窄内容或 18px 下 #result 的静态抽屉以叠层打开，避免左列过窄 */
+  .ui-root.is-narrow .main.ef-main-split,
+  .ui-root.is-18px .main.ef-main-split {
+    flex-direction: column;
+  }
+  .ui-root.is-narrow .main.ef-main-split > .page,
+  .ui-root.is-18px .main.ef-main-split > .page {
+    container-type: normal;
+  }
+  .ui-root.is-narrow .main.ef-main-split .ef-sheet.is-static,
+  .ui-root.is-18px .main.ef-main-split .ef-sheet.is-static {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(560px, calc(100% - 24px));
+    box-shadow: var(--a-shadow-overlay), inset 1px 0 0 var(--a-border);
+  }
+</style>
+</head>
+<body class="ui-root">
+
+<!-- 内联 lucide 线性图标（24 网格）与品牌图标，零外部请求 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+  <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></symbol>
+  <symbol id="i-blocks" viewBox="0 0 24 24"><rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+  <symbol id="i-file-sheet" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M8 13h2"/><path d="M14 13h2"/><path d="M8 17h2"/><path d="M14 17h2"/></symbol>
+  <symbol id="i-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
+  <symbol id="i-square" viewBox="0 0 24 24"><rect width="12" height="12" x="6" y="6" rx="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15a.8.8 0 0 0 1.2.7l12.2-7.5a.8.8 0 0 0 0-1.4L8.2 3.8A.8.8 0 0 0 7 4.5z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+  <symbol id="i-loader" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+  <symbol id="i-bot" viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></symbol>
+  <symbol id="i-package" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7"/><path d="m7.5 4.27 9 5.15"/></symbol>
+  <symbol id="i-circle-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+  <symbol id="i-git-compare" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-compass" viewBox="0 0 24 24"><path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z"/><circle cx="12" cy="12" r="10"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="b-word" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="15" height="19" rx="2" fill="#2B7CD3"/><path d="M6.5 8.8h15v6.4h-15z" fill="#185ABD"/><path d="M14 2.5h5.5a2 2 0 0 1 2 2v4.3H14z" fill="#41A5EE"/><rect x="2.5" y="6.5" width="11" height="11" rx="1.8" fill="#185ABD"/><path d="M4.6 9.2h1.6l.85 3.6.95-3.6h1.4l.95 3.6.85-3.6h1.55l-1.6 5.6h-1.45L8 11.3l-.95 3.5H5.6z" fill="#fff"/></symbol>
+  <symbol id="b-excel" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="15" height="19" rx="2" fill="#21A366"/><path d="M6.5 8.8h15v6.4h-15z" fill="#107C41"/><path d="M14 2.5h5.5a2 2 0 0 1 2 2v4.3H14z" fill="#33C481"/><rect x="2.5" y="6.5" width="11" height="11" rx="1.8" fill="#107C41"/><path d="M5.3 9.2h2l1.1 2 1.1-2h1.9l-1.95 2.8 2 2.8h-2l-1.15-2.05-1.15 2.05h-1.95l2-2.8z" fill="#fff"/></symbol>
+  <symbol id="b-ppt" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="15" height="19" rx="2" fill="#ED6C47"/><path d="M14 2.5h5.5a2 2 0 0 1 2 2v4.3H14z" fill="#FF8F6B"/><path d="M6.5 15.2h15v4.3a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z" fill="#D35230"/><rect x="2.5" y="6.5" width="11" height="11" rx="1.8" fill="#C43E1C"/><path d="M6.1 9.2h2.6c1.35 0 2.15.72 2.15 1.86 0 1.2-.86 1.92-2.2 1.92h-1v1.82H6.1zm1.55 1.2v1.4h.9c.5 0 .8-.26.8-.7s-.3-.7-.8-.7z" fill="#fff"/></symbol>
+  <symbol id="b-pdf" viewBox="0 0 24 24"><path d="M6 2.5h8.5l5 5v12.5a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 20V4A1.5 1.5 0 0 1 6 2.5z" fill="#E5322D"/><path d="M14.5 2.5v4a1 1 0 0 0 1 1h4z" fill="#F58A86"/><path d="M8 17.6c1.6-1.1 3.1-3.9 3.6-6.4.3-1.5-.4-1.9-.8-1.3-.5.8.2 3.1 1.9 4.8 1.2 1.2 3 1.7 3.4 1 .3-.6-.9-1.2-3.2-1-2.5.2-4.6 1.5-5 2.3-.2.5.1.8.1.6z" fill="none" stroke="#fff" stroke-width="1.1" stroke-linejoin="round"/></symbol>
+</svg>
+
+<header class="fx-bar" aria-label="评审导航与视口切换">
+  <b>执行反馈样张</b>
+  <nav aria-label="场景锚点">
+    <a href="#runs">运行记录</a>
+    <a href="#result">本次结果</a>
+    <a href="#conversation">对话与时间线</a>
+    <a href="#connections">定制与连接</a>
+  </nav>
+  <div class="end">
+    <div class="ui-seg sm" role="radiogroup" aria-label="画框宽度">
+      <button type="button" class="ui-seg-item" role="radio" data-fx-size="1440" aria-checked="true"><span class="num">1440×900</span></button>
+      <button type="button" class="ui-seg-item" role="radio" data-fx-size="1280" aria-checked="false"><span class="num">1280×800</span></button>
+      <button type="button" class="ui-seg-item" role="radio" data-fx-size="narrow" aria-checked="false">窄内容</button>
+    </div>
+    <div class="ui-seg sm" role="radiogroup" aria-label="正文大小">
+      <button type="button" class="ui-seg-item" role="radio" data-fx-text="default" aria-checked="true">默认字号</button>
+      <button type="button" class="ui-seg-item" role="radio" data-fx-text="18" aria-checked="false"><span class="num">18px</span></button>
+    </div>
+    <div class="ui-seg sm" role="radiogroup" aria-label="外观主题">
+      <button type="button" class="ui-seg-item" role="radio" data-fx-theme="light" aria-checked="true"><svg class="ic s12" aria-hidden="true"><use href="#i-sun"/></svg>浅色</button>
+      <button type="button" class="ui-seg-item" role="radio" data-fx-theme="dark" aria-checked="false"><svg class="ic s12" aria-hidden="true"><use href="#i-moon"/></svg>深色</button>
+    </div>
+  </div>
+</header>
+
+<main class="fx-wrap">
+  <div class="fx-intro fx-pad">
+    <h1>桌面端执行反馈与状态呈现</h1>
+    <div class="fx-intro-meta">
+      <span class="ui-badge warning">评审稿，待批准</span>
+      <span>2026-12-16 增量草案</span>
+      <span>完全离线本地文件</span>
+      <span>不代表最终已批准规格，技术行为待审计结论确认</span>
+    </div>
+    <section class="fx-rel" aria-label="与上一稿的关系">
+      <div>
+        <b>继承</b>
+        <ul>
+          <li>沿用 2026-12-04 已批 V2 样张与设计系统的外壳几何、墨色主按钮、七态状态词与唯一预览位。</li>
+          <li>沿用 2026-12-07 交互收敛稿的排队条单「⋯」菜单与全幅预览结构。</li>
+          <li>沿用 2026-12-10 0.3.7 样张的定制中心四频道、来源标签与扩展包详情页签结构。</li>
+          <li>直接引用仓库唯一组件样式表与令牌，未改动未涉及控件的位置与类型。</li>
+        </ul>
+      </div>
+      <div>
+        <b>本次增量</b>
+        <ul>
+          <li>自动化运行记录固定时间、状态与右侧「查看结果」，点击该行直接打开结果抽屉，并区分「核对结果」与「重新执行」。</li>
+          <li>空筛选同步清空主区详情，非法时间标出原文片段并等待修正，统计口径区分已结束与运行中。</li>
+          <li>时间线连续空回合回归正常文档流，宽代码与宽表局部横滚，队列标明「将在下一步接入」，停止立即呈现「正在停止」。</li>
+          <li>右栏跨运行与预览切换保留「本次产出」，历史安装卡分开展示当次结果与当前连接。</li>
+          <li>定制中心保留其余来源结果并提供单源重试，同名助手保留来源标签，PDF 重测给出独立结果与时间，加载中不误报为空。</li>
+        </ul>
+      </div>
+      <div>
+        <b>组件库与原因</b>
+        <ul>
+          <li>全部组合自既有标准组件，不新增独立卡片样式或私有令牌，不新增用户限制或独立设置项。</li>
+          <li>所有样例均来自脱敏后的真机测试记录，不含真实会话编号、本机路径、正文或个人项目内容。</li>
+          <li>样本中的「正式报告」仅在归属已核对且受权时展示，未核实时降级隐藏主报告入口。</li>
+        </ul>
+      </div>
+    </section>
+  </div>
+
+  <!-- ═══════════════════ 1 · #runs ═══════════════════ -->
+  <section class="fx-sec" id="runs" aria-labelledby="h-runs">
+    <div class="fx-pad">
+      <div class="fx-sec-h">
+        <h2 id="h-runs">自动化运行记录与计划校验</h2>
+        <code>#runs</code>
+      </div>
+      <div class="fx-demo" aria-label="运行记录演示控制">
+        <span class="fx-demo-grp">
+          <span>视图</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="自动化视图">
+            <button type="button" class="ui-seg-item" role="radio" data-runs-view="standup" aria-checked="true">每日站会摘要</button>
+            <button type="button" class="ui-seg-item" role="radio" data-runs-view="reply" aria-checked="false">定时回复核验</button>
+            <button type="button" class="ui-seg-item" role="radio" data-runs-view="cloud-empty" aria-checked="false">云端空筛选</button>
+            <button type="button" class="ui-seg-item" role="radio" data-runs-view="new-invalid" aria-checked="false">新建时间校验</button>
+          </span>
+        </span>
+        <span class="fx-demo-grp">
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-runs-toggle-active>切换运行中行</button>
+        </span>
+      </div>
+    </div>
+    <div class="fx-frame" id="mount-runs" data-shot="runs"></div>
+  </section>
+
+  <!-- ═══════════════════ 2 · #result ═══════════════════ -->
+  <section class="fx-sec" id="result" aria-labelledby="h-result">
+    <div class="fx-pad">
+      <div class="fx-sec-h">
+        <h2 id="h-result">单次运行结果与诊断历史</h2>
+        <code>#result</code>
+      </div>
+      <div class="fx-demo" aria-label="结果状态演示控制">
+        <span class="fx-demo-grp">
+          <span>运行状态</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="结果抽屉状态">
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-0900" aria-checked="true">已存部分结果</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1214-0900" aria-checked="false">成功有报告</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0230" aria-checked="false">仅答复无报告</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0231" aria-checked="false">正在核对</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1216-0900" aria-checked="false">运行中</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="t-1216-0232" aria-checked="false">已停止</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-key="r-1215-2134" aria-checked="false">真实失败</button>
+          </span>
+        </span>
+        <span class="fx-demo-grp" id="res-auth-grp">
+          <span>主报告归属</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="主报告归属状态">
+            <button type="button" class="ui-seg-item" role="radio" data-res-auth="verified" aria-checked="true">已核对</button>
+            <button type="button" class="ui-seg-item" role="radio" data-res-auth="unverified" aria-checked="false">未核实</button>
+          </span>
+        </span>
+      </div>
+    </div>
+    <div class="fx-frame" id="mount-result" data-shot="result"></div>
+    <div class="fx-pad">
+      <div class="fx-subgrid">
+        <figure class="fx-cmp full" id="result-diagnostics" data-shot="result-diagnostics">
+          <figcaption>
+            <span>设置与诊断（当前问题与历史记录分列）</span>
+            <span class="end">
+              <span class="ui-seg sm" role="radiogroup" aria-label="当前未恢复问题">
+                <button type="button" class="ui-seg-item" role="radio" data-diag-cur="0" aria-checked="true">当前正常</button>
+                <button type="button" class="ui-seg-item" role="radio" data-diag-cur="1" aria-checked="false">有 1 项未恢复</button>
+              </span>
+            </span>
+          </figcaption>
+          <div id="mount-diag"></div>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════════ 3 · #conversation ═══════════════════ -->
+  <section class="fx-sec" id="conversation" aria-labelledby="h-conversation">
+    <div class="fx-pad">
+      <div class="fx-sec-h">
+        <h2 id="h-conversation">对话时间线、控制反馈与产物筛选</h2>
+        <code>#conversation</code>
+      </div>
+      <div class="fx-demo" aria-label="对话演示控制">
+        <span class="fx-demo-grp">
+          <span>场景</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="对话场景">
+            <button type="button" class="ui-seg-item" role="radio" data-conv-mode="timeline" aria-checked="true">时间线与控制</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-mode="reconcile" aria-checked="false">新会话首发核对</button>
+          </span>
+        </span>
+        <span class="fx-demo-grp" id="conv-live-grp">
+          <span>历史安装卡当前连接</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="历史安装卡当前连接">
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="unchecked" aria-checked="true">未在本次检查</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="connected" aria-checked="false">已连接</button>
+            <button type="button" class="ui-seg-item" role="radio" data-conv-conn="offline" aria-checked="false">已离线</button>
+          </span>
+        </span>
+        <span class="fx-demo-grp" id="conv-rail-grp">
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-sim-write>模拟写入并保持「本次产出」</button>
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-reset>恢复默认演示</button>
+        </span>
+      </div>
+    </div>
+    <div class="fx-frame" id="mount-conversation" data-shot="conversation"></div>
+  </section>
+
+  <!-- ═══════════════════ 4 · #connections ═══════════════════ -->
+  <section class="fx-sec" id="connections" aria-labelledby="h-connections">
+    <div class="fx-pad">
+      <div class="fx-sec-h">
+        <h2 id="h-connections">定制中心来源报错、同名范围与连接测试</h2>
+        <code>#connections</code>
+      </div>
+      <div class="fx-demo" aria-label="定制中心演示控制">
+        <span class="fx-demo-grp">
+          <span>页面</span>
+          <span class="ui-seg sm" role="radiogroup" aria-label="定制中心页面">
+            <button type="button" class="ui-seg-item" role="radio" data-hub-page="agents" aria-checked="true">助手搜索（部分来源报错）</button>
+            <button type="button" class="ui-seg-item" role="radio" data-hub-page="office" aria-checked="false">办公文档（PDF 重测）</button>
+            <button type="button" class="ui-seg-item" role="radio" data-hub-page="packs" aria-checked="false">扩展包（初次加载）</button>
+          </span>
+        </span>
+        <span class="fx-demo-grp">
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-hub-toggle-search>切换查找中</button>
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-hub-reset-mcp>恢复来源报错</button>
+        </span>
+      </div>
+    </div>
+    <div class="fx-frame" id="mount-connections" data-shot="connections"></div>
+    <div class="fx-pad">
+      <div class="fx-subgrid">
+        <figure class="fx-cmp" id="connections-pdf" data-shot="connections-pdf">
+          <figcaption>
+            <span>办公文档 PDF 连接独立测试反馈</span>
+            <span class="end">
+              <span class="ui-seg sm" role="radiogroup" aria-label="PDF 测试模拟结果">
+                <button type="button" class="ui-seg-item" role="radio" data-pdf-outcome="ok" aria-checked="true">通过</button>
+                <button type="button" class="ui-seg-item" role="radio" data-pdf-outcome="fail" aria-checked="false">失败</button>
+              </span>
+            </span>
+          </figcaption>
+          <div id="mount-pdf-cmp"></div>
+        </figure>
+        <figure class="fx-cmp" id="connections-loading" data-shot="connections-loading">
+          <figcaption>
+            <span>扩展包加载态（未就绪时不显示零安装）</span>
+            <span class="end">
+              <span class="ui-seg sm" role="radiogroup" aria-label="加载态切换">
+                <button type="button" class="ui-seg-item" role="radio" data-pack-load="loading" aria-checked="true">加载中</button>
+                <button type="button" class="ui-seg-item" role="radio" data-pack-load="ready" aria-checked="false">已就绪</button>
+              </span>
+            </span>
+          </figcaption>
+          <div id="mount-load-cmp"></div>
+        </figure>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 全局浮层挂载点（DropdownMenu / ⌘K 搜索框） -->
+<div id="fx-portal" class="ui-root"></div>
+<div id="fx-live" class="ui-sr" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  const BRAND_SRC = "../../../packages/ui-mac/src/renderer/brand/brand-mark.png";
+  const ic = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  const br = (name, cls = "") => `<svg class="brand${cls ? " " + cls : ""}" aria-hidden="true"><use href="#b-${name}"/></svg>`;
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const announce = (msg) => {
+    const el = document.getElementById("fx-live");
+    if (!el) return;
+    el.textContent = "";
+    requestAnimationFrame(() => { el.textContent = msg; });
+  };
+
+  /* ── 统一状态词（严格遵循 StatusIndicator 七态） ── */
+  const statusEl = (tone, label, variant = "") =>
+    `<span class="ui-status ${tone}${variant ? " " + variant : ""}"><i class="d"></i><span class="lbl">${esc(label)}</span></span>`;
+
+  /* ── 脱敏样例数据（仅取材自 QA 报告与根因基线） ── */
+  const RUNS = {
+    "r-1216-0900": {
+      key: "r-1216-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-16 09:00", fullTime: "2026-12-16 09:00",
+      tone: "running", label: "运行中", kind: "active",
+      duration: "00:08", durationLong: "已用 8 秒", exec: "本机",
+      summary: "正在汇总工作区记录",
+      hasSession: true, hasRunDir: false,
+      diag: { scope: "当前运行", stage: "执行中", category: "正常进行", at: "2026-12-16 09:00:08", link: "已关联本次运行与会话" },
+      files: [],
+    },
+    "r-1215-2134": {
+      key: "r-1215-2134", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-15 21:34", fullTime: "2026-12-15 21:34",
+      tone: "error", label: "失败", kind: "failed",
+      duration: "00:13", durationLong: "13 秒", exec: "本机",
+      summary: "读取执行结果时连接中断，未生成报告",
+      reason: "读取执行结果时连接中断，未找到已保存的答复或报告",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "读取执行结果", category: "传输连接中断", at: "2026-12-15 21:34:39", link: "仅有运行状态记录，未见持久完成记录" },
+      diagOpen: true,
+      files: [],
+    },
+    "r-1215-0900": {
+      key: "r-1215-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-15 09:00", fullTime: "2026-12-15 09:00",
+      tone: "warning", label: "已存部分结果", kind: "partial",
+      duration: "00:12", durationLong: "12 秒", exec: "本机",
+      summary: "状态记录在 12 秒处中断，已找到摘要、正式报告与 3 份明细表",
+      reason: "状态记录在 12 秒处中断，关联文件写入时间晚于该记录",
+      hasSession: true, hasRunDir: true,
+      hasSummary: true,
+      reportTitle: "2026-12-15 站会报告",
+      reportMeta: "标注 09:10 EST，已完成关联写入核对，正文与业务数字已脱敏",
+      summaryMeta: "运行目录摘要与正式报告正文不同，正文已脱敏",
+      diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-15 09:00:12", link: "已关联本次运行与会话，存在后续写入记录" },
+      diagOpen: true,
+      files: [
+        { id: "f-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "09:12 写入，项目产物", kind: "md", requiresAuth: true },
+        { id: "f-sum", name: "report.md", icon: "file-text", role: "运行摘要", badge: "运行目录", badgeTone: "", meta: "09:13 写入，独立于正式报告", kind: "sum", requiresAuth: false },
+        { id: "f-t1", name: "merged-items.tsv", icon: "file-sheet", role: "明细表 1", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
+        { id: "f-t2", name: "open-items.tsv", icon: "file-sheet", role: "明细表 2", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
+        { id: "f-t3", name: "review-items.tsv", icon: "file-sheet", role: "明细表 3", badge: "已核对归属", badgeTone: "success", meta: "制表符分隔表", kind: "tsv", requiresAuth: false },
+      ],
+    },
+    "r-1214-0900": {
+      key: "r-1214-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-14 09:00", fullTime: "2026-12-14 09:00",
+      tone: "success", label: "已完成", kind: "ok",
+      duration: "03:31", durationLong: "3 分 31 秒", exec: "本机",
+      summary: "已汇总上一个工作日的合并记录与待处理议题，已生成当天站会报告与三份明细表，全部关联文件已完成核对",
+      hasSession: true, hasRunDir: true,
+      reportTitle: "2026-12-14 站会报告",
+      reportMeta: "运行摘要与最终助手答复一致，正文与业务数字已脱敏",
+      diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-14 09:04:25", link: "已关联本次运行与会话" },
+      files: [
+        { id: "f-14-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "运行摘要与最终答复一致", kind: "md", requiresAuth: true },
+      ],
+    },
+    "r-1211-0900": {
+      key: "r-1211-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-11 09:00", fullTime: "2026-12-11 09:00",
+      tone: "cancelled", label: "已停止", kind: "stopped",
+      duration: "00:05", durationLong: "5 秒", exec: "本机",
+      summary: "已由你停止",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "手动停止", category: "已中断", at: "2026-12-11 09:00:05", link: "已关联本次运行与会话" },
+      files: [],
+    },
+    "r-1210-0900": {
+      key: "r-1210-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-10 09:00", fullTime: "2026-12-10 09:00",
+      tone: "success", label: "已完成", kind: "answer-only",
+      duration: "03:31", durationLong: "3 分 31 秒", exec: "本机",
+      summary: "已完成，仅有文字答复，未生成报告文件",
+      replyText: "已完成本次汇总，结果以文字答复保存，本次未生成独立报告文件（正文已脱敏）。",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-10 09:03:31", link: "已关联本次运行与会话" },
+      files: [],
+    },
+    "r-1209-0900": {
+      key: "r-1209-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-09 09:00", fullTime: "2026-12-09 09:00",
+      tone: "success", label: "已完成", kind: "ok",
+      duration: "02:07", durationLong: "2 分 7 秒", exec: "本机",
+      summary: "已生成当天站会报告",
+      hasSession: true, hasRunDir: true,
+      reportTitle: "2026-12-09 站会报告",
+      reportMeta: "正文与业务数字已脱敏",
+      diag: { scope: "历史记录", stage: "已完成", category: "无异常", at: "2026-12-09 09:02:07", link: "已关联本次运行与会话" },
+      files: [
+        { id: "f-09-main", name: "report.md", icon: "file-text", role: "正式报告", badge: "已核对归属", badgeTone: "success", meta: "项目产物", kind: "md", requiresAuth: true },
+      ],
+    },
+    "r-1208-0900": {
+      key: "r-1208-0900", taskId: "standup", taskName: "每日站会摘要",
+      started: "12-08 09:00", fullTime: "2026-12-08 09:00",
+      tone: "error", label: "失败", kind: "failed",
+      duration: "00:14", durationLong: "14 秒", exec: "本机",
+      summary: "读取执行结果时连接中断",
+      reason: "读取执行结果时连接中断，未找到已保存的答复或报告",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "读取执行结果", category: "传输连接中断", at: "2026-12-08 09:00:14", link: "仅有运行状态记录" },
+      files: [],
+    },
+    "t-1216-0232": {
+      key: "t-1216-0232", taskId: "reply", taskName: "定时回复核验",
+      started: "12-16 02:32", fullTime: "2026-12-16 02:32",
+      tone: "cancelled", label: "已停止", kind: "stopped",
+      duration: "00:05", durationLong: "5 秒", exec: "本机",
+      summary: "已由你停止",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "手动停止", category: "已中断", at: "2026-12-16 02:32:29", link: "会话已记录中断" },
+      files: [],
+    },
+    "t-1216-0231": {
+      key: "t-1216-0231", taskId: "reply", taskName: "定时回复核验",
+      started: "12-16 02:31", fullTime: "2026-12-16 02:31",
+      tone: "warning", label: "结果待核对", kind: "checking-demo",
+      duration: "00:15", durationLong: "15 秒", exec: "本机",
+      summary: "传输连接中断，待核对原会话结果",
+      reason: "传输连接中断，正在核对原会话是否已完成，不会重复执行",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-16 02:32:01", link: "已关联原运行与会话" },
+      files: [],
+    },
+    "t-1216-0230": {
+      key: "t-1216-0230", taskId: "reply", taskName: "定时回复核验",
+      started: "12-16 02:30", fullTime: "2026-12-16 02:30",
+      tone: "success", label: "已核实", kind: "answer-only",
+      duration: "00:15", durationLong: "15 秒", exec: "本机",
+      summary: "已核实文字答复，未生成报告文件",
+      replyText: "定时任务测试成功",
+      reconcileNote: "当次状态记录曾出现传输中断，核对原会话后已读到上述答复，未重新执行",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "核对原会话", category: "曾发生传输中断，已读回结果", at: "2026-12-16 02:30:15", link: "已关联原运行与会话" },
+      files: [],
+    },
+    "t-1216-0146": {
+      key: "t-1216-0146", taskId: "reply", taskName: "定时回复核验",
+      started: "12-16 01:46", fullTime: "2026-12-16 01:46",
+      tone: "warning", label: "结果待核对", kind: "pending-check",
+      duration: "00:14", durationLong: "14 秒", exec: "本机",
+      summary: "传输连接中断，原会话结果待核对",
+      reason: "状态记录显示传输中断，原会话可能已完成",
+      hasSession: true, hasRunDir: true,
+      diag: { scope: "历史记录", stage: "等待执行完成", category: "传输连接中断", at: "2026-12-16 01:46:26", link: "已关联原运行与会话" },
+      files: [],
+    },
+  };
+
+  const TASKS = [
+    {
+      id: "standup", name: "每日站会摘要", scope: "local", enabled: true,
+      schedule: "每个工作日 09:00", project: "默认项目", next: "明天 09:00",
+      prompt: "每个工作日早上 9 点，汇总上一个工作日的合并记录与待处理事项，生成站会报告。",
+      history: ["r-1215-2134", "r-1215-0900", "r-1214-0900", "r-1211-0900", "r-1210-0900", "r-1209-0900", "r-1208-0900"],
+      activeKey: "r-1216-0900",
+    },
+    {
+      id: "reply", name: "定时回复核验", scope: "local", enabled: false,
+      schedule: "每个工作日 09:00", project: "默认项目", next: "已暂停",
+      prompt: "直接回复固定确认短句，不读取也不修改任何文件。",
+      history: ["t-1216-0232", "t-1216-0231", "t-1216-0230", "t-1216-0146"],
+    },
+    {
+      id: "journal", name: "每日总结", scope: "local", enabled: false,
+      schedule: "每天 21:00", project: "默认项目", next: "已暂停",
+      prompt: "整理当天的工作记录并写入日志。",
+      history: [],
+    },
+    {
+      id: "check", name: "巡检样本", scope: "local", enabled: false,
+      schedule: "每周一 09:00", project: "默认项目", next: "已暂停",
+      prompt: "执行只读巡检并输出简洁结论。",
+      history: [],
+    },
+  ];
+
+  /* ── 共享状态 ── */
+  const state = {
+    size: "1440",
+    text: "default",
+    theme: "light",
+    runs: {
+      filter: "all", // all | local | cloud
+      mode: "task", // task | new
+      taskId: "standup",
+      tab: "runs", // runs | content | settings
+      showActive: true,
+      sheetKey: null,
+      sheetPreviewFile: null,
+      checking: new Set(),
+      checkedOk: new Set(),
+      newRunsAdded: 0,
+      newForm: {
+        text: "每天 25:61，汇总当天待处理事项",
+        freq: "daily",
+        time: "",
+        invalidToken: "25:61",
+      },
+      pauseAll: false,
+      loginItem: true,
+      diagOpen: new Set(["r-1215-0900", "r-1215-2134"]),
+    },
+    result: {
+      key: "r-1215-0900",
+      authVerified: true,
+      checking: new Set(["t-1216-0231"]),
+      checkedOk: new Set(),
+      previewFile: null,
+      diagOpen: new Set(["r-1215-0900", "r-1215-2134"]),
+      copied: false,
+      reRunNotice: "",
+      diagCurrentCount: 0,
+    },
+    conv: {
+      mode: "timeline", // timeline | reconcile
+      reconcileStep: "checking", // checking | found | rejected
+      liveConn: "unchecked", // unchecked | connected | offline
+      stepsOpen: false,
+      genState: "running", // running | stopping | stopped
+      queued: [{ id: "q1", text: "停在第 10 条即可" }],
+      draft: "",
+      editTarget: null, // { time, text }
+      railTab: "files", // files | review | terminal | preview
+      filesFilter: "produced", // all | produced
+      filesScope: "session", // session | project
+      previewOpen: false,
+      writeCount: 0,
+      simBusy: false,
+      highlightFile: false,
+    },
+    hub: {
+      page: "agents", // agents | office | packs
+      query: "explore",
+      searching: false,
+      mcpStatus: "failed", // failed | retrying | ok
+      mcpDiagOpen: false,
+      officeTab: "conns", // conns | tools | skills | calls
+      pdfState: "idle", // idle | testing | ok | fail
+      pdfOutcome: "ok", // ok | fail
+      pdfLast: "上次测试 02:41 通过",
+      packLoad: "loading", // loading | ready
+      packDetailLoad: "loading",
+    },
+  };
+
+  /* ── 公共 Shell 渲染（严格复用 AppShell 48px 窄轨 + 248px 左栏 + 圆角工作面） ── */
+  function shellWrap(mode, titleHtml, sidebarHtml, mainHtml, extraRight = "", attrs = "") {
+    const rb = (m, icon, label, badge = "") =>
+      `<button type="button" class="rail-btn${mode === m ? " is-on" : ""}" aria-label="${label}"${mode === m ? ' aria-current="page"' : ""}>${ic(icon, "s18")}${badge}</button>`;
+    const probsBadge = state.result.diagCurrentCount > 0
+      ? `<a href="#result-diagnostics" class="ui-badge warning ui-problems-trigger num">${ic("circle-alert", "s12")}问题 ${state.result.diagCurrentCount}</a>`
+      : "";
+    return `<div class="fr ef-fr" data-mode="${mode}" ${attrs}>
+      <div class="tb">
+        <div class="tl" aria-hidden="true"><i></i><i></i><i></i></div>
+        ${titleHtml ? `<div class="tb-title">${titleHtml}</div>` : ""}
+        <div class="tb-right">${probsBadge}${extraRight}</div>
+      </div>
+      <nav class="rail" aria-label="主导航">
+        ${rb("chat", "message", "对话")}
+        ${rb("extensions", "blocks", "定制")}
+        ${rb("automations", "clock", "自动化", '<span class="ui-badge count num">1</span>')}
+        <div class="rail-grow"></div>
+        ${rb("settings", "settings", "设置")}
+        <span class="avatar" aria-label="账户">C</span>
+      </nav>
+      <div class="box">${sidebarHtml}${mainHtml}</div>
+    </div>`;
+  }
+
+  function searchTrigger() {
+    return `<button type="button" class="cs-search ef-search-btn" data-open-cmdk>${ic("search", "s14")}<span>搜索…</span><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></button>`;
+  }
+
+  /* ── 自动化统计与时间计算 ── */
+  function parseNewSentence(text) {
+    const t = text.trim();
+    const badMatch = t.match(/\b(\d{1,2})[:：](\d{2})\b/);
+    if (badMatch) {
+      const hh = Number(badMatch[1]);
+      const mm = Number(badMatch[2]);
+      if (hh > 23 || mm > 59) {
+        return { invalid: badMatch[0], freq: t.includes("工作日") ? "workdays" : "daily", time: "" };
+      }
+      const time = String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0");
+      return { invalid: "", freq: t.includes("工作日") ? "workdays" : "daily", time };
+    }
+    const cnPm = t.match(/下午\s*(\d{1,2})\s*点(?:\s*(\d{1,2})\s*分?)?/);
+    if (cnPm) {
+      let hh = Number(cnPm[1]);
+      const mm = cnPm[2] ? Number(cnPm[2]) : 0;
+      if (hh < 12) hh += 12;
+      if (hh <= 23 && mm <= 59) {
+        return { invalid: "", freq: t.includes("工作日") ? "workdays" : "daily", time: String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0") };
+      }
+    }
+    const cnAm = t.match(/(?:早上|上午)\s*(\d{1,2})\s*点(?:\s*(\d{1,2})\s*分?)?/);
+    if (cnAm) {
+      const hh = Number(cnAm[1]);
+      const mm = cnAm[2] ? Number(cnAm[2]) : 0;
+      if (hh <= 23 && mm <= 59) {
+        return { invalid: "", freq: t.includes("工作日") ? "workdays" : "daily", time: String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0") };
+      }
+    }
+    return { invalid: "", freq: state.runs.newForm.freq, time: state.runs.newForm.time };
+  }
+
+  function upcomingList(freq, time) {
+    if (!time || !/^\d{2}:\d{2}$/.test(time)) return [];
+    const dow = ["日", "一", "二", "三", "四", "五", "六"];
+    // 以 2026-12-16（周三）为基准，2026-12-17 周四、12-18 周五、12-21 周一
+    const base = new Date(2026, 11, 16);
+    const out = [];
+    for (let d = 1; out.length < 3 && d <= 14; d++) {
+      const dt = new Date(base.getTime() + d * 86400000);
+      const wd = dt.getDay();
+      if (freq === "workdays" && (wd === 0 || wd === 6)) continue;
+      if (freq === "weekly" && wd !== 1) continue;
+      out.push(`${dt.getMonth() + 1} 月 ${dt.getDate()} 日 周${dow[wd]} ${time}`);
+    }
+    return out;
+  }
+
+  function autoSidebar(ctx) {
+    const f = ctx === "runs" ? state.runs.filter : "all";
+    const visible = TASKS.filter((t) => f === "all" || t.scope === f);
+    const activeId = ctx === "runs"
+      ? (state.runs.mode === "task" ? state.runs.taskId : "")
+      : (RUNS[state.result.key]?.taskId || "standup");
+    const itemsHtml = visible.length
+      ? visible.map((t) => {
+          const isRunning = ctx === "runs" && t.id === "standup" && state.runs.showActive;
+          const st = isRunning ? "running" : (!t.enabled || state.runs.pauseAll) ? "idle" : "error";
+          const when = isRunning ? "运行中 00:08" : (!t.enabled || state.runs.pauseAll) ? "已暂停" : "上次失败 12-15";
+          const on = t.id === activeId ? " is-on" : "";
+          return `<button type="button" class="cs-item two ef-side-btn${on}" data-pick-task="${t.id}" data-ctx="${ctx}">
+            ${statusEl(st, "", "only")}
+            <span class="stack"><span class="ellipsis">${esc(t.name)}</span><small class="num">${esc(when)}</small></span>
+          </button>`;
+        }).join("")
+      : `<div class="ui-empty" style="padding:28px 12px"><span class="art">${ic("clock", "s18")}</span><h4>没有云端任务</h4></div>`;
+    return `<aside class="cs" aria-label="自动化任务列表">
+      <div class="cs-h">
+        <b>自动化</b>
+        <span class="grow"></span>
+        <button type="button" class="ui-iconbtn" aria-label="${state.runs.pauseAll ? "恢复全部任务" : "暂停全部任务"}" data-toggle-pause-all>${ic(state.runs.pauseAll ? "play" : "pause", "s14")}</button>
+        <button type="button" class="ui-iconbtn" aria-label="新建自动化" data-open-new>${ic("plus", "s16")}</button>
+      </div>
+      ${searchTrigger()}
+      <div class="cs-filter">
+        <div class="ui-seg sm" role="radiogroup" aria-label="运行位置筛选">
+          <button type="button" class="ui-seg-item" role="radio" data-auto-filter="all" data-ctx="${ctx}" aria-checked="${f === "all"}">全部 <span class="cnt num">4</span></button>
+          <button type="button" class="ui-seg-item" role="radio" data-auto-filter="local" data-ctx="${ctx}" aria-checked="${f === "local"}">本机 <span class="cnt num">4</span></button>
+          <button type="button" class="ui-seg-item" role="radio" data-auto-filter="cloud" data-ctx="${ctx}" aria-checked="${f === "cloud"}">云端 <span class="cnt num">0</span></button>
+        </div>
+      </div>
+      <div class="cs-body">${itemsHtml}</div>
+      <div class="cs-foot">
+        <div class="cs-item cs-switch-row">
+          <span class="lbl muted">登录时启动 Code Puppy</span>
+          <button type="button" class="ui-switch" role="switch" aria-label="登录时启动 Code Puppy" aria-checked="${state.runs.loginItem}" data-toggle-login></button>
+        </div>
+      </div>
+    </aside>`;
+  }
+
+  function renderRunTable(task, ctx, selectedKey) {
+    const showActive = ctx === "runs" ? (task.id === "standup" && state.runs.showActive) : false;
+    const keys = [...(showActive && task.activeKey ? [task.activeKey] : []), ...task.history];
+    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
+
+    if (!keys.length) {
+      return `<div class="ui-table-wrap"><div class="ui-empty"><span class="art">${ic("clock", "s18")}</span><h4>还没运行过</h4><div class="acts"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}">${ic("play", "s14")}立即运行</button></div></div></div>`;
+    }
+
+    const rowsHtml = keys.map((k) => {
+      const r = RUNS[k];
+      const isChecking = checkingSet.has(k);
+      const isCheckedOk = checkedOkSet.has(k);
+      const tone = isChecking ? "running" : isCheckedOk && r.kind !== "partial" ? "success" : r.tone;
+      const label = isChecking ? "正在核对" : isCheckedOk && r.kind !== "partial" ? "已核实" : r.label;
+      const summary = isChecking
+        ? "正在核对原会话结果，不会重新执行"
+        : isCheckedOk && r.kind === "partial"
+          ? "已核对，摘要、正式报告与 3 份明细表均在原位"
+          : isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo")
+            ? "已核实原会话答复，未生成报告文件"
+            : r.summary;
+      const sel = selectedKey === k ? " is-selected" : "";
+      return `<tr class="${sel}" data-row-open="${k}" data-ctx="${ctx}">
+        <td class="num">${esc(r.started)}</td>
+        <td>${statusEl(tone, label)}</td>
+        <td class="n c-dur-c">${esc(r.duration)}</td>
+        <td class="c-sum-c"><span class="ef-run-summary${r.kind === "active" ? " dim" : ""}">${esc(summary)}</span></td>
+        <td class="c-act-cell">
+          <div class="ef-run-acts">
+            <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-open-result="${k}" data-ctx="${ctx}">查看结果</button>
+            <button type="button" class="ui-iconbtn sm" aria-label="更多操作 ${esc(r.started)}" aria-haspopup="menu" aria-expanded="false" data-row-menu="${k}" data-ctx="${ctx}">${ic("more", "s14")}</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+
+    const finishedCount = task.history.length;
+    const footText = showActive
+      ? `已结束 ${finishedCount} 次，运行中 1 次`
+      : `已结束 ${finishedCount} 次`;
+
+    return `<div class="ui-table-wrap">
+      <table class="ui-table ef-run-table" aria-label="运行记录">
+        <colgroup>
+          <col class="c-time" />
+          <col class="c-status" />
+          <col class="c-dur" />
+          <col class="c-summary" />
+          <col class="c-act" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th>开始时间</th>
+            <th>状态</th>
+            <th class="n c-dur-h">用时</th>
+            <th class="c-sum-h">结果</th>
+            <th class="n"><span class="ui-sr">操作</span></th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <div class="ui-table-foot ef-run-table-foot">
+        <span class="num">${esc(footText)}</span>
+      </div>
+    </div>`;
+  }
+
+  function renderResultSheet(runKey, ctx, isStatic) {
+    const r = RUNS[runKey];
+    if (!r) return "";
+    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
+    const diagOpenSet = ctx === "runs" ? state.runs.diagOpen : state.result.diagOpen;
+    const previewFileId = ctx === "runs" ? state.runs.sheetPreviewFile : state.result.previewFile;
+    const authVerified = ctx === "result" ? state.result.authVerified : true;
+
+    const isChecking = checkingSet.has(runKey);
+    const isCheckedOk = checkedOkSet.has(runKey);
+    const tone = isChecking ? "running" : isCheckedOk && r.kind !== "partial" ? "success" : r.tone;
+    const label = isChecking ? "正在核对" : isCheckedOk && r.kind !== "partial" ? "已核实" : r.label;
+    const canCheck = ["partial", "failed", "pending-check", "checking-demo"].includes(r.kind) && !isCheckedOk;
+
+    let bodyHtml = "";
+
+    if (previewFileId) {
+      const f = r.files.find((x) => x.id === previewFileId);
+      const pvContent = f && f.kind === "tsv"
+        ? `<div class="ef-preview-tbl"><table>
+            <thead><tr><th>条目</th><th>类别</th><th>状态</th><th>备注</th></tr></thead>
+            <tbody>
+              <tr><td class="num">01</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
+              <tr><td class="num">02</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
+              <tr><td class="num">03</td><td>已脱敏样本</td><td>已归档</td><td>不含真实业务数字</td></tr>
+            </tbody>
+          </table></div>`
+        : `<div class="ef-card">
+            <div class="ef-card-h"><b>${esc(f ? f.role : "预览")}</b><span class="ui-badge ${f?.badgeTone || ""}">${esc(f?.badge || "")}</span></div>
+            <p>${f?.kind === "sum" ? "此处展示运行目录保存的当次摘要，正文与业务数字已脱敏。" : "此处展示已完成归属核对的正式报告，正文与业务数字已脱敏。"}</p>
+          </div>`;
+      bodyHtml = `
+        <div class="ef-preview-bar">
+          <button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-close-pv="${ctx}">${ic("arrow-left", "s14")}返回本次结果</button>
+          <span class="mono muted">${esc(f ? f.name : "")}</span>
+          <span class="grow"></span>
+          <span class="ui-badge outline">唯一预览位</span>
+        </div>
+        ${pvContent}`;
+    } else {
+      // 操作栏（仅保留当前状态相关动作，区分「核对结果」与「重新执行」）
+      const acts = [];
+      if (r.kind === "active") {
+        acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${ctx}">${ic("square", "s14")}停止本次</button>`);
+        acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-jump-conv>${ic("arrow-up-right", "s14")}打开会话</button>`);
+      } else {
+        if (isChecking) {
+          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm is-loading" disabled aria-busy="true">正在核对</button>`);
+          acts.push(`<button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" data-finish-check="${runKey}" data-ctx="${ctx}">模拟核对完成</button>`);
+        } else if (canCheck) {
+          acts.push(`<button type="button" class="ui-btn ui-btn--primary ui-btn--sm" data-recheck="${runKey}" data-ctx="${ctx}">${ic("refresh", "s14")}核对结果</button>`);
+        }
+        if (r.hasSession) {
+          acts.push(`<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-jump-conv>${ic("arrow-up-right", "s14")}打开会话</button>`);
+        }
+        acts.push(`<button type="button" class="ui-iconbtn bordered sm" aria-label="本次结果更多操作" aria-haspopup="menu" aria-expanded="false" data-sheet-menu="${runKey}" data-ctx="${ctx}">${ic("more", "s14")}</button>`);
+      }
+
+      const noticeHtml = isChecking
+        ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在核对原会话与已保存文件，不会发起新的执行。</div></div>`
+        : isCheckedOk && r.kind === "partial"
+          ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已完成核对，摘要、正式报告与 3 份明细表均为当次关联产物，未发起新的执行。</div></div>`
+          : isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo")
+            ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">已完成核对，原会话已有答复，未发起新的执行。</div></div>`
+            : r.reason
+              ? `<div class="ui-notice ${r.kind === "failed" ? "error" : "warning"}" role="status">${ic(r.kind === "failed" ? "circle-alert" : "alert", "s16")}<div class="tx">${esc(r.reason)}</div></div>`
+              : r.reconcileNote
+                ? `<div class="ui-notice info" role="status">${ic("info", "s16")}<div class="tx">${esc(r.reconcileNote)}</div></div>`
+                : "";
+
+      const rerunBanner = ctx === "result" && state.result.reRunNotice
+        ? `<div class="ui-notice info" role="status">${ic("play", "s16")}<div class="tx">${esc(state.result.reRunNotice)}</div></div>`
+        : "";
+
+      // 核心内容块（正式报告 / 摘要 / 纯答复 / 停止 / 运行中）
+      let primaryHtml = "";
+      if (r.kind === "active") {
+        primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>当前进展</b></div><p>任务正在本机执行，可打开会话查看过程或停止本次运行。</p></div>`;
+      } else if (r.kind === "stopped") {
+        primaryHtml = `<div class="ef-card"><div class="ef-card-h"><b>执行结果</b></div><p>这一轮已由你停止，未生成报告文件。</p></div>`;
+      } else if (r.kind === "answer-only" || (isCheckedOk && (r.kind === "pending-check" || r.kind === "checking-demo"))) {
+        const reply = r.replyText || "定时任务测试成功";
+        primaryHtml = `
+          <div>
+            <div class="ef-sec-label">已保存答复</div>
+            <div class="ef-reply-box">${esc(reply)}</div>
+            <p class="ef-kv-sub" style="margin-top:6px">本次未生成报告文件</p>
+          </div>`;
+      } else if (r.kind === "partial") {
+        const mainReportCard = authVerified
+          ? `<div class="ef-card">
+              <div class="ef-card-h">
+                <b>${esc(r.reportTitle)}</b>
+                <span class="ui-badge success">正式报告</span>
+                <span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-open-pv="f-main" data-ctx="${ctx}">预览</button></span>
+              </div>
+              <p>${esc(r.reportMeta)}</p>
+            </div>`
+          : `<div class="ui-notice warning" role="status">${ic("alert", "s16")}<div class="tx">项目目录中的同名报告尚未完成归属与授权核对，当前不作为本次正式报告展示。</div></div>`;
+        primaryHtml = `
+          ${mainReportCard}
+          <div class="ef-card">
+            <div class="ef-card-h">
+              <b>运行摘要</b>
+              <span class="ui-badge outline">运行目录</span>
+              <span class="end"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-open-pv="f-sum" data-ctx="${ctx}">查看摘要</button></span>
+            </div>
+            <p>${esc(r.summaryMeta)}</p>
+          </div>`;
+      } else if (r.kind === "ok") {
+        primaryHtml = `<div class="ef-card">
+          <div class="ef-card-h">
+            <b>${esc(r.reportTitle)}</b>
+            <span class="ui-badge success">正式报告</span>
+            <span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-open-pv="${r.files[0].id}" data-ctx="${ctx}">预览</button></span>
+          </div>
+          <p>${esc(r.reportMeta)}</p>
+        </div>`;
+      }
+
+      // 交付文件列表（无自由文本路径链接）
+      const visibleFiles = r.files.filter((f) => authVerified || !f.requiresAuth);
+      const filesHtml = visibleFiles.length
+        ? `<div>
+            <div class="ef-sec-label"><span>相关文件</span><span class="faint num">${visibleFiles.length}</span></div>
+            <div class="sg" role="list" aria-label="本次相关文件">
+              ${visibleFiles.map((f) => `<div class="ef-file-row" role="listitem">
+                ${ic(f.icon, "s16 muted")}
+                <div class="tx">
+                  <div class="nm"><span>${esc(f.role)}</span><span class="mono faint">${esc(f.name)}</span><span class="ui-badge ${f.badgeTone}">${esc(f.badge)}</span></div>
+                  <div class="sub"><span>${esc(f.meta)}</span></div>
+                </div>
+                <div class="acts">
+                  <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-open-pv="${f.id}" data-ctx="${ctx}">预览</button>
+                </div>
+              </div>`).join("")}
+            </div>
+          </div>`
+        : "";
+
+      // 可折叠脱敏诊断
+      const isDiagOpen = diagOpenSet.has(runKey);
+      const diagHtml = `<div class="ef-diag-wrap">
+        <button type="button" class="ef-diag-btn" aria-expanded="${isDiagOpen}" data-toggle-diag="${runKey}" data-ctx="${ctx}">
+          ${ic(isDiagOpen ? "chevron-down" : "chevron-right", "s14")}
+          <span>执行记录与脱敏诊断</span>
+          <span class="grow"></span>
+          <span class="ui-badge outline">${esc(r.diag.scope)}</span>
+        </button>
+        ${isDiagOpen ? `<div class="ef-diag-body">
+          <dl class="ui-kvlist">
+            <dt>记录类别</dt><dd>${esc(r.diag.scope)}</dd>
+            <dt>所处环节</dt><dd>${esc(r.diag.stage)}</dd>
+            <dt>结果归类</dt><dd>${esc(r.diag.category)}</dd>
+            <dt>记录时刻</dt><dd class="num">${esc(r.diag.at)}</dd>
+            <dt>关联线索</dt><dd>${esc(r.diag.link)}</dd>
+          </dl>
+          <div class="ef-diag-foot">
+            ${r.hasRunDir ? `<button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-noop-feedback="已在访达中定位本次运行目录">${ic("folder-open", "s14")}在访达中显示</button>` : ""}
+            <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-copy-diag="${runKey}" data-ctx="${ctx}">${ic(state.result.copied ? "check" : "copy", "s14")}${state.result.copied ? "已复制脱敏诊断" : "复制脱敏诊断"}</button>
+          </div>
+        </div>` : ""}
+      </div>`;
+
+      bodyHtml = `
+        <div class="ef-sheet-top">
+          ${statusEl(tone, label, "pill")}
+          <span class="faint num">${esc(r.fullTime)}</span>
+          <div class="ef-sheet-actions">${acts.join("")}</div>
+        </div>
+        ${noticeHtml}
+        ${rerunBanner}
+        <dl class="ui-kv" style="--kv-cols:3">
+          <div><dt>开始时间</dt><dd class="num">${esc(r.started)}</dd></div>
+          <div><dt>记录用时</dt><dd class="num">${esc(r.durationLong)}</dd></div>
+          <div><dt>执行位置</dt><dd>${esc(r.exec)}</dd></div>
+        </dl>
+        ${primaryHtml}
+        ${filesHtml}
+        ${diagHtml}`;
+    }
+
+    return `${isStatic ? "" : `<div class="ef-sheet-backdrop" data-close-sheet="${ctx}" aria-hidden="true"></div>`}
+      <aside class="ef-sheet${isStatic ? " is-static" : ""}" role="${isStatic ? "region" : "dialog"}" aria-label="${esc(r.taskName)} ${esc(r.started)} 本次结果">
+        <div class="ef-sheet-h">
+          <h3 class="ellipsis">${esc(r.taskName)}</h3>
+          <span class="faint num">${esc(r.started)}</span>
+          <span class="grow"></span>
+          ${isStatic ? "" : `<button type="button" class="ui-iconbtn" aria-label="关闭本次结果" data-close-sheet="${ctx}">${ic("x", "s16")}</button>`}
+        </div>
+        <div class="ef-sheet-b">${bodyHtml}</div>
+      </aside>`;
+  }
+
+  function renderNewForm() {
+    const nf = state.runs.newForm;
+    const isInvalid = Boolean(nf.invalidToken);
+    const up = upcomingList(nf.freq, nf.time);
+    const canCreate = nf.text.trim().length > 0 && !isInvalid && up.length > 0;
+    const freqLabels = { daily: "每天", workdays: "每个工作日", weekly: "每周" };
+    return `<div class="main on-subtle ef-main-cq">
+      <div class="page">
+        <div class="page-in centered">
+          <div class="page-h"><h1>新建自动化</h1></div>
+          <div class="ui-field">
+            <label class="ui-label" for="ef-new-ta">要定时做的事</label>
+            <div class="ui-input ui-textarea${isInvalid ? " is-invalid" : ""}">
+              <textarea id="ef-new-ta" rows="3" aria-invalid="${isInvalid}" aria-describedby="ef-new-err" data-new-ta>${esc(nf.text)}</textarea>
+            </div>
+            ${isInvalid
+              ? `<div class="ui-error" id="ef-new-err" role="alert">${ic("circle-alert", "s14")}<span>未识别的时刻 <span class="ef-mark-bad">${esc(nf.invalidToken)}</span>，请在下方重新选择，不会自动改为 09:00</span></div>`
+              : `<div class="ui-hint" id="ef-new-err">已识别为 ${esc(freqLabels[nf.freq])} <span class="num">${esc(nf.time || "待选择")}</span></div>`}
+          </div>
+          <div class="ui-filterbar" style="margin-top:12px" role="group" aria-label="样例句">
+            <span class="faint" style="font-size:var(--a-text-xs)">样例</span>
+            <button type="button" class="ui-filter-chip" data-new-sample="每天 25:61，汇总当天待处理事项">每天 25:61</button>
+            <button type="button" class="ui-filter-chip" data-new-sample="每个工作日 02:17，检查待处理事项">每个工作日 02:17</button>
+            <button type="button" class="ui-filter-chip" data-new-sample="每天下午 3 点 15 分，整理当天记录">每天下午 3 点 15 分</button>
+          </div>
+          <div class="sg-title">计划</div>
+          <div class="sg">
+            <div class="sr-row${isInvalid ? " is-error" : ""}">
+              <div class="l"><div class="t">时间</div></div>
+              <div class="r">
+                <select class="ef-native-select" aria-label="重复频率" data-new-freq>
+                  <option value="daily"${nf.freq === "daily" ? " selected" : ""}>每天</option>
+                  <option value="workdays"${nf.freq === "workdays" ? " selected" : ""}>每个工作日</option>
+                  <option value="weekly"${nf.freq === "weekly" ? " selected" : ""}>每周</option>
+                </select>
+                <select class="ef-native-time${isInvalid || !nf.time ? " is-invalid" : ""}" aria-label="执行时刻" data-new-time>
+                  <option value=""${!nf.time ? " selected" : ""}>请选择时刻</option>
+                  ${[...new Set(["02:17", "09:00", "15:15", "18:00", "21:00", ...(nf.time ? [nf.time] : [])])].sort().map((tm) => `<option value="${tm}"${nf.time === tm ? " selected" : ""}>${tm}</option>`).join("")}
+                </select>
+              </div>
+            </div>
+            <div class="sr-row">
+              <div class="l"><div class="t">运行位置</div></div>
+              <div class="r">
+                <div class="ui-seg sm" role="radiogroup" aria-label="运行位置">
+                  <button type="button" class="ui-seg-item" role="radio" aria-checked="true">${ic("monitor", "s12")}本机</button>
+                  <button type="button" class="ui-seg-item" role="radio" aria-checked="false">${ic("cloud", "s12")}云端</button>
+                </div>
+              </div>
+            </div>
+            <div class="sr-row">
+              <div class="l"><div class="t">项目</div></div>
+              <div class="r"><span class="val">默认项目</span></div>
+            </div>
+            <div class="sr-row">
+              <div class="l"><div class="t">完成后通知我</div></div>
+              <div class="r"><button type="button" class="ui-switch" role="switch" aria-label="完成后通知我" aria-checked="true"></button></div>
+            </div>
+          </div>
+          <div class="ef-upcoming" aria-label="接下来三次运行">
+            ${ic("calendar", "s14 faint")}
+            <span class="faint">接下来</span>
+            ${up.length && !isInvalid
+              ? up.map((u) => `<span class="ui-badge outline num">${esc(u)}</span>`).join("")
+              : `<span class="ui-badge warning">待修正有效时刻后显示</span>`}
+          </div>
+          <div class="ef-form-actions">
+            ${!canCreate ? `<span class="ef-disabled-note" id="ef-create-why">修正无效时刻后即可创建</span>` : ""}
+            <button type="button" class="ui-btn ui-btn--secondary" data-cancel-new>取消</button>
+            <button type="button" class="ui-btn ui-btn--primary"${canCreate ? "" : ' disabled aria-describedby="ef-create-why"'} data-submit-new>创建</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderAutoMain(ctx) {
+    if (ctx === "runs") {
+      if (state.runs.filter === "cloud" && state.runs.mode !== "new") {
+        return `<div class="main ef-main-cq"><div class="page" style="display:flex;align-items:center;justify-content:center">
+          <div class="ui-empty">
+            <span class="art">${ic("cloud", "s20")}</span>
+            <h4>当前筛选下没有云端任务</h4>
+            <p class="muted">切换为全部任务或新建一条自动化</p>
+            <div class="acts">
+              <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-auto-filter="all" data-ctx="runs">查看全部</button>
+              <button type="button" class="ui-btn ui-btn--primary ui-btn--sm" data-open-new>${ic("plus", "s14")}新建自动化</button>
+            </div>
+          </div>
+        </div></div>`;
+      }
+      if (state.runs.mode === "new") return renderNewForm();
+    }
+
+    const taskId = ctx === "runs" ? state.runs.taskId : (RUNS[state.result.key]?.taskId || "standup");
+    const task = TASKS.find((t) => t.id === taskId) || TASKS[0];
+    const isRunning = ctx === "runs" && task.id === "standup" && state.runs.showActive;
+    const isPaused = !task.enabled || state.runs.pauseAll;
+    const history = task.history.map((k) => RUNS[k]);
+    const okCount = history.filter((r) => r.kind === "ok" || r.kind === "answer-only" || (ctx === "runs" ? state.runs.checkedOk.has(r.key) : state.result.checkedOk.has(r.key)) && r.kind !== "partial").length;
+    const avgText = task.id === "standup" ? "3 分 3 秒" : (okCount > 0 ? "15 秒" : "—");
+    const tab = ctx === "runs" ? state.runs.tab : "runs";
+
+    let tabBody = "";
+    if (tab === "runs") {
+      tabBody = renderRunTable(task, ctx, ctx === "runs" ? state.runs.sheetKey : state.result.key);
+    } else if (tab === "content") {
+      tabBody = `<div class="sg padded">
+        <div class="ui-field"><label class="ui-label" for="ef-edit-name">名称</label><div class="ui-input"><input id="ef-edit-name" value="${esc(task.name)}" /></div></div>
+        <div class="ui-field"><label class="ui-label" for="ef-edit-prompt">要做的事</label><div class="ui-input ui-textarea"><textarea id="ef-edit-prompt" rows="3">${esc(task.prompt)}</textarea></div></div>
+      </div>`;
+    } else {
+      tabBody = `<div class="sg">
+        <div class="sr-row"><div class="l"><div class="t">时间</div></div><div class="r"><span class="val num">${esc(task.schedule)}</span></div></div>
+        <div class="sr-row"><div class="l"><div class="t">运行位置</div></div><div class="r"><span class="val">本机</span></div></div>
+        <div class="sr-row"><div class="l"><div class="t">项目</div></div><div class="r"><span class="val">${esc(task.project)}</span></div></div>
+      </div>`;
+    }
+
+    const sheetHtml = ctx === "runs"
+      ? (state.runs.sheetKey ? renderResultSheet(state.runs.sheetKey, "runs", false) : "")
+      : renderResultSheet(state.result.key, "result", true);
+
+    const isSplit = ctx === "result";
+    return `<div class="main${isSplit ? " ef-main-split" : " ef-main-cq"}">
+      <div class="page">
+        <div class="page-in fluid ef-kv-wrap">
+          <div class="ui-entity">
+            <span class="ui-logo lg quiet">${ic("clock", "s20")}</span>
+            <div class="tx">
+              <h2>${esc(task.name)}${isRunning ? statusEl("running", "运行中 00:08", "pill") : isPaused ? statusEl("idle", "已暂停", "pill") : ""}</h2>
+              <div class="sub">
+                <span class="num">${ic("clock", "s12")}${esc(task.schedule)}</span>
+                <span>${ic("monitor", "s12")}本机</span>
+                <span>${ic("folder", "s12")}${esc(task.project)}</span>
+              </div>
+            </div>
+            <div class="acts">
+              <button type="button" class="ui-switch" role="switch" aria-label="启用" aria-checked="${task.enabled}" data-toggle-task="${task.id}"></button>
+              ${isRunning
+                ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-stop-active="${ctx}">${ic("square", "s14")}停止本次</button>`
+                : `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-run-now="${task.id}">${ic("play", "s14")}立即运行</button>`}
+              <button type="button" class="ui-iconbtn bordered" aria-label="任务更多操作" aria-haspopup="menu" aria-expanded="false" data-task-menu="${task.id}">${ic("more", "s14")}</button>
+            </div>
+          </div>
+          <dl class="ui-kv" style="--kv-cols:3">
+            <div><dt>下次运行</dt><dd class="num">${esc(isPaused ? "已暂停" : task.next)}</dd></div>
+            <div><dt>已结束成功</dt><dd class="num">${history.length ? `${okCount} / ${history.length}` : "还没运行过"}</dd>${history.length ? `<div class="ef-kv-sub">含已停止，不含跳过</div>` : ""}</div>
+            <div><dt>成功平均用时</dt><dd class="num">${esc(avgText)}</dd>${history.length ? `<div class="ef-kv-sub">仅计已完成</div>` : ""}</div>
+          </dl>
+          <div class="ui-tabs ef-tabs-gap" role="tablist" aria-label="任务详情">
+            <button type="button" class="ui-tab" role="tab" tabindex="${tab === "runs" ? 0 : -1}" aria-selected="${tab === "runs"}" data-auto-tab="runs">运行记录</button>
+            <button type="button" class="ui-tab" role="tab" tabindex="${tab === "content" ? 0 : -1}" aria-selected="${tab === "content"}" data-auto-tab="content">任务内容</button>
+            <button type="button" class="ui-tab" role="tab" tabindex="${tab === "settings" ? 0 : -1}" aria-selected="${tab === "settings"}" data-auto-tab="settings">设置</button>
+          </div>
+          <div role="tabpanel">${tabBody}</div>
+        </div>
+      </div>
+      ${sheetHtml}
+    </div>`;
+  }
+
+  function renderRuns() {
+    document.getElementById("mount-runs").innerHTML = shellWrap("automations", "", autoSidebar("runs"), renderAutoMain("runs"));
+    syncSeg("[data-runs-view]", state.runs.filter === "cloud" ? "cloud-empty" : state.runs.mode === "new" ? "new-invalid" : state.runs.taskId);
+  }
+
+  function renderResult() {
+    document.getElementById("mount-result").innerHTML = shellWrap("automations", "", autoSidebar("result"), renderAutoMain("result"));
+    document.getElementById("res-auth-grp").hidden = state.result.key !== "r-1215-0900";
+    syncSeg("[data-res-key]", state.result.key);
+    syncSeg("[data-res-auth]", state.result.authVerified ? "verified" : "unverified");
+  }
+
+  function renderDiagCmp() {
+    const curHtml = state.result.diagCurrentCount === 0
+      ? `<div class="sr-row"><div class="l"><div class="t">当前没有未恢复的问题</div></div><div class="r">${statusEl("success", "正常")}</div></div>`
+      : `<div class="sr-row"><div class="l"><div class="t">官方 MCP 目录</div><div class="s">未能解析来源返回的内容</div></div><div class="r"><a href="#connections" class="ui-btn ui-btn--secondary ui-btn--sm">前往查看</a></div></div>`;
+    const histRows = [
+      { title: "每日站会摘要", time: "12-15 21:34", detail: "读取执行结果时连接中断", target: "r-1215-2134", href: "#result" },
+      { title: "每日站会摘要", time: "12-15 09:00", detail: "传输中断，已保存部分结果", target: "r-1215-0900", href: "#result" },
+      { title: "定时回复核验", time: "12-16 02:30", detail: "曾发生传输中断，已核实答复", target: "t-1216-0230", href: "#result" },
+      { title: "官方 MCP 目录", time: "12-16 02:39", detail: "来源返回内容未能解析", target: "", href: "#connections" },
+    ];
+    document.getElementById("mount-diag").innerHTML = `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px">
+        <div>
+          <div class="sg-title">未恢复问题</div>
+          <div class="sg">${curHtml}</div>
+          <div class="sg-title">诊断工具</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">导出诊断日志</div></div><div class="r"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="已生成脱敏诊断日志">${ic("download", "s14")}导出</button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">重启本地引擎</div></div><div class="r"><button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="演示环境未重启引擎">${ic("refresh", "s14")}重启</button></div></div>
+          </div>
+        </div>
+        <div>
+          <div class="sg-title">最近失败记录</div>
+          <div class="sg">
+            ${histRows.map((h) => `<div class="sr-row">
+              <div class="l">
+                <div class="t"><span>${esc(h.title)}</span><span class="ui-badge outline">历史</span></div>
+                <div class="s"><span class="num">${esc(h.time)}</span> ${esc(h.detail)}</div>
+              </div>
+              <div class="r">
+                ${h.target
+                  ? `<a href="#result" class="ui-btn ui-btn--ghost ui-btn--sm" data-jump-res="${h.target}">查看结果</a>`
+                  : `<a href="#connections" class="ui-btn ui-btn--ghost ui-btn--sm">查看来源</a>`}
+              </div>
+            </div>`).join("")}
+          </div>
+        </div>
+      </div>`;
+    syncSeg("[data-diag-cur]", String(state.result.diagCurrentCount));
+  }
+
+  /* ── 3 · #conversation ── */
+  function renderConversation() {
+    const c = state.conv;
+    const chatSide = `<aside class="cs" aria-label="项目与会话">
+      <div class="cs-h">
+        <img class="mark" src="${BRAND_SRC}" alt="" />
+        <b>Code Puppy</b>
+        <span class="grow"></span>
+        <button type="button" class="ui-iconbtn" aria-label="新对话" data-conv-mode-btn="reconcile">${ic("pencil", "s14")}</button>
+      </div>
+      ${searchTrigger()}
+      <div class="cs-body">
+        <div class="cs-sec"><span class="grow">项目</span><button type="button" class="ui-iconbtn sm" aria-label="添加项目">${ic("plus", "s14")}</button></div>
+        <div class="cs-item">${ic("folder-open", "s14")}<span class="lbl">默认项目</span></div>
+        <button type="button" class="cs-item sub ef-side-btn${c.mode === "timeline" ? " is-on" : ""}" data-conv-mode-btn="timeline"><span class="lbl">工具安装与校验</span><span class="meta">12-09</span></button>
+        <button type="button" class="cs-item sub ef-side-btn${c.mode === "reconcile" && c.reconcileStep === "found" ? " is-on" : ""}" data-conv-mode-btn="reconcile"><span class="lbl">新对话核对样本</span><span class="meta">刚刚</span></button>
+        <button type="button" class="cs-item sub ef-side-btn" data-conv-mode-btn="timeline"><span class="lbl">每日站会摘要</span><span class="meta">昨天</span></button>
+      </div>
+    </aside>`;
+
+    let mainHtml = "";
+    if (c.mode === "reconcile") {
+      const recStep = c.reconcileStep;
+      const body = recStep === "found"
+        ? `<div class="ef-tlv"><div class="tlv-in">
+            <div class="ef-turn">
+              <div class="msg-user">请回复确认口令</div>
+              <div class="ef-msg-meta">已与原提交核对，仅保留一条消息</div>
+            </div>
+            <div class="msg-ai"><p>已收到，确认完成。</p></div>
+          </div></div>`
+        : `<div class="ef-hero">
+            <h2>开始新对话</h2>
+            <div class="ef-hero-box">
+              ${recStep === "checking"
+                ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在核对刚才的发送是否已受理，输入内容已保留，暂不重复创建会话。</div></div>`
+                : `<div class="ui-notice error" role="alert">${ic("circle-alert", "s16")}<div class="tx">确认未受理，未创建重复会话。</div><div class="acts"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-rec-step="checking">重新发送</button></div></div>`}
+              <div class="ui-composer">
+                <textarea class="ef-ta" rows="2" aria-label="输入消息" readonly>请回复确认口令</textarea>
+                <div class="row">
+                  <button type="button" class="cbtn icon" aria-label="添加附件">${ic("paperclip", "s16")}</button>
+                  <span class="grow"></span>
+                  <span class="cbtn">默认模型</span>
+                  <button type="button" class="send${recStep === "rejected" ? " is-ready" : ""}" aria-label="${recStep === "checking" ? "正在核对" : "重新发送"}"${recStep === "checking" ? " disabled" : ""} data-rec-step="checking">${ic(recStep === "checking" ? "loader" : "arrow-up", recStep === "checking" ? "s14 spin" : "s16")}</button>
+                </div>
+              </div>
+              <div class="fx-demo" style="justify-content:center;margin:4px 0 0">
+                <span class="ui-seg sm" role="radiogroup" aria-label="首发核对结果">
+                  <button type="button" class="ui-seg-item" role="radio" data-rec-step="checking" aria-checked="${recStep === "checking"}">核对中</button>
+                  <button type="button" class="ui-seg-item" role="radio" data-rec-step="found" aria-checked="${recStep === "found"}">已受理并进入</button>
+                  <button type="button" class="ui-seg-item" role="radio" data-rec-step="rejected" aria-checked="${recStep === "rejected"}">确认未受理</button>
+                </span>
+              </div>
+            </div>
+          </div>`;
+      mainHtml = `<div class="main ef-main-cq">${body}</div>`;
+    } else {
+      const liveMap = {
+        unchecked: { tone: "idle", label: "未在本次检查", sub: "" },
+        connected: { tone: "success", label: "已连接", sub: "02:41 检查" },
+        offline: { tone: "error", label: "已离线", sub: "02:41 检查" },
+      };
+      const live = liveMap[c.liveConn];
+      const dockStatus = c.genState === "running"
+        ? `<div class="ef-dock-status" role="status">${statusEl("running", "正在生成回答")}</div>`
+        : c.genState === "stopping"
+          ? `<div class="ef-dock-status" role="status">${statusEl("pending", "正在停止")}<span class="end"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-conv-finish-stop>模拟中断完成</button></span></div>`
+          : `<div class="ef-dock-status" role="status">${statusEl("cancelled", "这一轮已中断")}<span class="end"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-conv-resume>继续生成</button></span></div>`;
+
+      const queueHtml = c.queued.length
+        ? `<div class="ui-queue" aria-label="待接入消息">
+            ${c.queued.map((q, i) => `<div class="ui-queue-i is-steer">
+              <span class="no">${i + 1}</span>
+              <span class="q-text">${esc(q.text)}</span>
+              <span class="ui-badge info">将在下一步接入</span>
+              <button type="button" class="ui-iconbtn sm menu-t" aria-label="待接入消息操作" aria-haspopup="menu" aria-expanded="false" data-queue-menu="${q.id}">${ic("more", "s14")}</button>
+            </div>`).join("")}
+          </div>`
+        : "";
+
+      const rightRail = `<aside class="rr" aria-label="右栏">
+        <div class="rr-tabs">
+          <div class="ui-tabs" role="tablist" aria-label="右栏页签">
+            <button type="button" class="ui-tab" role="tab" tabindex="${c.railTab === "files" ? 0 : -1}" aria-selected="${c.railTab === "files"}" data-rtab="files">文件</button>
+            <button type="button" class="ui-tab" role="tab" tabindex="${c.railTab === "review" ? 0 : -1}" aria-selected="${c.railTab === "review"}" data-rtab="review">审查</button>
+            <button type="button" class="ui-tab" role="tab" tabindex="${c.railTab === "terminal" ? 0 : -1}" aria-selected="${c.railTab === "terminal"}" data-rtab="terminal">终端</button>
+            ${c.previewOpen ? `<button type="button" class="ui-tab shrink" role="tab" tabindex="${c.railTab === "preview" ? 0 : -1}" aria-selected="${c.railTab === "preview"}" data-rtab="preview">${ic("file-text", "s12")}<span class="ellipsis">sample.md</span><span class="x" role="button" tabindex="0" aria-label="关闭预览" data-close-rr-pv>${ic("x", "s12")}</span></button>` : ""}
+          </div>
+        </div>
+        ${c.railTab === "files"
+          ? `<div class="ef-rr-body">
+              <div class="ef-rr-head">
+                <div class="ui-seg sm" role="radiogroup" aria-label="显示哪些文件">
+                  <button type="button" class="ui-seg-item" role="radio" data-files-filter="all" aria-checked="${c.filesFilter === "all"}">全部</button>
+                  <button type="button" class="ui-seg-item" role="radio" data-files-filter="produced" aria-checked="${c.filesFilter === "produced"}">本次产出</button>
+                </div>
+                ${c.simBusy ? `<span class="ui-badge info">${ic("loader", "s12 spin")}刷新中</span>` : ""}
+              </div>
+              ${c.filesFilter === "produced"
+                ? `<div class="ef-rr-head">
+                    <div class="ui-seg sm" role="radiogroup" aria-label="产出范围">
+                      <button type="button" class="ui-seg-item" role="radio" data-files-scope="session" aria-checked="${c.filesScope === "session"}">本次对话</button>
+                      <button type="button" class="ui-seg-item" role="radio" data-files-scope="project" aria-checked="${c.filesScope === "project"}">项目全部</button>
+                    </div>
+                  </div>
+                  <button type="button" class="ef-rr-item${c.highlightFile ? " is-hi" : ""}" data-open-rr-pv>
+                    ${ic("file-text", "s16 muted")}
+                    <span class="tx"><span class="nm">sample.md</span><span class="sub" style="display:block">${c.writeCount > 0 ? `刚更新，已校验（筛选未复位）` : "已校验"}</span></span>
+                    <span class="ui-badge success">已校验</span>
+                  </button>`
+                : `<div class="ui-tree ui-filelist">
+                    <div class="ui-tree-row">${ic("folder", "s14 folder")}<span>Outputs</span></div>
+                    <div class="ui-tree-row" style="padding-left:20px" data-open-rr-pv>${ic("file-text", "s14")}<span>sample.md</span></div>
+                  </div>`}
+            </div>`
+          : c.railTab === "preview"
+            ? `<div class="ef-rr-body"><div class="ef-card"><div class="ef-card-h"><b>sample.md</b><span class="ui-badge success">已校验</span></div><p>第一行 UTF-8 脱敏校验样本。</p><p>切回「文件」页签后仍停留在「本次产出」。</p></div></div>`
+            : `<div class="ef-rr-body"><div class="ui-empty" style="padding:32px 12px"><h4>${c.railTab === "review" ? "未纳入版本管理" : "还没有终端"}</h4></div></div>`}
+      </aside>`;
+
+      const longCmd = "bun run verify --target=desktop-timeline --width=narrow --font-size=18 --check-local-overflow=true --preserve-scroll-anchor=true --artifact-scope=session --verify-checksum=sha256-ok";
+
+      mainHtml = `<div class="main ef-main-cq">
+        <div class="ef-tlv" data-tlv-scroll>
+          <div class="tlv-in">
+            <!-- B4 · 历史安装卡：当次安装结果与当前连接状态分开 -->
+            <div class="ef-turn">
+              <div class="ui-tool" aria-label="历史扩展安装记录">
+                <div class="ui-tool-h">
+                  ${ic("package", "s14 muted")}
+                  <span class="nm">安装扩展 mcp-json-schema-tools</span>
+                  <span class="ui-prov">本机</span>
+                  <span class="acts"><span class="faint num" style="font-size:var(--a-text-xs)">2026-12-09</span></span>
+                </div>
+                <div class="ef-install-facts">
+                  <div class="ef-install-fact">
+                    <span class="k">当次安装</span>
+                    <span class="v">${statusEl("success", "已提交安装")}<span class="faint">历史记录</span></span>
+                  </div>
+                  <div class="ef-install-fact">
+                    <span class="k">当前连接</span>
+                    <span class="v">${statusEl(live.tone, live.label)}${live.sub ? `<span class="faint num">${esc(live.sub)}</span>` : ""}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="ui-step">
+                <button type="button" class="ui-step-h" aria-expanded="${c.stepsOpen}" data-toggle-steps>
+                  ${ic(c.stepsOpen ? "chevron-down" : "chevron-right", "s14")}
+                  <span>已处理 <span class="num">9</span> 步，<span class="num">51</span> 秒</span>
+                </button>
+                ${c.stepsOpen ? `<ol class="ui-step-list">
+                  <li class="ui-step-i ok"><span>步骤 1–3</span><span>读取目录与校验包信息</span></li>
+                  <li class="ui-step-i ef-step-i recovered"><span>步骤 4</span><span class="ef-step-fail">读取配置未成功，后续步骤已恢复</span></li>
+                  <li class="ui-step-i ok"><span>步骤 5–9</span><span>完成提交与校验</span></li>
+                </ol>` : ""}
+              </div>
+              <div class="msg-ai"><p>扩展已提交，当前可继续使用。</p></div>
+            </div>
+
+            <!-- A4 · 两条连续空回合，正常文档流互不重叠，各自绑定「修改后再试」 -->
+            <div class="ef-turn">
+              <div class="msg-user">hi</div>
+              <div class="ef-msg-meta num">22:36</div>
+              <div class="ef-empty-turn" role="status" data-empty-turn="1">
+                ${ic("circle-alert", "s16")}
+                <div class="tx">
+                  <b>模型没有返回内容</b>
+                  <span>22:36 回合，未收到明确错误原因</span>
+                </div>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:36" data-edit-text="hi">修改后再试</button>
+              </div>
+            </div>
+            <div class="ef-turn">
+              <div class="msg-user">请再试一次</div>
+              <div class="ef-msg-meta num">22:37</div>
+              <div class="ef-empty-turn" role="status" data-empty-turn="2">
+                ${ic("circle-alert", "s16")}
+                <div class="tx">
+                  <b>模型没有返回内容</b>
+                  <span>22:37 回合，未收到明确错误原因</span>
+                </div>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-edit-turn="22:37" data-edit-text="请再试一次">修改后再试</button>
+              </div>
+            </div>
+
+            <!-- A4 · 长代码与宽表局部横滚，不带动整个时间线横滚 -->
+            <div class="ef-turn">
+              <div class="msg-ai">
+                <p>长命令与排版核对结果。</p>
+              </div>
+              <div class="ui-code ef-tl-code">
+                <div class="ui-code-h"><span>shell</span><span class="acts"><button type="button" class="ui-iconbtn sm" aria-label="复制代码" data-noop-feedback="已复制代码">${ic("copy", "s12")}</button></span></div>
+                <pre tabindex="0" aria-label="长命令代码" data-local-scroll>${esc(longCmd)}</pre>
+              </div>
+              <div class="ef-tl-tbl" tabindex="0" aria-label="排版核对表" data-local-scroll>
+                <table>
+                  <thead><tr><th>检查项</th><th>栏宽</th><th>字号</th><th>横滚范围</th><th>状态</th></tr></thead>
+                  <tbody>
+                    <tr><td>长代码行</td><td>三栏</td><td class="num">18px</td><td>仅代码块内</td><td>通过</td></tr>
+                    <tr><td>宽表格列间距</td><td>收起右栏</td><td class="num">18px</td><td>仅表格内</td><td>通过</td></tr>
+                    <tr><td>连续空回合</td><td>窄内容</td><td class="num">18px</td><td>无横滚</td><td>通过</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="dock">
+          <div class="dock-in">
+            ${dockStatus}
+            ${queueHtml}
+            <div class="ui-composer">
+              ${c.editTarget ? `<div class="ef-edit-target"><span>正在修改 <span class="num">${esc(c.editTarget.time)}</span> 的消息，不改动后续历史</span><span class="grow"></span><button type="button" class="ui-iconbtn sm" aria-label="取消修改" data-clear-edit>${ic("x", "s12")}</button></div>` : ""}
+              <textarea class="ef-ta" rows="2" aria-label="输入消息" placeholder="继续输入消息…" data-conv-draft>${esc(c.draft)}</textarea>
+              <div class="row">
+                <button type="button" class="cbtn icon" aria-label="添加附件">${ic("paperclip", "s16")}</button>
+                <span class="grow"></span>
+                <span class="cbtn">默认模型</span>
+                ${c.genState === "running"
+                  ? `<button type="button" class="send is-stop" aria-label="停止生成" data-conv-stop>${ic("square", "s14")}</button>`
+                  : c.genState === "stopping"
+                    ? `<button type="button" class="send" aria-label="正在停止" disabled>${ic("loader", "s14 spin")}</button>`
+                    : `<button type="button" class="send is-ready" aria-label="发送消息" data-conv-resume>${ic("arrow-up", "s16")}</button>`}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>${rightRail}`;
+    }
+
+    const title = c.mode === "timeline"
+      ? `<span class="crumb">默认项目</span>${ic("chevron-right", "s12 faint")}<span class="ellipsis">工具安装与校验</span>`
+      : `<span class="crumb">默认项目</span>${ic("chevron-right", "s12 faint")}<span class="ellipsis">新对话</span>`;
+    const extraRight = c.mode === "timeline"
+      ? `<button type="button" class="ui-iconbtn is-on" aria-label="右栏">${ic("panel-right", "s16")}</button>`
+      : "";
+    document.getElementById("mount-conversation").innerHTML = shellWrap("chat", title, chatSide, mainHtml, extraRight);
+    syncSeg("[data-conv-mode]", c.mode);
+    syncSeg("[data-conv-conn]", c.liveConn);
+    document.getElementById("conv-live-grp").hidden = c.mode !== "timeline";
+    document.getElementById("conv-rail-grp").hidden = c.mode !== "timeline";
+  }
+
+  /* ── 4 · #connections ── */
+  function renderPdfRows() {
+    const h = state.hub;
+    const pdfTesting = h.pdfState === "testing";
+    const pdfSubCls = h.pdfState === "ok" ? " ok" : h.pdfState === "fail" ? " err" : "";
+    const pdfSub = pdfTesting
+      ? "正在测试连接…"
+      : h.pdfState === "ok"
+        ? "刚刚测试 通过 02:49"
+        : h.pdfState === "fail"
+          ? "刚刚测试 未通过 02:49"
+          : h.pdfLast;
+    const rows = [
+      { id: "word", b: "word", name: "Word", ds: "读写文档与批注", tools: 2 },
+      { id: "excel", b: "excel", name: "Excel", ds: "读写工作簿与表格", tools: 3 },
+      { id: "ppt", b: "ppt", name: "PowerPoint", ds: "读取与整理演示文稿", tools: 2 },
+      { id: "pdf", b: "pdf", name: "PDF", ds: "提取文本与页面内容", tools: 1, isPdf: true },
+    ];
+    return `<div class="sg">
+      ${rows.map((r) => `<div class="ef-conn-row" data-conn-id="${r.id}">
+        <span class="ui-logo sm">${br(r.b, "s16")}</span>
+        <div class="tx">
+          <div class="nm"><span>${esc(r.name)}</span><span class="ui-badge auth">免授权</span></div>
+          <div class="ds">${esc(r.ds)}</div>
+        </div>
+        <div class="st">
+          <div>${statusEl("success", `已连接 ${r.tools} 个工具`)}</div>
+          ${r.isPdf ? `<div class="st-sub${pdfSubCls}" data-pdf-feedback>${esc(pdfSub)}</div>` : ""}
+        </div>
+        <div class="act">
+          ${r.isPdf
+            ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pdfTesting ? " is-loading" : ""}"${pdfTesting ? " disabled" : ""} data-test-pdf>测试连接</button>`
+            : `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="${esc(r.name)} 保持已连接">测试连接</button>`}
+        </div>
+        <div class="sw"><button type="button" class="ui-switch" role="switch" aria-label="启用 ${esc(r.name)}" aria-checked="true"></button></div>
+      </div>`).join("")}
+    </div>`;
+  }
+
+  function renderConnections() {
+    const h = state.hub;
+    const isPackLoading = h.page === "packs" && h.packLoad === "loading";
+    const hubSide = `<aside class="cs" aria-label="定制中心频道">
+      <div class="cs-h"><b>定制</b></div>
+      ${searchTrigger()}
+      <div class="cs-body">
+        <button type="button" class="cs-item ef-side-btn" data-hub-pick="agents">${ic("plug", "s14")}<span class="lbl">连接器</span></button>
+        <button type="button" class="cs-item ef-side-btn" data-hub-pick="agents">${ic("book", "s14")}<span class="lbl">技能</span></button>
+        <button type="button" class="cs-item ef-side-btn${h.page === "agents" ? " is-on" : ""}" data-hub-pick="agents">${ic("bot", "s14")}<span class="lbl">助手</span></button>
+        <button type="button" class="cs-item ef-side-btn${h.page === "packs" ? " is-on" : ""}" data-hub-pick="packs">${ic("package", "s14")}<span class="lbl">扩展包</span></button>
+        <div class="cs-sec"><span class="grow">已安装扩展包</span><span class="num" style="padding-right:8px">${isPackLoading ? "…" : "13"}</span></div>
+        <button type="button" class="cs-item ef-side-btn${h.page === "office" ? " is-on" : ""}" data-hub-pick="office">${ic("package", "s14")}<span class="lbl">办公文档</span>${statusEl("success", "", "only")}</button>
+        <button type="button" class="cs-item ef-side-btn" data-hub-pick="packs">${ic("package", "s14")}<span class="lbl">开发工具</span>${statusEl("success", "", "only")}</button>
+        <button type="button" class="cs-item ef-side-btn" data-hub-pick="packs">${ic("package", "s14")}<span class="lbl">媒体处理</span>${statusEl("success", "", "only")}</button>
+      </div>
+    </aside>`;
+
+    let mainHtml = "";
+    if (h.page === "agents") {
+      const mcpNotice = h.mcpStatus === "retrying"
+        ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在重试官方 MCP 目录，其余来源结果已保留。</div></div>`
+        : h.mcpStatus === "ok"
+          ? `<div class="ui-notice success" role="status">${ic("circle-check", "s16")}<div class="tx">官方 MCP 目录已恢复，共返回 28 条结果。</div></div>`
+          : `<div class="ui-notice warning" role="status">
+              ${ic("alert", "s16")}
+              <div class="tx">
+                <div>官方 MCP 目录未能解析返回内容，其余来源结果已保留</div>
+                ${h.mcpDiagOpen ? `<div class="ef-kv-sub" style="margin-top:6px">来源 官方 MCP 目录，状态 200，阶段 列表记录校验，请求标识已脱敏</div>` : ""}
+              </div>
+              <div class="acts">
+                <button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-toggle-mcp-diag aria-expanded="${h.mcpDiagOpen}">${h.mcpDiagOpen ? "收起诊断" : "诊断"}</button>
+                <button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-retry-mcp>${ic("refresh", "s12")}重试此来源</button>
+              </div>
+            </div>`;
+
+      const extCount = h.mcpStatus === "ok" ? 28 : 25;
+      mainHtml = `<div class="main on-subtle ef-main-cq">
+        <div class="page">
+          <div class="page-in fluid">
+            <div class="page-h">
+              <h1>助手</h1>
+              <div class="acts">
+                <div class="ui-input ui-input--search ef-hub-search">
+                  ${ic("search", "s14")}
+                  <input type="text" aria-label="搜索助手" value="${esc(h.query)}" placeholder="搜索助手" data-hub-search />
+                  ${h.query ? `<button type="button" class="ui-iconbtn sm" aria-label="清空搜索" data-hub-clear>${ic("x", "s12")}</button>` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="sec-h"><span>已安装</span><span class="cnt num">2</span></div>
+            <div class="ef-catalog">
+              <div class="ef-dir">
+                <span class="ui-logo quiet">${ic("compass", "s18")}</span>
+                <div class="tx">
+                  <div class="nm"><span>explore</span><span class="ui-badge src">本机全局</span></div>
+                  <div class="ds">快速检索工作区文件与代码结构</div>
+                </div>
+                <div class="act"><button type="button" class="ui-iconbtn sm" aria-label="本机全局 explore 更多操作" aria-haspopup="menu" aria-expanded="false" data-agent-menu="global">${ic("more", "s14")}</button></div>
+              </div>
+              <div class="ef-dir">
+                <span class="ui-logo quiet">${ic("compass", "s18")}</span>
+                <div class="tx">
+                  <div class="nm"><span>explore</span><span class="ui-badge src">系统内置</span></div>
+                  <div class="ds">内置只读代码浏览与定位助手</div>
+                </div>
+                <div class="act"><button type="button" class="ui-iconbtn sm" aria-label="系统内置 explore 更多操作" aria-haspopup="menu" aria-expanded="false" data-agent-menu="builtin">${ic("more", "s14")}</button></div>
+              </div>
+            </div>
+            <div class="sec-h">
+              <span>外部来源</span>
+              <span class="cnt num">${h.searching ? "查找中…" : extCount}</span>
+            </div>
+            ${h.searching
+              ? `<div class="ui-notice info" role="status">${ic("loader", "s16 spin")}<div class="tx">正在查找其余来源，全部返回前不判定为空结果。</div></div>`
+              : `<div class="ef-source-notice">${mcpNotice}</div>
+                <div class="ef-catalog">
+                  <div class="ef-dir">
+                    <span class="ui-logo quiet">${ic("search", "s18")}</span>
+                    <div class="tx"><div class="nm"><span>代码结构检索</span><span class="ui-badge src">社区目录</span></div><div class="ds">按符号与引用定位仓库文件</div></div>
+                    <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
+                  </div>
+                  <div class="ef-dir">
+                    <span class="ui-logo quiet">${ic("file-text", "s18")}</span>
+                    <div class="tx"><div class="nm"><span>文档索引探索</span><span class="ui-badge src">社区目录</span></div><div class="ds">汇总目录内文档标题与关联条目</div></div>
+                    <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
+                  </div>
+                  <div class="ef-dir">
+                    <span class="ui-logo quiet">${ic("git-compare", "s18")}</span>
+                    <div class="tx"><div class="nm"><span>仓库依赖浏览</span><span class="ui-badge src">开放目录</span></div><div class="ds">检查工作区包依赖与版本分布</div></div>
+                    <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
+                  </div>
+                  <div class="ef-dir">
+                    <span class="ui-logo quiet">${ic("eye", "s18")}</span>
+                    <div class="tx"><div class="nm"><span>配置模式核对</span><span class="ui-badge src">开放目录</span></div><div class="ds">核对本地配置文件结构与字段</div></div>
+                    <div class="act"><button type="button" class="ui-btn ui-btn--secondary ui-btn--xs" data-noop-feedback="演示稿不执行安装">安装</button></div>
+                  </div>
+                </div>`}
+          </div>
+        </div>
+      </div>`;
+    } else if (h.page === "office") {
+      mainHtml = `<div class="main ef-main-cq">
+        <div class="page">
+          <div class="page-in fluid">
+            <div class="ui-entity">
+              <span class="ui-logo lg quiet">${ic("package", "s20")}</span>
+              <div class="tx">
+                <h2>办公文档 ${statusEl("success", "已就绪", "pill")}</h2>
+                <div class="sub"><span>官方预装</span><span class="num">v1.0.0</span><span>本机全局</span></div>
+              </div>
+              <div class="acts"><button type="button" class="ui-switch" role="switch" aria-label="启用办公文档" aria-checked="true"></button></div>
+            </div>
+            <div class="ui-tabs ef-tabs-gap" role="tablist" aria-label="扩展包详情">
+              <button type="button" class="ui-tab" role="tab" tabindex="0" aria-selected="${h.officeTab === "conns"}" data-office-tab="conns">连接器 <span class="cnt num">4</span></button>
+              <button type="button" class="ui-tab" role="tab" tabindex="-1" aria-selected="${h.officeTab === "tools"}" data-office-tab="tools">工具 <span class="cnt num">8</span></button>
+              <button type="button" class="ui-tab" role="tab" tabindex="-1" aria-selected="${h.officeTab === "skills"}" data-office-tab="skills">技能 <span class="cnt num">6</span></button>
+              <button type="button" class="ui-tab" role="tab" tabindex="-1" aria-selected="${h.officeTab === "calls"}" data-office-tab="calls">调用记录 <span class="cnt num">43</span></button>
+            </div>
+            <div role="tabpanel">${h.officeTab === "conns"
+              ? renderPdfRows()
+              : `<div class="ui-empty"><p class="muted">沿用既定扩展包页签内容。</p></div>`}</div>
+          </div>
+        </div>
+      </div>`;
+    } else {
+      mainHtml = `<div class="main on-subtle ef-main-cq">
+        <div class="page">
+          <div class="page-in fluid">
+            <div class="page-h"><h1>扩展包</h1></div>
+            ${h.packLoad === "loading"
+              ? `<div class="sec-h"><span>已安装</span><span class="ui-badge info">${ic("loader", "s12 spin")}读取中</span></div>
+                <div class="sg" aria-busy="true" aria-label="正在读取已安装扩展包">
+                  ${[1, 2, 3, 4].map(() => `<div class="ef-skel-row"><span class="ui-skel ef-skel-circle"></span><div class="ef-skel-lines"><span class="ui-skel" style="height:14px;width:36%"></span><span class="ui-skel" style="height:12px;width:62%"></span></div></div>`).join("")}
+                </div>`
+              : `<div class="sec-h"><span>已安装</span><span class="cnt num">13</span></div>
+                <div class="ef-catalog">
+                  <div class="ef-dir"><span class="ui-logo quiet">${ic("package", "s18")}</span><div class="tx"><div class="nm"><span>办公文档</span><span class="ui-badge src">本机全局</span></div><div class="ds">4 个连接器，8 个工具，6 个技能</div></div><div class="act"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-hub-pick="office">查看</button></div></div>
+                  <div class="ef-dir"><span class="ui-logo quiet">${ic("package", "s18")}</span><div class="tx"><div class="nm"><span>开发工具</span><span class="ui-badge src">本机全局</span></div><div class="ds">代码检查与常用辅助能力</div></div><div class="act"><button type="button" class="ui-btn ui-btn--ghost ui-btn--xs" data-hub-pick="office">查看</button></div></div>
+                </div>`}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    document.getElementById("mount-connections").innerHTML = shellWrap("extensions", "", hubSide, mainHtml);
+    syncSeg("[data-hub-page]", h.page);
+
+    // 配套独立对比卡：PDF 重测反馈
+    const pdfTesting = h.pdfState === "testing";
+    const pdfSubCls = h.pdfState === "ok" ? " ok" : h.pdfState === "fail" ? " err" : "";
+    const pdfSub = pdfTesting
+      ? "正在测试连接…"
+      : h.pdfState === "ok"
+        ? "刚刚测试 通过 02:49"
+        : h.pdfState === "fail"
+          ? "刚刚测试 未通过 02:49"
+          : h.pdfLast;
+    document.getElementById("mount-pdf-cmp").innerHTML = `<div class="sg">
+      <div class="ef-conn-row">
+        <span class="ui-logo sm">${br("pdf", "s16")}</span>
+        <div class="tx">
+          <div class="nm"><span>PDF</span><span class="ui-badge auth">免授权</span></div>
+          <div class="ds">提取文本与页面内容</div>
+        </div>
+        <div class="act-wrap">
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm${pdfTesting ? " is-loading" : ""}"${pdfTesting ? " disabled" : ""} data-test-pdf>测试连接</button>
+          <button type="button" class="ui-switch" role="switch" aria-label="启用 PDF" aria-checked="true"></button>
+        </div>
+        <div class="st">
+          <div>${statusEl("success", "已连接 1 个工具")}</div>
+          <div class="st-sub${pdfSubCls}" data-pdf-feedback-cmp>${esc(pdfSub)}</div>
+        </div>
+      </div>
+      <div class="ef-conn-row">
+        <span class="ui-logo sm">${br("word", "s16")}</span>
+        <div class="tx">
+          <div class="nm"><span>Word</span><span class="ui-badge auth">免授权</span></div>
+          <div class="ds">读写文档与批注</div>
+        </div>
+        <div class="act-wrap">
+          <button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-noop-feedback="Word 保持已连接">测试连接</button>
+          <button type="button" class="ui-switch" role="switch" aria-label="启用 Word" aria-checked="true"></button>
+        </div>
+        <div class="st"><div>${statusEl("success", "已连接 2 个工具")}</div></div>
+      </div>
+    </div>`;
+    syncSeg("[data-pdf-outcome]", h.pdfOutcome);
+
+    // 配套独立对比卡：扩展包与详情加载态
+    document.getElementById("mount-load-cmp").innerHTML = h.packLoad === "loading"
+      ? `<div style="display:flex;flex-direction:column;gap:12px" aria-busy="true">
+          <div class="sg">
+            <div class="sr-row">
+              <div class="l"><div class="t">办公文档</div><div class="s">正在检查连接状态</div></div>
+              <div class="r">${statusEl("running", "检查中", "pill")}</div>
+            </div>
+          </div>
+          <div class="sg">
+            ${[1, 2].map(() => `<div class="ef-skel-row"><span class="ui-skel ef-skel-circle"></span><div class="ef-skel-lines"><span class="ui-skel" style="height:14px;width:44%"></span><span class="ui-skel" style="height:12px;width:68%"></span></div></div>`).join("")}
+          </div>
+        </div>`
+      : `<div class="sg">
+          <div class="sr-row">
+            <div class="l"><div class="t">办公文档</div><div class="s">4 个连接器，8 个工具，6 个技能</div></div>
+            <div class="r">${statusEl("success", "已就绪", "pill")}</div>
+          </div>
+          <div class="sr-row">
+            <div class="l"><div class="t">已安装扩展包</div><div class="s">全部条目读取完成</div></div>
+            <div class="r"><span class="val num">13</span></div>
+          </div>
+        </div>`;
+    syncSeg("[data-pack-load]", h.packLoad);
+  }
+
+  function syncSeg(selector, val) {
+    document.querySelectorAll(selector).forEach((btn) => {
+      const attr = Object.values(btn.dataset)[0];
+      btn.setAttribute("aria-checked", attr === val ? "true" : "false");
+    });
+  }
+
+  /* ── 统一浮层菜单（DropdownMenu，点击外部拦截误触，Esc 归还焦点） ── */
+  let activeMenuTrigger = null;
+  function closePortal(restoreFocus = true) {
+    const portal = document.getElementById("fx-portal");
+    portal.innerHTML = "";
+    if (activeMenuTrigger) {
+      activeMenuTrigger.setAttribute("aria-expanded", "false");
+      if (restoreFocus) activeMenuTrigger.focus();
+      activeMenuTrigger = null;
+    }
+  }
+
+  function openMenu(trigger, entries) {
+    closePortal(false);
+    activeMenuTrigger = trigger;
+    trigger.setAttribute("aria-expanded", "true");
+    const rect = trigger.getBoundingClientRect();
+    const portal = document.getElementById("fx-portal");
+    const itemsHtml = entries.map((e, i) => {
+      if (e.sep) return `<div class="ui-pop-sep" role="separator"></div>`;
+      if (e.sub) {
+        return `<button type="button" class="ui-option ef-opt-col" role="menuitem" data-menu-idx="${i}">
+          ${ic(e.icon, "s14 lead")}
+          <span class="opt-tx"><span>${esc(e.label)}</span><span class="opt-sub">${esc(e.sub)}</span></span>
+        </button>`;
+      }
+      return `<button type="button" class="ui-option${e.danger ? " danger" : ""}" role="menuitem" data-menu-idx="${i}">
+        ${ic(e.icon, "s14 lead")}
+        <span>${esc(e.label)}</span>
+      </button>`;
+    }).join("");
+    portal.innerHTML = `<div class="ef-menu-backdrop" data-close-portal></div>
+      <div class="ui-pop ui-menu ef-menu-pop" role="menu" tabindex="-1">${itemsHtml}</div>`;
+    const pop = portal.querySelector(".ef-menu-pop");
+    const pr = pop.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.right - pr.width, window.innerWidth - pr.width - 8));
+    const top = rect.bottom + 6 + pr.height <= window.innerHeight ? rect.bottom + 6 : Math.max(8, rect.top - pr.height - 6);
+    pop.style.left = left + "px";
+    pop.style.top = top + "px";
+    pop._entries = entries;
+    const first = pop.querySelector('[role="menuitem"]');
+    if (first) first.focus();
+  }
+
+  function openCmdK(trigger) {
+    closePortal(false);
+    activeMenuTrigger = trigger;
+    const portal = document.getElementById("fx-portal");
+    portal.innerHTML = `<div class="ui-scrim is-fixed" data-close-portal>
+      <div class="ui-cmdk" role="dialog" aria-modal="true" aria-label="全局搜索">
+        <div class="ui-cmdk-in">
+          ${ic("search", "s18 muted")}
+          <input type="text" class="grow" style="all:unset;flex:1;font:inherit;color:var(--a-text)" placeholder="搜索会话、任务或扩展…" aria-label="搜索会话、任务或扩展" id="ef-cmdk-in" />
+          <span class="ui-kbd">Esc</span>
+        </div>
+        <div class="ui-cmdk-body">
+          <div class="ui-cmdk-g">快速前往</div>
+          <a href="#runs" class="ui-cmdk-i" style="text-decoration:none;color:inherit" data-close-portal>${ic("clock", "s16")}<span>自动化 每日站会摘要</span></a>
+          <a href="#result" class="ui-cmdk-i" style="text-decoration:none;color:inherit" data-close-portal>${ic("file-text", "s16")}<span>12-15 09:00 本次结果</span></a>
+          <a href="#conversation" class="ui-cmdk-i" style="text-decoration:none;color:inherit" data-close-portal>${ic("message", "s16")}<span>工具安装与校验</span></a>
+          <a href="#connections" class="ui-cmdk-i" style="text-decoration:none;color:inherit" data-close-portal>${ic("blocks", "s16")}<span>定制中心 explore</span></a>
+        </div>
+      </div>
+    </div>`;
+    // 立即同步聚焦输入框，消除打开与粘贴之间的空窗（部分 1.4）
+    const input = document.getElementById("ef-cmdk-in");
+    if (input) input.focus();
+  }
+
+  function buildRunMenu(runKey, ctx) {
+    const r = RUNS[runKey];
+    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const entries = [];
+    if (r.kind === "active") {
+      entries.push({ icon: "arrow-up-right", label: "打开会话", run: () => { location.hash = "#conversation"; } });
+      entries.push({ icon: "square", label: "停止本次", danger: true, run: () => { state.runs.showActive = false; renderRuns(); announce("已停止本次运行"); } });
+      return entries;
+    }
+    if (["partial", "failed", "pending-check", "checking-demo"].includes(r.kind) && !checkingSet.has(runKey)) {
+      entries.push({
+        icon: "refresh",
+        label: "核对结果",
+        sub: "只读取原会话与文件，不重新执行",
+        run: () => startRecheck(runKey, ctx),
+      });
+    }
+    if (r.hasSession) {
+      entries.push({ icon: "arrow-up-right", label: "打开会话", run: () => { location.hash = "#conversation"; } });
+    }
+    if (r.hasRunDir) {
+      entries.push({ icon: "folder-open", label: "在访达中显示", run: () => announce("已在访达中定位本次运行目录") });
+    }
+    entries.push({ sep: true });
+    entries.push({
+      icon: "play",
+      label: "重新执行",
+      sub: "发起一次新的运行，不覆盖本次记录",
+      run: () => {
+        if (ctx === "runs") {
+          state.runs.showActive = true;
+          state.runs.taskId = "standup";
+          renderRuns();
+        } else {
+          state.result.reRunNotice = `已发起一次新的运行，${r.started} 历史记录保持不变。`;
+          renderResult();
+        }
+        announce("已发起新的运行");
+      },
+    });
+    return entries;
+  }
+
+  function startRecheck(runKey, ctx) {
+    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
+    checkedOkSet.delete(runKey);
+    checkingSet.add(runKey);
+    if (ctx === "runs") renderRuns();
+    else { state.result.reRunNotice = ""; renderResult(); }
+    announce("正在核对原运行结果");
+  }
+
+  function finishRecheck(runKey, ctx) {
+    const checkingSet = ctx === "runs" ? state.runs.checking : state.result.checking;
+    const checkedOkSet = ctx === "runs" ? state.runs.checkedOk : state.result.checkedOk;
+    checkingSet.delete(runKey);
+    checkedOkSet.add(runKey);
+    if (ctx === "runs") renderRuns();
+    else renderResult();
+    announce("核对完成");
+  }
+
+  function triggerPdfTest() {
+    if (state.hub.pdfState === "testing") return;
+    state.hub.pdfState = "testing";
+    renderConnections();
+    announce("正在测试 PDF 连接");
+    setTimeout(() => {
+      state.hub.pdfState = state.hub.pdfOutcome === "ok" ? "ok" : "fail";
+      state.hub.pdfLast = state.hub.pdfState === "ok" ? "上次测试 02:49 通过" : "上次测试 02:49 未通过";
+      renderConnections();
+      announce(state.hub.pdfState === "ok" ? "PDF 连接测试通过" : "PDF 连接测试未通过");
+    }, 500);
+  }
+
+  /* ── 顶栏评审视口控制 ── */
+  function applyViewport() {
+    document.documentElement.dataset.colorScheme = state.theme;
+    document.body.classList.toggle("is-1280", state.size === "1280");
+    document.body.classList.toggle("is-narrow", state.size === "narrow");
+    document.body.classList.toggle("is-18px", state.text === "18");
+    syncSeg("[data-fx-size]", state.size);
+    syncSeg("[data-fx-text]", state.text);
+    syncSeg("[data-fx-theme]", state.theme);
+  }
+
+  /* ── 统一事件委托 ── */
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("button, a, [data-row-open], [data-close-portal], [data-close-sheet], [data-open-rr-pv], [data-close-rr-pv]");
+    if (!el) return;
+
+    if (el.hasAttribute("data-close-portal")) {
+      if (e.target === el || el.tagName === "A") {
+        // 拦截关闭遮罩时的点击，防止误触下层重试或隐藏按钮（C2 / 7.2）
+        if (el.classList.contains("ef-menu-backdrop")) e.stopPropagation();
+        closePortal(el.tagName !== "A");
+      }
+      return;
+    }
+    const menuItem = el.closest("[data-menu-idx]");
+    if (menuItem) {
+      const pop = menuItem.closest(".ef-menu-pop");
+      const entry = pop && pop._entries && pop._entries[Number(menuItem.dataset.menuIdx)];
+      closePortal(true);
+      if (entry && entry.run) entry.run();
+      return;
+    }
+
+    // 顶栏评审开关
+    if (el.dataset.fxSize) { state.size = el.dataset.fxSize; applyViewport(); return; }
+    if (el.dataset.fxText) { state.text = el.dataset.fxText; applyViewport(); return; }
+    if (el.dataset.fxTheme) { state.theme = el.dataset.fxTheme; applyViewport(); return; }
+
+    // 通用 cmdk
+    if (el.hasAttribute("data-open-cmdk")) { openCmdK(el); return; }
+
+    // #runs
+    if (el.dataset.runsView) {
+      const v = el.dataset.runsView;
+      state.runs.sheetKey = null;
+      state.runs.sheetPreviewFile = null;
+      if (v === "cloud-empty") { state.runs.filter = "cloud"; state.runs.mode = "task"; }
+      else if (v === "new-invalid") { state.runs.filter = "all"; state.runs.mode = "new"; }
+      else { state.runs.filter = "all"; state.runs.mode = "task"; state.runs.taskId = v; }
+      renderRuns();
+      return;
+    }
+    if (el.hasAttribute("data-runs-toggle-active")) {
+      state.runs.showActive = !state.runs.showActive;
+      renderRuns();
+      return;
+    }
+    if (el.dataset.autoFilter) {
+      if (el.dataset.ctx === "runs") {
+        state.runs.filter = el.dataset.autoFilter;
+        state.runs.mode = "task";
+        state.runs.sheetKey = null;
+        renderRuns();
+      }
+      return;
+    }
+    if (el.dataset.pickTask) {
+      if (el.dataset.ctx === "runs") {
+        state.runs.taskId = el.dataset.pickTask;
+        state.runs.mode = "task";
+        state.runs.tab = "runs";
+        state.runs.sheetKey = null;
+        renderRuns();
+      } else {
+        const t = TASKS.find((x) => x.id === el.dataset.pickTask);
+        if (t && t.history.length) { state.result.key = t.history[0]; state.result.previewFile = null; renderResult(); }
+      }
+      return;
+    }
+    if (el.hasAttribute("data-open-new")) { state.runs.mode = "new"; state.runs.sheetKey = null; renderRuns(); return; }
+    if (el.hasAttribute("data-cancel-new")) { state.runs.mode = "task"; renderRuns(); return; }
+    if (el.hasAttribute("data-submit-new")) {
+      state.runs.mode = "task";
+      renderRuns();
+      announce("已验证通过，演示稿不保存真实任务");
+      return;
+    }
+    if (el.dataset.newSample) {
+      state.runs.newForm.text = el.dataset.newSample;
+      const p = parseNewSentence(el.dataset.newSample);
+      state.runs.newForm.invalidToken = p.invalid;
+      state.runs.newForm.freq = p.freq;
+      state.runs.newForm.time = p.time;
+      renderRuns();
+      return;
+    }
+    if (el.dataset.autoTab) { state.runs.tab = el.dataset.autoTab; renderRuns(); return; }
+    if (el.hasAttribute("data-toggle-pause-all")) { state.runs.pauseAll = !state.runs.pauseAll; renderRuns(); return; }
+    if (el.hasAttribute("data-toggle-login")) { state.runs.loginItem = !state.runs.loginItem; renderRuns(); return; }
+    if (el.dataset.toggleTask) {
+      const t = TASKS.find((x) => x.id === el.dataset.toggleTask);
+      if (t) { t.enabled = !t.enabled; renderRuns(); renderResult(); }
+      return;
+    }
+    if (el.dataset.runNow) {
+      state.runs.taskId = "standup";
+      state.runs.showActive = true;
+      renderRuns();
+      announce("已发起新的运行");
+      return;
+    }
+    if (el.dataset.stopActive) {
+      state.runs.showActive = false;
+      renderRuns();
+      if (el.dataset.stopActive === "result") { state.result.key = "t-1216-0232"; renderResult(); }
+      announce("已停止本次运行");
+      return;
+    }
+    if (el.dataset.rowMenu) {
+      e.stopPropagation();
+      openMenu(el, buildRunMenu(el.dataset.rowMenu, el.dataset.ctx));
+      return;
+    }
+    if (el.dataset.sheetMenu) {
+      openMenu(el, buildRunMenu(el.dataset.sheetMenu, el.dataset.ctx));
+      return;
+    }
+    if (el.dataset.taskMenu) {
+      openMenu(el, [{ icon: "trash", label: "删除任务（演示禁用）", danger: true, run: () => announce("演示稿不执行删除") }]);
+      return;
+    }
+    if (el.dataset.openResult) {
+      e.stopPropagation();
+      if (el.dataset.ctx === "runs") {
+        state.runs.sheetKey = el.dataset.openResult;
+        state.runs.sheetPreviewFile = null;
+        renderRuns();
+        const closeBtn = document.querySelector('#mount-runs [data-close-sheet]');
+        if (closeBtn) closeBtn.focus();
+      } else {
+        state.result.key = el.dataset.openResult;
+        state.result.previewFile = null;
+        state.result.reRunNotice = "";
+        renderResult();
+      }
+      return;
+    }
+    if (el.dataset.rowOpen && !e.target.closest("button")) {
+      const k = el.dataset.rowOpen;
+      if (el.dataset.ctx === "runs") {
+        state.runs.sheetKey = k;
+        state.runs.sheetPreviewFile = null;
+        renderRuns();
+      } else {
+        state.result.key = k;
+        state.result.previewFile = null;
+        state.result.reRunNotice = "";
+        renderResult();
+      }
+      return;
+    }
+    if (el.dataset.closeSheet) {
+      state.runs.sheetKey = null;
+      state.runs.sheetPreviewFile = null;
+      renderRuns();
+      return;
+    }
+
+    // #result
+    if (el.dataset.resKey) {
+      state.result.key = el.dataset.resKey;
+      state.result.previewFile = null;
+      state.result.reRunNotice = "";
+      if (el.dataset.resKey === "t-1216-0231") {
+        state.result.checking.add("t-1216-0231");
+        state.result.checkedOk.delete("t-1216-0231");
+      }
+      renderResult();
+      return;
+    }
+    if (el.dataset.resAuth) { state.result.authVerified = el.dataset.resAuth === "verified"; state.result.previewFile = null; renderResult(); return; }
+    if (el.dataset.recheck) { startRecheck(el.dataset.recheck, el.dataset.ctx); return; }
+    if (el.dataset.finishCheck) { finishRecheck(el.dataset.finishCheck, el.dataset.ctx); return; }
+    if (el.dataset.openPv) {
+      if (el.dataset.ctx === "runs") { state.runs.sheetPreviewFile = el.dataset.openPv; renderRuns(); }
+      else { state.result.previewFile = el.dataset.openPv; renderResult(); }
+      return;
+    }
+    if (el.dataset.closePv) {
+      if (el.dataset.ctx === "runs") { state.runs.sheetPreviewFile = null; renderRuns(); }
+      else { state.result.previewFile = null; renderResult(); }
+      return;
+    }
+    if (el.dataset.toggleDiag) {
+      const set = el.dataset.ctx === "runs" ? state.runs.diagOpen : state.result.diagOpen;
+      if (set.has(el.dataset.toggleDiag)) set.delete(el.dataset.toggleDiag);
+      else set.add(el.dataset.toggleDiag);
+      if (el.dataset.ctx === "runs") renderRuns();
+      else renderResult();
+      return;
+    }
+    if (el.dataset.copyDiag) {
+      const r = RUNS[el.dataset.copyDiag];
+      const payload = JSON.stringify({ task: r.taskName, started: r.fullTime, stage: r.diag.stage, category: r.diag.category, scope: r.diag.scope, recordedAt: r.diag.at }, null, 2);
+      try { navigator.clipboard?.writeText(payload); } catch (_) {}
+      state.result.copied = true;
+      renderResult();
+      renderRuns();
+      announce("已复制脱敏诊断");
+      setTimeout(() => { state.result.copied = false; renderResult(); renderRuns(); }, 1800);
+      return;
+    }
+    if (el.dataset.diagCur !== undefined) {
+      state.result.diagCurrentCount = Number(el.dataset.diagCur);
+      renderDiagCmp();
+      renderRuns();
+      renderResult();
+      renderConversation();
+      renderConnections();
+      return;
+    }
+    if (el.dataset.jumpRes) {
+      state.result.key = el.dataset.jumpRes;
+      state.result.previewFile = null;
+      renderResult();
+      return;
+    }
+    if (el.hasAttribute("data-jump-conv")) {
+      location.hash = "#conversation";
+      return;
+    }
+
+    // #conversation
+    if (el.dataset.convMode || el.dataset.convModeBtn) {
+      state.conv.mode = el.dataset.convMode || el.dataset.convModeBtn;
+      renderConversation();
+      return;
+    }
+    if (el.dataset.convConn) { state.conv.liveConn = el.dataset.convConn; renderConversation(); return; }
+    if (el.dataset.recStep) { state.conv.reconcileStep = el.dataset.recStep; renderConversation(); return; }
+    if (el.hasAttribute("data-toggle-steps")) { state.conv.stepsOpen = !state.conv.stepsOpen; renderConversation(); return; }
+    if (el.dataset.editTurn) {
+      state.conv.editTarget = { time: el.dataset.editTurn, text: el.dataset.editText };
+      state.conv.draft = el.dataset.editText;
+      renderConversation();
+      const ta = document.querySelector("[data-conv-draft]");
+      if (ta) ta.focus();
+      return;
+    }
+    if (el.hasAttribute("data-clear-edit")) { state.conv.editTarget = null; state.conv.draft = ""; renderConversation(); return; }
+    if (el.hasAttribute("data-conv-stop")) { state.conv.genState = "stopping"; renderConversation(); announce("正在停止当前回答"); return; }
+    if (el.hasAttribute("data-conv-finish-stop")) { state.conv.genState = "stopped"; renderConversation(); announce("这一轮已中断"); return; }
+    if (el.hasAttribute("data-conv-resume")) { state.conv.genState = "running"; renderConversation(); announce("继续生成"); return; }
+    if (el.dataset.queueMenu) {
+      const qid = el.dataset.queueMenu;
+      const item = state.conv.queued.find((q) => q.id === qid);
+      openMenu(el, [
+        { icon: "arrow-up", label: "立即发送", sub: "中断当前输出并立刻发送", run: () => { state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); state.conv.genState = "stopping"; renderConversation(); announce("已发起立即发送"); } },
+        { icon: "undo", label: "退回编辑", run: () => { if (item) state.conv.draft = item.text; state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); renderConversation(); } },
+        { sep: true },
+        { icon: "trash", label: "移除", danger: true, run: () => { state.conv.queued = state.conv.queued.filter((q) => q.id !== qid); renderConversation(); } },
+      ]);
+      return;
+    }
+    if (el.hasAttribute("data-close-rr-pv")) {
+      e.stopPropagation();
+      state.conv.previewOpen = false;
+      state.conv.railTab = "files";
+      renderConversation();
+      return;
+    }
+    if (el.dataset.rtab) { state.conv.railTab = el.dataset.rtab; renderConversation(); return; }
+    if (el.dataset.filesFilter) { state.conv.filesFilter = el.dataset.filesFilter; renderConversation(); return; }
+    if (el.dataset.filesScope) { state.conv.filesScope = el.dataset.filesScope; renderConversation(); return; }
+    if (el.hasAttribute("data-open-rr-pv")) {
+      state.conv.previewOpen = true;
+      state.conv.railTab = "preview";
+      renderConversation();
+      return;
+    }
+    if (el.hasAttribute("data-conv-sim-write")) {
+      state.conv.mode = "timeline";
+      state.conv.simBusy = true;
+      renderConversation();
+      setTimeout(() => {
+        state.conv.simBusy = false;
+        state.conv.writeCount += 1;
+        state.conv.highlightFile = true;
+        renderConversation();
+        announce("已写入文件，本次产出筛选保持不变");
+      }, 350);
+      return;
+    }
+    if (el.hasAttribute("data-conv-reset")) {
+      state.conv = {
+        mode: "timeline", reconcileStep: "checking", liveConn: "unchecked", stepsOpen: false,
+        genState: "running", queued: [{ id: "q1", text: "停在第 10 条即可" }], draft: "",
+        editTarget: null, railTab: "files", filesFilter: "produced", filesScope: "session",
+        previewOpen: false, writeCount: 0, simBusy: false, highlightFile: false,
+      };
+      renderConversation();
+      return;
+    }
+
+    // #connections
+    if (el.dataset.hubPage || el.dataset.hubPick) {
+      state.hub.page = el.dataset.hubPage || el.dataset.hubPick;
+      renderConnections();
+      return;
+    }
+    if (el.hasAttribute("data-hub-toggle-search")) {
+      state.hub.page = "agents";
+      state.hub.searching = !state.hub.searching;
+      renderConnections();
+      return;
+    }
+    if (el.hasAttribute("data-hub-reset-mcp")) {
+      state.hub.page = "agents";
+      state.hub.searching = false;
+      state.hub.mcpStatus = "failed";
+      renderConnections();
+      return;
+    }
+    if (el.hasAttribute("data-hub-clear")) {
+      state.hub.query = "";
+      state.hub.searching = false;
+      renderConnections();
+      return;
+    }
+    if (el.hasAttribute("data-toggle-mcp-diag")) {
+      state.hub.mcpDiagOpen = !state.hub.mcpDiagOpen;
+      renderConnections();
+      return;
+    }
+    if (el.hasAttribute("data-retry-mcp")) {
+      state.hub.mcpStatus = "retrying";
+      renderConnections();
+      announce("正在重试官方 MCP 目录");
+      setTimeout(() => {
+        state.hub.mcpStatus = state.hub.mcpStatus === "retrying" ? "ok" : "failed";
+        renderConnections();
+      }, 600);
+      return;
+    }
+    if (el.dataset.agentMenu) {
+      const label = el.dataset.agentMenu === "global" ? "本机全局 explore" : "系统内置 explore";
+      openMenu(el, [
+        { icon: "eye", label: "查看详情", run: () => announce(`查看 ${label}`) },
+        { icon: "x", label: "关闭菜单", run: () => {} },
+      ]);
+      return;
+    }
+    if (el.dataset.officeTab) { state.hub.officeTab = el.dataset.officeTab; renderConnections(); return; }
+    if (el.hasAttribute("data-test-pdf")) { triggerPdfTest(); return; }
+    if (el.dataset.pdfOutcome) { state.hub.pdfOutcome = el.dataset.pdfOutcome; state.hub.pdfState = "idle"; renderConnections(); return; }
+    if (el.dataset.packLoad) { state.hub.packLoad = el.dataset.packLoad; renderConnections(); return; }
+
+    // 普通本地开关（无副作用演示）
+    if (el.matches('.ui-switch[role="switch"]')) {
+      el.setAttribute("aria-checked", el.getAttribute("aria-checked") === "true" ? "false" : "true");
+      return;
+    }
+    if (el.matches('.ui-seg-item[role="radio"]') && !Object.keys(el.dataset).length) {
+      el.parentElement.querySelectorAll('[role="radio"]').forEach((x) => x.setAttribute("aria-checked", x === el ? "true" : "false"));
+      return;
+    }
+    if (el.dataset.noopFeedback) {
+      announce(el.dataset.noopFeedback);
+    }
+  });
+
+  document.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t.matches("[data-new-ta]")) {
+      state.runs.newForm.text = t.value;
+      const p = parseNewSentence(t.value);
+      state.runs.newForm.invalidToken = p.invalid;
+      state.runs.newForm.freq = p.freq;
+      if (p.time) state.runs.newForm.time = p.time;
+      else if (p.invalid) state.runs.newForm.time = "";
+      renderRuns();
+      const next = document.querySelector("[data-new-ta]");
+      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); }
+      return;
+    }
+    if (t.matches("[data-new-time]")) {
+      state.runs.newForm.time = t.value;
+      if (/^\d{2}:\d{2}$/.test(t.value)) state.runs.newForm.invalidToken = "";
+      renderRuns();
+      const next = document.querySelector("[data-new-time]");
+      if (next) next.focus();
+      return;
+    }
+    if (t.matches("[data-conv-draft]")) {
+      state.conv.draft = t.value;
+      return;
+    }
+    if (t.matches("[data-hub-search]")) {
+      state.hub.query = t.value;
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    const t = e.target;
+    if (t.matches("[data-new-freq]")) {
+      state.runs.newForm.freq = t.value;
+      renderRuns();
+      return;
+    }
+    if (t.matches("[data-new-time]")) {
+      state.runs.newForm.time = t.value;
+      if (/^\d{2}:\d{2}$/.test(t.value)) state.runs.newForm.invalidToken = "";
+      renderRuns();
+    }
+  });
+
+  /* ── 键盘导航（Esc / 菜单上下 / 页签左右 / 分段左右） ── */
+  document.addEventListener("keydown", (e) => {
+    const portal = document.getElementById("fx-portal");
+    if (e.key === "Escape") {
+      if (portal.innerHTML) {
+        e.preventDefault();
+        closePortal(true);
+        return;
+      }
+      if (state.runs.sheetKey) {
+        e.preventDefault();
+        const k = state.runs.sheetKey;
+        state.runs.sheetKey = null;
+        state.runs.sheetPreviewFile = null;
+        renderRuns();
+        const btn = document.querySelector(`#mount-runs [data-open-result="${k}"]`);
+        if (btn) btn.focus();
+        return;
+      }
+      if (state.runs.mode === "new") {
+        e.preventDefault();
+        state.runs.mode = "task";
+        renderRuns();
+      }
+      return;
+    }
+    const pop = portal.querySelector(".ef-menu-pop");
+    if (pop && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      const items = [...pop.querySelectorAll('[role="menuitem"]')];
+      const idx = items.indexOf(document.activeElement);
+      const next = e.key === "ArrowDown" ? (idx + 1) % items.length : (idx - 1 + items.length) % items.length;
+      if (items[next]) items[next].focus();
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      const tab = document.activeElement?.closest('[role="tab"]');
+      if (tab) {
+        const list = tab.closest('[role="tablist"]');
+        const tabs = [...list.querySelectorAll('[role="tab"]')];
+        const i = tabs.indexOf(tab);
+        const next = e.key === "ArrowRight" ? (i + 1) % tabs.length : (i - 1 + tabs.length) % tabs.length;
+        e.preventDefault();
+        tabs[next].focus();
+        tabs[next].click();
+        return;
+      }
+      const radio = document.activeElement?.closest('[role="radio"]');
+      if (radio) {
+        const grp = radio.closest('[role="radiogroup"]');
+        const radios = [...grp.querySelectorAll('[role="radio"]')];
+        const i = radios.indexOf(radio);
+        const next = e.key === "ArrowRight" ? (i + 1) % radios.length : (i - 1 + radios.length) % radios.length;
+        e.preventDefault();
+        radios[next].focus();
+        radios[next].click();
+      }
+    }
+  });
+
+  /* ── 初始化（支持 URL 查询参数 ?size=1280&text=18&theme=dark 以便复现） ── */
+  function init() {
+    const q = new URLSearchParams(location.search);
+    if (["1440", "1280", "narrow"].includes(q.get("size"))) state.size = q.get("size");
+    if (["default", "18"].includes(q.get("text"))) state.text = q.get("text");
+    if (["light", "dark"].includes(q.get("theme"))) state.theme = q.get("theme");
+    applyViewport();
+    renderRuns();
+    renderResult();
+    renderDiagCmp();
+    renderConversation();
+    renderConnections();
+    document.documentElement.dataset.ready = "1";
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();
+</script>
+</body>
+</html>

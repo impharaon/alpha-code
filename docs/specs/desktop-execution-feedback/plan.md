@@ -1,0 +1,254 @@
+---
+id: PLAN-desktop-execution-feedback
+title: 桌面执行反馈与结果恢复 实施计划
+summary: 按 R1、R2、M、T、H 五段及跨段取证，实现 AC-01～AC-14：本机运行的原运行核实与安全收尾、运行结果与计数、首发与停止、读看位置与历史安装、定制中心检索与连接测试。
+kind: plan
+status: active
+spec: SPEC-desktop-execution-feedback
+design: DESIGN-desktop-execution-feedback
+owners: [owner]
+last_reviewed: 2026-12-16
+---
+
+# PLAN-desktop-execution-feedback｜桌面执行反馈与结果恢复 实施计划
+
+依据：[SPEC v1](spec.md)（行为基线 `21f5f6d17c`）；技术设计以编排器冻结的候选为准（SHA256 `dfbf38e68f40…`，路径见派发书；入库后为同目录 `design.md`，下文 `设计 §x` 均指它）；样张 [`frames.html`](../../design/2026-12-16-execution-feedback/frames.html) @ `f5d585758b`（`#runs` `#result` `#conversation` `#connections`）与 [页面设计地图增量](../../design/PAGE-MAP.md#2026-12-16-执行反馈增量)。仓库 alpha-code，分支 `codex/qa16-reliability`，基于 `ecaa3ed993`。本计划不复述设计决策，只给文件、顺序、风险与证明。下文 `ui/` 代表 `packages/ui-mac/src/`，`tc/` 代表 `packages/ui-mac/test-component/`。
+
+## 切片边界（所有段共用）
+
+按 R1 → R2 → M → T → H 顺序实施，每段完成并提交后下一段在其上继续；X 段在 H 之后。同一文件被两段触及时只改各自区域，后到的一段在前一段提交上合入。
+
+| 共享面 | 所有段 | 其它段只做什么 |
+| --- | --- | --- |
+| `ui/shared/automation-types.ts`（`AutomationRunRecord` 加 `runId`、`unconfirmed`、`stage`、`LocalRunAssociation`；`AutomationEvent` 带 runId 的记录更新） | R1 | R2 只读消费 |
+| `ui/main/automation-scheduler.ts`、`ui/main/automation-ipc.ts`、preload 的 `automations-*` 通道（stop 改收 `taskId,runId`；按 runId 只读补核） | R1 | R2 只调用 |
+| `ui/renderer/services/engine-events.ts` | R1 改通知归属投影（idle 锚 → 原用户输入的 `codepuppyAutomationRunId`，设计 §4.1 系统通知段）；M 改停止与终态归属（设计 §4.3 末段） | 两段区域不重叠，M 在 R1 提交后合入 |
+| `ui/renderer/index.tsx` | R2 改预览路由到原会话（设计 §4.2 第 2 条）；M 改草稿交接（设计 §4.3 第 3 条） | M 在 R2 之后 |
+| `ui/renderer/codepuppy-ui/session-rail/artifacts/local-artifacts.ts`、`ui/renderer/features/preview/file-request.ts`、`codepuppy-session-workspace.tsx` 的预览取用 | R2 | T 的文件页签只消费既有去重与新 `session` scope，不改解析 |
+| `ui/renderer/codepuppy-ui/codepuppy-composer.tsx`、`stores/tabs.tsx`、`services/engine-client.ts` | M | T 的「修改后再试」只用既有聚焦通道；若必须改 composer，记偏离并在 M 之后合入 |
+| `ui/renderer/codepuppy-ui/session-timeline/timeline-model.ts` | T（空回合、回合故障、安装 part 投影） | H 不改 |
+| `ui/main/ext-ipc.ts`、`plugin-sources.ts`、`package-mcp-activation.ts`、`extension-hub.tsx`、`installed-package-detail.tsx` | H | T 的历史安装卡只读 Hub 当前连接投影 |
+| 子进程用例宿主表（`ui/main/engine-cases.test.ts`、`ui/main/subprocess-cases.test.ts`、`ui/renderer/subprocess-cases.test.ts` 的 `pass` 计数） | 新增用例的那一段 | 机械同步，随用例同一提交 |
+
+通用验证（每段收尾一次，不重复）：改动用例迭代 → 每步跑本步改的测试文件全文 → 返回前 `affected-tests --list` 与 `affected-tests run`、`bun run --cwd packages/ui-mac typecheck`、`bin/check --static`。不跑全包、`gate run` 或其它 `bin/check` 模式。
+
+## R1 本机运行的原运行核实、停止与通知（AC-01、AC-02）
+
+- 依据：SPEC v1 AC-01、AC-02（BR-01、BR-02）；设计 §4.1（原运行、受理与启动边界、暂存会话边界、停止/超时/槽位、系统通知）、§4.6 第 1、2 行、§5。
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| `ui/shared/automation-types.ts` | 运行记录与事件加原运行身份、`unconfirmed` 与观察阶段、关联（设计 §4.1 的类型）；终态枚举不变 |
+| `ui/main/codepuppy-automations.ts` | 任务历史原位持久化待确认与关联；按 runId 串行合并，不回退已知终态、不重复追加 |
+| `ui/main/automation-scheduler.ts` | 取槽时分配 runId；暂存 POST（`queue` + `resume:false` + 运行元数据）→ 已证暂存后 PATCH 改 `steer`；停止/预算前后分支（PATCH 前直接放槽；PATCH 后 DELETE + 精确读取，已送达则 interrupt 并等静止）；回执丢失或等待断开记 `unconfirmed`，同连接恢复与启动时按原 ID 补核与清理暂存项；目录资格取启用任务 ∪ 仍有运行责任；系统通知只在确认终态的那一次转换发出 |
+| `ui/main/engine-session-turn.ts` | 拆出「暂存 / 激活 / 等待 / 读结果」各步供调度器分别调用与归类阶段；一句话解析的临时会话保留原发法 |
+| `ui/main/automation-ipc.ts`、preload `automations-*` | `automations-stop` 收 `taskId,runId`；新增按 runId 只读补核（供「重新查看」）；记录更新事件带 runId；不向 renderer 给暂存会话的可编辑目标 |
+| `ui/main/codepuppy-unattended.ts`、`ui/main/process-fence-workspaces.ts` | 无人值守登记与围栏目录资格按 run 保有到清理结束（仅在调度器传入的集合语义需要时改） |
+| `ui/main/codepuppy-workdir.ts` | 运行目录用调度器分配的 runId（替换现有按时间拼的 ID） |
+| `ui/renderer/services/engine-events.ts`、`ui/renderer/shell/notifications.ts`、`ui/renderer/shell/root.tsx` | 通用完成/错误提醒排除属于自动化原输入的回合；无可信终态锚或精确输入时不通知完成 |
+
+### 顺序
+1. 类型与任务存储：待确认记录、关联、按 runId 合并。跑 `ui/main/automation-ipc-delete.cases.ts`（经 `ui/main/subprocess-cases.test.ts`）确认存储读写未回归。
+2. 调度器受理边界：暂存 → 激活、runId 贯穿目录与历史、`engine-session-turn.ts` 拆步。跑 `ui/main/engine-session-turn.test.ts` 与 `ui/main/unattended-run.engine.cases.ts`（经 `ui/main/engine-cases.test.ts`），新增「暂存不执行、激活后执行」用例。
+3. 停止、预算与放槽：stop IPC 换形、PATCH 前后两支、204 已送达、主引擎换代、下一项按 FIFO 继续、围栏与登记保有。同上两个文件新增用例。
+4. 失联与补核：回执丢失/等待断开/结果暂读不到 → 待确认；重连、启动、「重新查看」按原 ID 补核；暂存遗留只读 + 取消。同上新增用例。
+5. 通知：主进程系统通知去重；renderer 通用提醒归属。跑 `tc/app-shell.cases.ts`（经 `ui/renderer/subprocess-cases.test.ts`）与 `ui/renderer/services/engine-sync.test.ts`。
+6. 段收尾：通用验证；同步 `engine-cases.test.ts` 的 `pass` 计数。
+
+### 风险
+- 引擎 inbox 端口语义（PATCH 不重建已删项、DELETE 的 204 可能已送达）是放槽正确性的前提：步骤 2、3 只在真引擎用例里断言，不用桩；任一前提被推翻即返回 `BLOCKED: design — §4.1`。
+- 暂存阶段被其它入口唤醒（设计 §4.6 第 1 行列出的接缝）：步骤 4 加打开结果、切会话、重载三条否定用例；出现额外唤醒即返回设计。
+- `unattended-run.engine.cases.ts` 慢（90 s 单例上限）：新增用例只放受理、停止、失联三组必要分支，失联用宿主 fetch 层注入（丢回执、断等待），不加重复计时用例。
+- 旧记录无 runId：按设计 §4.1 保留原资料与入口，不迁移、不补写。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-01 | `ui/main/unattended-run.engine.cases.ts` 新用例：自然触发与立即运行各自在丢回执、等待断开、结果暂读不到时记 `unconfirmed`；补核后同一 runId 原位更新为实际终态；核实期间引擎只有原 prompt；「重新运行」新开 runId | integration（真引擎宿主 `engine-cases.test.ts`）：受影响 PR 与夜间 | 去掉待确认分支即记成 failed；补核去重缺失则出现第二条记录或第二次 prompt |
+| AC-01 | 同文件：系统通知用 electron `Notification` 桩计数，待确认 0 次，确认后 1 次，再读回仍 1 次；`tc/app-shell.cases.ts` 新用例：切档已提交、取消先于送达的空闲事件不触发通用完成提醒 | integration | 通知挂在每次读回或空闲事件上时计数 > 1 或空转换误报完成 |
+| AC-02 | `ui/main/unattended-run.engine.cases.ts` 新用例：未受理/已受理 × 受理前后停止 × 预算到达；PATCH 前停止后迟到 POST 不执行且槽已放；PATCH 后停止走 DELETE + 精确读，已送达则 interrupt 并静止；下一任务在原执行结算后开始；手动停止 0 次系统通知；已完成运行保留结局与产出 | integration：受影响 PR 与夜间 | 去掉 PATCH 前门控则迟到请求开始执行；凭 204 放槽则两次执行重叠 |
+
+### 偏离记录
+暂无
+
+## R2 运行结果、计数、任务选择与时间（AC-03、AC-04、AC-09、AC-13 运行入口）
+
+- 依据：SPEC v1 AC-03、AC-04、AC-09、AC-13（BR-03、BR-04、BR-09、BR-12）；设计 §4.1 末段（统计）、§4.2 第 1～4 条；样张 `#runs` `#result`。依赖 R1 的记录类型与补核 IPC。
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| `ui/renderer/features/automations/automation-detail.tsx`、`automation-plan-rows.tsx`、`automations-page.css` | 运行表固定可键盘打开的「查看结果」；详情直接显示同次回复与已核实文件，按来源打开文件/原会话/目录；「重新查看」调 R1 补核，「重新运行」走既有立即运行；待确认与失败运行显示阶段、UTC 时间、参考号；暂存会话无可进入动作 |
+| `ui/renderer/features/automations/automation-plan.ts` | 统计：进行中、待确认、已结束分开；跳过单列且不进成功分母；停止进尝试分母；平均成功用时只取有时长的成功 |
+| `ui/main/engine-session-turn.ts`（读结果部分）、`ui/renderer/codepuppy-ui/session-rail/artifacts/local-artifacts.ts`、必要时 `session-timeline/cards/tool-card-model.ts` | 从原 promptId 分页到下一条人工输入边界读同次回复与写入回执；候选解析认已完成的 `edit` 与 `apply_patch` 的 `update`，排除删除、正文猜路径与后续人工轮 |
+| `ui/renderer/features/preview/file-request.ts`、`codepuppy-session-workspace.tsx`、`ui/renderer/index.tsx`（预览路由） | `PreviewRequest` 加可选 `session` scope，只允许匹配的原会话右栏取用；无对应页签时经既有 `startChat(directory)` 建一次承载 |
+| `ui/renderer/automations/automation-state.ts` | `resolveAutomationView` 用左栏同一筛选，零项筛选不回退到筛选外任务；操作对象取已解析对象 |
+| `ui/shared/automation-nl.ts`、`ui/renderer/features/automations/automation-new.tsx` | 解析区分无时刻、合法时刻、`invalid-time` 片段（UTF-16 偏移）；表单就地标出无效片段，修正后显示并保存实际计划；不回落 09:00 或 LLM |
+
+### 顺序
+1. NL 与选择：`automation-nl.ts`、`automation-state.ts`、`automation-new.tsx`。跑 `ui/shared/automation-nl.test.ts`；新建模块同名的 `ui/renderer/automations/automation-state.fast.test.ts` 放 `resolveAutomationView` 用例。
+2. 统计：`automation-plan.ts`；新建模块同名 `ui/renderer/features/automations/automation-plan.fast.test.ts`。
+3. 同次结果读取与文件候选：跑 `ui/main/engine-session-turn.test.ts`、`ui/renderer/codepuppy-ui/session-rail/artifacts/local-artifacts.test.ts`、`session-timeline/cards/tool-card-model.test.ts`（若改）。
+4. 预览请求绑定原会话：跑 `ui/renderer/features/preview/file-request.test.ts`、`ui/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace.test.ts`、`tc/automation-run-route.cases.ts`。
+5. 详情与运行表 UI（按样张 `#runs` `#result`，复用设计系统组件与 `tabular-nums`）：跑 `ui/renderer/automations/automations-page.browser.test.ts`（浏览器组 `--parallel=1`）。
+6. 段收尾：通用验证；同步宿主表计数。
+
+### 风险
+- `local-artifacts.ts` 被文件页签共用：只扩候选解析，不改去重键；`local-artifacts.test.ts` 的既有去重用例保持不变以防 T 段回归。
+- 历史记录无 promptId：只在 typed target 与持久事实唯一时界定，否则保留已知入口（设计 §4.2 第 1 条），不做推测归属。
+- 新任务存储字段为 R1 产物：R2 不改其形状，缺字段时返回 `SEAM-CHANGE-NEEDED`。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-03 | `local-artifacts.test.ts` 新用例：同次 `edit`/`apply_patch update` 计入，删除与后续人工轮写入不计入；`engine-session-turn.test.ts`：读结果止于下一条人工输入 | integration：受影响 PR 与夜间 | 去掉边界即把人工追问的文件归到原运行；不认 update 则漏掉同次修改 |
+| AC-03 | `file-request.test.ts`：绑定会话的请求不被其它会话取走；`tc/automation-run-route.cases.ts`：详情打开文件进入原会话右栏、无页签时建一次承载、暂存会话无入口 | integration | 无 scope 时当前其它会话会抢走预览 |
+| AC-03 | `automations-page.browser.test.ts`：窄窗、三栏、大字号下时间/状态/「查看结果」可见且无横滚；长摘要行可打开 | integration（浏览器组） | 布局回归时元素越界或需横滚 |
+| AC-04 | `automation-plan.fast.test.ts`：六类状态混合的计数、分母与平均用时；补核只改原记录后重算 | fast：受影响 PR 与夜间 | 跳过进分母或待确认计为失败即断言不等 |
+| AC-09 | `automation-nl.test.ts`：「每个工作日 02:17」「每天下午 3 点 15 分」保留时刻，「每天 25:61」给出无效片段偏移，省略时刻用原默认；`automation-state.fast.test.ts`：零项筛选不显示筛选外任务；`automations-page.browser.test.ts` 新建表单修正后保存值等于画面值 | fast + integration | 越界折成 09:00 或详情回退到筛选外任务即失败 |
+| AC-13（运行） | `automations-page.browser.test.ts`：失败/待确认运行显示阶段、时间、参考号，有确实关联才给会话/交付入口 | integration | 无关联时出现跳转或阶段缺失即失败 |
+
+### 偏离记录
+暂无
+
+## M 首发、生成中提交与停止归属（AC-05、AC-06，含设计 §4.6 SEND 与性能分段）
+
+- 依据：SPEC v1 AC-05、AC-06（BR-05、BR-06）；设计 §4.3、§4.6 第 4、5 行；样张 `#conversation`。依赖 R1（`engine-events.ts` 通知区）与 R2（`index.tsx` 预览区）已合入。
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| `ui/renderer/services/engine-client.ts` | 新会话预分配 `SessionID` 并透传 `POST /api/session` 的 id；精确 `session.get` 与 `GET /api/session/:id/message/:messageID` 对账；拒绝与未知分开；停止保持 `session.interrupt` 默认语义 |
+| `ui/renderer/codepuppy-ui/codepuppy-composer.tsx`、`pending-sends.ts` | 提交时绑定服务器、目录、提交身份、客户端消息 ID、载荷与投递值；回执缺失时待核实，已受理只读，明确拒绝走既有可编辑恢复与同提交重试 |
+| `ui/renderer/codepuppy-ui/CodePuppyHome.tsx`、`codepuppy-new-session.tsx`、`launch-draft-handoff.ts`、`new-session-draft-stash.ts` | 首页与草稿页按钮/回车共用提交；草稿所有者在重挂后恢复同一次提交 |
+| `ui/renderer/index.tsx`（草稿交接）、`ui/renderer/stores/tabs.tsx`、`ui/renderer/shell/root.tsx`（交接相关） | 确认受理后的单次可见交接：目标路由、目录、页签替换、输入清理串接；新页面就绪前不清暂存、不把目录置空 |
+| `ui/renderer/features/session-dock/inbox-queue.ts`、`session-workspace/session-composer-dock.tsx` | 待送只在排队条，送达后只在时间线，乐观气泡按同 ID 让位；显式立即发送沿用既有改档 + `interrupt({resume:true})` |
+| `ui/renderer/services/engine-events.ts`（停止与终态区）、`session-workspace/user-stopped-turns.ts` | 停止请求归原回合：点击即「正在停止」，回执与结算分别折叠；确定失败恢复控件；迟到旧状态不把已终止回合改回生成中 |
+| `ui/main/startup-timeline.ts` 或既有结构日志点 | 设计 §4.6 SEND 分支与性能分段的脱敏记点（阶段、时间、关联值、代次、状态码、枚举因子） |
+
+### 顺序
+1. 会话 ID 预分配与精确对账：`engine-client.ts`。跑 `ui/renderer/services/engine-sync.test.ts`、`ui/renderer/engine-connection.test.ts`。
+2. 首发提交身份与草稿恢复：composer、`pending-sends.ts`、首页/草稿页、草稿暂存。跑 `ui/renderer/codepuppy-ui/composer-draft-persist.fast.test.ts`、`tc/new-session-workspace.cases.ts`（四种情形 × 按钮/键盘）。
+3. 交接：`index.tsx`、`tabs.tsx`、`root.tsx`。跑 `tc/new-session-workspace.cases.ts`、`tc/use-projects.cases.ts`、`ui/renderer/reload-place.test.ts`。
+4. 生成中提交与停止：`inbox-queue.ts`、dock、`engine-events.ts`、`user-stopped-turns.ts`。跑 `ui/renderer/features/session-dock/inbox-queue.test.ts`、`ui/renderer/services/engine-sync.test.ts`、`tc/session-second-send.cases.ts`、`tc/session-mounted-slots.cases.ts`。
+5. SEND/性能记点：只加记点，不改行为；跑 `ui/main/renderer-diagnostic-redaction.test.ts` 确认脱敏。
+6. 段收尾：通用验证；同步宿主表计数。
+
+### 风险
+- 首发重挂的首因未锁定（设计 §4.6 SEND 行）：步骤 2、3 的用例分别覆盖「受理先到、路由未提交」与「读取缺席」两支，不按单一假设修。
+- 乐观气泡与持久消息双显：只按同一客户端消息 ID 认领，`inbox-queue.test.ts` 的既有去重用例保留。
+- composer 文件大（2700 行）：只改提交与恢复路径，不顺手重构。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-05 | `tc/new-session-workspace.cases.ts` 新用例：首页与草稿页 × 按钮/回车 × 正常但会话晚可见 / 已受理回执丢失 / 暂不可核实后重入 / 明确未受理；断言进入原对话且只有一条该消息，暂不确定时文本与投递方式仍属原提交，未受理时草稿与选择可恢复并可重试 | integration（`ui/renderer/subprocess-cases.test.ts` 宿主）：受影响 PR 与夜间 | 无 ID 预分配时回执丢失会建第二个会话；无精确对账时以缺席判失败并清草稿 |
+| AC-06 | `inbox-queue.test.ts`：同 ID 待送与送达只显示一次；`engine-sync.test.ts`：中断后迟到状态不回到生成中、下一条可发送；`tc/session-second-send.cases.ts`：继续发送、切走切回、立即发送各只处理一次；`tc/session-mounted-slots.cases.ts`：点击停止即「正在停止」、失败后控件恢复 | integration | 去掉同 ID 让位即双显；迟到事件覆盖终态即回合重新显示生成中 |
+| §4.6 SEND/性能 | 一次性：按 X 段记录脱敏日志片段（命令 + 输出） | one-time | 不适用（取证，不是行为） |
+
+### 偏离记录
+暂无
+
+## T 读看位置、文件位置、历史安装与搜索焦点（AC-07、AC-08、AC-10、AC-14、AC-13 回合入口）
+
+- 依据：SPEC v1 AC-07、AC-08、AC-10、AC-14、AC-13（BR-07、BR-08、BR-10、BR-12）；设计 §4.2 第 4 条（回合故障）、§4.4、§4.5 第 1 条；样张 `#conversation`。依赖 R2 的 `local-artifacts.ts` 与预览 `session` scope、M 的 composer 不再变动。
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| `ui/renderer/codepuppy-ui/session-timeline/session-timeline.css`、`session-timeline-view.tsx`、`session-timeline.tsx` | 空回合参与正常布局与命中，提示随所属回合移动；宽代码与表格在各自容器内横滚，正文不横移；「修改后再试」绑定所在行并用既有聚焦通道回到本会话输入框，不调用先 revert 的编辑重发 |
+| `ui/renderer/codepuppy-ui/session-timeline/timeline-model.ts` | 回合故障优先用已知结构错误；安装 part 保留持久 stage，终态按当次回执，缺终态为未确认 |
+| `ui/renderer/codepuppy-ui/session-timeline/cards/hub-install-card.tsx` | 历史结局与当前连接分开显示；当前连接读 Hub 类型化投影，不覆盖安装终态 |
+| `ui/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx`、`ui/renderer/features/preview/files-panel.tsx` | 文件筛选、产出范围、相对目录按服务器/目录/会话键存于高于页签内容的 rail 状态；标题/状态变化只更新数据，预览往返与切回会话恢复 |
+| `ui/renderer/features/command-palette/command-palette.tsx`、`ui/renderer/shell/app-shell.tsx` | 打开时焦点直接给 combobox，关闭还原原焦点，回车交结果导航 |
+
+### 顺序
+1. 时间线空回合与宽内容：跑 `session-timeline/session-timeline.test.ts`、`tc/session-preview-surfaces.cases.ts`。
+2. 「修改后再试」聚焦：跑 `tc/session-mounted-slots.cases.ts`。
+3. 回合故障与安装 part：`timeline-model.ts`、`hub-install-card.tsx`。跑 `session-timeline/timeline-model.test.ts`、`tc/hub-install-card.cases.ts`。
+4. 文件位置：跑 `session-rail/files/session-rail-files.test.ts`、`tc/session-preview-surfaces.cases.ts`、`ui/renderer/features/preview/rail-preview.browser.test.ts`（审查与终端切回仍可用）。
+5. 全局搜索焦点：跑 `tc/app-shell.cases.ts`、`ui/renderer/codepuppy-ui/modal-presence.test.ts`。
+6. 段收尾：通用验证；同步宿主表计数。
+
+### 风险
+- 空回合样式与页面空态共用（设计 §2 P-04）：只拆回合内的类，页面空态用例保持不变。
+- 文件状态上移后与 R2 的预览 `session` scope 交互：步骤 4 加「从运行详情打开文件后返回文件页签」用例。
+- AC-14 粘贴路径若焦点已正确仍丢字：按设计 §4.4 第 2 条分叉核原生菜单分发，记录事件与焦点属性后再改，不猜修。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-07 | `session-timeline.test.ts` 新组件用例：两次空回合 + 早先成功轮，滚动与折叠后提示仍在各自回合；`tc/session-preview-surfaces.cases.ts`：长代码/表格自身横滚、后续正文可读；`tc/session-mounted-slots.cases.ts`：鼠标与键盘点「修改后再试」焦点进本会话输入框，草稿与历史不变 | integration | 绝对定位残留时提示脱离回合；只聚焦不绑行或走 revert 会丢草稿/历史 |
+| AC-08 | `session-rail-files.test.ts` 与 `tc/session-preview-surfaces.cases.ts`：改标题、状态变化、写入、预览往返后筛选/范围/目录恢复，同次写入只一条，切会话各自状态 | integration | 状态随页签重挂即回到默认筛选 |
+| AC-10 | `timeline-model.test.ts`：committed/拒绝/错误按当次 part，缺终态为未确认；`tc/hub-install-card.cases.ts`：当前包可用/已移除/读取中/读取失败/未知五态下历史结局不变、当前连接据投影 | integration | 用当前状态覆盖历史即把已移除显示为安装中 |
+| AC-14 | `tc/app-shell.cases.ts` 新用例：⌘K 后立即粘贴中文进搜索框、原草稿不变、Esc 还原焦点、回车交结果 | integration | 焦点未移交时粘贴落进草稿 |
+| AC-13（回合） | `timeline-model.test.ts`：有结构错误时显示事实，普通空回答沿用已批提示 | integration | 结构错误被通用提示掩盖即断言不等 |
+
+### 偏离记录
+暂无
+
+## H 定制中心检索、来源区分与连接测试（AC-11、AC-12、AC-13 来源入口）
+
+- 依据：SPEC v1 AC-11、AC-12、AC-13（BR-10、BR-11、BR-12）；设计 §4.5 第 2、3 条、§4.2 第 4 条（来源故障）、§4.6 第 6 行；样张 `#connections`。依赖 T 的 `hub-install-card.tsx` 已合入。
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| `ui/main/plugin-sources.ts` | Registry 命名空间校验接受非顶级位置的数字起首标签（`com.4xciv/explore`），真正坏记录仍整源格式失败；实现时 grep 同一正则的其它副本并只保留一处 |
+| `ui/renderer/extensions/extension-hub.tsx`（检索区）及其来源结果渲染 | 同词重试按查询代次与 `source` 合并，保留未结算来源的可用结果；旧代不覆写新词；全部来源成功且全空才显示无匹配；来源错误可复制脱敏摘要 |
+| `ui/main/package-mcp-activation.ts`、`ui/main/ext-ipc.ts`（`extensions-reconnect`） | 收敛内部结果带实际范围与节点组件身份；返回同一次 `attempts`；缺匹配为未确认，不合成原因 |
+| `ui/renderer/extensions/extension-hub.tsx`（已安装区）、`installed-package-detail.tsx` | 同名助手显示来源与范围；账本加载中、连接检查中、空、失败分别呈现；连接测试结束后显示本次结果；Esc 关菜单还焦点，重试不串到助手配置 |
+
+### 顺序
+1. 命名空间校验：跑 `ui/main/plugin-sources.test.ts`、`ui/main/install-from-source.test.ts`（精确安装校验回归）。
+2. 检索逐源合并与完整性：跑 `tc/plugin-source-results.cases.ts`、`ui/renderer/extensions/plugin-search-layout.browser.test.ts`。
+3. 连接测试回执：跑 `ui/main/package-mcp-activation.test.ts`、`ui/main/ext-ipc.test.ts`、`ui/main/ext-ipc.cases.ts`（经 `ui/main/subprocess-cases.test.ts`）。
+4. 已安装区呈现与键盘：跑 `tc/hub-three-pages.cases.ts`、`tc/mcp-needs-auth-wiring.cases.ts`、`ui/renderer/extensions/extension-hub.browser.test.ts`。
+5. 当前诊断清除回归：跑 `ui/renderer/codepuppy-ui/problems-entry.test.ts`、`ui/renderer/features/settings/settings-surfaces.browser.test.ts`。
+6. 段收尾：通用验证；同步宿主表计数。
+
+### 风险
+- 放宽校验误收坏记录：步骤 1 同时加「真正坏记录仍整源失败」的反向用例。
+- 中继 2xx 畸形响应未复现：不扩大 relay/direct 回退（设计 §4.5 第 2 条），只记 §4.6 取证。
+- 同名 MCP 在其它范围：步骤 3 用两个范围同名节点的用例防串。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-11 | `plugin-sources.test.ts`：`com.4xciv/explore` 与同页合法项可展示，真正坏记录整源失败；`tc/plugin-source-results.cases.ts`：同词重试保留他源结果、切词按新词、全部成功全空才显示无匹配；`install-from-source.test.ts` 既有精确安装用例不变 | integration | 旧正则拒绝整页；重试清空视图时他源结果消失 |
+| AC-12 | `package-mcp-activation.test.ts`/`ext-ipc.test.ts`：attempts 按范围与节点映射，同名他范围被筛掉，缺匹配为 unconfirmed；`tc/hub-three-pages.cases.ts`：来源/范围可分、加载与检查态、空与失败、本次测试结果、Esc 还焦点 | integration | 丢弃同次收敛结果则测试后无本次反馈或显示通过 |
+| AC-13（来源） | `tc/plugin-source-results.cases.ts`：来源错误显示阶段与可复制脱敏摘要；`problems-entry.test.ts`：恢复后当前问题清除 | integration | 摘要含原始响应或恢复后仍列出即失败 |
+
+### 偏离记录
+暂无
+
+## X 跨段取证与真机（设计 §4.6、spec 报告覆盖 9.2/9.4）
+
+- 依据：设计 §4.6 全表；SPEC v1「报告覆盖与现有回归」；owner 2026-12-16「所有问题处理完后再用 computer use 全面跑一轮真机回归测试。」
+- 核对：待编排器核对后由首个实现提交填写。
+
+### 改动
+| 文件 | 改什么 |
+| --- | --- |
+| 无新增产品文件 | 只消费 R1（运行阶段关联）、M（SEND 与性能记点）、H（来源与连接取证）已加的脱敏记点 |
+
+### 顺序
+1. H 合入后，在本机开发构建按设计 §4.6 各行各跑一次，记录命令与脱敏日志片段（阶段、时间、关联值、代次、状态码）到本节偏离记录或编排器指定的验证记录。
+2. 编排器在全部审计处置后执行 computer use 真机回归，覆盖 AC-01～AC-14 与报告覆盖表的回归项；不在 lane 内执行。
+
+### 风险
+现有样本不支持统一时限或泄漏结论（设计 §4.6 性能行）：只记录分段，不据此加时限或门禁。
+
+### 证明
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| 9.2、9.4、§4.6 | 一次性命令 + 脱敏输出；真机回归记录 | one-time | 不适用（取证） |
+
+### 偏离记录
+暂无

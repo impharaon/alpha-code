@@ -371,10 +371,14 @@ async function attemptRig() {
   await seedInstalledPackage({ id: "user:pdf", kind: "mcp", name: "pdf", desiredState: "enabled", scope: { project }, leaf: { type: "remote", url: "https://pdf-project.example/mcp", oauth: false } }, base)
   const statuses: Record<string, { status: string; error?: string }> = { [base]: { status: "connected" }, [other]: { status: "connected" }, [project]: { status: "failed", error: "[codepuppy:handshake_timeout] project server did not answer" } }
   let down = false
+  // A folder whose MCP read is cut off mid-answer after the engine was reached: the connection drops before any status arrives.
+  const dropped = new Set<string>()
   const engine = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
     const url = new URL(request.url)
     const directory = url.searchParams.get("location[directory]") ?? ""
     if (url.pathname === "/api/debug/location") return Response.json([{ directory: other }, { directory: project }])
+    if (url.pathname === "/api/mcp" && dropped.has(directory))
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"location":')); controller.error(new Error("connection reset")) } }), { headers: { "content-type": "application/json" } })
     if (url.pathname === "/api/mcp") return Response.json({ location: { directory }, data: statuses[directory] ? [{ name: "pdf", status: statuses[directory] }] : [] })
     return new Response(null, { status: 204 })
   } })
@@ -382,7 +386,7 @@ async function attemptRig() {
     awaitServer: async () => { if (down) throw Error("engine stopped"); return { url: engine.url.href, username: null, password: null } }, credentialsPublished: async () => {} })
   const graphs = () => { const state = readPackageLedgerStateV1(fixture.paths.engine, { sideEffectFree: true }); if (!state.ok) throw Error("ledger unreadable"); return state.packageGraphs }
   const keyOf = (scope: "global" | "project") => { const graph = graphs().find(item => scope === "global" ? !item.effect : !!item.effect)!; return { key: { packageId: graph.packageId, scopeKey: graph.effect?.projectPathHash ?? "" }, componentId: graph.root.componentId } }
-  return { base, other, project, statuses, converge, keyOf, setDown: (value: boolean) => { down = value }, stop: async () => { await engine.stop(true); await fixture.close() } }
+  return { base, other, project, statuses, dropped, converge, keyOf, setDown: (value: boolean) => { down = value }, stop: async () => { await engine.stop(true); await fixture.close() } }
 }
 
 test("C2 a 测试连接 result is the same convergence's observation per applicable folder; a same-named connector in another scope is filtered out", async () => {
@@ -401,8 +405,22 @@ test("C2 a 测试连接 result is the same convergence's observation per applica
     // One applicable folder explicitly failing makes the attempt failed with the observed reason; nothing is invented when none is given.
     rig.statuses[rig.other] = { status: "failed", error: "[codepuppy:spawn_failed] exited 1" }
     expect(connectorAttemptsOf(await rig.converge(["pdf"], undefined, { restart: true }), global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed", reason: "[codepuppy:spawn_failed] exited 1" }])
-    rig.statuses[rig.other] = { status: "needs_auth", error: "sign in" }
+    // A known sign-in failure keeps the engine's own reason; an empty one invents nothing.
+    rig.statuses[rig.other] = { status: "needs_auth", error: "[codepuppy:auth] token expired" }
+    const auth = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(auth.find(result => result.directory === rig.other)).toMatchObject({ status: "needs_auth", detail: "[codepuppy:auth] token expired" })
+    expect(connectorAttemptsOf(auth, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed", reason: "[codepuppy:auth] token expired" }])
+    rig.statuses[rig.other] = { status: "needs_auth", error: "" }
     expect(connectorAttemptsOf(await rig.converge(["pdf"], undefined, { restart: true }), global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "failed" }])
+
+    // The engine was reached but this folder's read dropped before any status came back: no observation this run, so the attempt
+    // is unconfirmed, never a failure. Both other folders are connected, which alone would not make it a pass either.
+    rig.statuses[rig.other] = { status: "connected" }
+    rig.dropped.add(rig.other)
+    const cut = await rig.converge(["pdf"], undefined, { restart: true })
+    expect(cut.find(result => result.directory === rig.other)).toMatchObject({ status: "unavailable", owner: { scopeKey: "" } })
+    expect(connectorAttemptsOf(cut, global.key, [global.componentId])).toEqual([{ componentId: global.componentId, outcome: "unconfirmed" }])
+    rig.dropped.clear()
 
     // Still starting somewhere, or no observation that can be attributed: unconfirmed, never a pass.
     rig.statuses[rig.other] = { status: "pending" }

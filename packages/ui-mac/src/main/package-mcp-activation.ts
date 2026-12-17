@@ -39,11 +39,12 @@ import { fenceRealpath } from "./process-fence-profile"
 /** `owner`:applyAt 这一处实际选中的已装包图、它的范围与图节点(C2);没有选中任何安装记录时缺席。 */
 export type PackageMcpActivationV1 = { directory: string; name: string; status: string; detail?: string; owner?: { packageId: string; scopeKey: string; componentId: string } }
 
-const ATTEMPT_FAILED = new Set(["failed", "disabled", "needs_auth", "needs_client_registration", "unavailable"])
+// 只收引擎观测到的终态与绑定失败(applyAt 记成 failed)。`unavailable` 是宿主自己没拿到观测(读取中断、定义读不出、引擎不在),不是连接失败。
+const ATTEMPT_FAILED = new Set(["failed", "disabled", "needs_auth", "needs_client_registration"])
 
 /**
  * C2 / AC-12:同一次收敛的结果按(包、范围、图节点)归到组件,同名的其它范围被筛掉。一处明确失败 ⇒ failed,原因只取观测带回的;
- * 至少一处、且全部都连上 ⇒ connected;其余 ⇒ unconfirmed。
+ * 至少一处、且全部都连上 ⇒ connected;其余(仍在连、本次没取得观测) ⇒ unconfirmed。
  */
 export function connectorAttemptsOf(results: readonly PackageMcpActivationV1[], key: { packageId: string; scopeKey: string }, componentIds: readonly string[]): ConnectorAttemptV1[] {
   return componentIds.map((componentId) => {
@@ -359,7 +360,7 @@ async function applyAt(
       directory: target,
       name,
       status: server?.status.status ?? "not-loaded",
-      ...(server?.status.status === "failed" ? { detail: server.status.error } : {}),
+      ...((server?.status.status === "failed" || server?.status.status === "needs_auth") && server.status.error ? { detail: server.status.error } : {}),
     }
   } catch (error) {
     if (error instanceof PluginMcpBindingError) {

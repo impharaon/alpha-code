@@ -16,7 +16,7 @@ last_reviewed: 2026-11-12
 Code Puppy 桌面端的报错弹出提示现在永不自动消失、不合并、恢复后也不清,启动时容易叠出一堆。本规格让提示跟着问题走:问题没了提示就没了,还在的问题有一个安静的地方可查。
 
 ## 来源
-- 意图 [INT-error-message-lifetime](https://github.com/impharaon/alpha-work/blob/main/docs/intents/INT-error-message-lifetime.md):I-01 至 I-06,owner 2026-11-12 批准(U-02「同意，报错那几条建议转成正式需求」);原则 P-01、P-02、P-03。
+- 意图 [impharaon/alpha-work:INT-error-message-lifetime](https://github.com/impharaon/alpha-work/blob/main/docs/intents/INT-error-message-lifetime.md):I-01 至 I-06,owner 2026-11-12 批准(U-02「同意，报错那几条建议转成正式需求」);原则 P-01、P-02、P-03。
 - 现状事实见该意图的讨论记录(alpha-code@039f7715e1 只读盘点)。
 
 ## 用户与范围

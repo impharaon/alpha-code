@@ -105,7 +105,7 @@ Model;`chat.message` 只给 `{providerID, modelID}`,经 `client.provider.list()`
 | `content_refused`:自动转写那条路的失败块;追问那条路从引擎真 `McpCatalog.convertTool` 的抛错出发(isError ⇒ throw ⇒ 部件 `status:"error"`)⇒ 回放副本换成登记句;云端不可用十一格(402 / 401 / 429 / 502 / 504 / 413 / 三种未登录 / 凭据文件 / 连不上),未登录三格**不出网** | 同上 |
 | Read 附件转写 + 按路径追问;messages.transform 剔图 + 登记簿重建;**重启后同图不再计费**(新实例经 SDK 恢复 / 经 messages.transform 恢复两条路,存下来的图换成缩过的小图仍命中);无标记的历史不恢复正文(反向臂);m4 两半;定界符替换;system.transform 两句逐字 | 同上 |
 | 压缩:长边 ≤ 1280、JPEG、≤ 262144 B / 349528 chars、小图不放大、竖图、垃圾字节响亮失败、魔数表 | [`vision-image.test.ts`](../../packages/ext/src/vision-image.test.ts) |
-| `capabilities.input.image` 字段路径与真引擎一致 | [`cloud-vision-engine-shape.test.ts`](../../packages/ext/src/cloud-vision-engine-shape.test.ts) |
+| `capabilities.input.image` 字段路径与真引擎一致 | `cloud-vision-engine-shape.test.ts`(`c086f1a27b` 起已删,最后版本 `59d5002f87`) |
 
 ## 6. 没做的 / 已知边界
 

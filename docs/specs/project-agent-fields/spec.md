@@ -16,7 +16,7 @@ last_reviewed: 2026-11-12
 在项目里定义助手(agent)的用户,可以写「停用这个助手」「不许用某个工具」「温度调低」。换到 OpenCode 2 后这几项被我们自己的翻译层悄悄丢掉:写了不报错,也不起作用。本规格让它们重新生效。
 
 ## 来源
-- 意图 [INT-upstream-upgrade-readiness](https://github.com/impharaon/alpha-work/blob/main/docs/intents/INT-upstream-upgrade-readiness.md) I-12,owner 2026-11-12 批准(U-12「需要查是否有替代方案，tools 等功能 disable temperature 都应该是基础能力吧。」)。
+- 意图 [impharaon/alpha-work:INT-upstream-upgrade-readiness](https://github.com/impharaon/alpha-work/blob/main/docs/intents/INT-upstream-upgrade-readiness.md) I-12,owner 2026-11-12 批准(U-12「需要查是否有替代方案，tools 等功能 disable temperature 都应该是基础能力吧。」)。
 - 现状事实:`engine/1662-opencode2` @ 713727444b 只读盘点(2026-11-12)。
 - Story:待建。
 

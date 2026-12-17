@@ -17,7 +17,7 @@ identity 合同:[#731](https://github.com/jinjunnn/alpha-code/issues/731) / ADR-
 
 被测树:`alpha-code` 分支 `ac-725`,base `alpha` @ `c3d0d0569`。**未改任何生产代码**;
 本目录只有探针说明与结果,探针本体在
-[`packages/opencode/test/tool/alpha-725-policy-chokepoints.cases.ts`](../../../packages/opencode/test/tool/alpha-725-policy-chokepoints.cases.ts)。
+[`packages/opencode/test/tool/alpha-725-policy-chokepoints.cases.ts`](https://github.com/impharaon/alpha-code/blob/5ed96febd3a3b6348bac1bea460317989998667b/packages/opencode/test/tool/alpha-725-policy-chokepoints.cases.ts)。
 
 ## 0. 结论先说
 

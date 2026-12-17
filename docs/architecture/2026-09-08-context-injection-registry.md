@@ -45,7 +45,7 @@ ui-mac 侧咽喉:[`packages/ui-mac/src/main/config-injection-throat.test.ts`](..
 
 ## 1. 通路枚举:单一权威与派生链
 
-插件能碰引擎的**全部**方式是 [`packages/plugin/src/index.ts`](../../packages/plugin/src/index.ts)
+插件能碰引擎的**全部**方式是 `packages/plugin/src/index.ts`(勘破时的路径;`8db7487c89` 起已删,最后版本 `0fd73a2976`)
 的 `export interface Hooks`(21 个键)。登记簿的 `HOOK_CONTEXT_CLASS` 给每个键分类;测试从源码解析
 接口键集与分类键集比对(上游新增钩子、这边没分类 ⇒ 红),再取真 `CodePuppyExt` 返回的钩子对象,要求
 「实现了 ∧ 分类为 context」的集合逐字等于本文件设了咽喉的集合。

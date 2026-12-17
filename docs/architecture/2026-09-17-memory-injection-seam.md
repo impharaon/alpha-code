@@ -17,7 +17,7 @@ review_after: 2027-03-17
 裁决落在 [ADR-045](../../.claude/rules/adrs/ADR-045-memory-injection-seam.md);本文只放**地面真相**:
 在 `origin/alpha` `8eb092b73`(2026-09-11)这棵树上,装着的这一版引擎给插件留了哪些能把文本送进
 模型 system 段的口子、各自今天的真实行为、以及一份把前提钉在仓里的探针
-([`packages/opencode/test/session/codepuppy-427-memory-seam-probe.test.ts`](../../packages/opencode/test/session/codepuppy-427-memory-seam-probe.test.ts),
+(`packages/opencode/test/session/codepuppy-427-memory-seam-probe.test.ts`,今天已不在树上,最后可见于 `bf646a64d4`;
 登记在 `scripts/gate-files.tsv`,精确 3 条)。
 
 ## 结论

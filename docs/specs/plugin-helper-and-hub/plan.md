@@ -4,8 +4,8 @@ title: 一句话安装插件与统一管理实施计划
 summary: 切片 A 的 Claude 来源、统一安装入口、对话安装与时间线证据，以及对切片 H 的接缝依赖
 kind: plan
 status: active
-spec: SPEC-plugin-helper-and-hub
-design: DESIGN-plugin-helper-and-hub
+spec: impharaon/alpha-work:SPEC-plugin-helper-and-hub
+design: impharaon/alpha-work:DESIGN-plugin-helper-and-hub
 owners: [owner]
 last_reviewed: 2026-11-16
 ---
@@ -14,7 +14,7 @@ last_reviewed: 2026-11-16
 
 ## 切片 A
 
-- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-01；[DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §2、§4.1–4.4、§4.6–4.7、§5–6、§8 A、§10；转换类型与发现规则继承 [DESIGN-local-plugin-install §4.1/4.5](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/local-plugin-install/design.md)。沿用两轮设计处置，只返回下述新实测及 H 接缝缺口。
+- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-01；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §2、§4.1–4.4、§4.6–4.7、§5–6、§8 A、§10；转换类型与发现规则继承 [impharaon/alpha-work:DESIGN-local-plugin-install §4.1/4.5](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/local-plugin-install/design.md)。沿用两轮设计处置，只返回下述新实测及 H 接缝缺口。
 - 核对：b46a8702d4 · orchestrator/Claude Fable 5.2 · plan check passed for A1–A3（AC-01 chain has failing-capable proof per stage, files inside the allowed scope, no frozen decision restated, no restriction added）；A4 stays pending the H seam delta。r1 的 Phase: IMPLEMENT 本轮仅授权 A1；A2–A3 等 H 合入与分支刷新，A2 另等 runtime 设计修订提交。
 - r3 续派核对：编排器已将本分支重放到 H 已提交主进程头 `d1320c131e`，本车道现有提交为 `d406a13e44`、`7550abac5e`、`abb0287faf`、`8e40a921ec`；本轮授权 A2 先于 H 合入实施，设计 v4 @850fd2a。A3–A4、H 页面冻结；`plugin-conversion.*`、artifact 生成集和 `plugin-sources.ts` 归 `feat/helper-sources`，本轮只读。消费的 H 主进程接缝若变化由编排器回传 delta。
 - 代码基线：本车道 `265c42529e`，工作树 `alpha-code-feat-helper-install-slice-a`，派定分支 `feat/helper-install-slice-a`；Bun 1.4.4。H 只读基线为 `feat/hub-package-one-row@f4b5a10424`（含 `8a8e0f4d19`），另有 renderer 在途修改，观察于 2026-11-16；消费其[计划「片 1 · 桌面」](../local-plugin-install/plan.md)，不修改该工作树。
@@ -212,7 +212,7 @@ r2 验证：ui-mac `bun test --max-concurrency 2 src/shared/host-extension-packa
 
 ## 来源扩展（B/C 的转换与查询层）
 
-- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-02、AC-05、AC-15 的查找、取源和转换部分；[DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §4.2、§4.3、§4.9，及 §4.1/§4.8 的来源、身份比较部分，按 §8 B/C 分工；继承 [DESIGN-local-plugin-install §4.1/4.2/4.5](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/local-plugin-install/design.md) 的转换类型、捕获及秘密处理规则。§10 处置与 owner 两项决定不重开。
+- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-02、AC-05、AC-15 的查找、取源和转换部分；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §4.2、§4.3、§4.9，及 §4.1/§4.8 的来源、身份比较部分，按 §8 B/C 分工；继承 [impharaon/alpha-work:DESIGN-local-plugin-install §4.1/4.2/4.5](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/local-plugin-install/design.md) 的转换类型、捕获及秘密处理规则。§10 处置与 owner 两项决定不重开。
 - 核对：Phase: IMPLEMENT — b4c822f9f5 · orchestrator/Claude Fable 5.2 · plan check passed for S1, S3 and S4 (per-source ok/failed, identity after conversion, real pinned samples, failing-capable proofs; no restriction added); S2's native-module record waits for the design amendment。r1 授权 S1→S3，已提交 ed09d6baa8…fa397202a2；r2 续派已收到 design v5 @8bd3075，核对 §4.3/§4.9/§4.1/§10 的修订，授权 S2→S4 及 Diagnostic 类型增量；安装入口等其他车道仍冻结。
 - 代码基线：`8e40a921ec09cc95d8580142fd45af760d3599d1`，派定工作树 `alpha-code-feat-helper-sources`、分支 `feat/helper-sources`，Bun 1.4.4。沿用上节 A1 的 converter/artifact、main 候选表与只读 capture；开工不依赖 A2，安装集成等待 A2。
 - 文档影响：实施计划；本阶段只追加本节，保留上节历史证据，不改变 frontmatter、索引、规格、设计或其他 lane 文件。安装入口、builders、账本、IPC/preload/ext、renderer/i18n、UI 与真实服务调用均由其他 lane 承担。本机目录捕获沿 `Source.kind: folder`，不向固定的远端搜索来源枚举加第六项。
@@ -321,7 +321,7 @@ A2/A3 接线收据：主进程每次应用运行创建一份 `createPluginSource
 
 ## 切片 D
 
-- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-04、AC-08、AC-09、体验约定；[DESIGN-plugin-helper-and-hub v4](https://github.com/impharaon/alpha-work/blob/850fd2a61f220596fb10922c8b2e477c7475fac4/docs/specs/plugin-helper-and-hub/design.md) §4.4–4.6、§5、§8 D、§10。消费 §4.1 的唯一入口及 A1 转换产物，不重定合同、来源顺序或 owner 决定。
+- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-04、AC-08、AC-09、体验约定；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v4](https://github.com/impharaon/alpha-work/blob/850fd2a61f220596fb10922c8b2e477c7475fac4/docs/specs/plugin-helper-and-hub/design.md) §4.4–4.6、§5、§8 D、§10。消费 §4.1 的唯一入口及 A1 转换产物，不重定合同、来源顺序或 owner 决定。
 - 核对：Phase: IMPLEMENT — e2b26e5ecd · orchestrator/Claude Fable 5.2 · plan check passed (AC-04/08/09/16 each have failing-capable proof including the debounce-window isolation case; steps that wait name their seam; no restriction added). r1 仅授权 D1、D2、E1，其他步骤继续等待具名接缝。 r3 已接收完整 A1–A4、H 与来源车道（基线 f876922949），授权 E3→D3→D4→D5；D5 真实模型验收交编排器。
 - 基线：`8e40a921ec09cc95d8580142fd45af760d3599d1`，派定工作树/分支沿本次 brief；A1 已有 converter、真实语料和 `createPluginSources`，A2–A4 尚未接入。本次仅追加 D/E 两节，不修改 A 的记录、规格、冻结设计、规则或 H 页面。
 - 预计实施：约 9–12 个生产/资源文件、6–9 个测试/夹具文件，600–1,000 行实质改动（不计真实记录），3–5 小时；按下列提交单元推进，每个 AC 后核对用时和证据。等待合入不计作已实现。
@@ -377,7 +377,7 @@ A2/A3 接线收据：主进程每次应用运行创建一份 `createPluginSource
 
 ## 切片 E
 
-- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-16、体验约定及已定的提案 A；[DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075/docs/specs/plugin-helper-and-hub/design.md) §4.4、§4.6、§5、§8 E、§10 R2-F2 与生效修订。r2 已核 §4.4 相对原计划不变，§5 的作用域/断开路径由后续 E3 消费；不增加范围选择步骤或重定默认。
+- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-16、体验约定及已定的提案 A；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/8bd3075/docs/specs/plugin-helper-and-hub/design.md) §4.4、§4.6、§5、§8 E、§10 R2-F2 与生效修订。r2 已核 §4.4 相对原计划不变，§5 的作用域/断开路径由后续 E3 消费；不增加范围选择步骤或重定默认。
 - 核对：Phase: IMPLEMENT — e2b26e5ecd · orchestrator/Claude Fable 5.2 · plan check passed (AC-04/08/09/16 each have failing-capable proof including the debounce-window isolation case; steps that wait name their seam; no restriction added). r1 仅授权 D1、D2、E1，其他步骤继续等待具名接缝。 r2 续派仅授权 E2；重栈基线 1a218e8a2e，消费 design v5 @8bd3075（§4.4 不变、§5 的 Location/断开说明已核），E3 与 D3–D5 继续冻结。 r3 基线 f876922949 已接收 A3/A4 与 H 最终接缝，现授权 E3，合并原 E4 的范围展示与 E5 的自动化隔离证明；不新增范围编辑控件。
 - 基线：同 D 的 `8e40a921ec`。已核现状：`ext-receipt-v2.ts:586–735` 是允许集唯一发布方；`packages/ext/src/gen-skill-paths.ts` 只读 v1 keys；main 的 `explicitSkillDirs` 直接复用它；`engine-explicit-config.ts:133` 以 100 ms 去抖刷新；`plugin.ts` 已有 post 段后的 agent/provider tail，可复用机制。上述是 E 的改动落点，不据此重审冻结方案。
 - UI：沿 A 节链接的批准帧 `#manage` 和现有 H 管理页，仅接「生效范围」及「我的所有项目」/「仅当前项目」展示；本片不新增范围编辑控件、安装前提问或 H 页面。
@@ -531,7 +531,7 @@ r4 本轮约 77 分钟（18:42:34→19:59 CST）；范围接缝→D3→D4→D5 �
 
 ## 切片 B/C · 其余入口与时间线授权
 
-- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3 @8663fb2](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-02、03、05、11、15 及 AC-06/07/14 的时间线部分；[DESIGN-plugin-helper-and-hub v5 @8bd3075](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §4.1–4.4、§4.6–4.9、§5、§8 B/C、§10。继承其冻结处置与上节 A、来源车道的已验实现，不重新设计转换、来源顺序、权限、账本或范围模型。
+- 依据：[Issue #1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v3 @8663fb2](https://github.com/impharaon/alpha-work/blob/8663fb2a982eaf7c626bfee3bcd8b20b870f2577/docs/specs/plugin-helper-and-hub/spec.md) AC-02、03、05、11、15 及 AC-06/07/14 的时间线部分；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v5 @8bd3075](https://github.com/impharaon/alpha-work/blob/8bd3075040befdcfcb62e616b7004ec2edd0d744/docs/specs/plugin-helper-and-hub/design.md) §4.1–4.4、§4.6–4.9、§5、§8 B/C、§10。继承其冻结处置与上节 A、来源车道的已验实现，不重新设计转换、来源顺序、权限、账本或范围模型。
 - 核对：Phase: IMPLEMENT — 8c4bd680bc · orchestrator/Claude Fable 5.2 · plan check passed (AC-02/03/05/11/15 and the timeline parts of AC-06/07/14 each have failing-capable proof; the old skill-by-skill hub import path is retired in the same step that replaces it; overlap with the D/E lane is named; no restriction added). r8 授权 BC1→BC2a→BC2b→BC3→BC4→BC5；D/E 与 Core 仍冻结。
 - 基线：`feat/helper-install-slice-a@f876922949`；已接 H 最终头 `93c0a4765f` 与 D/E 的 E2，A 经编排器验收。文档影响为本节实施计划；实施时仅同步实际受影响的既有当前说明，不建立另一份规格或状态台账。
 - UI：[11-15 批准帧](../../design/2026-11-15-plugin-package-install-and-card/frame.html#search) `#search/#install/#manage` @265c42529e；逐项对照 spec「体验约定」的搜索、来源、动作及账户文案。沿用现有列表行、菜单、时间线动作、Dialog、密码输入与链接，不另画稿。关于单条选择、默认范围及安装动作的处置直接消费本轮 brief 与冻结设计。
@@ -1210,7 +1210,7 @@ Q3/Q4 的代码事实：启动注入把账本停用的 MCP/助手写进引擎**�
 
 ## I-11 方案 A：开关只影响该连接器
 
-- 依据：[Issue alpha-code#1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/b21a02a48d4d2cc791e10a6a69f27f94d8174437/docs/specs/plugin-helper-and-hub/spec.md) AC-12、AC-13（待决 1「立即生效」）；[DESIGN-plugin-helper-and-hub v9](https://github.com/impharaon/alpha-work/blob/e297202ec050e62d9ecd1155d556c125f4e91fce/docs/specs/plugin-helper-and-hub/design.md)（fix-then-freeze）§2 G-21…G-30、§4.4「受管全局 MCP 的开启状态」（收口、启动内联层、官方配方的可运行性、运行时收敛）、§5「MCP 组件开关」与「生效范围投影」、§6、§10 v9-1…v9-9 与「实施须证明」、传播记录。代码基线 C′ = `alpha@4cc001ac84`（0.2.2，方案 C 已发）。本节取代上一节「改动（方案 A，暂缓）」及其顺序/证明各行；上一节「前提核实」Q1…Q4 原样复用，不重测。
+- 依据：[Issue alpha-code#1724](https://github.com/impharaon/alpha-code/issues/1724)；[SPEC-plugin-helper-and-hub v5](https://github.com/impharaon/alpha-work/blob/b21a02a48d4d2cc791e10a6a69f27f94d8174437/docs/specs/plugin-helper-and-hub/spec.md) AC-12、AC-13（待决 1「立即生效」）；[impharaon/alpha-work:DESIGN-plugin-helper-and-hub v9](https://github.com/impharaon/alpha-work/blob/e297202ec050e62d9ecd1155d556c125f4e91fce/docs/specs/plugin-helper-and-hub/design.md)（fix-then-freeze）§2 G-21…G-30、§4.4「受管全局 MCP 的开启状态」（收口、启动内联层、官方配方的可运行性、运行时收敛）、§5「MCP 组件开关」与「生效范围投影」、§6、§10 v9-1…v9-9 与「实施须证明」、传播记录。代码基线 C′ = `alpha@4cc001ac84`（0.2.2，方案 C 已发）。本节取代上一节「改动（方案 A，暂缓）」及其顺序/证明各行；上一节「前提核实」Q1…Q4 原样复用，不重测。
 - 核对：plan `98abd8a8f0` · 编排器 Claude Opus 5.5 · 通过（每条证明在且可失败，范围在派发内）。附裁决：① 启动（fork 前）恢复不进收敛队列，接受为设计「按名串行」的落地，须加一条「启动恢复期间请求收敛」不交错的测试；② 已撤回（见偏离记录）；③ `package-mcp-oauth.ts:76` 的运行时 add 须经收敛入口，若死锁或破坏 OAuth 流程则返回 `BLOCKED: design`；`package-admission.ts:1299` 的同步恢复保留。
 
 ### 改动

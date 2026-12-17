@@ -195,7 +195,7 @@ fake 模式始终为 false。这是首动作统计标记，仍需编排器审查
 | `EVAL_OUTPUT_USD_PER_MILLION` | 每百万输出 token 的美元单价，必须显式传入 |
 | `EVAL_BUDGET_USD` | 正的有限美元预算，真实模式必填 |
 
-平台默认模型由 [`alpha-models.json`](../../../packages/ui-mac/src/main/alpha-models.json) 的
+平台默认模型由 [`alpha-models.json`](https://github.com/impharaon/alpha-code/blob/5ed96febd3a3b6348bac1bea460317989998667b/packages/ui-mac/src/main/alpha-models.json) 的
 `defaultPlatformModel` 指定为 `deepseek-v4-flash`。gateway 根地址为
 `https://alpha-gateway.tidelabs.click`；兼容 base URL 填 `/v1`，harness 追加 `/chat/completions`。
 

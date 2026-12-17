@@ -241,7 +241,9 @@ per-child mechanism and are not a package rollback channel.
 Only `package:github-official` / `mcp:github-official` and
 `package:dbhub-readonly` / `mcp:dbhub-readonly` may use
 `codepuppy.official-connectors.v1`. These single-component packages use the closed
-`officialRecipe` payloads in the [host contract](../../packages/ui-mac/src/shared/host-extension-package-contract/CONTRACT.md).
+`officialRecipe` payloads defined by the plugin package grammar in
+[`packages/codepuppy-kernel/src/plugin-package.ts`](../../packages/codepuppy-kernel/src/plugin-package.ts)
+(the earlier host contract file was retired with Catalog V2, #1879).
 Unknown capabilities are refused before secret input. GitHub uses the official
 hosted endpoint with a read-only fine-grained PAT (read access is determined by
 the token permissions), readonly repository headers and the existing

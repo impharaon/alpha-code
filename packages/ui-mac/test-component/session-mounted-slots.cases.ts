@@ -22,6 +22,7 @@ import type { AccountSummary, AuthState } from "../src/preload/types"
 import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import { installPreloadStub } from "./preload-stub"
+import { createStartupTimeline, registerStartupTimelineIpc, type StartupTimelineRecord } from "../src/main/startup-timeline"
 import { effectiveCatalogFixture } from "./effective-catalog.fixture"
 
 GlobalRegistrator.register()
@@ -105,11 +106,14 @@ const main = {
   releaseLeave: () => {},
   /** 输入框挂上的次数(生产的 `renderer.composer.mount` 时序标记)。 */
   composerMounts: 0,
+  /** renderer 经 preload 交给 main 的时序记点(原样:名字、渲染时点、附带字段)。 */
+  marks: [] as Array<{ name: string; rendererNow: number; extra?: Record<string, unknown> }>,
   /** 模型目录有更新时 main 广播给谁(preload `models.subscribeCatalog`)。 */
   catalogListeners: new Set<() => void>(),
 }
 function resetMain() {
   main.composerMounts = 0
+  main.marks = []
   main.exports = []
   main.breakdownReads = []
   main.detailReads = []
@@ -171,7 +175,12 @@ installPreloadStub({ catalog, account: summary, providerKeys: keys, auth: logged
     return new Promise<void>((resolve) => (main.releaseLeave = resolve))
   },
   onMenuCommand: () => () => {},
-  startupTimeline: { mark: (name: string) => void (name === "renderer.composer.mount" && main.composerMounts++) },
+  startupTimeline: {
+    mark: (name: string, rendererNow: number, extra?: Record<string, unknown>) => {
+      main.marks.push({ name, rendererNow, ...(extra ? { extra } : {}) })
+      if (name === "renderer.composer.mount") main.composerMounts++
+    },
+  },
   // 时间线上方的运行时隔离条读本机插件视图;这段对话里没有隔离的插件。
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
@@ -316,7 +325,7 @@ function sceneRoutes(scene: Scene): EngineRoute[] {
       ;(scene.prompts ??= []).push(body)
       const item = { type: "user", payload: { text: body.text }, delivery: body.delivery }
       scene.inbox = [...scene.inbox, { id: body.id, ...item, time: { created: 6 } }]
-      scene.push?.({ type: "session.inbox.enqueued", location: { directory: DIRECTORY }, data: { sessionID: m[1], inboxID: body.id, item } })
+      scene.push?.({ type: "session.inbox.enqueued", created: 6, location: { directory: DIRECTORY }, data: { sessionID: m[1], inboxID: body.id, item } })
       return json({ data: { id: body.id } })
     }],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, (_, m) => json({ data: m[1] === SESSION ? scene.inbox : [] })],
@@ -842,6 +851,86 @@ describe("AC-06 待送输入在时间线与排队栏之间只显示一处", () =
     await waitFor(() => expect(displays(host)).toEqual({ timeline: 1, queue: 0 }), SLOW)
     for (let round = 0; round < 10; round++) await tick()
     expect(displays(host)).toEqual({ timeline: 1, queue: 0 })
+  })
+})
+
+// DESIGN-desktop-execution-feedback §4.6(性能区间):同一会话连续两次发送,第一轮工具先行。按下、受理、送达、模型步骤、第一输出、结算
+// 每个记点都带各自的 messageID;引擎侧记点带事件时间 eventAt(渲染时点另在 rendererNow);原样交给 main 的校验器零 invalid、
+// 字段不被剔,记录里没有正文与路径。
+// 变异验证:第一输出只认文字流 ⇒ 工具先行那轮的 first_output 记在后来的文字上(kind/eventAt 红);结算不带 messageID ⇒ 两轮都红。
+describe("§4.6 回合记点按提交归因", () => {
+  const SLOW = 15_000
+  test("同一会话连发两条(第一轮工具先行):每个记点带各自 messageID 与事件时间,main 全收", async () => {
+    const scene: Scene = { ...defaultScene(), models: true, inbox: [] }
+    const { host, engine } = await mountShell(scene)
+    scene.push = (event) => engine.push(event as never)
+    const frame = (type: string, created: number, data: Record<string, unknown> = {}) =>
+      engine.push({ type, created, location: { directory: DIRECTORY }, data: { sessionID: SESSION, ...data } })
+    const send = () => workspace(host)?.querySelector<HTMLButtonElement>(".a-comp-send:not(.a-comp-stop):not([data-stopping])")
+    async function sendIdle(body: string) {
+      await waitFor(() => expect(workspace(host)?.querySelector("textarea")).toBeTruthy(), SLOW)
+      const input = workspace(host)!.querySelector<HTMLTextAreaElement>("textarea")!
+      input.value = body
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+      await waitFor(() => expect(send()?.disabled).toBe(false), SLOW)
+      const before = scene.prompts?.length ?? 0
+      click(send()!)
+      await waitFor(() => expect(scene.prompts?.length).toBe(before + 1), SLOW)
+      return String(scene.prompts![before]!.id)
+    }
+    const turn = async (id: string, at: number, firstOutput: "tool" | "text") => {
+      scene.inbox = []
+      frame("session.inbox.delivered", at + 1, { inboxID: id })
+      frame("session.execution.started", at + 2)
+      frame("session.step.started", at + 3, { assistantMessageID: `${id}_a`, agent: "build", model: { id: "m", providerID: "p" }, started: at + 3 })
+      if (firstOutput === "tool") frame("session.tool.called", at + 4, { assistantMessageID: `${id}_a`, id: `${id}_call`, tool: "read", input: {} })
+      frame("session.text.started", at + 5, { assistantMessageID: `${id}_a`, ordinal: 0 })
+      frame("session.execution.succeeded", at + 6)
+      await waitFor(() => expect(main.marks.some((mark) => mark.name === "renderer.turn.settled" && mark.extra?.messageID === id)).toBe(true), SLOW)
+    }
+
+    const first = await sendIdle("先读一下配置文件")
+    await turn(first, 1_000, "tool")
+    const second = await sendIdle("再总结一句")
+    await turn(second, 2_000, "text")
+    expect(second).not.toBe(first)
+
+    // 原样过 main 的 IPC 校验与脱敏(生产的 registerStartupTimelineIpc + createStartupTimeline)。
+    const records: StartupTimelineRecord[] = []
+    const timeline = createStartupTimeline({ now: () => 0, timeOrigin: 0 })
+    timeline.initialize((record) => records.push(record))
+    const listeners: Array<(event: unknown, payload: unknown) => void> = []
+    registerStartupTimelineIpc({ on: (_channel, listener) => listeners.push(listener) }, timeline.mark)
+    for (const mark of main.marks) listeners[0]!(null, mark)
+    expect(records.filter((record) => record.name === "main.renderer_ipc.invalid")).toEqual([])
+
+    const engineSide = (id: string) =>
+      Object.fromEntries(
+        records
+          .filter((record) => record.name.startsWith("renderer.turn.") && record.messageID === id)
+          .map((record) => [record.name, { sessionID: record.sessionID, eventAt: record.eventAt, ...(record.kind === undefined ? {} : { kind: record.kind }) }]),
+      )
+    expect(engineSide(first)).toEqual({
+      "renderer.turn.accepted": { sessionID: SESSION, eventAt: 6 },
+      "renderer.turn.delivered": { sessionID: SESSION, eventAt: 1_001 },
+      "renderer.turn.step": { sessionID: SESSION, eventAt: 1_003 },
+      "renderer.turn.first_output": { sessionID: SESSION, eventAt: 1_004, kind: "tool" },
+      "renderer.turn.settled": { sessionID: SESSION, eventAt: 1_006 },
+    })
+    expect(engineSide(second)).toEqual({
+      "renderer.turn.accepted": { sessionID: SESSION, eventAt: 6 },
+      "renderer.turn.delivered": { sessionID: SESSION, eventAt: 2_001 },
+      "renderer.turn.step": { sessionID: SESSION, eventAt: 2_003 },
+      "renderer.turn.first_output": { sessionID: SESSION, eventAt: 2_005, kind: "text" },
+      "renderer.turn.settled": { sessionID: SESSION, eventAt: 2_006 },
+    })
+    // 按下与受理结局(composer 记点)同一 messageID;每条都带渲染时点。
+    for (const id of [first, second])
+      expect(records.filter((record) => record.name.startsWith("renderer.send.") && record.messageID === id).map((record) => record.name).sort()).toEqual(["renderer.send.settled", "renderer.send.submitted"])
+    const turnRecords = records.filter((record) => record.name.startsWith("renderer.send.") || record.name.startsWith("renderer.turn."))
+    expect(turnRecords.every((record) => typeof record.rendererNow === "number" && record.source === "renderer")).toBe(true)
+    const serialized = JSON.stringify(records)
+    for (const leaked of ["先读一下配置文件", "再总结一句", DIRECTORY]) expect(serialized).not.toContain(leaked)
   })
 })
 

@@ -1106,7 +1106,8 @@ describe("#1951 运行记录按 target 给入口", () => {
   })
 
   // R1 审计 #1:回执丢失后原输入迟到受理,原会话里还排着那条输入 —— 清单里那一次是主进程投影过的(rendererRunRecord),
-  // 行上不能有进入原会话的入口;撤清、结算之后的那一次照常可打开。
+  // 不能有进入原会话的入口;撤清、结算之后的那一次照常可打开。AC-03 起「打开会话」只在结果抽屉与行的「更多操作」里,
+  // 两处都逐行查;已结算那一行在两处都给,是两条否定断言的正向对照(入口整个没了时它先红)。
   test("迟到受理后打开原行:待确认与未撤清的那一次不给「打开会话」;已结算且已撤清的那一次照常给", async () => {
     const target = (sessionID: string) => ({ kind: "local-session" as const, engine: "interactive" as const, sessionID })
     const association = (n: number) => ({ directory: "/Users/tester/proj-a", sessionId: `ses_late_${n}`, promptId: `msg_late_${n}`, activation: "requested" as const })
@@ -1114,9 +1115,33 @@ describe("#1951 运行记录按 target 给入口", () => {
     const stoppedNotCleaned = { at: "2026-12-02T09:00:00.000Z", runId: "auto-late-2", status: "stopped" as const, stage: "stage" as const, association: association(2), target: target("ses_late_2") }
     const cleaned = { at: "2026-12-01T09:00:00.000Z", runId: "auto-late-1", status: "failed" as const, association: association(1), target: target("ses_late_1") }
     const [pending, stopped, settled] = await openHistory([unconfirmed, stoppedNotCleaned, cleaned].map(rendererRunRecord))
-    expect(buttonsIn(pending!)).not.toContain("打开会话")
-    expect(buttonsIn(stopped!)).not.toContain("打开会话")
-    expect(buttonsIn(settled!)).toContain("打开会话")
+    const sheetOffers = async (row: HTMLElement) => {
+      click(buttonIn(row, "查看结果"))
+      await flush()
+      expect(runSheet(), "结果抽屉没打开").not.toBeNull()
+      const offered = buttonsIn(runSheet()!).includes("打开会话")
+      click(buttonIn(runSheet()!.closest(".ui-sheet")!, "关闭"))
+      await flush()
+      expect(runSheet()).toBeNull()
+      return offered
+    }
+    const menuOffers = async (row: HTMLElement) => {
+      press(row.querySelector("button[aria-label^='更多操作']")!)
+      for (let i = 0; i < 5 && !document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      const open = [...document.querySelectorAll<HTMLElement>("[role='menu']:not([data-closed]) [role='menuitem']")]
+      expect(open.length, "「更多操作」菜单没打开").toBeGreaterThan(0)
+      const offered = open.some((item) => text(item) === "打开会话")
+      press(row.querySelector("button[aria-label^='更多操作']")!)
+      for (let i = 0; i < 5 && document.querySelector("[role='menu']:not([data-closed])"); i++) await flush()
+      expect(document.querySelector("[role='menu']:not([data-closed])"), "「更多操作」菜单没关上").toBeNull()
+      return offered
+    }
+    expect(await sheetOffers(pending!), "待确认那一次的结果抽屉给了「打开会话」").toBe(false)
+    expect(await sheetOffers(stopped!), "未撤清那一次的结果抽屉给了「打开会话」").toBe(false)
+    expect(await sheetOffers(settled!), "已结算那一次的结果抽屉没给「打开会话」").toBe(true)
+    expect(await menuOffers(pending!), "待确认那一次的「更多操作」给了「打开会话」").toBe(false)
+    expect(await menuOffers(stopped!), "未撤清那一次的「更多操作」给了「打开会话」").toBe(false)
+    expect(await menuOffers(settled!), "已结算那一次的「更多操作」没给「打开会话」").toBe(true)
   })
 
   test("「查看结果」⇒ 侧栏:状态一行 + 交付清单;点「打开」交给窗口登记的产物打开方式(目录 = 任务项目,runId = 作业 id)", async () => {

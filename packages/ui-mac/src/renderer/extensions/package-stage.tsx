@@ -4,6 +4,7 @@ import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import { Button, StatusIndicator, type Status } from "../design-system"
 import type { ExtensionDisplayAction, ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
 import { EXTENSION_STAGE_COPY } from "./package-copy"
+import { extensionSettling } from "./extension-status-word"
 
 export type StageAction = Exclude<ExtensionDisplayAction, "install" | "details" | "get_api_key">
 export type StageRow = {
@@ -88,7 +89,7 @@ export function PackageStageStatus(props: {
 }) {
   // #2000:点过的动作在连接进行中一直留在原处、转圈;本包的操作结束且不再「正在连接」后才放下,行上换成结果。
   const [held, setHeld] = createSignal<StageAction>()
-  const settling = () => props.status.operation.kind !== "idle" || props.status.display.state === "connecting"
+  const settling = () => extensionSettling(props.status)
   createEffect(() => {
     if (held() && props.busy === undefined && !settling()) setHeld(undefined)
   })

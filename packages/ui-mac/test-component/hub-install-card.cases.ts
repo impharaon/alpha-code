@@ -506,6 +506,50 @@ test("#2000 重连 on the card stays in place and busy while the tools connect, 
   expect(document.querySelector("[data-top-level-page='hub']")).toBeNull()
 })
 
+// AC-10:重连途中 main 一时读不到引擎,只给得出冷读的投影(observation=unavailable,display 写正在连接)—— 那不是一次观测:
+// 请求落定(没连上)后按钮放下,卡上照常说没连上,不一直转圈、不压住这次的结果。
+test("AC-10 a clicked 重连 is released when main can only give an unavailable projection, and the failure still shows", async () => {
+  const h = harness(committed())
+  const disconnected = () => status("authorized_disconnected", { displayName: "Docs", components: [mcp("docs", { kind: "authenticated" }, { kind: "disconnected", canReconnect: true })] })
+  const cold = () => ({ ...status("connecting", { displayName: "Docs", components: [{ ...mcp("docs", { kind: "not_required" }, { kind: "connecting" }), loaded: "unknown" }] }), readiness: { auth: { kind: "not_required" }, connection: { kind: "connecting" }, loaded: "unknown" }, observation: "unavailable" })
+  h.change({ projections: [disconnected()] })
+  let settle!: (ok: boolean) => void
+  Object.assign((window as unknown as { api: { extensions: Record<string, unknown> } }).api.extensions, {
+    reconnect: () => new Promise((resolve) => (settle = (ok) => resolve(ok ? { ok: true } : { ok: false, code: "not_found" }))),
+  })
+  const host = mount(row())
+  await flush()
+  const button = () => host.querySelector<HTMLButtonElement>("[data-install-action]")
+  button()!.click()
+  await flush()
+  expect(button()?.getAttribute("aria-busy")).toBe("true")
+  h.change({ projections: [cold()] }, false)
+  settle(false)
+  await flush()
+  await flush()
+  expect(button()).toBeNull()
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe("没有连上，请稍后再试")
+})
+
+// AC-12:同一个包装在所有项目与本项目两份时,本项目那张卡的「在定制中心查看」与「填写密钥」打开的是本项目那一份。
+test("AC-12 a project-scoped card opens the project copy, not the all-projects copy, from 在定制中心查看 and 填写密钥", async () => {
+  const PROJECT_HASH = "hash-of-requesting-directory"
+  const projectCopy: InstalledPackageV1 = { ...pack(), effect: { kind: "project", projectPath: "/requesting-directory", projectPathHash: PROJECT_HASH } }
+  const needsKey = (scopeKey: string) => ({ ...status("needs_config", { components: [mcp("context7", { kind: "needs_api_key", missingKeys: [{ id: "TOKEN", label: "Token" }] }, { kind: "not_applicable" })] }), scopeKey })
+  const h = harness(null, [pack(), projectCopy])
+  h.change({ projections: [status("enabled", { components: connected(4) }), needsKey(PROJECT_HASH)] })
+  const host = mount(row({ phase: "completed", packageId: PACKAGE_ID, stage: "committed", result: "installed; available", scope: "this-project" }))
+  await flush()
+  expect(word(host)).toBe("待配置")
+  const byText = (label: string) => Array.from(host.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent === label)!
+  byText("填写密钥").click()
+  await flush()
+  expect(takePackageManagementRequest()).toEqual({ packageId: PACKAGE_ID, scope: { kind: "project", projectPath: "/requesting-directory" }, stage: "prompt_api_key" })
+  byText("在定制中心查看").click()
+  await flush()
+  expect(takePackageManagementRequest()).toMatchObject({ packageId: PACKAGE_ID, scope: { kind: "project", projectPath: "/requesting-directory" } })
+})
+
 test("failed and connecting installs without request metadata never show raw diagnostics or idle rings", async () => {
   harness(null, [])
   for (const unverified of [undefined, true] as const) {

@@ -7,12 +7,12 @@ import type { InstalledPackageV1 } from "../../../../preload/types"
 import type { ExtensionStatusProjectionV1 } from "../../../../shared/extension-status-projection"
 import { t } from "../../../i18n"
 import { extIpc, extensionsIpc } from "../../../extensions/ext-ipc"
-import { openExtHubAt, openPackageManagement, type HubSection } from "../../../extensions/ext-hub-state"
+import { openExtHubAt, openPackageManagement, type HubSection, type PackageScopeRef } from "../../../extensions/ext-hub-state"
 // 纯函数模块直取(只有类型依赖):经 features/extensions 的入口会把整个定制中心组件树带进时间线卡片。
-import { packageSections } from "../../../features/extensions/installed"
+import { packageScopeOf, packageSections } from "../../../features/extensions/installed"
 import { installedPackagePresentation, installSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey } from "../../../extensions/ext-package-presentation"
 import { HUB_SUBJECT_UNVERIFIED } from "../../../extensions/package-copy"
-import { extensionStatusWord, type ExtensionProblemAction, type ExtensionStatusWord } from "../../../extensions/extension-status-word"
+import { extensionSettling, extensionStatusWord, type ExtensionProblemAction, type ExtensionStatusWord } from "../../../extensions/extension-status-word"
 import { runExtensionProblemAction } from "../../../extensions/extension-problem-action"
 import { brandOf } from "../../../extensions/brand-of"
 import { BrandIcon, Button, Icon, ProvenanceBadge, StatusIndicator, type Provenance, type Status } from "../../../design-system"
@@ -101,8 +101,8 @@ function copyOf(
   }
 }
 
-/** 投影还在动(本包的操作在跑、或正在连)就接着读;落定后停。 */
-const settling = (item: ExtensionStatusProjectionV1 | undefined) => !!item && (item.operation.kind !== "idle" || item.display.state === "connecting")
+/** 投影还在动(本包的操作在跑、或引擎观测到正在连)就接着读;落定后停。 */
+const settling = extensionSettling
 
 /** 来源不在可装列表里时最有用的一步:去定制中心再找一次。 */
 const FIND_AGAIN = new Set(["unknown-id", "source-changed", "not-searched"])
@@ -262,6 +262,8 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
     const presentation = installedPackagePresentation(pack)
     const tools = toolCountOf(observed)
     const section = packageSections(pack)[0]
+    // 同一个包装在全局与本项目时,打开的是这张卡读的那一份。
+    const scope = packageScopeOf(pack)
     // 点过的「重连 / 重试」留在原处直到落定(连接中途 main 可能一时只给得出 unavailable 的投影)。
     const projection = held() ? current.projection : observed
     const problem = word?.problem
@@ -276,8 +278,8 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       lines: presentation.notRunning.map((item) => `${safeText(item.sourceName)}：${t(item.reasonKey)}`),
       source: t(presentation.sourceKey),
       ...(pack.runs ? { runs: pack.runs } : {}),
-      action: projection && (held() ?? problem?.action) ? { label: (held() ?? problem!.action).label, run: () => runAction(projection, (held() ?? problem!.action).kind, section) } : undefined,
-      view: () => openPackageManagement(pack.packageId, section),
+      action: projection && (held() ?? problem?.action) ? { label: (held() ?? problem!.action).label, run: () => runAction(projection, (held() ?? problem!.action).kind, section, scope) } : undefined,
+      view: () => openPackageManagement(pack.packageId, section, scope),
     }
   })
 
@@ -316,13 +318,13 @@ export function HubInstallCard(props: { row: HubInstallRow }) {
       setSigningIn(false)
     }
   }
-  const runAction = (projection: ExtensionStatusProjectionV1, kind: ExtensionProblemAction, section: HubSection | undefined) => {
+  const runAction = (projection: ExtensionStatusProjectionV1, kind: ExtensionProblemAction, section: HubSection | undefined, scope: PackageScopeRef) => {
     const authenticate = intents.authenticateMcp
     const connector = projection.components.find((component) => component.kind === "mcp" && component.name && (component.auth.kind === "needs_auth" || component.auth.kind === "auth_expired"))?.name
     if (kind === "authorize" && authenticate && connector) return void signIn(authenticate, connector)
     if (kind === "reconnect" || kind === "retry") return void reconnectHere(projection, { label: extensionStatusWord(projection)?.problem?.action.label ?? held()?.label ?? "", kind })
     // 填写密钥、授权配置出错等:打开定制中心里那一个对话框。
-    void runExtensionProblemAction(projection, kind, { section })
+    void runExtensionProblemAction(projection, kind, { section, scope })
   }
   const brand = () => brandOf(card().name)
   return (

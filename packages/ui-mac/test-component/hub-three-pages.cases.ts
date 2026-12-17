@@ -2316,6 +2316,40 @@ test("#2000 Git connector in a folder that is not a Git repository: the row says
   expect(row()?.textContent).not.toContain("重连")
 })
 
+// AC-10 / AC-12:main 这一轮读不到引擎、连接器还没有一次有效观测(冷启动:observation=unavailable,loaded=unknown,display 写正在连接)
+// ⇒ 行上写「检查中」,与详情同一个词;点过的「重连」不据这份投影一直转圈,落定后照常说没连上。
+test("AC-12 a cold unobserved row reads 检查中, and a clicked 重连 is released when main can only give an unavailable projection", async () => {
+  reset()
+  receipts = [receipt("mcp:files", "files", "mcp")]
+  mcpStates.files = { status: "failed", error: "[codepuppy:transport_closed] closed" }
+  // 每次给一份新对象:store 的 reconcile 会就地改写它拿到过的那一份。
+  const disconnected = () => ({ auth: { kind: "authenticated" }, connection: { kind: "disconnected", canReconnect: true }, loaded: "loaded" })
+  const unread = () => ({ auth: { kind: "not_required" }, connection: { kind: "connecting" }, loaded: "unknown" })
+  const native = (state: string, readiness: Record<string, unknown>, observation = "current") => ({ ...statusOf("mcp:files", state, { actions: state === "authorized_disconnected" ? ["reconnect", "reauthorize"] : ["details"], components: [mcpComponent("files", readiness)] }), readiness, observation, displayName: "Files", surface: "native" })
+  projections = [native("connecting", unread(), "unavailable")]
+  mount()
+  const row = () => q("[data-installed-row='mcp:files']")!
+  await waitFor(() => expect(q("[data-status-word]", row())?.textContent).toBe("检查中"))
+  expect(row().textContent).not.toContain("正在连接工具")
+
+  projections = [native("authorized_disconnected", disconnected())]
+  refreshHub()
+  const button = () => q<HTMLButtonElement>("[data-managed-action]", row())
+  await waitFor(() => expect(button()?.textContent).toBe("重连"))
+  let settle!: () => void
+  reconnectPending = new Promise((resolve) => (settle = resolve))
+  reconnectOk = false
+  click(button())
+  await waitFor(() => expect(reconnects).toHaveLength(1))
+  // 重连途中引擎换代:main 只给得出冷读的投影。请求落定(没连上)后按钮放下、不一直转圈,行上写「检查中」。
+  projections = [native("connecting", unread(), "unavailable")]
+  refreshHub()
+  settle()
+  await waitFor(() => expect(button()?.getAttribute("aria-busy") ?? null).toBeNull())
+  expect(q("[data-status-word]", row())?.textContent).toBe("检查中")
+  expect(q("[data-status-word]", row())?.getAttribute("data-status-word")).toBe("checking_connection")
+})
+
 test("#2000 a connector that needs sign-in shows its display name, one 需要登录 word and one 登录 action", async () => {
   reset()
   receipts = [receipt("mcp:blender-bridg-a91fcb0990", "blender-bridg-a91fcb0990", "mcp")]
@@ -3334,7 +3368,7 @@ test("C2 AC-12 the detail's 测试连接 shows checking before the state is read
   // main's real shape when this round could not read the engine and the connector has no known state yet: the projection exists
   // (observation unavailable, loaded unknown). Still 检查中 in the row and the header, never 正在连接 or 部分就绪 0 / 1.
   const unread = { auth: { kind: "not_required" }, connection: { kind: "connecting" }, loaded: "unknown" }
-  projections = [{ ...statusOf(entry.id, "unknown", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "unread round" }] }), readiness: unread, observation: "unavailable", displayName: "GitHub" }]
+  projections = [{ ...statusOf(entry.id, "connecting", { actions: ["details"], components: [{ ...mcpComponent("github", unread), shortDescription: "unread round" }] }), readiness: unread, observation: "unavailable", displayName: "GitHub" }]
   refreshHub()
   await waitFor(() => expect(row()?.textContent).toContain("unread round"))
   expect(q('[data-package-detail] .ui-status.pill')?.getAttribute("data-status")).toBe("running")

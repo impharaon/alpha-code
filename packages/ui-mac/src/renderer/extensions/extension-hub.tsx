@@ -82,7 +82,7 @@ import { sidebarCollapsed } from "../sidebar/sidebar-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { connectorAttemptCopy, extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
 import { EXTERNAL_IMPORT_COPY, packageCopy } from "./package-copy"
-import { ACTION_LABEL, extensionStatusWord, rowToneOf } from "./extension-status-word"
+import { ACTION_LABEL, extensionSettling, extensionStatusWord, rowToneOf } from "./extension-status-word"
 import { Badge, Button as UiButton, Icon } from "../design-system"
 import { PackageApiKeyDialog, PackageOAuthDialog, packageKeyUrl } from "./package-account-dialog"
 import { ExternalImportSheet } from "./external-import-sheet"
@@ -2236,7 +2236,7 @@ export function ExtensionHub(props: {
       return kind ? { label: ACTION_LABEL[kind], kind } : undefined
     }
     const shownAction = () => heldAction() ?? rowAction()
-    const managedSettling = () => { const item = managed(); return !!item && (item.operation.kind !== "idle" || item.display.state === "connecting") }
+    const managedSettling = () => extensionSettling(managed())
     createEffect(() => { if (heldAction() && !inFlight() && !managedSettling()) setHeldAction(undefined) })
     const runManagedAction = async (kind: "authorize" | "configure" | "reconnect" | "retry" | "view") => {
       const item = managed()

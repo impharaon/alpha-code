@@ -14,7 +14,7 @@ related_rules: [POSITIONING, GOALS, NON_GOALS, ARCHITECTURE, ADR-002, ADR-003, A
 > §17 checklist 不是当前执行清单，不再回勾。活跃后继由 alpha-code
 > [#209](https://github.com/jinjunnn/alpha-code/issues/209)–
 > [#212](https://github.com/jinjunnn/alpha-code/issues/212) 与
-> [Alpha Delivery](https://github.com/users/jinjunnn/projects/2) 承载。
+> [Alpha Delivery](https://github.com/users/impharaon/projects/2) 承载。
 
 > **状态**:v2(经 `/app:design-arch` Round1/Round2 多轮对抗后最终设计方案)
 > **日期**:2026-06-22

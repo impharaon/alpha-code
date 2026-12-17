@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **冻结的历史批次记录(2026-07-11 cutover)。** 本清单不再用于开批、回勾
 > 或翻转 BACKLOG；其中仍需执行的验证必须由各自 GitHub Issue 承载，并在
-> [Alpha Delivery](https://github.com/users/jinjunnn/projects/2) 的 Iteration
+> [Alpha Delivery](https://github.com/users/impharaon/projects/2) 的 Iteration
 > 中排期。既有执行证据见
 > [`2026-07-06-realmachine-vnext3/verify.md`](../audits/2026-07-06-realmachine-vnext3/verify.md)；
 > 当前残项分别由 alpha-code

@@ -3,7 +3,7 @@ export * from "./preview-history"
 export { createPreviewStore, type PreviewStore, type RailTab } from "./preview-store"
 export { SessionRightRail, type SessionRightRailProps } from "./session-right-rail"
 export { PreviewPane, DeliveryCard, railKindOf } from "./preview-pane"
-export { CARD_STATUS, FilesPanel, relativeOf, sortNodes, type ArtifactScope, type FilesFilter, type FilesPanelProps, type LocalWritesSource } from "./files-panel"
+export { CARD_STATUS, createFilesViewState, FilesPanel, relativeOf, sortNodes, type ArtifactScope, type FilesFilter, type FilesPanelProps, type FilesView, type FilesViewState, type LocalWritesSource } from "./files-panel"
 export {
   artifactSource,
   artifactTarget,

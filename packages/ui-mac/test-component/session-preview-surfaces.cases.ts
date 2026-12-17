@@ -1049,6 +1049,105 @@ describe("右栏唯一预览", () => {
       delete api.cloud
     }
   })
+
+  // 执行反馈 AC-08:生产右栏(WorkspaceRightPanel → SessionRightRail → FilesPanel)。同一会话的快照换成新的同值身份
+  // (忙闲、改标题)、写入、预览往返、右栏开合都不把文件页签打回默认;另一会话各用各的,切回来恢复。
+  test("执行反馈 AC-08 文件筛选、产出范围与目录按会话留在右栏:同值身份更新、写入、预览往返、开合与切会话后恢复", async () => {
+    const shell = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell")
+    const panelState = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
+    const api = (window as unknown as { api: Record<string, any> }).api
+    api.runArtifacts = { projectUsage: async () => ({ ok: true, usage: NO_RUNS }) }
+    const node = (path: string, type: "file" | "directory" = "file") => ({ name: path.split("/").pop()!, path, absolute: `/p/${path}`, type, ignored: false })
+    let written = false
+    const listDir = async (_directory: string, sub: string) =>
+      sub === "" ? [node("docs", "directory"), node("README.md")] : [node("docs/a.md"), ...(written ? [node("docs/b.md")] : [])]
+    const snap = (sessionID: string, title: string, activity: "idle" | "running") => ({
+      identity: { serverKey: "local", directory: "/p", sessionID },
+      project: "/p",
+      title,
+      activity,
+    })
+    const [current, setCurrent] = createSignal(snap("s1", "任务", "idle"))
+    const store = preview.createPreviewStore()
+    try {
+      mount(() =>
+        createComponent(shell.WorkspaceRightPanel, {
+          live: { current, accepts: () => true },
+          panels: { files: () => null },
+          preview: store,
+          files: { listDir },
+        }),
+      )
+      panelState.setRightPanelOpen(true)
+      store.selectTab("files")
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["docs", "README.md"])
+      click(treeRow("docs"))
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["a.md"])
+      const tree = host.querySelector("[role='tree']")
+
+      // 忙闲与改标题:同一会话的新快照对象,文件页签不重挂、目录不回根。
+      setCurrent(snap("s1", "改过的标题", "running"))
+      await flush()
+      setCurrent(snap("s1", "改过的标题", "idle"))
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["a.md"])
+      expect(host.querySelector("[role='tree']") === tree).toBe(true)
+
+      // 写入:重读当前目录,新文件只出现一次,仍在原目录。
+      written = true
+      window.dispatchEvent(new CustomEvent("codepuppy:workspace-file-saved", { detail: { directory: "/p", relPath: "docs/b.md" } }))
+      for (let i = 0; i < 5; i++) await flush(5)
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+
+      // 预览往返与终端往返:回到文件仍在原目录。
+      store.open(snapshot("callout", "注意"))
+      await flush()
+      expect(store.tab()).toBe("preview")
+      store.selectTab("files")
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+      store.selectTab("terminal")
+      await flush()
+      store.selectTab("files")
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+
+      // 本次产出 + 项目全部;开合右栏后恢复。
+      click([...host.querySelectorAll("[role='radio'], .ui-seg-item")].find((item) => text(item) === "本次产出"))
+      for (let i = 0; i < 10; i++) await flush()
+      host.querySelector(".ui-select")!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" }))
+      await flush()
+      click([...document.querySelectorAll("[role='option']")].find((option) => text(option).includes("项目全部")))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+      panelState.setRightPanelOpen(false)
+      await flush()
+      expect(host.querySelector(".pv-files")).toBeNull()
+      panelState.setRightPanelOpen(true)
+      store.selectTab("files")
+      for (let i = 0; i < 10; i++) await flush()
+      expect(host.querySelector(".pv-files")?.getAttribute("data-files-filter")).toBe("produced")
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+
+      // 另一会话:默认视图;切回原会话:筛选、范围与目录都回来。
+      setCurrent(snap("s2", "另一个", "idle"))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(host.querySelector(".pv-files")?.getAttribute("data-files-filter")).toBe("all")
+      expect(treeRows()).toEqual(["docs", "README.md"])
+      setCurrent(snap("s1", "改过的标题", "idle"))
+      for (let i = 0; i < 10; i++) await flush()
+      expect(host.querySelector(".pv-files")?.getAttribute("data-files-filter")).toBe("produced")
+      expect(text(host.querySelector(".ui-select"))).toContain("项目全部")
+      click([...host.querySelectorAll("[role='radio'], .ui-seg-item")].find((item) => text(item) === "全部"))
+      for (let i = 0; i < 5; i++) await flush()
+      expect(treeRows()).toEqual(["a.md", "b.md"])
+    } finally {
+      panelState.setRightPanelOpen(false)
+      delete api.runArtifacts
+    }
+  })
 })
 
 describe("输入框上方的停靠区", () => {

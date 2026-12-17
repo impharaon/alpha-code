@@ -32,6 +32,15 @@ import { artifactSource, deliveriesEmpty, loadRun, openable, readLocalDeliveries
 export type FilesFilter = "all" | "produced"
 export type ArtifactScope = "session" | "project"
 
+/** 执行反馈 AC-08:文件页签的视图选择。由高于页签内容的右栏按会话持有,页签卸载重挂、右栏开合、切回会话都恢复。 */
+export type FilesView = { filter: FilesFilter; relativeDirectory: string; artifactScope: ArtifactScope }
+export type FilesViewState = { get: () => FilesView; set: (patch: Partial<FilesView>) => void }
+
+export function createFilesViewState(initial: Partial<FilesView> = {}): FilesViewState {
+  const [view, setView] = createSignal<FilesView>({ filter: "all", relativeDirectory: "", artifactScope: "session", ...initial })
+  return { get: view, set: (patch) => setView((current) => ({ ...current, ...patch })) }
+}
+
 export type FilesPanelProps = {
   workspace: WorkspaceIdentity
   sessionID: string
@@ -41,6 +50,8 @@ export type FilesPanelProps = {
   parentOf?: (sessionID: string) => Promise<string | null | undefined>
   onOpen: (source: PreviewSource) => void
   initialFilter?: FilesFilter
+  /** 视图选择的持有者;缺席 = 本页签自己持有(卸载即回到默认)。 */
+  view?: FilesViewState
   /** 「本次对话」里本机写成的交付件(§4.10);缺席 = 只列运行产物。 */
   local?: LocalWritesSource
   /**
@@ -67,7 +78,9 @@ export const CARD_STATUS: Record<ArtifactCardState, { status: Status; label: str
 }
 
 export function FilesPanel(props: FilesPanelProps) {
-  const [filter, setFilter] = createSignal<FilesFilter>(props.initialFilter ?? "all")
+  const view = props.view ?? createFilesViewState({ filter: props.initialFilter ?? "all" })
+  const filter = () => view.get().filter
+  const setFilter = (next: FilesFilter) => view.set({ filter: next })
   return (
     <div class="pv-files" data-files-filter={filter()}>
       <div class="pv-files-head">
@@ -82,15 +95,16 @@ export function FilesPanel(props: FilesPanelProps) {
           ]}
         />
       </div>
-      <Show when={filter() === "all"} fallback={<ProducedFiles {...props} />}>
-        <WorkspaceFiles {...props} />
+      <Show when={filter() === "all"} fallback={<ProducedFiles {...props} view={view} />}>
+        <WorkspaceFiles {...props} view={view} />
       </Show>
     </div>
   )
 }
 
-function WorkspaceFiles(props: FilesPanelProps) {
-  const [path, setPath] = createSignal("")
+function WorkspaceFiles(props: FilesPanelProps & { view: FilesViewState }) {
+  const path = () => props.view.get().relativeDirectory
+  const setPath = (relativeDirectory: string) => props.view.set({ relativeDirectory })
   // 同一路径、同一名字与类型的条目沿用上一次的对象:刷新后已有的行不重建(焦点与选中跟着行走)。
   let known = new Map<string, FileNode>()
   const [nodes, { refetch }] = createResource(
@@ -215,8 +229,9 @@ export function relativeOf(directory: string, node: FileNode): string {
   return candidate.startsWith(base) ? candidate.slice(base.length) : node.path.replace(/^\/+/, "")
 }
 
-function ProducedFiles(props: FilesPanelProps) {
-  const [scope, setScope] = createSignal<ArtifactScope>("session")
+function ProducedFiles(props: FilesPanelProps & { view: FilesViewState }) {
+  const scope = () => props.view.get().artifactScope
+  const setScope = (artifactScope: ArtifactScope) => props.view.set({ artifactScope })
   const ownerOf = createRunOwnership(props.sessionID, props.parentOf ?? (async () => null))
   // 读不到产出记录时,原因只进日志;用户看到的是一句话 + 「重试」(同文件页签读不出目录)。
   const [usage, { refetch: refetchUsage }] = createResource(async () => {

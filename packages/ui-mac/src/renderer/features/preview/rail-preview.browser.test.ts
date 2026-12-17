@@ -724,6 +724,125 @@ test("窄右栏(400px,四个页签):长文件名的预览页签省略标题,不�
   }
 })
 
+// #2000 0.3.9 实机:右栏拖到 324px,打开 sample.md,页签栏在「终端」与「预览 | 源码」之间只剩一小段选中标记,文件名整个看不见。
+// 会话右栏(四个页签)按右栏宽度量:短文件名整段可见、带文件类型图标,× /「预览 | 源码」/「⋯」都在栏里且点得到;
+// 常驻页签的文字与次序不变;560px 宽栏的观感(页签间距、常驻页签图标、分段控件内边距)不变。
+async function railAt(width: number, relPath: string, ready: string) {
+  const page = await openPage(undefined, "?review=1")
+  await page.evaluate((w) => {
+    // 场景外框放宽,右栏的上限(工作区 − 480px)不卡住 560px。
+    document.querySelector<HTMLElement>(".a-swk-root")!.style.width = "1200px"
+    document.querySelector<HTMLElement>(".a-swk-rail-host")!.style.width = `${w}px`
+  }, width)
+  await openText(page, relPath, ready)
+  return page
+}
+
+const railTabBar = (page: Page) =>
+  page.evaluate(() => {
+    const rail = document.querySelector<HTMLElement>(".a-swk-rail-host")!.getBoundingClientRect()
+    const tablist = document.querySelector<HTMLElement>(".pv-rail-root [role='tablist']")!
+    const strip = tablist.getBoundingClientRect()
+    const tabs = [...tablist.querySelectorAll<HTMLElement>(".ui-tab")]
+    const preview = tablist.querySelector<HTMLElement>(".ui-tab[data-key='preview']")!
+    const label = preview.querySelector<HTMLElement>(".ellipsis")!
+    const seg = document.querySelector<HTMLElement>(".pv-rail-root .ui-tabs-acts .ui-seg")!.getBoundingClientRect()
+    const more = document.querySelector<HTMLElement>(".pv-rail-root [aria-label='文件操作']")!.getBoundingClientRect()
+    // 在页签栏的可见区里(页签栏 overflow: hidden,越出的部分看不见)。
+    const shown = (node: Element) => {
+      const box = node.getBoundingClientRect()
+      return box.width > 0 && box.left >= strip.left - 0.5 && box.right <= strip.right + 0.5
+    }
+    const residents = tabs.filter((tab) => tab !== preview)
+    return {
+      railWidth: rail.width,
+      tabs: tabs.map((tab) => tab.textContent),
+      selected: preview.getAttribute("aria-selected"),
+      labelWhole: label.scrollWidth <= label.clientWidth && shown(label),
+      labelShown: shown(label) && label.clientWidth > 0,
+      truncated: label.scrollWidth > label.clientWidth,
+      markShown: shown(preview.querySelector("svg")!),
+      closeShown: shown(preview.querySelector(".x")!),
+      // 页签依次排开,互不压住;最后一个页签不越过分段控件,分段控件在「⋯」左边,「⋯」在右栏里。
+      inOrder: tabs.every((tab, i) => i === 0 || tab.getBoundingClientRect().left >= tabs[i - 1]!.getBoundingClientRect().right - 0.5),
+      tabsRight: Math.max(strip.right, ...tabs.map((tab) => tab.getBoundingClientRect().right)),
+      segLeft: seg.left,
+      segRight: seg.right,
+      moreLeft: more.left,
+      moreRight: more.right,
+      railRight: rail.right,
+      resident: residents.map((tab) => {
+        const text = tab.querySelector<HTMLElement>(".ellipsis")!
+        return text.scrollWidth <= text.clientWidth && shown(text)
+      }),
+      wide: {
+        gap: getComputedStyle(tablist).columnGap,
+        residentIcons: residents.map((tab) => {
+          const icon = tab.querySelector("svg")
+          return icon !== null && getComputedStyle(icon).display !== "none" && icon.getBoundingClientRect().width > 0
+        }),
+        segPadding: getComputedStyle(document.querySelector(".pv-rail-root .ui-tabs-acts .ui-seg-item")!).padding,
+      },
+    }
+  })
+
+for (const width of [320, 324, 400, 560]) {
+  test(`#2000 右栏 ${width}px(四个页签):短文件名整段可见带类型图标;「预览 | 源码」、「⋯」与 × 都点得到,互不压住`, async () => {
+    const name = "季度复盘.md"
+    const page = await railAt(width, `docs/${name}`, "img[data-workspace-image]")
+    try {
+      const bar = await railTabBar(page)
+      expect(bar.railWidth).toBe(width)
+      expect(bar.tabs, "常驻页签的文字与次序不变").toEqual(["审查", "文件", "终端", name])
+      expect(bar.selected).toBe("true")
+      expect(bar.labelWhole, "短文件名整段显示,不省略、不被遮住").toBe(true)
+      expect(bar.markShown, "文件类型图标看得见").toBe(true)
+      expect(bar.closeShown, "× 看得见").toBe(true)
+      expect(bar.inOrder, "页签互不压住").toBe(true)
+      expect(bar.tabsRight, "页签不越过分段控件").toBeLessThanOrEqual(bar.segLeft)
+      expect(bar.segRight).toBeLessThanOrEqual(bar.moreLeft)
+      expect(bar.moreRight).toBeLessThanOrEqual(bar.railRight)
+      expect(bar.resident, "审查 / 文件 / 终端整段显示").toEqual([true, true, true])
+      if (width === 560) expect(bar.wide, "宽栏观感不变").toEqual({ gap: "16px", residentIcons: [true, true, true], segPadding: "0px 10px" })
+
+      // 真点:Playwright 点之前核对落点就是这个元素(被别的元素盖住会失败)。
+      await page.locator(".pv-rail-root .ui-tabs-acts .ui-seg-item", { hasText: "源码" }).click()
+      await page.locator(".ui-code.view .src .l").first().waitFor()
+      await page.locator(".pv-rail-root .ui-tabs-acts .ui-seg-item", { hasText: "预览" }).click()
+      await page.locator("img[data-workspace-image]").waitFor()
+      await page.locator(".pv-rail-root [aria-label='文件操作']").click()
+      await page.getByRole("menu").waitFor()
+      await page.keyboard.press("Escape")
+      await page.getByRole("menu").waitFor({ state: "detached" })
+      await page.locator(".pv-rail-root .ui-tab[data-key='preview'] .x").click()
+      await page.locator(".pv-rail-root .ui-tab[data-key='preview']").waitFor({ state: "detached" })
+    } finally {
+      await page.close()
+    }
+  })
+}
+
+test("#2000 右栏 320px:长文件名省略,类型图标与 × 仍在栏里、× 点得到;无障碍名是完整文件名", async () => {
+  const name = "2026 年第三季度各渠道价格带复盘与下季度门店扩张计划.md"
+  const page = await railAt(320, `docs/${name}`, ".ui-prose h1")
+  try {
+    const bar = await railTabBar(page)
+    expect(bar.railWidth).toBe(320)
+    expect(bar.truncated, "长文件名在页签里省略").toBe(true)
+    expect(bar.labelShown, "省略后仍露出文件名的开头").toBe(true)
+    expect(bar.markShown).toBe(true)
+    expect(bar.closeShown).toBe(true)
+    expect(bar.inOrder).toBe(true)
+    expect(bar.tabsRight).toBeLessThanOrEqual(bar.segLeft)
+    expect(bar.resident).toEqual([true, true, true])
+    await page.getByRole("tab", { name }).waitFor()
+    await page.getByRole("button", { name: `关闭 ${name}` }).click()
+    await page.locator(".pv-rail-root .ui-tab[data-key='preview']").waitFor({ state: "detached" })
+  } finally {
+    await page.close()
+  }
+})
+
 // ───────────────────────── 0.3.7 #startup-screen:启动这一屏 ─────────────────────────
 
 async function startupPage(scene: "startup" | "startup-failed") {

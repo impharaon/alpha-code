@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { cachePath, publish } from "../../resources/video-mcp/cache"
@@ -46,4 +46,22 @@ test("worker reads the complete PCM cache across bounded file reads",async()=>{
  // Exercise the same whole-Buffer API refusal without a capacity run or a multi-GiB allocation.
  const whole=spyOn(fs,"readFile").mockRejectedValue(Object.assign(new RangeError("File size is greater than 2 GiB"),{code:"ERR_FS_FILE_TOO_LARGE"}))
  try{const actual=await readAudioSamples(file,samples.length).catch(error=>error);expect(actual).toEqual(samples)}finally{whole.mockRestore()}
+})
+
+test("#2021 recognized text of a window whose recorded samples are all digital zero is dropped; any non-zero sample keeps it",async()=>{
+ const {heardParts}=await import("../../resources/video-mcp/speech-worker")
+ // speech-en.wav is already the decoded PCM format (f32le, 16 kHz, mono; FLEURS en_us/dev 1626, fixtures/video/provenance.json).
+ // Its first 173 samples are exact zeros, the 174th is 2^-24 and the whole sentence peaks at 0.0059: a real silent lead-in
+ // followed by a weak recording. The phantom is what 0.3.9 returned for each silent half-minute of the alpha-work#233
+ // search sample, whose silent stretches decode to exact zeros as well.
+ const wav=await readFile(path.join(import.meta.dir,"fixtures/video/speech-en.wav"))
+ const data=wav.indexOf("data")
+ const samples=new Float32Array(wav.buffer.slice(wav.byteOffset+data+8,wav.byteOffset+data+8+wav.readUInt32LE(data+4)))
+ const phantom=[{text:"我.",startMs:360,endMs:29940,language:"<|en|>"}]
+ // A short window like this is zero-padded up to the recognizer's minimum; only the 173 recorded samples decide.
+ expect(heardParts(samples,0,173,phantom)).toEqual([])
+ // One recorded sample at 2^-24 keeps whatever the recognizer said: no level threshold, no text filter.
+ expect(heardParts(samples,0,174,phantom)).toEqual(phantom)
+ const speech=[{text:"The Olympic gold medalist",startMs:1000,endMs:1900,language:"en"}]
+ expect(heardParts(samples,0,samples.length,speech)).toEqual(speech)
 })

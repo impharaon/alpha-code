@@ -194,7 +194,7 @@ last_reviewed: 2026-12-16
 ## T 读看位置、文件位置、历史安装与搜索焦点（AC-07、AC-08、AC-10、AC-14、AC-13 回合入口）
 
 - 依据：SPEC v1 AC-07、AC-08、AC-10、AC-14、AC-13（BR-07、BR-08、BR-10、BR-12）；设计 §4.2 第 4 条（回合故障）、§4.4、§4.5 第 1 条；样张 `#conversation`。依赖 R2 的 `local-artifacts.ts` 与预览 `session` scope、M 的 composer 不再变动。
-- 核对：待编排器核对后由首个实现提交填写。
+- 核对：IMPLEMENT — 3ce6358cb9 • orchestrator Codex GPT-6 • 通过。
 
 ### 改动
 | 文件 | 改什么 |
@@ -228,7 +228,17 @@ last_reviewed: 2026-12-16
 | AC-13（回合） | `timeline-model.test.ts`：有结构错误时显示事实，普通空回答沿用已批提示 | integration | 结构错误被通用提示掩盖即断言不等 |
 
 ### 偏离记录
-暂无
+- AC-07 的位置与命中证据改放真浏览器用例 `session-timeline/session-timeline-selection.test.ts`（夹具 `tc/session-timeline-selection.browser.tsx` 的 `?sample=a4`）：happy-dom 没有布局，`session-timeline.test.ts` 与 `session-mounted-slots.cases.ts` 量不出矩形、命中与横滚。`session-mounted-slots.cases.ts` 未改（M 的区域）。
+- AC-08 的证据只放 `tc/session-preview-surfaces.cases.ts` 的生产右栏用例；`session-rail-files.test.ts` 测的是旧的 `session-rail/files` 视图、不在生产挂载链上，未改。改动文件多了 `features/preview/index.ts`（导出 `createFilesViewState` / `FilesView`），`session-right-rail.tsx` 未改（视图持有者经 `files` 展开传入）。
+- AC-10 的卡片样式落 `session-timeline/cards/cards.css`（安装卡样式的既有文件）。
+- AC-13（回合）沿用既有判定：有结构错误的空回答走回合错误行（`timeline-model.test.ts` 既有「APIError ⇒ turnError、无错 ⇒ emptyTurn」断言与 `empty-turn.fast.test.ts`），本段未改投影；空回答行补了所属回合的 `data-user-message-id`。
+- 宿主表计数：`app-shell.cases.ts` 61 → 62、`hub-install-card.cases.ts` 18 → 19、`session-preview-surfaces.cases.ts` 36 → 37（只动本段新增用例的三行，整合时按加法合并）。
+- R1 审计（6 条，编排器全部接受）的修复：
+  - #1–#3 安装卡：连接状态查询失败写「读取失败」，main 给的 `observation=unavailable` 投影（冷读 / 热缓存）写「未观测到」，词、工具数与动作只取真观测到的那一份；同一请求在 main 的终态压过调用自己的出错（main 上仍在途写正在安装、在途时一直读到落定，没有回执才写「未能安装」）；时间线行带上已核验入参的安装范围（只写 `this-project`，缺省 = 所有项目），卡按（包，范围）取包账本那一份与它的投影。`timeline-model.ts` 因此多一个 `scope` 字段。
+  - #4 文件位置：选择改由窗口唯一的 `sessionFilesViews`（`features/preview/files-panel.tsx`，与 `sessionDraftStash` 同级、按会话身份键）持有，会话页传给右栏；首页右栏仍各自持有。没放进 `stores/`：`FilesView` 类型属 `features/preview`，`stores` 不得导入 `features`。`tc/session-preview-surfaces.cases.ts` 的 AC-08 用例原地改走生产 `SessionWorkspaceShell` + 真同步 store（路由分支按 `renderer/index.tsx` 同形模拟），宿主计数不变。时间线本机交付卡经一个与 `session-timeline.tsx` 的 `openWorkspaceFile` 同体的三行适配器进右栏（该绑定没有可单独挂载的出口）。
+  - #5 回合错误原文：`tool-redactor.ts` 新增 `redactMessage`（`redactText` + 本机绝对路径换成「[已隐藏]」，只用于错误原文，工具输出不走它），在 `turnErrorOf` 调用；截断改走共享脱敏的空白回退，`timeline-model.test.ts` 既有「有界」断言由恰好 4000 改为 ≤ 4000 且 ≥ 3488。
+  - #6 空回答行：改用设计系统 `Icon` / `Button`（xs、secondary），保留 `a-tl-int-continue` 类（M 的 `session-second-send.cases.ts` 用它选按钮）；链接式续钮的样式加 `:not(.ui-btn)`，登记簿 `session-timeline-view.tsx` intrinsic-control 18 → 16。
+  - 宿主表计数：`hub-install-card.cases.ts` 19 → 22（新增三个用例）。
 
 ## H 定制中心检索、来源区分与连接测试（AC-11、AC-12、AC-13 来源入口）
 

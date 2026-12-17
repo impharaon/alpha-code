@@ -43,7 +43,7 @@ import {
   wheelIntent,
   type ScrollIntent,
 } from "./timeline-scroll"
-import { Button } from "../../design-system"
+import { Button, Icon } from "../../design-system"
 import "./session-timeline.css"
 
 // ── Major-1:Markdown 引擎窗口化 ─────────────────────────────────────────────
@@ -853,7 +853,7 @@ function DividerRow(props: { row: Extract<TimelineRow, { kind: "divider" }> }) {
   // label 随行身份定格;compaction 的 rev 在完成态 summary 到达时变化,两种形态互不重建。
   const row = props.row
   if (row.label === "interrupted") return <InterruptedRow userMessageID={row.userMessageID} />
-  if (row.label === "emptyTurn") return <EmptyTurnRow />
+  if (row.label === "emptyTurn") return <EmptyTurnRow userMessageID={row.userMessageID} />
   const [open, setOpen] = createSignal(false)
   const expandable = () => row.summaryParts.length > 0
   return (
@@ -900,7 +900,7 @@ function DividerRow(props: { row: Extract<TimelineRow, { kind: "divider" }> }) {
 }
 
 // REQ-160 AC3(`#1318` / `#1325`,设计稿 2026-09-11-req160-empty-turn-row)——
-// 助手回合跑完了却一个字都没回。**与中断行同族**:左对齐安静行,不是顶部横幅、不是居中 pill。
+// 助手回合跑完了却一个字都没回。挂在那一回合里的行内块,不是顶部横幅、不是居中 pill。
 //
 // 票面原本要的是「会话头下的常驻顶部横幅 + 气泡内提示」两个元素,owner 2026-09-11 裁掉:
 // 事件是**一个回合**的,横幅是整个会话的 —— 票面为此不得不发明「按 messageId 记住已关闭」,
@@ -912,14 +912,20 @@ function DividerRow(props: { row: Extract<TimelineRow, { kind: "divider" }> }) {
 //
 // 没有关闭按钮:它不是通知,是那一回合的事实,回合还在这行就在。
 // 动作 fail-closed:intent 缺席就只剩事实,不给一个点不动的按钮(同中断行)。
-function EmptyTurnRow() {
+// 执行反馈 AC-07:行带所属回合的用户消息 ID,参与正常文档流(不与页面空态共用类名),随回合移动;
+// 「修改后再试」仍只把焦点交回本会话输入框(不 revert、不代发),样张 #conversation 的块形态。
+function EmptyTurnRow(props: { userMessageID: string }) {
   const intents = useTimelineIntents()
   const [sendFailed, setSendFailed] = createSignal(false)
   return (
-    <div class="a-tl-row a-tl-interrupted a-tl-empty" data-codepuppy-timeline-row="empty-turn" data-label="emptyTurn">
-      <svg class="a-tl-empty-shield" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6z" />
-      </svg>
+    <div
+      class="a-tl-row a-tl-empty-turn"
+      role="status"
+      data-codepuppy-timeline-row="empty-turn"
+      data-label="emptyTurn"
+      data-user-message-id={props.userMessageID}
+    >
+      <Icon name="circle-alert" class="a-tl-empty-icon" />
       <span class="a-tl-empty-text">
         <span class="a-tl-empty-fact">{t("codepuppy.timeline.emptyTurn")}</span>
         <span class="a-tl-empty-why">{t("codepuppy.timeline.emptyTurnWhy")}</span>
@@ -927,9 +933,9 @@ function EmptyTurnRow() {
       <Show when={intents.focusPrompt}>
         {(handler) => (
           <>
-            <span class="a-tl-int-dot" aria-hidden="true" />
-            <button
-              type="button"
+            <Button
+              size="xs"
+              variant="secondary"
               class="a-tl-int-continue"
               onClick={() => {
                 setSendFailed(false)
@@ -937,7 +943,7 @@ function EmptyTurnRow() {
               }}
             >
               {t("codepuppy.timeline.emptyTurnRetry")}
-            </button>
+            </Button>
             <Show when={sendFailed()}>
               <span class="a-tl-int-failed" role="status">
                 {t("codepuppy.timeline.continueFailed")}

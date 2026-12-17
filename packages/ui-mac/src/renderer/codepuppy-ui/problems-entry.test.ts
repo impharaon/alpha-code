@@ -333,6 +333,51 @@ test("#1669: a turn failure from the user's own send stays on its turn card thro
   dispose()
 })
 
+// 执行反馈 R1 审计 #5:回合错误卡上的原文来自引擎 / 模型商,可能带凭据与本机路径 —— 在生产投影里脱敏后才上卡;
+// 原因(标题)、状态码与出路照旧。两条真形状的失败回合:认得出原因的 401(开发者详情里有原文)与认不出原因的 500(正文就是原文)。
+const leakyTurn = (status: number, message: string) => [
+  { id: "msg_leak_user", time: { created: 1794544599638 }, text: "leak turn", type: "user" },
+  { id: "msg_leak_asst", time: { created: 1794544599661, completed: 1794544599668 }, type: "assistant", agent: "build", model: { id: "deepseek-flash", providerID: "deepseek-byok", variant: "default" }, content: [], finish: "error", error: { type: "provider.http", message, status, response: { body: JSON.stringify({ error: { message } }) } } },
+  { id: "msg_leak_idle", time: { created: 1794544599670 }, type: "idle", outcome: "failed", error: { type: "provider.http", message, status, response: { body: JSON.stringify({ error: { message } }) } } },
+]
+test("执行反馈 R1 #5: a turn error's free text is redacted on the real turn-error card; cause, status and actions stay", async () => {
+  const TOKEN = "sk-live0123456789abcdefXYZ"
+  const BEARER = "Bearer abcdefgh12345678ijkl"
+  const pages = [
+    leakyTurn(401, `invalid key ${TOKEN} read from /Users/someone/work/.codepuppy/keys.json`),
+    leakyTurn(500, `upstream failed with ${BEARER} while opening "/private/var/folders/xy/T/run.sock" (see https://api.example.com/v1/chat)`),
+  ]
+  const rows = () =>
+    pages.flatMap((page, index) => {
+      const messages = toMessages(`ses_leak_${index}`, page as never)
+      return projectTimelineRows({
+        messages: messages.map((item) => item.info),
+        partsOf: (id) => messages.find((item) => item.info.id === id)?.parts ?? [],
+        status: "idle",
+      })
+    })
+  const host = document.createElement("div")
+  document.body.append(host)
+  const dispose = runtime.render(() => runtime.TurnErrorCards({ rows, intents: { signIn: () => {}, openSettings: () => {} } }), host)
+  await settle()
+  const cards = [...host.querySelectorAll<HTMLElement>("[data-codepuppy-timeline-row='turn-error']")]
+  expect(cards).toHaveLength(2)
+  for (const card of cards) {
+    const text = card.textContent ?? ""
+    for (const secret of [TOKEN, BEARER, "abcdefgh12345678", "/Users/someone", "/private/var/folders", "keys.json", "run.sock"]) expect(text).not.toContain(secret)
+    expect(text).toContain("[已隐藏]")
+  }
+  // 认得出原因的那张:标题、两个出路与状态码不变。
+  expect(cards[0]!.getAttribute("data-cause")).toBe("auth")
+  expect(cards[0]!.querySelector("b")?.textContent).toBe(zh["codepuppy.timeline.turnErrorAuth"])
+  expect([...cards[0]!.querySelectorAll("[data-codepuppy-turn-error-actions] button")].map((button) => button.textContent)).toEqual([zh["codepuppy.timeline.turnErrorSignIn"], zh["codepuppy.timeline.turnErrorSettings"]])
+  expect(cards[0]!.querySelector("[data-codepuppy-dev-details]")?.textContent).toContain("APIError 401")
+  // 认不出原因的那张:正文仍是原文(脱敏后),URL 不当本机路径隐藏,错误名照旧。
+  expect(cards[1]!.querySelector("p")?.textContent).toBe("upstream failed with [已隐藏] while opening \"[已隐藏]\" (see https://api.example.com/v1/chat)")
+  expect(cards[1]!.querySelector(".a-turn-err-code")?.textContent).toBe("APIError")
+  dispose()
+})
+
 test("R6: a platform catalog refresh failure is a background problem; refresh success clears it; 重试 calls the manual refresh", async () => {
   let publish: ((health: unknown) => void) | undefined
   const refreshes: string[] = []

@@ -108,6 +108,14 @@ export function CommandPalette(props: {
     queueMicrotask(() => item.run())
   }
 
+  // 执行反馈 AC-14:打开即在 focus scope 挂载的同一拍把焦点交给搜索框 —— 不等 Kobalte 的 setTimeout(0)
+  // 去找第一个可聚焦项,快捷键后立刻粘贴的中文就不会落回背后的草稿。
+  let queryInput: HTMLInputElement | undefined
+  const focusQuery = (event: Event) => {
+    event.preventDefault()
+    queryInput?.focus({ preventScroll: true })
+  }
+
   const restoreFocus = (event: Event) => {
     event.preventDefault()
     // 面板已经又打开了:这是上一轮关闭推迟下来的回调,不动焦点(新一轮关闭时再还)。
@@ -135,12 +143,13 @@ export function CommandPalette(props: {
     <KDialog open={props.open} onOpenChange={props.onOpenChange} modal>
       <KDialog.Portal>
         <div class="ui-root ui-scrim is-fixed ui-cmdk-scrim">
-          <KDialog.Content class="ui-cmdk" data-command-palette onCloseAutoFocus={restoreFocus}>
+          <KDialog.Content class="ui-cmdk" data-command-palette onOpenAutoFocus={focusQuery} onCloseAutoFocus={restoreFocus}>
             <KDialog.Title class="ui-sr">搜索与命令</KDialog.Title>
             <TextField class="ui-cmdk-in" value={query()} onChange={setQuery}>
               <TextField.Label class="ui-sr">搜索对话、文件、扩展、设置与操作</TextField.Label>
               <Icon name="search" size={18} class="muted" />
               <TextField.Input
+                ref={queryInput}
                 class="ui-cmdk-q"
                 type="text"
                 role="combobox"

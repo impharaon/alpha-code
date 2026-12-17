@@ -13,7 +13,7 @@ import { SessionMessage } from "@opencode/schema/session-message"
 import { AUTOMATION_RUN_METADATA_KEY } from "../../shared/automation-types"
 import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session, TurnOwner, TurnPhase } from "../../shared/engine-types"
 import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
-import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
+import { createSessionDirectories, isListedProject, MESSAGE_PAGE, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
 import { toMcpElicitation } from "./engine-mcp-signin"
 import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toQueued, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
 
@@ -169,6 +169,26 @@ export function createProjector(
       }
     }
     return page.context
+  }
+
+  /**
+   * 终态事件的回合归属(DESIGN-desktop-execution-feedback §4.1):锚在快照里、锚前却还没有输入(窗口恰好从带说明的合成回流开始,
+   * 原输入更早)⇒ 从最新往旧逐页读,直到读到锚之前实际所属的那条输入;整段会话都没有才是 unknown。
+   */
+  async function settledOwner(sessionID: string, context: readonly SessionMessageInfo[], eventID: unknown): Promise<TurnOwner> {
+    const owner = turnOwner(context, eventID)
+    if (owner !== "unknown" || typeof eventID !== "string" || !eventID) return owner
+    const anchor = SessionMessage.ID.fromEvent(eventID)
+    if (!context.some((message) => message.id === anchor && message.type === "idle")) return owner
+    const desc: SessionMessageInfo[] = []
+    let cursor: string | undefined
+    for (;;) {
+      const page = await api.message.list({ sessionID, limit: MESSAGE_PAGE, ...(cursor ? { cursor } : { order: "desc" }) }, read)
+      desc.push(...page.data)
+      const found = turnOwner(desc.toReversed(), eventID)
+      if (found !== "unknown" || page.data.length < MESSAGE_PAGE || !page.cursor.next) return found
+      cursor = page.cursor.next
+    }
   }
 
   /** 流式块的 part id:块的语义键在该消息里第几个出现;中途接上的先按存储初始化。 */
@@ -372,7 +392,7 @@ export function createProjector(
 
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
-    const owner = TURN_END_EVENTS.has(type) ? turnOwner(context ?? [], (frame as { id?: unknown }).id) : "unknown"
+    const owner = TURN_END_EVENTS.has(type) ? await settledOwner(sessionID, context ?? [], (frame as { id?: unknown }).id) : "unknown"
     if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") }, owner } })
     if (TURN_END_EVENTS.has(type)) {
       emit(directory, { type: "session.status", properties: { sessionID, status: { type: "idle" } } })

@@ -87,7 +87,14 @@ function fakeEngine() {
       return json({ data: state.sessions.filter((item) => (!call.query.get("project") || item.projectID === call.query.get("project")) && underParent(item)), cursor: {} })
     }],
     ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
-    ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
+    // 新的在前按 limit 分页(cursor = 偏移);不带 limit 或按 asc 读时原样整段返回。
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, (call) => {
+      const desc = [...state.messages].reverse()
+      const limit = Number(call.query.get("limit") ?? 0)
+      if (!limit || call.query.get("order") === "asc") return json({ data: desc, cursor: {} })
+      const start = Number(call.query.get("cursor") ?? 0)
+      return json({ data: desc.slice(start, start + limit), cursor: start + limit < desc.length ? { next: String(start + limit) } : {} })
+    }],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, async () => {
       await state.inboxGate
       return json({ data: state.inbox })
@@ -254,6 +261,23 @@ describe("engine sync: live projection into the directory store", () => {
       await waitFor(() => owners(seen, "session.idle").length === 2, "idles")
       expect(owners(seen, "session.idle")).toEqual(["unknown", "unknown"])
       expect(reminds(seen)).toEqual([false, false])
+    })
+
+    test("a failure whose 20-message window starts exactly at a described synthetic flow-back pages back (past one 200-message page) to the automation input: no error or completion reminder; a later human turn reminds", async () => {
+      const { engine, seen } = await connected()
+      const described = { id: "msg_syn", type: "synthetic", text: "cloud job finished", description: "云任务结果", time: { created: 5 } }
+      const work = Array.from({ length: 18 }, (_, index) => assistant(`msg_w${String(index).padStart(2, "0")}`, [{ type: "text", text: `step ${index}` }]))
+      // 原输入与回流之间还有一长段工作:原输入落在逐页读的第二页(每页 200 条)。
+      const earlier = Array.from({ length: 200 }, (_, index) => assistant(`msg_e${String(index).padStart(3, "0")}`, [{ type: "text", text: `work ${index}` }]))
+      engine.state.messages = [automationInput("msg_run", "auto-t-3"), ...earlier, idleOf("evt_t1"), described, ...work, idleOf("evt_f1", "failed")]
+      end(engine, "evt_f1", "session.execution.failed", { error: { message: "boom" } })
+      await waitFor(() => owners(seen, "session.idle").length === 1, "automation failure idle")
+      engine.state.messages = [...engine.state.messages, user("msg_h", "again"), idleOf("evt_f2", "failed")]
+      end(engine, "evt_f2", "session.execution.failed", { error: { message: "boom" } })
+      await waitFor(() => owners(seen, "session.idle").length === 2, "human failure idle")
+      expect(owners(seen, "session.error")).toEqual(["automation", "user"])
+      expect(owners(seen, "session.idle")).toEqual(["automation", "user"])
+      expect(reminds(seen)).toEqual([false, false, true, true])
     })
 
     test("an automation run's failure raises no chat error reminder; a person's failure still does", async () => {

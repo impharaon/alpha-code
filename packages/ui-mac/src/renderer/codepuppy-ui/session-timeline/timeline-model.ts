@@ -33,7 +33,7 @@ import type { CodePuppySessionIdentity } from "../session-workspace/session-work
 import { hubToolSubjectOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
 import { DOCUMENT_WORK_DIR } from "../../../../../util/src/codepuppy-document"
 import { localWritesOf } from "../session-rail/artifacts/local-artifacts"
-import { redactText } from "./cards/tool-redactor"
+import { redactMessage, redactText } from "./cards/tool-redactor"
 import { attachmentRev, timelineAttachmentsOf, type TimelineAttachment, type TimelineAttachmentContext } from "./timeline-attachments"
 
 export type { TimelineAttachment, TimelineAttachmentRead } from "./timeline-attachments"
@@ -1194,9 +1194,12 @@ export function turnErrorOf(
     failure.code === "route_usage_stopped" ? "routeStopped" : failure.code === "account_allowance_exhausted" ? "allowance" : undefined
   // `#1588`:围栏拒绝(`#1382`)与分层联网失败(`#1572`)先认,保持它们的呈现 —— 围栏拒绝本身就是 403。
   const cause = egressDenied || netLayer || netUnattributed ? undefined : (registered ?? turnErrorCauseOf(failed.error.name, statusCode))
+  // 执行反馈 R1 审计 #5:原文是引擎 / 模型商给的自由文本,可能带凭据或本机路径 —— 呈现前与工具卡同一份脱敏;
+  // 原因、状态码与出路只从上面的结构化字段来,不受影响。脱敏失败整段不显示。
+  const shown = redactMessage(raw, TURN_ERROR_MAX_CHARS)
   return {
     name: failed.error.name,
-    message: boundedText(raw, TURN_ERROR_MAX_CHARS).text,
+    message: shown.ok ? shown.value : "",
     ...(egressDenied ? { egressDenied } : {}),
     ...(netLayer ? { netLayer } : {}),
     ...(netHost ? { netHost } : {}),

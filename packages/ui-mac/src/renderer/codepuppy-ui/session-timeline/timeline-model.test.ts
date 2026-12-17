@@ -819,7 +819,9 @@ describe("REQ-125 C5 行模型投影:消息 → 行", () => {
     const last = rows.at(-1)!
     if (last.kind !== "turnError") throw new Error("expected turnError row")
     expect(last.name).toBe("ApiError")
-    expect(last.message.length).toBe(TURN_ERROR_MAX_CHARS)
+    // 有界。执行反馈 R1 #5 起截断走工具卡同一份脱敏:切点回退到最近的空白,回看窗口里没有空白就丢掉这一窗 —— 不显示半截 token。
+    expect(last.message.length).toBeLessThanOrEqual(TURN_ERROR_MAX_CHARS)
+    expect(last.message.length).toBeGreaterThanOrEqual(TURN_ERROR_MAX_CHARS - 512)
 
     expect(
       turnErrorOf([

@@ -6,15 +6,17 @@
 // from. `Tool.snapshot(permissions)` drops every tool whose whole-tool permission action is denied before splitting
 // direct and Code Mode tools (packages/core/src/tool.ts `whollyDisabled`), and `SessionContext.select` passes the
 // agent's rules merged with the session's (packages/core/src/session/context.ts). So Code Puppy appends, per agent:
-//   · `{ action: <tool permission>, resource: "*", effect: "deny" }` for each policy-denied tool (catalog, Code Mode);
+//   · `{ action: <tool permission>, resource: "*", effect: "deny" }` for each policy-denied tool (catalog, Code Mode),
+//     except one of the builtin edit family, whose action its siblings share (`EDIT_FAMILY`);
 //   · `{ action: <canonical>, resource: "*", effect: "deny" }` and, for a document-axis ask the agent's
 //     `tool-policy-default` does not waive, `{ action: <canonical>, resource: "*", effect: "ask" }` — the rules the
 //     identity-axis `permission.assert` is judged by (gate.ts).
 // The rules must come after every configured rule (OpenCode appends config `permissions` in an internal plugin that
 // activates after configured plugins, packages/core/src/config/plugin/agent.ts), so the transform is registered once
 // plugin activation has settled (`ensureTail`), which also puts it after the extension's own transforms.
-// `session.hook.context` is the second layer for the request in flight: it removes denied direct tools, and while the
-// tail rules are not in place yet it removes the Code Mode runner for that request (fail-closed).
+// `session.hook.context` (and `compaction` / `generate`, which carry the same tools) is the second layer for the request
+// in flight: it removes denied direct tools, and while the tail rules are not in place yet it removes the Code Mode runner
+// for that request (fail-closed).
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
 import type { PermissionRule } from "./managed"
 import { effectiveFor, evaluate } from "./gate"
@@ -32,6 +34,18 @@ export type PackageAgentPolicy = { invocation: Pick<Invocation, "availableTools"
  * read-only tools in 请求审批); `*` covers every tool.
  */
 export const TOOL_POLICY_DEFAULT = "tool-policy-default"
+
+/**
+ * AC-12 (#2022; tool-identity baseline §5): OpenCode 2 registers write, edit and patch as direct tools under one
+ * whole-tool permission action, `edit` (core tool/plugin write.ts, edit.ts, patch.ts: `codemode: false, permission: "edit"`),
+ * and each one's own file permission check asks for `edit` too. A deny on that action would hide and refuse all three, so
+ * one of them denied by identity is denied on its canonical identity only: `session.hook.context` / `compaction` /
+ * `generate` remove it from each request (`prune`) and the gate refuses its calls. Rules on `edit` itself still cover all
+ * three. Other tools that share an action keep the action deny: a Code Mode tool (worktree_remove under `edit`) has no
+ * per-request removal from the Code Mode catalog, so its deny still hides its siblings (known limitation).
+ */
+const EDIT_FAMILY: ReadonlySet<string> = new Set(["write", "edit", "patch"])
+const deniedByIdentityOnly = (facts: ToolFacts) => facts.identity.source === "builtin" && EDIT_FAMILY.has(facts.identity.name)
 
 /** Rules Code Puppy appends to one agent's configured rules. */
 export function catalogRules(
@@ -60,7 +74,7 @@ export function catalogRules(
     const own = spoof ? configured.filter((rule) => !namesBundledComputerUse(rule, TOOL_POLICY_DEFAULT)) : configured
     const effective = effectiveFor(facts, snapshot, own)
     if (effective.action === "deny") {
-      rules.push({ action: facts.permission, resource: "*", effect: "deny" })
+      if (!deniedByIdentityOnly(facts)) rules.push({ action: facts.permission, resource: "*", effect: "deny" })
       rules.push({ action: canonical, resource: "*", effect: "deny" })
       continue
     }
@@ -88,6 +102,31 @@ export function catalogRules(
     if (effective.action === "ask" && !waived) rules.push({ action: canonical, resource: "*", effect: "ask" })
   }
   return rules
+}
+
+/**
+ * Keeps `names` out of one request's tools after every later hook (#2022). Request hooks run in registration order on one
+ * shared event (packages/core/src/plugin/hooks.ts), and the request builder takes a key back to the snapshot tool by its
+ * name (packages/core/src/session/model-request.ts `byName`), so a plugin ordered after the policy could write a removed
+ * name back, in place or by replacing the map. As `holdAsk` does for an ask (gate.ts), `tools` becomes an accessor fixed
+ * on the event: each read drops the held names first; any other change a hook makes stands.
+ */
+function holdOut(event: { tools: Record<string, unknown> }, names: ReadonlySet<string>) {
+  if (names.size === 0) return
+  let tools = event.tools
+  const read = () => {
+    if (tools) for (const name of names) delete tools[name]
+    return tools
+  }
+  read()
+  Object.defineProperty(event, "tools", {
+    get: read,
+    set: (next: Record<string, unknown>) => {
+      tools = next
+    },
+    enumerable: true,
+    configurable: false,
+  })
 }
 
 export interface CatalogDeps {
@@ -155,16 +194,22 @@ export function createCatalog(deps: CatalogDeps) {
     tailActive: () => tail === "active",
     /** The agent's rules before Code Puppy's; undefined until the tail transform has seen the agent. */
     configured: (agent: string) => configured.get(agent),
-    /** `session.hook.context` body. */
+    /** Request hook body (`context`, `compaction`, `generate`): what it removes stays out of the request (`holdOut`). */
     async prune(event: { tools: Record<string, unknown> }, denied: (name: string) => Promise<boolean>) {
       const registeredNow = await ensureTail()
       // Tools registered after the first prompt (an MCP server that connected later) get their rules now (review R1 #1).
       if (!registeredNow) await refresh()
+      const held = new Set<string>()
       for (const name of Object.keys(event.tools)) {
         if (name === CODE_MODE_TOOL) continue
-        if (await denied(name)) delete event.tools[name]
+        if (await denied(name)) held.add(name)
       }
-      if ((registeredNow || tail !== "active") && CODE_MODE_TOOL in event.tools) delete event.tools[CODE_MODE_TOOL]
+      // A disabled edit-family tool stays in the snapshot (`EDIT_FAMILY`), also when an earlier hook already took it out of
+      // this request (the patch tool's per-model choice), so a later hook could name it again.
+      for (const facts of tools)
+        if (deniedByIdentityOnly(facts) && !held.has(facts.technicalId) && (await denied(facts.technicalId))) held.add(facts.technicalId)
+      if (registeredNow || tail !== "active") held.add(CODE_MODE_TOOL)
+      holdOut(event, held)
     },
   }
 }

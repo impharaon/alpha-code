@@ -446,7 +446,13 @@ export function createProjector(
 
     if (type === "session.retry.scheduled")
       return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
-    const owner = TURN_END_EVENTS.has(type) ? await settledOwner(sessionID, context ?? [], (frame as { id?: unknown }).id) : "unknown"
+    // 归属的逐页读只决定提醒;读失败按归属不明(不发完成提醒),忙闲与停止控件照常结算。
+    const owner = turnEnd
+      ? await settledOwner(sessionID, context ?? [], (frame as { id?: unknown }).id).catch((error): TurnOwner => {
+          if (!signal?.aborted) console.error("[engine] turn owner read failed", type, sessionID, error)
+          return "unknown"
+        })
+      : "unknown"
     if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") }, owner } })
     if (TURN_END_EVENTS.has(type)) {
       emit(directory, { type: "session.status", properties: { sessionID, status: { type: "idle" } } })

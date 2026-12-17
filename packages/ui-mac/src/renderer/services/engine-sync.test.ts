@@ -287,6 +287,28 @@ describe("engine sync: live projection into the directory store", () => {
       expect(reminds(seen)).toEqual([false, false, true, true])
     })
 
+    test("negative: the backward owner pages fail (503) on a stopped turn whose window starts at a described flow-back — the session still settles idle, with no completion reminder", async () => {
+      const engine = fakeEngine()
+      const base = engine.fetch
+      // 只让归属的逐页读(每页 200 条、从新往旧)失败;快照的 20 条窗口照常读到。
+      engine.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input))
+        if (/\/message$/.test(url.pathname) && url.searchParams.get("limit") === "200") return Response.json({ message: "busy" }, { status: 503 })
+        return base(input, init)
+      }) as typeof globalThis.fetch
+      const { state, seen, event } = await connected(engine)
+      const described = { id: "msg_syn", type: "synthetic", text: "cloud job finished", description: "云任务结果", time: { created: 5 } }
+      const work = Array.from({ length: 18 }, (_, index) => assistant(`msg_w${String(index).padStart(2, "0")}`, [{ type: "text", text: `step ${index}` }]))
+      engine.state.messages = [automationInput("msg_run", "auto-t-4"), idleOf("evt_t1"), described, ...work]
+      event("session.execution.started", {})
+      await waitFor(() => state.session_status[S]?.type === "busy", "busy")
+      engine.state.messages = [...engine.state.messages, idleOf("evt_stop", "interrupted")]
+      end(engine, "evt_stop", "session.execution.interrupted")
+      await waitFor(() => state.session_status[S]?.type === "idle", "idle after a failed owner read")
+      expect(owners(seen, "session.idle")).toEqual(["unknown"])
+      expect(reminds(seen)).toEqual([false])
+    })
+
     test("an automation run's failure raises no chat error reminder; a person's failure still does", async () => {
       const { engine, seen } = await connected()
       engine.state.messages = [automationInput("msg_run", "auto-t-2"), idleOf("evt_f1", "failed")]

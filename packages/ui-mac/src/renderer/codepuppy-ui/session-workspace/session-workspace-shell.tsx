@@ -23,7 +23,7 @@ import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
 import { onMcpViewRequest } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
-import { createFilesViewState, createPreviewStore, SessionRightRail, type FilesViewState, type LocalWritesSource, type PreviewStore, type RailTab } from "../../features/preview"
+import { createFilesViewStore, createPreviewStore, SessionRightRail, sessionFilesViews, type FilesViewStore, type LocalWritesSource, type PreviewStore, type RailTab } from "../../features/preview"
 import { useServerSyncIfMounted } from "../../stores/engine-sync"
 import { localArtifactsRevision } from "../session-rail/artifacts/local-artifacts"
 import type { FileNode, TurnPhase } from "../../../shared/engine-types"
@@ -528,21 +528,18 @@ function SessionPreviewRail(props: {
   files?: SessionRailFilesSource
   reviewCount?: () => number | undefined
   terminalActive?: () => boolean
+  /** 文件页签视图选择的持有者;缺席 = 这一处右栏自己持有(卸载即回到默认)。会话页传窗口那一份。 */
+  filesViews?: FilesViewStore
 }) {
   const state = props.state
   const rail = props.rail
   // 执行反馈 AC-08:同一会话的快照每次都是新的身份对象(忙闲、阶段、标题一变就换)。右栏按值身份挂载 ——
   // 三元身份不变就不重挂审查 / 文件 / 终端;换会话才换。
   const identity = createMemo(() => props.live.current()?.identity, undefined, { equals: (left, right) => left === right || sameSessionIdentity(left, right) })
-  // 文件页签的视图选择(筛选、产出范围、相对目录)按会话持有在这里 —— 高于页签内容与上面的挂载:
-  // 预览往返、右栏开合、切到别的会话再回来都恢复,两个会话各用各的。
-  const filesViews = new Map<string, FilesViewState>()
-  const filesViewOf = (current: CodePuppySessionIdentity) => {
-    const key = identityKey(current)!
-    let view = filesViews.get(key)
-    if (!view) filesViews.set(key, (view = createFilesViewState()))
-    return view
-  }
+  // 文件页签的视图选择(筛选、产出范围、相对目录)按会话身份持有 —— 高于页签内容与上面的挂载:
+  // 预览往返、右栏开合、切到别的会话再回来都恢复,两个会话各用各的。会话页用窗口那一份,经「新建对话」卸下再回来也在。
+  const filesViews = props.filesViews ?? createFilesViewStore()
+  const filesViewOf = (current: CodePuppySessionIdentity) => filesViews.of(identityKey(current)!)
   // 「本次产出」的本机写成(§4.10):整条会话从引擎读全量;同步 store 的写成修订串只做重读触发。
   // 不在同步提供者里(组件挂载件)就不接 —— 只列运行产物。
   const sync = useServerSyncIfMounted()
@@ -785,6 +782,7 @@ export function SessionWorkspaceShell(props: {
         files={props.files}
         reviewCount={reviewCount}
         terminalActive={() => terminalRunning() || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
+        filesViews={sessionFilesViews}
       />
     </div>
   )

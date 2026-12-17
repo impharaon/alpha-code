@@ -41,6 +41,26 @@ export function createFilesViewState(initial: Partial<FilesView> = {}): FilesVie
   return { get: view, set: (patch) => setView((current) => ({ ...current, ...patch })) }
 }
 
+/** 按会话身份键持有的文件页签视图选择;同一个键始终拿到同一份。 */
+export type FilesViewStore = { of: (key: string) => FilesViewState }
+
+export function createFilesViewStore(): FilesViewStore {
+  const views = new Map<string, FilesViewState>()
+  return {
+    of(key) {
+      let view = views.get(key)
+      if (!view) views.set(key, (view = createFilesViewState()))
+      return view
+    },
+  }
+}
+
+/**
+ * 会话页那一份,窗口唯一(ADR-056 决定 4 的会话级状态,与 sessionDraftStash 同级)。执行反馈 AC-08:会话页随路由换代 ——
+ * 「新建对话」会把整棵会话页卸下,选择若放在会话页里就跟着丢;按会话身份持有在这里,高于会话 / 新建对话路由分支。
+ */
+export const sessionFilesViews = createFilesViewStore()
+
 export type FilesPanelProps = {
   workspace: WorkspaceIdentity
   sessionID: string

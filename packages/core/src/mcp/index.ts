@@ -58,7 +58,7 @@ import { isRecord } from "@opencode/util/record" // codepuppy(#1886)
 import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { declaredFirstPartyTools, listedFirstPartyTools, listsDeclaration, sameTool, type DeclaredTool } from "./codepuppy-first-party-mcp.js"
+import { bundledFirstPartyManifest, declaredFirstPartyTools, listedFirstPartyTools, listsDeclaration, sameTool, type DeclaredTool } from "./codepuppy-first-party-mcp.js"
 import { Tool as ToolSchema } from "@opencode/schema/tool" // codepuppy(#1775): the App call's preparation id
 import { connectorLocalLaunch } from "./codepuppy-local-launch.js" // codepuppy(#1760)
 import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
@@ -803,8 +803,9 @@ export const layer = (options?: Options) =>
         // running server as changed and restart it.
         const config = cloneConfig(source) as Mcp.ServerConfig
         // codepuppy(#1565, #1760) ── one verified declaration feeds both the eager tool list and the trusted launch context.
+        // codepuppy(#2000 item 21): the declaration file is decoded once per file version, not for every entry built.
         const bootstrap = tryCodePuppyBootstrap()
-        const firstParty = declaredFirstPartyTools(name, config, bootstrap?.paths.officeMcpManifest, readFileSync, documentPythonEnvironmentFor(location), bootstrap?.launchers)
+        const firstParty = declaredFirstPartyTools(name, config, bootstrap?.paths.officeMcpManifest, readFileSync, documentPythonEnvironmentFor(location), bootstrap?.launchers, bundledFirstPartyManifest)
         // codepuppy(#2000 F9): a third-party local server is offered from the listing it gave when it last ran here.
         const listing = listingKey(name, config, location.directory)
         const remembered = listings?.get(listing)

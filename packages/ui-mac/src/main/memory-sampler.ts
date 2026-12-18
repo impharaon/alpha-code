@@ -6,8 +6,7 @@
  */
 import { execFile } from "node:child_process"
 
-/** `name` carries a utilityProcess.fork's `serviceName` option; the metric's own `serviceName` is the mojo service. */
-export type MemoryMetric = { pid: number; type: string; name?: string; memory: { workingSetSize: number } }
+export type MemoryMetric = { pid: number; type: string; name?: string; memory: { workingSetSize: number } } // name: the fork's serviceName
 
 const MB = 1024 // workingSetSize and ps rss are KiB
 

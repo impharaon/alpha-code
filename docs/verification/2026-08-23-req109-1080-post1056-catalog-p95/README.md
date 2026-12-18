@@ -9,8 +9,8 @@ last_reviewed: 2026-08-23
 
 # REQ-109 #1080 — steady catalog-ready P95 recheck after #1056
 
-Evidence for [#1080](https://github.com/jinjunnn/alpha-code/issues/1080), the post-fix recheck of
-[#1053](https://github.com/jinjunnn/alpha-code/issues/1053)'s FAIL. Same method, same probe, same
+Evidence for [#1080](https://github.com/impharaon/alpha-code/issues/1080), the post-fix recheck of
+[#1053](https://github.com/impharaon/alpha-code/issues/1053)'s FAIL. Same method, same probe, same
 scenario as
 [`docs/verification/2026-08-21-req109-1053-catalog-p95/`](../2026-08-21-req109-1053-catalog-p95/README.md),
 run against `alpha` HEAD with the #1056 fix

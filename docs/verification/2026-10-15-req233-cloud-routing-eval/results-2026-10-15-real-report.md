@@ -151,7 +151,7 @@ usage：2881155 in / 37584 out；累计 $0.413885；停止原因：completed。
 
 ## 费用与结论
 
-单价依据：[alpha-platform 固定版本 models.config.json](https://github.com/jinjunnn/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)，
+单价依据：[alpha-platform 固定版本 models.config.json](https://github.com/impharaon/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)，
 输入 $0.14/M、输出 $0.28/M；统一按返回 usage 计，不猜缓存折扣。这是模型美元成本口径，不是人民币钱包最终结算。
 
 小样本 $0.01815324 + 中断运行 $0.11033134 + 有效全量 $0.41388522 = **$0.54236980**（有返回 usage 的已知美元成本）。

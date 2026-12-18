@@ -41,7 +41,7 @@ The current `alpha-web` authorization-code and refresh-token responses include:
 ```
 
 The producer is
-[`lib/endpoints.ts`](https://github.com/jinjunnn/alpha-web/blob/main/lib/endpoints.ts).
+[`lib/endpoints.ts`](https://github.com/impharaon/alpha-web/blob/main/lib/endpoints.ts).
 Values may be overridden per deployment. Discovery is accepted atomically only
 when `schema_version` is exactly `1`, all required service bases are present,
 there are no unknown fields, and every base is HTTPS (or loopback HTTP for

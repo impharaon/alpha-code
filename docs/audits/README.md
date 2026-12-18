@@ -8,7 +8,7 @@ protected audit corpus.
 An audit proves only what was observed at its recorded time. Embedded REQ,
 Sprint, status, plan, TODO, or checklist language is frozen evidence and does
 not own current delivery state. Current behavior comes from code and tests;
-active actions belong in [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues).
+active actions belong in [GitHub Issues](https://github.com/impharaon/alpha-code/issues).
 
 Notable reusable baselines include frontend seam checks, Extension Hub visual
 verification, Windows portability, legacy session-adapter behavior, and the

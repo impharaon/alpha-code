@@ -10,7 +10,7 @@ review_after: 2026-11-02
 
 # REQ-128 Phase 3 本地插件包导入 —— 打包版真机 L2 取证(2026-08-02)
 
-覆盖 [#783](https://github.com/jinjunnn/alpha-code/issues/783) 的 **AC⑤(裁决 B 的完整用户路径)**,
+覆盖 [#783](https://github.com/impharaon/alpha-code/issues/783) 的 **AC⑤(裁决 B 的完整用户路径)**,
 即 [Phase 3 方案基线](../design/2026-08-02-req128-phase3-local-claude-plugin-import.md) §4 第 1→9 跳
 在**打包产物**上的一次端到端实跑,以及 §12 风险 5「零真机证据」的闭合尝试。
 

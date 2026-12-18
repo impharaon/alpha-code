@@ -28,7 +28,7 @@
 
 ### 1.1 三张旧票逐条核(0.1.22 代码)
 
-票面由 `gh issue view <n> -R jinjunnn/alpha-code --json title,state,closedAt,body,comments` 导出后逐条读。
+票面由 `gh issue view <n> -R impharaon/alpha-code --json title,state,closedAt,body,comments` 导出后逐条读。
 
 | 票 | 原 AC / 原承诺 | 0.1.22 是否成立 | 坐标 / 证据 | 处置(原票身份) |
 | --- | --- | --- | --- | --- |

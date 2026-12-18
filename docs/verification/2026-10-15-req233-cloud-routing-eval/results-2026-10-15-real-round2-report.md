@@ -171,7 +171,7 @@ usage：2987233 in / 37724 out；累计 $0.428775；停止原因：completed。
 
 ## 费用、检查与评分边界
 
-单价沿用 [alpha-platform 固定版本价格表](https://github.com/jinjunnn/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)：输入 USD 0.14/M、输出 USD 0.28/M。按 gateway 返回 prompt_tokens/completion_tokens 计算，不猜缓存折扣，不等同钱包最终结算。
+单价沿用 [alpha-platform 固定版本价格表](https://github.com/impharaon/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)：输入 USD 0.14/M、输出 USD 0.28/M。按 gateway 返回 prompt_tokens/completion_tokens 计算，不猜缓存折扣，不等同钱包最终结算。
 本轮实际返回 usage：输入 2,987,233、输出 37,724，186 次；模型成本 **USD 0.42877534**。
 第 1 轮及其小样本/中断运行已知 USD 0.54236980 + 本轮 USD 0.42877534 = **累计已知 USD 0.97114514**。
 本轮另有 6 次无 usage 请求，预留 USD 0.10924032；累计 14 次未知请求预留 USD 0.25489408。无 usage 请求的实际费用不能精确核对，也不能声称为零。

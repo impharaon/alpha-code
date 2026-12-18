@@ -10,7 +10,7 @@ review_after: 2026-12-24
 
 # `alpha-code#1433` · 四格 × 搜网
 
-票:[`alpha-code#1433`](https://github.com/jinjunnn/alpha-code/issues/1433)(`[REQ-1414][VERIFY-1]`)·
+票:[`alpha-code#1433`](https://github.com/impharaon/alpha-code/issues/1433)(`[REQ-1414][VERIFY-1]`)·
 基线:[`docs/design/2026-09-23-1414-web-tools-account-routing-baseline.md`](../../design/2026-09-23-1414-web-tools-account-routing-baseline.md) §七 / §九
 
 > 票面要求每一格**把两件事分开记**:①模型有没有**真的发出** `tool_calls`;②有没有**拿回结果**。

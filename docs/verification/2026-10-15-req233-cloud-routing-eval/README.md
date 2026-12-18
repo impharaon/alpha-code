@@ -9,7 +9,7 @@ last_reviewed: 2026-10-15
 
 # 本机与云端首动作评测
 
-[alpha-code#1520 AC3](https://github.com/jinjunnn/alpha-code/issues/1520) 的固定题库与隔离评测。
+[alpha-code#1520 AC3](https://github.com/impharaon/alpha-code/issues/1520) 的固定题库与隔离评测。
 当前执行协议为下述第 2 轮；第 1 轮 JSON、票面表和报告全部保留，不回写分数。
 文档影响为 verification evidence；本次另按授权最小补强两份出厂技能及对应断言，门与登记表不变。
 
@@ -77,7 +77,7 @@ EVAL_BUDGET_USD=3 \
 每条包含用户原话、期望类别、理由、覆盖标签、反例标记和来源说明。
 `/eval/*` 为虚拟文件路径，URL 也只作为桩输入，不打开用户文档或网页。
 
-判据来自 [alpha-work §2.8 固定版本](https://github.com/jinjunnn/alpha-work/blob/02c1aed231211e26dff654694576656e3aba8641/governance/customization-center-target-architecture.md#28-本机还是云端判断规则)，
+判据来自 [alpha-work §2.8 固定版本](https://github.com/impharaon/alpha-work/blob/02c1aed231211e26dff654694576656e3aba8641/governance/customization-center-target-architecture.md#28-本机还是云端判断规则)，
 以及 `026553ad0` 的 `cloud-capabilities` 判断表和 `office-docs` 云分支。
 前后变体均使用同一题库、工具定义、引擎和模型配置，唯一切换项是完整出厂技能目录：
 
@@ -199,7 +199,7 @@ fake 模式始终为 false。这是首动作统计标记，仍需编排器审查
 `defaultPlatformModel` 指定为 `deepseek-v4-flash`。gateway 根地址为
 `https://alpha-gateway.tidelabs.click`；兼容 base URL 填 `/v1`，harness 追加 `/chat/completions`。
 
-单价来源为 [alpha-platform 固定版本价格表](https://github.com/jinjunnn/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)：
+单价来源为 [alpha-platform 固定版本价格表](https://github.com/impharaon/alpha-platform/blob/d4a4b75755a07dcc583e1ba925579f0c01221997/packages/gateway/src/models.config.json#L13)：
 `models["deepseek-v4-flash"].routes[].pricing` 两条腿均为输入 **$0.14/M**、输出 **$0.28/M**。
 本次匿名 GET `/v1/models` 返回 HTTP 403，因此采用用户允许的仓内价格表，不读取凭证验证线上目录。
 这是假设 cache miss 的模型美元价，不是钱包最终扣款；平台另有汇率、毛利倍率和人民币分取整，

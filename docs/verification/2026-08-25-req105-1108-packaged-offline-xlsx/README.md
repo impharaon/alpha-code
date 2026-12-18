@@ -10,8 +10,8 @@ review_after: 2026-11-23
 
 # REQ-105 AC4 · packaged 离线 create/read xlsx 取证
 
-票:[alpha-code#1108](https://github.com/jinjunnn/alpha-code/issues/1108) ·
-父需求:[alpha-work#7](https://github.com/jinjunnn/alpha-work/issues/7)(REQ-105)**AC4**
+票:[alpha-code#1108](https://github.com/impharaon/alpha-code/issues/1108) ·
+父需求:[alpha-work#7](https://github.com/impharaon/alpha-work/issues/7)(REQ-105)**AC4**
 
 > **AC4.** Excel 经真实产品入口以 local stdio 在 workspace 创建一个 xlsx,并由独立读取路径重新打开验证关键单元格/结构;过程不需要外网。
 

@@ -10,8 +10,8 @@ review_after: 2026-11-20
 
 # alpha-code#721 · Cloud MCP 能力矩阵取证
 
-票:[alpha-code#721](https://github.com/jinjunnn/alpha-code/issues/721) ·
-父需求:[alpha-work#50](https://github.com/jinjunnn/alpha-work/issues/50)(REQ-129)
+票:[alpha-code#721](https://github.com/impharaon/alpha-code/issues/721) ·
+父需求:[alpha-work#50](https://github.com/impharaon/alpha-work/issues/50)(REQ-129)
 
 ## 0. 2026-08-21 重跑(mcp_access 在位)
 
@@ -23,7 +23,7 @@ review_after: 2026-11-20
 | API-key 授权 | 批准 5 工具 + cancel 全部 HTTP 200 |
 | ap#378 部署 | `alpha-gateway` `git:2a74c7e`（含 flash 价目裁决 ap#380）；`results` **list** `{title,url,snippet?}` |
 | R6 | **PASS**（provider=tavily, results_type=list） |
-| R5 | 仍归 [alpha-code#1050](https://github.com/jinjunnn/alpha-code/issues/1050) |
+| R5 | 仍归 [alpha-code#1050](https://github.com/impharaon/alpha-code/issues/1050) |
 
 
 

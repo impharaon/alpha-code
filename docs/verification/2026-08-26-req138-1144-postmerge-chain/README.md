@@ -10,7 +10,7 @@ review_after: 2026-11-26
 
 # alpha-code#1144 · post-`#1147` 整链可达性复跑
 
-票:[alpha-code#1144](https://github.com/jinjunnn/alpha-code/issues/1144) ·
+票:[alpha-code#1144](https://github.com/impharaon/alpha-code/issues/1144) ·
 上一轮:[`2026-08-26-req138-1144-packaged-shell-tool-chain`](../2026-08-26-req138-1144-packaged-shell-tool-chain/README.md)
 (跑在 `c3c58308f`) · 更早:[`2026-08-26-req138-1076-packaged-sandbox`](../2026-08-26-req138-1076-packaged-sandbox/README.md) ·
 基线:[`docs/architecture/2026-08-23-shell-sandbox-seam.md`](../../architecture/2026-08-23-shell-sandbox-seam.md)

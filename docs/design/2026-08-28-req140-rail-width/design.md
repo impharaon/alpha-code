@@ -4,7 +4,7 @@ slug: req140-rail-width
 date: 2026-08-28
 status: proposed
 relates:
-  - jinjunnn/alpha-code#1161(REQ-140,本增量是其 Ready 门)
+  - impharaon/alpha-code#1161(REQ-140,本增量是其 Ready 门)
 ---
 
 # 会话右栏宽度规则 —— 上限随窗口计算,会话列保下限

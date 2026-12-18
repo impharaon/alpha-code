@@ -10,8 +10,8 @@ review_after: 2027-02-13
 
 # REQ-136 project-scoped catalog MCP installation
 
-Parent requirement: [jinjunnn/alpha-code#1013](https://github.com/jinjunnn/alpha-code/issues/1013).
-Decision child: [jinjunnn/alpha-code#1014](https://github.com/jinjunnn/alpha-code/issues/1014).
+Parent requirement: [impharaon/alpha-code#1013](https://github.com/impharaon/alpha-code/issues/1013).
+Decision child: [impharaon/alpha-code#1014](https://github.com/impharaon/alpha-code/issues/1014).
 This decision is pinned to `ab6c851bedb0dbf83fd9346cd91f8725217b8fb4`. It specifies the
 solution boundary only; until the CODE children land, the checkout's broad project-install refusal
 remains runtime truth.
@@ -117,8 +117,8 @@ remains runtime truth.
 ## ④ Child split
 
 The DECIDE child is this document plus the narrow ADR amendment. It closes
-`jinjunnn/alpha-code#1014` only and references, but does not close, parent
-`jinjunnn/alpha-code#1013`. The implementation split is exactly these two children.
+`impharaon/alpha-code#1014` only and references, but does not close, parent
+`impharaon/alpha-code#1013`. The implementation split is exactly these two children.
 
 ### `[REQ-136][CODE] Admit project MCP transactions without cross-root effects`
 

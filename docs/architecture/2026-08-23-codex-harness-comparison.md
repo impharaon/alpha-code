@@ -88,14 +88,14 @@ opencode 明确更强的三项:**模型广度**(决定性)、**进程内扩展�
 | 机制 | 归属票 |
 |---|---|
 | OS 级沙箱(seatbelt profile 作配方参考) | `#1073` REQ-137 · `#1074` REQ-138(**已交付**,C1 wrapper shell,darwin-only) |
-| 派生进程的完整覆盖(MCP stdio / LSP) | [`#1286`](https://github.com/jinjunnn/alpha-code/issues/1286) REQ-159 |
-| 上下文注入的预算契约(`ContextualUserFragment` 的对应物) | [`#1284`](https://github.com/jinjunnn/alpha-code/issues/1284) REQ-157 |
-| 风险分类法前置到授权(**只借分类法,不借模型评分**) | [`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285) REQ-158 |
-| 插件 manifest 的 interface 段(上架展示字段表) | [`#1287`](https://github.com/jinjunnn/alpha-code/issues/1287) REQ-160 |
-| 收编面的可测量度量(总量 / 对齐年龄) | [`#1288`](https://github.com/jinjunnn/alpha-code/issues/1288) |
-| 反重力规则(模块体积上限 + 点名高频文件) | [`#1289`](https://github.com/jinjunnn/alpha-code/issues/1289) |
-| 破坏性变更面清单 | [`#1290`](https://github.com/jinjunnn/alpha-code/issues/1290) |
-| hooks fail-closed + 托管层 | [`#1291`](https://github.com/jinjunnn/alpha-code/issues/1291)(**先裁决**:ADR-040 禁止代码型 payload) |
+| 派生进程的完整覆盖(MCP stdio / LSP) | [`#1286`](https://github.com/impharaon/alpha-code/issues/1286) REQ-159 |
+| 上下文注入的预算契约(`ContextualUserFragment` 的对应物) | [`#1284`](https://github.com/impharaon/alpha-code/issues/1284) REQ-157 |
+| 风险分类法前置到授权(**只借分类法,不借模型评分**) | [`#1285`](https://github.com/impharaon/alpha-code/issues/1285) REQ-158 |
+| 插件 manifest 的 interface 段(上架展示字段表) | [`#1287`](https://github.com/impharaon/alpha-code/issues/1287) REQ-160 |
+| 收编面的可测量度量(总量 / 对齐年龄) | [`#1288`](https://github.com/impharaon/alpha-code/issues/1288) |
+| 反重力规则(模块体积上限 + 点名高频文件) | [`#1289`](https://github.com/impharaon/alpha-code/issues/1289) |
+| 破坏性变更面清单 | [`#1290`](https://github.com/impharaon/alpha-code/issues/1290) |
+| hooks fail-closed + 托管层 | [`#1291`](https://github.com/impharaon/alpha-code/issues/1291)(**先裁决**:ADR-040 禁止代码型 payload) |
 
 **明确不吸收**:Bazel · 任何形式的 Rust 重写 · 把 codex 当引擎 · codex 的 marketplace 治理机制
 (本仓的准入/事务/账本/grant digest 更严)。

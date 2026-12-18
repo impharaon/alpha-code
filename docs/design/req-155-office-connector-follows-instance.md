@@ -10,9 +10,9 @@ review_after: 2027-03-06
 
 # REQ-155 Alpha Office connector installs follow the running instance
 
-Parent requirement: [jinjunnn/alpha-code#1235](https://github.com/jinjunnn/alpha-code/issues/1235).
+Parent requirement: [impharaon/alpha-code#1235](https://github.com/impharaon/alpha-code/issues/1235).
 Decision authority: [`req-153-output-capability.md`](req-153-output-capability.md) §1.8 and §3.6
-(owner ruling 2026-09-06). Implementation child: [jinjunnn/alpha-code#1244](https://github.com/jinjunnn/alpha-code/issues/1244).
+(owner ruling 2026-09-06). Implementation child: [impharaon/alpha-code#1244](https://github.com/impharaon/alpha-code/issues/1244).
 This file records the mechanism that CODE child chose inside that ruling; it does not widen it.
 
 ## Ground truth

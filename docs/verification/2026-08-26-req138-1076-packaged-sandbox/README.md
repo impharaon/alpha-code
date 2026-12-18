@@ -10,9 +10,9 @@ review_after: 2026-11-26
 
 # alpha-code#1076 · REQ-138 AC4 打包态取证
 
-票:[alpha-code#1076](https://github.com/jinjunnn/alpha-code/issues/1076) ·
-父需求:[alpha-code#1074](https://github.com/jinjunnn/alpha-code/issues/1074)(REQ-138)**AC4** ·
-实现票:[alpha-code#1075](https://github.com/jinjunnn/alpha-code/issues/1075) ·
+票:[alpha-code#1076](https://github.com/impharaon/alpha-code/issues/1076) ·
+父需求:[alpha-code#1074](https://github.com/impharaon/alpha-code/issues/1074)(REQ-138)**AC4** ·
+实现票:[alpha-code#1075](https://github.com/impharaon/alpha-code/issues/1075) ·
 基线:[`docs/architecture/2026-08-23-shell-sandbox-seam.md`](../../architecture/2026-08-23-shell-sandbox-seam.md) §2.5 / §2.6 / §2.8 / §5
 
 > **AC4.** 基线 §2.5/§2.6 的正反语料在**打包后的 Electron sidecar** 里复跑,结论一致。
@@ -256,7 +256,7 @@ export AC1076_RC_SOURCED=1                    # rc 跑到了最后一行才会�
    却被 git 追踪(`scripts/copy-icons.ts` 按频道 `rm -rf` + `cp -R`)。本轮实测:prod 构建后
    `git status` 恰好 43 个 ` M`,全在该目录下。**打包跑完只还原这一个路径**
    (`git checkout -- packages/ui-mac/resources/icons`),别 `git add -A`。存量与闸见
-   [alpha-code#1115](https://github.com/jinjunnn/alpha-code/issues/1115)。
+   [alpha-code#1115](https://github.com/impharaon/alpha-code/issues/1115)。
 
 ## 9. 跑法
 

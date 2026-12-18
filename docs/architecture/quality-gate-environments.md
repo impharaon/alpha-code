@@ -140,7 +140,7 @@ summary: "质量门 × 运行环境 —— 每道门在每个环境里的真实�
 
 ### 3.5 分支保护 —— 这一类里最贵的一格(`#717` 已闭合)
 
-2026-08-10 实读 `gh api repos/jinjunnn/alpha-code/branches/alpha/protection`,四条逐条对得上:
+2026-08-10 实读 `gh api repos/impharaon/alpha-code/branches/alpha/protection`,四条逐条对得上:
 
 | 读者 | 要求的 context | 写者 | 实际产出的 job 名 | 对得上? |
 | --- | --- | --- | --- | --- |

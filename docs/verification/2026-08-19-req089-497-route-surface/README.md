@@ -14,8 +14,8 @@ L1 re-run of the #322 leaf-XOR / preload / provider remount / fatal-recovery
 matrix **after** route-manifest authority, plus the #212 closed-universe tests
 that cover REQ-089 AC6. Evidence only: no production code changed.
 
-- Issue: [#497](https://github.com/jinjunnn/alpha-code/issues/497)
-- Parent: [#182](https://github.com/jinjunnn/alpha-code/issues/182)
+- Issue: [#497](https://github.com/impharaon/alpha-code/issues/497)
+- Parent: [#182](https://github.com/impharaon/alpha-code/issues/182)
 - Baseline: [`docs/design/2026-07-22-req089-route-manifest-authority/baseline.md`](../../design/2026-07-22-req089-route-manifest-authority/baseline.md) §4 child 4
 - Prior L2 live capture (historical, 2026-07-19, SHA `a5613686`): [`../2026-07-19-cap-session-surface/README.md`](../2026-07-19-cap-session-surface/README.md)
 - Measured HEAD: `9bcb82c923e7ff7727992ae5afe1555a39703529` (`origin/alpha` at capture). Evidence commit later rebased onto `2cb98ccae` (`#1037`, docs-only); route/surface sources were unchanged, matrix not re-run.

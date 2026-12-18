@@ -4,9 +4,9 @@ slug: req160-empty-turn-row
 date: 2026-09-11
 status: accepted
 relates:
-  - jinjunnn/alpha-code#1318(本增量是其实现前的形态修正)
-  - jinjunnn/alpha-code#1325(REQ-160 AC3)
-  - jinjunnn/alpha-work#101 AC3
+  - impharaon/alpha-code#1318(本增量是其实现前的形态修正)
+  - impharaon/alpha-code#1325(REQ-160 AC3)
+  - impharaon/alpha-work#101 AC3
 ---
 
 # 模型一个字都没回时,把这件事说在它发生的地方

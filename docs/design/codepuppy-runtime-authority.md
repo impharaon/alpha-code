@@ -10,7 +10,7 @@ review_after: 2027-01-30
 
 # Code Puppy 产品权威与运行稳定性
 
-本方案服务于 [REQ-236](https://github.com/jinjunnn/alpha-work/issues/118)：用户续期登录、
+本方案服务于 [REQ-236](https://github.com/impharaon/alpha-work/issues/118)：用户续期登录、
 切换模型或准备文件工具时，应继续查看会话、编辑草稿和使用其他已就绪能力；产品界面所表达的
 模型、权限、来源和结果必须对应实际执行。这里提出架构方案，不表示代码已经实现或性能已经达标。
 
@@ -26,7 +26,7 @@ owner 也已明确「不需要考虑旧客户端兼容」。因此不建设旧�
 ## 1. 只读勘破：现状与证据边界
 
 源码基线为正式版 0.1.22 对应提交
-[`393a35c2a9846984d041efc43fd27c604d73b666`](https://github.com/jinjunnn/alpha-code/tree/393a35c2a9846984d041efc43fd27c604d73b666)。
+[`393a35c2a9846984d041efc43fd27c604d73b666`](https://github.com/impharaon/alpha-code/tree/393a35c2a9846984d041efc43fd27c604d73b666)。
 本机主检出停在 0.1.17，不能代替本基线。下列是源码事实；先前正式 App 的截图、辅助功能实测和
 日志证据已挂在 REQ-236，本轮没有再次启动故障注入，也没有量出修复后的耗时。
 

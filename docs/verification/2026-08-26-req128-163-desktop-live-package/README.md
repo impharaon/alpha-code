@@ -10,9 +10,9 @@ review_after: 2026-11-26
 
 # aw#163 · 桌面端浏览 / 详情 / 安装 `package:alpha-first`(公网 stable)
 
-票:[jinjunnn/alpha-web#163](https://github.com/jinjunnn/alpha-web/issues/163) ·
-父需求:[jinjunnn/alpha-web#108](https://github.com/jinjunnn/alpha-web/issues/108) ·
-能力矩阵:[alpha-code#700](https://github.com/jinjunnn/alpha-code/issues/700)
+票:[impharaon/alpha-web#163](https://github.com/impharaon/alpha-web/issues/163) ·
+父需求:[impharaon/alpha-web#108](https://github.com/impharaon/alpha-web/issues/108) ·
+能力矩阵:[alpha-code#700](https://github.com/impharaon/alpha-code/issues/700)
 
 被测树:`alpha-code` 分支 `aw-163`,base `alpha` @ `8e30bdb77`(含 `ac#1132` / PR #1137,
 `CHANNEL_BASE_URL` 已指向 `codepuppy.cn`)。**未改任何生产代码** —— 本次变更只有本目录的证据

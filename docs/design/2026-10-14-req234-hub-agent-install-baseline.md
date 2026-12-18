@@ -561,12 +561,12 @@ hub_install(catalogId)
 | **C5 `[CODE]` `hub_search` 透传价格说明** —— **依赖 REQ-235(`alpha-work#114`)交付 `cloud` 档案的价格说明字段** | `hub-view.ts`(字段透传)、`context-injection.ts`(工具描述提及)、测试:带价格说明的夹具条目 ⇒ 输出含它;不带 ⇒ 没有该字段且末尾固定缺项句 | **AC1 的价格部分**;AC1 整体只能在 C5 之后判 PASS | 定义价格字段本身(归 REQ-235) | 对线上目录里**至少一条**真实带价格说明的云条目实测透传 | S |
 | **V1 `[VERIFY]` 打包 RC 对话记录** | 打包 RC;owner 本机;记录:`hub_search` → `hub_install` → 确认框(含一次密钥输入)→ 「可用」→ 下一条消息调用成功;2.4 的 grep 正反两组;**重载进行中发一条消息**,记录 2.6 登记的窗口的实际表现 | AC2 e2e、AC4(非云条目) | — | 记录进 `docs/verification/` | S(需要 owner 动手) |
 
-**先后与冻结面**:C1 → (C2 ∥ C3) → C4 → C5(等 REQ-235)→ V1。云条目可用判据见 §2.5,实现归 C1(jinjunnn/alpha-code#1529)/ C3(jinjunnn/alpha-code#1531)。
+**先后与冻结面**:C1 → (C2 ∥ C3) → C4 → C5(等 REQ-235)→ V1。云条目可用判据见 §2.5,实现归 C1(impharaon/alpha-code#1529)/ C3(impharaon/alpha-code#1531)。
 C1 合并后冻结:2.2 的消息族与载荷(`alpha.hub.view.request` 含 `sessionID` / `agent`)、状态词(`not-installed / installed /
 reload-pending / available`)与 `agentNote`、`requestId` 的形状与阶段词(`confirming / submitted / committed / failed / declined`)、
 `ext-reload-request` 的 IPC 形状;C3 不得新增写通道。C2 与 C3 互不依赖,但**对外说「确认框是唯一安装通路」必须等 C2 合并**;
 C2 第一步证伪 ⇒ C2 阻塞,额外审计轮需 owner 批准,期间 C3 的工具描述与技能文案先按「主要通路」措辞。
-AC4 的云条目可用判据见 §2.5,实现归 C1(jinjunnn/alpha-code#1529)/ C3(jinjunnn/alpha-code#1531);非云条目的 AC4 证据是 V1 的真实调用记录。
+AC4 的云条目可用判据见 §2.5,实现归 C1(impharaon/alpha-code#1529)/ C3(impharaon/alpha-code#1531);非云条目的 AC4 证据是 V1 的真实调用记录。
 AC1 的验收顺序:C3 合并 ⇒ AC1 除价格外的部分;C5 合并且线上目录有带价格说明的云条目 ⇒ AC1 整体。
 
 ## 五、D1 的裁决与代价(已裁决)

@@ -9,9 +9,9 @@ last_reviewed: 2026-10-15
 
 # REQ-235 E1: cloud HTML / image packages
 
-Evidence for [alpha-code#1528](https://github.com/jinjunnn/alpha-code/issues/1528),
-[alpha-work#114](https://github.com/jinjunnn/alpha-work/issues/114), baseline
-[§2 / §3 / §4 E1 and W1-c](https://github.com/jinjunnn/alpha-code/blob/49dfbbe163dfee90b5b7d83f7560eeb7891fcb79/docs/design/2026-10-14-req235-cloud-capability-profile-baseline.md).
+Evidence for [alpha-code#1528](https://github.com/impharaon/alpha-code/issues/1528),
+[alpha-work#114](https://github.com/impharaon/alpha-work/issues/114), baseline
+[§2 / §3 / §4 E1 and W1-c](https://github.com/impharaon/alpha-code/blob/49dfbbe163dfee90b5b7d83f7560eeb7891fcb79/docs/design/2026-10-14-req235-cloud-capability-profile-baseline.md).
 Documentation impact: evidence only; product code, contracts and publication state are unchanged.
 
 ## Inputs and installation

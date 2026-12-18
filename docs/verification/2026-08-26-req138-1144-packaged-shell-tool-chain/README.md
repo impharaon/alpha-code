@@ -10,8 +10,8 @@ review_after: 2026-11-26
 
 # alpha-code#1144 · shell 工具整链 + hardened runtime
 
-票:[alpha-code#1144](https://github.com/jinjunnn/alpha-code/issues/1144) ·
-前一轮:[alpha-code#1076](https://github.com/jinjunnn/alpha-code/issues/1076)
+票:[alpha-code#1144](https://github.com/impharaon/alpha-code/issues/1144) ·
+前一轮:[alpha-code#1076](https://github.com/impharaon/alpha-code/issues/1076)
 ([取证目录](../2026-08-26-req138-1076-packaged-sandbox/README.md)) ·
 基线:[`docs/architecture/2026-08-23-shell-sandbox-seam.md`](../../architecture/2026-08-23-shell-sandbox-seam.md)
 §2.2 / §2.5 / §2.6 / §5 / §7
@@ -313,7 +313,7 @@ profile 只写了 `(allow default)` + `(deny file-write*)`,所以这不是本仓
    解法:所有 Mach-O 自底向上逐个签 → 嵌套 `.framework` / `.app` → 外层 app。本轮 19 个 Mach-O。
 3. **`#1076` §8 的第 2 条(打包会弄脏 43 个被追踪的图标文件)已经不成立。**
    本轮实测:`git ls-files packages/ui-mac/resources/icons` 返回 **0** 个文件,prod 打包跑完
-   `git status --porcelain` 是 **0 行**。[alpha-code#1115](https://github.com/jinjunnn/alpha-code/issues/1115)
+   `git status --porcelain` 是 **0 行**。[alpha-code#1115](https://github.com/impharaon/alpha-code/issues/1115)
    已把该目录移出版本控制。**不要照抄旧结论,自己 `git status` 核一遍。**
 
 顺带:`#1076` §8 第 1 条(不补 ad-hoc 重签 ⇒ SIGKILL/exit 137 且零输出)本轮**没有再复验** ——

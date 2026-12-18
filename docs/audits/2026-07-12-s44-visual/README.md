@@ -1,6 +1,6 @@
 # 2026-07-12 REQ-094/095/096 视觉验收(S44)
 
-> 真机 dev 实例(CDP 9222)取证,对应 jinjunnn/alpha-code#186 / #187 / #188。
+> 真机 dev 实例(CDP 9222)取证,对应 impharaon/alpha-code#186 / #187 / #188。
 > 演示 run 经真实 ArtifactService.registerDownloadedArtifact API 种入
 > (job_visualdemo1:report.md + page.html,已验证态),取证后已清理。
 

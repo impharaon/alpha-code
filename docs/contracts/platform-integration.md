@@ -28,9 +28,9 @@ integration. Service wire formats remain owned by their producer repositories.
 | Account summary and billing transactions                         | `alpha-platform` account service | main-process account client                  |
 
 Current Code Puppy platform contracts are
-[`cloud-jobs-v1.md`](https://github.com/jinjunnn/alpha-platform/blob/main/docs/contracts/cloud-jobs-v1.md)
+[`cloud-jobs-v1.md`](https://github.com/impharaon/alpha-platform/blob/main/docs/contracts/cloud-jobs-v1.md)
 and
-[`account-billing.md`](https://github.com/jinjunnn/alpha-platform/blob/main/docs/contracts/account-billing.md).
+[`account-billing.md`](https://github.com/impharaon/alpha-platform/blob/main/docs/contracts/account-billing.md).
 Endpoint precedence is defined in
 [`platform-endpoint-discovery.md`](platform-endpoint-discovery.md).
 
@@ -308,7 +308,7 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
   request (a `turn` JSON **string** field plus one `attachment_<i>` bytes part
   per attachment). The wire, its sixteen one-cause error codes and the client
   retry policy are owned by alpha-web's
-  [chat archive upload contract](https://github.com/jinjunnn/alpha-web/blob/main/docs/contracts/chat-archive-upload.md);
+  [chat archive upload contract](https://github.com/impharaon/alpha-web/blob/main/docs/contracts/chat-archive-upload.md);
   the properties this repository must not drift on are that **429 and 401 are
   both retryable and neither advances the cursor** (every other 4xx is terminal
   and does) and that an assistant message with no user predecessor is skipped

@@ -4,7 +4,7 @@ slug: req159-sandbox-disclosure
 date: 2026-09-10
 status: accepted
 relates:
-  - jinjunnn/alpha-code#1322(REQ-159 子票 4,本增量是其 Ready 门)
+  - impharaon/alpha-code#1322(REQ-159 子票 4,本增量是其 Ready 门)
   - docs/design/2026-09-09-req159-process-fence-baseline.md §三 I3 / I4
 ---
 

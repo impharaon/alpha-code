@@ -12,7 +12,7 @@ review_after: 2027-03-09
 
 # 授权提示的风险分类
 
-*REQ-158 · [`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285) · 接缝勘破见
+*REQ-158 · [`#1285`](https://github.com/impharaon/alpha-code/issues/1285) · 接缝勘破见
 [`architecture/2026-09-08-permission-prompt-classification-seam.md`](../architecture/2026-09-08-permission-prompt-classification-seam.md)*
 
 每一条弹到用户面前的 v1 授权请求(`PermissionV1.Request`,`permission.asked` 事件与 `GET /permission`

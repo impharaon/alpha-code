@@ -1,7 +1,7 @@
 # 2026-07-12 REQ-084/085/086 视觉验收(S40)
 
 > Append-only 点时证据。真机 dev 实例(CDP 9222)截屏 + DOM 探针,对应
-> jinjunnn/alpha-code#177 / #178 / #179 的收尾视觉验收。按用户指令本轮**不做冒烟测试**,
+> impharaon/alpha-code#177 / #178 / #179 的收尾视觉验收。按用户指令本轮**不做冒烟测试**,
 > 以视觉验收 + DOM 探针代替。
 
 | 截图 | 场景 | DOM 探针(Runtime.evaluate) |

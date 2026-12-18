@@ -31,7 +31,7 @@ review_after: 2027-01-16
 > 以下正文原样保留为历史记录,其 live-path 判定(§1 pin 849c2598、§2 触发步骤)
 > **不得**再作为今日取证口径。
 
-> 本档是 [alpha-code#214](https://github.com/jinjunnn/alpha-code/issues/214) 残项
+> 本档是 [alpha-code#214](https://github.com/impharaon/alpha-code/issues/214) 残项
 > 取证的**执行索引 + 采集 harness**。上游一次性静态基线是
 > [`docs/audits/2026-07-12-req005-legacy-baseline.md`](../audits/2026-07-12-req005-legacy-baseline.md)
 > (下称「基线」),其 §1 矩阵 / §3 依赖清单 / §3.5 接缝结论是本次取证的判定口径来源。

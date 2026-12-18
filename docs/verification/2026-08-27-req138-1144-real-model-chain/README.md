@@ -10,7 +10,7 @@ review_after: 2026-11-27
 
 # alpha-code#1144 · 真模型驱动的 shell 工具整链
 
-票:[alpha-code#1144](https://github.com/jinjunnn/alpha-code/issues/1144) ·
+票:[alpha-code#1144](https://github.com/impharaon/alpha-code/issues/1144) ·
 上一轮:[`2026-08-26-req138-1144-postmerge-chain`](../2026-08-26-req138-1144-postmerge-chain/README.md) ·
 更早:[`2026-08-26-req138-1144-packaged-shell-tool-chain`](../2026-08-26-req138-1144-packaged-shell-tool-chain/README.md) ·
 [`2026-08-26-req138-1076-packaged-sandbox`](../2026-08-26-req138-1076-packaged-sandbox/README.md) ·

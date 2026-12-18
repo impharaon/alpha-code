@@ -4,8 +4,8 @@ slug: req160-send-blocked-notice
 date: 2026-09-19
 status: accepted  # owner 2026-09-19 批准;2026-09-20 随 ac#1353 并入 current/composer 活稿,本目录冻结
 relates:
-  - jinjunnn/alpha-code#1353(本增量是其 Ready 门)
-  - jinjunnn/alpha-work#101 AC2
+  - impharaon/alpha-code#1353(本增量是其 Ready 门)
+  - impharaon/alpha-work#101 AC2
   - alpha-web `docs/design/chat-retention-moderation.md` §2.8(AC2)、§③「客户端被篡改绕过拦截」
 ---
 

@@ -18,8 +18,8 @@ review_after: 2027-01-30
 方案让一个后台刷新器负责两份清单的拉取和缓存,选择器与引擎读同一份「已应用」的清单,
 等待时说清卡在哪并给出出口。不做的话,这些问题每 10 分钟随令牌续期重来一次,且新模型永远要等发版。
 
-服务 [REQ-236 / alpha-work#118](https://github.com/jinjunnn/alpha-work/issues/118) 的 T07、T08、T09、T10
-与 T24 §2.4「模型」,以及 [REQ-237 / alpha-work#119](https://github.com/jinjunnn/alpha-work/issues/119) 的 AC1–AC3。
+服务 [REQ-236 / alpha-work#118](https://github.com/impharaon/alpha-work/issues/118) 的 T07、T08、T09、T10
+与 T24 §2.4「模型」,以及 [REQ-237 / alpha-work#119](https://github.com/impharaon/alpha-work/issues/119) 的 AC1–AC3。
 不覆盖:是否为普通续期重启引擎、令牌热应用、MCP 逐服务启动、Office 运行依赖、上游同步隔离
 (引擎生命周期 lane `req236-lifecycle`);权限三档与来源分类(权限与来源 lane);品牌改名(命名迁移 lane,
 本文按现名书写)。与这些 lane 的接缝见 §2.10。

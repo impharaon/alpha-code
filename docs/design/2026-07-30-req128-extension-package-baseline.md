@@ -13,8 +13,8 @@ review_after: 2026-10-30
 
 > **⚠️ 2026-07-30 owner 分期裁决：本基线的交付相位已被推翻，两处技术内容已过期。**
 >
-> 裁决记录：[`alpha-work#49`](https://github.com/jinjunnn/alpha-work/issues/49#issuecomment-5129919188)
-> 与[勘误](https://github.com/jinjunnn/alpha-work/issues/49#issuecomment-5129969450)。
+> 裁决记录：[`alpha-work#49`](https://github.com/impharaon/alpha-work/issues/49#issuecomment-5129919188)
+> 与[勘误](https://github.com/impharaon/alpha-work/issues/49#issuecomment-5129969450)。
 > 本基线的其余部分仍然有效，仍是各实现票的方案权威；把它当下一轮 review 的对照物时，
 > 请连同本框一起读。
 >
@@ -74,7 +74,7 @@ Plugin 或它们的 Bundle 时，怎样在不发布新版 Alpha App 的前提下
    不会静默忽略后半段然后半安装。
 
 协调需求是
-[`alpha-work#49`](https://github.com/jinjunnn/alpha-work/issues/49)。本文固定
+[`alpha-work#49`](https://github.com/impharaon/alpha-work/issues/49)。本文固定
 勘破事实、方案、被否决替代、安全不变量、开发切片和验证边界；GitHub Issues 与
 Alpha Delivery 继续持有当前状态、Iteration 与交付证据。
 

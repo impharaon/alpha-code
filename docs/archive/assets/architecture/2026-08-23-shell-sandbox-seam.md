@@ -13,7 +13,7 @@ review_after: 2026-11-26
 > 只罩住 shell 工具一类;整进程围栏(引擎 sidecar 在 import 引擎前自打 seatbelt)一次罩住全部派生原语,
 > 且与 C1 **互斥**(嵌套异策略 ⇒ `sandbox_apply: Operation not permitted`、零执行),所以 C1 已连同
 > `packages/ext/src/shell-sandbox.ts` 一起拆掉。落地形状见
-> [`2026-09-09-req159-process-fence.md`](2026-09-09-req159-process-fence.md);本文保留作勘破证据
+> [`2026-09-09-req159-process-fence.md`](../../../architecture/2026-09-09-req159-process-fence.md);本文保留作勘破证据
 > (§2 的实测仍然成立,只是接缝换了一层)。
 
 # 三个候选接缝，只有一个不用收编上游
@@ -197,21 +197,21 @@ Code Puppy 无处注入 ⇒ **C3 必须收编其中一个热文件**（`north-st
 | `write`/`edit`/`read` | **不覆盖** | 进程内 FS（`packages/opencode/src/tool/write.ts:64`），子进程围栏管不到 |
 | MCP stdio | 不覆盖 | `packages/opencode/src/mcp/index.ts:229` 独立 spawn；该文件已在收编白名单内（ADR-041）⇒ 在那里加围栏新增收编为 0 |
 | LSP | 不覆盖 | `packages/opencode/src/lsp/launch.ts:11` 独立 spawn；**未收编** ⇒ +1 |
-| 网络 | 不覆盖 | 本 profile `allow default`，§2.8 的 curl 通。网络轴勘破见 [`2026-08-25-network-egress-seam.md`](2026-08-25-network-egress-seam.md) |
+| 网络 | 不覆盖 | 本 profile `allow default`，§2.8 的 curl 通。网络轴勘破见 [`2026-08-25-network-egress-seam.md`](../../../architecture/2026-08-25-network-egress-seam.md) |
 | Windows | 不覆盖 | 无对应实现 |
 
 ## 5. 未验证 / 残余风险
 
 - ~~未验证：Electron utilityProcess 内的行为。~~ **2026-08-26 在打包产物上实跑，结论一致**
-  （[`#1076`](https://github.com/jinjunnn/alpha-code/issues/1076)，取证见
-  [`docs/verification/2026-08-26-req138-1076-packaged-sandbox/`](../verification/2026-08-26-req138-1076-packaged-sandbox/README.md)）。
+  （[`#1076`](https://github.com/impharaon/alpha-code/issues/1076)，取证见
+  [`docs/verification/2026-08-26-req138-1076-packaged-sandbox/`](../../../verification/2026-08-26-req138-1076-packaged-sandbox/README.md)）。
   prod 频道打包、`app.isPackaged=true` 的 sidecar 里：`cfg.shell` 指向 `CODEPUPPY_GLOBAL_DIR/bin/zsh`，
   该文件内容与 `WRAPPER_SCRIPT` 逐字相同；§2.5 的 7 条语料**全部落不了盘**，同一套语料在
   **只把 wrapper 那一行换成 `exec "$CODEPUPPY_REAL_SHELL" "$@"`** 的打包副本上**全部落盘**；
   §2.8 误伤集 9/9 通过，两臂逐格相同。两种 argv 形状各跑，各 2 轮，每轮 29 pass / 0 fail。
-  该轮留下的两小块，**2026-08-26 由 [`#1144`](https://github.com/jinjunnn/alpha-code/issues/1144)
+  该轮留下的两小块，**2026-08-26 由 [`#1144`](https://github.com/impharaon/alpha-code/issues/1144)
   各推进一步**（取证见
-  [`docs/verification/2026-08-26-req138-1144-packaged-shell-tool-chain/`](../verification/2026-08-26-req138-1144-packaged-shell-tool-chain/README.md)）：
+  [`docs/verification/2026-08-26-req138-1144-packaged-shell-tool-chain/`](../../../verification/2026-08-26-req138-1144-packaged-shell-tool-chain/README.md)）：
 
   1. **shell 工具的执行链在打包 sidecar 里跑通了。** 由一次 agent 回合触发
      （消息 → tool_call → 工具注册表 → `tool/shell.ts` → `ask()` → `cfg.shell` → wrapper →
@@ -239,7 +239,7 @@ Code Puppy 无处注入 ⇒ **C3 必须收编其中一个热文件**（`north-st
   `Operation not permitted`，`/bin/ls`、`/usr/bin/wc`、`/usr/bin/git` 正常
   （无围栏对照全部通过，见该目录 `results/setuid-exec-observation.json`）。
   **用户可观察的后果**：agent 在 shell 工具里跑 `ps` / `top` 会拿到 `Operation not permitted`。
-  §2.8 的误伤集没有覆盖这一类。**2026-08-26 裁定（[`#1149`](https://github.com/jinjunnn/alpha-code/issues/1149)）：
+  §2.8 的误伤集没有覆盖这一类。**2026-08-26 裁定（[`#1149`](https://github.com/impharaon/alpha-code/issues/1149)）：
   登记为已知代价，不改用户可见行为**。单一权威 = `packages/ext/src/alpha-sandbox-setid-exec.test.ts`：
   它经生产的 `wrapEngineShell` 起**真** `sandbox-exec` 跑真二进制，每个成员“该被拒还是该通过”
   由盘上的**真实 mode** 派生（不写死清单 ⇒ 换台机器不会假绿/假红），并且**双向**：
@@ -296,11 +296,11 @@ C1 选定后，文件轴按下述落地。此节校正 §2.4 里那处 spike 用
 - **§5 未验证项的状态**：§2.5/§2.6 的正反语料已实现为 darwin-only 单测
   （`alpha-sandbox-escape.test.ts`，真 `sandbox-exec`，CI/ubuntu 上 skip、本机 macOS 真跑），
   外加类边界探针（重定向 `>`/`>>`、`sh`/`python3`/`node` 解释器、`nohup` 脱离、
-  指向工作区外的 symlink）。**§5 前两条已由 [`#1076`](https://github.com/jinjunnn/alpha-code/issues/1076)
+  指向工作区外的 symlink）。**§5 前两条已由 [`#1076`](https://github.com/impharaon/alpha-code/issues/1076)
   在打包产物上实跑闭合**（取证见
-  [`docs/verification/2026-08-26-req138-1076-packaged-sandbox/`](../verification/2026-08-26-req138-1076-packaged-sandbox/README.md)）；
-  它留下的两小块由 [`#1144`](https://github.com/jinjunnn/alpha-code/issues/1144) 接着跑
-  （[取证目录](../verification/2026-08-26-req138-1144-packaged-shell-tool-chain/README.md)）——
+  [`docs/verification/2026-08-26-req138-1076-packaged-sandbox/`](../../../verification/2026-08-26-req138-1076-packaged-sandbox/README.md)）；
+  它留下的两小块由 [`#1144`](https://github.com/impharaon/alpha-code/issues/1144) 接着跑
+  （[取证目录](../../../verification/2026-08-26-req138-1144-packaged-shell-tool-chain/README.md)）——
   shell **工具**的执行链在打包 sidecar 里由 agent 回合驱动跑通、hardened runtime 下结论一致，
   仍未闭合的只剩「触发工具调用的是真模型」这一步与出厂签名形态的三处差异，均记在 §5。
 - **本接缝结构上管不到的面**不变（§4）：进程内 FS 工具、MCP stdio、LSP、网络（#1077）、

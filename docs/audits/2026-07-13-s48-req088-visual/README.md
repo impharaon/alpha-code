@@ -1,6 +1,6 @@
 # S48 REQ-088 收官取证:Electron 真机视觉验收 + T6 探针矩阵 P1–P8(2026-07-13)
 
-- Issue:jinjunnn/alpha-code#181(REQ-088);任务 = T6 审计 §5 探针清单(P1–P6)+ T2 §4 视觉验收
+- Issue:impharaon/alpha-code#181(REQ-088);任务 = T6 审计 §5 探针清单(P1–P6)+ T2 §4 视觉验收
   + 主会话中途增补 P7(审查面板空 body 复现)与 P8(整页布局同构对照,最高优先)。
 - 环境:ui-mac Electron dev 真机(CDP 9222,裸 WebSocket);双闸 = `ALPHA_SURFACE_SESSION=alpha`
   (env-override,`01-gates.json`)+ localStorage `ALPHA_SESSION_SPIKE=1`;`ALPHA_GLOBAL_DIR` 重定向到

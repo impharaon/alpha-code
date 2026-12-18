@@ -1,6 +1,6 @@
 # S48 REQ-088 T2:AlphaSessionWorkspace 外框正式化(2026-07-13)
 
-- Issue:jinjunnn/alpha-code#181(REQ-088);spike 任务分解 T2
+- Issue:impharaon/alpha-code#181(REQ-088);spike 任务分解 T2
   (docs/audits/2026-07-12-req087-legacy-session-adapter.md §9)
 - 交付:REQ-087 spike 的 surface 侧原型转正为
   `packages/ui-mac/src/renderer/alpha-ui/session-workspace/alpha-session-workspace.tsx`

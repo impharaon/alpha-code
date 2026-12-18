@@ -12,7 +12,7 @@ review_after: 2026-12-08
 
 # 三个候选接缝,只有一个是「每一次授权提示都必经」
 
-[`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285)(REQ-158)动笔前要回答三问:
+[`#1285`](https://github.com/impharaon/alpha-code/issues/1285)(REQ-158)动笔前要回答三问:
 候选接缝真的会被触发吗、它拿不拿得到分类需要的信息、它与
 [`#1291` 决定书](2026-09-08-managed-policy-and-hook-abort-decision.md)那两层是什么关系。
 本文档是那三问的**实跑**答案。
@@ -327,7 +327,7 @@ $ # 再往 11 个候选文件各加一行之后
 
 ## 6. 推荐(接缝选型)
 
-> **已落地(2026-09-09,[`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285) 实现票)。**
+> **已落地(2026-09-09,[`#1285`](https://github.com/impharaon/alpha-code/issues/1285) 实现票)。**
 > 按本节推荐实现:分类在 `Permission.ask` 产生并写进 `metadata.codepuppyRisk`;`gateToolExecution` 的
 > `GateInput` 新增 `args`,主体带 `transport`(远端 MCP 的目的地),两者随身份轴那一问一起进 `metadata`;
 > 分类模块落 `packages/opencode/src/permission/codepuppy-risk-classification.ts`。契约(形状、规则表、

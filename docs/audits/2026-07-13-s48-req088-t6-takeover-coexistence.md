@@ -1,6 +1,6 @@
 # S48 REQ-088 T6:takeover × adapter 共存审计(2026-07-13)
 
-- Issue:jinjunnn/alpha-code#181(REQ-088);spike 任务分解 T6
+- Issue:impharaon/alpha-code#181(REQ-088);spike 任务分解 T6
   (docs/audits/2026-07-12-req087-legacy-session-adapter.md §9)
 - 审计对象:`ComposerTakeover` / `ModelPickerInject` / `TimelineInject`
   (packages/ui-mac/src/renderer/alpha-ui/{composer-takeover,model-picker-inject,timeline-inject}.tsx)

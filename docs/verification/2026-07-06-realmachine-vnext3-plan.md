@@ -7,12 +7,12 @@
 > 中排期。既有执行证据见
 > [`2026-07-06-realmachine-vnext3/verify.md`](../audits/2026-07-06-realmachine-vnext3/verify.md)；
 > 当前残项分别由 alpha-code
-> [#175](https://github.com/jinjunnn/alpha-code/issues/175)、
-> [#214](https://github.com/jinjunnn/alpha-code/issues/214) 与
-> [#216](https://github.com/jinjunnn/alpha-code/issues/216)、
-> [#217](https://github.com/jinjunnn/alpha-code/issues/217)、
-> [#218](https://github.com/jinjunnn/alpha-code/issues/218)、
-> [#219](https://github.com/jinjunnn/alpha-code/issues/219) 承载。下方 checkbox
+> [#175](https://github.com/impharaon/alpha-code/issues/175)、
+> [#214](https://github.com/impharaon/alpha-code/issues/214) 与
+> [#216](https://github.com/impharaon/alpha-code/issues/216)、
+> [#217](https://github.com/impharaon/alpha-code/issues/217)、
+> [#218](https://github.com/impharaon/alpha-code/issues/218)、
+> [#219](https://github.com/impharaon/alpha-code/issues/219) 承载。下方 checkbox
 > 仅保留为 2026-07-06 的点时证据。
 
 > 2026-07-06 S26 收尾时汇编(用户指令「先 REQ-045,再攒真机批一次清单」)。

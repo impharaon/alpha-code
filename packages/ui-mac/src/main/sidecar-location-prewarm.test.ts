@@ -79,6 +79,51 @@ describe("sidecar initial location prewarm", () => {
       expect(result).toEqual({ outcome: "unavailable", status: 503, durationMs: expect.any(Number) })
       expect(answered).toEqual(["/api/plugin 503"])
     })
+
+    // Codex review of 86e9357844 (Minor): the poll waited a fixed interval whatever was left of the budget, so with a 20 ms
+    // budget its second request went out at about 50 ms and was answered.
+    test("no request is sent once the budget is spent", async () => {
+      const sentAt: number[] = []
+      const startedAt = Date.now()
+      const result = await prewarmInitialLocation(
+        {
+          request() {
+            sentAt.push(Date.now() - startedAt)
+            return Response.json({ data: [] })
+          },
+        },
+        "/Users/example/Alpha",
+        { password: "synthetic-password", timeoutMs: 20 },
+      )
+      expect(result).toEqual({ outcome: "timed-out", durationMs: expect.any(Number) })
+      expect(sentAt.filter((at) => at > 20 + 3)).toEqual([])
+    })
+
+    // Codex review of 86e9357844 (Minor): the engine's HTTP handler answers a request whose signal was aborted with 499 rather
+    // than throwing. When that abort is the prewarm's own budget, the outcome is the budget's (timed-out), whichever request
+    // was in flight — not "unavailable 499".
+    test("its own cancellation answered as 499 is the budget's outcome, whichever request was in flight", async () => {
+      const cancelledAs499 = (input: string | URL | Request) =>
+        new Promise<Response>((resolve) => {
+          const signal = (input as Request).signal
+          signal.addEventListener("abort", () => resolve(new Response(null, { status: 499 })), { once: true })
+        })
+      const inFlight = (hanging: string) => ({
+        request(input: string | URL | Request) {
+          const path = pathOf(input)
+          if (path === hanging) return cancelledAs499(input)
+          return path === "/api/plugin" ? activated() : Response.json({ data: [] })
+        },
+      })
+      const outcomes = []
+      for (const hanging of ["/api/plugin", "/api/provider/codepuppy-internal-catalog-ready", "/api/model"])
+        outcomes.push([hanging, (await prewarmInitialLocation(inFlight(hanging), "/Users/example/Alpha", { password: "synthetic-password", timeoutMs: 50 })).outcome])
+      expect(outcomes).toEqual([
+        ["/api/plugin", "timed-out"],
+        ["/api/provider/codepuppy-internal-catalog-ready", "timed-out"],
+        ["/api/model", "timed-out"],
+      ])
+    })
   })
 
   test("rejects a relative directory before the server app is called", async () => {

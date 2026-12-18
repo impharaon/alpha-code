@@ -3,12 +3,15 @@
 import { expect, test } from "bun:test"
 import { memorySample, startMemorySampler } from "./memory-sampler"
 
+// Utility rows as Electron 42.3.3's app.getAppMetrics() reports them (captured 2026-12-18 from a utilityProcess.fork with
+// serviceName "opencode server"): the fork's serviceName comes back as `name`; `serviceName` is the mojo service. Red on
+// 6f7df44e8b, which matched `serviceName` — every one of 6,971 recorded samples had engineMb 0 and engineChildren 0.
 const metrics = [
   { pid: 100, type: "Browser", memory: { workingSetSize: 204_800 } },
   { pid: 101, type: "Tab", memory: { workingSetSize: 409_600 } },
   { pid: 102, type: "GPU", memory: { workingSetSize: 102_400 } },
-  { pid: 103, type: "Utility", serviceName: "network.mojom.NetworkService", memory: { workingSetSize: 20_480 } },
-  { pid: 200, type: "Utility", serviceName: "opencode server", memory: { workingSetSize: 512_000 } },
+  { pid: 103, type: "Utility", name: "Network Service", serviceName: "network.mojom.NetworkService", memory: { workingSetSize: 20_480 } },
+  { pid: 200, type: "Utility", name: "opencode server", serviceName: "node.mojom.NodeService", memory: { workingSetSize: 512_000 } },
 ]
 const table = [
   "    1     0  22672",

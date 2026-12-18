@@ -34,10 +34,37 @@ export const safe = (root: string, name: string) => {
   return file
 }
 
+const launcherDigests = new WeakMap<typeof createReadStream, Map<string, { version: string; digest: string }>>()
+
+async function launcherFileVersion(file: string) {
+  try {
+    const info = await stat(file, { bigint: true })
+    return `${info.dev}\0${info.ino}\0${info.size}\0${info.mtimeNs}\0${info.ctimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * #233: hashed once per file version, the #2000 F7 rule of util codepuppy-file-digest (not imported: this module
+ * stays in the bundled-runtime manifest's plain-Node closure). Main verifies the bundle at each engine fork and again when a
+ * bundled Node connector first starts; a later check of an unchanged file only stats it, an edited file, even of the same
+ * size, is read again. A digest is kept only if the version was the same before and after the read; kept per reader, as
+ * there, so a test's reader never shares the process cache.
+ */
 export async function launcherFileDigest(file: string) {
+  const read = createReadStream
+  const digests = launcherDigests.get(read) ?? new Map<string, { version: string; digest: string }>()
+  launcherDigests.set(read, digests)
+  const version = await launcherFileVersion(file)
+  const known = digests.get(file)
+  if (version !== undefined && known?.version === version) return known.digest
   const hash = createHash("sha256")
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return hash.digest("hex")
+  for await (const chunk of read(file)) hash.update(chunk)
+  const digest = hash.digest("hex")
+  if (version !== undefined && (await launcherFileVersion(file)) === version) digests.set(file, { version, digest })
+  else digests.delete(file)
+  return digest
 }
 
 

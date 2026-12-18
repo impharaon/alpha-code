@@ -6,7 +6,7 @@
  */
 import { execFile } from "node:child_process"
 
-export type MemoryMetric = { pid: number; type: string; serviceName?: string; memory: { workingSetSize: number } }
+export type MemoryMetric = { pid: number; type: string; name?: string; memory: { workingSetSize: number } } // name: the fork's serviceName
 
 const MB = 1024 // workingSetSize and ps rss are KiB
 
@@ -21,7 +21,7 @@ function parseProcessTable(table: string) {
 export function memorySample(metrics: ReadonlyArray<MemoryMetric>, engineServiceName: string, table: string | undefined) {
   const byKind = (match: (metric: MemoryMetric) => boolean) =>
     Math.round(metrics.filter(match).reduce((sum, metric) => sum + metric.memory.workingSetSize, 0) / MB)
-  const engines = metrics.filter((metric) => metric.type === "Utility" && metric.serviceName?.startsWith(engineServiceName))
+  const engines = metrics.filter((metric) => metric.type === "Utility" && metric.name?.startsWith(engineServiceName))
   const sample: Record<string, number> = {
     mainMb: byKind((metric) => metric.type === "Browser"),
     rendererMb: byKind((metric) => metric.type === "Tab"),

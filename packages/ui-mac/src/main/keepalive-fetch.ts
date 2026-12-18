@@ -93,14 +93,12 @@ export function keepAliveFetch(options: { fetch?: OutboundFetch; drainBoundMs?: 
     const body = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
-          let chunk: ReadableStreamReadResult<Uint8Array>
-          try {
-            chunk = await source.read()
-          } catch (error) {
+          const chunk = await source.read().catch((error: unknown) => {
             release()
             controller.error(error)
-            return
-          }
+            return undefined
+          })
+          if (chunk === undefined) return
           if (chunk.done) {
             release()
             controller.close()

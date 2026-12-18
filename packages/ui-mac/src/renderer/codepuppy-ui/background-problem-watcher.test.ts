@@ -115,8 +115,8 @@ async function openList() {
   await settle()
 }
 
-/** `directory`:窗口正在看的那个目录(#2000 K2:窗口给出唯一的一个,观察件只读它)。 */
-function mount(source: ReturnType<typeof engine>, directory?: () => string | undefined) {
+/** `directory`:窗口正在看的那个目录(#2000 K2:窗口给出唯一的一个,观察件只读它);用例没给就是 /w。 */
+function mount(source: ReturnType<typeof engine>, directory: () => string | undefined = () => "/w") {
   // 生产里总有一个用户在看的目录(当前会话的,或默认对话目录);用例没给就是默认对话目录 /w。
   ;(window as unknown as { api?: unknown }).api ??= { workspaceDefaultDir: async () => "/w" }
   const host = document.createElement("div")
@@ -124,7 +124,7 @@ function mount(source: ReturnType<typeof engine>, directory?: () => string | und
   disposers.push(runtime.render(() => runtime.RoutedToastHarness(), host))
   const watcher = document.createElement("div")
   document.body.append(watcher)
-  const props = { server: source.server, ...(directory ? { directory } : {}) } as Parameters<typeof runtime.BackgroundProblemWatcher>[0]
+  const props = { server: source.server, directory }
   disposers.push(runtime.render(() => runtime.BackgroundProblemWatcher(props), watcher))
 }
 
@@ -379,7 +379,7 @@ test("#2000 K2 production wiring: one folder the window shows feeds the view lea
 test("production wiring: the window mounts the connector watcher on the active engine connection", () => {
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
   const window = source.indexOf("function Window(")
-  const watcher = source.indexOf("<BackgroundProblemWatcher server={serverInfo} />")
+  const watcher = source.indexOf("<BackgroundProblemWatcher server={serverInfo} directory={viewedDirectory} />")
   expect(window).toBeGreaterThan(-1)
   expect(watcher).toBeGreaterThan(window)
 })
@@ -396,7 +396,7 @@ test("launcher snapshots suppress preparing problems and use the row projection 
     sidecarGeneration: { subscribe: () => () => {} },
     connectorLaunch: { list: async () => [snapshot], subscribe: (listener: typeof changed) => { changed = listener; return () => { changed = undefined } }, retry: async (identity: unknown) => { expect(identity).toEqual(snapshot.identity); retries++; return { ok: true } } },
   }
-  mount(source)
+  mount(source, () => "/project")
   await settle()
   expect(entry()).toBeNull()
   expect(toasts()).toHaveLength(0)
@@ -454,7 +454,7 @@ test("the document runtime's failed preparation row appears under its own label 
     sidecarGeneration: { subscribe: () => () => {} },
     connectorLaunch: { list: async () => [snapshot], subscribe: () => () => {}, retry: async () => ({ ok: true }) },
   }
-  mount(source)
+  mount(source, () => "/project")
   await settle()
   await openList()
   expect(items()[0]?.textContent).toContain("文档制作环境")

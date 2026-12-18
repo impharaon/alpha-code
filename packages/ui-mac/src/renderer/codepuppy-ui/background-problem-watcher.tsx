@@ -3,13 +3,13 @@ import { sameDirectory } from "../../../../util/src/path"
 import { useConnectorLaunchSnapshots } from "../extensions/connector-launch-client"
 import { connectorLaunchPresentation } from "../extensions/connector-launch-presentation"
 import { runConnectorLaunchAction } from "../extensions/connector-launch-actions"
-import { loadDefaultWorkspaceDir } from "./default-workspace"
-import { activeSessionIdentity } from "./active-session-directory"
 import { pushToast } from "./Toast"
 // 工具服务(连接器)连不上 → 「未恢复问题」入口(SPEC-error-message-lifetime v2 AC-01/05/06,`#1687`;
 // owner 2026-11-12 选 A:连不上的连接器**不弹提示**,只进入口,重连后自动移除)。
 //
-// 无界面子组件,挂在 index.tsx。时机:第一次读 `mcp.status` 放在启动静默窗口结束之后(`startupQuietEnded`),
+// 无界面子组件,挂在 index.tsx。读的目录只有一个:窗口正在看的目录(`directory`,#2000 K2 —— 会话 / 草稿的目录,
+// 首页是首页所在的目录;窗口还没定下来时什么都不读,已列的问题原样保留)。
+// 时机:第一次读 `mcp.status` 放在启动静默窗口结束之后(`startupQuietEnded`),
 // 启动期不多发任何请求,窗口内失败又自己连上的什么都不留;之后在所看目录的引擎事件 `mcp*`、换目录与运行时恢复
 // `ready` 时重读(实例释放不重读:读会把刚回收的目录重新起来,#2000 item 21)。事件走自己的一条全局订阅:定制中心那条订阅活在 `useExtensions` 里、直到定制中心第一次
 // 打开才建立(启动性能决定,`use-extensions.ts` 的 A2 lazy),没有可共享的应用级订阅。
@@ -17,7 +17,7 @@ import { pushToast } from "./Toast"
 // 只用入口那一半的公开入口:失败 = `putProblem({ attention: false })`,恢复 = `resolveProblem`。
 // 需要重新登录(`needs_auth`)是要用户动手的项:条目上的操作就是去授权,做了即离开入口(R2),
 // 授权后若仍要登录,下一次读状态会把它放回来。
-import { createEffect, createMemo, createResource, createSignal, on, onCleanup, type Accessor } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
 import { type EngineClient } from "../services/engine-client"
 import { authenticateMcp, createMcpControl } from "../services/engine-mcp-signin"
@@ -60,14 +60,14 @@ export function extensionProblemOf(item: ExtensionStatusProjectionV1): { title: 
 
 const packageKeyOf = (item: ExtensionStatusProjectionV1) => `package\0${item.packageId}\0${item.scopeKey}`
 
-export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | undefined> }) {
+export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | undefined>; directory: Accessor<string | undefined> }) {
   /** 连接器状态表与读出它的目录(登录要在同一个目录里做:只在项目里配置的连接器,别的目录没有它)。 */
   const [status, setStatus] = createSignal<{ data: Record<string, unknown>; directory?: string }>({ data: {} })
   /** 上一次「登录」没有完成的连接器:它的条目原地带上失败说明,直到下一次点登录。 */
   const [signInFailed, setSignInFailed] = createSignal<ReadonlySet<string>>(new Set())
   const [watching, setWatching] = createSignal(false)
-  const [defaultDirectory] = createResource(watching, loadDefaultWorkspaceDir)
-  const launch = useConnectorLaunchSnapshots(() => watching() ? activeSessionIdentity()?.directory ?? defaultDirectory() : undefined, props.server)
+  const watchedDirectory = () => props.directory()
+  const launch = useConnectorLaunchSnapshots(() => (watching() ? watchedDirectory() : undefined), props.server)
   let disposed = false
   let generation = 0
   let client: Client | undefined
@@ -79,15 +79,16 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   const managedNames = createMemo(
     () => new Set(projections().flatMap((item) => item.components.flatMap((component) => (component.kind === "mcp" && component.name ? [component.name] : [])))),
   )
-  const watchedDirectory = () => activeSessionIdentity()?.directory ?? defaultDirectory()
 
   async function readPackages() {
     const api = extensionsIpc()
     const gen = generation
     if (!api) return
     const directory = watchedDirectory()
+    // 窗口还没定下目录:不读(不带目录的读由 main 落到默认目录,会把它起来),保留上一次的投影。
+    if (!directory) return
     try {
-      const items = await api.status(directory ? { directory } : undefined)
+      const items = await api.status({ directory })
       if (disposed || gen !== generation || directory !== watchedDirectory()) return
       setProjections(Array.isArray(items) ? items : [])
     } catch {

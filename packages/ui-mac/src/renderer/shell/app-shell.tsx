@@ -65,6 +65,8 @@ export type AppShellProps = {
   server: Accessor<ServerInfo | undefined>
   /** 当前对话所在项目目录:工具权限、定制中心「本项目」、文件搜索都以它为准。 */
   directory: Accessor<string | undefined>
+  /** #2000 item 21 (K2):窗口正在看的目录(首页也有);定制中心的引擎读取只用它。 */
+  viewedDirectory?: Accessor<string | undefined>
   activeSessionId?: Accessor<string | undefined>
   /** 对话主区(时间线 + 输入框,3B/3D)。只挂一次,离开对话模式时隐藏而不卸载。 */
   chat: () => JSX.Element
@@ -325,7 +327,7 @@ export function AppShell(props: AppShellProps) {
         }
         pages={{
           chat: () => props.chat(),
-          extensions: () => <ExtensionsPage server={props.server} directories={() => directoriesOf(props.projects)} />,
+          extensions: () => <ExtensionsPage server={props.server} directory={props.viewedDirectory} directories={() => directoriesOf(props.projects)} />,
           automations: () => <AutomationsPage projectDir={props.directory()} />,
           settings: () => (
             <SettingsPage section={settingsSectionNow()} directory={props.directory()} theme={{ colorScheme: theme.colorScheme, setColorScheme: theme.setColorScheme }} />

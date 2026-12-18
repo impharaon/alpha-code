@@ -282,8 +282,12 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     })
   })
 
+  // #2000 item 21 (K2):窗口正在看的目录只在这里定一次 —— 会话页 / 草稿页是它的目录,首页是首页交来的目录(显式选的,
+  // 否则默认对话目录;默认目录还在解析时是 undefined)。看着的目录租约、后台问题观察与定制中心的引擎读取都用这一个值。
+  const [homeDirectory, setHomeDirectory] = createSignal<string | undefined>()
+  const viewedDirectory = createMemo(() => (props.route().kind === "home" ? homeDirectory() : workspaceDirectory()))
   // #2000 D2 / F5:窗口正在看的目录交给同步 store —— 看着的目录不被空闲回收,被回收过的目录再看到它时才重新引导。
-  createEffect(() => sync.view(workspaceDirectory()))
+  createEffect(() => sync.view(viewedDirectory()))
   onCleanup(() => sync.view(undefined))
 
   /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。草稿落在用户在浏览的服务器。 */
@@ -435,13 +439,14 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
           projects={projects}
           server={serverInfo}
           directory={workspaceDirectory}
+          viewedDirectory={viewedDirectory}
           wsl={hostPlatform.wslServers}
           activeSessionId={sessionId}
           chatTitle={chatTitle}
           sessionMenu={() => <Show when={sessionRef()} keyed>{(ref) => <SessionInfo session={ref} triggerLabel="会话统计与导出" />}</Show>}
           chat={() => (
             <WorkspaceTerminal workspace={workspaceDirectory}>
-              <ChatMain route={props.route} projects={projects} serverKey={serverKey} onNewChat={(directory) => void startChat(directory)} />
+              <ChatMain route={props.route} projects={projects} serverKey={serverKey} onNewChat={(directory) => void startChat(directory)} onHomeDirectory={setHomeDirectory} />
             </WorkspaceTerminal>
           )}
           onOpenSession={(session) => void openSession(session)}
@@ -484,7 +489,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
       </CodePuppyBoundary>
       <CodePuppyBoundary name="BackgroundProblemWatcher">
         <ConnectorAssistantHost projects={projects} serverKey={serverKey} />
-        <BackgroundProblemWatcher server={serverInfo} />
+        <BackgroundProblemWatcher server={serverInfo} directory={viewedDirectory} />
       </CodePuppyBoundary>
       <CodePuppyBoundary name="ContractFailureBanner">
         <ContractFailureBanner />
@@ -501,7 +506,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
 }
 
 /** 对话主区:按路由挂首页、新对话或会话工作区。致命渲染错误进 Code Puppy 恢复(SurfaceBoundary)。 */
-function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsApi; serverKey: () => string | undefined; onNewChat: (directory?: string) => void }) {
+function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsApi; serverKey: () => string | undefined; onNewChat: (directory?: string) => void; onHomeDirectory: (directory: string | undefined) => void }) {
   const navigate = useNavigate()
   const tabs = useTabs()
   const sync = useServerSync()
@@ -528,7 +533,7 @@ function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsAp
     >
       <Match when={route().kind === "home"}>
         <SurfaceBoundary surface="home">
-          <CodePuppyHome projects={props.projects} serverKey={props.serverKey} />
+          <CodePuppyHome projects={props.projects} serverKey={props.serverKey} onDirectory={(directory) => props.onHomeDirectory(directory)} />
         </SurfaceBoundary>
       </Match>
       <Match when={(() => { const r = route(); return r.kind === "newSession" ? r.draftId : undefined })()} keyed>

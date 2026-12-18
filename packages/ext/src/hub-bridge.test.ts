@@ -570,3 +570,39 @@ test("a runtime snapshot notice reaches this process's snapshot cache; malformed
     unpublishTestBootstrap()
   }
 })
+
+// alpha-work#233 (lifecycle audit 二.4): the hub shares the sidecar's parentPort with other lanes that number their own ids
+// from 1 — main's MCP-runtime requests (mcp-runtime-message.ts), skill-consent replies, and replies with no `codepuppy.` type
+// (credentials, package-manager environment). Red on 6f7df44e8b: whichever arrived first under the same id consumed the
+// hub's waiter and settled it as a malformed answer, so the real reply that followed found nothing.
+test("#233 another lane's message under the same id leaves the hub's waiter for its real reply", async () => {
+  const { createMcpRuntimeClient } = await import("../../ui-mac/src/main/mcp-runtime-message")
+  const wire = fakePort()
+  const lines: string[] = []
+  const bridge = createHubBridge(wire.port, { log: (line) => void lines.push(line) })
+  const pending = bridge.view({ directory: "/work/a" })
+  const id = (wire.sent[0] as { id: number }).id
+  // Main asks the engine's MCP runtime for a tool card's view through the same port, with its own first id.
+  const runtime = createMcpRuntimeClient((message) => wire.deliver(message), () => {})
+  void runtime.request({ op: "apps.toolView", directory: "/work/a", server: "codepuppy-video", tool: "transcript" }).catch(() => {})
+  // Shapes as main posts them: mcp-skill-consent-host.ts:264, server.ts:1413, sidecar-credentials.ts:138.
+  wire.deliver({ type: "codepuppy.skill-consent.reply", id, reply: { ok: false, reason: "store-unavailable" } })
+  wire.deliver({ type: "package-manager-environment.result", id, environment: {} })
+  wire.deliver({ type: "credentials", id, error: "credential table unavailable" })
+  wire.deliver(buildHubViewReply(id, { view }))
+  expect(await pending).toEqual({ ok: true, view })
+  expect(lines.some((line) => line.includes("malformed reply"))).toBe(false)
+})
+
+test("#233 an untyped reply still settles only the request that expects one", async () => {
+  const wire = fakePort()
+  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 1000 })
+  const source = { file: "/h/.claude/skills/a/SKILL.md", kind: "skill" as const, entry: "a", active: true }
+  const state = { file: source.file, kind: source.kind, entry: source.entry, desiredState: "disabled" as const, removed: false }
+  const pending = bridge.syncNativeSources({ directory: "/w", sources: [source] })
+  const id = (wire.sent.at(-1) as { id: number }).id
+  wire.deliver({ type: "package-manager-environment.result", id, environment: {} })
+  wire.deliver({ type: "credentials", id, error: "credential table unavailable" })
+  wire.deliver({ id, ok: true, states: [state] })
+  expect(await pending).toEqual([state])
+})

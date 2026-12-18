@@ -38,12 +38,13 @@ import {
   CODE_MODE_TOOL,
   extModulePath,
   loadBundledTools,
+  serverAuthorities,
   toolFacts,
   type RegisteredTool,
   type ToolFacts,
 } from "./identity"
 import type { PermissionRule } from "./managed"
-import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicyWriter } from "./resolver"
+import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicySnapshot, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
 import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
 import { recordInstallApproval } from "./install-approval"
@@ -172,9 +173,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     return first !== -1 && own !== -1 && first < own
   }
 
+  // #233: each MCP server's authority is derived once per distinct configuration (identity.ts `ServerAuthorities`); every
+  // derivation below reads the registry and the other inputs as they are now.
+  const authorities = serverAuthorities()
   const allFacts = async (): Promise<ToolFacts[]> => {
     const tools = (await context.tool.list()) as readonly RegisteredTool[]
-    const input = { documentPythonEnvironment: documentPythonEnvironmentFor(context.location), early, earlyAmbiguous: await earlyAmbiguous(), mcp, bundled, extOrigin, cloudMcp: bootstrap.cloudMcp, cloudHost, launchers: bootstrap.launchers, officeMcpManifest: bootstrap.paths.officeMcpManifest }
+    const input = { documentPythonEnvironment: documentPythonEnvironmentFor(context.location), early, earlyAmbiguous: await earlyAmbiguous(), mcp, bundled, extOrigin, cloudMcp: bootstrap.cloudMcp, cloudHost, launchers: bootstrap.launchers, officeMcpManifest: bootstrap.paths.officeMcpManifest, authorities }
     return tools.map((tool) => toolFacts(tool, input))
   }
 
@@ -238,7 +242,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   }
   const packageHookRules = (bound: NonNullable<ReturnType<typeof packageHook>>, facts: ToolFacts): PermissionRule[] => [{ action: PACKAGE_HOOK_DECISION, resource: canonicalToolIdentity(facts.identity), effect: bound.decision }]
 
-  const ruleset = async (sessionID: string, agent: string, selected?: UnattendedProfile, call?: Pick<GateCall, "tool" | "input"> & Partial<Pick<GateCall, "messageID" | "id">>): Promise<readonly PermissionRule[]> => {
+  /** The agent's configured rules and the session row's denies: the part of `ruleset` that does not depend on the call. */
+  const sessionRules = async (sessionID: string, agent: string, selected?: UnattendedProfile): Promise<readonly PermissionRule[]> => {
     const configured =
       catalog.configured(agent) ??
       (await context.agent.get({ agentID: agent } as never)).data.permissions ?? []
@@ -250,9 +255,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // I-13 L2 (SPEC-engine-config-fence BR-02; DESIGN-engine-config-fence §4.6, D16): only the session row's deny entries
     // take part, on both branches. The row lives in the engine database, which a fenced process can write, and an unattended
     // call the gate allows never reaches the engine's own decision. Code Puppy writes only deny there.
+    return [...configured, ...(permissions ?? []).filter((rule) => rule.effect === "deny")]
+  }
+  const ruleset = async (sessionID: string, agent: string, selected?: UnattendedProfile, call?: Pick<GateCall, "tool" | "input"> & Partial<Pick<GateCall, "messageID" | "id">>): Promise<readonly PermissionRule[]> => {
+    const rules = await sessionRules(sessionID, agent, selected)
     const facts = call && await factsFor(call.tool)
     const hook = facts && call?.messageID && call.id ? packageHook({ ...call, sessionID, agent, messageID: call.messageID, id: call.id }, facts) : undefined
-    return [...configured, ...(permissions ?? []).filter((rule) => rule.effect === "deny"), ...(facts ? invocationRules(sessionID, facts, call?.input) : []), ...(hook && facts ? packageHookRules(hook, facts) : [])]
+    return [...rules, ...(facts ? invocationRules(sessionID, facts, call?.input) : []), ...(hook && facts ? packageHookRules(hook, facts) : [])]
   }
 
   // Every approval the extension asks goes to the engine here; a plain decline it raises is the one the error mask keeps.
@@ -448,13 +457,16 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   // Every model request that carries tools (agent loop, compaction, generation; core session/model-request.ts) drops the
   // denied ones: a builtin edit-family tool denied by identity is still in the snapshot (catalog.ts `EDIT_FAMILY`). The
   // rules are the ones `decide` judges this session's calls by (an unattended session reads its own row).
+  // #233: one request, one derivation — the facts the catalog derived for it (looked up as `factsFor` does), one policy snapshot
+  // and one read of the session's rules; per tool only the lookup and the rules `ruleset` adds for a call without input.
   const pruneDenied = async (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) => {
     const selected = await profile(event.sessionID, event.agent)
-    await catalog.prune(event, async (name) => {
-      const facts = await factsFor(name)
+    let shared: Promise<[ToolPolicySnapshot, readonly PermissionRule[]]> | undefined
+    await catalog.prune(event, async (name, derived) => {
+      const facts = name === CODE_MODE_TOOL ? codeModeFacts() : derived.get(modelToolAliases.get(name) ?? name)
       if (!facts) return true
-      const [snapshot, rules] = await Promise.all([store.snapshot(), ruleset(event.sessionID, event.agent, selected, { tool: name, input: undefined })])
-      return effectiveFor(facts, snapshot, rules).action === "deny"
+      const [snapshot, rules] = await (shared ??= Promise.all([store.snapshot(), sessionRules(event.sessionID, event.agent, selected)]))
+      return effectiveFor(facts, snapshot, [...rules, ...invocationRules(event.sessionID, facts, undefined)]).action === "deny"
     })
   }
   await context.session.hook("compaction", pruneDenied)

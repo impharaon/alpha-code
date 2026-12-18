@@ -22,6 +22,7 @@ import {
   APP_CLOUD_NATIVE_BINDING_DIGEST,
   CLOUD_NATIVE_BINDING_ID,
   secretRefreshClass,
+  serverAuthorities,
   type IdentityInput,
 } from "./identity"
 import { displaySnapshot } from "./display"
@@ -238,6 +239,32 @@ describe("authority minting (ADR-041 §5)", () => {
       template.map((token) => (token === "{workspace}" ? workspace : token.split("{codepuppyResources}").join(resources)))
     expect(authorityForMcp("codepuppy-word", { type: "local", command: command("/Users/someone/project") } as never, undefined, manifest)).toMatchObject({ kind: "codepuppy-bundled" })
     expect(authorityForMcp("codepuppy-word", { type: "local", command: command("relative/project") } as never, undefined, manifest)).toEqual({ kind: "not-asserted" })
+  })
+
+  // #233: a policy instance derives each server's authority once per configuration and reuses it for every tool of the
+  // server; a configuration it has not seen is derived afresh against the manifest as it is then.
+  test("one derivation per server configuration; a new configuration reads the manifest as it is now", () => {
+    const resources = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-office-memo-"))
+    fs.cpSync(path.dirname(office.dir), resources, { recursive: true })
+    const manifest = path.join(resources, "office-mcp", "tools.json")
+    const declared = JSON.parse(fs.readFileSync(manifest, "utf8"))
+    declared.formats.word.tools = [{ name: "read_docx" }, { name: "count_words" }]
+    fs.writeFileSync(manifest, JSON.stringify(declared))
+    const command = office.command.map((token) => token.replace(path.dirname(office.dir), resources))
+    const authorities = serverAuthorities()
+    const input = (server: string) => base({ mcp: new Map([[server, { type: "local", command } as never]]), officeMcpManifest: manifest, authorities })
+    const tool = (server: string, name: string) => toolFacts({ id: `${server}_${name}`, name, options: { namespace: server }, ...mcpToolMark(server, name) }, input(server))
+    const read = tool("codepuppy-word", "read_docx")
+    expect(read.authority).toMatchObject({ kind: "codepuppy-bundled", bindingId: "mcp:codepuppy-word" })
+    expect(tool("codepuppy-word", "count_words").authority).toEqual(read.authority)
+    expect(tool("codepuppy-word", "read_docx")).toEqual(read)
+    expect(authorities.size).toBe(1)
+    // The manifest now declares other code for the server: a configuration not derived before is not verified by it.
+    declared.formats.word.codeSha256 = { "office-mcp/server.py": "0".repeat(64) }
+    declared.formats.word.tools = [{ name: "read_docx" }]
+    fs.writeFileSync(manifest, JSON.stringify(declared))
+    expect(tool("renamed", "read_docx").authority).toEqual({ kind: "not-asserted" })
+    expect(authorities.size).toBe(2)
   })
 
   test("the display snapshot is the schema's ToolDisplaySnapshotV1: identity + technicalId + authority + location", () => {

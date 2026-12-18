@@ -6,7 +6,7 @@ import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-
 // what the model request is built from; the snapshot's `execute` is what the session runner calls), expected
 // identities are hand-written literals, and side effects are real counters inside the tools.
 import { publishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -48,6 +48,7 @@ import {
   WebFetchTool,
 } from "./policy-host.cases"
 import { policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
+import * as identity from "./identity"
 import { attachDirectoryDisplay } from "./display"
 import { projectPluginContext, trackMcpNamespaces } from "../plugin-fanout"
 import { registerUpstreamRehome } from "../upstream-rehome"
@@ -2120,6 +2121,181 @@ describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
         { server: "docs.svc", name: "fetch_a" },
         { server: "docs_svc", name: "fetch_b" },
       ].map((tool) => ({ ...tool, description: tool.name, inputSchema: { type: "object", properties: {} }, codemode: false })),
+    ),
+  )
+})
+
+// #233 (SPEC-video-understanding AC-09): before every model step the policy derived the facts of every registered tool once
+// per request tool, twice over (the prune judge and its ruleset), and each derivation read, parsed and digested the bundled
+// manifest again for every local MCP tool — about 14 s of blocked engine per step once the computer-use declaration shipped.
+// A request pass derives each registered tool's facts once and reads no manifest; what it prunes and decides is unchanged,
+// and the next pass sees the registry and the server configuration as they are then.
+describe("#233 a request pass derives each tool's facts once", () => {
+  const EDIT_FAMILY = [WriteTool.Plugin, EditTool.Plugin, PatchTool.Plugin]
+  const cloud = { type: "remote" as const, url: "https://cloud.codepuppy.test/mcp", headers: { Authorization: "Bearer {file:/tmp/token}" }, oauth: false as const, codemode: false as const }
+  const office = (() => {
+    const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
+    const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
+    fs.mkdirSync(path.join(resources, "office-mcp"))
+    fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
+    // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
+    const sample = fs.readFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), "utf8")
+    const manifest = path.join(resources, "office-mcp", "tools.json")
+    fs.writeFileSync(manifest, sample)
+    const formats = JSON.parse(sample).formats as Record<string, { command: string[]; tools: { name: string }[] }>
+    const server = (format: string) => ({ type: "local", command: formats[format]!.command.map((token) => token.split("{codepuppyResources}").join(resources)) })
+    return { manifest, sample, names: (format: string) => formats[format]!.tools.map((tool) => tool.name), server }
+  })()
+  const listed = (server: string, names: readonly string[]) =>
+    names.map((name) => ({ server, name, description: name, inputSchema: { type: "object", properties: {} }, codemode: false }))
+  /** Two first-party Office servers bound to the manifest, the governed cloud server and a third-party local server. */
+  const servers = (): Record<string, unknown> => ({
+    "codepuppy-word": office.server("word"),
+    "codepuppy-excel": office.server("excel"),
+    "codepuppy-cloud": cloud,
+    files: { type: "local", command: ["npx", "files-server"] },
+  })
+  const LISTED = [
+    ...listed("codepuppy-word", office.names("word")),
+    ...listed("codepuppy-excel", office.names("excel")),
+    ...listed("codepuppy-cloud", ["web_search"]),
+    ...listed("files", ["list", "fetch"]),
+  ]
+  const scoped = <A, E2, R>(effect: E.Effect.Effect<A, E2, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        publishTestBootstrap({ globalRoot: path.join(ROOT, "state"), officeMcpManifest: office.manifest, cloudMcp: { name: "codepuppy-cloud", definition: cloud } })
+        mcpListing.push(...LISTED)
+      }),
+      () => effect,
+      () =>
+        Effect.sync(() => {
+          publishTestBootstrap({ globalRoot: path.join(ROOT, "state") })
+          mcpListing.length = 0
+        }),
+    )
+  const flush = Effect.gen(function* () {
+    yield* (yield* McpTool.Service).flush
+  })
+  const classDisabled = (cls: string) => ({ selector: { level: "class", class: cls }, state: "disabled" })
+
+  it.live("one context pass derives each registered tool's facts at most once and reads no bundled manifest", () =>
+    scoped(
+      Effect.gen(function* () {
+        const { session, registration } = yield* setup({ mcp: servers(), records: NEUTRAL })
+        yield* flush
+        const registered = ((yield* (yield* Tool.Service).list()) as unknown[]).length
+        const derived = spyOn(identity, "toolFacts")
+        const parse = JSON.parse
+        let manifestReads = 0
+        JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+          if (text === office.sample) manifestReads += 1
+          return parse(text, reviver)
+        }) as typeof JSON.parse
+        try {
+          // Premise: both counters see the policy's own derivation, and the Office servers verify against the manifest.
+          const excel = yield* Effect.promise(() => registration!.factsFor("codepuppy-excel_read_xlsx"))
+          expect(excel?.authority.kind).toBe("codepuppy-bundled")
+          expect(derived.mock.calls.length).toBeGreaterThan(0)
+          derived.mockClear()
+          manifestReads = 0
+          const { direct } = yield* catalog(session.id)
+          expect(direct).toContain("codepuppy-excel_read_xlsx")
+          const derivations = derived.mock.calls.length
+          expect({ derivations: derivations <= registered ? "at most one per registered tool" : `${derivations} for ${registered} registered tools`, manifestReads }).toEqual({ derivations: "at most one per registered tool", manifestReads: 0 })
+        } finally {
+          JSON.parse = parse
+          derived.mockRestore()
+        }
+      }),
+    ),
+  )
+
+  it.live("what a pass prunes and how calls are decided: an edit-family builtin, a first-party MCP tool and a cloud MCP tool denied; their siblings stay", () =>
+    scoped(
+      Effect.gen(function* () {
+        const location = yield* Location.Service
+        fs.writeFileSync(path.join(location.directory, "e-233.txt"), "alpha\n")
+        // No prompt: the first request is pruned by the judge alone (no tail rules yet), the later ones by both layers.
+        const { session } = yield* setup({
+          noPrompt: true,
+          internal: EDIT_FAMILY,
+          mcp: servers(),
+          records: [...NEUTRAL, disabled("builtin::write"), disabled("mcp:codepuppy-excel:excel_edit"), disabled("mcp:codepuppy-cloud:web_search"), disabled("mcp:files:fetch")],
+        })
+        yield* flush
+        const watched = ["write", "edit", "codepuppy-word_read_docx", ...office.names("excel").map((name) => `codepuppy-excel_${name}`), "codepuppy-cloud_web_search", "files_list", "files_fetch"]
+        const kept = ["codepuppy-excel_excel_inspect", "codepuppy-excel_excel_objects", "codepuppy-excel_excel_recalculate", "codepuppy-excel_read_xlsx", "codepuppy-word_read_docx", "edit", "files_list"]
+        const first = (yield* catalog(session.id, { model: "claude-sonnet-4" })).direct
+        expect(first.filter((name) => watched.includes(name)).sort()).toEqual(kept)
+        expect(first).not.toContain("execute")
+        for (const hook of ["context", "compaction", "generate"] as const)
+          expect({ hook, tools: (yield* catalog(session.id, { hook, model: "claude-sonnet-4" })).direct.filter((name) => watched.includes(name)).sort() }).toEqual({ hook, tools: kept })
+        const refusals: Record<string, string | undefined> = {}
+        for (const [name, input] of [
+          ["write", { path: "w-233.txt", content: "written\n" }],
+          ["codepuppy-excel_excel_edit", {}],
+          ["codepuppy-cloud_web_search", {}],
+          ["files_fetch", {}],
+        ] as const)
+          refusals[name] = failure(yield* callRaw(session.id, name, input))?.message?.match(/Code Puppy tool policy denied \S+/)?.[0]
+        expect(refusals).toEqual({
+          write: "Code Puppy tool policy denied builtin::write",
+          "codepuppy-excel_excel_edit": "Code Puppy tool policy denied mcp:codepuppy-excel:excel_edit",
+          "codepuppy-cloud_web_search": "Code Puppy tool policy denied mcp:codepuppy-cloud:web_search",
+          files_fetch: "Code Puppy tool policy denied mcp:files:fetch",
+        })
+        expect(Exit.isSuccess(yield* callRaw(session.id, "edit", { path: "e-233.txt", oldString: "alpha", newString: "beta" }))).toBe(true)
+        // An allowed MCP call passes the policy and reaches the MCP runtime (the host has none to call).
+        for (const name of ["codepuppy-excel_read_xlsx", "files_list"]) {
+          const reached = failure(yield* callRaw(session.id, name, {}))?.message ?? ""
+          expect({ name, refused: reached.includes("Code Puppy tool policy") }).toEqual({ name, refused: false })
+        }
+        expect(yield* (yield* Permission.Service).list()).toEqual([])
+        expect(fs.existsSync(path.join(location.directory, "w-233.txt"))).toBe(false)
+        expect(fs.readFileSync(path.join(location.directory, "e-233.txt"), "utf8")).toBe("beta\n")
+      }),
+    ),
+  )
+
+  it.live("the next pass sees the registry as it is then: a tool listed since is judged on its own facts, a withdrawn one is gone", () =>
+    scoped(
+      Effect.gen(function* () {
+        const { session } = yield* setup({ mcp: servers(), records: [...NEUTRAL, disabled("mcp:files:fetch"), disabled("mcp:files:drop")] })
+        yield* flush
+        const first = (yield* catalog(session.id)).direct
+        expect({ list: first.includes("files_list"), fetch: first.includes("files_fetch"), search: first.includes("files_search") }).toEqual({ list: true, fetch: false, search: false })
+        // A facts table kept from the last pass would not know `search` (unknown ⇒ held out) and would still list `list`.
+        mcpListing.push(...listed("files", ["search", "drop"]))
+        mcpListing.splice(mcpListing.findIndex((tool) => (tool as { server: string; name: string }).server === "files" && (tool as { name: string }).name === "list"), 1)
+        yield* flush
+        const ids = ((yield* (yield* Tool.Service).list()) as { id: string }[]).map((tool) => tool.id)
+        expect({ search: ids.includes("files_search"), drop: ids.includes("files_drop"), list: ids.includes("files_list") }).toEqual({ search: true, drop: true, list: false })
+        const next = (yield* catalog(session.id)).direct
+        expect({ list: next.includes("files_list"), fetch: next.includes("files_fetch"), search: next.includes("files_search"), drop: next.includes("files_drop") }).toEqual({ list: false, fetch: false, search: true, drop: false })
+      }),
+    ),
+  )
+
+  it.live("a server entry a configuration rebuild changed is verified again: an extra token loses the first-party class, the declared command regains it", () =>
+    scoped(
+      Effect.gen(function* () {
+        const configured = servers()
+        const { session } = yield* setup({ mcp: configured, records: [classDisabled("third-party-mcp")] })
+        yield* flush
+        const offered = (direct: readonly string[]) => ({ excel: direct.includes("codepuppy-excel_read_xlsx"), word: direct.includes("codepuppy-word_read_docx"), files: direct.includes("files_list") })
+        expect(offered((yield* catalog(session.id)).direct)).toEqual({ excel: true, word: true, files: false })
+        // The selection still offers the Excel tools (the tail rules were computed for the verified server); the pass judges
+        // them on the entry as it is now.
+        const declared = configured["codepuppy-excel"] as { command: string[] }
+        configured["codepuppy-excel"] = { ...declared, command: [...declared.command, "--debug"] }
+        yield* (yield* Mcp.Service).reload()
+        expect(offered((yield* catalog(session.id)).direct)).toEqual({ excel: false, word: true, files: false })
+        configured["codepuppy-excel"] = declared
+        yield* (yield* Mcp.Service).reload()
+        yield* catalog(session.id)
+        expect(offered((yield* catalog(session.id)).direct)).toEqual({ excel: true, word: true, files: false })
+      }),
     ),
   )
 })

@@ -1,4 +1,5 @@
 import { DOCUMENT_RUNTIME_LAUNCH_SERVER } from "../../../../util/src/codepuppy-document"
+import { sameDirectory } from "../../../../util/src/path"
 import { useConnectorLaunchSnapshots } from "../extensions/connector-launch-client"
 import { connectorLaunchPresentation } from "../extensions/connector-launch-presentation"
 import { runConnectorLaunchAction } from "../extensions/connector-launch-actions"
@@ -9,8 +10,8 @@ import { pushToast } from "./Toast"
 // owner 2026-11-12 选 A:连不上的连接器**不弹提示**,只进入口,重连后自动移除)。
 //
 // 无界面子组件,挂在 index.tsx。时机:第一次读 `mcp.status` 放在启动静默窗口结束之后(`startupQuietEnded`),
-// 启动期不多发任何请求,窗口内失败又自己连上的什么都不留;之后在引擎事件 `mcp*` / 实例释放与运行时恢复
-// `ready` 时重读。事件走自己的一条全局订阅:定制中心那条订阅活在 `useExtensions` 里、直到定制中心第一次
+// 启动期不多发任何请求,窗口内失败又自己连上的什么都不留;之后在所看目录的引擎事件 `mcp*`、换目录与运行时恢复
+// `ready` 时重读(实例释放不重读:读会把刚回收的目录重新起来,#2000 item 21)。事件走自己的一条全局订阅:定制中心那条订阅活在 `useExtensions` 里、直到定制中心第一次
 // 打开才建立(启动性能决定,`use-extensions.ts` 的 A2 lazy),没有可共享的应用级订阅。
 //
 // 只用入口那一半的公开入口:失败 = `putProblem({ attention: false })`,恢复 = `resolveProblem`。
@@ -201,13 +202,16 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
 
   /** 只经服务器的共享事件流订阅(DESIGN-v033-core-reliability §4.3);没给就没有事件。 */
   function follow(signal: AbortSignal, gen: number) {
-    const onEvent = (_directory: string, event: { type: string }) => {
+    const onEvent = (directory: string, event: { type: string }) => {
       if (gen !== generation) return
-      if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") {
-        void readStatus()
-        // 连接器状态变了,投影也跟着变:同一个事件重读一次包状态(R1 #8)。
-        void readPackages()
-      }
+      // #2000 item 21:只听正在看的那个目录。它的 MCP 事件说明它的实例活着,读它不会新建什么;它被释放(空闲回收、重载)
+      // 不是重读的理由 —— 两个读取都会取得或新建实例,刚回收的目录连同远端连接器就又起来了。释放后保留最后读到的状态,
+      // 目录回来(重新引导它的是看着它的那一方,engine-sync 的 view)它的连接器一报状态就重读;换了目录照旧重读。
+      const watched = watchedDirectory()
+      if (!watched || !sameDirectory(directory, watched) || !event.type.startsWith("mcp")) return
+      void readStatus()
+      // 连接器状态变了,投影也跟着变:同一个事件重读一次包状态(R1 #8)。
+      void readPackages()
     }
     const shared = props.server()?.events
     if (!shared) return

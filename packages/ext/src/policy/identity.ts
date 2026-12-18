@@ -28,14 +28,14 @@ import type { DocumentPythonEnvironment } from "../../../util/src/codepuppy-docu
 // Limits recorded in ADR-047 (authority registry `adr041-registration-identity`): OpenCode 2 keeps the last
 // registration of an effective name, so a later plugin replacing an earlier tool cannot be detected from a plugin.
 import { createHash } from "node:crypto"
-import { readFileSync, statSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { resolve } from "node:path"
 import { governedMcpEvidence, type GovernedCloudMcp } from "../../../plugin/src/alpha-cloud-authority"
 import type { ToolAuthority, ToolIdentity, ToolLocation } from "../../../schema/src/tool-identity"
 import { registeredByMcpLayer } from "../../../schema/src/codepuppy-tool-policy"
 import { CLOUD_SERVICE_ORIGIN, isCloudNativeTool } from "../../../schema/src/codepuppy-cloud-tools"
-import { declaredFirstPartyBinding, readFirstPartyManifest } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import { bundledFirstPartyManifest, declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { bundledPluginTools, type BundledPluginTools } from "./bundled-plugin"
 import { canonicalJsonDigest } from "./store"
@@ -223,30 +223,16 @@ const readProtected = (file: string): Uint8Array => {
     throw error
   }
 }
+/** #233: a server authority derived afresh reads the manifest again only when its file version changed (core's memo). */
 const readManifest = (file: string): unknown => {
   try {
-    return bundledManifest(file)
+    return bundledFirstPartyManifest(file)
   } catch (error) {
     unreadable = true
     throw error
   }
 }
 
-/**
- * #233: decoded bundled manifests by path. The manifest ships in the signed application bundle; a server authority derived
- * afresh reads it again only when its file version (device, inode, size, modification and change time) changed. Shared
- * between servers and only read (`declaredFirstPartyBinding`).
- */
-const manifests = new Map<string, { readonly version: string; readonly manifest: unknown }>()
-function bundledManifest(file: string): unknown {
-  const stat = statSync(file, { bigint: true })
-  const version = `${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}`
-  const known = manifests.get(file)
-  if (known?.version === version) return known.manifest
-  const manifest = readFirstPartyManifest(file, readFileSync)
-  manifests.set(file, { version, manifest })
-  return manifest
-}
 
 function serverAuthority(server: string, entry: McpEntry, input: IdentityInput): ServerAuthority {
   const known = input.authorities

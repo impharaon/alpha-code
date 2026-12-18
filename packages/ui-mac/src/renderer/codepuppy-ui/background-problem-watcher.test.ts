@@ -47,7 +47,7 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
   const auths: string[] = []
   /** 每次集成请求带的目录(#2000 Codex review 2)。 */
   const authDirectories: Array<string | null> = []
-  let push: ((type: string) => void) | undefined
+  let push: ((type: string, directory: string) => void) | undefined
   const encoder = new TextEncoder()
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(String(input), init)
@@ -74,7 +74,7 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
     if (path === "/api/event") {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          push = (type) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, location: { directory: "/w" }, data: {} })}\n\n`))
+          push = (type, directory) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, location: { directory }, data: {} })}\n\n`))
         },
       })
       return new Response(body, { headers: { "content-type": "text/event-stream" } })
@@ -90,9 +90,9 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
     set(next: Record<string, unknown>) {
       status = next
     },
-    /** 引擎报一次 MCP 变化事件(观察件据此重读状态)。 */
-    emit(type = "mcp.status.changed") {
-      push?.(type)
+    /** 引擎报一次事件(默认:用户在看的目录 /w 的 MCP 变化,观察件据此重读状态)。`location.shutdown` = 这个目录的实例被释放。 */
+    emit(type = "mcp.status.changed", directory = "/w") {
+      push?.(type, directory)
     },
   }
 }
@@ -291,6 +291,38 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     await settle()
     expect(toasts()).toHaveLength(0)
   })
+
+  // #2000 item 21:空闲回收释放一个目录的实例(引擎发 `location.shutdown`)。这时再读这个目录的连接器状态或包状态,
+  // 引擎(`GET /api/mcp`、main 的投影读引擎)就把它连同远端连接器一起重新起来 —— 打包版 20261218T045242:默认目录被回收
+  // 98 ms 后又被起来。别的目录的事件也说明不了正在看的这个目录。目录回来了(它的连接器又在报状态)才重读。
+  test("#2000 a reclaimed folder is not read back up, and another folder's events read nothing", async () => {
+    const packageReads: string[] = []
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      extensions: { status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []), onStatusChanged: () => () => {} },
+    }
+    const source = engine({ github: { status: "failed" } })
+    mount(source)
+    await settle()
+    expect(entryLabel()).toBe(countLabel(1))
+    const statusBefore = source.statusReads.length
+    const packagesBefore = packageReads.length
+    expect(statusBefore).toBeGreaterThan(0)
+
+    source.emit("location.shutdown", "/w")
+    source.emit("location.shutdown", "/other")
+    source.emit("mcp.status.changed", "/other")
+    await settle()
+    expect({ status: source.statusReads.length - statusBefore, packages: packageReads.length - packagesBefore }).toEqual({ status: 0, packages: 0 })
+    expect(entryLabel(), "the last known problem stays listed").toBe(countLabel(1))
+
+    source.set({ github: { status: "connected" } })
+    source.emit("mcp.status.changed", "/w")
+    await settle()
+    expect(source.statusDirectories.slice(statusBefore)).toEqual(["/w"])
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w"])
+    expect(entry()).toBeNull()
+  })
 })
 
 test("production wiring: the window mounts the connector watcher on the active engine connection", () => {
@@ -317,9 +349,9 @@ test("launcher snapshots suppress preparing problems and use the row projection 
   await settle()
   expect(entry()).toBeNull()
   expect(toasts()).toHaveLength(0)
-  // A Location-only connector need not appear in the SDK default-directory table.
+  // A Location-only connector need not appear in the SDK default-directory table (the watched folder here is /project).
   source.set({})
-  source.emit()
+  source.emit("mcp.status.changed", "/project")
   await settle()
   snapshot = { ...snapshot, sequence: 1, state: { phase: "failed", failure: { kind: "download", detail: "connection interrupted" }, diagnostic: "one" } }
   changed?.(snapshot)

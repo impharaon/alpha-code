@@ -18,6 +18,34 @@ type PluginInfo = { source?: { type?: unknown; path?: unknown }; state?: { statu
 export const EXT_READY_DEADLINE_MS = 15_000
 const POLL_MS = 50
 
+/**
+ * 目录的插件清单:激活完成那一刻整份出现(见上面「时机」),之前是空数组。轮询到出现为止;到 `deadline` 仍是空的就原样
+ * 交回空清单;引擎答非 2xx ⇒ 交回那个状态码。`signal` 随请求下去(初始预热用它掐自己的预算,#2000 item 21)。
+ * I4 判定与初始预热读的是这同一个「激活完成」信号。
+ */
+export async function awaitPluginInventory(
+  fetch: EngineFetch,
+  directory: string,
+  until: { deadline: number; signal?: AbortSignal },
+): Promise<{ ok: true; plugins: PluginInfo[] } | { ok: false; status: number }> {
+  for (;;) {
+    const response = await fetch(
+      new Request("http://codepuppy-sidecar.invalid/api/plugin", {
+        headers: { "x-opencode-directory": encodeURIComponent(directory) },
+        signal: until.signal,
+      }),
+    )
+    if (!response.ok) {
+      await response.arrayBuffer().catch(() => undefined)
+      return { ok: false, status: response.status }
+    }
+    const body = (await response.json()) as { data?: unknown }
+    const plugins = Array.isArray(body.data) ? (body.data as PluginInfo[]) : []
+    if (plugins.length > 0 || Date.now() >= until.deadline) return { ok: true, plugins }
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+  }
+}
+
 export async function assertExtPluginActive(
   fetch: EngineFetch,
   directory: string,
@@ -25,22 +53,11 @@ export async function assertExtPluginActive(
 ): Promise<void> {
   if (!extPluginDir)
     throw new Error("@codepuppy/ext was not resolved for this start — refusing ready: without ext the engine has no Code Puppy execution gate")
-  const deadline = Date.now() + EXT_READY_DEADLINE_MS
-  let plugins: PluginInfo[] = []
-  for (;;) {
-    const response = await fetch(
-      new Request("http://codepuppy-sidecar.invalid/api/plugin", {
-        headers: { "x-opencode-directory": encodeURIComponent(directory) },
-      }),
-    )
-    if (!response.ok) throw new Error(`plugin status unavailable (${response.status}) — refusing ready without proof that @codepuppy/ext is active`)
-    const body = (await response.json()) as { data?: unknown }
-    plugins = Array.isArray(body.data) ? (body.data as PluginInfo[]) : []
-    if (plugins.length > 0) break
-    if (Date.now() >= deadline)
-      throw new Error(`plugin inventory for ${directory} was never published — refusing ready without proof that @codepuppy/ext is active`)
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS))
-  }
+  const inventory = await awaitPluginInventory(fetch, directory, { deadline: Date.now() + EXT_READY_DEADLINE_MS })
+  if (!inventory.ok) throw new Error(`plugin status unavailable (${inventory.status}) — refusing ready without proof that @codepuppy/ext is active`)
+  const plugins = inventory.plugins
+  if (plugins.length === 0)
+    throw new Error(`plugin inventory for ${directory} was never published — refusing ready without proof that @codepuppy/ext is active`)
   const ext = plugins.find((plugin) => plugin.source?.type === "local" && plugin.source.path === extPluginDir)
   if (!ext) throw new Error(`@codepuppy/ext (${extPluginDir}) is not loaded in ${directory} — refusing ready: no Code Puppy execution gate`)
   if (ext.state?.status !== "active")

@@ -3,6 +3,7 @@ import { CODEPUPPY_OFFICE_PYTHON_SLOT, officeRuntimePython, type DocumentPythonE
 import type { BundledFirstPartyDeclaration, DeclaredFirstParty, LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
 import { fileSha256 } from "@opencode/util/codepuppy-file-digest"
+import { readFileSync, statSync } from "node:fs"
 import path from "node:path"
 
 const RESOURCES_SLOT = "{codepuppyResources}"
@@ -73,6 +74,23 @@ function isDeclaration(value: unknown): value is BundledFirstPartyDeclaration {
 /** The bundled manifest as decoded JSON; throws when it cannot be read or decoded. */
 export function readFirstPartyManifest(manifestPath: string, readFile: (file: string) => Uint8Array): unknown {
   return JSON.parse(new TextDecoder().decode(readFile(manifestPath)))
+}
+
+/**
+ * #233, #2000 item 21: decoded bundled manifests by path. The manifest ships in the signed application bundle; it is read and
+ * decoded again only when its file version (device, inode, size, modification and change time — the identity `fileSha256` keys
+ * the protected code's digests on) changed. Shared by every caller in the process and only read (`declaredFirstPartyBinding`'s
+ * `manifestOf`). Throws when the file cannot be stat'ed, read or decoded.
+ */
+const manifests = new Map<string, { readonly version: string; readonly manifest: unknown }>()
+export function bundledFirstPartyManifest(file: string): unknown {
+  const stat = statSync(file, { bigint: true })
+  const version = `${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}`
+  const known = manifests.get(file)
+  if (known?.version === version) return known.manifest
+  const manifest = readFirstPartyManifest(file, readFileSync)
+  manifests.set(file, { version, manifest })
+  return manifest
 }
 
 /**

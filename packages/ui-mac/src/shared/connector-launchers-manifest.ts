@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
-import { createReadStream, readFileSync, writeFileSync, constants } from "node:fs"
+import { readFileSync, writeFileSync, constants } from "node:fs"
 import { access, open, readFile, realpath, stat } from "node:fs/promises"
 import { dirname, isAbsolute, join, resolve, sep } from "node:path"
+import { fileSha256Streamed } from "@opencode/util/codepuppy-file-digest"
 import { videoBinaryTarget, type LauncherPlatform } from "./binary-target.ts"
 
 const lock = JSON.parse(readFileSync(new URL("../../resources/connector-launchers/lock.json", import.meta.url), "utf8")) as typeof import("../../resources/connector-launchers/lock.json")
@@ -34,10 +35,9 @@ export const safe = (root: string, name: string) => {
   return file
 }
 
+/** Hashed once per file version (alpha-work#233): a later check of an unchanged bundle only stats it; an edited file is read again. */
 export async function launcherFileDigest(file: string) {
-  const hash = createHash("sha256")
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return hash.digest("hex")
+  return fileSha256Streamed(file)
 }
 
 

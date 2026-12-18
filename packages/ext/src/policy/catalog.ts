@@ -196,15 +196,17 @@ export function createCatalog(deps: CatalogDeps) {
     configured: (agent: string) => configured.get(agent),
     /**
      * Request hook body (`context`, `compaction`, `generate`): what it removes stays out of the request (`holdOut`). `denied`
-     * judges each name against the facts this call just derived for the registry, by technical ID (#233: one derivation per
-     * request, not one per tool).
+     * judges each name against facts derived for the registry once for this request, by technical ID (#233: one derivation
+     * per request, not one per tool).
      */
     async prune(event: { tools: Record<string, unknown> }, denied: (name: string, facts: ReadonlyMap<string, ToolFacts>) => Promise<boolean>) {
       const registeredNow = await ensureTail()
       // Tools registered after the first prompt (an MCP server that connected later) get their rules now (review R1 #1).
-      if (!registeredNow) await refresh()
-      const current = tools
-      const byId = new Map(current.map((facts) => [facts.technicalId, facts]))
+      const changed = registeredNow || (await refresh())
+      // A registration or reload runs every plugin's agent transform, which may change what facts read (an MCP entry a plugin
+      // holds): the judge reads facts derived after them, as it did deriving per tool.
+      const judged = changed ? await deps.tools() : tools
+      const byId = new Map(judged.map((facts) => [facts.technicalId, facts]))
       const held = new Set<string>()
       for (const name of Object.keys(event.tools)) {
         if (name === CODE_MODE_TOOL) continue
@@ -212,7 +214,7 @@ export function createCatalog(deps: CatalogDeps) {
       }
       // A disabled edit-family tool stays in the snapshot (`EDIT_FAMILY`), also when an earlier hook already took it out of
       // this request (the patch tool's per-model choice), so a later hook could name it again.
-      for (const facts of current)
+      for (const facts of tools)
         if (deniedByIdentityOnly(facts) && !held.has(facts.technicalId) && (await denied(facts.technicalId, byId))) held.add(facts.technicalId)
       if (registeredNow || tail !== "active") held.add(CODE_MODE_TOOL)
       holdOut(event, held)

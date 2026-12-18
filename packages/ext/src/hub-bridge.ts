@@ -164,13 +164,20 @@ export type HubBridge = {
 
 const DEFAULT_TIMEOUT_MS = 20_000
 
+/** `codepuppy.hub.status.request` → `codepuppy.hub`: a request and its reply share it (`cloud.access.get` → `cloud.access`). */
+function protocolOf(message: unknown) {
+  const type = (message as { type?: unknown } | undefined)?.type
+  return typeof type === "string" && type.startsWith("codepuppy.") ? type.split(".", 2).join(".") : undefined
+}
+
 export function createHubBridge(
   port: HubPort | undefined,
   options: { timeoutMs?: number; log?: (line: string) => void } = {},
 ): HubBridge {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const log = options.log ?? ((line: string) => console.error(line))
-  const pending = new Map<number, { settle: (message: unknown) => void; timer: ReturnType<typeof setTimeout> }>()
+  /** `protocol`: the request's `codepuppy.<protocol>` namespace; only a reply in it may settle the request (untyped: none). */
+  const pending = new Map<number, { settle: (message: unknown) => void; timer: ReturnType<typeof setTimeout>; protocol?: string }>()
   const early: ReloadRequestMessage[] = []
   const packageSessions = new Set<(message: PackageSessionMessage) => Promise<boolean>>()
   const documentHandlers = new Set<(message: DocumentRuntimeMessage) => boolean>()
@@ -202,7 +209,10 @@ export function createHubBridge(
   port?.on("message", (event) => {
     const message = event?.data
     if (!isCodePuppySidecarMessage(message)) {
-      const id = (message as { id?: unknown } | undefined)?.id
+      // alpha-work#233: other lanes' replies on this port carry a type of their own (`credentials`, the package-manager
+      // environment) and number their ids from 1 too; only a reply with no type at all is §4.6's.
+      if (!message || typeof message !== "object" || "type" in message) return
+      const id = (message as { id?: unknown }).id
       const entry = typeof id === "number" && untyped.has(id) ? pending.get(id) : undefined
       if (!entry) return
       untyped.delete(id as number)
@@ -212,7 +222,8 @@ export function createHubBridge(
     }
     const type = (message as { type: string }).type
     // #1760: the sidecar's launcher lane (its ConnectorLaunchHost) shares this parentPort; those messages are not the hub's.
-    if (type.startsWith("codepuppy.connector-launch.") || type.startsWith("codepuppy.pinned-file.")) return
+    // alpha-work#233: nor are main's MCP-runtime requests, which the sidecar's own receiver serves (sidecar.ts serveMcpRuntime).
+    if (type.startsWith("codepuppy.connector-launch.") || type.startsWith("codepuppy.pinned-file.") || type.startsWith("codepuppy.mcp-runtime.")) return
     if (type === "codepuppy.plugin.session") {
       const parsed = parsePackageSessionMessage(message)
       if (!parsed) return log("runtime-failed: malformed package session message")
@@ -280,8 +291,9 @@ export function createHubBridge(
       return
     }
     const id = (message as { id?: unknown }).id
+    // alpha-work#233: ids are only unique per lane, so a reply settles a request only in the protocol it was asked in.
     const entry = typeof id === "number" ? pending.get(id) : undefined
-    if (!entry) return log(`[@codepuppy/ext] hub bridge: ${type.slice(0, 80)} for no pending request ignored`)
+    if (!entry || entry.protocol !== protocolOf(message)) return log(`[@codepuppy/ext] hub bridge: ${type.slice(0, 80)} for no pending request ignored`)
     pending.delete(id as number)
     clearTimeout(entry.timer)
     entry.settle(message)
@@ -306,7 +318,7 @@ export function createHubBridge(
         untyped.delete(id)
         resolve({ ok: false, reason: "timeout", detail: "the app did not answer in time" })
       }, budget)
-      pending.set(id, {
+      const entry: { settle: (message: unknown) => void; timer: ReturnType<typeof setTimeout>; protocol?: string } = {
         timer,
         settle: (message) => {
           signal?.removeEventListener("abort", aborted)
@@ -317,10 +329,13 @@ export function createHubBridge(
           }
           resolve(parsed)
         },
-      })
+      }
+      pending.set(id, entry)
       signal?.addEventListener("abort", aborted, { once: true })
       try {
-        port.postMessage(build(id))
+        const request = build(id)
+        if (!untyped.has(id)) entry.protocol = protocolOf(request)
+        port.postMessage(request)
       } catch (error) {
         pending.delete(id)
         untyped.delete(id)

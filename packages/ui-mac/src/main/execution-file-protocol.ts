@@ -34,14 +34,30 @@ export function frameFileMessage(value: FileRequest | FileReply) {
   header.writeUInt32BE(body.length)
   return Buffer.concat([header, body])
 }
+/**
+ * alpha-work#233: a pipe delivers a frame in 64 KiB chunks; they are kept as they arrive and joined once the frame is
+ * complete, so a large reply (a protected store of tens of MB) costs copying proportional to its size, not its square.
+ */
 export function fileMessageReader(receive: (value: FileRequest | FileReply) => void) {
-  let pending = Buffer.alloc(0)
+  let chunks: Buffer[] = []
+  let buffered = 0
+  let frame: number | undefined
   return (bytes: Uint8Array) => {
-    pending = Buffer.concat([pending, bytes])
-    while (pending.length >= 4 && pending.length >= pending.readUInt32BE(0) + 4) {
-      const length = pending.readUInt32BE(0)
-      const value = deserialize(pending.subarray(4, length + 4)) as FileRequest | FileReply
-      pending = pending.subarray(length + 4)
+    chunks.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+    buffered += bytes.length
+    while (true) {
+      if (frame === undefined) {
+        if (buffered < 4) return
+        if (chunks[0]!.length < 4) chunks = [Buffer.concat(chunks, buffered)]
+        frame = chunks[0]!.readUInt32BE(0) + 4
+      }
+      if (buffered < frame) return
+      const joined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, buffered)
+      const value = deserialize(joined.subarray(4, frame)) as FileRequest | FileReply
+      const rest = joined.subarray(frame)
+      chunks = rest.length ? [rest] : []
+      buffered = rest.length
+      frame = undefined
       receive(value)
     }
   }

@@ -70,7 +70,15 @@ function isDeclaration(value: unknown): value is BundledFirstPartyDeclaration {
   })
 }
 
-/** Missing launcher context can only attest resource-only native declarations while host composition is pending. */
+/** The bundled manifest as decoded JSON; throws when it cannot be read or decoded. */
+export function readFirstPartyManifest(manifestPath: string, readFile: (file: string) => Uint8Array): unknown {
+  return JSON.parse(new TextDecoder().decode(readFile(manifestPath)))
+}
+
+/**
+ * Missing launcher context can only attest resource-only native declarations while host composition is pending.
+ * `manifestOf` supplies the decoded manifest (default: read it now); its value is only read, never changed.
+ */
 export function declaredFirstPartyBinding(
   _name: string,
   entry: unknown,
@@ -78,13 +86,14 @@ export function declaredFirstPartyBinding(
   readFile: (file: string) => Uint8Array,
   pythonEnvironment?: DocumentPythonEnvironment,
   launchers?: LauncherEnvironment,
+  manifestOf: (manifestPath: string) => unknown = (file) => readFirstPartyManifest(file, readFile),
 ) {
   if (!manifestPath || !record(entry) || entry.type !== "local" || !Array.isArray(entry.command)) return undefined
   if (!entry.command.every((token: unknown): token is string => typeof token === "string")) return undefined
   const command = entry.command
   if (entry.environment !== undefined && !stringRecord(entry.environment)) return undefined
   try {
-    const manifest: unknown = JSON.parse(new TextDecoder().decode(readFile(manifestPath)))
+    const manifest: unknown = manifestOf(manifestPath)
     if (!record(manifest) || !record(manifest.formats)) return undefined
     const resources = path.dirname(path.dirname(manifestPath))
     for (const [id, declaration] of Object.entries(manifest.formats)) {

@@ -74,6 +74,8 @@ let authPending: Promise<void> | undefined
 const hubListeners = new Set<() => void>()
 /** #1994:main 的唯一投影;undefined = 本宿主没有 extensions 面(旧推导)。 */
 let projections: unknown[] | undefined
+/** #2000 item 21:main 状态投影每次被读时带的目录(不带 = main 落到默认目录,并为它读引擎)。 */
+const statusQueries: Array<string | undefined> = []
 /** #1994 §4.3.4:本机其他工具里的候选(undefined = 本宿主没有导入面)。 */
 let externalCandidates: { candidateId: string; source: "claude" | "codex"; name: string; componentCount: number; alreadyInstalled: boolean }[] | undefined
 const externalImports: unknown[] = []
@@ -177,7 +179,7 @@ Object.defineProperty(window, "api", {
       if (projections === undefined && externalCandidates === undefined) return undefined
       return {
         // main 的读面:不带文件夹只回所有项目那一份;带文件夹连同这个文件夹的那一份一起回。
-        status: async (query?: { id?: string; directory?: string }) => (projections ?? []).filter((item) => {
+        status: async (query?: { id?: string; directory?: string }) => (statusQueries.push(query?.directory), projections ?? []).filter((item) => {
           const row = item as { packageId: string; scopeKey: string }
           return (!query?.id || row.packageId === query.id) && (row.scopeKey === "" || !!query?.directory)
         }),
@@ -467,6 +469,7 @@ function statusOf(packageId: string, state: string, options: { operation?: strin
 const refreshHub = () => { for (const listener of hubListeners) listener() }
 function reset() {
   projections = undefined
+  statusQueries.splice(0)
   externalCandidates = undefined
   externalImports.splice(0)
   externalDiscovers.splice(0)
@@ -2717,6 +2720,39 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   engine.push({ type: "mcp.status.changed", location: { directory: windowFolder() }, data: { server: entry.entries[0]!.sourceName } })
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"] [data-status-word]`)?.textContent).toBe("需要登录"))
   await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent, "左栏没跟着引擎的状态变化").toBe("需要登录"))
+})
+
+// #2000 item 21, Codex review of 86e9357844 (finding 7): the left rail of the Customization Center read main's status with the
+// session/draft folder, so on home with no folder (main falls back to the default folder and reads the engine for it), and it
+// re-read on every folder's connector event and every folder's shutdown.
+test("#2000 item 21 left rail reads only the folder the window shows: nothing before it is resolved; other folders' events read nothing", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  projections = [{ ...statusOf(entry.id, "unknown"), displayName: entry.presentation!.displayName! }]
+  const server = serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })
+  const [folder, setFolder] = createSignal<string | undefined>(undefined)
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  const sidebarProps = { server: () => server, onSearch: () => {}, get directory() { return folder() } } as Parameters<typeof ExtensionsSidebar>[0]
+  disposals.push(render(() => createComponent(ExtensionsSidebar, sidebarProps), side))
+  const railItem = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
+  await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(statusQueries.length, "no status read before the window's folder is known").toBe(0)
+
+  setFolder("/work/app")
+  await waitFor(() => expect(statusQueries).toEqual(["/work/app"]))
+  engine.push({ type: "mcp.status.changed", location: { directory: "/work/other" }, data: {} })
+  engine.push({ type: "location.shutdown", location: { directory: "/work/other" }, data: {} })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  expect(statusQueries, "another folder's events read nothing").toEqual(["/work/app"])
+
+  projections = [{ ...statusOf(entry.id, "needs_auth"), displayName: entry.presentation!.displayName! }]
+  engine.push({ type: "mcp.status.changed", location: { directory: "/work/app" }, data: {} })
+  await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
+  expect(statusQueries).toEqual(["/work/app", "/work/app"])
 })
 
 test("#2000 install: only the clicked card shades with 正在安装; a missing key opens the key dialog over the catalog; cancel leaves 待配置 + 填写密钥", async () => {

@@ -2218,6 +2218,42 @@ describe("#233 a request pass derives each tool's facts once", () => {
     ),
   )
 
+  // #2000 item 21, Codex review of 86e9357844 (Major): the video tool's verification (plugin.ts cloudVideo.transform, its facts
+  // from policy.videoToolFacts) runs on every tool-table rebuild over every registered tool, and derived each MCP tool's server
+  // authority with a fresh read and parse of the bundled declaration (59 parses per rebuild on the shipped sample). Its
+  // verification still runs per tool (the digest of the protected code included); the declaration is decoded once per file version.
+  it.live("#2000 item 21: the video verification on each tool-table rebuild decodes the declaration once per file version", () =>
+    scoped(
+      Effect.gen(function* () {
+        const parse = JSON.parse
+        let manifestReads = 0
+        const verified: string[] = []
+        try {
+          const { registration } = yield* setup({ mcp: servers(), records: NEUTRAL })
+          yield* flush
+          const tools = yield* Tool.Service
+          const facts = yield* Effect.promise(() => registration!.videoToolFacts())
+          JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+            if (text === office.sample) manifestReads += 1
+            return parse(text, reviver)
+          }) as typeof JSON.parse
+          // The video transform's own step: the facts of every registered tool, on every rebuild of the table.
+          yield* tools.transform((editor) => {
+            for (const registered of editor.list()) if (facts(registered as never).authority.kind === "codepuppy-bundled") verified.push(registered.id)
+          })
+          // A second rebuild (another transform registers), as each later plugin's tool transform causes.
+          yield* tools.transform(() => {})
+        } finally {
+          JSON.parse = parse
+        }
+        // Premise: both rebuilds verified the first-party Office tools through the declaration.
+        const officeTools = office.names("word").length + office.names("excel").length
+        expect(verified.length).toBeGreaterThanOrEqual(2 * officeTools)
+        expect(manifestReads).toBeLessThanOrEqual(1)
+      }),
+    ),
+  )
+
   it.live("what a pass prunes and how calls are decided: an edit-family builtin, a first-party MCP tool and a cloud MCP tool denied; their siblings stay", () =>
     scoped(
       Effect.gen(function* () {

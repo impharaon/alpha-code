@@ -115,7 +115,8 @@ async function openList() {
   await settle()
 }
 
-function mount(source: ReturnType<typeof engine>) {
+/** `directory`:窗口正在看的那个目录(#2000 K2:窗口给出唯一的一个,观察件只读它)。 */
+function mount(source: ReturnType<typeof engine>, directory?: () => string | undefined) {
   // 生产里总有一个用户在看的目录(当前会话的,或默认对话目录);用例没给就是默认对话目录 /w。
   ;(window as unknown as { api?: unknown }).api ??= { workspaceDefaultDir: async () => "/w" }
   const host = document.createElement("div")
@@ -123,7 +124,8 @@ function mount(source: ReturnType<typeof engine>) {
   disposers.push(runtime.render(() => runtime.RoutedToastHarness(), host))
   const watcher = document.createElement("div")
   document.body.append(watcher)
-  disposers.push(runtime.render(() => runtime.BackgroundProblemWatcher({ server: source.server }), watcher))
+  const props = { server: source.server, ...(directory ? { directory } : {}) } as Parameters<typeof runtime.BackgroundProblemWatcher>[0]
+  disposers.push(runtime.render(() => runtime.BackgroundProblemWatcher(props), watcher))
 }
 
 beforeAll(() => runtime.setLocale("zh"))
@@ -323,6 +325,55 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     expect(packageReads.slice(packagesBefore)).toEqual(["/w"])
     expect(entry()).toBeNull()
   })
+})
+
+// #2000 item 21 (K2), Codex review of 86e9357844: the watcher took the default folder whenever no session page was open, so on
+// home with another folder picked, or in a draft in another folder, it read (and could start up again) the default folder and
+// dropped the real folder's events. It reads only the folder the window shows, and nothing until the window has resolved it.
+describe("#2000 K2 the watcher reads the folder the window shows", () => {
+  test("nothing is read until the window has resolved its folder; then that folder alone is read and followed", async () => {
+    const packageReads: string[] = []
+    const launchReads: string[] = []
+    const source = engine({ github: { status: "failed" } })
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      awaitInitialization: async () => ({ url: source.server().baseUrl }),
+      sidecarGeneration: { subscribe: () => () => {} },
+      connectorLaunch: { list: async (directory: string) => (launchReads.push(directory), []), subscribe: () => () => {}, retry: async () => ({ ok: true }) },
+      extensions: { status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []), onStatusChanged: () => () => {} },
+    }
+    const [folder, setFolder] = runtime.createSignal<string | undefined>(undefined)
+    mount(source, folder)
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads, launch: launchReads }).toEqual({ status: [], packages: [], launch: [] })
+
+    setFolder("/b")
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads, launch: launchReads }).toEqual({ status: ["/b"], packages: ["/b"], launch: ["/b"] })
+    expect(entryLabel()).toBe(countLabel(1))
+
+    source.emit("mcp.status.changed", "/w")
+    await settle()
+    expect({ status: source.statusDirectories.length, packages: packageReads.length }).toEqual({ status: 1, packages: 1 })
+    source.set({ github: { status: "connected" } })
+    source.emit("mcp.status.changed", "/b")
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads }).toEqual({ status: ["/b", "/b"], packages: ["/b", "/b"] })
+    expect(entry()).toBeNull()
+  })
+})
+
+// #2000 item 21 (K2): the window resolves the folder it shows once (the session's, the draft's, or the one home reports) and
+// hands that same value to the view lease, this watcher and the Customization Center.
+test("#2000 K2 production wiring: one folder the window shows feeds the view lease, the watcher and the Customization Center", () => {
+  const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
+  const window = source.slice(source.indexOf("function Window("), source.indexOf("function ChatMain("))
+  expect(window).toContain('const viewedDirectory = createMemo(() => (props.route().kind === "home" ? homeDirectory() : workspaceDirectory()))')
+  expect(window).toContain("sync.view(viewedDirectory())")
+  expect(window).not.toContain("sync.view(workspaceDirectory())")
+  expect(window).toContain("<BackgroundProblemWatcher server={serverInfo} directory={viewedDirectory} />")
+  expect(window).toContain("viewedDirectory={viewedDirectory}")
+  expect(window).toContain("onHomeDirectory={setHomeDirectory}")
 })
 
 test("production wiring: the window mounts the connector watcher on the active engine connection", () => {

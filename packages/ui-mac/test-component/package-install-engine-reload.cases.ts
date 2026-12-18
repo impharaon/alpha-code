@@ -415,7 +415,8 @@ document.body.append(root)
 const toastHost = document.body.appendChild(document.createElement("div"))
 const disposeToasts = render(() => createComponent(ToastViewport, {}), toastHost)
 const disposeHub = render(
-  () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:39131" })), open: () => true, onClose: () => {}, directories }),
+  // #2000 item 21 (K2):窗口正在看的目录(这里在首页:首页所在的目录)。
+  () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:39131" })), open: () => true, onClose: () => {}, directories, directory: () => "/Users/tester/Alpha" }),
   root,
 )
 

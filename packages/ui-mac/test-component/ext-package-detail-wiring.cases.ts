@@ -433,6 +433,8 @@ async function mountHarness(options?: {
         server: () => undefined,
         open: () => true,
         onClose: () => {},
+        // #2000 item 21 (K2):窗口正在看的目录(这里在首页:首页所在的目录)。
+        directory: () => "/Users/tester/Alpha",
       }),
     root,
   )

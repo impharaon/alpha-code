@@ -310,6 +310,12 @@ const { setSidebarCollapsed } = await import("../src/renderer/sidebar/sidebar-st
 
 const disposals: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+/** #2000 item 21 (K2):窗口正在看的目录(生产里由窗口给:会话 / 草稿的目录,首页是首页所在的目录;定制中心的引擎读取只用它)。
+ *  这里照路由给:有目录的路由用那个目录,首页用 HOME_FOLDER。 */
+const HOME_FOLDER = "/Users/tester/Alpha"
+const { parseRoute } = await import("../src/shared/route-manifest")
+const { settingsDirectoryOf } = await import("../src/renderer/codepuppy-ui/settings-directory")
+const windowFolder = () => settingsDirectoryOf(parseRoute(pathname), () => undefined) ?? HOME_FOLDER
 async function waitFor(assertion: () => void) {
   let failure: unknown
   for (let attempt = 0; attempt < 120; attempt++) {
@@ -444,7 +450,7 @@ function mount(section: "connectors" | "skills" | "agents" | "packages" = "conne
   document.body.append(root)
   disposals.push(
     render(
-      () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })), open: () => true, onClose: () => {} }),
+      () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })), open: () => true, onClose: () => {}, directory: windowFolder }),
       root,
     ),
   )
@@ -1470,6 +1476,7 @@ test("package management navigation survives a closed hub and a later reopen", a
     server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })),
     open: extHubOpen,
     onClose: () => setExtHubOpen(false),
+    directory: windowFolder,
   }), root))
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
@@ -2705,8 +2712,9 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   await new Promise((resolve) => setTimeout(resolve, 50))
   expect(railItem()!.querySelector("[data-rail-status]")).toBeNull()
   // 引擎报告连接器要登录(只走引擎事件流,main 没有另发 hub 变更):列表跟着重读,左栏也必须是同一个词。
+  // #2000 item 21:报告来自窗口正在看的目录(别的目录的事件不让定制中心重读)。
   projections = [{ ...statusOf(entry.id, "needs_auth"), displayName: entry.presentation!.displayName! }]
-  engine.push({ type: "mcp.status.changed", location: { directory: "/work/app" }, data: { server: entry.entries[0]!.sourceName } })
+  engine.push({ type: "mcp.status.changed", location: { directory: windowFolder() }, data: { server: entry.entries[0]!.sourceName } })
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"] [data-status-word]`)?.textContent).toBe("需要登录"))
   await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent, "左栏没跟着引擎的状态变化").toBe("需要登录"))
 })

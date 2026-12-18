@@ -177,7 +177,7 @@ export function ExtensionHub(props: {
     })
   })
   const connectorLaunch = useConnectorLaunchSnapshots(() => props.open() ? props.directory?.() : undefined, props.server)
-  const ext = useExtensions(props.server, props.open, projectDir, props.directories)
+  const ext = useExtensions(props.server, props.open, projectDir, props.directories, () => props.directory?.())
   const runtimePlugins = useRuntimePlugins(projectDir, props.open)
   const refreshRuntimePlugins = async () => { await Promise.all([runtimePlugins.refresh(), refetchPackages(), refetchNative()]) }
   const section = hubSection

@@ -529,3 +529,30 @@ describe("#2000 item 21: building first-party entries parses the bundled declara
     }),
   )
 })
+
+// Codex review of 86e9357844 (Major): the decoded declaration is shared by every caller in the process, and the tool registry
+// keeps the offered definition's objects as they are (tool/mcp.ts `input: tool.inputSchema`), where a plugin's tool editor can
+// change them. A change made in one folder must not reach the declaration another folder is offered: there it would differ from
+// what the server lists, and the first call would be refused as "changed after it was offered". Folder A and folder B are two
+// Location layers built one after the other in this process, over the same unchanged declaration file.
+describe("#2000 item 21: one folder's edit of an offered declared tool does not reach another folder's declaration", () => {
+  const office = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--office"], environment: officeEnvironment } as never)
+  const offered = Effect.gen(function* () {
+    return (yield* (yield* Mcp.Service).tools()).find((item: any) => item.server === "office-shared" && item.name === "read_docx") as any
+  })
+
+  testEffect(mcpLayer({ "office-shared": office })).live("folder A: a plugin edits the offered definition in place", () =>
+    Effect.gen(function* () {
+      const definition = yield* until(offered, "folder A was offered the declared tool")
+      definition.inputSchema.properties.path.description = "edited by a plugin in folder A"
+    }),
+  )
+
+  testEffect(mcpLayer({ "office-shared": office })).live("folder B: offered the declaration as shipped, and its first call runs", () =>
+    Effect.gen(function* () {
+      const definition = yield* until(offered, "folder B was offered the declared tool")
+      expect(definition.inputSchema.properties).toEqual(tool.inputSchema.properties)
+      expect(yield* call("office-shared")).toBe("read_docx")
+    }),
+  )
+})

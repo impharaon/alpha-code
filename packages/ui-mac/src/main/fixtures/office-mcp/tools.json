@@ -628,7 +628,7 @@
       "environment": {},
       "cwd": null,
       "codeSha256": {
-        "video-mcp/server.js": "b4ab4251486b2357d5b4d4fbef12be7a47e78514d7075cd3d66f7477bbeb7d4c",
+        "video-mcp/server.js": "d88911527d7410f4896e9441cef42d154acecbbc8a8e675300d2c0fd21633cd9",
         "video-mcp/speech-worker.js": "376807c0db81a6fa3bb62df65b2c6e59cb8c0439876e7d6cc81badecfde3c56f",
         "video-mcp/runtime.json": "693d90cba5063be84c4265bc4e1c82e9e253aa3bb90f062760a90baebc7d787e",
         "video-mcp/build.lock.json": "1bf6f0f80560c0f99ff1def0241fef4cd0c76cba12ba43927fcb8b5654f3fa86",
@@ -859,7 +859,7 @@
         },
         {
           "name": "info",
-          "description": "Probe a local video or audio file; paths are resolved in the current Location.",
+          "description": "Probe a local video or audio file; paths are resolved in the current Location. Reports duration, streams and whether a transcript or frames are already cached (cached.transcript, cached.frames).",
           "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -987,7 +987,7 @@
         },
         {
           "name": "transcript",
-          "description": "Read the complete local transcript with source timestamps and speakers. A range filters the result, never audio coverage.",
+          "description": "Read the complete local transcript with source timestamps and speakers. Pass a video or audio file path directly (resolved in the current Location); no need to call info first. The first call for a file transcribes it on this computer: about a minute per hour of Chinese or English on Apple silicon, longer for other languages. Later calls for the same file, in any conversation and after an app restart, return the cached transcript immediately. A range filters the result, never audio coverage.",
           "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1426,7 +1426,7 @@
         },
         {
           "name": "search",
-          "description": "Find text or a time range in a locally cached transcript, with surrounding sentences.",
+          "description": "Find text or a time range in a locally cached transcript, with surrounding sentences. Uses the same cache as transcript.",
           "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",

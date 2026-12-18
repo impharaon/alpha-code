@@ -97,6 +97,39 @@ test("#233 a later resolveAssets reads no unchanged launcher file again; an edit
   }
 })
 
+// Review B (Major): a launcher file replaced while it is being hashed. Red on 9e7ccaaaef: the version change was noticed
+// but the digest of the bytes read before it was still returned, so this check passed and only the next one refused.
+test("#233 a launcher file replaced while it is read is judged by what it holds now", async () => {
+  for (const replacement of ["same bytes", "changed bytes"] as const) {
+    const f = await fixture()
+    const node = join(f.directory, f.entries.node)
+    const original = readFileSync(node)
+    const next = Buffer.from(original)
+    if (replacement === "changed bytes") next[next.length - 1] ^= 0xff
+    const fs = await import("node:fs")
+    const real = fs.createReadStream
+    let replaced = false
+    // Every byte of the original is read; the file is rewritten in place before the read is judged.
+    const spy = spyOn(fs, "createReadStream").mockImplementation(((file: string, options?: never) => {
+      const stream = real(file, options)
+      if (file !== node || replaced) return stream
+      return (async function* () {
+        for await (const chunk of stream) yield chunk
+        replaced = true
+        await writeFile(node, next)
+      })()
+    }) as unknown as typeof fs.createReadStream)
+    try {
+      const host = createLauncherAssetAuthority(f.input)
+      if (replacement === "same bytes") expect((await host.resolveAssets()).node).toBe(node)
+      else await expect(host.resolveAssets()).rejects.toThrow("content mismatch")
+      expect(replaced).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+  }
+})
+
 test("sealed prepared digests reject a mutable cache whose inventory was forged alongside the binary", async () => {
   const f = await fixture()
   const sealed = { ...f.bundle.files }

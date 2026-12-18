@@ -49,22 +49,27 @@ async function launcherFileVersion(file: string) {
  * #233: hashed once per file version, the #2000 F7 rule of util codepuppy-file-digest (not imported: this module
  * stays in the bundled-runtime manifest's plain-Node closure). Main verifies the bundle at each engine fork and again when a
  * bundled Node connector first starts; a later check of an unchanged file only stats it, an edited file, even of the same
- * size, is read again. A digest is kept only if the version was the same before and after the read; kept per reader, as
- * there, so a test's reader never shares the process cache.
+ * size, is read again. A read counts only if the version was the same before and after it: a file replaced meanwhile is
+ * read again, at most three times, then refused. Kept per reader, as there, so a test's reader never shares the cache.
  */
 export async function launcherFileDigest(file: string) {
   const read = createReadStream
   const digests = launcherDigests.get(read) ?? new Map<string, { version: string; digest: string }>()
   launcherDigests.set(read, digests)
-  const version = await launcherFileVersion(file)
-  const known = digests.get(file)
-  if (version !== undefined && known?.version === version) return known.digest
-  const hash = createHash("sha256")
-  for await (const chunk of read(file)) hash.update(chunk)
-  const digest = hash.digest("hex")
-  if (version !== undefined && (await launcherFileVersion(file)) === version) digests.set(file, { version, digest })
-  else digests.delete(file)
-  return digest
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const version = await launcherFileVersion(file)
+    const known = digests.get(file)
+    if (version !== undefined && known?.version === version) return known.digest
+    const hash = createHash("sha256")
+    for await (const chunk of read(file)) hash.update(chunk)
+    const digest = hash.digest("hex")
+    if ((await launcherFileVersion(file)) === version) {
+      if (version !== undefined) digests.set(file, { version, digest })
+      return digest
+    }
+    digests.delete(file)
+  }
+  throw Error(`launcher content kept changing while it was verified: ${file}`)
 }
 
 

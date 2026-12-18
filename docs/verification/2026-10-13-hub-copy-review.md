@@ -9,7 +9,7 @@ last_reviewed: 2026-10-13
 
 # 定制中心文案逐项审校
 
-依据：[alpha-code#1508](https://github.com/jinjunnn/alpha-code/issues/1508)，以及编排器于 2026-10-13 批准的改稿表与第二步实现派发书。
+依据：[alpha-code#1508](https://github.com/impharaon/alpha-code/issues/1508)，以及编排器于 2026-10-13 批准的改稿表与第二步实现派发书。
 
 统计：alpha-code 共 879 条，改写 408 条，保留 471 条，待续 0 条，待裁决 0 条。统计单位为审校条目；同一句在多个出口出现会按原清单逐位置记录，不等于新增键数。
 

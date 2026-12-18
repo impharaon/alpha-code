@@ -12,7 +12,7 @@ review_after: 2026-12-08
 
 # 托管层与「失败即中止」的裁决
 
-*2026-09-08 · 票 [`alpha-code#1291`](https://github.com/jinjunnn/alpha-code/issues/1291) ·
+*2026-09-08 · 票 [`alpha-code#1291`](https://github.com/impharaon/alpha-code/issues/1291) ·
 被测树 `alpha-code@d5d2b493c`(worktree `.worktrees/ac-1291`,base `origin/alpha`)*
 
 ## 0. 先说结论
@@ -58,7 +58,7 @@ $ python3 -c "import json;d=json.load(open('alpha-package-envelope-v1.schema.jso
 `packages/ui-mac/src/shared/host-extension-package-contract/alpha-package-envelope-v1.schema.json`
 里各零命中。注册表 `host-extension-package.registry.v1.json` 今天有 **5 个 profile**
 (`agent` / `command` / `mcp-local` / `mcp-remote` / `skill`),`limits.maxComponents = 32`
-——`command` 是 [`#840`](https://github.com/jinjunnn/alpha-code/issues/840) 按 ADR-040 判据③
+——`command` 是 [`#840`](https://github.com/impharaon/alpha-code/issues/840) 按 ADR-040 判据③
 新增的(理由不涉及 provider),不是本文要处理的偏差。
 
 ### 1.2 ✅ 成立,但 ADR-040 已经给 hooks 留了门
@@ -141,7 +141,7 @@ $ grep -rh -A2 'plugin\.trigger(' --include="*.ts" packages/ | grep -o '"[a-z][a
 `experimental.provider.small_model` 用泛型写法 `plugin.trigger<"...">(`,
 在 `provider.ts:1923`)。`permission.ask` 在两条轴上都只有那一处**声明**,零触发点。
 
-⇒ [`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285)(REQ-158)票面写的
+⇒ [`#1285`](https://github.com/impharaon/alpha-code/issues/1285)(REQ-158)票面写的
 「`permission.ask` hook ⋯ **接缝是现成的**」**不成立**。
 一个实现它的插件类型检查会过、一次都不会被调用。REQ-158 的分类结论必须挂在别处 —— 见 §2.2。
 
@@ -291,7 +291,7 @@ cap 命中 ⇒ disabled,任何下层(用户 enabled、会话 always/approved)都
    **覆盖失败结果的 PostTool 契约**,并且**没有结构化否决/决策通道 —— 只能抛错**。
    Claude 官方 hook 文法还有**两处未验证**(退出码是否另有拦截语义、stdin 的完整字段表)。
    ⇒ 现在动手,就是在**别人文法的替身**上再写一版 —— 本 portfolio 记录在案最贵的返工形态。
-2. **hook ABI 的归属未定。** [`#818`](https://github.com/jinjunnn/alpha-code/issues/818)
+2. **hook ABI 的归属未定。** [`#818`](https://github.com/impharaon/alpha-code/issues/818)
    (`[DECIDE][P1]`,至今 OPEN):`packages/plugin` 既不在 `UPSTREAM_PATHS`
    的收编白名单里也不是 alpha 自有,而它**就是插件 ABI 的权威来源**。
    在它裁完之前,任何「我们自己定义 hook 契约」的实现都可能落在一块产权不清的地上。
@@ -357,7 +357,7 @@ cap 命中 ⇒ disabled,任何下层(用户 enabled、会话 always/approved)都
 3. **§2.4 第 1 条的事件面缺口被填** —— 上游补上真 `Stop` / 真 `SessionEnd` /
    覆盖失败结果的 PostTool 契约,或给出结构化否决通道,或把 `permission.ask` 接上触发点。
    ⇒ 只影响③那一半,与①②无关。判据:重跑本文 §1.4 的两条轴 + 该文档 §5.2 的三项。
-4. **ADR-040 判据①被改动**,或 [`#818`](https://github.com/jinjunnn/alpha-code/issues/818)
+4. **ADR-040 判据①被改动**,或 [`#818`](https://github.com/impharaon/alpha-code/issues/818)
    裁决了 `packages/plugin` 的归属。
 
 ---
@@ -393,7 +393,7 @@ T4/T5 才是会被「早做」浪费掉的部分 —— 没有样本就设计,�
 
 ## 6. 本文对其它票面的影响(要回写的事实)
 
-- [`#1285`](https://github.com/jinjunnn/alpha-code/issues/1285)(REQ-158):
+- [`#1285`](https://github.com/impharaon/alpha-code/issues/1285)(REQ-158):
   票面「`packages/plugin/src/index.ts:261` 已有 `permission.ask` hook ⋯ **接缝是现成的**」
   **不成立**(§1.4 两条轴实测)。分类结论应挂在
   `packages/opencode/src/permission/codepuppy-tool-policy-gate.ts` 的 `gateToolExecution`

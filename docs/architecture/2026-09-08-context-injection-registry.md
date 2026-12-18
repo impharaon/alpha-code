@@ -12,7 +12,7 @@ review_after: 2027-03-24
 
 # Code Puppy 注入模型上下文的登记簿与咽喉(REQ-157)
 
-来源:[`alpha-code#1284`](https://github.com/jinjunnn/alpha-code/issues/1284)。判据本体:
+来源:[`alpha-code#1284`](https://github.com/impharaon/alpha-code/issues/1284)。判据本体:
 [`packages/ext/src/context-injection.ts`](../../packages/ext/src/context-injection.ts) 与
 [`packages/ext/src/context-injection.test.ts`](../../packages/ext/src/context-injection.test.ts);
 ui-mac 侧咽喉:[`packages/ui-mac/src/main/config-injection-throat.test.ts`](../../packages/ui-mac/src/main/config-injection-throat.test.ts);

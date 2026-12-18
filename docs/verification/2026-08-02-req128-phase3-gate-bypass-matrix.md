@@ -11,7 +11,7 @@ review_after: 2026-11-02
 **写不出绕过配方的闸判为假闸，不许留在表里充数。**
 
 本表是 `#783`(T5) 的收口件：把散在三处的绕过记录合成一份，并**点名今天还没有记录的闸**。
-散处分别是 —— T1 在 PR [`#786`](https://github.com/jinjunnn/alpha-code/pull/786) 正文的 B1–B11、
+散处分别是 —— T1 在 PR [`#786`](https://github.com/impharaon/alpha-code/pull/786) 正文的 B1–B11、
 T2 在 [`2026-08-02-req128-t2-gate-bypass-experiments.md`](2026-08-02-req128-t2-gate-bypass-experiments.md)
 的 13 条、以及本票新做的 A–E 五条。
 

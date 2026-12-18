@@ -7,8 +7,8 @@ summary: 2026-08-11 在 PR #908 上取证：detect 失败时依赖它的四个�
 ---
 # `detect` 失败时四道必需检查到底呈现成什么(`#895` 取证)
 
-日期:2026-08-11 · 取证载体:PR [#908](https://github.com/jinjunnn/alpha-code/pull/908) ·
-仓库:`jinjunnn/alpha-code` · 目标分支:`alpha`
+日期:2026-08-11 · 取证载体:PR [#908](https://github.com/impharaon/alpha-code/pull/908) ·
+仓库:`impharaon/alpha-code` · 目标分支:`alpha`
 
 ## 为什么要做这次取证
 
@@ -19,7 +19,7 @@ summary: 2026-08-11 在 PR #908 上取证：detect 失败时依赖它的四个�
 这件事官方文档有说法,本仓的判据不认文档 —— 判据是「跑一遍那个装着的版本」。
 所以这里在一条真实 PR 上,用真实的分支保护设置,把四种状态各量了一次。
 
-取证时的分支保护(`gh api repos/jinjunnn/alpha-code/branches/alpha/protection`):
+取证时的分支保护(`gh api repos/impharaon/alpha-code/branches/alpha/protection`):
 required contexts 恰为四条 —— `north-star guard (zero upstream edits)` /
 `typecheck (alpha packages)` / `unit tests (alpha packages)` / `docs gate`;
 `detect changes` **不在**其中;`strict=false`;`enforce_admins=false`;无 required reviews。
@@ -49,10 +49,10 @@ required contexts 恰为四条 —— `north-star guard (zero upstream edits)` /
 行 1 的原始输出:
 
 ```
-$ gh api repos/jinjunnn/alpha-code/pulls/908 --jq '{mergeable, mergeable_state}'
+$ gh api repos/impharaon/alpha-code/pulls/908 --jq '{mergeable, mergeable_state}'
 {"mergeable":true,"mergeable_state":"unstable"}
 
-$ gh api repos/jinjunnn/alpha-code/commits/3dd4c77d2/check-runs
+$ gh api repos/impharaon/alpha-code/commits/3dd4c77d2/check-runs
 north-star guard (zero upstream edits)   conclusion=skipped
 docs gate                                conclusion=skipped
 typecheck (alpha packages)               conclusion=skipped

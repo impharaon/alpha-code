@@ -1,6 +1,6 @@
 # REQ-102 A 侧取证:Extension CAS + packaged seed + mark/sweep GC(2026-07-13,S49)
 
-- Issue:jinjunnn/alpha-code#194(parent jinjunnn/alpha-work#5)
+- Issue:impharaon/alpha-code#194(parent impharaon/alpha-work#5)
 - 分支:`feat/194-req102-seed-cas`(worktree,基于 origin/alpha @ 3bdc5b90)
 - B 侧输入:alpha-web `contracts/extension-seed/CONTRACT.md` + `seed-lock.v1.schema.json`
   (landed @ alpha-web `2a4c4f7`);消费契约 A 侧落点:`docs/contracts/extension-cas-seed.md`

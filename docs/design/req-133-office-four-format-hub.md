@@ -10,9 +10,9 @@ review_after: 2027-02-13
 
 # REQ-133 Alpha first-party four-format Office connectors
 
-Parent requirement: [jinjunnn/alpha-work#64](https://github.com/jinjunnn/alpha-work/issues/64). Decision:
-[jinjunnn/alpha-code#1005](https://github.com/jinjunnn/alpha-code/issues/1005). Implementation:
-[jinjunnn/alpha-code#1006](https://github.com/jinjunnn/alpha-code/issues/1006).
+Parent requirement: [impharaon/alpha-work#64](https://github.com/impharaon/alpha-work/issues/64). Decision:
+[impharaon/alpha-code#1005](https://github.com/impharaon/alpha-code/issues/1005). Implementation:
+[impharaon/alpha-code#1006](https://github.com/impharaon/alpha-code/issues/1006).
 
 ## Ground truth
 
@@ -53,7 +53,7 @@ The catalog ids, server names, tools, pins, and exact command arrays are one map
 | PowerPoint | `mcp:alpha-powerpoint` / `alpha-powerpoint` | `read_pptx`, `write_pptx` via `python-pptx==1.0.2`               | `["uv","run","--no-project","--with","python-pptx==1.0.2","{alphaResources}/office-mcp/server.py","powerpoint","{workspace}"]`                 |
 | PDF        | `mcp:alpha-pdf` / `alpha-pdf`               | `read_pdf`, `write_pdf` via `pypdf==6.16.1` + `reportlab==5.0.0` | `["uv","run","--no-project","--with","pypdf==6.16.1","--with","reportlab==5.0.0","{alphaResources}/office-mcp/server.py","pdf","{workspace}"]` |
 
-> **Superseded command shape (2026-10-30, [alpha-code#1564](https://github.com/jinjunnn/alpha-code/issues/1564)).**
+> **Superseded command shape (2026-10-30, [alpha-code#1564](https://github.com/impharaon/alpha-code/issues/1564)).**
 > The `uv run --with …` arrays above are no longer what runs. The four entries now persist only main's
 > template `["{alphaResources}/office-runtime/bin/python3","-I","-B","{alphaResources}/office-mcp/server.py",<format>,"{workspace}"]`,
 > backed by an app-bundled Python runtime whose five top-level packages (the pins above) and their full
@@ -104,9 +104,9 @@ remains an optional, secondary read/conversion connector.
 
 The parent requirement remains the acceptance owner's manual close and is never a PR `Fixes`
 target. The DECIDE child owns this accepted four-section baseline. The alpha-code CODE child
-`jinjunnn/alpha-code#1006` owns the bundled server, packaged-resource wiring, main install/write
+`impharaon/alpha-code#1006` owns the bundled server, packaged-resource wiring, main install/write
 policy, office advisory gates, `office-docs`, and deterministic local tests; its PR uses `Fixes
-jinjunnn/alpha-code#1006` and `Refs jinjunnn/alpha-work#64`.
+impharaon/alpha-code#1006` and `Refs impharaon/alpha-work#64`.
 
 The alpha-web CODE child linked from the parent owns four signed catalog entries, `source: "alpha"`,
 curation/intake decisions, shelf visibility, glyph/source presentation, and catalog guards. It copies

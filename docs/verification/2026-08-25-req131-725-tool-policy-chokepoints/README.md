@@ -10,10 +10,10 @@ review_after: 2026-11-25
 
 # alpha-code#725 · REQ-131 双咽喉取证
 
-票:[alpha-code#725](https://github.com/jinjunnn/alpha-code/issues/725) ·
-父需求:[alpha-code#723](https://github.com/jinjunnn/alpha-code/issues/723)(REQ-131) ·
-已批基线:[#724 的 DECIDE 终局评论](https://github.com/jinjunnn/alpha-code/issues/724#issuecomment-5311889096) ·
-identity 合同:[#731](https://github.com/jinjunnn/alpha-code/issues/731) / ADR-041
+票:[alpha-code#725](https://github.com/impharaon/alpha-code/issues/725) ·
+父需求:[alpha-code#723](https://github.com/impharaon/alpha-code/issues/723)(REQ-131) ·
+已批基线:[#724 的 DECIDE 终局评论](https://github.com/impharaon/alpha-code/issues/724#issuecomment-5311889096) ·
+identity 合同:[#731](https://github.com/impharaon/alpha-code/issues/731) / ADR-041
 
 被测树:`alpha-code` 分支 `ac-725`,base `alpha` @ `c3d0d0569`。**未改任何生产代码**;
 本目录只有探针说明与结果,探针本体在
@@ -23,9 +23,9 @@ identity 合同:[#731](https://github.com/jinjunnn/alpha-code/issues/731) / ADR-
 
 > **2026-08-25 落地附注(#1129)**:本节以下的结论是对 base `alpha@c3d0d0569` 的取证记录,
 > 保持原样。执行咽喉的 identity 三态(E1/E2 + E3 去重 + E4/E6 前置 ask)已由
-> [#1129](https://github.com/jinjunnn/alpha-code/issues/1129) 落地(公共 `register()` 上的
+> [#1129](https://github.com/impharaon/alpha-code/issues/1129) 落地(公共 `register()` 上的
 > identityGate;#1121 的 B2/B3/B4/B6/B10/B11 与 #1122 的 B9/B13 —— 后者由
-> [#1128](https://github.com/jinjunnn/alpha-code/issues/1128) 修)。落地树上本探针实测
+> [#1128](https://github.com/impharaon/alpha-code/issues/1128) 修)。落地树上本探针实测
 > **23 PASS / 0 FAIL**;按基线 §9 重写完整矩阵与打包证据仍归 #725 VERIFY 复跑,本附注不代替它。
 
 **票面标题的那句话,今天只有一半成立。**
@@ -41,13 +41,13 @@ identity 合同:[#731](https://github.com/jinjunnn/alpha-code/issues/731) / ADR-
 
 两张窄票,各自 `Refs alpha-code#723`:
 
-- [#1121](https://github.com/jinjunnn/alpha-code/issues/1121) —— E1/E2 执行咽喉不接 identity 三态(B2/B3/B4/B6/B10/B11)
-- [#1122](https://github.com/jinjunnn/alpha-code/issues/1122) —— `approved` 既无会话作用域也无上限概念(B9/B13)
+- [#1121](https://github.com/impharaon/alpha-code/issues/1121) —— E1/E2 执行咽喉不接 identity 三态(B2/B3/B4/B6/B10/B11)
+- [#1122](https://github.com/impharaon/alpha-code/issues/1122) —— `approved` 既无会话作用域也无上限概念(B9/B13)
 
 ## 1. 覆盖边界 —— 本目录**没有**证明什么
 
 票面 Covers 写的是「REQ-131 AC1–AC8」。**本轮实际只覆盖其中四条半**,原因是
-[#724](https://github.com/jinjunnn/alpha-code/issues/724) 终局决策里列出的三张 CODE 子票
+[#724](https://github.com/impharaon/alpha-code/issues/724) 终局决策里列出的三张 CODE 子票
 (策略 resolver / 双闸接线 / Settings)**至今没有被建出来**(2026-08-25 全库检索 `REQ-131`
 只有 #723/#724/#725/#726/#731)。没有 policy resolver 就没有作用域、持久化、fail-safe 默认
 与 Settings 可测。
@@ -227,7 +227,7 @@ R1 PASS,并带一条负向对照(没写进 config 的 identity 仍然是 `allow`
 
 ## 7. 参考
 
-- 已批基线:[#724](https://github.com/jinjunnn/alpha-code/issues/724) 的 DECIDE 终局评论
+- 已批基线:[#724](https://github.com/impharaon/alpha-code/issues/724) 的 DECIDE 终局评论
   (E1–E7 处置表在 §6,三态与默认在 §2,作用域合成在 §4)
 - identity 合同:`packages/schema/src/tool-identity.ts` / `.claude/rules/adrs/ADR-041-tool-identity-ledger.md`
 - 姊妹闸门(别名双射,已在仓内且是真闸门):

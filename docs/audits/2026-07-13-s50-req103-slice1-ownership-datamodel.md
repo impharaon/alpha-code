@@ -1,6 +1,6 @@
 # REQ-103 切片 1 取证:五维所有权 schema + 三态分离数据面(2026-07-13,S50)
 
-- Issue:jinjunnn/alpha-code#195(parent jinjunnn/alpha-code#212;§1 五维所有权 / §2 三态分离)
+- Issue:impharaon/alpha-code#195(parent impharaon/alpha-code#212;§1 五维所有权 / §2 三态分离)
 - 分支:`feat/195-req103-hub-governance`(worktree,基于 origin/alpha @ a04b7dbf,含 REQ-088/102)
 - 范围:仅数据面(shared schema + 推导纯函数 + 主进程只读聚合)。零 Hub UI 改动、零新增
   preload/IPC 通道(下一切片接线)、零冻结面触碰。

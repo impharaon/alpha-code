@@ -1,10 +1,10 @@
 # Changelog
 
 > 只记**用户可见**变化(功能 / 修复 / 安全 / 性能);内部债务与未来承诺只进
-> [GitHub Issues](https://github.com/jinjunnn/alpha-code/issues)，不得写入历史
+> [GitHub Issues](https://github.com/impharaon/alpha-code/issues)，不得写入历史
 > `BACKLOG.md`。
 > 写入时机：用户可见实现 PR 写入 `[Unreleased]`；实际发布时移动到日期和
-> 版本标题。具体流程见 [Alpha documentation SOP](https://github.com/jinjunnn/alpha-work/blob/main/governance/documentation-sop.md)。
+> 版本标题。具体流程见 [Alpha documentation SOP](https://github.com/impharaon/alpha-work/blob/main/governance/documentation-sop.md)。
 
 ## [Unreleased]
 
@@ -230,7 +230,7 @@
 
 - **定制中心的说明和出错提示改成更好懂的话**(#1508)——安装、启用和云端任务的提示说明当前情况与下一步操作，减少内部术语。
 - **界面里的品牌名称统一为 Code Puppy**(#1506 #1507 #1513)——包括平台模型名称和残留的用户提示。
-- **下载文件与定制命令使用 Code Puppy 名称**([#1513](https://github.com/jinjunnn/alpha-code/issues/1513))——mac 安装包使用 `code-puppy-mac-<arch>` 前缀，随包定制技能改为 `/customize-code-puppy`。
+- **下载文件与定制命令使用 Code Puppy 名称**([#1513](https://github.com/impharaon/alpha-code/issues/1513))——mac 安装包使用 `code-puppy-mac-<arch>` 前缀，随包定制技能改为 `/customize-code-puppy`。
 
 ### Fixed
 

@@ -40,7 +40,7 @@ last_reviewed: 2026-11-10
 
 ## 业务规则
 
-- **BR-01** 打开任一会话,整页(顶栏/左栏/时间线/输入框/右栏)呈现已批稿形态,无双 header。**范围不含** Markdown 引擎层 F3/F4/F5（表格头底色/代码块语言头条/链接配色）——已正式转交后继 [#592](https://github.com/jinjunnn/alpha-code/issues/592)（搁置至 2026-08-21 复审）。证明:V1 视觉矩阵（除 F3–F5）。
+- **BR-01** 打开任一会话,整页(顶栏/左栏/时间线/输入框/右栏)呈现已批稿形态,无双 header。**范围不含** Markdown 引擎层 F3/F4/F5（表格头底色/代码块语言头条/链接配色）——已正式转交后继 [#592](https://github.com/impharaon/alpha-code/issues/592)（搁置至 2026-08-21 复审）。证明:V1 视觉矩阵（除 F3–F5）。
 - **BR-02** 右栏审查/文件/终端/产物四面板可切换且形态符合已批稿;审查含统一/拆分与两种空态。证明:面板行为测试 + V1。
 
 规则据下表原条款摘录；历史删改与后续裁决仍按「用户与范围」限定。
@@ -51,10 +51,10 @@ last_reviewed: 2026-11-10
 
 | ID | Given / When / Then（历史原文） | 依据 |
 | --- | --- | --- |
-| AC-01 | 打开任一会话,整页(顶栏/左栏/时间线/输入框/右栏)呈现已批稿形态,无双 header。**范围不含** Markdown 引擎层 F3/F4/F5（表格头底色/代码块语言头条/链接配色）——已正式转交后继 [#592](https://github.com/jinjunnn/alpha-code/issues/592)（搁置至 2026-08-21 复审）。证明:V1 视觉矩阵（除 F3–F5）。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
+| AC-01 | 打开任一会话,整页(顶栏/左栏/时间线/输入框/右栏)呈现已批稿形态,无双 header。**范围不含** Markdown 引擎层 F3/F4/F5（表格头底色/代码块语言头条/链接配色）——已正式转交后继 [#592](https://github.com/impharaon/alpha-code/issues/592)（搁置至 2026-08-21 复审）。证明:V1 视觉矩阵（除 F3–F5）。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
 | AC-02 | 右栏审查/文件/终端/产物四面板可切换且形态符合已批稿;审查含统一/拆分与两种空态。证明:面板行为测试 + V1。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
 | AC-03 | 时间线各消息类型以 alpha 组件渲染,零上游 session DOM 依赖。**范围不含** Markdown 引擎层 F3/F4/F5（同上，转交 #592）。证明:生产入口挂载断言测试 + V1（除 F3–F5）。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
-| AC-04 | 会话页 composer 与首页同源组件直挂(无 Portal 接管);任务 dock 可用;审批走唯一 Permission surface（[#619](https://github.com/jinjunnn/alpha-code/issues/619) 裁决：审批非 dock）。证明:composer/dock fail-closed 测试 + V1。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
+| AC-04 | 会话页 composer 与首页同源组件直挂(无 Portal 接管);任务 dock 可用;审批走唯一 Permission surface（[#619](https://github.com/impharaon/alpha-code/issues/619) 裁决：审批非 dock）。证明:composer/dock fail-closed 测试 + V1。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
 | AC-05 | 上游 session 叶布局变更(如 newLayoutDesigns 翻转)不影响 alpha 会话页形态。证明:零上游 import/选择器静态断言测试。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
 | AC-06 | alpha 会话页崩溃时进入 Alpha Recovery(REQ-090 合同)且不影响其他 surface。**不再要求**上游叶经 `ALPHA_SURFACE_*` env/userData pin 可达（REQ-089 hard-cut 已删除该逃生阀）。证明:surface-boundary 测试。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |
 | AC-07 | manifest lineage(session/composer/timeline)= alpha 且 PAGE-MAP 同步。证明:manifest 测试。 | [原票](https://github.com/impharaon/alpha-code/issues/538) · [最后裁决](https://github.com/impharaon/alpha-code/issues/538#issuecomment-5311565911) |

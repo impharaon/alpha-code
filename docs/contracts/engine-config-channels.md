@@ -183,7 +183,7 @@ codepuppy.jsonc 而不是目录。方案基线
   `catalogRegistryChannel()` 抛错炸掉整份 v1 注入;②picker 已切 v2 `/api/model`
   而 v2 读不到任何 alpha 注入通道。修复即本契约现行方案。
 - 双通道是过渡态。收敛(撤 v1 注入、归一 v2 文件通道)由触发条件票跟踪:
-  [alpha-code#523](https://github.com/jinjunnn/alpha-code/issues/523)——上游把
+  [alpha-code#523](https://github.com/impharaon/alpha-code/issues/523)——上游把
   推理与 secret 解析迁至 v2 之前不动手。
 - 每次 rolling-pin 上游 sync 后,若 v1/v2 消费面分工有变(尤其推理链或变量解析),
   先更新本契约再改注入实现。

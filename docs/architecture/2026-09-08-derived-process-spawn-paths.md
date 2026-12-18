@@ -12,7 +12,7 @@ review_after: 2026-12-09
 
 # 票面写的两条路里,有一条的机理是错的
 
-[`#1286`](https://github.com/jinjunnn/alpha-code/issues/1286)(REQ-159)开工前要回答四问。
+[`#1286`](https://github.com/impharaon/alpha-code/issues/1286)(REQ-159)开工前要回答四问。
 本文档是那四问的**实跑**答案,以及一张比票面更宽的通路枚举。
 
 票面的现状坐标里有一句需要更正:MCP stdio **不是**「经 `@opencode-ai/core/cross-spawn-spawner`
@@ -310,7 +310,7 @@ CLI-only 与构建脚本单列。
 
 本文档**本次实测**的是第 4/5/6/7 行(§2.2–§2.4)。第 1/2 行的「是」继承自
 [`2026-08-23-shell-sandbox-seam.md`](2026-08-23-shell-sandbox-seam.md) §2.2–§2.4 与
-[`#1144`](https://github.com/jinjunnn/alpha-code/issues/1144) 的打包实测;**第 3 行的「是」是读源码得出的**
+[`#1144`](https://github.com/impharaon/alpha-code/issues/1144) 的打包实测;**第 3 行的「是」是读源码得出的**
 (`prompt.ts:1442` 取 `Shell.preferred(cfg.shell)`,`:1446` 把它当 `shell:` 选项交给 cross-spawn),
 **本次没有实跑**。第 8–15 行只做了 import 点实读,没有跑围栏语料。
 
@@ -350,7 +350,7 @@ node-pty 三种互不相干的创建原语。所以在**这一层**上「一次�
   出货 sidecar 由 `packages/ui-mac/src/main/server.ts:295` 的 `utilityProcess.fork` 起,是 **node** ⇒
   跑的是 `pty.node.ts`(`@lydell/node-pty`)。§2.4 里**与运行时无关**的部分是 `pty.ts:167` 那行
   shell 选择(纯 JS,两条运行时同一份);**未验证**的是 node-pty 对 wrapper 的 exec 行为是否与
-  bun-pty 逐格一致。要闭合就得在打包产物上跑,同 [`#1076`](https://github.com/jinjunnn/alpha-code/issues/1076) 的形态。
+  bun-pty 逐格一致。要闭合就得在打包产物上跑,同 [`#1076`](https://github.com/impharaon/alpha-code/issues/1076) 的形态。
 - **未验证:真实插件 `config` hook 与 MCP state 物化的时序。** §2.5 的 `cfg.mcp` 改写是在测试体里做的,
   时机由我控制;生产里 hook 跑在插件加载(`plugin/index.ts:254`),而 MCP 的 `InstanceState` 是
   **首次使用时**才物化。两者的先后没有实测。C1′ 若被选中,这是必须先跑的一格。

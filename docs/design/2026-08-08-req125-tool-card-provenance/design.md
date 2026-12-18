@@ -4,10 +4,10 @@ slug: req125-tool-card-provenance
 date: 2026-08-08
 status: accepted
 relates:
-  - jinjunnn/alpha-code#538(REQ-125)
-  - jinjunnn/alpha-code#722(DECIDE)
-  - jinjunnn/alpha-code#731(accepted stable tool identity)
-  - jinjunnn/alpha-code#724(REQ-131 policy consumer; out of scope)
+  - impharaon/alpha-code#538(REQ-125)
+  - impharaon/alpha-code#722(DECIDE)
+  - impharaon/alpha-code#731(accepted stable tool identity)
+  - impharaon/alpha-code#724(REQ-131 policy consumer; out of scope)
 ---
 
 # 全来源工具卡展示与来源快照基线
@@ -182,14 +182,14 @@ type ToolDisplaySnapshotV1 = {
 
 ## 8. 后续实现切片
 
-1. **P1 · 快照写入（[#878](https://github.com/jinjunnn/alpha-code/issues/878)）**：
+1. **P1 · 快照写入（[#878](https://github.com/impharaon/alpha-code/issues/878)）**：
    在 #731 L3 identity 接线之上，于每次调用创建点冻结
    `identity + technicalId + authority (+ billing fact when authoritative)`；持久化 / SDK /
    replay 用例覆盖 delete / rename / rebind。
-2. **P1 · 展示规则与 redactor（[#879](https://github.com/jinjunnn/alpha-code/issues/879)）**：
+2. **P1 · 展示规则与 redactor（[#879](https://github.com/impharaon/alpha-code/issues/879)）**：
    renderer 改为 identity 驱动；建立最小宿主规则表与 typed redactors；unknown /
    third-party generic 完全 metadata-only。
-3. **P1 · 卡片 UI（[#587](https://github.com/jinjunnn/alpha-code/issues/587)）**：
+3. **P1 · 卡片 UI（[#587](https://github.com/impharaon/alpha-code/issues/587)）**：
    来源徽标、人类标题、安全通用卡、折叠开发者详情；本增量帧已在批准时合入
    `current/conversation-timeline/design.html#tool-provenance`。
 4. **P1 · 反例门**：T1–T8 已按责任面分配给 #878（T3–T4）、#879

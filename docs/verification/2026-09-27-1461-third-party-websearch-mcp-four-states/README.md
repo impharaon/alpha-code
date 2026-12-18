@@ -9,7 +9,7 @@ last_reviewed: 2026-09-27
 
 # `alpha-code#1461` · 第三方搜网插件 × 四种账户态
 
-票:[`alpha-code#1461`](https://github.com/jinjunnn/alpha-code/issues/1461)(ADR-046 D6 的 VERIFY)·
+票:[`alpha-code#1461`](https://github.com/impharaon/alpha-code/issues/1461)(ADR-046 D6 的 VERIFY)·
 被测断言:[`ADR-046`](../../../.claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md) **D6** ·
 前作:[`#1433`](../2026-09-24-1433-four-account-states-websearch/README.md)(只覆盖我们自己的两条腿)
 

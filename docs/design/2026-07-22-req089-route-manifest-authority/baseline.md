@@ -13,7 +13,7 @@ review_after: 2027-01-16
 版本化的 route manifest 成为**驱动** Web Router + MemoryRouter + deep link + 所有导航
 helper 的**唯一权威**(#204 AC2),使上游不能与 Alpha 各自持有一半路由真相。
 
-权威父票 = [#204](https://github.com/jinjunnn/alpha-code/issues/204)。本基线受其 AC1–AC7
+权威父票 = [#204](https://github.com/impharaon/alpha-code/issues/204)。本基线受其 AC1–AC7
 约束,并采纳其"过时性结论":旧"保留 `LegacyRouteAbiV1` aliases"已作废 → **硬切**
 (删除 alias 层;不迁移未发布旧 URL)。这是 no-backcompat 主权立场,不是过度设计。
 

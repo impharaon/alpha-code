@@ -7,7 +7,7 @@
 
 | ID | 证据 |
 |---|---|
-| D10 | 实读 `packages/ui-mac/package.json`:license:MIT / author / repository(jinjunnn/alpha-code)俱在 |
+| D10 | 实读 `packages/ui-mac/package.json`:license:MIT / author / repository(impharaon/alpha-code)俱在 |
 | REQ-026 | `alphacodeone.com/getting-started` 线上 200(nginx),装-登-用内容实测(关键词:下载×27/登录×37/安装×11) |
 
 ## 桶 α — 证据已基本存在,复核需求档验收句后即可翻(候选 ~7)

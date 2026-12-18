@@ -39,7 +39,7 @@
 
 ### 1.3 Artifact：alpha-work#1/#2 已有实现
 
-以下均为 `[Alpha fork 既有]`，对应已关闭的 [#184](https://github.com/jinjunnn/alpha-code/issues/184)、[#185](https://github.com/jinjunnn/alpha-code/issues/185) 及后续配额工作 [#279](https://github.com/jinjunnn/alpha-code/issues/279)：
+以下均为 `[Alpha fork 既有]`，对应已关闭的 [#184](https://github.com/impharaon/alpha-code/issues/184)、[#185](https://github.com/impharaon/alpha-code/issues/185) 及后续配额工作 [#279](https://github.com/impharaon/alpha-code/issues/279)：
 
 - `cloud-artifact-descriptor.ts`：
   - 当前手写了一份 ArtifactDescriptor mirror 和宽松 validator。

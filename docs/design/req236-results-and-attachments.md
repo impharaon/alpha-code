@@ -10,7 +10,7 @@ review_after: 2027-01-30
 
 # REQ-236 方案基线:云端生图、产物交付与输入文件
 
-本基线服务 [alpha-work#118](https://github.com/jinjunnn/alpha-work/issues/118) 的 T12–T16 与 T17 的
+本基线服务 [alpha-work#118](https://github.com/impharaon/alpha-work/issues/118) 的 T12–T16 与 T17 的
 「各文件类型解析路径、模型读取能力、本机/云端边界」那一半,对应父 AC4、AC5、AC6。它是这些项**升 Ready 的门**,
 不是实现记录;任何一节都不表示代码已改、已部署或已验证。方案审 R1(Codex)的逐条处置见 §八。
 

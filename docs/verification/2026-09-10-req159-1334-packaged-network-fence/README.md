@@ -9,8 +9,8 @@ last_reviewed: 2026-09-10
 
 # alpha-code#1334 · 网络轴在整进程围栏上的取证
 
-票:[alpha-code#1334](https://github.com/jinjunnn/alpha-code/issues/1334) ·
-父需求:[alpha-code#1073](https://github.com/jinjunnn/alpha-code/issues/1073)(REQ-137)·
+票:[alpha-code#1334](https://github.com/impharaon/alpha-code/issues/1334) ·
+父需求:[alpha-code#1073](https://github.com/impharaon/alpha-code/issues/1073)(REQ-137)·
 结论文档:[`docs/architecture/2026-09-10-network-egress-on-process-fence.md`](../../architecture/2026-09-10-network-egress-on-process-fence.md) ·
 被重测的老勘破:[`2026-08-25-network-egress-seam.md`](../../architecture/2026-08-25-network-egress-seam.md)(`#1077`)·
 新接缝:[`2026-09-09-req159-process-fence.md`](../../architecture/2026-09-09-req159-process-fence.md) ·

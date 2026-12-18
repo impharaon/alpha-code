@@ -4,11 +4,11 @@ slug: req131-settings-tool-policy
 date: 2026-08-25
 status: approved
 relates:
-  - jinjunnn/alpha-code#723(REQ-131)
-  - jinjunnn/alpha-code#724(CLOSE_DECIDE 基线 §8/§9.3)
-  - jinjunnn/alpha-code#1130(本增量的实现票)
-  - jinjunnn/alpha-code#1128(已落地的三态 resolver / selector / 持久化)
-  - jinjunnn/alpha-code#1129(目录与执行咽喉;**inventory API 未交付**,见 §9)
+  - impharaon/alpha-code#723(REQ-131)
+  - impharaon/alpha-code#724(CLOSE_DECIDE 基线 §8/§9.3)
+  - impharaon/alpha-code#1130(本增量的实现票)
+  - impharaon/alpha-code#1128(已落地的三态 resolver / selector / 持久化)
+  - impharaon/alpha-code#1129(目录与执行咽喉;**inventory API 未交付**,见 §9)
 ---
 
 # 设置「工具」节 —— 按来源服务编辑工具三态

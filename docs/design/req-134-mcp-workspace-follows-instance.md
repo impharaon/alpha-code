@@ -10,8 +10,8 @@ review_after: 2027-02-13
 
 # REQ-134 Catalog MCP workspaces follow the current instance
 
-Parent requirement: [jinjunnn/alpha-code#1010](https://github.com/jinjunnn/alpha-code/issues/1010).
-Implementation: [jinjunnn/alpha-code#1011](https://github.com/jinjunnn/alpha-code/issues/1011).
+Parent requirement: [impharaon/alpha-code#1010](https://github.com/impharaon/alpha-code/issues/1010).
+Implementation: [impharaon/alpha-code#1011](https://github.com/impharaon/alpha-code/issues/1011).
 
 ## Ground truth
 
@@ -71,7 +71,7 @@ its existing containment checks to every tool path.
 
 The implementation child owns the engine substitution, Hub and planner transport removal, Office
 policy compatibility, boot migration, source-order anchor, and deterministic tests. Its pull request
-closes only `jinjunnn/alpha-code#1011` and references the parent without closing it.
+closes only `impharaon/alpha-code#1011` and references the parent without closing it.
 
 Evidence is split at the behavior choke points: real stdio lifecycle tests observe child argv;
 planner and policy tests observe the durable marker and unknown-grant refusal; the Hub component test

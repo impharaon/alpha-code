@@ -11,9 +11,9 @@ review_after: 2026-11-04
 
 # 外部包适配为 Alpha 声明 —— 方案基线
 
-承接票:[`alpha-web#98`](https://github.com/jinjunnn/alpha-web/issues/98)(Claude Code 适配器)、
-[`alpha-web#96`](https://github.com/jinjunnn/alpha-web/issues/96)(OpenAI/Codex 适配器)。
-父需求:[`alpha-work#49`](https://github.com/jinjunnn/alpha-work/issues/49)。
+承接票:[`alpha-web#98`](https://github.com/impharaon/alpha-web/issues/98)(Claude Code 适配器)、
+[`alpha-web#96`](https://github.com/impharaon/alpha-web/issues/96)(OpenAI/Codex 适配器)。
+父需求:[`alpha-work#49`](https://github.com/impharaon/alpha-work/issues/49)。
 权威裁决:[`ADR-040`](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)。
 
 > 本稿是 REQ-128 Phase 4 被否决之后的新主线;被否决的那一份(Catalog 托管的 OpenCode Plugin)

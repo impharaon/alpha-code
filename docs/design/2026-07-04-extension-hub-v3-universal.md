@@ -276,17 +276,17 @@ relates: ADR-014, ADR-019, ADR-021, ADR-002, ADR-005, ADR-006, ADR-015, ADR-018
 
 - **D1 全局桥法:✅ 采纳推荐**——`~/.alpha` 真源 + `~/.opencode/<类>` symlink 桥(与项目级同构;原生 CLI 也可见)。
 - **D2 存量迁移:✅ 一次性迁移弹窗**(清单确认、可跳过、`ALPHA_LEGACY_INSTALL_ROOT=1` 逃生)。
-- **D3 自动化:✅ 只读档先行**;并要求**先制定完整需求、按优先级分步实现**——完整分期需求已落 [REQ-021](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-021-automations.md)(A1 只读 MVP → A2 增强 → A3 云档位)。
+- **D3 自动化:✅ 只读档先行**;并要求**先制定完整需求、按优先级分步实现**——完整分期需求已落 [REQ-021](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-021-automations.md)(A1 只读 MVP → A2 增强 → A3 云档位)。
 - **D4 术语(用户委托代决)→ 定为「插件」保名**:详情页/tab 副标题加一行澄清 + GLOSSARY 补「插件 vs 套件」。理由:改名收益小(引擎语义如此),牵动 i18n 与 ADR-014 措辞;澄清成本更低。
-- **D5 云端定时:✅ 立项 B 仓**——B 侧计划已写入 alpha-platform `docs/design/2026-07-04-cloud-scheduled-automations.md`(DECISIONS 记 PA-28 proposed);A 侧契约档 [REQ-022](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-022-cloud-schedules-platform.md)。**执行原则(用户):先计划后实现,当前阶段只审计+制定 A/B 两端完整方案,不开工实现。**
+- **D5 云端定时:✅ 立项 B 仓**——B 侧计划已写入 alpha-platform `docs/design/2026-07-04-cloud-scheduled-automations.md`(DECISIONS 记 PA-28 proposed);A 侧契约档 [REQ-022](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-022-cloud-schedules-platform.md)。**执行原则(用户):先计划后实现,当前阶段只审计+制定 A/B 两端完整方案,不开工实现。**
 
 ## 10. BACKLOG 登记(✅ 已于 2026-07-04 完成,计数器 → REQ-023)
 
-- **REQ-018**(P1)v3-M1 通用化地基 → [requirements/REQ-018](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-018-ext-hub-universality.md)
-- **REQ-019**(P2)v3-M2 详情页+生命周期+IA → [requirements/REQ-019](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-019-ext-hub-detail-lifecycle.md)
-- **REQ-020**(P2,仓 X)v3-M3 云集成 + ADR-021 §2 落地 → [requirements/REQ-020](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-020-ext-hub-cloud.md)
-- **REQ-021**(P2)自动化完整需求(A1/A2/A3 分期)→ [requirements/REQ-021](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-021-automations.md)
-- **REQ-022**(P2,仓 B)云端定时执行契约 → [requirements/REQ-022](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-022-cloud-schedules-platform.md)
+- **REQ-018**(P1)v3-M1 通用化地基 → [requirements/REQ-018](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-018-ext-hub-universality.md)
+- **REQ-019**(P2)v3-M2 详情页+生命周期+IA → [requirements/REQ-019](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-019-ext-hub-detail-lifecycle.md)
+- **REQ-020**(P2,仓 X)v3-M3 云集成 + ADR-021 §2 落地 → [requirements/REQ-020](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-020-ext-hub-cloud.md)
+- **REQ-021**(P2)自动化完整需求(A1/A2/A3 分期)→ [requirements/REQ-021](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-021-automations.md)
+- **REQ-022**(P2,仓 B)云端定时执行契约 → [requirements/REQ-022](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-022-cloud-schedules-platform.md)
 
 既有条目处置(已在 BACKLOG 执行):D3、D4 → dup 并入 REQ-018;E11 → dup 并入 REQ-019;B8 备注指向 REQ-018/019 为实现路径;REQ-006 的 O2 方向已定(Agent 进 tab、Command 不单列),随 REQ-006 转正写入 ADR-014 修订。
 

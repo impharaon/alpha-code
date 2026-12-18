@@ -1,6 +1,6 @@
 # REQ-144 方案基线:登录一次即可用一方云能力(含云 MCP),无需第二次交互式授权
 
-- 需求票:`jinjunnn/alpha-code#1188`(L 级,跨仓契约 + 安全面)
+- 需求票:`impharaon/alpha-code#1188`(L 级,跨仓契约 + 安全面)
 - 状态:方案基线(升 Ready 的门)。按 L 级流程,开发前对抗咨询 ≤1 轮后回写本文档。
 - 勘破输入:2026-08-30 跨仓只读勘破(alpha-code `req144-recon`,alpha-platform `11176caf0`,
   alpha-web `9b1ea4b71`);本基线撰写时(2026-08-30,alpha-code `e244fa18c`)对所有承重坐标

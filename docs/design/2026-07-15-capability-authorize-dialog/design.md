@@ -4,7 +4,7 @@ slug: capability-authorize-dialog
 date: 2026-07-15
 status: accepted(2026-07-15 用户批准:Q1 场景化文案、Q2 首装必弹、Q3 bundle 全有或全无均接受;实现落 PR 见 #348)
 relates:
-  - jinjunnn/alpha-code#348(REQ-100 capability→authorize 闸口,UI 部分)
+  - impharaon/alpha-code#348(REQ-100 capability→authorize 闸口,UI 部分)
   - 2026-07-04-extension-hub-v3-universal.md(approved-direction 基线)
   - ADR-030(安装恒 global,本稿不做 scope 分支)
 ---

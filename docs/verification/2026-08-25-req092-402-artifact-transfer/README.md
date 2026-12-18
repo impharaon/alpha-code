@@ -10,8 +10,8 @@ review_after: 2026-11-25
 
 # alpha-code#402 · REQ-092 传输矩阵取证
 
-票:[alpha-code#402](https://github.com/jinjunnn/alpha-code/issues/402) ·
-父需求:[alpha-work#1](https://github.com/jinjunnn/alpha-work/issues/1)(REQ-092,AC1–AC6)
+票:[alpha-code#402](https://github.com/impharaon/alpha-code/issues/402) ·
+父需求:[alpha-work#1](https://github.com/impharaon/alpha-work/issues/1)(REQ-092,AC1–AC6)
 
 被测树:`alpha-code` 分支 `ac-402`,base `alpha` @ `8ba7d11ec`。**未改任何生产代码**;
 本目录只有探针、夹具说明与结果。
@@ -39,10 +39,10 @@ review_after: 2026-11-25
 | 7 renderer IPC / log / manifest / 文件名扫描 | AC5 | **PASS** —— 真 3 MiB 下载后五个观测面零发现,扫描器先用已知的坏标定过 |
 
 四张窄票,各自 `Refs alpha-work#1`:
-[#1111](https://github.com/jinjunnn/alpha-code/issues/1111)(格 3 静默截断)·
-[#1112](https://github.com/jinjunnn/alpha-code/issues/1112)(格 5 同名覆盖)·
-[#1113](https://github.com/jinjunnn/alpha-code/issues/1113)(格 1 `result` 透传)·
-[#1114](https://github.com/jinjunnn/alpha-code/issues/1114)(格 2 峰值 RSS 超顶,带 `needs-decision`:
+[#1111](https://github.com/impharaon/alpha-code/issues/1111)(格 3 静默截断)·
+[#1112](https://github.com/impharaon/alpha-code/issues/1112)(格 5 同名覆盖)·
+[#1113](https://github.com/impharaon/alpha-code/issues/1113)(格 1 `result` 透传)·
+[#1114](https://github.com/impharaon/alpha-code/issues/1114)(格 2 峰值 RSS 超顶,带 `needs-decision`:
 先要 owner 裁「32 MiB 量的是驻留高水位还是活内存」)。
 
 ## 1. 这轮里量错过两次 —— 两次都是观测手段自己坏了
@@ -141,7 +141,7 @@ AC2 原文;内容摘要取 `/usr/bin/shasum`(第三方实现)。代码与常量�
   同模块的 `PUBLIC_RESULT_MAX_BYTES` 同样零消费者)。
 - **测不到**:MCP tool result 与模型 transcript。云 MCP 工具由平台的 MCP facade 提供,
   alpha-code 侧对这些结果**不施加任何契约**(同上两条轴)。这一半的真相在平台侧,
-  且父需求把它挂在尚未交付的 [`alpha-platform#51`](https://github.com/jinjunnn/alpha-platform/issues/51)。
+  且父需求把它挂在尚未交付的 [`alpha-platform#51`](https://github.com/impharaon/alpha-platform/issues/51)。
 
 原始输出:[`results/cell1-cell7.json`](results/cell1-cell7.json) 的 `cell1_status` / `cell1_list` /
 `cell1_adversarial`。
@@ -203,7 +203,7 @@ sha `62cee74b…`,而它**正是夹具前 1 MiB 的摘要**(独立用 python has
 原因是 undici 按 `Content-Length` 截流:客户端**从来没看见**多出来的字节 ⇒ 内存安全那一面是满足的,
 但「越界即 abort」在这条支上根本不会触发,而 `bytes === declaredLength` 让写入器判成成功。
 `descriptor` 无 `size` 无 `sha256` 是契约允许的形态(`verification.status: "unverified"`,
-抬头写明用于 legacy/超限省略)。→ [#1111](https://github.com/jinjunnn/alpha-code/issues/1111)。
+抬头写明用于 legacy/超限省略)。→ [#1111](https://github.com/impharaon/alpha-code/issues/1111)。
 
 **为什么既有单测没抓到**:`src/main/alpha-artifact-download.test.ts` 的
 「lying Content-Length (under-declares) → abort at cumulative overrun」用的是手搓的
@@ -260,7 +260,7 @@ sha `62cee74b…`,而它**正是夹具前 1 MiB 的摘要**(独立用 python has
   也就是:第一件的文件被第二件的字节静默替换;manifest 仍为第一件断言着一个已经不对的
   尺寸与摘要;第二件根本没进 manifest;而 renderer 被告知两次都成功。
   账本层**发现了**冲突,但发生在字节已经覆盖之后,且被降级成一条 `warn`。
-  → [#1112](https://github.com/jinjunnn/alpha-code/issues/1112)。
+  → [#1112](https://github.com/impharaon/alpha-code/issues/1112)。
 
   `reserveArtifactSavedName` 的 `isFree` 里 `if (exactNames.has(candidate)) return true` 是刻意的
   ——它服务的是 C5.4「同一件重下应覆盖」。缺的是区分依据:同一个精确名字**归属于另一个 artifactId**

@@ -5,10 +5,10 @@
 > 静态核对记录。所有 file:line 均指该基线下的工作树
 > (分支 `feat/180-183-184-product-ownership-s41`)。后续变化不改写本档,只在文末追加。
 >
-> - 需求:[REQ-005](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-005-frontend-takeover-closeout.md) ·
->   Issue [jinjunnn/alpha-code#214](https://github.com/jinjunnn/alpha-code/issues/214)
+> - 需求:[REQ-005](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-005-frontend-takeover-closeout.md) ·
+>   Issue [impharaon/alpha-code#214](https://github.com/impharaon/alpha-code/issues/214)
 > - 用途:本档是 **REQ-087 LegacySessionAdapter spike 的声明输入**
->   ([REQ-087](https://github.com/jinjunnn/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-087-legacy-session-adapter-spike.md) 交付物①「依赖拓扑清单」
+>   ([REQ-087](https://github.com/impharaon/alpha-code/blob/3024732c1e8cbc541df67abeea1f5d7693867023/docs/requirements/REQ-087-legacy-session-adapter-spike.md) 交付物①「依赖拓扑清单」
 >   的 timeline/diff/terminal/permission 部分)。
 > - 范围校正(REQ-005 2026-07-10 批注):本档只建立 characterization baseline,
 >   **不代表页面/路由/运行时所有权完成**;不新增任何 selector/observer/Portal。

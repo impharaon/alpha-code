@@ -207,7 +207,7 @@ snapshot 两条入口执行 package preview、四组 binding、main 重取重验
   持久/结果形状不记录值或值 digest；cancel、undeclared、tamper、stale、replay 均在
   transaction 或 secret 写入前 fail closed。`codepuppy.secret-prerequisite.v1` 因而已在
   Phase 1 main/IPC 入口兑现；renderer 的 attempt/preview/密钥采集入口由
-  [`alpha-code#732`](https://github.com/jinjunnn/alpha-code/issues/732) 交付，当前不宣称已全链兑现。
+  [`alpha-code#732`](https://github.com/impharaon/alpha-code/issues/732) 交付，当前不宣称已全链兑现。
 - 残余窗口(如实记录):密钥文件写入发生在事务外(userData 与事务根不同卷/不同圈禁域,
   file action 收不进)。崩溃于「版本目录已写、事务未提交」时留下无引用孤儿目录(0600,
   内容为用户本次亲自提交的值),等待 GC —— 不构成对既有安装的破坏面。

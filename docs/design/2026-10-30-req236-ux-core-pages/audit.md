@@ -4,7 +4,7 @@ slug: req236-ux-core-pages
 date: 2026-10-30
 status: draft
 relates:
-  - jinjunnn/alpha-work#118 T18(首页、对话、搜索、产物四页)与父 AC3
+  - impharaon/alpha-work#118 T18(首页、对话、搜索、产物四页)与父 AC3
   - docs/design/2026-10-30-req236-ux-core-pages/frame.html(本稿的现状 / 改后对照,浅深两套)
   - docs/design/current/conversation-timeline/design.html · current/session-workspace/design.html · current/artifact-workbench/design.html(继承的活稿)
   - docs/design/2026-10-30-req236-results-rail/frame.html · 2026-10-30-req236-image-card/frame.html(同期已批,本稿不重画)

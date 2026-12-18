@@ -9,13 +9,13 @@ related:
   - ADR-004
   - ADR-020
   - ADR-029
-issue: https://github.com/jinjunnn/alpha-code/issues/456
+issue: https://github.com/impharaon/alpha-code/issues/456
 ---
 
 # North-star guard 上游 delta — 逐文件裁决
 
 > 只读调查。裁决权归 owner;本文只判定与建议,不设计重构。
-> 追踪 Issue = [alpha-code#456](https://github.com/jinjunnn/alpha-code/issues/456)。
+> 追踪 Issue = [alpha-code#456](https://github.com/impharaon/alpha-code/issues/456)。
 
 ## 地面真相:21 个文件 = 一个提交 = 一个决定
 
@@ -25,7 +25,7 @@ origin/dev...origin/alpha -- $UPSTREAM_PATHS`,`UPSTREAM_PATHS = packages/{openco
 
 - `fd357d58` `feat(protocol): permission decisions gain immutable fingerprints and durable receipts (#433) (#437)`
 - 作者 `jinjunnn`(+ Claude Fable 5),2026-07-20;alpha-only(不在 `origin/dev`)。
-- 6-commit squash(1 实现 + 4 轮 review 加固 + 1 契约文档);实现 **REQ-090 AC3/AC8「补齐 Permission DTO 与幂等 reply 语义」**([#433](https://github.com/jinjunnn/alpha-code/issues/433) CLOSED,PR [#437](https://github.com/jinjunnn/alpha-code/pull/437) MERGED)。
+- 6-commit squash(1 实现 + 4 轮 review 加固 + 1 契约文档);实现 **REQ-090 AC3/AC8「补齐 Permission DTO 与幂等 reply 语义」**([#433](https://github.com/impharaon/alpha-code/issues/433) CLOSED,PR [#437](https://github.com/impharaon/alpha-code/pull/437) MERGED)。
 - 提交共动 36 个文件;只有 21 个落在守卫的 5 个包根内。其余落在 **未被守卫**的 `packages/{protocol,schema,client,httpapi-codegen}` 与 `docs/`(见文末「守卫盲区」)。
 
 其它 `git log` 里出现的 `3b638e4a` / `fcf404d7` / `e8e883d4` / `6c89687a` / `4245f3bf` 都是 **dev→alpha 的 merge/sync 提交**,不是 alpha 自有的实质改动。

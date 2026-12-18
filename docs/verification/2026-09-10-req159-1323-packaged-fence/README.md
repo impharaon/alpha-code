@@ -9,9 +9,9 @@ last_reviewed: 2026-09-10
 
 # alpha-code#1323 · REQ-159 U3 出货形态合成取证
 
-票:[alpha-code#1323](https://github.com/jinjunnn/alpha-code/issues/1323) ·
-父需求:[alpha-code#1286](https://github.com/jinjunnn/alpha-code/issues/1286)(REQ-159)·
-实现票:[alpha-code#1321](https://github.com/jinjunnn/alpha-code/issues/1321)(围栏落地,PR #1327)·
+票:[alpha-code#1323](https://github.com/impharaon/alpha-code/issues/1323) ·
+父需求:[alpha-code#1286](https://github.com/impharaon/alpha-code/issues/1286)(REQ-159)·
+实现票:[alpha-code#1321](https://github.com/impharaon/alpha-code/issues/1321)(围栏落地,PR #1327)·
 基线:[`docs/design/2026-09-09-req159-process-fence-baseline.md`](../../design/2026-09-09-req159-process-fence-baseline.md) §四 U3 / §五 子票 5 ·
 落地形状:[`docs/architecture/2026-09-09-req159-process-fence.md`](../../architecture/2026-09-09-req159-process-fence.md) §1 / §2 / §4 / §7 ·
 可写集:[`2026-09-08-derived-process-spawn-paths.md`](../../architecture/2026-09-08-derived-process-spawn-paths.md) §8.2(W1–W19)·

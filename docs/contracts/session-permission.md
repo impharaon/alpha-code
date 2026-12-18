@@ -100,7 +100,7 @@ point, such as a recursive merge that writes an attacker-controlled
 unreachable. Removing the precondition at its root would require freezing the
 built-in prototypes during startup. That work was evaluated and closed as not
 planned, as over-engineering for this project, in
-[#440](https://github.com/jinjunnn/alpha-code/issues/440): the attack needs
+[#440](https://github.com/impharaon/alpha-code/issues/440): the attack needs
 built-in prototypes to be polluted first, no injection point has been found, and
 freezing built-ins would touch the engine and many third-party dependencies,
 requiring a full audit and packaged verification for no observable

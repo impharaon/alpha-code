@@ -14,7 +14,7 @@ review_after: 2027-01-31
 本文所有 `file:line` 均在该提交上实读核对;换提交后行号可能漂移,但引用的符号名同时给出,
 按符号名重新定位。
 
-**决策票**:[jinjunnn/alpha-code#731](https://github.com/jinjunnn/alpha-code/issues/731)。
+**决策票**:[impharaon/alpha-code#731](https://github.com/impharaon/alpha-code/issues/731)。
 **消费票**:`#722`(REQ-125 展示方案)、`#724`(REQ-131 策略方案)。两票**引用**本文,
 不重新定义 identity。**前置修复**:`#726`(别名碰撞 fail-closed)——本文把它从"补丁"
 升级为"不变量",见 §2.4。

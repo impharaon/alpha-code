@@ -7,7 +7,7 @@ summary: "推理档位(`variant`)的可达面:谁能设、设错了会不会被�
 ---
 # 推理档位(`variant`)的可达面:谁能设、设错了会不会被告知
 
-> 2026-09-06 勘破,起因 [`#1249`](https://github.com/jinjunnn/alpha-code/issues/1249)
+> 2026-09-06 勘破,起因 [`#1249`](https://github.com/impharaon/alpha-code/issues/1249)
 > 「`--variant` 打在没有档位的模型上静默无效」。全部坐标当日实读,命令附在每节。
 > 结论落在这里是因为它决定了**这道缺陷要不要在 alpha 修、能在哪一层修** —— 而这个判断
 > 不在票面里,票面只描述了症状。

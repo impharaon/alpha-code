@@ -12,7 +12,7 @@ review_after: 2027-03-17
 
 # Hierarchical tool policy contract
 
-本契约是 `jinjunnn/alpha-code#724` CLOSE_DECIDE(2026-08-17)§2–§5 的实现落点,由
+本契约是 `impharaon/alpha-code#724` CLOSE_DECIDE(2026-08-17)§2–§5 的实现落点,由
 `#1128` 交付。它定义三态工具策略的**数据形状、合成语义与消费 API**;目录/执行咽喉
 的接线(E1–E6)归 `#1129`,Settings 编辑面归 `#1130`。V2 的会话审批(receipts /
 saved-rule)另见 [`session-permission.md`](session-permission.md),两者不共享引擎。

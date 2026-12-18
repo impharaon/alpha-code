@@ -1,6 +1,6 @@
 # REQ-103 切片 2a 取证:governance 只读 IPC + AC3 扩权闸 + AC4 硬边界钉测(2026-07-13,S50)
 
-- Issue:jinjunnn/alpha-code#195(parent jinjunnn/alpha-code#212;AC3 静默扩权阻断 / AC4 硬边界)
+- Issue:impharaon/alpha-code#195(parent impharaon/alpha-code#212;AC3 静默扩权阻断 / AC4 硬边界)
 - 分支:`feat/195-req103-hub-governance`(承接切片 1:五维所有权 + 三态数据面)
 - 范围:刻意收窄、零 UI —— ① governance 只读 IPC/preload 通道;② 更新/重装路径的静默扩权
   阻断闸(主进程);③ AC4 四条硬边界逐条取证 + 钉测。Hub UI(2b)与重确认对话(3)不在本切片。

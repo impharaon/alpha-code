@@ -1,6 +1,6 @@
 # REQ-087 Spike:LayoutController / LegacySessionAdapter 可行性与边界(2026-07-12)
 
-- Issue:jinjunnn/alpha-code#180(REQ-087,GitHub #202)
+- Issue:impharaon/alpha-code#180(REQ-087,GitHub #202)
 - 分支:`feat/180-183-184-product-ownership-s41`
 - 结论:**CONDITIONAL GO**(条件见 §8;核心缺口 = 合法导出通道 + live-engine characterization)
 - 原型代码:`packages/ui-mac/src/renderer/alpha-ui/session-spike/`(实验闸,永不默认启用)

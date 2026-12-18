@@ -13,7 +13,7 @@
 | ① 版本 | 0.1.0 → 0.1.1(PR #134) |
 | ② 打包 | 签名(Developer ID RQX6X6A635)+ **公证成功** |
 | ③ 三验 | stapler `validate action worked` · spctl `Notarized Developer ID` · dmg/zip/yml 三件齐 |
-| ④ Release | [v0.1.1](https://github.com/jinjunnn/alpha-code/releases/tag/v0.1.1)(dmg+zip+2 blockmap+latest-mac.yml,target alpha) |
+| ④ Release | [v0.1.1](https://github.com/impharaon/alpha-code/releases/tag/v0.1.1)(dmg+zip+2 blockmap+latest-mac.yml,target alpha) |
 | ⑤ feed | `releases/latest/download/latest-mac.yml` → **200** |
 
 ## 二、B9 更新链 → verified

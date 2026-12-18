@@ -10,7 +10,7 @@ review_after: 2026-11-20
 
 # alpha-code#1050 · 账本差分取证
 
-父需求：[alpha-work#50](https://github.com/jinjunnn/alpha-work/issues/50) AC4。
+父需求：[alpha-work#50](https://github.com/impharaon/alpha-work/issues/50) AC4。
 
 ## 结论
 

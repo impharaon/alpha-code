@@ -12,8 +12,8 @@ review_after: 2027-03-24
 
 # 云端识图的客户端半场(REQ-228 `#1419`)
 
-需求与 AC 见 jinjunnn/alpha-work#105;方案基线是 alpha-platform 的
-[`docs/design/2026-09-23-req228-cloud-vision.md`](https://github.com/jinjunnn/alpha-platform/blob/main/docs/design/2026-09-23-req228-cloud-vision.md)
+需求与 AC 见 impharaon/alpha-work#105;方案基线是 alpha-platform 的
+[`docs/design/2026-09-23-req228-cloud-vision.md`](https://github.com/impharaon/alpha-platform/blob/main/docs/design/2026-09-23-req228-cloud-vision.md)
 §2-B(客户端)与 §2-0 / §2-A(云端,`ap#484` 已上线)。本文只记**本仓落地时勘破出来的地面真相**与据此做的取舍;
 代码住在 [`packages/ext/src/cloud-vision.ts`](../../packages/ext/src/cloud-vision.ts)、
 [`cloud-vision-hooks.ts`](../../packages/ext/src/cloud-vision-hooks.ts)、[`vision-image.ts`](../../packages/ext/src/vision-image.ts),

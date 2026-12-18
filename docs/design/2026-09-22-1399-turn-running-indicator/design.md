@@ -4,7 +4,7 @@ slug: turn-running-indicator
 date: 2026-09-22
 status: accepted
 relates:
-  - jinjunnn/alpha-code#1399(本增量是其 Ready 门)
+  - impharaon/alpha-code#1399(本增量是其 Ready 门)
 ---
 
 # 一轮还在跑的时候,时间线里一直看得出来

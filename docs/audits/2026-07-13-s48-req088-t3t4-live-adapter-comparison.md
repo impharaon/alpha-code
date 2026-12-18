@@ -1,6 +1,6 @@
 # S48 REQ-088 T3+T4:live-engine characterization adapter 对比与性能预算判定(2026-07-13)
 
-- Issue:jinjunnn/alpha-code#181(REQ-088);spike 任务分解 T3/T4
+- Issue:impharaon/alpha-code#181(REQ-088);spike 任务分解 T3/T4
   (docs/audits/2026-07-12-req087-legacy-session-adapter.md §9)
 - 前置:C2 legacy 基线套件(`packages/ui-mac/test-live/req087/`,PR #243)、
   T2 AlphaSessionWorkspace 正式化(commit 5d6fc779/ae1db6e4)

@@ -12,8 +12,8 @@ review_after: 2027-02-13
 
 ## Ground truth
 
-Parent requirement: [jinjunnn/alpha-work#65](https://github.com/jinjunnn/alpha-work/issues/65).
-Desktop implementation: [jinjunnn/alpha-code#1012](https://github.com/jinjunnn/alpha-code/issues/1012).
+Parent requirement: [impharaon/alpha-work#65](https://github.com/impharaon/alpha-work/issues/65).
+Desktop implementation: [impharaon/alpha-code#1012](https://github.com/impharaon/alpha-code/issues/1012).
 
 Alpha already ships the first-party `mcp:alpha-excel` connector selected by REQ-133. The separate
 community `mcp:excel` card installs `excel-mcp-server`; it is neither the implementation nor the
@@ -24,7 +24,7 @@ a user contract.
 The checked-in `packages/ui-mac/src/renderer/extensions/alpha-catalog.json` is a generated offline
 snapshot and currently retains `mcp:excel`. Desktop behavior must deny that entry independently of
 its snapshot bytes. Catalog removal and the next signed snapshot are owned by
-[jinjunnn/alpha-web#155](https://github.com/jinjunnn/alpha-web/issues/155); alpha-code refreshes the
+[impharaon/alpha-web#155](https://github.com/impharaon/alpha-web/issues/155); alpha-code refreshes the
 snapshot only through `packages/ui-mac/scripts/sync-catalog-snapshot.mjs`, never by hand.
 
 ## Selected retirement
@@ -65,11 +65,11 @@ in particular, it does not copy them into an Alpha Excel workspace.
 ## Child split
 
 The parent requirement remains the acceptance owner's manual close and is never a PR `Fixes` target.
-The alpha-code child `jinjunnn/alpha-code#1012` owns desktop denial, boot teardown, removal of the old
+The alpha-code child `impharaon/alpha-code#1012` owns desktop denial, boot teardown, removal of the old
 workspace write policy, factory guidance, durable design, release note, and deterministic tests. Its
-PR uses `Fixes jinjunnn/alpha-code#1012` and `Refs jinjunnn/alpha-work#65`.
+PR uses `Fixes impharaon/alpha-code#1012` and `Refs impharaon/alpha-work#65`.
 
-The alpha-web child `jinjunnn/alpha-web#155` owns removal from the signed catalog; only its signed
+The alpha-web child `impharaon/alpha-web#155` owns removal from the signed catalog; only its signed
 output can refresh alpha-code's generated offline snapshot. This desktop child does not edit
 alpha-web, implement REQ-134 `{workspace}` spawn behavior, or change the archived Word/PowerPoint
 policy.

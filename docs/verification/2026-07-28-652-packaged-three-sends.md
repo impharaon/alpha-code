@@ -9,7 +9,7 @@ review_after: 2026-10-28
 
 # #652 打包版真机取证:同一会话连发三条(2026-07-28)
 
-覆盖 [#652](https://github.com/jinjunnn/alpha-code/issues/652) 的 **AC1 复现/AC6 打包验证**。
+覆盖 [#652](https://github.com/impharaon/alpha-code/issues/652) 的 **AC1 复现/AC6 打包验证**。
 本仓硬教训:dev 用 bun 测不出打包问题,而 #652 本身就只在打包版被撞到。
 
 被测件:`/Applications/alpha-code.app`,`bun run ship:mac` 于 2026-07-28 04:49 产出并安装,

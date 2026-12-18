@@ -4,9 +4,9 @@ slug: upload-consent-ux
 date: 2026-07-22
 status: draft(等 owner 评审;实现票见 alpha-code#225 / 父需求 alpha-work#10)
 relates:
-  - jinjunnn/alpha-code#225([Privacy] main-owned cloud upload manifest and consent token,UI 部分)
-  - jinjunnn/alpha-work#10(父需求:上云隐私边界)
-  - jinjunnn/alpha-platform#32(UploadManifestV1 + upload_consent 契约,已合并)
+  - impharaon/alpha-code#225([Privacy] main-owned cloud upload manifest and consent token,UI 部分)
+  - impharaon/alpha-work#10(父需求:上云隐私边界)
+  - impharaon/alpha-platform#32(UploadManifestV1 + upload_consent 契约,已合并)
   - 2026-07-15-capability-authorize-dialog(视觉与「同意时刻」基线)
   - ADR-021(代码上云数据边界:diff-only + secrets 过滤 + 体积上限 + consent 挂钩)
 ---

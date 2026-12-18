@@ -9,9 +9,9 @@ last_reviewed: 2026-08-21
 
 # REQ-109 #1053 — steady catalog-ready P95 recheck + first-install sample
 
-This is the evidence for [#1053](https://github.com/jinjunnn/alpha-code/issues/1053), a VERIFY
-child of [#857](https://github.com/jinjunnn/alpha-code/issues/857) under parent
-[#528](https://github.com/jinjunnn/alpha-code/issues/528). It reuses the method and discipline
+This is the evidence for [#1053](https://github.com/impharaon/alpha-code/issues/1053), a VERIFY
+child of [#857](https://github.com/impharaon/alpha-code/issues/857) under parent
+[#528](https://github.com/impharaon/alpha-code/issues/528). It reuses the method and discipline
 established in
 [`docs/verification/2026-08-06-req109-110-t7-runtime/`](../2026-08-06-req109-110-t7-runtime/README.md)
 (`probe.ts`, same directory) against current `alpha` HEAD.

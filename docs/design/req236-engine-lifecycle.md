@@ -18,7 +18,7 @@ review_after: 2027-01-30
 续凭证不再重启、文档工具随应用自带运行环境并且一个工具坏了不拖累别的、上游更新碰到我们接管的
 文件就停下来交给人审,不再静默合并。不做的话,上面这些中断和误报会照旧每天发生。
 
-本文是 [REQ-236](https://github.com/jinjunnn/alpha-work/issues/118) T24 §2.2/§2.3/§2.5、T17 出货依赖
+本文是 [REQ-236](https://github.com/impharaon/alpha-work/issues/118) T24 §2.2/§2.3/§2.5、T17 出货依赖
 那一半、T07 引擎侧那一半的 L 级方案基线,以 [运行权威架构稿](codepuppy-runtime-authority.md) 为起点
 (逐条复核见 §1.6)。源码基线:正式版 0.1.22 = `393a35c2a`。本版已吸收 Codex 方案审 R1 的 F1–F8、Q1–Q4
 与两条 ARCH-NOTE,以及网络、权限两条兄弟 lane 的冻结接口(各处标注)。`docs/architecture/constraints.md`

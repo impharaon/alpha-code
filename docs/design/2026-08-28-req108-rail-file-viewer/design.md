@@ -4,11 +4,11 @@ slug: req108-rail-file-viewer
 date: 2026-08-28
 status: proposed
 relates:
-  - jinjunnn/alpha-code#244(REQ-108,本增量是其 Ready 门;原 #1162 已并回本票身份)
-  - jinjunnn/alpha-code#245(子票:本地 descriptor + 入口接线)
-  - jinjunnn/alpha-code#246(子票:html 隔离 host 的右栏 placement 合流)
-  - jinjunnn/alpha-code#296(PDF.js 隔离 worker —— 本稿依据实测建议其前提作废,见 §5)
-  - jinjunnn/alpha-code#1164(Office 提取视图,占位文案的最终取代方)
+  - impharaon/alpha-code#244(REQ-108,本增量是其 Ready 门;原 #1162 已并回本票身份)
+  - impharaon/alpha-code#245(子票:本地 descriptor + 入口接线)
+  - impharaon/alpha-code#246(子票:html 隔离 host 的右栏 placement 合流)
+  - impharaon/alpha-code#296(PDF.js 隔离 worker —— 本稿依据实测建议其前提作废,见 §5)
+  - impharaon/alpha-code#1164(Office 提取视图,占位文案的最终取代方)
 ---
 
 # 右栏文件查看器 —— 文件面下钻 + html/pdf 就地预览 + 诚实态

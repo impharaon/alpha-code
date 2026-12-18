@@ -9,8 +9,8 @@ last_reviewed: 2026-09-10
 
 # alpha-code#1337 · 出货形态:六格工作负载 + 误伤语料 + 逃逸语料
 
-票:[alpha-code#1337](https://github.com/jinjunnn/alpha-code/issues/1337) ·
-父需求:[alpha-code#1073](https://github.com/jinjunnn/alpha-code/issues/1073)(REQ-137)·
+票:[alpha-code#1337](https://github.com/impharaon/alpha-code/issues/1337) ·
+父需求:[alpha-code#1073](https://github.com/impharaon/alpha-code/issues/1073)(REQ-137)·
 落地形状与覆盖面声明:[`docs/architecture/2026-09-10-network-egress-on-process-fence.md`](../../architecture/2026-09-10-network-egress-on-process-fence.md) §落地 ·
 被闭合的勘破:同文 §Q1–Q5(`#1334`,取证在 [`../2026-09-10-req159-1334-packaged-network-fence/README.md`](../2026-09-10-req159-1334-packaged-network-fence/README.md))·
 隔离与驱动的先例:[`../2026-09-10-req159-1323-packaged-fence/README.md`](../2026-09-10-req159-1323-packaged-fence/README.md)

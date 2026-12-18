@@ -239,8 +239,8 @@ timestamp=2026-08-21T01:31:34.429Z level=ERROR run=3cb7e6ca message=failed ref=e
 `url.origin`(`https://localhost:3000`)拼同意页 `Location`。SDK 打开的 AS URL 是对的,
 浏览器跟随 302 后才落到本机死链。
 
-- 修复:[alpha-web#158](https://github.com/jinjunnn/alpha-web/issues/158) /
-  [PR #159](https://github.com/jinjunnn/alpha-web/pull/159),部署 tip `615ae04`。
+- 修复:[alpha-web#158](https://github.com/impharaon/alpha-web/issues/158) /
+  [PR #159](https://github.com/impharaon/alpha-web/pull/159),部署 tip `615ae04`。
 - 线上核对:`Location: https://auth.tidelabs.click/authorize?...`(不再 localhost)。
 - 本机完成手机号 OTP 同意后:`mcp-auth.json.cloud.tokens` 出现;
   引擎 `GET /mcp` → `cloud.status=connected`;authenticate 回 `{"status":"connected"}`。

@@ -17,7 +17,7 @@ last_reviewed: 2026-07-28
 >
 > 翻到 PR#569 的人:那次交付的 UI 成果是真的、也全部保留了;它的代价在本文里。
 
-覆盖 [#652](https://github.com/jinjunnn/alpha-code/issues/652)(P0)。
+覆盖 [#652](https://github.com/impharaon/alpha-code/issues/652)(P0)。
 修复的真机取证在 [`../verification/2026-07-28-652-packaged-three-sends.md`](../verification/2026-07-28-652-packaged-three-sends.md);
 方向裁决在 [[ADR-036]];由本次事故立的类级规矩在 [[ADR-037]]。
 
@@ -197,7 +197,7 @@ expect(composer).toContain('delivery: "queue"')
 - [[ADR-037]] —— 引擎代次切换是一次独立变更(**这一类改动**的形状规矩:独立票/独立 PR/独立
   决策/能力清点表/行为判据/禁半代次迁移,每条附「如何检验某个 PR」)。
 - 组合级同类条款见
-  [alpha-work `governance/delivery-standard.md`](https://github.com/jinjunnn/alpha-work/blob/main/governance/delivery-standard.md)
+  [alpha-work `governance/delivery-standard.md`](https://github.com/impharaon/alpha-work/blob/main/governance/delivery-standard.md)
   的「运行时代次替换」条。
 
 ## 本审计不覆盖

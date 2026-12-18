@@ -29,6 +29,54 @@ describe("sidecar initial location prewarm", () => {
     }
   })
 
+  // #2000 item 21: the governed marker appears once the Location's plugin activation lands, and the single-provider handler
+  // (upstream packages/server/src/handlers/provider.ts) does not wait for it. Asked on the Location's first request it answered
+  // 404 in 8 of 8 packaged runs (20261218T033156 … 071100, ~50 ms after the Location booted), so the model catalog was never
+  // prewarmed. The fake engine keeps that order: the plugin inventory (the activation proof the ext check reads) is empty and the
+  // marker is 404 until the activation lands 120 ms in.
+  describe("waits for the Location's plugin activation, inside the same budget", () => {
+    const engine = (activateAfterMs: number | undefined, pluginStatus = 200) => {
+      let activated = false
+      if (activateAfterMs !== undefined) setTimeout(() => (activated = true), activateAfterMs)
+      const answered: string[] = []
+      const app = {
+        request(input: string | URL | Request) {
+          const path = new URL(input instanceof Request ? input.url : String(input)).pathname
+          const response =
+            path === "/api/plugin"
+              ? pluginStatus === 200 ? Response.json({ data: activated ? [{ id: "codepuppy-ext" }] : [] }) : new Response("unavailable", { status: pluginStatus })
+              : path === "/api/model"
+                ? Response.json({ data: [] })
+                : new Response(activated ? "{}" : "Provider not found", { status: activated ? 200 : 404 })
+          answered.push(`${path} ${response.status}`)
+          return response
+        },
+      }
+      return { app, answered }
+    }
+
+    test("the marker is asked once the activation landed, and the model catalog is prewarmed", async () => {
+      const { app, answered } = engine(120)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password" })
+      expect(result).toEqual({ outcome: "ready", status: 200, durationMs: expect.any(Number) })
+      expect(answered.filter((line) => !line.startsWith("/api/plugin "))).toEqual(["/api/provider/codepuppy-internal-catalog-ready 200", "/api/model 200"])
+    })
+
+    test("an activation that does not land within the budget is the budget's outcome, and the marker is not asked", async () => {
+      const { app, answered } = engine(undefined)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password", timeoutMs: 150 })
+      expect(result).toEqual({ outcome: "timed-out", durationMs: expect.any(Number) })
+      expect(answered.filter((line) => !line.startsWith("/api/plugin "))).toEqual([])
+    })
+
+    test("an engine that cannot report its plugins is unavailable with that status, and the marker is not asked", async () => {
+      const { app, answered } = engine(0, 503)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password" })
+      expect(result).toEqual({ outcome: "unavailable", status: 503, durationMs: expect.any(Number) })
+      expect(answered).toEqual(["/api/plugin 503"])
+    })
+  })
+
   test("rejects a relative directory before the server app is called", async () => {
     let calls = 0
     const result = await prewarmInitialLocation(

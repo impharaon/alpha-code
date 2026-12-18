@@ -63,6 +63,16 @@ let directoryPickerCalls = 0
 let authenticateBehaviour: "succeed" | "reject" | "http-200-but-failed" = "succeed"
 const clientDirectories: Array<string | undefined> = []
 let statusesByDirectory: Record<string, StatusMap> | undefined
+/** #2000 item 21:引擎的 agent 读、OAuth 发起各带哪个目录(不带 = 引擎为它的临时目录另起一个实例)。 */
+const agentDirectories: Array<string | undefined> = []
+const authDirectories: Array<string | undefined> = []
+/** main 的三档状态读带的目录(main 拿不带目录的读落到默认目录,并为它读引擎)。 */
+const hubViewDirectories: Array<string | undefined> = []
+/** 会话开关的 grant(main 侧)与 re-assert 时的重授权调用。 */
+let sessionGrantsForCase: unknown[] = []
+const sessionGrantCalls: Array<{ catalogId: string; directory: string }> = []
+/** 定制中心激活时一定会读的账本(与目录无关);用它确认「已激活」,再判激活时有没有发出别的读。 */
+let listInstallsCalls = 0
 
 /** 每个 MCP 一个 OAuth 集成(id = `mcp-<名>`),生产按 `metadata.source === "mcp"` 与名字认回。 */
 const integrationName = (id: string) => decodeURIComponent(id).replace(/^mcp-/, "")
@@ -75,13 +85,14 @@ const engine = fakeEngine([
     const statuses = statusesByDirectory ? (statusesByDirectory[directory ?? ""] ?? {}) : engineStatus
     return Response.json({ data: Object.entries(statuses).map(([name, status]) => ({ name, status })) })
   }],
-  ["GET", /^\/api\/agent$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/agent$/, (call) => (agentDirectories.push(call.query.get("location[directory]") ?? undefined), Response.json({ data: [] }))],
   ["GET", /^\/api\/integration$/, () =>
     Response.json({ data: Object.keys(statusesByDirectory ? Object.assign({}, ...Object.values(statusesByDirectory)) : engineStatus).map((name) => ({ id: `mcp-${name}`, name, metadata: { source: "mcp" } })) })],
   ["GET", /^\/api\/integration\/([^/]+)$/, (_, m) => Response.json({ data: { id: m[1], methods: [{ type: "oauth", id: "oauth" }] } })],
-  ["POST", /^\/api\/integration\/([^/]+)\/connect\/oauth$/, (_, m) => {
+  ["POST", /^\/api\/integration\/([^/]+)\/connect\/oauth$/, (call, m) => {
     const name = integrationName(m[1]!)
     authenticateCalls.push({ name })
+    authDirectories.push(call.query.get("location[directory]") ?? undefined)
     if (authenticateBehaviour === "reject") return Response.json({ message: "McpUnsupportedOAuthError" }, { status: 400 })
     return Response.json({ data: { attemptID: `att-${name}`, url: `https://auth.example/${name}`, paste: false, time: { expires: Date.now() + 60_000 } } })
   }],
@@ -106,6 +117,8 @@ mock.module("../src/renderer/auth-recovery", () => ({
   },
 }))
 const [pathname, setPathname] = solid.createSignal(hrefFor.session("local", "ses_1645"))
+/** #2000 item 21 (K2):窗口正在看的目录(生产里由窗口定一次:会话 / 草稿的目录,首页是首页所在的目录;未定是 undefined)。 */
+const [viewed, setViewed] = solid.createSignal<string | undefined>("/current")
 mock.module("@solidjs/router", () => ({ useLocation: () => ({ get pathname() { return pathname() } }) }))
 mock.module("../src/renderer/codepuppy-ui/Banner", () => ({ Banner: () => null }))
 
@@ -121,8 +134,13 @@ Object.defineProperty(window, "api", {
     auth: { start: async () => {} },
     cloud: { accountStatus: async () => ({ error: "network" }) },
     ext: {
-      listInstalls: async () => ({ global: [], project: [] }),
-      sessionGrants: async () => ({ grants: [] }),
+      listInstalls: async () => (listInstallsCalls++, { global: [], project: [] }),
+      sessionGrants: async () => ({ grants: sessionGrantsForCase }),
+      sessionGrant: async (input: { catalogId: string; directory: string }) => {
+        sessionGrantCalls.push({ catalogId: input.catalogId, directory: input.directory })
+        const grant = (sessionGrantsForCase as Array<{ id: string; directory: string }>).find((item) => item.id === input.catalogId && item.directory === input.directory)
+        return grant ? { ok: true as const, grant } : { ok: false as const, reason: "not granted", code: "session-grant-refused" as const }
+      },
       factorySkillIds: async () => [],
       onSessionGrantsEnded: () => () => {},
       inventoryView: async () => undefined,
@@ -145,7 +163,7 @@ Object.defineProperty(window, "api", {
         return { ok: true as const, kind: "mcp", name: "filesystem" }
       },
       // `#1529`:三档状态面 —— 本文件不验它,给一份空视图;推送不触发。
-      hubView: async () => ({ directory: "/", rows: [], warnings: [] }),
+      hubView: async (directory?: string) => (hubViewDirectories.push(directory), { directory: directory ?? "/", rows: [], warnings: [] }),
       reloadRequest: async () => ({ ok: true as const, generation: 1 }),
       onHubViewChanged: () => () => {},
       builtinRead: async () => ({ tools: [], agents: [], protection: { hard: [], codepuppyInjected: [] } }),
@@ -195,6 +213,7 @@ function mount() {
         server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch })),
         open: () => true,
         onClose: () => {},
+        directory: viewed,
       }),
     root,
   )
@@ -209,8 +228,15 @@ function reset() {
   // 这类断言会读到上一条的残留而假绿/假红。id 单调递增,逐个撤掉即可(幂等)。
   for (let id = 1; id <= 500; id++) dismissToast(id)
   clientDirectories.length = 0
+  agentDirectories.length = 0
+  authDirectories.length = 0
+  hubViewDirectories.length = 0
+  sessionGrantCalls.length = 0
+  sessionGrantsForCase = []
+  listInstallsCalls = 0
   statusesByDirectory = undefined
   setPathname(hrefFor.session("local", "ses_1645"))
+  setViewed("/current")
   publishActiveSessionIdentity({ sessionID: "ses_1645", directory: "/current", serverKey: "local" })
   authenticateCalls.length = 0
   installCatalogCalls.length = 0
@@ -448,26 +474,90 @@ test("#1645 AC4 hub follows the current conversation directory", async () => {
   statusesByDirectory = {
     "/current": { [GENERIC_MCP]: { status: "connected" } },
     "/failed": { [GENERIC_MCP]: { status: "failed", error: "Failed to get tools (timeout)" } },
-    "": { [GENERIC_MCP]: { status: "connected" } },
+    "/home-folder": { [GENERIC_MCP]: { status: "connected" } },
   }
   mount()
   await waitFor(() => expect(document.querySelector(`[data-installed-row="mcp:${GENERIC_MCP}"]`)?.textContent).toContain(zh["codepuppy.ext.enabledLive"]))
   expect(clientDirectories).toContain("/current")
   publishActiveSessionIdentity({ sessionID: "ses_1645", directory: "/failed", serverKey: "local" })
+  setViewed("/failed")
   await waitFor(() => expect(genericDesc()?.textContent).toBe(zh["codepuppy.ext.hubReasonFailed"]))
   expect(clientDirectories).toContain("/failed")
+  // #2000 item 21:首页读窗口所在的目录,不再不带目录(那会让引擎为它的临时目录另起一个实例)。
   setPathname("/")
-  await waitFor(() => expect(clientDirectories.at(-1)).toBeUndefined())
+  setViewed("/home-folder")
+  await waitFor(() => expect(clientDirectories.at(-1)).toBe("/home-folder"))
+  expect(clientDirectories).not.toContain(undefined)
 })
 
 test("#1645 AC4 首页保留 needs_auth:授权按钮照常出现、照常走到引擎", async () => {
   reset()
   setPathname("/")
+  setViewed("/home-folder")
   engineStatus = { [GENERIC_MCP]: { status: "needs_auth" } }
   mount()
   await waitFor(() => expect(authorizeButtons().length).toBe(1))
   authorizeButtons()[0]!.click()
   await waitFor(() => expect(authenticateCalls).toEqual([{ name: GENERIC_MCP }]))
+  // #2000 item 21:在列出它的那个目录(窗口所在的目录)里登录,不在引擎的临时目录里。
+  expect(authDirectories).toEqual(["/home-folder"])
+})
+
+// #2000 item 21, Codex review of 86e9357844 (finding 7): opening the Customization Center from home or a draft read agents and
+// connectors with no folder (the engine starts an instance in its scratch folder for that) and, once open, re-read on any folder's
+// connector event and re-connected session connectors in any folder that shut down (rebuilding a folder idle reclaim just closed).
+const settle = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms))
+const connectCalls = () => engine.calls.filter((call) => call.method === "POST" && /^\/api\/experimental\/mcp\/[^/]+\/connect$/.test(call.path)).map((call) => call.query.get("location[directory]") ?? undefined)
+
+test("#2000 item 21 首页 / 草稿:窗口还没定下目录时不读引擎,定下后只读那个目录", async () => {
+  reset()
+  setPathname("/")
+  setViewed(undefined)
+  engineStatus = { [GENERIC_MCP]: { status: "connected" } }
+  mount()
+  await waitFor(() => expect(listInstallsCalls).toBeGreaterThan(0))
+  await settle(400)
+  // Counts, not arrays: toEqual takes [undefined] (a read with no folder) for [].
+  expect({ mcp: clientDirectories.length, agents: agentDirectories.length, hubView: hubViewDirectories.length }).toEqual({ mcp: 0, agents: 0, hubView: 0 })
+  setViewed("/home-folder")
+  await waitFor(() => expect(document.querySelector(`[data-installed-row="mcp:${GENERIC_MCP}"]`)?.textContent).toContain(zh["codepuppy.ext.enabledLive"]))
+  await waitFor(() => expect(agentDirectories).toEqual(["/home-folder"]))
+  expect(new Set(clientDirectories)).toEqual(new Set(["/home-folder"]))
+  expect(new Set(hubViewDirectories)).toEqual(new Set(["/home-folder"]))
+})
+
+test("#2000 item 21 别的目录的连接器事件与关闭不读、不连;关掉的目录等它再被看到或自己再发事件才把会话连接器连回去", async () => {
+  reset()
+  const grant = (id: string, directory: string) => ({ id, kind: "mcp", name: `granted-${id}`, version: "1", directory, grantedAt: "2026-12-18T00:00:00.000Z" })
+  sessionGrantsForCase = [grant("cat-other", "/other"), grant("cat-third", "/third"), grant("cat-current", "/current")]
+  engineStatus = { [GENERIC_MCP]: { status: "connected" } }
+  mount()
+  await waitFor(() => expect(document.querySelector(`[data-installed-row="mcp:${GENERIC_MCP}"]`)?.textContent).toContain(zh["codepuppy.ext.enabledLive"]))
+  await settle()
+  const reads = () => ({ mcp: clientDirectories.length, hubView: hubViewDirectories.length })
+  const before = reads()
+
+  engine.push({ type: "mcp.status.changed", location: { directory: "/other" }, data: {} })
+  engine.push({ type: "location.shutdown", location: { directory: "/other" }, data: {} })
+  engine.push({ type: "location.shutdown", location: { directory: "/third" }, data: {} })
+  await settle(150)
+  expect(reads(), "another folder's events read nothing").toEqual(before)
+  expect({ grants: sessionGrantCalls, connects: connectCalls() }, "a folder that shut down is not connected back up").toEqual({ grants: [], connects: [] })
+
+  // /third comes back on its own (its instance reports again): its session connector is connected there again.
+  engine.push({ type: "mcp.status.changed", location: { directory: "/third" }, data: {} })
+  await waitFor(() => expect(connectCalls()).toEqual(["/third"]))
+  expect(sessionGrantCalls).toEqual([{ catalogId: "cat-third", directory: "/third" }])
+
+  // The window shows /other again: the window rebuilds it, and its session connector is connected there again.
+  setViewed("/other")
+  await waitFor(() => expect(connectCalls()).toEqual(["/third", "/other"]))
+  expect(sessionGrantCalls.at(-1)).toEqual({ catalogId: "cat-other", directory: "/other" })
+  await waitFor(() => expect(clientDirectories.at(-1)).toBe("/other"))
+
+  // The folder the window shows shuts down (a reload): the window rebuilds it right away, so its session connector is re-asserted now.
+  engine.push({ type: "location.shutdown", location: { directory: "/other" }, data: {} })
+  await waitFor(() => expect(connectCalls()).toEqual(["/third", "/other", "/other"]))
 })
 
 // 错误形状复用 codepuppy-remote-transport-retry.test.ts 的 Node 22 实测样本;#1653 R10 同属握手超时重试。

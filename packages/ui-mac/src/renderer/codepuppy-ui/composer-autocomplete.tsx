@@ -139,12 +139,14 @@ export function createComposerAutocomplete(opts: {
 
   // ── data sources ────────────────────────────────────────────────────────────
   // custom commands per directory (config + skill/MCP generated). 读不到 = 空(菜单不崩)。
+  // #2000 item 21:目录还没定(首页默认目录在解析)就不问 —— 不带目录的请求没有 Location,引擎会为它的临时目录起整套实例
+  // 与远端连接器;与下面 MCP 资源读取同一条规则:没有目录 / 客户端 ⇒ 空,不留别的工作区的结果。
   const [customCmds, { refetch: refetchCmds }] = createResource(
     () => (opts.sdk() ? (opts.directory() ?? "") : undefined),
     async (dir) => {
       const c = opts.sdk()
-      if (!c) return []
-      return c.catalog.commands(dir || undefined).catch(() => [])
+      if (!c || !dir) return []
+      return c.catalog.commands(dir).catch(() => [])
     },
   )
   // REQ-066:治理禁用集(T1)+ 导入技能集(T2 来源标注)。每次斜杠菜单打开时刷新(AgentChip
@@ -187,9 +189,9 @@ export function createComposerAutocomplete(opts: {
     () => (opts.sdk() ? (opts.directory() ?? "") : undefined),
     async (dir) => {
       const c = opts.sdk()
-      if (!c) return []
+      if (!c || !dir) return [] // 同上:目录未定不问
       // 2.x agent list ("/api/agent"); agents are keyed by `id`
-      return c.api.agent.list(dir ? { location: { directory: dir } } : undefined).then((listed) => listed.data, () => [])
+      return c.api.agent.list({ location: { directory: dir } }).then((listed) => listed.data, () => [])
     },
   )
   // file search — debounced on the @ query (parity: upstream searches on every keystroke via its

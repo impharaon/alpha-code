@@ -7,6 +7,10 @@ import {
 } from "./sidecar-location-prewarm"
 
 describe("sidecar initial location prewarm", () => {
+  const pathOf = (input: string | URL | Request) => new URL(input instanceof Request ? input.url : String(input)).pathname
+  /** The Location's plugin inventory once its activation landed (#2000 item 21: the prewarm waits for it). */
+  const activated = () => Response.json({ data: [{ id: "codepuppy-ext" }] })
+
   test("bounds the ready gate by the #857 startup budget", () => {
     expect(INITIAL_LOCATION_PREWARM_TIMEOUT_MS).toBe(2_000)
   })
@@ -27,6 +31,99 @@ describe("sidecar initial location prewarm", () => {
       )
       expect(new URL(request.url).searchParams.get("location[directory]")).toBe("/Users/example/Alpha")
     }
+  })
+
+  // #2000 item 21: the governed marker appears once the Location's plugin activation lands, and the single-provider handler
+  // (upstream packages/server/src/handlers/provider.ts) does not wait for it. Asked on the Location's first request it answered
+  // 404 in 8 of 8 packaged runs (20261218T033156 … 071100, ~50 ms after the Location booted), so the model catalog was never
+  // prewarmed. The fake engine keeps that order: the plugin inventory (the activation proof the ext check reads) is empty and the
+  // marker is 404 until the activation lands 120 ms in.
+  describe("waits for the Location's plugin activation, inside the same budget", () => {
+    const engine = (activateAfterMs: number | undefined, pluginStatus = 200) => {
+      let activated = false
+      if (activateAfterMs !== undefined) setTimeout(() => (activated = true), activateAfterMs)
+      const answered: string[] = []
+      const app = {
+        request(input: string | URL | Request) {
+          const path = new URL(input instanceof Request ? input.url : String(input)).pathname
+          const response =
+            path === "/api/plugin"
+              ? pluginStatus === 200 ? Response.json({ data: activated ? [{ id: "codepuppy-ext" }] : [] }) : new Response("unavailable", { status: pluginStatus })
+              : path === "/api/model"
+                ? Response.json({ data: [] })
+                : new Response(activated ? "{}" : "Provider not found", { status: activated ? 200 : 404 })
+          answered.push(`${path} ${response.status}`)
+          return response
+        },
+      }
+      return { app, answered }
+    }
+
+    test("the marker is asked once the activation landed, and the model catalog is prewarmed", async () => {
+      const { app, answered } = engine(120)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password" })
+      expect(result).toEqual({ outcome: "ready", status: 200, durationMs: expect.any(Number) })
+      expect(answered.filter((line) => !line.startsWith("/api/plugin "))).toEqual(["/api/provider/codepuppy-internal-catalog-ready 200", "/api/model 200"])
+    })
+
+    test("an activation that does not land within the budget is the budget's outcome, and the marker is not asked", async () => {
+      const { app, answered } = engine(undefined)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password", timeoutMs: 150 })
+      expect(result).toEqual({ outcome: "timed-out", durationMs: expect.any(Number) })
+      expect(answered.filter((line) => !line.startsWith("/api/plugin "))).toEqual([])
+    })
+
+    test("an engine that cannot report its plugins is unavailable with that status, and the marker is not asked", async () => {
+      const { app, answered } = engine(0, 503)
+      const result = await prewarmInitialLocation(app, "/Users/example/Alpha", { password: "synthetic-password" })
+      expect(result).toEqual({ outcome: "unavailable", status: 503, durationMs: expect.any(Number) })
+      expect(answered).toEqual(["/api/plugin 503"])
+    })
+
+    // Codex review of 86e9357844 (Minor): the poll waited a fixed interval whatever was left of the budget, so with a 20 ms
+    // budget its second request went out at about 50 ms and was answered.
+    test("no request is sent once the budget is spent", async () => {
+      const sentAt: number[] = []
+      const startedAt = Date.now()
+      const result = await prewarmInitialLocation(
+        {
+          request() {
+            sentAt.push(Date.now() - startedAt)
+            return Response.json({ data: [] })
+          },
+        },
+        "/Users/example/Alpha",
+        { password: "synthetic-password", timeoutMs: 20 },
+      )
+      expect(result).toEqual({ outcome: "timed-out", durationMs: expect.any(Number) })
+      expect(sentAt.filter((at) => at > 20 + 3)).toEqual([])
+    })
+
+    // Codex review of 86e9357844 (Minor): the engine's HTTP handler answers a request whose signal was aborted with 499 rather
+    // than throwing. When that abort is the prewarm's own budget, the outcome is the budget's (timed-out), whichever request
+    // was in flight — not "unavailable 499".
+    test("its own cancellation answered as 499 is the budget's outcome, whichever request was in flight", async () => {
+      const cancelledAs499 = (input: string | URL | Request) =>
+        new Promise<Response>((resolve) => {
+          const signal = (input as Request).signal
+          signal.addEventListener("abort", () => resolve(new Response(null, { status: 499 })), { once: true })
+        })
+      const inFlight = (hanging: string) => ({
+        request(input: string | URL | Request) {
+          const path = pathOf(input)
+          if (path === hanging) return cancelledAs499(input)
+          return path === "/api/plugin" ? activated() : Response.json({ data: [] })
+        },
+      })
+      const outcomes = []
+      for (const hanging of ["/api/plugin", "/api/provider/codepuppy-internal-catalog-ready", "/api/model"])
+        outcomes.push([hanging, (await prewarmInitialLocation(inFlight(hanging), "/Users/example/Alpha", { password: "synthetic-password", timeoutMs: 50 })).outcome])
+      expect(outcomes).toEqual([
+        ["/api/plugin", "timed-out"],
+        ["/api/provider/codepuppy-internal-catalog-ready", "timed-out"],
+        ["/api/model", "timed-out"],
+      ])
+    })
   })
 
   test("rejects a relative directory before the server app is called", async () => {
@@ -52,17 +149,17 @@ describe("sidecar initial location prewarm", () => {
     const warming = prewarmInitialLocation(
       {
         request(input) {
-          paths.push(new URL(input instanceof Request ? input.url : input).pathname)
+          paths.push(pathOf(input))
           return paths.length === 1 ? pending : new Response("[]", { status: 200 })
         },
       },
       "/Users/example/Alpha",
       { password: "synthetic-password" },
     )
-    expect(paths).toEqual(["/api/provider/codepuppy-internal-catalog-ready"])
-    resolve(new Response(null, { status: 200 }))
+    expect(paths).toEqual(["/api/plugin"])
+    resolve(activated())
     expect(await warming).toEqual({ outcome: "ready", status: 200, durationMs: expect.any(Number) })
-    expect(paths).toEqual(["/api/provider/codepuppy-internal-catalog-ready", "/api/model"])
+    expect(paths).toEqual(["/api/plugin", "/api/provider/codepuppy-internal-catalog-ready", "/api/model"])
   })
 
   test("reports a non-ready marker response without retrying or failing open", async () => {
@@ -70,7 +167,8 @@ describe("sidecar initial location prewarm", () => {
     let consumed = false
     const result = await prewarmInitialLocation(
       {
-        request() {
+        request(input) {
+          if (pathOf(input) === "/api/plugin") return activated()
           calls++
           const response = new Response("marker-not-ready", { status: 404 })
           const read = response.arrayBuffer.bind(response)
@@ -93,7 +191,8 @@ describe("sidecar initial location prewarm", () => {
     let calls = 0
     const result = await prewarmInitialLocation(
       {
-        request() {
+        request(input) {
+          if (pathOf(input) === "/api/plugin") return activated()
           calls++
           return new Response(null, { status: calls === 1 ? 200 : 503 })
         },
@@ -161,16 +260,16 @@ describe("sidecar initial location prewarm", () => {
     clock = 0
     const readyAt = await prewarmInitialLocation(
       {
-        async request() {
+        async request(input) {
           clock += 40
-          return new Response(null, { status: 200 })
+          return pathOf(input) === "/api/plugin" ? activated() : new Response(null, { status: 200 })
         },
       },
       "/Users/example/Alpha",
       { password: "synthetic-password", now },
     )
     expect(readyAt.outcome).toBe("ready")
-    // marker + model 两次请求各推进 40 ⇒ 恰好 80;恒量 durationMs=0 或写死常量的实现在这里红。
-    expect(readyAt.durationMs).toBe(80)
+    // 插件清单 + marker + model 三次请求各推进 40 ⇒ 恰好 120;恒量 durationMs=0 或写死常量的实现在这里红。
+    expect(readyAt.durationMs).toBe(120)
   })
 })

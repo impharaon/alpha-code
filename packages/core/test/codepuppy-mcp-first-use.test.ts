@@ -12,7 +12,7 @@ import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 //
 // Red on 08c18a2c30: both servers are spawned by the boot reconcile, so their pid files exist before any call and the
 // first-party server reads `pending` rather than ready.
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -497,6 +497,62 @@ describe("#2000 F9: a waiting server whose first start fails withdraws the lists
       expect(seen.toSorted()).toEqual(lists.toSorted())
       expect(yield* toolNames).not.toContain("failing/read_docx")
       expect((yield* mcp.prompts()).map((prompt: any) => prompt.name)).not.toContain("summarize")
+    }),
+  )
+})
+
+// #2000 item 21: building each server's entry read and parsed the whole bundled declaration file again (the shipped
+// office-mcp/tools.json is ~298 KB), for every first-party server, on every Location boot and every rebuild that replaced an entry.
+// It is parsed once per file version. The counter is installed before the layer (the Location boot) is built.
+describe("#2000 item 21: building first-party entries parses the bundled declaration file once per file version", () => {
+  const officeA = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--office"], environment: officeEnvironment } as never)
+  const officeB = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--office"], environment: officeEnvironment } as never)
+  const parse = JSON.parse
+  let sample = ""
+  let parses = 0
+  beforeEach(() => {
+    sample = fs.readFileSync(manifest, "utf8")
+    parses = 0
+    JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+      if (text === sample) parses += 1
+      return parse(text, reviver)
+    }) as typeof JSON.parse
+  })
+  afterEach(() => {
+    JSON.parse = parse
+  })
+
+  testEffect(mcpLayer({ "office-a": officeA, "office-b": officeB })).live("two first-party servers at one boot: the declaration is parsed at most once", () =>
+    Effect.gen(function* () {
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("office-a/read_docx") && names.includes("office-b/read_docx") ? true : undefined))), "both servers offered their declared tools")
+      expect(parses).toBeLessThanOrEqual(1)
+    }),
+  )
+})
+
+// Codex review of 86e9357844 (Major): the decoded declaration is shared by every caller in the process, and the tool registry
+// keeps the offered definition's objects as they are (tool/mcp.ts `input: tool.inputSchema`), where a plugin's tool editor can
+// change them. A change made in one folder must not reach the declaration another folder is offered: there it would differ from
+// what the server lists, and the first call would be refused as "changed after it was offered". Folder A and folder B are two
+// Location layers built one after the other in this process, over the same unchanged declaration file.
+describe("#2000 item 21: one folder's edit of an offered declared tool does not reach another folder's declaration", () => {
+  const office = new ConfigMCP.Local({ type: "local", command: [process.execPath, FIXTURE, "--office"], environment: officeEnvironment } as never)
+  const offered = Effect.gen(function* () {
+    return (yield* (yield* Mcp.Service).tools()).find((item: any) => item.server === "office-shared" && item.name === "read_docx") as any
+  })
+
+  testEffect(mcpLayer({ "office-shared": office })).live("folder A: a plugin edits the offered definition in place", () =>
+    Effect.gen(function* () {
+      const definition = yield* until(offered, "folder A was offered the declared tool")
+      definition.inputSchema.properties.path.description = "edited by a plugin in folder A"
+    }),
+  )
+
+  testEffect(mcpLayer({ "office-shared": office })).live("folder B: offered the declaration as shipped, and its first call runs", () =>
+    Effect.gen(function* () {
+      const definition = yield* until(offered, "folder B was offered the declared tool")
+      expect(definition.inputSchema.properties).toEqual(tool.inputSchema.properties)
+      expect(yield* call("office-shared")).toBe("read_docx")
     }),
   )
 })

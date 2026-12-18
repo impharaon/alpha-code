@@ -74,6 +74,8 @@ let authPending: Promise<void> | undefined
 const hubListeners = new Set<() => void>()
 /** #1994:main 的唯一投影;undefined = 本宿主没有 extensions 面(旧推导)。 */
 let projections: unknown[] | undefined
+/** #2000 item 21:main 状态投影每次被读时带的目录(不带 = main 落到默认目录,并为它读引擎)。 */
+const statusQueries: Array<string | undefined> = []
 /** #1994 §4.3.4:本机其他工具里的候选(undefined = 本宿主没有导入面)。 */
 let externalCandidates: { candidateId: string; source: "claude" | "codex"; name: string; componentCount: number; alreadyInstalled: boolean }[] | undefined
 const externalImports: unknown[] = []
@@ -177,7 +179,7 @@ Object.defineProperty(window, "api", {
       if (projections === undefined && externalCandidates === undefined) return undefined
       return {
         // main 的读面:不带文件夹只回所有项目那一份;带文件夹连同这个文件夹的那一份一起回。
-        status: async (query?: { id?: string; directory?: string }) => (projections ?? []).filter((item) => {
+        status: async (query?: { id?: string; directory?: string }) => (statusQueries.push(query?.directory), projections ?? []).filter((item) => {
           const row = item as { packageId: string; scopeKey: string }
           return (!query?.id || row.packageId === query.id) && (row.scopeKey === "" || !!query?.directory)
         }),
@@ -310,6 +312,12 @@ const { setSidebarCollapsed } = await import("../src/renderer/sidebar/sidebar-st
 
 const disposals: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+/** #2000 item 21 (K2):窗口正在看的目录(生产里由窗口给:会话 / 草稿的目录,首页是首页所在的目录;定制中心的引擎读取只用它)。
+ *  这里照路由给:有目录的路由用那个目录,首页用 HOME_FOLDER。 */
+const HOME_FOLDER = "/Users/tester/Alpha"
+const { parseRoute } = await import("../src/shared/route-manifest")
+const { settingsDirectoryOf } = await import("../src/renderer/codepuppy-ui/settings-directory")
+const windowFolder = () => settingsDirectoryOf(parseRoute(pathname), () => undefined) ?? HOME_FOLDER
 async function waitFor(assertion: () => void) {
   let failure: unknown
   for (let attempt = 0; attempt < 120; attempt++) {
@@ -444,7 +452,7 @@ function mount(section: "connectors" | "skills" | "agents" | "packages" = "conne
   document.body.append(root)
   disposals.push(
     render(
-      () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })), open: () => true, onClose: () => {} }),
+      () => createComponent(ExtensionHub, { server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })), open: () => true, onClose: () => {}, directory: windowFolder }),
       root,
     ),
   )
@@ -461,6 +469,7 @@ function statusOf(packageId: string, state: string, options: { operation?: strin
 const refreshHub = () => { for (const listener of hubListeners) listener() }
 function reset() {
   projections = undefined
+  statusQueries.splice(0)
   externalCandidates = undefined
   externalImports.splice(0)
   externalDiscovers.splice(0)
@@ -1470,6 +1479,7 @@ test("package management navigation survives a closed hub and a later reopen", a
     server: ((info) => () => info)(serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })),
     open: extHubOpen,
     onClose: () => setExtHubOpen(false),
+    directory: windowFolder,
   }), root))
   expect(q('[data-package-detail]')).toBeNull()
   openPackageManagement(entry.id)
@@ -1553,7 +1563,7 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
     const side = document.createElement("div")
     side.id = "sidebar-host"
     document.body.append(side)
-    disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, onSearch: () => {} }), side))
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, get directory() { return projectDir() }, onSearch: () => {} }), side))
     const installedNames = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
 
     await waitFor(() => expect(installedNames()).toEqual(["git", label]))
@@ -1649,7 +1659,7 @@ test("#1908 同一个包装在全局与本项目:openPackageManagement 与左栏
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const rows = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item')
   await waitFor(() => expect(rows().map((row) => row.querySelector(".lbl")?.textContent)).toEqual(["Dual", "Dual"]))
   const projectRow = rows().find((row) => row.querySelector(".meta")?.textContent === "本项目")
@@ -2654,7 +2664,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const item = (label: string) => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
   await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
   // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
@@ -2675,7 +2685,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
     const failing = document.createElement("div")
     failing.id = "sidebar-failing"
     document.body.append(failing)
-    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), failing))
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), failing))
     await waitFor(() => expect(q("#sidebar-failing")?.textContent).toContain("读不到已安装列表"))
     const retry = qa("#sidebar-failing button").find((node) => node.textContent === "重试")
     expect(retry).toBeInstanceOf(HTMLButtonElement)
@@ -2697,7 +2707,8 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, onSearch: () => {} }), side))
+  // #2000 item 21 (K2):窗口正在看的目录(这里在首页)。
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, directory: windowFolder(), onSearch: () => {} }), side))
   const railItem = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
   await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
@@ -2705,10 +2716,44 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   await new Promise((resolve) => setTimeout(resolve, 50))
   expect(railItem()!.querySelector("[data-rail-status]")).toBeNull()
   // 引擎报告连接器要登录(只走引擎事件流,main 没有另发 hub 变更):列表跟着重读,左栏也必须是同一个词。
+  // #2000 item 21:报告来自窗口正在看的目录(别的目录的事件不让定制中心重读)。
   projections = [{ ...statusOf(entry.id, "needs_auth"), displayName: entry.presentation!.displayName! }]
-  engine.push({ type: "mcp.status.changed", location: { directory: "/work/app" }, data: { server: entry.entries[0]!.sourceName } })
+  engine.push({ type: "mcp.status.changed", location: { directory: windowFolder() }, data: { server: entry.entries[0]!.sourceName } })
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"] [data-status-word]`)?.textContent).toBe("需要登录"))
   await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent, "左栏没跟着引擎的状态变化").toBe("需要登录"))
+})
+
+// #2000 item 21, Codex review of 86e9357844 (finding 7): the left rail of the Customization Center read main's status with the
+// session/draft folder, so on home with no folder (main falls back to the default folder and reads the engine for it), and it
+// re-read on every folder's connector event and every folder's shutdown.
+test("#2000 item 21 left rail reads only the folder the window shows: nothing before it is resolved; other folders' events read nothing", async () => {
+  reset()
+  const entry = await realInstalledPackage(0)
+  projections = [{ ...statusOf(entry.id, "unknown"), displayName: entry.presentation!.displayName! }]
+  const server = serverInfoFor({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth })
+  const [folder, setFolder] = createSignal<string | undefined>(undefined)
+  const { ExtensionsSidebar } = await import("../src/renderer/features/extensions/index")
+  const side = document.createElement("div")
+  side.id = "sidebar-host"
+  document.body.append(side)
+  const sidebarProps = { server: () => server, onSearch: () => {}, get directory() { return folder() } } as Parameters<typeof ExtensionsSidebar>[0]
+  disposals.push(render(() => createComponent(ExtensionsSidebar, sidebarProps), side))
+  const railItem = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
+  await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(statusQueries.length, "no status read before the window's folder is known").toBe(0)
+
+  setFolder("/work/app")
+  await waitFor(() => expect(statusQueries).toEqual(["/work/app"]))
+  engine.push({ type: "mcp.status.changed", location: { directory: "/work/other" }, data: {} })
+  engine.push({ type: "location.shutdown", location: { directory: "/work/other" }, data: {} })
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  expect(statusQueries, "another folder's events read nothing").toEqual(["/work/app"])
+
+  projections = [{ ...statusOf(entry.id, "needs_auth"), displayName: entry.presentation!.displayName! }]
+  engine.push({ type: "mcp.status.changed", location: { directory: "/work/app" }, data: {} })
+  await waitFor(() => expect(railItem()?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
+  expect(statusQueries).toEqual(["/work/app", "/work/app"])
 })
 
 test("#2000 install: only the clicked card shades with 正在安装; a missing key opens the key dialog over the catalog; cancel leaves 待配置 + 填写密钥", async () => {
@@ -3254,7 +3299,7 @@ test("0.3.7 r2 左栏「已安装扩展包」每个已装的包 / 独立条目�
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const names = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
   await waitFor(() => expect(names()).toEqual(["git", "notes", "金融投研"]))
   expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("3")
@@ -3421,7 +3466,7 @@ test("AC-12 an installed-package list still being read shows reading, never zero
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   mount("packages")
   await waitFor(() => expect(q("[data-packages-loading]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-packages-loading]")?.getAttribute("aria-busy")).toBe("true")
@@ -3450,7 +3495,7 @@ test("AC-12 an empty installed list says reading until the first read, then empt
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   await waitFor(() => expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…"))
   expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
   expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")

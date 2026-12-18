@@ -1,12 +1,15 @@
 // #857 — start the real V2 location graph before the renderer's first model request.
 //
 // The embedded server exposes an in-process app. Code Puppy's generated-output patch
-// pins the fixed Electron listener to that app's routes and memo map, so an
-// authenticated marker request starts the exact production location layer, then an
-// authenticated model request settles the renderer's exact first handler without
-// opening a second server, inventing a catalog fast-path, or touching account state.
+// pins the fixed Electron listener to that app's routes and memo map, so the first
+// request starts the exact production location layer; once the Location's plugin
+// activation has landed (#2000 item 21: the marker appears with it), an authenticated
+// marker request and then an authenticated model request settle the renderer's exact
+// first handler without opening a second server, inventing a catalog fast-path, or
+// touching account state.
 import path from "node:path"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
+import { awaitPluginInventory } from "./sidecar-ext-ready"
 
 type ServerApp = {
   request(input: string | URL | Request, init?: RequestInit): Response | Promise<Response>
@@ -72,6 +75,7 @@ export async function prewarmInitialLocation(
   options: { password: string; timeoutMs?: number; now?: () => number },
 ): Promise<LocationPrewarmResult> {
   const timeoutMs = options.timeoutMs ?? INITIAL_LOCATION_PREWARM_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
   const now = options.now ?? (() => performance.now())
   const startedAt = now()
   const durationMs = () => now() - startedAt
@@ -81,12 +85,21 @@ export async function prewarmInitialLocation(
   try {
     const request = initialLocationPrewarmRequest(directory, options.password, controller.signal)
     if (!request) return { outcome: "invalid-directory", durationMs: durationMs() }
+    // #2000 item 21: the single-provider handler (upstream) does not wait for the Location's plugin activation, and the marker
+    // only appears with it — asked first, it answered 404 in 8 of 8 packaged runs. Wait for the activation proof the I4 ext check
+    // reads (sidecar-ext-ready.ts), inside this same budget; the outcomes below keep the ready message's degradation.
+    const inventory = await awaitPluginInventory((input) => app.request(input), directory, { deadline, signal: controller.signal })
+    // #881 / #2000 item 21: our own budget is asked first — the engine's HTTP handler answers a request we aborted with 499
+    // rather than throwing, and that answer is the budget's outcome, not the engine's status.
+    const timedOut = () => (controller.signal.aborted ? { outcome: "timed-out" as const, durationMs: durationMs() } : undefined)
+    if (!inventory.ok) return timedOut() ?? { outcome: "unavailable", status: inventory.status, durationMs: durationMs() }
+    if (inventory.plugins.length === 0) return { outcome: "timed-out", durationMs: durationMs() }
     const marker = await app.request(request)
     await marker.arrayBuffer()
-    if (!marker.ok) return { outcome: "unavailable", status: marker.status, durationMs: durationMs() }
+    if (!marker.ok) return timedOut() ?? { outcome: "unavailable", status: marker.status, durationMs: durationMs() }
     const modelRequest = initialModelPrewarmRequest(directory, options.password, controller.signal)!
     const models = await app.request(modelRequest)
-    if (!models.ok) return { outcome: "unavailable", status: models.status, durationMs: durationMs() }
+    if (!models.ok) return timedOut() ?? { outcome: "unavailable", status: models.status, durationMs: durationMs() }
     await models.arrayBuffer()
     return { outcome: "ready", status: models.status, durationMs: durationMs() }
   } catch (error) {

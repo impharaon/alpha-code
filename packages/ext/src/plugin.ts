@@ -7,7 +7,7 @@ import { createPackageLanguageServices, languageResultText, type LanguageFileRes
 import { registerPackageStyles } from "./plugin-package-styles"
 import { aliasPluginMcpTools } from "./plugin-package-tools"
 import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from "../../util/src/codepuppy-document"
-import { declaredFirstPartyBinding } from "../../core/src/mcp/codepuppy-first-party-mcp"
+import { bundledFirstPartyManifest, declaredFirstPartyBinding } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { createCloudVideoTool } from "./video-understanding"
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
@@ -470,8 +470,11 @@ export const CodePuppyExt: Plugin.Plugin = {
       // ── 配置域(C10 / L3r / M3)────────────────────────────────────────────────────────────
       // 项目 `.codepuppy/codepuppy.jsonc` + 出厂禁项 + 提示词接管,算成一份 v1 形状的小对象(既有纯函数),再按域翻译。
       // 每次 transform 重跑时现读(项目文件被改过之后,重载即生效)。读不了 ⇒ 记日志、不加(项目数据不让 setup 失败)。
+      // #2000 item 21: what the last notice said is withheld; the notice is written when that changes, not on every re-read.
+      let withheldNoticed: string | undefined
       const extConfig = () => {
         const cfg: Record<string, unknown> = {}
+        let withheld: string | undefined
         try {
           if (project) {
             const present = withProjectDirectoryIdentity(project, (root) => existsSync(join(root, "codepuppy.jsonc")))
@@ -484,8 +487,7 @@ export const CodePuppyExt: Plugin.Plugin = {
               else if (!configRead.ok) error(`[@codepuppy/ext] project config refused: ${configRead.reason}`)
               else {
                 const { added, gatedExecutable } = mergeProjectConfig(cfg, configRead.value, { trustExecutable, directory: project.directory })
-                if (gatedExecutable.length)
-                  log(`[@codepuppy/ext] project has UNTRUSTED executable extensions (${gatedExecutable.join(", ")}) — not loaded until consent: ${directory}`)
+                if (gatedExecutable.length) withheld = gatedExecutable.join(", ")
                 if (bootstrap.switches.extVerbose && added.length) log(`[@codepuppy/ext] project config merged: ${added.join(", ")}`)
               }
             }
@@ -505,6 +507,9 @@ export const CodePuppyExt: Plugin.Plugin = {
         } catch (cause) {
           error(`[@codepuppy/ext] project config failed: ${describe(cause)}`)
         }
+        if (withheld !== undefined && withheld !== withheldNoticed)
+          log(`[@codepuppy/ext] project has UNTRUSTED executable extensions (${withheld}) — not loaded until consent: ${directory}`)
+        withheldNoticed = withheld
         return cfg
       }
 
@@ -566,7 +571,8 @@ export const CodePuppyExt: Plugin.Plugin = {
             const previous = config.environment?.[DOCUMENT_PYTHON_HOST] ? documentPythonEnvironmentFor(context.location) : undefined
             // #2000: only the Office servers take the document Python setting; any other bundled server (video) keeps its bundled
             // definition, or the engine no longer knows it and starts it in every folder.
-            if (declaredFirstPartyBinding(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers)?.office !== true) continue
+            // #2000 item 21: the declaration file is decoded once per file version, not on every rebuild.
+            if (declaredFirstPartyBinding(name, config, bootstrap.paths.officeMcpManifest, readFileSync, previous, bootstrap.launchers, bundledFirstPartyManifest)?.office !== true) continue
             const resources = dirname(dirname(bootstrap.paths.officeMcpManifest))
             if (!checkCodePuppyOfficeMcpSafety(name, config as unknown as Record<string, unknown>, context.location.directory, resources, previous).ok) continue
             const environment = documentPythonEnvironmentFor(context.location)

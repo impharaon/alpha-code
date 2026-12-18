@@ -47,7 +47,7 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
   const auths: string[] = []
   /** 每次集成请求带的目录(#2000 Codex review 2)。 */
   const authDirectories: Array<string | null> = []
-  let push: ((type: string) => void) | undefined
+  let push: ((type: string, directory: string) => void) | undefined
   const encoder = new TextEncoder()
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(String(input), init)
@@ -74,7 +74,7 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
     if (path === "/api/event") {
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          push = (type) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, location: { directory: "/w" }, data: {} })}\n\n`))
+          push = (type, directory) => controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, location: { directory }, data: {} })}\n\n`))
         },
       })
       return new Response(body, { headers: { "content-type": "text/event-stream" } })
@@ -90,9 +90,9 @@ function engine(initial: Record<string, unknown>, options: { integrationsAt?: st
     set(next: Record<string, unknown>) {
       status = next
     },
-    /** 引擎报一次 MCP 变化事件(观察件据此重读状态)。 */
-    emit(type = "mcp.status.changed") {
-      push?.(type)
+    /** 引擎报一次事件(默认:用户在看的目录 /w 的 MCP 变化,观察件据此重读状态)。`location.shutdown` = 这个目录的实例被释放。 */
+    emit(type = "mcp.status.changed", directory = "/w") {
+      push?.(type, directory)
     },
   }
 }
@@ -115,7 +115,8 @@ async function openList() {
   await settle()
 }
 
-function mount(source: ReturnType<typeof engine>) {
+/** `directory`:窗口正在看的那个目录(#2000 K2:窗口给出唯一的一个,观察件只读它);用例没给就是 /w。 */
+function mount(source: ReturnType<typeof engine>, directory: () => string | undefined = () => "/w") {
   // 生产里总有一个用户在看的目录(当前会话的,或默认对话目录);用例没给就是默认对话目录 /w。
   ;(window as unknown as { api?: unknown }).api ??= { workspaceDefaultDir: async () => "/w" }
   const host = document.createElement("div")
@@ -123,7 +124,8 @@ function mount(source: ReturnType<typeof engine>) {
   disposers.push(runtime.render(() => runtime.RoutedToastHarness(), host))
   const watcher = document.createElement("div")
   document.body.append(watcher)
-  disposers.push(runtime.render(() => runtime.BackgroundProblemWatcher({ server: source.server }), watcher))
+  const props = { server: source.server, directory }
+  disposers.push(runtime.render(() => runtime.BackgroundProblemWatcher(props), watcher))
 }
 
 beforeAll(() => runtime.setLocale("zh"))
@@ -291,12 +293,146 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     await settle()
     expect(toasts()).toHaveLength(0)
   })
+
+  // #2000 item 21:空闲回收释放一个目录的实例(引擎发 `location.shutdown`)。这时再读这个目录的连接器状态或包状态,
+  // 引擎(`GET /api/mcp`、main 的投影读引擎)就把它连同远端连接器一起重新起来 —— 打包版 20261218T045242:默认目录被回收
+  // 98 ms 后又被起来。别的目录的事件也说明不了正在看的这个目录。目录回来了(它的连接器又在报状态)才重读。
+  // Codex review of 86e9357844 (Major): main's extension-state notification (reload-coordinator → ext-ipc onStatusChanged) is global;
+  // after the folder was released it re-read that folder's package status, and with MCP packages main's projection reads the engine,
+  // which rebuilds the folder. The notification is fired here, not just subscribed to.
+  test("#2000 a reclaimed folder is not read back up, and another folder's events read nothing", async () => {
+    const packageReads: string[] = []
+    const statusChanged = new Set<() => void>()
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      extensions: {
+        status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []),
+        onStatusChanged: (listener: () => void) => (statusChanged.add(listener), () => void statusChanged.delete(listener)),
+      },
+    }
+    const source = engine({ github: { status: "failed" } })
+    mount(source)
+    await settle()
+    expect(entryLabel()).toBe(countLabel(1))
+    const statusBefore = source.statusReads.length
+    const packagesBefore = packageReads.length
+    expect(statusBefore).toBeGreaterThan(0)
+
+    source.emit("location.shutdown", "/w")
+    source.emit("location.shutdown", "/other")
+    source.emit("mcp.status.changed", "/other")
+    await settle()
+    expect(statusChanged.size, "the watcher listens for main's extension-state notification").toBe(1)
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect({ status: source.statusReads.length - statusBefore, packages: packageReads.length - packagesBefore }).toEqual({ status: 0, packages: 0 })
+    expect(entryLabel(), "the last known problem stays listed").toBe(countLabel(1))
+
+    source.set({ github: { status: "connected" } })
+    source.emit("mcp.status.changed", "/w")
+    await settle()
+    expect(source.statusDirectories.slice(statusBefore)).toEqual(["/w"])
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w"])
+    expect(entry()).toBeNull()
+    // The folder reported again: the notification reads its package status again.
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
+  })
+
+  // The window rebuilds the folder it shows right after a shutdown (engine-sync view). A folder whose packages carry no
+  // connector reports no MCP event when it comes back; any event of its own says its instance is up again, and its package
+  // problems (a plugin that failed to load after a reload) must be read then, not only after a connector event.
+  test("#2000 a released folder that comes back without a connector event is read again", async () => {
+    const packageReads: string[] = []
+    const statusChanged = new Set<() => void>()
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      extensions: {
+        status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []),
+        onStatusChanged: (listener: () => void) => (statusChanged.add(listener), () => void statusChanged.delete(listener)),
+      },
+    }
+    const source = engine({})
+    mount(source)
+    await settle()
+    const statusBefore = source.statusReads.length
+    const packagesBefore = packageReads.length
+    expect(packagesBefore).toBeGreaterThan(0)
+
+    source.emit("location.shutdown", "/w")
+    await settle()
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.length - packagesBefore, "released: the notification reads nothing").toBe(0)
+
+    source.emit("skill.updated", "/w")
+    await settle()
+    expect(packageReads.slice(packagesBefore), "back: read once").toEqual(["/w"])
+    expect(source.statusDirectories.slice(statusBefore)).toEqual(["/w"])
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
+    // Only the comeback reads; later non-connector events of a live folder do not.
+    source.emit("skill.updated", "/w")
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
+  })
+})
+
+// #2000 item 21 (K2), Codex review of 86e9357844: the watcher took the default folder whenever no session page was open, so on
+// home with another folder picked, or in a draft in another folder, it read (and could start up again) the default folder and
+// dropped the real folder's events. It reads only the folder the window shows, and nothing until the window has resolved it.
+describe("#2000 K2 the watcher reads the folder the window shows", () => {
+  test("nothing is read until the window has resolved its folder; then that folder alone is read and followed", async () => {
+    const packageReads: string[] = []
+    const launchReads: string[] = []
+    const source = engine({ github: { status: "failed" } })
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      awaitInitialization: async () => ({ url: source.server().baseUrl }),
+      sidecarGeneration: { subscribe: () => () => {} },
+      connectorLaunch: { list: async (directory: string) => (launchReads.push(directory), []), subscribe: () => () => {}, retry: async () => ({ ok: true }) },
+      extensions: { status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []), onStatusChanged: () => () => {} },
+    }
+    const [folder, setFolder] = runtime.createSignal<string | undefined>(undefined)
+    mount(source, folder)
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads, launch: launchReads }).toEqual({ status: [], packages: [], launch: [] })
+
+    setFolder("/b")
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads, launch: launchReads }).toEqual({ status: ["/b"], packages: ["/b"], launch: ["/b"] })
+    expect(entryLabel()).toBe(countLabel(1))
+
+    source.emit("mcp.status.changed", "/w")
+    await settle()
+    expect({ status: source.statusDirectories.length, packages: packageReads.length }).toEqual({ status: 1, packages: 1 })
+    source.set({ github: { status: "connected" } })
+    source.emit("mcp.status.changed", "/b")
+    await settle()
+    expect({ status: source.statusDirectories, packages: packageReads }).toEqual({ status: ["/b", "/b"], packages: ["/b", "/b"] })
+    expect(entry()).toBeNull()
+  })
+})
+
+// #2000 item 21 (K2): the window resolves the folder it shows once (the session's, the draft's, or the one home reports) and
+// hands that same value to the view lease, this watcher and the Customization Center.
+test("#2000 K2 production wiring: one folder the window shows feeds the view lease, the watcher and the Customization Center", () => {
+  const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
+  const window = source.slice(source.indexOf("function Window("), source.indexOf("function ChatMain("))
+  expect(window).toContain('const viewedDirectory = createMemo(() => (props.route().kind === "home" ? homeDirectory() : workspaceDirectory()))')
+  expect(window).toContain("sync.view(viewedDirectory())")
+  expect(window).not.toContain("sync.view(workspaceDirectory())")
+  expect(window).toContain("<BackgroundProblemWatcher server={serverInfo} directory={viewedDirectory} />")
+  expect(window).toContain("viewedDirectory={viewedDirectory}")
+  expect(window).toContain("onHomeDirectory={setHomeDirectory}")
 })
 
 test("production wiring: the window mounts the connector watcher on the active engine connection", () => {
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
   const window = source.indexOf("function Window(")
-  const watcher = source.indexOf("<BackgroundProblemWatcher server={serverInfo} />")
+  const watcher = source.indexOf("<BackgroundProblemWatcher server={serverInfo} directory={viewedDirectory} />")
   expect(window).toBeGreaterThan(-1)
   expect(watcher).toBeGreaterThan(window)
 })
@@ -313,13 +449,13 @@ test("launcher snapshots suppress preparing problems and use the row projection 
     sidecarGeneration: { subscribe: () => () => {} },
     connectorLaunch: { list: async () => [snapshot], subscribe: (listener: typeof changed) => { changed = listener; return () => { changed = undefined } }, retry: async (identity: unknown) => { expect(identity).toEqual(snapshot.identity); retries++; return { ok: true } } },
   }
-  mount(source)
+  mount(source, () => "/project")
   await settle()
   expect(entry()).toBeNull()
   expect(toasts()).toHaveLength(0)
-  // A Location-only connector need not appear in the SDK default-directory table.
+  // A Location-only connector need not appear in the SDK default-directory table (the watched folder here is /project).
   source.set({})
-  source.emit()
+  source.emit("mcp.status.changed", "/project")
   await settle()
   snapshot = { ...snapshot, sequence: 1, state: { phase: "failed", failure: { kind: "download", detail: "connection interrupted" }, diagnostic: "one" } }
   changed?.(snapshot)
@@ -371,7 +507,7 @@ test("the document runtime's failed preparation row appears under its own label 
     sidecarGeneration: { subscribe: () => () => {} },
     connectorLaunch: { list: async () => [snapshot], subscribe: () => () => {}, retry: async () => ({ ok: true }) },
   }
-  mount(source)
+  mount(source, () => "/project")
   await settle()
   await openList()
   expect(items()[0]?.textContent).toContain("文档制作环境")

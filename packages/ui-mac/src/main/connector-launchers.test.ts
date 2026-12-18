@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
 import { execFile } from "node:child_process"
@@ -64,6 +64,69 @@ test("resolver verifies both targets, catches changed bytes and preserves valid 
     expect((await host.resolveAssets()).node).toBe(first.node)
     await writeFile(first.node, "changed")
     await expect(host.resolveAssets()).rejects.toThrow("content mismatch")
+  }
+})
+
+// alpha-work#233 AC-09 (lifecycle audit 2.8): the fork already verified the bundle, and the first use of a bundled Node
+// connector asked main to verify all of it again — 1,750 files / 186 MB in the shipped app, ~0.3 s under Node 22 before the
+// video server could spawn. Red on 6f7df44e8b: every resolveAssets re-read every file. An edit is still refused.
+test("#233 a later resolveAssets reads no unchanged launcher file again; an edit, even of the same size, is still refused", async () => {
+  const f = await fixture()
+  const node = join(f.directory, f.entries.node)
+  const fs = await import("node:fs")
+  const real = fs.createReadStream
+  const reads: string[] = []
+  const spy = spyOn(fs, "createReadStream").mockImplementation(((file: string, options?: never) => {
+    reads.push(String(file))
+    return real(file, options)
+  }) as typeof fs.createReadStream)
+  try {
+    const host = createLauncherAssetAuthority(f.input)
+    await host.resolveAssets()
+    expect(reads.filter((file) => file === node)).toHaveLength(1)
+    const files = reads.length
+    expect((await host.resolveAssets()).node).toBe(node)
+    expect(reads).toHaveLength(files)
+    const bytes = readFileSync(node)
+    bytes[bytes.length - 1] ^= 0xff
+    await writeFile(node, bytes)
+    await expect(host.resolveAssets()).rejects.toThrow("content mismatch")
+    expect(reads.filter((file) => file === node)).toHaveLength(2)
+  } finally {
+    spy.mockRestore()
+  }
+})
+
+// Review B (Major): a launcher file replaced while it is being hashed. Red on 9e7ccaaaef: the version change was noticed
+// but the digest of the bytes read before it was still returned, so this check passed and only the next one refused.
+test("#233 a launcher file replaced while it is read is judged by what it holds now", async () => {
+  for (const replacement of ["same bytes", "changed bytes"] as const) {
+    const f = await fixture()
+    const node = join(f.directory, f.entries.node)
+    const original = readFileSync(node)
+    const next = Buffer.from(original)
+    if (replacement === "changed bytes") next[next.length - 1] ^= 0xff
+    const fs = await import("node:fs")
+    const real = fs.createReadStream
+    let replaced = false
+    // Every byte of the original is read; the file is rewritten in place before the read is judged.
+    const spy = spyOn(fs, "createReadStream").mockImplementation(((file: string, options?: never) => {
+      const stream = real(file, options)
+      if (file !== node || replaced) return stream
+      return (async function* () {
+        for await (const chunk of stream) yield chunk
+        replaced = true
+        await writeFile(node, next)
+      })()
+    }) as unknown as typeof fs.createReadStream)
+    try {
+      const host = createLauncherAssetAuthority(f.input)
+      if (replacement === "same bytes") expect((await host.resolveAssets()).node).toBe(node)
+      else await expect(host.resolveAssets()).rejects.toThrow("content mismatch")
+      expect(replaced).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   }
 })
 

@@ -1132,6 +1132,51 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
     expect(startChatCalls[0]!.directory).toBe(DEFAULT_WORKSPACE)
   })
 
+  // 首页挂上时默认目录常常还在解析。命令 / 助手清单不带目录去问,引擎就为它自己的临时目录起一整套实例和远端连接器,
+  // 而那个目录谁也没打开过。按目录问的读取要等到目录确定,确定后问的正是这个目录。
+  test("默认目录还没解析出来时,输入框不按目录问命令与助手;解析后只问默认对话目录", async () => {
+    const gate = gateDefaultWorkspace()
+    const asked: string[] = []
+    const projects = projectsApi([project("alpha-code", "/ws/a")])
+    const base = projects.sdk() as unknown as { api: Record<string, unknown> }
+    const sdk = {
+      ...base,
+      api: { ...base.api, agent: { list: async (input?: { location?: { directory?: string } }) => (asked.push(`agents ${input?.location?.directory ?? "(no directory)"}`), { data: [] }) } },
+      catalog: { commands: async (directory?: string) => (asked.push(`commands ${directory ?? "(no directory)"}`), []) },
+    }
+    const host = mount(() => createComponent(CodePuppyHome, { projects: { ...projects, sdk: () => sdk as never }, serverKey: () => STORE_SERVER_KEY }))
+    for (let i = 0; i < 5; i++) await flush()
+    // 打开斜杠菜单会重新拉命令:目录未定时同样不能问。
+    type(textarea(host)!, "/")
+    for (let i = 0; i < 5; i++) await flush()
+    expect(asked).toEqual([])
+
+    type(textarea(host)!, "")
+    gate.resolve(DEFAULT_WORKSPACE)
+    for (let i = 0; i < 20 && asked.length < 2; i++) await flush()
+    expect(asked.toSorted()).toEqual([`agents ${DEFAULT_WORKSPACE}`, `commands ${DEFAULT_WORKSPACE}`])
+  })
+
+  // #2000 item 21 (K2), Codex review of 86e9357844: home tells the window the folder it works in — nothing while the default is
+  // still resolving, then the default, then a folder the user explicitly picks — so the window's view lease, background problem
+  // watcher and Customization Center use that one folder instead of each deriving its own.
+  test("首页把它所在的目录交给窗口:默认目录解析前不给,解析后是默认对话目录,显式选了别的就是那一个", async () => {
+    const gate = gateDefaultWorkspace()
+    const reported: Array<string | undefined> = []
+    const props = { projects: projectsApi([project("alpha-code", "/ws/a")]), serverKey: () => STORE_SERVER_KEY, onDirectory: (directory: string | undefined) => void reported.push(directory) }
+    mount(() => createComponent(CodePuppyHome, props as Parameters<typeof CodePuppyHome>[0]))
+    for (let i = 0; i < 5; i++) await flush()
+    expect(reported.filter((directory) => directory !== undefined)).toEqual([])
+
+    gate.resolve(DEFAULT_WORKSPACE)
+    for (let i = 0; i < 20 && reported.at(-1) !== DEFAULT_WORKSPACE; i++) await flush()
+    expect(reported.at(-1)).toBe(DEFAULT_WORKSPACE)
+
+    windowWorkspaceStore.useWindowWorkspace().chooseHome({ serverKey: STORE_SERVER_KEY, directory: "/ws/a" })
+    for (let i = 0; i < 20 && reported.at(-1) !== "/ws/a"; i++) await flush()
+    expect(reported.at(-1)).toBe("/ws/a")
+  })
+
   test("chip 抽取行为保持:仍列默认工作区 + 项目 + 打开项目…,显式选中即改提交目标", async () => {
     const host = mount(() =>
       createComponent(CodePuppyHome, {

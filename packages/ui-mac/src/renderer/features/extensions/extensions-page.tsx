@@ -6,10 +6,10 @@ import { ExtensionHub } from "../../extensions/extension-hub"
 import { extHubOpen, setExtHubOpen } from "../../extensions/ext-hub-state"
 import "./extensions-page.css"
 
-export function ExtensionsPage(props: { server: Accessor<ServerInfo | undefined>; directories?: Accessor<readonly string[]> }) {
+export function ExtensionsPage(props: { server: Accessor<ServerInfo | undefined>; directory?: Accessor<string | undefined>; directories?: Accessor<readonly string[]> }) {
   return (
     <div class="ui-feature-host" data-feature="extensions">
-      <ExtensionHub server={props.server} open={extHubOpen} onClose={() => setExtHubOpen(false)} directories={props.directories} />
+      <ExtensionHub server={props.server} open={extHubOpen} onClose={() => setExtHubOpen(false)} directory={props.directory} directories={props.directories} />
     </div>
   )
 }

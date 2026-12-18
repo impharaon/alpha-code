@@ -44,6 +44,7 @@ export function RoutedToastHarness() {
   )
 }
 export { render } from "solid-js/web"
+export { createSignal } from "solid-js"
 
 // `#1669`:真 TurnErrorCard + 时间线入口,判「用户自己发出的那一轮失败」不受 #1687 去留规则影响(行由测试进程经生产投影算好传进来)。
 import { TurnErrorCard } from "./session-timeline/cards/tool-cards"

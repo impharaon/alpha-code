@@ -182,7 +182,8 @@ test("live stable catalog 的 package:alpha-first 走到生产 ExtensionHub 卡�
   document.body.append(root)
   render(() => createComponent(ToastViewport, {}), document.body.appendChild(document.createElement("div")))
   render(
-    () => createComponent(ExtensionHub, { server: () => undefined, open: () => true, onClose: () => {} }),
+    // #2000 item 21 (K2):窗口正在看的目录(这里在首页:首页所在的目录)。
+    () => createComponent(ExtensionHub, { server: () => undefined, open: () => true, onClose: () => {}, directory: () => "/Users/tester/Alpha" }),
     root,
   )
 

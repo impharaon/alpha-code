@@ -67,8 +67,9 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   const [signInFailed, setSignInFailed] = createSignal<ReadonlySet<string>>(new Set())
   const [watching, setWatching] = createSignal(false)
   const watchedDirectory = () => props.directory()
-  /** #2000 item 21:正在看的目录的实例被释放了、之后它还没再报过状态。这段时间谁都不读它(两个读取都会取得或新建实例,
-   *  main 的包状态投影也读引擎):main 的扩展状态通知是全局的,不说明这个目录活着。它再报状态、或窗口换了目录才放开。 */
+  /** #2000 item 21:正在看的目录的实例被释放了、之后它还没再发过任何事件。这段时间谁都不读它(两个读取都会取得或新建实例,
+   *  main 的包状态投影也读引擎):main 的扩展状态通知是全局的,不说明这个目录活着。它自己再发事件(实例又起来了)、
+   *  或窗口换了目录才放开。 */
   let released: string | undefined
   const readable = (directory: string | undefined): directory is string => !!directory && !(released !== undefined && sameDirectory(released, directory))
   const launch = useConnectorLaunchSnapshots(() => (watching() ? watchedDirectory() : undefined), props.server)
@@ -209,17 +210,19 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   function follow(signal: AbortSignal, gen: number) {
     const onEvent = (directory: string, event: { type: string }) => {
       if (gen !== generation) return
-      // #2000 item 21:只听正在看的那个目录。它的 MCP 事件说明它的实例活着,读它不会新建什么;它被释放(空闲回收、重载)
+      // #2000 item 21:只听正在看的那个目录。它自己的事件说明它的实例活着,读它不会新建什么;它被释放(空闲回收、重载)
       // 不是重读的理由 —— 两个读取都会取得或新建实例,刚回收的目录连同远端连接器就又起来了。释放后保留最后读到的状态,
-      // 目录回来(重新引导它的是看着它的那一方,engine-sync 的 view)它的连接器一报状态就重读;换了目录照旧重读。
+      // 目录回来(重新引导它的是看着它的那一方,engine-sync 的 view)它发出的第一个事件就重读一次(包里没有连接器时
+      // 不会有 MCP 事件,重载后插件没加载上这类问题也要读到);之后照旧只在 MCP 事件上重读;换了目录照旧重读。
       const watched = watchedDirectory()
       if (!watched || !sameDirectory(directory, watched)) return
       if (event.type === "server.instance.disposed") {
         released = watched
         return
       }
-      if (!event.type.startsWith("mcp")) return
+      const cameBack = released !== undefined
       released = undefined
+      if (!cameBack && !event.type.startsWith("mcp")) return
       void readStatus()
       // 连接器状态变了,投影也跟着变:同一个事件重读一次包状态(R1 #8)。
       void readPackages()

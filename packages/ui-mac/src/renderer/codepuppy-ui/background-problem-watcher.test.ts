@@ -349,9 +349,9 @@ test("launcher snapshots suppress preparing problems and use the row projection 
   await settle()
   expect(entry()).toBeNull()
   expect(toasts()).toHaveLength(0)
-  // A Location-only connector need not appear in the SDK default-directory table.
+  // A Location-only connector need not appear in the SDK default-directory table (the watched folder here is /project).
   source.set({})
-  source.emit()
+  source.emit("mcp.status.changed", "/project")
   await settle()
   snapshot = { ...snapshot, sequence: 1, state: { phase: "failed", failure: { kind: "download", detail: "connection interrupted" }, diagnostic: "one" } }
   changed?.(snapshot)

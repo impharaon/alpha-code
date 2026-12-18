@@ -1563,7 +1563,7 @@ test("#1908 F06 / #1973 左栏「已安装」只列包的显示名与独立条�
     const side = document.createElement("div")
     side.id = "sidebar-host"
     document.body.append(side)
-    disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, onSearch: () => {} }), side))
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { get projectDir() { return projectDir() }, get directory() { return projectDir() }, onSearch: () => {} }), side))
     const installedNames = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
 
     await waitFor(() => expect(installedNames()).toEqual(["git", label]))
@@ -1659,7 +1659,7 @@ test("#1908 同一个包装在全局与本项目:openPackageManagement 与左栏
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const rows = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item')
   await waitFor(() => expect(rows().map((row) => row.querySelector(".lbl")?.textContent)).toEqual(["Dual", "Dual"]))
   const projectRow = rows().find((row) => row.querySelector(".meta")?.textContent === "本项目")
@@ -2664,7 +2664,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const item = (label: string) => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === label)
   await waitFor(() => expect(item("Blender Bridge")?.querySelector("[data-rail-status]")?.textContent).toBe("需要登录"))
   // 四类货架(样张 #shell-hub):连接器 / 技能 / 助手 / 扩展包,分类上不挂数字;已安装段头带数量。
@@ -2685,7 +2685,7 @@ test("#2000 left rail: four categories, an installed count, brand icons, and eac
     const failing = document.createElement("div")
     failing.id = "sidebar-failing"
     document.body.append(failing)
-    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), failing))
+    disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), failing))
     await waitFor(() => expect(q("#sidebar-failing")?.textContent).toContain("读不到已安装列表"))
     const retry = qa("#sidebar-failing button").find((node) => node.textContent === "重试")
     expect(retry).toBeInstanceOf(HTMLButtonElement)
@@ -2707,7 +2707,8 @@ test("#2000 left rail follows the engine like the list: a package's tail appears
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, onSearch: () => {} }), side))
+  // #2000 item 21 (K2):窗口正在看的目录(这里在首页)。
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { server: () => server, directory: windowFolder(), onSearch: () => {} }), side))
   const railItem = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item').find((row) => row.querySelector(".lbl")?.textContent === entry.presentation!.displayName!)
   await waitFor(() => expect(railItem()).toBeInstanceOf(HTMLElement))
   await waitFor(() => expect(q(`[data-installed-package="${entry.id}"]`)).toBeInstanceOf(HTMLElement))
@@ -3298,7 +3299,7 @@ test("0.3.7 r2 左栏「已安装扩展包」每个已装的包 / 独立条目�
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   const names = () => qa('#sidebar-host section[aria-label="已安装扩展包"] .cs-item .cs-hit > .lbl').map((node) => node.textContent)
   await waitFor(() => expect(names()).toEqual(["git", "notes", "金融投研"]))
   expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("3")
@@ -3465,7 +3466,7 @@ test("AC-12 an installed-package list still being read shows reading, never zero
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   mount("packages")
   await waitFor(() => expect(q("[data-packages-loading]")).toBeInstanceOf(HTMLElement))
   expect(q("[data-packages-loading]")?.getAttribute("aria-busy")).toBe("true")
@@ -3494,7 +3495,7 @@ test("AC-12 an empty installed list says reading until the first read, then empt
   const side = document.createElement("div")
   side.id = "sidebar-host"
   document.body.append(side)
-  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", onSearch: () => {} }), side))
+  disposals.push(render(() => createComponent(ExtensionsSidebar, { projectDir: "/work/app", directory: "/work/app", onSearch: () => {} }), side))
   await waitFor(() => expect(q("#sidebar-host [data-installed-loading]")?.textContent).toBe("读取中…"))
   expect(q("#sidebar-host [data-installed-count]")?.textContent).toBe("…")
   expect(q("#sidebar-host")?.textContent).not.toContain("还没有安装扩展包")

@@ -15,6 +15,7 @@ import { extensionStatusWord } from "../../extensions/extension-status-word"
 import type { ExtensionStatusProjectionV1 } from "../../../shared/extension-status-projection"
 import type { ServerInfo } from "../../sidebar/use-projects"
 import { installedEntries, type InstalledEntry } from "./installed"
+import { sameDirectory } from "../../../../../util/src/path"
 
 const CATEGORIES: ReadonlyArray<{ value: HubSection; label: string; icon: IconName }> = [
   { value: "connectors", label: "连接器", icon: "plug" },
@@ -56,18 +57,28 @@ function EntryTail(props: { projection: ExtensionStatusProjectionV1 | undefined 
   )
 }
 
-export function ExtensionsSidebar(props: { projectDir?: string; server?: () => ServerInfo | undefined; onSearch: () => void; searchShortcut?: string }) {
+export function ExtensionsSidebar(props: {
+  projectDir?: string
+  /** #2000 item 21 (K2):窗口正在看的目录(首页、草稿页也有)。状态投影只读它(main 为它读引擎);没定下来时不读。 */
+  directory?: string
+  server?: () => ServerInfo | undefined
+  onSearch: () => void
+  searchShortcut?: string
+}) {
   const [installed, setInstalled] = createSignal<readonly InstalledEntry[]>([])
   const [failed, setFailed] = createSignal(false)
   /** AC-12:第一次读到已安装清单之前不显示「0」,也不显示「还没有安装扩展包」;读取中、空、读不到三态分开。 */
   const [loaded, setLoaded] = createSignal(false)
-  const status = useExtensionStatus(() => props.projectDir)
+  const status = useExtensionStatus(() => props.directory, () => !!props.directory)
   // 连接器的状态变化(连上、要登录、启动失败)由引擎事件流报告,main 不另发变更:和右边的列表(use-extensions)读同一条流、
-  // 在同样的事件上重读,左栏与列表才是同一个词。
+  // 在同样的事件上重读,左栏与列表才是同一个词。#2000 item 21:只听窗口正在看的目录 —— 它的连接器事件,与它自己的关闭
+  // (窗口马上就会重新引导它,engine-sync 的 view);别的目录的事件不读(读的不是它们,刚被回收的目录也不该被读回来)。
   createEffect(() => {
     const follow = props.server?.()?.events
     if (!follow) return
-    onCleanup(follow((_directory, event) => {
+    onCleanup(follow((eventDirectory, event) => {
+      const viewed = props.directory
+      if (!viewed || !sameDirectory(eventDirectory, viewed)) return
       if (event.type.startsWith("mcp") || event.type === "server.instance.disposed") void status.refresh()
     }))
   })

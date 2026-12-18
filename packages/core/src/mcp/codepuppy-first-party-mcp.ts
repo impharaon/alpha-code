@@ -79,17 +79,29 @@ export function readFirstPartyManifest(manifestPath: string, readFile: (file: st
 /**
  * #233, #2000 item 21: decoded bundled manifests by path. The manifest ships in the signed application bundle; it is read and
  * decoded again only when its file version (device, inode, size, modification and change time — the identity `fileSha256` keys
- * the protected code's digests on) changed. Shared by every caller in the process and only read (`declaredFirstPartyBinding`'s
- * `manifestOf`). Throws when the file cannot be stat'ed, read or decoded.
+ * the protected code's digests on) changed. Throws when the file cannot be stat'ed, read or decoded.
+ *
+ * One cache per process: the engine's copy of this module and every Location's evaluation of the ext bundle (which inlines it
+ * and is loaded at a fresh address each time) share it through the process-level registry slot, as the other process-level
+ * Code Puppy state does. The decoded value is frozen: it is only read (`declaredFirstPartyBinding` hands each caller a copy).
  */
-const manifests = new Map<string, { readonly version: string; readonly manifest: unknown }>()
+const MANIFESTS = Symbol.for("codepuppy.first-party-manifests")
+type DecodedManifest = { readonly version: string; readonly manifest: unknown }
+const manifests = () => ((globalThis as { [MANIFESTS]?: Map<string, DecodedManifest> })[MANIFESTS] ??= new Map())
+const frozen = (value: unknown): unknown => {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const item of Object.values(value)) frozen(item)
+  }
+  return value
+}
 export function bundledFirstPartyManifest(file: string): unknown {
   const stat = statSync(file, { bigint: true })
   const version = `${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}`
-  const known = manifests.get(file)
+  const known = manifests().get(file)
   if (known?.version === version) return known.manifest
-  const manifest = readFirstPartyManifest(file, readFileSync)
-  manifests.set(file, { version, manifest })
+  const manifest = frozen(readFirstPartyManifest(file, readFileSync))
+  manifests().set(file, { version, manifest })
   return manifest
 }
 

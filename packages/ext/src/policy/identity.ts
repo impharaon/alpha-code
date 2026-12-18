@@ -240,7 +240,9 @@ function serverAuthority(server: string, entry: McpEntry, input: IdentityInput):
   const cloudMcp = known ? input.cloudMcp ?? tryCodePuppyBootstrap()?.cloudMcp : input.cloudMcp
   const key = known && exactKey([server, entry, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers, cloudMcp])
   if (!known || key === undefined) {
-    const { authority, declared, bindingDigest } = mcpAuthority(server, entry, cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers)
+    // #2000 item 21: derived afresh (no memo here, e.g. the video verification on each tool-table rebuild), still verified in
+    // full; only the declaration file's decode is reused for an unchanged file version.
+    const { authority, declared, bindingDigest } = mcpAuthority(server, entry, cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers, readManifest)
     return { authority, declared, bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry) }
   }
   const remembered = known.get(key)

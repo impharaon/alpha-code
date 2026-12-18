@@ -37,6 +37,7 @@ import type { ProviderAddressRejection } from "../../shared/codepuppy-model-type
 import type { SessionGrantRefusalCode, SessionGrantWire } from "../../shared/ext-session-grant-wire"
 import type { HubViewRow, ReloadItem, ReloadScope } from "../../main/codepuppy-sidecar-messages"
 import { grantsToReassert, sessionGrantKeyOf } from "./ext-session-toggle"
+import { sameDirectory } from "../../../../util/src/path"
 import { authenticatePackageMcp } from "./package-account-auth"
 import { extIpc, extensionsIpc } from "./ext-ipc"
 import type { ExtensionStatusProjectionV1 } from "../../shared/extension-status-projection"
@@ -525,11 +526,18 @@ export function useExtensions(
   /** REQ-099(#307)当前项目目录(hub 从路由解析);在场时 listInstalls 连带读项目账本。 */
   projectDir?: Accessor<string | undefined>,
   directories?: Accessor<readonly string[]>,
+  /** #2000 item 21:窗口正在看的目录(首页、草稿页也有)。引擎读取(连接器状态、agent、main 的三档状态)与连接器动作
+   *  只用它;没定下来时这些都不读 —— 不带目录的读会让引擎为它的临时目录另起一个实例,main 会落到默认目录。
+   *  项目上下文(项目账本、安装 / 卸载目标)仍是 `projectDir`。 */
+  directory?: Accessor<string | undefined>,
 ): ExtensionsApi {
   const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], hubWarnings: [], projections: [], ready: false, error: false })
 
   let client: Client | undefined
   const mcp = () => (client ? createMcpControl(client.api) : undefined)
+  const engineDirectory = () => directory?.()
+  /** #2000 item 21:关掉了、还没再看到或再报事件的目录 —— 它的会话连接器欠一次 re-assert(见 subscribe)。 */
+  const owed = new Set<string>()
   let generation = 0
   let statusGeneration = 0
   let abortRef = new AbortController()
@@ -559,11 +567,12 @@ export function useExtensions(
   // REQ-018 T7:引擎已知的 agents(内置 + alpha 自建)。SDK 真相源(app.agents);hidden 的过滤掉。
   async function loadAgents() {
     const c = client
-    if (!c) return
+    const dir = engineDirectory()
+    if (!c || !dir) return
     const gen = generation
     try {
-      const data = await c.catalog.agents(projectDir?.())
-      if (gen !== generation) return
+      const data = await c.catalog.agents(dir)
+      if (gen !== generation || dir !== engineDirectory()) return
       const list = (data as unknown as HubAgent[]).filter((a) => !a.hidden)
       setStore("agents", list)
     } catch {
@@ -572,23 +581,24 @@ export function useExtensions(
   }
 
   // REQ-234 `#1529`:三档状态(main 即时计算,零缓存)。迟到的响应不把 A 目录的档摆进 B 目录。
-  async function loadProjections(requestedProjectDir: string | undefined = projectDir?.()): Promise<void> {
+  async function loadProjections(requested: string | undefined = engineDirectory()): Promise<void> {
     const api = extensionsIpc()
-    if (!api) return
+    if (!api || !requested) return
     try {
-      const items = await api.status(requestedProjectDir ? { directory: requestedProjectDir } : undefined)
-      if ((requestedProjectDir ?? undefined) !== (projectDir?.() ?? undefined)) return
+      const items = await api.status({ directory: requested })
+      if (requested !== engineDirectory()) return
       setStore("projections", Array.isArray(items) ? reconcile([...items]) : [])
     } catch {
       /* transient — keep previous projections */
     }
   }
 
-  async function loadHubView(requestedProjectDir: string | undefined = projectDir?.()): Promise<void> {
-    void loadProjections(requestedProjectDir)
+  async function loadHubView(requested: string | undefined = engineDirectory()): Promise<void> {
+    if (!requested) return
+    void loadProjections(requested)
     try {
-      const view = await extIpc.hubView(requestedProjectDir)
-      if ((requestedProjectDir ?? undefined) !== (projectDir?.() ?? undefined)) return
+      const view = await extIpc.hubView(requested)
+      if (requested !== engineDirectory()) return
       setStore("hubRows", Array.isArray(view?.rows) ? view.rows : [])
       setStore("hubWarnings", view?.warnings ?? [])
     } catch {
@@ -609,12 +619,13 @@ export function useExtensions(
 
   async function loadStatus() {
     const c = client
-    if (!c) return
+    const dir = engineDirectory()
+    if (!c || !dir) return
     const gen = generation
     const statusGen = statusGeneration
     try {
-      const data = await createMcpControl(c.api).list(projectDir?.()).catch(() => undefined)
-      if (gen !== generation || statusGen !== statusGeneration) return
+      const data = await createMcpControl(c.api).list(dir).catch(() => undefined)
+      if (gen !== generation || statusGen !== statusGeneration || dir !== engineDirectory()) return
       if (!data) {
         setStore("error", true)
         return
@@ -733,8 +744,8 @@ export function useExtensions(
       return { ok: true, reason: "reload-pending" }
     }
     try {
-      if (shouldConnect) await mcp()!.connect(projectDir?.(), name)
-      else await mcp()!.disconnect(projectDir?.(), name)
+      if (shouldConnect) await mcp()!.connect(engineDirectory(), name)
+      else await mcp()!.disconnect(engineDirectory(), name)
       await loadStatus()
       return { ok: true }
     } catch {
@@ -756,7 +767,7 @@ export function useExtensions(
             authenticateEngineMcp(client!.api, { name: mcpName, directory, openLink: (url) => window.api.openLink(url), track: () => () => {} }),
         },
       })
-    const result = await authenticatePackageMcp(auth || undefined, projectDir?.(), name)
+    const result = await authenticatePackageMcp(auth || undefined, engineDirectory(), name)
     await loadStatus()
     return result
   }
@@ -776,7 +787,7 @@ export function useExtensions(
     try {
       return await authenticateEngineMcp(c.api, {
         name,
-        directory: projectDir?.(),
+        directory: engineDirectory(),
         signal: hooks.signal,
         openLink: (url) => window.api.openLink(url),
         onAttempt: hooks.onAttempt,
@@ -870,7 +881,7 @@ export function useExtensions(
     const c = client
     const res = await extIpc.removeMcp(name)
     // Codex review #351:失败(含事务在途 busy)不 disconnect —— 否则留下「已装但被断连」的半拆态。
-    if (res.ok && c) await createMcpControl(c.api).disconnect(projectDir?.(), name).catch(() => {})
+    if (res.ok && c) await createMcpControl(c.api).disconnect(engineDirectory(), name).catch(() => {})
     await loadStatus()
     return res
   }
@@ -976,15 +987,25 @@ export function useExtensions(
     if (!c) return
     const gen = generation
     const abort = abortRef
-    const onEvent = (directory: string, event: { type: string }) => {
+    const onEvent = (eventDirectory: string, event: { type: string }) => {
       if (gen !== generation) return
-      if (event.type.startsWith("mcp")) {
-        void loadStatus()
-        void loadHubView()
-      }
+      const viewed = engineDirectory()
+      const own = !!viewed && sameDirectory(eventDirectory, viewed)
       // #408(Codex 裁决):re-assert 消费引擎权威 disposal 信号(覆盖一切内部 dispose 路径,不猜调用点)。
+      // #2000 item 21:只对窗口正在看的目录立刻做 —— 窗口马上就会重新引导它(engine-sync 的 view),连回去不多起什么;
+      // 别的目录(空闲回收刚关掉的)不读、不连,它的会话连接器记作欠着,等它再被看到(见下面的目录 effect)或自己再报事件。
       if (event.type === "server.instance.disposed") {
-        void reassertSessionGrants(directory)
+        if (own) {
+          void reassertSessionGrants(eventDirectory)
+          void loadHubView()
+        } else if (store.sessionGrants.some((grant) => grant.directory === eventDirectory)) owed.add(eventDirectory)
+        return
+      }
+      // 关掉的目录又报事件了:它的实例已经起来了,欠着的 re-assert 现在做。
+      if (owed.delete(eventDirectory)) void reassertSessionGrants(eventDirectory)
+      // 只有看着的目录的连接器事件才重读(读的就是它);别的目录的事件与它无关。
+      if (own && event.type.startsWith("mcp")) {
+        void loadStatus()
         void loadHubView()
       }
     }
@@ -999,6 +1020,9 @@ export function useExtensions(
   // `active` (the hub's open accessor) is tracked, so the first open re-runs this effect and connects;
   // once activated we latch so later closes don't tear down the live connection. Eager if omitted.
   let activated = false
+  /** 上一轮按哪对目录读过(项目上下文 / 窗口正在看的目录);激活那一轮与下面的目录 effect 共用。 */
+  let lastProjectDir: string | undefined
+  let lastEngineDirectory: string | undefined
   createEffect(() => {
     const info = server()
     if (!info) return
@@ -1007,13 +1031,19 @@ export function useExtensions(
     const gen = ++generation
     abortRef = new AbortController()
     client = info.client
+    // 这一轮读的就是当前的目录:下面的目录 effect 不为同一对目录再读一遍。读取不进这个 effect 的依赖 —— 换目录由目录
+    // effect 接手(它还要补欠着的 re-assert),不在这里重建连接与事件订阅。
+    lastProjectDir = untrack(() => projectDir?.())
+    lastEngineDirectory = untrack(engineDirectory)
     setStore("mcp", {})
-    void loadStatus()
-    void loadInstalls()
-    void loadAgents()
-    void loadSessionGrants()
-    void loadHubView()
-    void subscribe()
+    untrack(() => {
+      void loadStatus()
+      void loadInstalls()
+      void loadAgents()
+      void loadSessionGrants()
+      void loadHubView()
+      void subscribe()
+    })
     // Hub's server is the local sidebarServer. Invalidate status reads without retiring its SSE.
     let recovering = false
     const unsubscribeRecovery = subscribeRuntimeRecovery((state) => {
@@ -1041,18 +1071,27 @@ export function useExtensions(
   // REQ-099(#307):项目上下文切换(换项目会话 / 回 home)→ 重读账本,project 视图跟随当前目录。
   // Codex r1 B2:切换瞬间先清空 project 行 —— 绝不把上一项目的行显示在新目录组头下(那扇窗口里
   // 点卸载会用新目录构造意图,同 key 时删错对象);新目录的行等它自己的账本响应到达再出现。
-  let lastProjectDir: string | undefined
+  // #2000 item 21:窗口换了正在看的目录 ⇒ 引擎读取跟着换(读它就是看它,窗口会重新引导它);它关掉时欠下的会话连接器
+  // re-assert 现在做。目录还没定下来就什么都不读,定下来时补读(包括 agent —— 激活那一轮可能因为没有目录而没读)。
   createEffect(() => {
     const dir = projectDir?.()
+    const engineDir = engineDirectory()
     if (!activated) return
-    if (dir === lastProjectDir) return
+    const projectChanged = dir !== lastProjectDir
+    const engineChanged = engineDir !== lastEngineDirectory
+    if (!projectChanged && !engineChanged) return
     lastProjectDir = dir
-    const [mcp, projectReceipts, receipts] = untrack(() => [store.mcp, store.projectReceipts, store.receipts] as const)
-    setStore("mcp", withoutProjectOnlyLiveMcp(mcp, projectReceipts, receipts))
-    setStore("projectReceipts", [])
+    lastEngineDirectory = engineDir
+    if (projectChanged) {
+      const [mcp, projectReceipts, receipts] = untrack(() => [store.mcp, store.projectReceipts, store.receipts] as const)
+      setStore("mcp", withoutProjectOnlyLiveMcp(mcp, projectReceipts, receipts))
+      setStore("projectReceipts", [])
+      void loadInstalls()
+    }
+    if (engineDir && owed.delete(engineDir)) void reassertSessionGrants(engineDir)
     void loadStatus()
-    void loadInstalls()
-    void loadHubView(dir)
+    void loadHubView()
+    if (engineChanged) void loadAgents()
   })
 
   // #408:会话结束事件(main:sidecar exit/respawn)—— grant 已整体失效,清空本地视图使全部

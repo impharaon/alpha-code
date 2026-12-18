@@ -19,30 +19,35 @@ export const EXT_READY_DEADLINE_MS = 15_000
 const POLL_MS = 50
 
 /**
- * 目录的插件清单:激活完成那一刻整份出现(见上面「时机」),之前是空数组。轮询到出现为止;到 `deadline` 仍是空的就原样
- * 交回空清单;引擎答非 2xx ⇒ 交回那个状态码。`signal` 随请求下去(初始预热用它掐自己的预算,#2000 item 21)。
- * I4 判定与初始预热读的是这同一个「激活完成」信号。
+ * 目录的插件清单:激活完成那一刻整份出现(见上面「时机」),之前是空数组。轮询到出现为止;`deadline` 到了(或 `signal`
+ * 已掐断)仍是空的就交回空清单 —— 截止之后不再发请求,等待只等剩下的时间;引擎答非 2xx ⇒ 交回那个状态码,但请求是被
+ * 我们自己的 `signal` 掐断的(引擎的 HTTP 处理器对已中止的请求答 499 而不是抛错)⇒ 算到期,不算引擎的状态。
+ * `signal` 随请求下去(初始预热用它掐自己的预算,#2000 item 21)。I4 判定与初始预热读的是这同一个「激活完成」信号。
  */
 export async function awaitPluginInventory(
   fetch: EngineFetch,
   directory: string,
   until: { deadline: number; signal?: AbortSignal },
 ): Promise<{ ok: true; plugins: PluginInfo[] } | { ok: false; status: number }> {
+  const spent = () => until.signal?.aborted === true || Date.now() >= until.deadline
   for (;;) {
+    if (spent()) return { ok: true, plugins: [] }
     const response = await fetch(
       new Request("http://codepuppy-sidecar.invalid/api/plugin", {
         headers: { "x-opencode-directory": encodeURIComponent(directory) },
         signal: until.signal,
       }),
     )
-    if (!response.ok) {
+    if (!response.ok || until.signal?.aborted) {
       await response.arrayBuffer().catch(() => undefined)
-      return { ok: false, status: response.status }
+      return until.signal?.aborted ? { ok: true, plugins: [] } : { ok: false, status: response.status }
     }
     const body = (await response.json()) as { data?: unknown }
     const plugins = Array.isArray(body.data) ? (body.data as PluginInfo[]) : []
-    if (plugins.length > 0 || Date.now() >= until.deadline) return { ok: true, plugins }
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS))
+    if (plugins.length > 0) return { ok: true, plugins }
+    const remaining = until.deadline - Date.now()
+    if (remaining <= 0) return { ok: true, plugins: [] }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(POLL_MS, remaining)))
   }
 }
 

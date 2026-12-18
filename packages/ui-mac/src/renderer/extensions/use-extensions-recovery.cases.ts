@@ -32,7 +32,7 @@ let runtime: { createRoot: typeof createRoot; useExtensions: typeof useExtension
 let engine: { url: string; close: () => Promise<void> } | undefined
 let engineUrl: string
 let projectDirectory: string
-/** 出网前补上引擎口令(生产里由 main 的 onBeforeSendHeaders 补);hook 不带目录,代理按本项目补上目录头。 */
+/** 出网前补上引擎口令(生产里由 main 的 onBeforeSendHeaders 补);不带目录的请求(引擎客户端自己的读),代理按本项目补上目录头。 */
 function authed(request: Request) {
   const next = new Request(request)
   next.headers.set("authorization", engineAuthorization(PASSWORD))
@@ -100,7 +100,8 @@ function mount(port: number, delayFailure?: Promise<void>) {
   const hook = runtime.createRoot((dispose) => {
     disposers.push(dispose)
     const info = serverInfoFor({ baseUrl: `http://127.0.0.1:${port}` })
-    return runtime.useExtensions(() => info)
+    // #2000 item 21:hook 只读窗口正在看的目录(没有就不读);这里窗口看的是本项目。
+    return runtime.useExtensions(() => info, undefined, undefined, undefined, () => projectDirectory)
   })
   return { hook, requests: () => requests, refused: () => refused, settled: () => settled }
 }

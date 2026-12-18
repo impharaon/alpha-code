@@ -5,7 +5,7 @@
 // 不再 Portal 覆盖 upstream Home(alpha 模式下 upstream Home 叶不挂载,单一 page root);
 // data + send go through the SDK (useCodePuppyProjects)。
 
-import { createEffect, createMemo, createSignal, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { useNavigate } from "@solidjs/router"
 import { type CodePuppyProjectsApi } from "../sidebar/use-projects"
 import { hrefFor } from "../../shared/route-manifest"
@@ -39,6 +39,9 @@ export function CodePuppyHome(props: {
    *  `#894` 起**导航**消费同一个身份:提交那一刻的快照经 `onSubmitted` 交回来,直接拼
    *  `/server/:serverKey/session/:id`,不再走 legacy href 让壳事后反推。 */
   serverKey: () => string | undefined
+  /** #2000 item 21 (K2):首页所在的目录交给窗口(显式选的,否则默认对话目录;默认目录还在解析时是 undefined)。
+   *  窗口拿它作「正在看的目录」,看着的目录租约、后台问题观察与定制中心的引擎读取都用这一个值。 */
+  onDirectory?: (directory: string | undefined) => void
 }) {
   // #1099(REQ-109):启动窗口的第三个交接点 —— 路由树渲染到首页 surface 的这一拍。
   // 与侧栏那条同理打在组件体里(渲染期),不打在 onMount(user effect 全挤在渲染之后)。
@@ -117,6 +120,8 @@ export function CodePuppyHome(props: {
       })
     previousWorkspace = current
   })
+  createEffect(() => props.onDirectory?.(activeWs()))
+  onCleanup(() => props.onDirectory?.(undefined))
 
   return (
     <div class="a-ui a-home a-home--page" data-codepuppy-home>

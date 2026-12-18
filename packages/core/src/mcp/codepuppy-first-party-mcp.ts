@@ -79,17 +79,29 @@ export function readFirstPartyManifest(manifestPath: string, readFile: (file: st
 /**
  * #233, #2000 item 21: decoded bundled manifests by path. The manifest ships in the signed application bundle; it is read and
  * decoded again only when its file version (device, inode, size, modification and change time — the identity `fileSha256` keys
- * the protected code's digests on) changed. Shared by every caller in the process and only read (`declaredFirstPartyBinding`'s
- * `manifestOf`). Throws when the file cannot be stat'ed, read or decoded.
+ * the protected code's digests on) changed. Throws when the file cannot be stat'ed, read or decoded.
+ *
+ * One cache per process: the engine's copy of this module and every Location's evaluation of the ext bundle (which inlines it
+ * and is loaded at a fresh address each time) share it through the process-level registry slot, as the other process-level
+ * Code Puppy state does. The decoded value is frozen: it is only read (`declaredFirstPartyBinding` hands each caller a copy).
  */
-const manifests = new Map<string, { readonly version: string; readonly manifest: unknown }>()
+const MANIFESTS = Symbol.for("codepuppy.first-party-manifests")
+type DecodedManifest = { readonly version: string; readonly manifest: unknown }
+const manifests = () => ((globalThis as { [MANIFESTS]?: Map<string, DecodedManifest> })[MANIFESTS] ??= new Map())
+const frozen = (value: unknown): unknown => {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const item of Object.values(value)) frozen(item)
+  }
+  return value
+}
 export function bundledFirstPartyManifest(file: string): unknown {
   const stat = statSync(file, { bigint: true })
   const version = `${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}`
-  const known = manifests.get(file)
+  const known = manifests().get(file)
   if (known?.version === version) return known.manifest
-  const manifest = readFirstPartyManifest(file, readFileSync)
-  manifests.set(file, { version, manifest })
+  const manifest = frozen(readFirstPartyManifest(file, readFileSync))
+  manifests().set(file, { version, manifest })
   return manifest
 }
 
@@ -124,7 +136,11 @@ export function declaredFirstPartyBinding(
       if (!Object.entries(declaration.codeSha256).every(([file, digest]) => fileSha256(path.join(resources, file), readFile) === digest)) continue
       const recipeSha256 = pinnedRecipeSha256(declaration.recipe)
       const declarationSha256 = canonicalJsonDigest({ kind: "codepuppy-bundled-mcp-declaration", command: declaration.command, environment: declaration.environment, cwd: declaration.cwd, codeSha256: declaration.codeSha256, tools: declaration.tools, recipeSha256 }).slice("sha256:".length)
-      const declared: DeclaredFirstParty = { tools: declaration.tools, ...(declaration.recipe === undefined ? {} : { recipe: declaration.recipe }), declarationSha256, recipeSha256 }
+      // codepuppy(#2000 item 21): the decoded manifest may be shared by every caller in the process (bundledFirstPartyManifest).
+      // What leaves here is this caller's own copy, as a fresh read was: the tool registry keeps these objects and a plugin's
+      // tool editor may change them, which must never reach another folder's declaration.
+      const own = structuredClone({ tools: declaration.tools, recipe: declaration.recipe, environment: declaration.environment })
+      const declared: DeclaredFirstParty = { tools: own.tools, ...(own.recipe === undefined ? {} : { recipe: own.recipe }), declarationSha256, recipeSha256 }
       return {
         declaration: declared,
         // codepuppy(#2000): the one declaration that receives the per-Location document Python setting.
@@ -133,7 +149,7 @@ export function declaredFirstPartyBinding(
         // Workspace/resource/literal arguments keep their current binding semantics.
         binding: declaration.command.some((token) => token === NODE_SLOT || token === CACHE_SLOT) ? {
           command: declaration.command.map((token, index) => token === NODE_SLOT || token === CACHE_SLOT ? token : command[index]!),
-          environment: declaration.environment,
+          environment: own.environment,
           cwd: declaration.cwd,
         } : undefined,
       }

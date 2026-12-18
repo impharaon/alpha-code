@@ -4,7 +4,6 @@ import { useConnectorLaunchSnapshots } from "./connector-launch-client"
 import { McpSkillConsents } from "../codepuppy-ui/mcp/mcp-skill-consents"
 import { connectorLaunchPresentation } from "./connector-launch-presentation"
 import { runConnectorLaunchAction } from "./connector-launch-actions"
-import { loadDefaultWorkspaceDir } from "../codepuppy-ui/default-workspace"
 // The Extension Hub (定制中心) — a full PAGE (not a modal) in the shell's main area: the extensions
 // mode page (features/extensions/extensions-page.tsx) renders it in place, in the document flow
 // (#1908: no Portal, no fixed positioning — the shell grid owns the page box). Only mounted while open,
@@ -162,6 +161,8 @@ export function ExtensionHub(props: {
   server: Accessor<ServerInfo | undefined>
   open: Accessor<boolean>
   onClose: () => void
+  /** #2000 item 21 (K2):窗口正在看的目录(首页、草稿页也有)。引擎读取只用它;项目上下文(本项目组、项目账本)仍是 projectDir。 */
+  directory?: Accessor<string | undefined>
   directories?: Accessor<readonly string[]>
 }) {
   let hubAnchor: HTMLElement | undefined
@@ -175,9 +176,8 @@ export function ExtensionHub(props: {
       return active?.sessionID === id ? active.directory : undefined
     })
   })
-  const [defaultDirectory] = createResource(() => props.open(), loadDefaultWorkspaceDir)
-  const connectorLaunch = useConnectorLaunchSnapshots(() => props.open() ? projectDir() ?? defaultDirectory() : undefined, props.server)
-  const ext = useExtensions(props.server, props.open, projectDir, props.directories)
+  const connectorLaunch = useConnectorLaunchSnapshots(() => props.open() ? props.directory?.() : undefined, props.server)
+  const ext = useExtensions(props.server, props.open, projectDir, props.directories, () => props.directory?.())
   const runtimePlugins = useRuntimePlugins(projectDir, props.open)
   const refreshRuntimePlugins = async () => { await Promise.all([runtimePlugins.refresh(), refetchPackages(), refetchNative()]) }
   const section = hubSection
@@ -243,7 +243,7 @@ export function ExtensionHub(props: {
     try {
       const result = await extIpc.setNativeSourceState({ ...(row.scope === "project" ? { projectDir: projectDir() } : {}), file: row.file, kind: row.kind, entry: row.entry, ...(row.target !== undefined ? { target: row.target } : {}), action })
       if (!result.ok && result.reason === "consent-required" && row.kind === "plugin" && (action === "enable" || action === "rejoin")) {
-        const consent = await requestHostCodeConsent({ action: "enable", ref: { kind: "native", directory: projectDir() ?? defaultDirectory() ?? "", file: row.file, entry: row.entry }, scope: row.scope === "project" && projectDir() ? { kind: "project", directory: projectDir()! } : { kind: "global" } })
+        const consent = await requestHostCodeConsent({ action: "enable", ref: { kind: "native", directory: projectDir() ?? props.directory?.() ?? "", file: row.file, entry: row.entry }, scope: row.scope === "project" && projectDir() ? { kind: "project", directory: projectDir()! } : { kind: "global" } })
         if (consent.kind === "failed") setNativeErr(current => ({ ...current, [id]: hostCodeErrorText(consent.code) }))
         if (consent.kind === "confirmed") await refreshRuntimePlugins()
         return

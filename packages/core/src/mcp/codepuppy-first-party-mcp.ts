@@ -124,7 +124,11 @@ export function declaredFirstPartyBinding(
       if (!Object.entries(declaration.codeSha256).every(([file, digest]) => fileSha256(path.join(resources, file), readFile) === digest)) continue
       const recipeSha256 = pinnedRecipeSha256(declaration.recipe)
       const declarationSha256 = canonicalJsonDigest({ kind: "codepuppy-bundled-mcp-declaration", command: declaration.command, environment: declaration.environment, cwd: declaration.cwd, codeSha256: declaration.codeSha256, tools: declaration.tools, recipeSha256 }).slice("sha256:".length)
-      const declared: DeclaredFirstParty = { tools: declaration.tools, ...(declaration.recipe === undefined ? {} : { recipe: declaration.recipe }), declarationSha256, recipeSha256 }
+      // codepuppy(#2000 item 21): the decoded manifest may be shared by every caller in the process (bundledFirstPartyManifest).
+      // What leaves here is this caller's own copy, as a fresh read was: the tool registry keeps these objects and a plugin's
+      // tool editor may change them, which must never reach another folder's declaration.
+      const own = structuredClone({ tools: declaration.tools, recipe: declaration.recipe, environment: declaration.environment })
+      const declared: DeclaredFirstParty = { tools: own.tools, ...(own.recipe === undefined ? {} : { recipe: own.recipe }), declarationSha256, recipeSha256 }
       return {
         declaration: declared,
         // codepuppy(#2000): the one declaration that receives the per-Location document Python setting.
@@ -133,7 +137,7 @@ export function declaredFirstPartyBinding(
         // Workspace/resource/literal arguments keep their current binding semantics.
         binding: declaration.command.some((token) => token === NODE_SLOT || token === CACHE_SLOT) ? {
           command: declaration.command.map((token, index) => token === NODE_SLOT || token === CACHE_SLOT ? token : command[index]!),
-          environment: declaration.environment,
+          environment: own.environment,
           cwd: declaration.cwd,
         } : undefined,
       }

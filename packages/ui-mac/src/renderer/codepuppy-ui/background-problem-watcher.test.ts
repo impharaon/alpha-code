@@ -297,11 +297,18 @@ describe("#1687 v2 connector failures go only to the entry", () => {
   // #2000 item 21:空闲回收释放一个目录的实例(引擎发 `location.shutdown`)。这时再读这个目录的连接器状态或包状态,
   // 引擎(`GET /api/mcp`、main 的投影读引擎)就把它连同远端连接器一起重新起来 —— 打包版 20261218T045242:默认目录被回收
   // 98 ms 后又被起来。别的目录的事件也说明不了正在看的这个目录。目录回来了(它的连接器又在报状态)才重读。
+  // Codex review of 86e9357844 (Major): main's extension-state notification (reload-coordinator → ext-ipc onStatusChanged) is global;
+  // after the folder was released it re-read that folder's package status, and with MCP packages main's projection reads the engine,
+  // which rebuilds the folder. The notification is fired here, not just subscribed to.
   test("#2000 a reclaimed folder is not read back up, and another folder's events read nothing", async () => {
     const packageReads: string[] = []
+    const statusChanged = new Set<() => void>()
     ;(window as unknown as { api: unknown }).api = {
       workspaceDefaultDir: async () => "/w",
-      extensions: { status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []), onStatusChanged: () => () => {} },
+      extensions: {
+        status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []),
+        onStatusChanged: (listener: () => void) => (statusChanged.add(listener), () => void statusChanged.delete(listener)),
+      },
     }
     const source = engine({ github: { status: "failed" } })
     mount(source)
@@ -315,6 +322,9 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     source.emit("location.shutdown", "/other")
     source.emit("mcp.status.changed", "/other")
     await settle()
+    expect(statusChanged.size, "the watcher listens for main's extension-state notification").toBe(1)
+    statusChanged.forEach((listener) => listener())
+    await settle()
     expect({ status: source.statusReads.length - statusBefore, packages: packageReads.length - packagesBefore }).toEqual({ status: 0, packages: 0 })
     expect(entryLabel(), "the last known problem stays listed").toBe(countLabel(1))
 
@@ -324,6 +334,10 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     expect(source.statusDirectories.slice(statusBefore)).toEqual(["/w"])
     expect(packageReads.slice(packagesBefore)).toEqual(["/w"])
     expect(entry()).toBeNull()
+    // The folder reported again: the notification reads its package status again.
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
   })
 })
 

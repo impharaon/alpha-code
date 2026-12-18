@@ -1,4 +1,4 @@
-// alpha-work#233:嵌入式引擎自己发的 HTTP 请求(模型、网页抓取、远程 MCP)用的 fetch,经上游给嵌入方的 `ServerOptions.fetch`
+// 嵌入式引擎自己发的 HTTP 请求(模型、网页抓取、远程 MCP)用的 fetch,经上游给嵌入方的 `ServerOptions.fetch`
 // 交给引擎(engine-server-options.ts)。它只改一件事:模型流读到 SSE 结束标记 `data: [DONE]` 之后,让这条连接回到连接池。
 //
 // 缺陷:OpenAI Chat 一族的路由读到 `[DONE]` 就停止消费(packages/ai/src/route/client.ts 的 takeUntil),这时响应体通常还差

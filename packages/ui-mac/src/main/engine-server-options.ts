@@ -9,7 +9,7 @@
 //   · 渠道:`app.channel` 恒为发布渠道,不随 Code Puppy 自己的 dev 构建变成 `dev`/`local` —— 那两个值会默认打开
 //     `todo`/`schedules`/`media_blob`/`artifacts`/`background_compaction` 五个实验开关(`packages/core/src/flag.ts` 的 `onByDefault`)。
 //   · 出网 fetch:`fetch`(上游给嵌入方的接缝,引擎自己的模型 / 网页 / 远程 MCP 请求都经它)= keepalive-fetch.ts,
-//     模型流读到 `[DONE]` 之后连接回池,不再每一步新开一条 TLS 连接(alpha-work#233)。
+//     模型流读到 `[DONE]` 之后连接回池,不再每一步新开一条 TLS 连接。
 //
 // 本模块是纯函数(只用 util 的开关判法):测试断言**这个对象**(engine-server-options.test.ts),反向臂是「只把值设进环境变量」——
 // 引擎核心不读 `OPENCODE_CONFIG_CONTENT` 一类变量,那条路在 H1 下静默失效。

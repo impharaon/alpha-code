@@ -339,6 +339,45 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     await settle()
     expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
   })
+
+  // The window rebuilds the folder it shows right after a shutdown (engine-sync view). A folder whose packages carry no
+  // connector reports no MCP event when it comes back; any event of its own says its instance is up again, and its package
+  // problems (a plugin that failed to load after a reload) must be read then, not only after a connector event.
+  test("#2000 a released folder that comes back without a connector event is read again", async () => {
+    const packageReads: string[] = []
+    const statusChanged = new Set<() => void>()
+    ;(window as unknown as { api: unknown }).api = {
+      workspaceDefaultDir: async () => "/w",
+      extensions: {
+        status: async (query?: { directory?: string }) => (packageReads.push(query?.directory ?? ""), []),
+        onStatusChanged: (listener: () => void) => (statusChanged.add(listener), () => void statusChanged.delete(listener)),
+      },
+    }
+    const source = engine({})
+    mount(source)
+    await settle()
+    const statusBefore = source.statusReads.length
+    const packagesBefore = packageReads.length
+    expect(packagesBefore).toBeGreaterThan(0)
+
+    source.emit("location.shutdown", "/w")
+    await settle()
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.length - packagesBefore, "released: the notification reads nothing").toBe(0)
+
+    source.emit("skill.updated", "/w")
+    await settle()
+    expect(packageReads.slice(packagesBefore), "back: read once").toEqual(["/w"])
+    expect(source.statusDirectories.slice(statusBefore)).toEqual(["/w"])
+    statusChanged.forEach((listener) => listener())
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
+    // Only the comeback reads; later non-connector events of a live folder do not.
+    source.emit("skill.updated", "/w")
+    await settle()
+    expect(packageReads.slice(packagesBefore)).toEqual(["/w", "/w"])
+  })
 })
 
 // #2000 item 21 (K2), Codex review of 86e9357844: the watcher took the default folder whenever no session page was open, so on

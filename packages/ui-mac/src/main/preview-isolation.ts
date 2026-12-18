@@ -1,4 +1,6 @@
 import type { Session, WebContents } from "electron"
+import type { DesktopMenuPlatform } from "../shared/desktop-menu-contract"
+import { codepuppyDesktopMenu } from "../shared/desktop-menu-policy"
 import { mcpAppOriginOf, type McpAppNetworkPolicy } from "../shared/mcp-app"
 
 /** Shared preview/export invariants. Protocol handlers and resource maps remain with each job. */
@@ -68,4 +70,46 @@ export function hardenPreviewContents(contents: WebContents, carrier: "html-prev
   })
   else if (carrier !== "rail-preview") contents.on("will-frame-navigate", (event) => event.preventDefault())
   contents.on("will-attach-webview", (event) => event.preventDefault())
+}
+
+/** The key fields `before-input-event` hands over (Electron `Input`, minus what shortcuts never read). */
+export type PreviewKeyInput = { type?: string; key?: string; code?: string; isAutoRepeat?: boolean; control?: boolean; meta?: boolean; shift?: boolean; alt?: boolean }
+export type PreviewShortcut = { key: string; code: string; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }
+
+// Text editing / clipboard stay with the page; they are never app shortcuts.
+const PAGE_EDIT_KEYS = new Set(["c", "v", "x", "a", "z", "y"])
+const MENU_MODIFIER: Record<string, string> = { cmd: "meta", command: "meta", ctrl: "ctrl", control: "ctrl", option: "alt", alt: "alt", shift: "shift" }
+const signature = (mods: { meta?: boolean; ctrl?: boolean; alt?: boolean; shift?: boolean }, key: string) =>
+  [mods.meta && "meta", mods.ctrl && "ctrl", mods.alt && "alt", mods.shift && "shift", key.toLowerCase()].filter(Boolean).join("+")
+
+/** Accelerators the native application menu already fires (it still sees preview keys), so forwarding them would run the command twice. */
+export function menuAcceleratorSignatures(platform: DesktopMenuPlatform | null): ReadonlySet<string> {
+  const owned = new Set<string>()
+  if (!platform) return owned
+  for (const menu of codepuppyDesktopMenu(platform)) {
+    for (const entry of menu.items ?? []) {
+      const accelerator = entry.type === "item" ? entry.accelerator?.[platform] : undefined
+      if (!accelerator) continue
+      const parts = accelerator.split("+")
+      const key = accelerator.endsWith("++") ? "+" : (parts.at(-1) ?? "")
+      const mods: Record<string, boolean> = {}
+      for (const part of accelerator.endsWith("++") ? parts.slice(0, -2) : parts.slice(0, -1)) mods[MENU_MODIFIER[part.toLowerCase()] ?? part] = true
+      owned.add(signature(mods, key.toLowerCase() === "up" ? "arrowup" : key.toLowerCase() === "down" ? "arrowdown" : key))
+    }
+  }
+  return owned
+}
+
+/**
+ * A key pressed while a native preview view has keyboard focus that the window's renderer may own as an app shortcut:
+ * a modified key-down that is not page text editing and not already fired by the application menu. Which of these
+ * actually is a shortcut stays the renderer's decision (its keybind table is the only one); undefined = leave it to the page.
+ */
+export function previewAppShortcut(input: PreviewKeyInput, menuOwned: ReadonlySet<string>): PreviewShortcut | undefined {
+  if (input.type !== "keyDown" || input.isAutoRepeat) return undefined
+  if (!input.meta && !input.control && !input.alt) return undefined
+  const key = input.key ?? ""
+  if ((input.meta || input.control) && PAGE_EDIT_KEYS.has(key.toLowerCase())) return undefined
+  if (menuOwned.has(signature({ meta: input.meta, ctrl: input.control, alt: input.alt, shift: input.shift }, key))) return undefined
+  return { key, code: input.code ?? "", ctrlKey: !!input.control, metaKey: !!input.meta, shiftKey: !!input.shift, altKey: !!input.alt }
 }

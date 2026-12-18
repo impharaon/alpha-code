@@ -150,3 +150,20 @@ export type RailPreviewStatus =
  * 推送;renderer 收到后读一次状态。
  */
 export type RailPreviewStatusChangedEvent = { previewId: string }
+
+/**
+ * 右栏原生预览里按下的应用级快捷键(⌘K、⌘1…):预览是独立的 WebContentsView,按键到不了窗口的 renderer,
+ * main 转给发起它的 renderer,由 renderer 既有的快捷键匹配器裁决(键位表只有 renderer 一份)。
+ */
+export type RailPreviewKeyEvent = {
+  previewId: string
+  key: string
+  code: string
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+  altKey: boolean
+}
+
+/** 键盘焦点交给谁:窗口的 renderer(搜索框等要接键),或回到预览本身。 */
+export type RailPreviewFocusTarget = "host" | "preview"

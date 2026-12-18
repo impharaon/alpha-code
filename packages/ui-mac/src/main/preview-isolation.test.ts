@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { Session, WebContents } from "electron"
-import { hardenPreviewContents, hardenPreviewSession } from "./preview-isolation"
+import { hardenPreviewContents, hardenPreviewSession, menuAcceleratorSignatures, previewAppShortcut } from "./preview-isolation"
 
 const network = { shellOrigin: "codepuppy-mcp-app://shell-1", appOrigin: "codepuppy-mcp-app://app-1", connectOrigins: ["https://api.example.com"], resourceOrigins: ["https://cdn.example.com"] } as const
 
@@ -49,4 +49,28 @@ test("mcp-app contents allow only the app iframe to its exact origin", () => {
   expect(prevented("codepuppy-mcp-app://app-1/", false)).toBe(false)
   expect(prevented("codepuppy-mcp-app://app-1/", true)).toBe(true)
   expect(prevented("https://evil.example/", false)).toBe(true)
+})
+
+// alpha-code#2000 11h:预览里的应用级快捷键转发判定(rail-preview-host 用它)。
+test("preview shortcut forwarding skips page editing and the accelerators the native menu already fires", () => {
+  const mac = menuAcceleratorSignatures("macos")
+  const press = (input: object, owned = mac) => previewAppShortcut({ type: "keyDown", ...input }, owned)
+  expect(press({ meta: true, key: "k", code: "KeyK" })).toEqual({ key: "k", code: "KeyK", ctrlKey: false, metaKey: true, shiftKey: false, altKey: false })
+  expect(press({ meta: true, key: "1", code: "Digit1" })).toBeDefined()
+  expect(press({ meta: true, key: "b", code: "KeyB" })).toBeDefined()
+  expect(press({ meta: true, shift: true, key: "B", code: "KeyB" })).toBeDefined()
+  for (const key of ["c", "v", "x", "a", "z", "y"]) expect(press({ meta: true, key })).toBeUndefined()
+  expect(press({ key: "k" })).toBeUndefined()
+  expect(press({ meta: true, key: "k", isAutoRepeat: true })).toBeUndefined()
+  expect(press({ type: "keyUp", meta: true, key: "k" })).toBeUndefined()
+  // 已发布菜单自己会触发的:⌘, / ⇧⌘S / ⌘O / ⇧⌘N —— 转了就跑两次(退休的菜单项不在表里)
+  for (const input of [
+    { meta: true, key: ",", code: "Comma" },
+    { meta: true, shift: true, key: "S", code: "KeyS" },
+    { meta: true, key: "o", code: "KeyO" },
+    { meta: true, shift: true, key: "N", code: "KeyN" },
+  ]) expect({ input, forwarded: press(input) !== undefined }).toEqual({ input, forwarded: false })
+  // 同样的键在菜单没认领的集合里就转(证明上面的跳过来自菜单表,不是别的条件)
+  expect(press({ meta: true, key: ",", code: "Comma" }, new Set())).toBeDefined()
+  expect(menuAcceleratorSignatures(null).size).toBe(0)
 })

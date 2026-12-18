@@ -7,6 +7,7 @@
 import { createContext, createSignal, onCleanup, getOwner, useContext, type Accessor, type ParentProps } from "solid-js"
 import { modalPresent } from "../codepuppy-ui/modal-presence"
 import { shortcutMainKey } from "../design-system/shortcut"
+import { forwardRailPreviewKeys } from "./rail-preview-keys"
 
 export const PALETTE_COMMAND_ID = "command.palette"
 
@@ -89,6 +90,8 @@ export type CommandState = {
   options: Accessor<CommandOption[]>
   show(): void
   handleKeyDown(event: KeyboardEvent): void
+  /** 焦点在窗口外的原生视图里时转来的按键(右栏预览):同一套匹配与派发,命中返回 true。 */
+  handleForwardedKey(event: KeyEventLike): boolean
 }
 
 export function createCommandState(mac: boolean, blocked: () => boolean = modalPresent): CommandState {
@@ -118,6 +121,13 @@ export function createCommandState(mac: boolean, blocked: () => boolean = modalP
       event.stopPropagation()
       option.onSelect?.(option.id === PALETTE_COMMAND_ID ? "palette" : "keybind")
     },
+    handleForwardedKey(event) {
+      if (blocked()) return false
+      const option = commandForKey(options(), event, mac, false)
+      if (!option) return false
+      option.onSelect?.(option.id === PALETTE_COMMAND_ID ? "palette" : "keybind")
+      return true
+    },
   }
   return state
 }
@@ -129,6 +139,9 @@ export function CommandProvider(props: ParentProps<{ mac: boolean }>) {
   const listener = (event: KeyboardEvent) => state.handleKeyDown(event)
   document.addEventListener("keydown", listener, { capture: true })
   onCleanup(() => document.removeEventListener("keydown", listener, { capture: true }))
+  // 右栏预览是窗口外的原生视图:它拿着焦点时按键到不了上面的监听,main 转来,走同一个匹配器。
+  const rail = typeof window === "undefined" ? undefined : window.api?.railPreview
+  if (typeof rail?.onKey === "function") onCleanup(forwardRailPreviewKeys(state, rail))
   return <CommandContext.Provider value={state}>{props.children}</CommandContext.Provider>
 }
 

@@ -697,6 +697,8 @@ export type {
 import type {
   RailPreviewBounds,
   RailPreviewClosedEvent,
+  RailPreviewFocusTarget,
+  RailPreviewKeyEvent,
   RailPreviewKind,
   RailPreviewOpenResult,
   RailPreviewStatus,
@@ -714,6 +716,8 @@ export type {
   RailPreviewBounds,
   RailPreviewClosedEvent,
   RailPreviewCloseReason,
+  RailPreviewFocusTarget,
+  RailPreviewKeyEvent,
   RailPreviewKind,
   RailPreviewOpenResult,
   RailPreviewStatus,
@@ -1462,6 +1466,10 @@ export type ElectronAPI = {
     onClosed: (cb: (e: RailPreviewClosedEvent) => void) => () => void
     /** #1936:状态变化由 main 推送(装载落定、Office 结局、拦截条目),renderer 收到再读一次 status。 */
     onStatusChanged: (cb: (e: RailPreviewStatusChangedEvent) => void) => () => void
+    /** 预览里按下应用级快捷键(预览拿着键盘焦点时 renderer 收不到):由 renderer 的快捷键匹配器裁决。 */
+    onKey: (cb: (e: RailPreviewKeyEvent) => void) => () => void
+    /** 把键盘焦点交给窗口 renderer(host,如搜索框)或还给预览(preview,预览显示出来时生效)。 */
+    focus: (previewId: string, target: RailPreviewFocusTarget) => Promise<{ ok: boolean }>
     /** #1964 design §4.12:PPTX 零成本计划(原生 / PDF,是否已缓存)。 */
     plan: (target: OfficePreviewTarget) => Promise<PptxPreviewPlan>
     /** 转换 → 校验 → 缓存 → 暂存一个隐藏、已就绪的 PDF 视图;认领它即换下当前预览。 */

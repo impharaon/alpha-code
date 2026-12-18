@@ -89,14 +89,17 @@ export async function prewarmInitialLocation(
     // only appears with it — asked first, it answered 404 in 8 of 8 packaged runs. Wait for the activation proof the I4 ext check
     // reads (sidecar-ext-ready.ts), inside this same budget; the outcomes below keep the ready message's degradation.
     const inventory = await awaitPluginInventory((input) => app.request(input), directory, { deadline, signal: controller.signal })
-    if (!inventory.ok) return { outcome: "unavailable", status: inventory.status, durationMs: durationMs() }
+    // #881 / #2000 item 21: our own budget is asked first — the engine's HTTP handler answers a request we aborted with 499
+    // rather than throwing, and that answer is the budget's outcome, not the engine's status.
+    const timedOut = () => (controller.signal.aborted ? { outcome: "timed-out" as const, durationMs: durationMs() } : undefined)
+    if (!inventory.ok) return timedOut() ?? { outcome: "unavailable", status: inventory.status, durationMs: durationMs() }
     if (inventory.plugins.length === 0) return { outcome: "timed-out", durationMs: durationMs() }
     const marker = await app.request(request)
     await marker.arrayBuffer()
-    if (!marker.ok) return { outcome: "unavailable", status: marker.status, durationMs: durationMs() }
+    if (!marker.ok) return timedOut() ?? { outcome: "unavailable", status: marker.status, durationMs: durationMs() }
     const modelRequest = initialModelPrewarmRequest(directory, options.password, controller.signal)!
     const models = await app.request(modelRequest)
-    if (!models.ok) return { outcome: "unavailable", status: models.status, durationMs: durationMs() }
+    if (!models.ok) return timedOut() ?? { outcome: "unavailable", status: models.status, durationMs: durationMs() }
     await models.arrayBuffer()
     return { outcome: "ready", status: models.status, durationMs: durationMs() }
   } catch (error) {

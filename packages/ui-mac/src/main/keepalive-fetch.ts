@@ -94,11 +94,13 @@ export function keepAliveFetch(options: { fetch?: OutboundFetch; drainBoundMs?: 
       {
         async pull(controller) {
           const chunk = await source.read().catch((error: unknown) => {
+            if (released) return undefined
             release()
             controller.error(error)
             return undefined
           })
-          if (chunk === undefined) return
+          // 等这一块时消费方已放手(取消或中止):这一块归续读或作废,不再碰已关闭的 controller。
+          if (chunk === undefined || released) return
           if (chunk.done) {
             release()
             controller.close()

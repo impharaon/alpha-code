@@ -4405,6 +4405,68 @@ it.live("#1963 mcp.transform records only the redefined server names and its dur
   expect(recorded.join("\n")).not.toContain(resources)
 }))
 
+// #2000 item 21: every MCP state rebuild re-ran the transform, and for each enabled local server it read and parsed the whole
+// bundled declaration file again (the shipped office-mcp/tools.json is ~298 KB) although the file had not changed. The rebuilds
+// here are the host re-running the transform; the declaration is parsed once per file version.
+it.live("#2000 rebuilding the MCP state parses the bundled declaration file once per file version, not once per rebuild", () => Effect.gen(function* () {
+  const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
+  const manifest = join(resources, "../src/main/fixtures/office-mcp/tools.json")
+  env({}, { officeMcpManifest: manifest })
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command } } }))
+  decide(location.directory, true)
+  const sample = readFileSync(manifest, "utf8")
+  const mcp = recordingMcp({})
+  const parse = JSON.parse
+  let parses = 0
+  JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+    if (text === sample) parses += 1
+    return parse(text, reviver)
+  }) as typeof JSON.parse
+  try {
+    yield* activate(CodePuppyExt, { mcp })
+    for (let rebuild = 0; rebuild < 5; rebuild++) mcp.rerun()
+  } finally {
+    JSON.parse = parse
+  }
+  // The local server took part in every rebuild (it is the one the declaration check runs for).
+  expect(mcp.servers.get("codepuppy-word")).toMatchObject({ type: "local", command })
+  expect(parses).toBeLessThanOrEqual(1)
+}))
+
+// #2000 item 21: the notice that an untrusted project's executable extensions are withheld was written on every transform that
+// re-read the project (mcp, agent and command at activation, then every MCP rebuild): 322 lines over 8 packaged runs. It is
+// written when what is withheld changes — once, again after consent was given and withdrawn.
+it.live("#2000 an untrusted project's withheld extensions are noted once per change, not on every rebuild", () => Effect.gen(function* () {
+  env({})
+  const location = yield* Location.Service
+  mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
+  writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "project-probe": { type: "local", command: ["project-probe-server"] } } }))
+  const mcp = recordingMcp({})
+  const notices: string[] = []
+  const original = console.log
+  console.log = (...args: unknown[]) => {
+    const line = args.map(String).join(" ")
+    if (line.includes("project has UNTRUSTED executable extensions")) notices.push(line)
+  }
+  try {
+    yield* activate(CodePuppyExt, { mcp })
+    for (let rebuild = 0; rebuild < 3; rebuild++) mcp.rerun()
+    expect(notices).toHaveLength(1)
+    decide(location.directory, true)
+    mcp.rerun()
+    expect(mcp.servers.has("project-probe")).toBe(true)
+    decide(location.directory, false)
+    mcp.rerun()
+    mcp.rerun()
+  } finally {
+    console.log = original
+  }
+  expect(notices).toHaveLength(2)
+}))
+
 // #2000 F2: the engine runs MCP transforms synchronously (plugin/promise/adapter.ts drops the callback's promise) and keeps
 // the definition a rebuild returned. Here the MCP service rebuilds like that: fresh servers, every transform run, the result
 // recorded the moment the rebuild returns; reload rebuilds. Main is a fake parentPort that answers the document requests.

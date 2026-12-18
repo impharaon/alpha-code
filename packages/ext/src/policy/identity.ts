@@ -193,7 +193,7 @@ function serverAuthority(server: string, entry: McpEntry, input: IdentityInput):
     const { authority, declared, bindingDigest } = mcpAuthority(server, entry, input.cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers)
     return { authority, declared, bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry) }
   }
-  // The governed definition the evidence check falls back to when none is given (alpha-cloud-authority.ts `published`).
+  // The governed definition `governedMcpEvidence` falls back to when none is given: the published bootstrap's.
   const cloudMcp = input.cloudMcp ?? tryCodePuppyBootstrap()?.cloudMcp
   const key = JSON.stringify([server, entry, input.officeMcpManifest ?? null, input.documentPythonEnvironment ?? null, input.launchers ?? null, cloudMcp ?? null])
   const remembered = known.get(key)

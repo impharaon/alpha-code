@@ -3,7 +3,7 @@ import { evaluateDirectoryWrite } from "./index"
 // pins on the upstream rules the derivation restates (name normalization, rule evaluation) and on upstream behaviour
 // a v1 takeover used to supply. Replaces packages/opencode/test/tool/codepuppy-tool-identity.test.ts and
 // packages/core/test/codepuppy-tool-identity.test.ts (#1662 L4). Expected identities are hand-written literals.
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
@@ -22,12 +22,14 @@ import {
   APP_CLOUD_NATIVE_BINDING_DIGEST,
   CLOUD_NATIVE_BINDING_ID,
   secretRefreshClass,
+  serverAuthorities,
   type IdentityInput,
 } from "./identity"
 import { displaySnapshot } from "./display"
 import { canonicalJsonDigest, loadPolicyDocument, savePolicyDocument } from "./store"
 import { resolveToolPolicy } from "./resolver"
 import { expandFirstPartyCommand } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import * as firstParty from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
@@ -238,6 +240,68 @@ describe("authority minting (ADR-041 §5)", () => {
       template.map((token) => (token === "{workspace}" ? workspace : token.split("{codepuppyResources}").join(resources)))
     expect(authorityForMcp("codepuppy-word", { type: "local", command: command("/Users/someone/project") } as never, undefined, manifest)).toMatchObject({ kind: "codepuppy-bundled" })
     expect(authorityForMcp("codepuppy-word", { type: "local", command: command("relative/project") } as never, undefined, manifest)).toEqual({ kind: "not-asserted" })
+  })
+
+  // #233: a policy instance derives each server's authority once per configuration and reuses it for every tool of the
+  // server; a configuration it has not seen is derived afresh against the manifest as it is then.
+  test("one derivation per server configuration; a new configuration reads the manifest as it is now", () => {
+    const resources = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-office-memo-"))
+    fs.cpSync(path.dirname(office.dir), resources, { recursive: true })
+    const manifest = path.join(resources, "office-mcp", "tools.json")
+    const declared = JSON.parse(fs.readFileSync(manifest, "utf8"))
+    declared.formats.word.tools = [{ name: "read_docx" }, { name: "count_words" }]
+    fs.writeFileSync(manifest, JSON.stringify(declared))
+    const command = office.command.map((token) => token.replace(path.dirname(office.dir), resources))
+    const authorities = serverAuthorities()
+    const input = (server: string) => base({ mcp: new Map([[server, { type: "local", command } as never]]), officeMcpManifest: manifest, authorities })
+    const tool = (server: string, name: string) => toolFacts({ id: `${server}_${name}`, name, options: { namespace: server }, ...mcpToolMark(server, name) }, input(server))
+    // Every file the verification touches (manifest, protected code) is reached through the declaration check.
+    const verified = spyOn(firstParty, "declaredFirstPartyBinding")
+    try {
+      const read = tool("codepuppy-word", "read_docx")
+      expect(read.authority).toMatchObject({ kind: "codepuppy-bundled", bindingId: "mcp:codepuppy-word" })
+      expect(verified.mock.calls.length).toBe(1)
+      expect(tool("codepuppy-word", "count_words").authority).toEqual(read.authority)
+      expect(tool("codepuppy-word", "read_docx")).toEqual(read)
+      expect(verified.mock.calls.length).toBe(1)
+      // The manifest now declares other code for the server: a configuration not derived before is not verified by it.
+      declared.formats.word.codeSha256 = { "office-mcp/server.py": "0".repeat(64) }
+      declared.formats.word.tools = [{ name: "read_docx" }]
+      fs.writeFileSync(manifest, JSON.stringify(declared))
+      expect(tool("renamed", "read_docx").authority).toEqual({ kind: "not-asserted" })
+      expect(verified.mock.calls.length).toBe(2)
+    } finally {
+      verified.mockRestore()
+    }
+  })
+
+  // Review #233 Major 2: only a completed verification is remembered. A read that failed (EMFILE, a file being replaced) cut
+  // the derivation short; the next derivation reads again, as each derivation did before.
+  test("a derivation a failed read cut short is not remembered: the next one reads again", () => {
+    const resources = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-office-unreadable-"))
+    fs.cpSync(path.dirname(office.dir), resources, { recursive: true })
+    const manifest = path.join(resources, "office-mcp", "tools.json")
+    const server = path.join(resources, "office-mcp", "server.py")
+    const command = office.command.map((token) => token.replace(path.dirname(office.dir), resources))
+    const tool = (authorities: ReturnType<typeof serverAuthorities>) =>
+      toolFacts({ id: "codepuppy-word_read_docx", name: "read_docx", options: { namespace: "codepuppy-word" }, ...mcpToolMark("codepuppy-word", "read_docx") }, base({ mcp: new Map([["codepuppy-word", { type: "local", command } as never]]), officeMcpManifest: manifest, authorities }))
+    const outcomes: Record<string, string> = {}
+    for (const file of [manifest, server]) {
+      const authorities = serverAuthorities()
+      fs.chmodSync(file, 0o000)
+      try {
+        outcomes[`${path.basename(file)} unreadable`] = tool(authorities).authority.kind
+      } finally {
+        fs.chmodSync(file, 0o644)
+      }
+      outcomes[`${path.basename(file)} readable again`] = tool(authorities).authority.kind
+    }
+    expect(outcomes).toEqual({
+      "tools.json unreadable": "not-asserted",
+      "tools.json readable again": "codepuppy-bundled",
+      "server.py unreadable": "not-asserted",
+      "server.py readable again": "codepuppy-bundled",
+    })
   })
 
   test("the display snapshot is the schema's ToolDisplaySnapshotV1: identity + technicalId + authority + location", () => {

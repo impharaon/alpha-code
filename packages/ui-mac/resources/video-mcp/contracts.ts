@@ -48,10 +48,10 @@ export const outputs = {
 export function videoToolDefinitions() {
   const descriptions: Record<VideoToolName, string> = {
     understand: "Understand video content through the platform, including continuous visual actions. Local preparation is automatic; the host returns the complete answer with original source times.",
-    info: "Probe a local video or audio file; paths are resolved in the current Location.",
-    transcript: "Read the complete local transcript with source timestamps and speakers. A range filters the result, never audio coverage.",
+    info: "Probe a local video or audio file; paths are resolved in the current Location. Reports duration, streams and whether a transcript or frames are already cached (cached.transcript, cached.frames).",
+    transcript: "Read the complete local transcript with source timestamps and speakers. Pass a video or audio file path directly (resolved in the current Location); no need to call info first. The first call for a file transcribes it on this computer: about a minute per hour of Chinese or English on Apple silicon, longer for other languages. Later calls for the same file, in any conversation and after an app restart, return the cached transcript immediately. A range filters the result, never audio coverage.",
     frames: "Extract exact, interval or scene frames with source timestamps and local OCR.",
-    search: "Find text or a time range in a locally cached transcript, with surrounding sentences.",
+    search: "Find text or a time range in a locally cached transcript, with surrounding sentences. Uses the same cache as transcript.",
     export: "Export subtitles, a transcript or frames into the current project.",
     clip: "Precisely export a source time range as MP4/H.264/AAC or M4A/AAC.",
     gif: "Export a video source time range as a playable palette-encoded GIF.",

@@ -1,4 +1,5 @@
-import { hardenPreviewSession, hardenPreviewContents } from "./preview-isolation"
+import { hardenPreviewSession, hardenPreviewContents, menuAcceleratorSignatures, previewAppShortcut } from "./preview-isolation"
+import { menuPlatform } from "./platform"
 // REQ-108(alpha-code#244)—— 右栏文件查看器的 html/pdf 叠放载体(WebContentsView)。
 //
 // 与 html-preview-host(REQ-096)的关系:**同一套隔离,不同的画布**。
@@ -89,6 +90,8 @@ import {
   type FileViewerRefusal,
   type RailPreviewLoad,
   type RailPreviewOfficeOutcome,
+  type RailPreviewFocusTarget,
+  type RailPreviewKeyEvent,
   type RailPreviewStatusChangedEvent,
   type RailPreviewBounds,
   type RailPreviewClosedEvent,
@@ -204,6 +207,10 @@ type RailPreviewRecord = {
   loadFailure?: { code: number; description: string }
   /** #1964 §4.12:高保真暂存视图 —— 隐藏、不替换当前预览;被认领才成为这个 sender 的当前预览。 */
   staged: boolean
+  /** 视图当前是否显示(协调器经 setVisible 决定;新视图先隐藏)。 */
+  shown: boolean
+  /** renderer 要把键盘焦点还给预览,但视图此刻还被强模态藏着:显示出来时再给。 */
+  focusOnShow: boolean
   /** 装载落定(或视图关闭)时回调一次;暂存等待用。 */
   loaded?: (load: RailPreviewLoad) => void
 }
@@ -397,11 +404,20 @@ function hardenSession(ses: Session, record: RailPreviewRecord) {
 function hardenViewContents(record: RailPreviewRecord) {
   const wc = record.view.webContents
   hardenPreviewContents(wc, "rail-preview")
+  const menuOwned = menuAcceleratorSignatures(menuPlatform())
   // 拦 Cmd/Ctrl+P(打印)与 Cmd/Ctrl+S(保存)—— owner 裁决:viewer 的下载/打印通路全关。
   wc.on("before-input-event", (event: ElectronEvent, input: Input) => {
-    if (!input.meta && !input.control) return
-    const key = (input.key ?? "").toLowerCase()
-    if (key === "p" || key === "s") event.preventDefault()
+    if (input.meta || input.control) {
+      const key = (input.key ?? "").toLowerCase()
+      if (key === "p" || key === "s") return event.preventDefault()
+    }
+    // 预览拿着键盘焦点时,窗口 renderer 的快捷键(⌘K、⌘1…)收不到按键:转给发起它的 renderer 裁决。
+    // 不拦页面(文本编辑键本就不转);原生菜单已经会触发的快捷键也不转(否则命令跑两次)。
+    const shortcut = previewAppShortcut(input, menuOwned)
+    if (shortcut && !record.closed && !record.sender.isDestroyed()) {
+      const forwarded: RailPreviewKeyEvent = { previewId: record.previewId, ...shortcut }
+      record.sender.send("rail-preview-key", forwarded)
+    }
   })
   // #1936:装载态由这两个事件维护,只从 loading 走一次。子框架失败不算;ERR_ABORTED(-3)是被取消的
   // 那次导航(本视图的导航面全拒),不是这份文档装载失败。
@@ -578,6 +594,8 @@ function createPreview(
     blockedPaths: [],
     load: "loading",
     staged,
+    shown: false,
+    focusOnShow: false,
   }
   hardenSession(ses, record)
 
@@ -685,6 +703,29 @@ export function setRailPreviewVisible(previewId: string, visible: boolean): { ok
     writeLog("rail-preview", "staged preview claimed", { previewId })
   }
   record.view.setVisible(visible === true)
+  record.shown = visible === true
+  if (record.shown && record.focusOnShow) {
+    record.focusOnShow = false
+    record.view.webContents.focus()
+  }
+  return { ok: true }
+}
+
+/**
+ * 键盘焦点在窗口 renderer 与预览之间的交接(应用级快捷键转发之后):
+ * host = 搜索框等要接键,把原生焦点给发起它的 renderer;preview = 还给预览,预览被强模态藏着时等它显示出来再给。
+ * 只有发起这个预览的 renderer 能动它。
+ */
+export function focusRailPreview(sender: WebContents, previewId: string, target: RailPreviewFocusTarget): { ok: boolean } {
+  const record = previews.get(previewId)
+  if (!record || record.closed || record.sender !== sender || sender.isDestroyed()) return { ok: false }
+  if (target === "host") {
+    record.focusOnShow = false
+    sender.focus()
+    return { ok: true }
+  }
+  if (record.shown) record.view.webContents.focus()
+  else record.focusOnShow = true
   return { ok: true }
 }
 
@@ -1063,6 +1104,11 @@ export function registerRailPreviewIpcHandlers() {
   )
   electronRef.ipcMain.handle("rail-preview-close", (_e: IpcMainInvokeEvent, previewId: unknown) =>
     str(previewId) ? closeRailPreview(previewId) : { ok: false as const },
+  )
+  electronRef.ipcMain.handle("rail-preview-focus", (e: IpcMainInvokeEvent, previewId: unknown, target: unknown) =>
+    str(previewId) && (target === "host" || target === "preview")
+      ? focusRailPreview(e.sender, previewId, target)
+      : { ok: false as const },
   )
   electronRef.ipcMain.handle("rail-preview-set-zoom", async (_e: IpcMainInvokeEvent, previewId: unknown, zoom: unknown) => {
     const valid = railPreviewZoomOf(zoom)

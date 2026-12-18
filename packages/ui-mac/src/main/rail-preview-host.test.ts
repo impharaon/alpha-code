@@ -68,6 +68,10 @@ class FakeViewWebContents {
   windowOpenHandler: (() => { action: string }) | null = null
   loadedUrls: string[] = []
   closed = false
+  focusCalls = 0
+  focus() {
+    this.focusCalls++
+  }
   on(event: string, h: (...args: unknown[]) => void) {
     const list = this.handlers.get(event) ?? []
     list.push(h)
@@ -145,6 +149,10 @@ class FakeSender {
   static nextId = 1
   id = FakeSender.nextId++
   destroyed = false
+  focusCalls = 0
+  focus() {
+    this.focusCalls++
+  }
   sent: Array<[string, unknown]> = []
   onceHandlers = new Map<string, Array<() => void>>()
   isDestroyed() {
@@ -230,6 +238,7 @@ const {
   closeAllRailPreviews,
   closeRailPreview,
   configureRailPreviewHighFidelity,
+  focusRailPreview,
   openRailPreviewHighFidelity,
   purgeRailPreviewJobs,
   railPreviewPlan,
@@ -527,6 +536,106 @@ describe("session deny group (AC3:与既有隔离 host 同组,一条不放宽)",
     expect(probe({ control: true, key: "s" })).toBe(true)
     expect(probe({ key: "p" })).toBe(false)
     expect(probe({ meta: true, key: "a" })).toBe(false)
+  })
+
+  // alpha-code#2000 11h / 执行反馈 AC-14:预览拿着键盘焦点时 ⌘K 等应用快捷键到不了窗口 renderer —— main 转给发起它的 renderer。
+  describe("app shortcuts pressed inside the preview (#2000 11h)", () => {
+    const open = (rel: string, kind: "html" | "pdf") => {
+      const { sender } = attach()
+      write(rel, kind === "pdf" ? "%PDF" : "<html></html>")
+      const result = openRailPreview(sender as never, root, rel, kind, BOUNDS)
+      expect(result.ok).toBe(true)
+      if (!result.ok) throw new Error("open failed")
+      const wc = FakeWebContentsView.instances[0]!.webContents
+      const press = (input: Record<string, unknown>) => {
+        let prevented = false
+        wc.emit("before-input-event", { preventDefault: () => (prevented = true) }, { type: "keyDown", ...input })
+        return prevented
+      }
+      const keys = () => sender.sent.filter(([channel]) => channel === "rail-preview-key").map(([, payload]) => payload)
+      return { sender, previewId: result.previewId, press, keys, view: FakeWebContentsView.instances[0]! }
+    }
+
+    for (const kind of ["html", "pdf"] as const) {
+      test(`${kind}: Cmd+K is delivered to the owning renderer with the physical key, and the page is not blocked`, () => {
+        const { press, keys, previewId } = open(kind === "pdf" ? "doc.pdf" : "a.html", kind)
+        expect(press({ meta: true, key: "k", code: "KeyK" })).toBe(false)
+        expect(keys()).toEqual([
+          { previewId, key: "k", code: "KeyK", ctrlKey: false, metaKey: true, shiftKey: false, altKey: false },
+        ])
+      })
+    }
+
+    test("every renderer-owned default keybind reaches the renderer (Cmd+1/2/3, B, Shift+B, period)", () => {
+      const { press, keys } = open("a.html", "html")
+      for (const [key, code, shift] of [["1", "Digit1", false], ["2", "Digit2", false], ["3", "Digit3", false], ["b", "KeyB", false], ["B", "KeyB", true], [".", "Period", false]] as const)
+        press({ meta: true, shift, key, code })
+      expect(keys()).toHaveLength(6)
+    })
+
+    test("Cmd/Ctrl+P and +S stay blocked and are not forwarded", () => {
+      const { press, keys } = open("a.html", "html")
+      expect(press({ meta: true, key: "p", code: "KeyP" })).toBe(true)
+      expect(press({ control: true, key: "S", code: "KeyS", shift: true })).toBe(true)
+      expect(keys()).toEqual([])
+    })
+
+    test("page text editing is untouched: Cmd+C/A/V/X/Z/Y and plain typing are neither prevented nor forwarded", () => {
+      const { press, keys } = open("a.html", "html")
+      for (const key of ["c", "a", "v", "x", "z", "y", "Z"]) expect(press({ meta: true, key })).toBe(false)
+      expect(press({ control: true, key: "v" })).toBe(false)
+      expect(press({ key: "k" })).toBe(false)
+      expect(press({ shift: true, key: "K" })).toBe(false)
+      expect(press({ meta: true, key: "k", isAutoRepeat: true })).toBe(false)
+      expect(press({ type: "keyUp", meta: true, key: "k" })).toBe(false)
+      expect(keys()).toEqual([])
+    })
+
+    test("keys the native menu already fires (Cmd+, / Cmd+Shift+S / Cmd+O) are not forwarded a second time", () => {
+      const { press, keys } = open("a.html", "html")
+      const mac = process.platform === "darwin"
+      if (!mac) return
+      press({ meta: true, key: ",", code: "Comma" })
+      press({ meta: true, shift: true, key: "S", code: "KeyS" })
+      press({ meta: true, key: "o", code: "KeyO" })
+      expect(keys()).toEqual([])
+    })
+
+    test("a closed preview forwards nothing", () => {
+      const { press, keys, previewId } = open("a.html", "html")
+      closeRailPreview(previewId)
+      press({ meta: true, key: "k", code: "KeyK" })
+      expect(keys()).toEqual([])
+    })
+
+    test("focus handoff: host takes native focus now; preview gets it back as soon as it is shown", () => {
+      const { sender, previewId, view } = open("a.html", "html")
+      expect(focusRailPreview(sender as never, previewId, "host")).toEqual({ ok: true })
+      expect(sender.focusCalls).toBe(1)
+      // 强模态藏着预览:先记下,显示出来再给
+      expect(setRailPreviewVisible(previewId, false)).toEqual({ ok: true })
+      expect(focusRailPreview(sender as never, previewId, "preview")).toEqual({ ok: true })
+      expect(view.webContents.focusCalls).toBe(0)
+      expect(setRailPreviewVisible(previewId, true)).toEqual({ ok: true })
+      expect(view.webContents.focusCalls).toBe(1)
+      // 已显示:立即给
+      expect(focusRailPreview(sender as never, previewId, "preview")).toEqual({ ok: true })
+      expect(view.webContents.focusCalls).toBe(2)
+    })
+
+    test("only the renderer that opened the preview can move its focus; ipc validates arguments", async () => {
+      registerRailPreviewIpcHandlers()
+      const { sender, previewId, view } = open("a.html", "html")
+      const stranger = new FakeSender()
+      setRailPreviewVisible(previewId, true)
+      expect(focusRailPreview(stranger as never, previewId, "preview")).toEqual({ ok: false })
+      expect(view.webContents.focusCalls).toBe(0)
+      const handle = ipcHandlers.get("rail-preview-focus")!
+      expect(await handle({ sender }, previewId, "elsewhere")).toEqual({ ok: false })
+      expect(await handle({ sender }, 7, "host")).toEqual({ ok: false })
+      expect(await handle({ sender }, previewId, "preview")).toEqual({ ok: true })
+      expect(view.webContents.focusCalls).toBe(1)
+    })
   })
 
   test("navigation surface is fully denied (window.open / navigate / redirect / webview)", () => {

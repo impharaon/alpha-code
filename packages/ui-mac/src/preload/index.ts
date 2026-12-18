@@ -11,6 +11,7 @@ import {
   type ElectronAPI,
   type HtmlPreviewClosedEvent,
   type RailPreviewClosedEvent,
+  type RailPreviewKeyEvent,
   type RailPreviewStatusChangedEvent,
   type RendererStartupMarkName,
   type SidecarGenerationState,
@@ -545,6 +546,12 @@ const api: ElectronAPI = {
       ipcRenderer.on("rail-preview-status-changed", handler)
       return () => ipcRenderer.removeListener("rail-preview-status-changed", handler)
     },
+    onKey: (cb) => {
+      const handler = (_: unknown, e: RailPreviewKeyEvent) => cb(e)
+      ipcRenderer.on("rail-preview-key", handler)
+      return () => ipcRenderer.removeListener("rail-preview-key", handler)
+    },
+    focus: (previewId, target) => ipcRenderer.invoke("rail-preview-focus", previewId, target),
     plan: (target) => ipcRenderer.invoke("rail-preview-plan", target),
     openHighFidelity: (target, bounds) => ipcRenderer.invoke("rail-preview-open-high-fidelity", target, bounds),
   },

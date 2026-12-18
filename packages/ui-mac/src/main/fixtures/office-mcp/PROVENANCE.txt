@@ -32,3 +32,7 @@ digests updated.
 2026-12-17 (#2023, #2028 r2): review fixes in resources/video-mcp/audio.ts (spawn/IPC failure handling) and speech-worker.ts (speaker
 clustering stage 2 and overlap handling); dist-video rebuilt with buildVideoMcp() and only the video-mcp/server.js and
 video-mcp/speech-worker.js digests updated.
+2026-12-17 (#233 AC-09): resources/video-mcp/contracts.ts videoToolDefinitions() states in the info, transcript and search descriptions that
+transcript takes a file path directly, what the first call costs and that later calls hit the cache across conversations and restarts; dist-video
+rebuilt with build-video-mcp.ts buildVideoMcp() into a scratch directory and the video declaration's tools and the video-mcp/server.js digest taken from
+renderOfficeMcpTools() over it (speech-worker.js digest unchanged; Office and native rows untouched).

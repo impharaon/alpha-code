@@ -28,14 +28,15 @@ import type { DocumentPythonEnvironment } from "../../../util/src/codepuppy-docu
 // Limits recorded in ADR-047 (authority registry `adr041-registration-identity`): OpenCode 2 keeps the last
 // registration of an effective name, so a later plugin replacing an earlier tool cannot be detected from a plugin.
 import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { resolve } from "node:path"
 import { governedMcpEvidence, type GovernedCloudMcp } from "../../../plugin/src/alpha-cloud-authority"
 import type { ToolAuthority, ToolIdentity, ToolLocation } from "../../../schema/src/tool-identity"
 import { registeredByMcpLayer } from "../../../schema/src/codepuppy-tool-policy"
 import { CLOUD_SERVICE_ORIGIN, isCloudNativeTool } from "../../../schema/src/codepuppy-cloud-tools"
-import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import { declaredFirstPartyBinding, readFirstPartyManifest } from "../../../core/src/mcp/codepuppy-first-party-mcp"
+import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import { bundledPluginTools, type BundledPluginTools } from "./bundled-plugin"
 import { canonicalJsonDigest } from "./store"
 import { mcpBindingDigest, type McpEntry } from "./resolver"
@@ -149,6 +150,120 @@ export interface IdentityInput {
   readonly officeMcpManifest?: string
   /** #1897: the cloud host main last pushed with the cloud access state; absent ⇒ the native cloud tools carry no location. */
   readonly cloudHost?: () => string | undefined
+  /** #233: MCP server authorities already derived (`serverAuthorities`); absent ⇒ derived for this tool alone. */
+  readonly authorities?: ServerAuthorities
+}
+
+/** One MCP server's authority, the tool names a bundled declaration lists, and the binding digest its tools carry. */
+interface ServerAuthority {
+  readonly authority: ToolAuthority
+  readonly declared?: ReadonlySet<string>
+  readonly bindingDigest: string
+}
+
+/**
+ * #233: MCP server authorities by everything their derivation reads except files — server name, config entry, manifest path,
+ * the Location's document Python setting, launchers and the governed cloud definition — kept by one policy instance and read
+ * for every tool of the server and every request. The key is taken from those values at each lookup (`exactKey`), so an entry
+ * changed in place afterwards is a new key. A new key is derived afresh, its files read as they are then, as core verifies a
+ * server's declaration again only when its entry is built anew (mcp/index.ts `makeEntry`). Only a completed verification is
+ * kept: one a failed read cut short is derived again next time.
+ */
+export type ServerAuthorities = Map<string, ServerAuthority>
+export const serverAuthorities = (): ServerAuthorities => new Map()
+
+/**
+ * A key that tells apart every value a derivation can read: `undefined` from absent, array holes, -0, non-enumerable data
+ * properties, a null prototype. Undefined when it cannot (a function, symbol, bigint, accessor, symbol key, other prototype
+ * or cycle): those inputs are derived afresh every time and never kept.
+ */
+function exactKey(value: unknown, within: readonly object[] = []): string | undefined {
+  switch (typeof value) {
+    case "undefined":
+      return "u"
+    case "boolean":
+      return value ? "t" : "f"
+    case "number":
+      return Object.is(value, -0) ? "n-0" : `n${value}`
+    case "string":
+      return JSON.stringify(value)
+    case "object":
+      break
+    default:
+      return undefined
+  }
+  if (value === null) return "z"
+  if (within.includes(value)) return undefined
+  const array = Array.isArray(value)
+  const prototype = Object.getPrototypeOf(value)
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return undefined
+  if (Object.getOwnPropertySymbols(value).length > 0) return undefined
+  const parts: string[] = []
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const property = Object.getOwnPropertyDescriptor(value, key)!
+    if (!("value" in property)) return undefined
+    const item = exactKey(property.value, [...within, value])
+    if (item === undefined) return undefined
+    parts.push(`${JSON.stringify(key)}${property.enumerable ? ":" : "~"}${item}`)
+  }
+  return `${array ? "[" : prototype === null ? "{0" : "{"}${parts.join(",")}${array ? "]" : "}"}`
+}
+
+/** Set when a file read failed; reset before each derivation that may be kept (derivations are synchronous). */
+let unreadable = false
+/**
+ * Every policy read of the bundled manifest and protected code: one function, so `fileSha256` keeps its per-version digests
+ * of the protected code across derivations.
+ */
+const readProtected = (file: string): Uint8Array => {
+  try {
+    return readFileSync(file)
+  } catch (error) {
+    unreadable = true
+    throw error
+  }
+}
+const readManifest = (file: string): unknown => {
+  try {
+    return bundledManifest(file)
+  } catch (error) {
+    unreadable = true
+    throw error
+  }
+}
+
+/**
+ * #233: decoded bundled manifests by path. The manifest ships in the signed application bundle; a server authority derived
+ * afresh reads it again only when its file version (device, inode, size, modification and change time) changed. Shared
+ * between servers and only read (`declaredFirstPartyBinding`).
+ */
+const manifests = new Map<string, { readonly version: string; readonly manifest: unknown }>()
+function bundledManifest(file: string): unknown {
+  const stat = statSync(file, { bigint: true })
+  const version = `${stat.dev}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.ctimeNs}`
+  const known = manifests.get(file)
+  if (known?.version === version) return known.manifest
+  const manifest = readFirstPartyManifest(file, readFileSync)
+  manifests.set(file, { version, manifest })
+  return manifest
+}
+
+function serverAuthority(server: string, entry: McpEntry, input: IdentityInput): ServerAuthority {
+  const known = input.authorities
+  // The governed definition `governedMcpEvidence` falls back to when none is given: the published bootstrap's.
+  const cloudMcp = known ? input.cloudMcp ?? tryCodePuppyBootstrap()?.cloudMcp : input.cloudMcp
+  const key = known && exactKey([server, entry, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers, cloudMcp])
+  if (!known || key === undefined) {
+    const { authority, declared, bindingDigest } = mcpAuthority(server, entry, cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers)
+    return { authority, declared, bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry) }
+  }
+  const remembered = known.get(key)
+  if (remembered) return remembered
+  unreadable = false
+  const { authority, declared, bindingDigest } = mcpAuthority(server, entry, cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers, readManifest)
+  const derived = { authority, declared, bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry) }
+  if (!unreadable) known.set(key, derived)
+  return derived
 }
 
 export function mcpLocation(entry: McpEntry | undefined): ToolLocation | undefined {
@@ -177,6 +292,7 @@ function mcpAuthority(
   officeMcpManifest: string | undefined,
   pythonEnvironment?: DocumentPythonEnvironment,
   launchers?: LauncherEnvironment,
+  manifestOf?: (manifestPath: string) => unknown,
 ): { authority: ToolAuthority; declared?: ReadonlySet<string>; bindingDigest?: string } {
   const evidence = governedMcpEvidence(name, entry, cloudMcp)
   if (evidence)
@@ -187,7 +303,7 @@ function mcpAuthority(
         evidenceDigest: `sha256:${createHash("sha256").update(evidence).digest("hex")}`,
       },
     }
-  const matched = declaredFirstPartyBinding(name, entry, officeMcpManifest, readFileSync, pythonEnvironment, launchers)
+  const matched = declaredFirstPartyBinding(name, entry, officeMcpManifest, readProtected, pythonEnvironment, launchers, manifestOf)
   const declared = matched?.declaration
   if (!declared || entry.type !== "local") return { authority: { kind: "not-asserted" } }
   return {
@@ -234,7 +350,7 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         borrowed = true
         continue
       }
-      const { authority, declared, bindingDigest } = mcpAuthority(server, entry, input.cloudMcp, input.officeMcpManifest, input.documentPythonEnvironment, input.launchers)
+      const { authority, declared, bindingDigest } = serverAuthority(server, entry, input)
       // slice E (ADR-041): not one of the tools the bundled server's MCP layer registers ⇒ not that server's tool.
       if (declared && !declared.has(tool.name)) {
         borrowed = true
@@ -246,8 +362,8 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         technicalId,
         permission,
         identity: { source: "mcp", origin: server, name: tool.name },
-        authority,
-        bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry),
+        authority: { ...authority },
+        bindingDigest,
         location: mcpLocation(entry),
         transport: mcpTransportFact(entry),
         ...(annotations === undefined ? {} : { annotations }),

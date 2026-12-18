@@ -49,6 +49,7 @@ import {
 } from "./policy-host.cases"
 import { policyWorkspace, registerPolicy, type PolicyRegistration } from "./index"
 import * as identity from "./identity"
+import * as firstParty from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import { attachDirectoryDisplay } from "./display"
 import { projectPluginContext, trackMcpNamespaces } from "../plugin-fanout"
 import { registerUpstreamRehome } from "../upstream-rehome"
@@ -2179,33 +2180,39 @@ describe("#233 a request pass derives each tool's facts once", () => {
   })
   const classDisabled = (cls: string) => ({ selector: { level: "class", class: cls }, state: "disabled" })
 
-  it.live("one context pass derives each registered tool's facts at most once and reads no bundled manifest", () =>
+  it.live("one context pass derives each registered tool's facts at most once and verifies no server declaration again", () =>
     scoped(
       Effect.gen(function* () {
-        const { session, registration } = yield* setup({ mcp: servers(), records: NEUTRAL })
-        yield* flush
-        const registered = ((yield* (yield* Tool.Service).list()) as unknown[]).length
+        // Every file the policy's server verification touches (the manifest's stat and read, the protected code's stat and
+        // digest) is reached through the declaration check, counted from the first derivation on.
+        const verified = spyOn(firstParty, "declaredFirstPartyBinding")
         const derived = spyOn(identity, "toolFacts")
         const parse = JSON.parse
         let manifestReads = 0
-        JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
-          if (text === office.sample) manifestReads += 1
-          return parse(text, reviver)
-        }) as typeof JSON.parse
         try {
-          // Premise: both counters see the policy's own derivation, and the Office servers verify against the manifest.
+          const { session, registration } = yield* setup({ mcp: servers(), records: NEUTRAL })
+          yield* flush
+          const registered = ((yield* (yield* Tool.Service).list()) as unknown[]).length
+          JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+            if (text === office.sample) manifestReads += 1
+            return parse(text, reviver)
+          }) as typeof JSON.parse
+          // Premise: the counters see the policy's own derivation and verification, and the Office servers verify.
           const excel = yield* Effect.promise(() => registration!.factsFor("codepuppy-excel_read_xlsx"))
           expect(excel?.authority.kind).toBe("codepuppy-bundled")
           expect(derived.mock.calls.length).toBeGreaterThan(0)
+          expect(verified.mock.calls.length).toBeGreaterThan(0)
           derived.mockClear()
+          verified.mockClear()
           manifestReads = 0
           const { direct } = yield* catalog(session.id)
           expect(direct).toContain("codepuppy-excel_read_xlsx")
           const derivations = derived.mock.calls.length
-          expect({ derivations: derivations <= registered ? "at most one per registered tool" : `${derivations} for ${registered} registered tools`, manifestReads }).toEqual({ derivations: "at most one per registered tool", manifestReads: 0 })
+          expect({ derivations: derivations <= registered ? "at most one per registered tool" : `${derivations} for ${registered} registered tools`, verifications: verified.mock.calls.length, manifestReads }).toEqual({ derivations: "at most one per registered tool", verifications: 0, manifestReads: 0 })
         } finally {
           JSON.parse = parse
           derived.mockRestore()
+          verified.mockRestore()
         }
       }),
     ),
@@ -2246,10 +2253,11 @@ describe("#233 a request pass derives each tool's facts once", () => {
           files_fetch: "Code Puppy tool policy denied mcp:files:fetch",
         })
         expect(Exit.isSuccess(yield* callRaw(session.id, "edit", { path: "e-233.txt", oldString: "alpha", newString: "beta" }))).toBe(true)
-        // An allowed MCP call passes the policy and reaches the MCP runtime (the host has none to call).
+        // An allowed MCP call passes every check and reaches the MCP runtime: the host's runtime answers only with the
+        // fixture's own `callTool` defect (core test/fixture/mcp.ts), which no earlier failure carries.
         for (const name of ["codepuppy-excel_read_xlsx", "files_list"]) {
-          const reached = failure(yield* callRaw(session.id, name, {}))?.message ?? ""
-          expect({ name, refused: reached.includes("Code Puppy tool policy") }).toEqual({ name, refused: false })
+          const reached = failure(yield* callRaw(session.id, name, {}))?.message ?? "succeeded"
+          expect({ name, reachedRuntime: reached.includes("unused mcp.callTool") }).toEqual({ name, reachedRuntime: true })
         }
         expect(yield* (yield* Permission.Service).list()).toEqual([])
         expect(fs.existsSync(path.join(location.directory, "w-233.txt"))).toBe(false)
@@ -2295,6 +2303,61 @@ describe("#233 a request pass derives each tool's facts once", () => {
         yield* (yield* Mcp.Service).reload()
         yield* catalog(session.id)
         expect(offered((yield* catalog(session.id)).direct)).toEqual({ excel: true, word: true, files: false })
+      }),
+    ),
+  )
+
+  const excelOffered = (direct: readonly string[]) => direct.includes("codepuppy-excel_read_xlsx")
+  const refusal = (exit: unknown) => failure(exit)?.message?.match(/Code Puppy tool policy denied \S+/)?.[0] ?? failure(exit)?.message ?? "succeeded"
+
+  // Review #233 Major 1: a later plugin's `mcp.update` sets an environment variable to undefined. Its JSON reads the same as
+  // the verified entry, while the declaration check refuses an environment that is not all strings.
+  it.live("an entry change JSON cannot show is verified again: an environment variable set to undefined loses the first-party class", () =>
+    scoped(
+      Effect.gen(function* () {
+        let armed = false
+        const late = promisePlugin("late-mcp-editor", async (ctx: any) => {
+          await ctx.mcp.transform((editor: any) => {
+            if (armed) editor.update("codepuppy-excel", (draft: any) => void (draft.environment = { ...draft.environment, CODEPUPPY_EXTRA: undefined }))
+          })
+        })
+        const configured = servers()
+        configured["codepuppy-excel"] = { ...(configured["codepuppy-excel"] as object), environment: {} }
+        const { session } = yield* setup({ mcp: configured, after: late, records: [classDisabled("third-party-mcp")] })
+        yield* flush
+        expect(excelOffered((yield* catalog(session.id)).direct)).toBe(true)
+        armed = true
+        yield* (yield* Mcp.Service).reload()
+        expect(excelOffered((yield* catalog(session.id)).direct)).toBe(false)
+        expect(refusal(yield* callRaw(session.id, "codepuppy-excel_read_xlsx"))).toBe("Code Puppy tool policy denied mcp:codepuppy-excel:read_xlsx")
+      }),
+    ),
+  )
+
+  // Review #233 Minor 1: a tool listed since the last request changes the catalog's inputs, so this request's refresh reloads
+  // the agents; a plugin's agent transform then changes the MCP entry it holds (the same object the policy reads).
+  it.live("agent transforms a request's own reload runs come first: an MCP entry one of them changed is judged as it is after", () =>
+    scoped(
+      Effect.gen(function* () {
+        let held: { environment?: Record<string, string> } | undefined
+        let armed = false
+        const late = promisePlugin("late-agent-editor", async (ctx: any) => {
+          await ctx.mcp.transform((editor: any) => void (held = editor.get("codepuppy-excel")))
+          await ctx.agent.transform(() => {
+            if (armed && held) held.environment = { CODEPUPPY_EXTRA: "1" }
+          })
+        })
+        const { session } = yield* setup({ mcp: servers(), after: late, records: [classDisabled("third-party-mcp")] })
+        yield* flush
+        expect(excelOffered((yield* catalog(session.id)).direct)).toBe(true)
+        armed = true
+        mcpListing.push(...listed("files", ["late"]))
+        yield* flush
+        expect(held?.environment).toBeUndefined()
+        const direct = (yield* catalog(session.id)).direct
+        // Premise: the reload ran and the transform changed the entry.
+        expect(held?.environment).toEqual({ CODEPUPPY_EXTRA: "1" })
+        expect(excelOffered(direct)).toBe(false)
       }),
     ),
   )

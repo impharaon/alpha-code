@@ -46,7 +46,7 @@ async function launcherFileVersion(file: string) {
 }
 
 /**
- * alpha-work#233: hashed once per file version, the #2000 F7 rule of util codepuppy-file-digest (not imported: this module
+ * #233: hashed once per file version, the #2000 F7 rule of util codepuppy-file-digest (not imported: this module
  * stays in the bundled-runtime manifest's plain-Node closure). Main verifies the bundle at each engine fork and again when a
  * bundled Node connector first starts; a later check of an unchanged file only stats it, an edited file, even of the same
  * size, is read again. A digest is kept only if the version was the same before and after the read; kept per reader, as

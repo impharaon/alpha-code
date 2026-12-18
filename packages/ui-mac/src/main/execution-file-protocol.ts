@@ -35,7 +35,7 @@ export function frameFileMessage(value: FileRequest | FileReply) {
   return Buffer.concat([header, body])
 }
 /**
- * alpha-work#233: a pipe delivers a frame in 64 KiB chunks; they are kept as they arrive and joined once the frame is
+ * #233: a pipe delivers a frame in 64 KiB chunks; they are kept as they arrive and joined once the frame is
  * complete, so a large reply (a protected store of tens of MB) costs copying proportional to its size, not its square.
  */
 export function fileMessageReader(receive: (value: FileRequest | FileReply) => void) {

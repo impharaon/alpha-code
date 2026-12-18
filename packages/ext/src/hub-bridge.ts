@@ -209,7 +209,7 @@ export function createHubBridge(
   port?.on("message", (event) => {
     const message = event?.data
     if (!isCodePuppySidecarMessage(message)) {
-      // alpha-work#233: other lanes' replies on this port carry a type of their own (`credentials`, the package-manager
+      // #233: other lanes' replies on this port carry a type of their own (`credentials`, the package-manager
       // environment) and number their ids from 1 too; only a reply with no type at all is §4.6's.
       if (!message || typeof message !== "object" || "type" in message) return
       const id = (message as { id?: unknown }).id
@@ -222,7 +222,7 @@ export function createHubBridge(
     }
     const type = (message as { type: string }).type
     // #1760: the sidecar's launcher lane (its ConnectorLaunchHost) shares this parentPort; those messages are not the hub's.
-    // alpha-work#233: nor are main's MCP-runtime requests, which the sidecar's own receiver serves (sidecar.ts serveMcpRuntime).
+    // #233: nor are main's MCP-runtime requests, which the sidecar's own receiver serves (sidecar.ts serveMcpRuntime).
     if (type.startsWith("codepuppy.connector-launch.") || type.startsWith("codepuppy.pinned-file.") || type.startsWith("codepuppy.mcp-runtime.")) return
     if (type === "codepuppy.plugin.session") {
       const parsed = parsePackageSessionMessage(message)
@@ -291,7 +291,7 @@ export function createHubBridge(
       return
     }
     const id = (message as { id?: unknown }).id
-    // alpha-work#233: ids are only unique per lane, so a reply settles a request only in the protocol it was asked in.
+    // #233: ids are only unique per lane, so a reply settles a request only in the protocol it was asked in.
     const entry = typeof id === "number" ? pending.get(id) : undefined
     if (!entry || entry.protocol !== protocolOf(message)) return log(`[@codepuppy/ext] hub bridge: ${type.slice(0, 80)} for no pending request ignored`)
     pending.delete(id as number)

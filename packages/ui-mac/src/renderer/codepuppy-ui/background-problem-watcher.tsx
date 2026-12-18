@@ -67,6 +67,10 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   const [signInFailed, setSignInFailed] = createSignal<ReadonlySet<string>>(new Set())
   const [watching, setWatching] = createSignal(false)
   const watchedDirectory = () => props.directory()
+  /** #2000 item 21:正在看的目录的实例被释放了、之后它还没再报过状态。这段时间谁都不读它(两个读取都会取得或新建实例,
+   *  main 的包状态投影也读引擎):main 的扩展状态通知是全局的,不说明这个目录活着。它再报状态、或窗口换了目录才放开。 */
+  let released: string | undefined
+  const readable = (directory: string | undefined): directory is string => !!directory && !(released !== undefined && sameDirectory(released, directory))
   const launch = useConnectorLaunchSnapshots(() => (watching() ? watchedDirectory() : undefined), props.server)
   let disposed = false
   let generation = 0
@@ -85,8 +89,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     const gen = generation
     if (!api) return
     const directory = watchedDirectory()
-    // 窗口还没定下目录:不读(不带目录的读由 main 落到默认目录,会把它起来),保留上一次的投影。
-    if (!directory) return
+    // 窗口还没定下目录:不读(不带目录的读由 main 落到默认目录,会把它起来),保留上一次的投影;被释放的目录同样不读。
+    if (!readable(directory)) return
     try {
       const items = await api.status({ directory })
       if (disposed || gen !== generation || directory !== watchedDirectory()) return
@@ -108,7 +112,7 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
     const gen = generation
     // #2000 F1:按用户正在看的那个目录读;不带目录的读会让引擎为它的临时目录另起一个实例(连同全部连接器)。
     const directory = watchedDirectory()
-    if (!c || !directory) return
+    if (!c || !readable(directory)) return
     let data: Record<string, unknown> | undefined
     try {
       data = await createMcpControl(c.api).list(directory)
@@ -209,7 +213,13 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
       // 不是重读的理由 —— 两个读取都会取得或新建实例,刚回收的目录连同远端连接器就又起来了。释放后保留最后读到的状态,
       // 目录回来(重新引导它的是看着它的那一方,engine-sync 的 view)它的连接器一报状态就重读;换了目录照旧重读。
       const watched = watchedDirectory()
-      if (!watched || !sameDirectory(directory, watched) || !event.type.startsWith("mcp")) return
+      if (!watched || !sameDirectory(directory, watched)) return
+      if (event.type === "server.instance.disposed") {
+        released = watched
+        return
+      }
+      if (!event.type.startsWith("mcp")) return
+      released = undefined
       void readStatus()
       // 连接器状态变了,投影也跟着变:同一个事件重读一次包状态(R1 #8)。
       void readPackages()
@@ -223,6 +233,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   onCleanup(
     subscribeRuntimeRecovery((state) => {
       if (state.status === "ready") {
+        // 新的引擎:上一台释放过什么不再算数。
+        released = undefined
         void readStatus()
         void readPackages()
       }
@@ -231,6 +243,8 @@ export function BackgroundProblemWatcher(props: { server: Accessor<ServerInfo | 
   // 换了当前会话的工作目录:按新目录重读包状态(项目作用域的包随之出现 / 消失)与连接器状态。
   createEffect(
     on(watchedDirectory, () => {
+      // 窗口换了目录:读它就是看它(看着的目录由窗口重新引导),上一个目录的释放不再相关。
+      released = undefined
       if (!watching()) return
       void readStatus()
       void readPackages()

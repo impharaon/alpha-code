@@ -57,7 +57,7 @@ export function stagedAttachmentOfText(text: string): StagedAttachmentMeta | und
 export function mediaInstruction(meta: MediaAttachment, services: Readonly<Record<string, unknown>> | undefined): string {
   const status = services ? (services[VIDEO_MCP_NAME] as { status?: unknown } | undefined)?.status ?? "absent" : undefined
   return renderWrapper(status !== undefined && status !== "connected" && status !== "pending" ? MEDIA_UNAVAILABLE_ID : MEDIA_READ_ID, {
-    label: `${mcpEffectiveName(VIDEO_MCP_NAME, "info")} / ${mcpEffectiveName(VIDEO_MCP_NAME, "transcript")}`,
+    label: mcpEffectiveName(VIDEO_MCP_NAME, "transcript"),
     body: JSON.stringify({ kind: "path", path: meta.path }),
   })
 }

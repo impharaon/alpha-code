@@ -131,8 +131,9 @@ test("media metadata becomes a registered local instruction with the original pa
   expect(mediaAttachmentOfText(text.replace("codepuppy-media.json", "other.json"))).toBeUndefined()
   const instruction = mediaInstruction(media, { "codepuppy-video": { status: "connected" } })
   expect(explainAttachmentBlock(instruction)).toEqual({ ok: true, id: "media.read", kind: "wrapper" })
-  expect(instruction).toContain("codepuppy-video_info")
-  expect(instruction).toContain("codepuppy-video_transcript")
+  // 直接调转写:拖入的附件不先查 info(多一步模型往返),info/画面/OCR 只在问题需要时用。
+  expect(instruction).toContain(`call codepuppy-video_transcript with source ${JSON.stringify({ kind: "path", path: media.path })} directly; no info call is needed first`)
+  expect(instruction).not.toContain("codepuppy-video_info")
   expect(instruction).toContain(JSON.stringify({ kind: "path", path: media.path }))
   expect(instruction).not.toContain(".code-puppy")
   expect(explainAttachmentBlock(mediaInstruction(media, {}))).toMatchObject({ id: "media.unavailable" })

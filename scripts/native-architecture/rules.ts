@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
@@ -266,11 +266,23 @@ export function checkRepoManifestLocations(
 }
 
 // The gate and its tests read the same inputs: every Cargo manifest, lockfile and Rust source outside target/.
+// Top-level entries are enumerated first so the build output under target/ (thousands of generated files) is
+// never walked; every other entry, hidden ones included, is scanned exactly as a whole-tree glob would.
+const WORKSPACE_SOURCE_FILE = new Bun.Glob("{Cargo.toml,Cargo.lock,*.rs}")
+
 export function readWorkspaceSources(workspace: string) {
   const files = new Map<string, string>()
   if (!existsSync(workspace)) return files
-  for (const file of new Bun.Glob("**/{Cargo.toml,Cargo.lock,*.rs}").scanSync({ cwd: workspace, dot: true })) {
-    if (!file.startsWith("target/")) files.set(file, readFileSync(join(workspace, file), "utf8"))
+  for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+    if (entry.name === "target") continue
+    if (entry.isDirectory()) {
+      const pattern = entry.name + "/**/{Cargo.toml,Cargo.lock,*.rs}"
+      for (const file of new Bun.Glob(pattern).scanSync({ cwd: workspace, dot: true })) {
+        files.set(file, readFileSync(join(workspace, file), "utf8"))
+      }
+    } else if (WORKSPACE_SOURCE_FILE.match(entry.name)) {
+      files.set(entry.name, readFileSync(join(workspace, entry.name), "utf8"))
+    }
   }
   return files
 }

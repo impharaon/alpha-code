@@ -4,10 +4,14 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::layout::{CloudStateFile, DataRootLayout, LayoutError, LayoutKey, ResolvedDataLayout};
 
 /// Cloud-owned state directory (D3).
 const CLOUD_STATE_DIR: &str = "state/cloud";
+/// Last-good engine input of the automation purpose; the interactive purpose uses
+/// [`LayoutKey::EngineConfig`]. The two purposes never share a file (G1).
+const AUTOMATION_ENGINE_CONFIG: &str = "state/engine/user-last-good-automation.jsonc";
 
 /// Relative path of `key` under the data root, using `/` separators.
 pub const fn relative_path(key: LayoutKey) -> &'static str {
@@ -121,6 +125,15 @@ pub fn writable_path(resolved: &ResolvedDataLayout, key: LayoutKey) -> Result<&P
     Ok(resolved.path(key))
 }
 
+/// Last-good engine config of `purpose`: the single path authority both engine projections and
+/// every reader use (G1, dual-purpose isolation).
+pub fn engine_config_path(layout: &ResolvedDataLayout, purpose: EnginePurpose) -> PathBuf {
+    match purpose {
+        EnginePurpose::Interactive => layout.path(LayoutKey::EngineConfig).to_path_buf(),
+        EnginePurpose::Automation => join_relative(layout.root(), AUTOMATION_ENGINE_CONFIG),
+    }
+}
+
 /// Path of a cloud-owned state file.
 pub fn cloud_state_path(resolved: &ResolvedDataLayout, file: CloudStateFile) -> PathBuf {
     join_relative(resolved.root(), cloud_state_relative_path(file))
@@ -163,6 +176,20 @@ mod tests {
         let layout = resolved("/tmp/cp-u");
         assert_eq!(writable_path(&layout, LayoutKey::Ui), Err(LayoutError::RetiredInNative { key: LayoutKey::Ui }));
         assert!(writable_path(&layout, LayoutKey::Settings).is_ok());
+    }
+
+    #[test]
+    fn each_engine_purpose_has_its_own_last_good_config() {
+        let layout = resolved("/tmp/cp-u");
+        let interactive = engine_config_path(&layout, EnginePurpose::Interactive);
+        let automation = engine_config_path(&layout, EnginePurpose::Automation);
+        assert_eq!(interactive, Path::new("/tmp/cp-u/state/engine/user-last-good.jsonc"));
+        assert_eq!(automation, Path::new("/tmp/cp-u/state/engine/user-last-good-automation.jsonc"));
+        assert_eq!(interactive.parent(), automation.parent());
+        assert!(
+            LayoutKey::ALL.iter().all(|key| layout.path(*key) != automation),
+            "automation file is not a shared key"
+        );
     }
 
     #[test]

@@ -7,7 +7,6 @@
 //! `packages/ui-mac/src/main/engine-explicit-config.ts` for the user layer.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_storage::{WriteHardening, read_raw, writable_path, write_durable};
+use codepuppy_storage::{WriteHardening, engine_config_path, read_raw, writable_path, write_durable};
 use serde_json::{Map, Value};
 
 use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
@@ -25,8 +24,6 @@ use crate::jsonc::{JsoncError, KeyPath, key_lines, parse_jsonc, strip_jsonc};
 const LEGACY_TOP_LEVEL: [(&str, &str); 2] = [("agent", "agents"), ("command", "commands")];
 /// Members `mcp` may hold; anything else is a flat legacy server entry.
 const MCP_MEMBERS: [&str; 2] = ["servers", "timeout"];
-/// Inserted before the extension of the interactive file to name the automation file.
-const AUTOMATION_SUFFIX: &str = "-automation";
 const FILE_TOKEN: &str = "{file:";
 
 /// Raw storage the projection needs. Paths are resolved by `codepuppy-storage` only.
@@ -312,26 +309,19 @@ pub struct EngineConfigFiles {
 pub enum EngineConfigPathError {
     #[error(transparent)]
     Layout(#[from] LayoutError),
-    #[error("the engine config path has no UTF-8 file name to derive the automation file from")]
-    NoFileName,
-}
-
-/// The automation sibling of the interactive file: `<stem>-automation.<extension>`.
-fn automation_sibling(interactive: &Path) -> Option<PathBuf> {
-    let stem = interactive.file_stem()?.to_str()?;
-    let name = match interactive.extension().and_then(OsStr::to_str) {
-        Some(extension) => format!("{stem}{AUTOMATION_SUFFIX}.{extension}"),
-        None => format!("{stem}{AUTOMATION_SUFFIX}"),
-    };
-    Some(interactive.with_file_name(name))
 }
 
 impl EngineConfigFiles {
-    /// Locates the files through the storage layout. Nothing is read or created.
+    /// Locates the files through the storage layout, whose [`engine_config_path`] is the single
+    /// path authority of both purposes. Nothing is read or created.
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Result<Self, EngineConfigPathError> {
-        let interactive = writable_path(layout, LayoutKey::EngineConfig)?.to_path_buf();
-        let automation = automation_sibling(&interactive).ok_or(EngineConfigPathError::NoFileName)?;
-        Ok(Self { user_config: layout.path(LayoutKey::Config).to_path_buf(), interactive, automation, hardening })
+        let user_config = writable_path(layout, LayoutKey::Config)?.to_path_buf();
+        Ok(Self {
+            user_config,
+            interactive: engine_config_path(layout, EnginePurpose::Interactive),
+            automation: engine_config_path(layout, EnginePurpose::Automation),
+            hardening,
+        })
     }
 
     /// The last-good file of `purpose`; the two purposes never share one.

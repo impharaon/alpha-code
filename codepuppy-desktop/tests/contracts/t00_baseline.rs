@@ -232,7 +232,7 @@ fn baseline_pins_rune_and_rust() {
         .lines()
         .filter(|line| !line.trim_start().starts_with('#') && line.contains("anomalyco/rune"))
         .collect();
-    assert_eq!(rune_lines.len(), 3, "rune, rune-headless and rune-kit-core share one pin");
+    assert_eq!(rune_lines.len(), 2, "rune and rune-headless share one pin");
     for line in rune_lines {
         assert!(line.contains(rune_git) && line.contains(rune_rev), "{line}");
     }

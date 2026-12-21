@@ -9,10 +9,9 @@ publish.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
+# Typed control-envelope header of the private pipe (`pipe_frame`); never `serde_json::Value`.
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ pub mod entities;
 pub mod inventory;
 pub mod layout;
 pub mod models;
+pub mod pipe_frame;
 pub mod ports;
 pub mod primitives;
 pub mod session;

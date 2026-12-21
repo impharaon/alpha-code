@@ -315,6 +315,10 @@ fn file_paths_come_from_the_storage_layout() {
     let stem = interactive.file_stem().unwrap().to_str().unwrap();
     let extension = interactive.extension().unwrap().to_str().unwrap();
     assert_eq!(automation.file_name().unwrap().to_str().unwrap(), format!("{stem}-automation.{extension}"));
+    // One path authority: the storage layout names both purposes' files.
+    for purpose in [Interactive, Automation] {
+        assert_eq!(files.last_good_path(purpose), codepuppy_storage::engine_config_path(&layout, purpose));
+    }
     assert_eq!(files.user_config_dir(), layout.path(LayoutKey::Config).parent());
     assert!(!root.0.exists(), "locating the files touches nothing");
 }

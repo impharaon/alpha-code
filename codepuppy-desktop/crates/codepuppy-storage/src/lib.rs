@@ -9,5 +9,7 @@ pub mod settings_store;
 
 pub use engine_paths::{EngineStorageError, EngineStorageInput, engine_xdg_roots, resolve_engine_storage_paths};
 pub use io::{WriteHardening, read_raw, write_durable};
-pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
+pub use layout::{
+    cloud_state_path, engine_config_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path,
+};
 pub use settings_store::SettingsFileStore;

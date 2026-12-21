@@ -142,14 +142,53 @@ terminate_probe() {
 
 # [4/14] 的命令表:全量门与 --static 共用这一份。
 # REQ-027:flag 必须在 `run` 之后 —— `bun --cwd X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(不执行脚本)。
-typecheck_packages() {
-  bun run --cwd packages/codepuppy-contracts-consumer typecheck \
-    && bun run --cwd packages/ext typecheck \
-    && bun run --cwd packages/ui-mac typecheck \
-    && bun run --cwd packages/plugin typecheck \
-    && bun run --cwd packages/core typecheck \
-    && bun run --cwd packages/schema typecheck
-}
+# `#2042`:六个包同时跑,每包输出各写一个文件,全部结束后按下面的固定顺序整块打印(日志不交错),失败的包逐个点名,
+# 任一包红 ⇒ 返回 1。六个包互不写同一个 tsbuildinfo(只有 core 用 -b,写在它自己的 node_modules/.ts-dist)。
+# 内存:2026-12-21 实测(Apple M4,bun 1.4.4)单包峰值 RSS ui-mac 1.8G / ext 1.1G / core 0.9G / plugin 0.4G /
+# schema 0.2G / contracts-consumer 0.1G;六个同时跑,进程树 RSS 采样的总峰值约 3.5G,在 [5/14] 测试 worker 起来之前就已退出。
+# 同一台机满载下(load ~16)墙钟:串行约 5.7s → 并行约 4.2s(编译器自己也多线程,收益有限但不为零)。
+# 函数体是子 shell:自己的 trap 不覆盖调用方的 EXIT trap。中断(INT/TERM)时沿子进程树收掉六个作业
+# (非交互 bash 的后台作业忽略 SIGINT,不收就会留下孤儿 tsc),再以同一信号结束自己,让调用方照常按中断退出。
+typecheck_packages() (
+  out="$(mktemp -d)"
+  self="$(exec sh -c 'echo "$PPID"')" # 本子 shell 的 PID(macOS 自带 bash 3.2 没有 $BASHPID)
+  pids=()
+  labels=()
+  reap_jobs() {
+    for pid in ${pids[@]+"${pids[@]}"}; do terminate_probe "$pid"; done
+    wait 2>/dev/null
+    rm -rf "$out"
+  }
+  trap reap_jobs EXIT
+  trap 'reap_jobs; trap - EXIT INT; kill -INT "$self"' INT
+  trap 'reap_jobs; trap - EXIT TERM; kill -TERM "$self"' TERM
+  typecheck_job() { # <标签> <命令…>:后台跑,输出写 $out/<序号>.log,退出码与耗时写 $out/<序号>.rc
+    local n="${#labels[@]}"
+    labels+=("$1")
+    shift
+    ( t0="$(static_now)"; rc=0; "$@" >"$out/$n.log" 2>&1 || rc=$?; echo "$rc $(static_since "$t0")" >"$out/$n.rc" ) &
+    pids+=("$!")
+  }
+  typecheck_job contracts-consumer bun run --cwd packages/codepuppy-contracts-consumer typecheck
+  typecheck_job ext bun run --cwd packages/ext typecheck
+  typecheck_job ui-mac bun run --cwd packages/ui-mac typecheck
+  typecheck_job plugin bun run --cwd packages/plugin typecheck
+  typecheck_job core bun run --cwd packages/core typecheck
+  typecheck_job schema bun run --cwd packages/schema typecheck
+  wait
+  failed=()
+  for i in "${!labels[@]}"; do
+    rc=1 secs="?" # 作业没留下退出码 ⇒ 按红算,不当成通过
+    [ -f "$out/$i.rc" ] && read -r rc secs <"$out/$i.rc"
+    echo "  ── typecheck ${labels[$i]} (exit ${rc}, ${secs}s)"
+    cat "$out/$i.log" 2>/dev/null
+    [ "$rc" = 0 ] || failed+=("${labels[$i]}")
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    echo "    ✗ typecheck 红的包:${failed[*]}(诊断在上面各自那一段)"
+    exit 1
+  fi
+)
 
 # [14/14] 的三档退出码(说明见该步):0 在基准内 / 2 闸响了不拦(记 warned)/ 其余 = 登记簿或度量作废。
 module_size_gate() {
@@ -265,7 +304,7 @@ echo "▶ [3/14] no literal NUL bytes in version-controlled files"
 # 函数体在 scripts/docs-gates.sh —— 与 bin/check-light 共用同一份,不各抄一遍。
 docs_gate_nul || fail=1
 
-# 串行 [4]:逐包 typecheck 限制同时常驻的编译器内存,完成后再让测试 worker 占用机器。
+# [4] 自身六包并行(`#2042`,峰值内存见 typecheck_packages),整步仍排在测试之前:全部编译器退出后再让测试 worker 占用机器。
 echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema)"
 # 命令表在上面的 typecheck_packages(与 --static 共用)。
 # `#1134`:opencode 也在这里。它是上游包,但 alpha 自有的判据文件(ADR-043 谓词:不在 origin/dev
@@ -309,6 +348,9 @@ echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac)"
 #     `Cannot access 'E' before initialization`(单文件 `bun test --isolate` 同样复现)。共享的是模块,不是环境:
 #     每个用它的文件在自己的用例前装上宿主的 HOME / XDG 与启动文档、用例后还原,所以按任何文件顺序都互不干扰。
 #     不导入该宿主的预期红例另组 --parallel=3,按上游文件和 shell 行为拆开等待。
+#   · runner 之间(`#2042`):.gate-tests 的 "parallel": 3 让至多三个 runner 同时跑 —— 单核的 ext 与最长的 ui-mac/src 先起,
+#     各快包在第三格依次跑、与它们重叠;
+#     ui-mac 真引擎组与打包门仍独占 —— 由 scripts/bun-test-ui-mac.sh 的 runner 读写锁等兄弟与探针结束后才开跑。
 #   CI 的同名步骤(codepuppy-ci.yml,已停用)仍是串行命令,故这些步骤的档位不变(MIRRORED = 同一脚本、同一下界、同一已知红清单)。
 # 选择与层校验只在共享工具;runner 保留包内分组与每层 JUnit 报告。
 unit_tests() {
@@ -338,6 +380,7 @@ cleanup() {
   done
   if [ "$temporary_reports" -eq 1 ]; then
     rm -f "$GATE_REPORT_DIR"/*
+    rm -rf "$GATE_REPORT_DIR/.active-runners" # runner 间的读写锁(scripts/bun-test-ui-mac.sh,#2042)
     rmdir "$GATE_REPORT_DIR"
   fi
 }

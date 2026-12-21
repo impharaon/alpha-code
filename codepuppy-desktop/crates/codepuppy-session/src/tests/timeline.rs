@@ -1,0 +1,358 @@
+//! Timeline projection: snapshot-first reconnect, ordering and generations, scroll anchors and the
+//! inbox (AC-08, AC-06).
+
+use codepuppy_contracts::entities::{EngineGeneration, InboxItemId, MessageId, PartId, TurnId, WindowId};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
+
+use super::{ScriptedEngine, ambiguous, dir, key, session};
+use crate::dock::{InboxEvent, QueuedPrompt};
+use crate::prompt::PromptOrigin;
+use crate::service::{SessionService, SubmitOutcome};
+use crate::timeline::{
+    AttachmentPart, EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot,
+    LiveEvent, LiveOutcome, MessageRole, PartContent, PartPayload, ResolvedAnchor, ScrollAnchor, TextPart,
+    TimelineEvent, ViewportKey,
+};
+use crate::{AttachmentRef, Command, DomainError, ReconcileOutcome};
+
+const TEXT: &str = "请把附件里的表格整理成周报 📊";
+
+pub(crate) fn mid(value: &str) -> MessageId {
+    MessageId::new(value).unwrap()
+}
+
+pub(crate) fn pid(value: &str) -> PartId {
+    PartId::new(value).unwrap()
+}
+
+pub(crate) fn generation(value: u64) -> EngineGeneration {
+    EngineGeneration::new(value)
+}
+
+pub(crate) fn live(generation_value: u64, seq: u64, event: TimelineEvent) -> LiveEvent {
+    LiveEvent { generation: generation(generation_value), seq: EventSeq::new(seq), event }
+}
+
+fn text(id: &str, value: &str) -> HistoryPart {
+    HistoryPart { id: pid(id), payload: PartPayload::Text(TextPart { text: value.to_owned() }) }
+}
+
+fn message(id: &str, role: MessageRole, parts: Vec<HistoryPart>) -> HistoryMessage {
+    HistoryMessage { id: mid(id), role, turn_id: None, parts }
+}
+
+fn history(
+    generation_value: u64,
+    seq: u64,
+    messages: Vec<HistoryMessage>,
+    execution: HistoryExecution,
+) -> HistorySnapshot {
+    HistorySnapshot {
+        generation: generation(generation_value),
+        seq: EventSeq::new(seq),
+        messages,
+        execution,
+        inbox: Vec::new(),
+    }
+}
+
+fn csv() -> AttachmentRef {
+    AttachmentRef {
+        mime: String::from("text/csv"),
+        url: String::from("file:///Users/a/project/数据.csv"),
+        filename: Some(String::from("数据.csv")),
+    }
+}
+
+fn ids_of(sessions: &SessionService, session_id: &str) -> Vec<String> {
+    sessions.snapshot().timeline(&session(session_id)).unwrap().messages().iter().map(|m| m.id.to_string()).collect()
+}
+
+fn text_of(sessions: &SessionService, session_id: &str, message_id: &str, part_id: &str) -> String {
+    let timeline = sessions.snapshot().timeline(&session(session_id)).unwrap();
+    let message = timeline.message(&mid(message_id)).unwrap();
+    match &message.parts.iter().find(|part| part.id == pid(part_id)).unwrap().content {
+        PartContent::Text(part) => part.text.clone(),
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+/// The initial history of `ses_1`: one exchange, idle.
+fn seed(sessions: &mut SessionService) {
+    let initial = history(
+        1,
+        3,
+        vec![
+            message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")]),
+            message("msg_a0", MessageRole::Assistant, vec![text("prt_a0", "你好，有什么可以帮你？")]),
+        ],
+        HistoryExecution::Idle,
+    );
+    sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot: initial }).unwrap();
+}
+
+/// Sends a draft with an attachment whose outcome stays unknown (transport dropped).
+fn send_unconfirmed(sessions: &mut SessionService, engine: &ScriptedEngine) -> MessageId {
+    let a = key(1, Some("ses_1"));
+    sessions.apply(Command::EditDraft { key: a.clone(), text: TEXT.to_owned() }).unwrap();
+    sessions.apply(Command::AttachToDraft { key: a.clone(), attachment: csv(), content: None }).unwrap();
+    let outcome =
+        sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, engine, &SequentialIdMint::default()).unwrap();
+    let SubmitOutcome::Unconfirmed { message_id, .. } = outcome else { panic!("expected unconfirmed: {outcome:?}") };
+    message_id
+}
+
+fn engine_echo(message_id: &MessageId) -> HistoryMessage {
+    HistoryMessage {
+        id: message_id.clone(),
+        role: MessageRole::User,
+        turn_id: None,
+        parts: vec![
+            text("prt_m_text", TEXT),
+            HistoryPart {
+                id: pid("prt_m_file"),
+                payload: PartPayload::Attachment(AttachmentPart {
+                    mime: csv().mime,
+                    url: csv().url,
+                    filename: csv().filename,
+                }),
+            },
+        ],
+    }
+}
+
+#[test]
+fn ac08_reconnect_snapshot_settles_the_unconfirmed_prompt_once_and_keeps_the_offline_draft() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
+    let sent = send_unconfirmed(&mut sessions, &engine);
+    assert_eq!(engine.sent.lock().unwrap()[0].parts.len(), 1, "the attachment went with the prompt");
+
+    // The stream drops; the user keeps typing a new draft while offline.
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+    assert_eq!(timeline.status(), &ExecutionStatus::Disconnected { pending_reconcile: true });
+    let a = key(1, Some("ses_1"));
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("follow up") }).unwrap();
+
+    // Reconnect. Live events race the history read and are buffered, not applied.
+    sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
+    let echo = TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None };
+    assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 6, echo)), LiveOutcome::Buffered);
+    let answer = TimelineEvent::PartUpserted {
+        message_id: mid("msg_a1"),
+        part_id: pid("prt_a1"),
+        part: PartPayload::Text(TextPart { text: String::from("周报已整理好，共三个部分") }),
+    };
+    assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 12, answer)), LiveOutcome::Buffered);
+    assert!(sessions.snapshot().submissions.contains_key(&sent), "nothing settles before the snapshot");
+
+    // The snapshot (seq 10) holds the admitted prompt and the start of the answer.
+    let snapshot = history(
+        1,
+        10,
+        vec![
+            message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")]),
+            message("msg_a0", MessageRole::Assistant, vec![text("prt_a0", "你好，有什么可以帮你？")]),
+            engine_echo(&sent),
+            message("msg_a1", MessageRole::Assistant, vec![text("prt_a1", "周报")]),
+        ],
+        HistoryExecution::Running { turn_id: Some(TurnId::new("turn_1").unwrap()) },
+    );
+    let report = sessions.apply_history(session("ses_1"), snapshot).unwrap();
+    assert_eq!((report.applied_buffered, report.dropped_buffered), (1, 1), "seq 6 is covered, seq 12 is newer");
+    assert!(!report.needs_another_snapshot);
+
+    // The original message appears once; the buffered newer text won over the snapshot's.
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_a0", sent.as_str(), "msg_a1"]);
+    assert_eq!(text_of(&sessions, "ses_1", "msg_a1", "prt_a1"), "周报已整理好，共三个部分");
+    let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+    let echoed = timeline.message(&sent).unwrap();
+    assert!(
+        echoed.parts.iter().any(|part| matches!(&part.content, PartContent::Attachment(file) if file.url == csv().url))
+    );
+    assert_eq!(timeline.status(), &ExecutionStatus::Running { turn_id: Some(TurnId::new("turn_1").unwrap()) });
+
+    // The unconfirmed submission settled as admitted; the offline draft is kept, nothing was resent.
+    let snapshot = sessions.snapshot();
+    assert!(snapshot.submissions.is_empty());
+    assert_eq!(snapshot.admitted[&session("ses_1")], vec![sent.clone()]);
+    assert_eq!(snapshot.drafts[&a].text, "follow up");
+    assert_eq!(engine.sent_ids(), vec![sent.clone()]);
+
+    // A replay of the same user message after the snapshot still shows it once.
+    let echo = TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None };
+    assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 13, echo)), LiveOutcome::Applied);
+    assert_eq!(ids_of(&sessions, "ses_1").iter().filter(|id| id.as_str() == sent.as_str()).count(), 1);
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![sent]);
+}
+
+#[test]
+fn reconnect_snapshot_clears_an_unchanged_draft() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let sent = send_unconfirmed(&mut sessions, &engine);
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
+    let snapshot = history(1, 8, vec![engine_echo(&sent)], HistoryExecution::Idle);
+    sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot }).unwrap();
+    assert!(!sessions.snapshot().drafts.contains_key(&key(1, Some("ses_1"))));
+    assert!(sessions.snapshot().submissions.is_empty());
+}
+
+#[test]
+fn a_live_user_echo_settles_the_unconfirmed_prompt() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::ServerError)], ReconcileOutcome::StillUnknown);
+    let sent = send_unconfirmed(&mut sessions, &engine);
+    let echo = TimelineEvent::MessageStarted { message_id: sent.clone(), role: MessageRole::User, turn_id: None };
+    assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 4, echo.clone())), LiveOutcome::Applied);
+    assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 4, echo)), LiveOutcome::Applied);
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![sent.clone()]);
+    assert_eq!(ids_of(&sessions, "ses_1").iter().filter(|id| id.as_str() == sent.as_str()).count(), 1);
+    assert_eq!(engine.sent_ids().len(), 1);
+}
+
+#[test]
+fn stale_generation_and_out_of_order_events_are_dropped() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let delta = |seq, value: &str| {
+        live(
+            1,
+            seq,
+            TimelineEvent::TextDelta { message_id: mid("msg_a0"), part_id: pid("prt_a0"), delta: value.to_owned() },
+        )
+    };
+    // Covered by the snapshot (seq 3): dropped.
+    assert_eq!(sessions.apply_live_event(s(), delta(2, "旧")), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(sessions.apply_live_event(s(), delta(5, "！")), LiveOutcome::Applied);
+    // An older delta arriving after a newer one is dropped, not appended out of order.
+    assert_eq!(sessions.apply_live_event(s(), delta(4, "?")), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(text_of(&sessions, "ses_1", "msg_a0", "prt_a0"), "你好，有什么可以帮你？！");
+
+    // A newer generation without notice: the engine restarted, wait for its snapshot.
+    let started = TimelineEvent::ExecutionStarted { turn_id: None };
+    assert_eq!(sessions.apply_live_event(s(), live(2, 1, started)), LiveOutcome::Buffered);
+    assert_eq!(
+        sessions.snapshot().timeline(&s()).unwrap().status(),
+        &ExecutionStatus::Disconnected { pending_reconcile: true }
+    );
+    // Events of the old generation are stale now, and so is its snapshot.
+    assert_eq!(sessions.apply_live_event(s(), delta(9, "x")), LiveOutcome::DroppedStale);
+    let old = history(1, 20, Vec::new(), HistoryExecution::Idle);
+    assert_eq!(sessions.apply(Command::ApplyHistory { session: s(), snapshot: old }), Err(DomainError::StaleSnapshot));
+
+    // The new generation's snapshot replaces the old timeline; its buffered event applies on top.
+    let fresh =
+        history(2, 0, vec![message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")])], HistoryExecution::Idle);
+    let report = sessions.apply_history(s(), fresh).unwrap();
+    assert_eq!(report.applied_buffered, 1);
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0"]);
+    assert_eq!(timeline.status(), &ExecutionStatus::Running { turn_id: None });
+    assert_eq!(timeline.generation(), Some(generation(2)));
+}
+
+#[test]
+fn removed_messages_are_not_resurrected_by_late_parts() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let removed = TimelineEvent::MessageRemoved { message_id: mid("msg_a0") };
+    assert_eq!(sessions.apply_live_event(s(), live(1, 7, removed)), LiveOutcome::Applied);
+    let late = TimelineEvent::PartUpserted {
+        message_id: mid("msg_a0"),
+        part_id: pid("prt_a0"),
+        part: PartPayload::Text(TextPart { text: String::from("late") }),
+    };
+    assert_eq!(sessions.apply_live_event(s(), live(1, 6, late)), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0"]);
+}
+
+#[test]
+fn ac06_scroll_anchors_are_kept_per_window_and_session_across_switches() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let one = ViewportKey { window: WindowId::new(1), session: session("ses_1") };
+    let two = ViewportKey { window: WindowId::new(2), session: session("ses_1") };
+    let pinned = ScrollAnchor::PinnedMessage { message_id: mid("msg_u0"), offset_px: -24 };
+    sessions.apply(Command::SetScrollAnchor { viewport: one.clone(), anchor: pinned.clone() }).unwrap();
+    assert_eq!(sessions.snapshot().scroll_anchor(&two), ScrollAnchor::FollowTail, "other windows follow the tail");
+
+    // Switching surfaces, editing drafts and reconnecting leave the anchor where the user left it.
+    sessions.apply(Command::EditDraft { key: key(1, Some("ses_1")), text: String::from("x") }).unwrap();
+    sessions.apply(Command::DiscardDraft { key: key(1, Some("ses_1")) }).unwrap();
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
+    let again = history(
+        1,
+        9,
+        vec![
+            message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")]),
+            message("msg_a0", MessageRole::Assistant, vec![text("prt_a0", "你好")]),
+        ],
+        HistoryExecution::Idle,
+    );
+    sessions.apply(Command::ApplyHistory { session: session("ses_1"), snapshot: again }).unwrap();
+    assert_eq!(sessions.snapshot().scroll_anchor(&one), pinned);
+    let timeline = sessions.snapshot().timeline(&session("ses_1")).unwrap();
+    assert_eq!(timeline.resolve_anchor(&pinned), ResolvedAnchor::Message { index: 0, offset_px: -24 });
+
+    // A pinned message that left the timeline falls back to the tail.
+    let gone = ScrollAnchor::PinnedMessage { message_id: mid("msg_gone"), offset_px: 0 };
+    assert_eq!(timeline.resolve_anchor(&gone), ResolvedAnchor::Tail);
+}
+
+fn queued(id: &str, value: &str) -> QueuedPrompt {
+    QueuedPrompt { id: InboxItemId::new(id).unwrap(), text: value.to_owned(), delivery: PromptDelivery::Queue }
+}
+
+#[test]
+fn a_queued_input_stays_out_of_the_timeline_until_delivered_then_shows_once() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let inbox = |seq, event| live(1, seq, TimelineEvent::Inbox(event));
+    sessions.apply_live_event(s(), inbox(4, InboxEvent::Enqueued { item: queued("msg_z", "稍后") }));
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(timeline.dock().queue().len(), 1);
+    assert!(timeline.message(&mid("msg_z")).is_none());
+
+    sessions.apply_live_event(s(), inbox(5, InboxEvent::Delivered { id: InboxItemId::new("msg_z").unwrap() }));
+    let started = TimelineEvent::MessageStarted { message_id: mid("msg_z"), role: MessageRole::User, turn_id: None };
+    sessions.apply_live_event(s(), live(1, 6, started.clone()));
+    sessions.apply_live_event(s(), live(1, 7, started));
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert!(timeline.dock().queue().is_empty());
+    assert_eq!(ids_of(&sessions, "ses_1").iter().filter(|id| id.as_str() == "msg_z").count(), 1);
+
+    // A late enqueue of the delivered item is dropped; a cancel then a newer re-queue is kept.
+    assert_eq!(
+        sessions.apply_live_event(s(), inbox(3, InboxEvent::Enqueued { item: queued("msg_z", "稍后") })),
+        LiveOutcome::DroppedOutOfOrder
+    );
+    sessions.apply_live_event(s(), inbox(8, InboxEvent::Enqueued { item: queued("msg_y", "第二条") }));
+    sessions.apply_live_event(s(), inbox(9, InboxEvent::Cancelled { id: InboxItemId::new("msg_y").unwrap() }));
+    sessions.apply_live_event(s(), inbox(10, InboxEvent::Enqueued { item: queued("msg_y", "第二条，改过") }));
+    let queue = sessions.snapshot().timeline(&s()).unwrap().dock().queue().to_vec();
+    assert_eq!(queue, [queued("msg_y", "第二条，改过")]);
+}
+
+#[test]
+fn file_parts_reach_the_engine_in_draft_order() {
+    // The timeline is a projection: the composer's attachment parts are exactly what was sent.
+    let mut sessions = SessionService::new();
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
+    send_unconfirmed(&mut sessions, &engine);
+    assert_eq!(
+        engine.sent.lock().unwrap()[0].parts,
+        [PromptPartSnapshotV1::File { mime: csv().mime, url: csv().url, filename: csv().filename }]
+    );
+}

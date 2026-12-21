@@ -1,9 +1,13 @@
 //! Unit tests of the session domain on deterministic id ports and a scripted engine.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod dock;
+mod media_prefetch;
 mod prompt;
 mod recovery;
 mod service;
+mod timeline;
+mod tool_display;
 
 use std::collections::VecDeque;
 use std::sync::Mutex;

@@ -5,21 +5,37 @@
 //! pre-minted message id and is never resent automatically (S2).
 #![forbid(unsafe_code)]
 
+pub mod dock;
+pub mod media_prefetch;
 pub mod prompt;
 pub mod recovery;
 pub mod service;
+pub mod timeline;
+pub mod tool_display;
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{IdError, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
+pub use dock::{DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use media_prefetch::{
+    AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
+    TranscriptPrefetchState, classify_attachment,
+};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{SessionService, SubmitOutcome};
+pub use timeline::{
+    ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
+};
+pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet};
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.
@@ -49,7 +65,7 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The attachments as submission parts, in draft order.
+    /// The attachments as submission file parts, in draft order.
     pub fn parts(&self) -> Vec<PromptPartSnapshotV1> {
         self.attachments
             .iter()
@@ -100,6 +116,12 @@ pub struct Snapshot {
     pub latest: BTreeMap<DraftKey, MessageId>,
     /// Admitted messages per session, each recorded once, in admission order.
     pub admitted: BTreeMap<SessionId, Vec<MessageId>>,
+    /// The projected timeline of each session the engine reported.
+    pub timelines: BTreeMap<SessionId, SessionTimeline>,
+    /// Where each window scrolled in each session; absent means following the tail.
+    pub viewports: BTreeMap<ViewportKey, ScrollAnchor>,
+    /// Audio and video transcripts, by content address (#233).
+    pub media: MediaPrefetchCoordinator,
 }
 
 impl Snapshot {
@@ -114,6 +136,15 @@ impl Snapshot {
 
     pub fn is_admitted(&self, message_id: &MessageId) -> bool {
         self.admitted.values().any(|messages| messages.contains(message_id))
+    }
+
+    pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {
+        self.timelines.get(session)
+    }
+
+    /// Where `viewport` is scrolled; a window that never scrolled follows the tail.
+    pub fn scroll_anchor(&self, viewport: &ViewportKey) -> ScrollAnchor {
+        self.viewports.get(viewport).cloned().unwrap_or_default()
     }
 }
 
@@ -144,6 +175,61 @@ pub enum Command {
         message_id: MessageId,
         admission: PromptAdmission,
     },
+    /// Adds a file to a draft. An audio or video file with its content digest starts (or joins) a
+    /// transcript prefetch at once (#233).
+    AttachToDraft {
+        key: DraftKey,
+        attachment: AttachmentRef,
+        content: Option<Sha256Digest>,
+    },
+    /// Removes a file from a draft; a prefetch nothing holds any more is cancelled.
+    RemoveDraftAttachment {
+        key: DraftKey,
+        url: String,
+    },
+    TranscriptProgress {
+        prefetch: PrefetchKey,
+        state: TranscriptPrefetchState,
+    },
+    /// The bindings the host verified; only these keep a first-party tool authority (#587, #879).
+    SetTrustedToolBindings {
+        bindings: TrustedBindingSet,
+    },
+    /// The engine event stream dropped; every timeline waits for a history snapshot.
+    StreamDisconnected,
+    /// The event stream is back under `generation`.
+    StreamReconnected {
+        generation: EngineGeneration,
+    },
+    LiveEvent {
+        session: SessionId,
+        event: LiveEvent,
+    },
+    ApplyHistory {
+        session: SessionId,
+        snapshot: HistorySnapshot,
+    },
+    SetScrollAnchor {
+        viewport: ViewportKey,
+        anchor: ScrollAnchor,
+    },
+    /// Lets a queued follow-up steer the running turn.
+    RequestSteer {
+        session: SessionId,
+        item: InboxItemId,
+    },
+    /// Stops the running turn; a second request while stopping sends nothing.
+    RequestStop {
+        session: SessionId,
+    },
+}
+
+/// Work the host must do for the session domain, drained with
+/// [`SessionService::take_effects`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionEffect {
+    Prefetch(PrefetchEffect),
+    Dock(DockEffect),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -154,6 +240,12 @@ pub enum DomainError {
     UnknownSubmission,
     #[error(transparent)]
     IdMint(#[from] IdError),
+    #[error("the engine has reported nothing for this session")]
+    UnknownSession,
+    #[error("the history snapshot is older than the timeline")]
+    StaleSnapshot,
+    #[error("the request was refused: {0:?}")]
+    Dock(DockRefusal),
 }
 
 /// Result of a read-only reconciliation of an ambiguous submission.

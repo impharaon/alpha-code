@@ -11,6 +11,8 @@ publish.workspace = true
 codepuppy-contracts = { workspace = true }
 codepuppy-models = { workspace = true }
 codepuppy-storage = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

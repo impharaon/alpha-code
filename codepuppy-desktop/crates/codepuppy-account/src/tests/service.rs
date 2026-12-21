@@ -185,6 +185,59 @@ fn settling_commits_once_releases_the_slot_and_later_reports_of_the_old_token_do
 }
 
 #[test]
+fn a_401_on_a_newer_generation_never_joins_a_renewal_opened_for_an_older_one() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let g1 = h.service.snapshot().credential_generation;
+    // Two purposes start renewing generation 1; the archive purpose commits first.
+    let stale_cloud = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g1).unwrap());
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, g1).unwrap());
+    let committed = h.service.settle_renewal(archive, epoch, renewed("b")).unwrap();
+    let g2 = CredentialGeneration::new(2);
+    assert_eq!(committed, RenewalSettlement::Committed { generation: g2, persisted: Ok(()) });
+
+    // A cloud call on generation 2 now sees a 401 while the generation-1 cloud ticket is open:
+    // it must start a fresh renewal, not join one that can only end superseded.
+    let lease = h.service.credential_for(CLOUD).unwrap();
+    assert_eq!(lease.generation, g2);
+    let fresh = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g2).unwrap());
+    assert_ne!(fresh, stale_cloud);
+    assert_eq!(
+        h.service.begin_or_join_renewal(epoch, CLOUD, g2),
+        Ok(RenewalAction::JoinExisting { ticket_id: fresh }),
+        "later reports on generation 2 coalesce onto the fresh ticket"
+    );
+
+    // The displaced generation-1 ticket still settles, harmlessly, and changes nothing.
+    let stores_before = h.store.events();
+    assert_eq!(
+        h.service.settle_renewal(stale_cloud, epoch, renewed("a-late")),
+        Ok(RenewalSettlement::Superseded { generation: g2 })
+    );
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+    assert_eq!(h.store.events(), stores_before, "a superseded ticket writes nothing");
+    assert_eq!(h.service.settle_renewal(stale_cloud, epoch, renewed("a-late")), Err(DomainError::UnknownRenewalTicket));
+
+    let settled = h.service.settle_renewal(fresh, epoch, renewed("c")).unwrap();
+    assert_eq!(settled, RenewalSettlement::Committed { generation: CredentialGeneration::new(3), persisted: Ok(()) });
+    assert_eq!(token_of(&h, CLOUD), "c-cloud.dispatch");
+}
+
+#[test]
+fn a_displaced_ticket_is_dropped_with_its_epoch() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let g1 = h.service.snapshot().credential_generation;
+    let stale = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g1).unwrap());
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, g1).unwrap());
+    h.service.settle_renewal(archive, epoch, renewed("b")).unwrap();
+    let g2 = h.service.snapshot().credential_generation;
+    initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g2).unwrap());
+    let next = h.sign_in("b", None);
+    assert_eq!(h.service.settle_renewal(stale, next, renewed("a-late")), Err(DomainError::UnknownRenewalTicket));
+}
+
+#[test]
 fn a_renewal_from_before_an_account_switch_is_refused_and_never_touches_the_new_account() {
     let h = harness();
     let epoch_a = h.sign_in("a", None);

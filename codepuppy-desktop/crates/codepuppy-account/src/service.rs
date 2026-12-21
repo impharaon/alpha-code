@@ -153,9 +153,12 @@ pub enum RenewalSettlement {
     },
 }
 
+/// An open renewal of one `(epoch, purpose)`.
 struct RenewalSlot {
     ticket: RenewalTicketId,
-    generation: CredentialGeneration,
+    /// The credential generation this renewal replaces; only a failure on exactly this
+    /// generation may join it.
+    target_generation: CredentialGeneration,
 }
 
 struct State {
@@ -171,6 +174,9 @@ struct State {
     env_secrets: AllowedEnvSecrets,
     status: Option<AccountStatusV1>,
     renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
+    /// Tickets displaced from their slot by a failure on a newer generation, with their epoch.
+    /// Their adapter call is still in flight; settling one only ever reports `Superseded`.
+    retired: BTreeMap<RenewalTicketId, AccountEpoch>,
     next_ticket: u64,
 }
 
@@ -183,6 +189,7 @@ impl State {
         self.credentials = CredentialTable::default();
         self.status = None;
         self.renewals.clear();
+        self.retired.clear();
     }
 
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
@@ -246,6 +253,7 @@ impl AccountService {
                 env_secrets: AllowedEnvSecrets::default(),
                 status: None,
                 renewals: BTreeMap::new(),
+                retired: BTreeMap::new(),
                 next_ticket: 0,
             }),
         }
@@ -430,6 +438,11 @@ impl AccountService {
     }
 
     /// Reports an expiry or 401 seen on a credential of `observed` generation under `epoch`.
+    ///
+    /// Only a failure on the current generation renews, and it joins an open renewal only when
+    /// that renewal targets the same generation. A renewal still open for an older generation
+    /// (another purpose committed meanwhile) is retired: its ticket settles as `Superseded`, and
+    /// the current failure starts a fresh renewal.
     pub fn begin_or_join_renewal(
         &self,
         epoch: AccountEpoch,
@@ -444,16 +457,26 @@ impl AccountService {
             return Err(DomainError::NotSignedIn);
         }
         let refresh_token = state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?;
-        if observed < state.generation {
+        // A generation other than the current one was replaced already (or was never issued):
+        // the caller reads the current credential.
+        if observed != state.generation {
             return Ok(RenewalAction::AlreadyRenewed { generation: state.generation });
         }
-        if let Some(open) = state.renewals.get(&(epoch, purpose)) {
-            return Ok(RenewalAction::JoinExisting { ticket_id: open.ticket });
+        let current = state.generation;
+        match state.renewals.get(&(epoch, purpose)) {
+            Some(open) if open.target_generation == current => {
+                return Ok(RenewalAction::JoinExisting { ticket_id: open.ticket });
+            }
+            Some(_) => {
+                if let Some(displaced) = state.renewals.remove(&(epoch, purpose)) {
+                    state.retired.insert(displaced.ticket, epoch);
+                }
+            }
+            None => {}
         }
         state.next_ticket = state.next_ticket.saturating_add(1);
         let ticket_id = RenewalTicketId(state.next_ticket);
-        let generation = state.generation;
-        state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, generation });
+        state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, target_generation: current });
         Ok(RenewalAction::Initiate { ticket_id, refresh_token })
     }
 
@@ -469,6 +492,12 @@ impl AccountService {
         if state.epoch != expected_epoch {
             return Err(DomainError::StaleEpoch);
         }
+        if let Some(epoch) = state.retired.remove(&ticket_id) {
+            if epoch != state.epoch {
+                return Err(DomainError::StaleEpoch);
+            }
+            return Ok(RenewalSettlement::Superseded { generation: state.generation });
+        }
         let key = state
             .renewals
             .iter()
@@ -479,7 +508,7 @@ impl AccountService {
         if key.0 != state.epoch {
             return Err(DomainError::StaleEpoch);
         }
-        if slot.generation != state.generation {
+        if slot.target_generation != state.generation {
             return Ok(RenewalSettlement::Superseded { generation: state.generation });
         }
         match outcome {

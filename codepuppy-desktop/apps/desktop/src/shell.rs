@@ -395,6 +395,10 @@ impl HostCore {
                 state.section = section;
             }
         }
+        // A link to the memory section shows the memory as it is now, like a press on its tab.
+        if section == Some(SettingsSectionTab::Memory) {
+            self.observe_memory(Some(window));
+        }
         self.generation += 1;
         LinkOutcome::Delivered(window)
     }

@@ -65,5 +65,17 @@ path = "../../tests/scenarios/multi_window_settings.rs"
 name = "vertical_slice_journey"
 path = "../../tests/scenarios/vertical_slice_journey.rs"
 
+[[test]]
+name = "wave1_account_routing"
+path = "../../tests/integration/wave1_account_routing.rs"
+
+[[test]]
+name = "wave1_engine_security"
+path = "../../tests/integration/wave1_engine_security.rs"
+
+[[test]]
+name = "wave1_settings_memory_deeplink"
+path = "../../tests/scenarios/wave1_settings_memory_deeplink.rs"
+
 [lints]
 workspace = true

@@ -4,7 +4,16 @@
 //! A persistent approval is written to the policy document first; only after that commit
 //! succeeds is a single `once` reply sent to the engine, under the same request lock
 //! ([`PermissionsService`] is a single writer: every decision runs to its end before the next).
+//!
+//! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
+//! policy evaluator), [`directory_fence`] (directory-write approval) and [`egress_cua`] (egress
+//! passes and computer-use grants).
 #![forbid(unsafe_code)]
+
+pub mod directory_fence;
+pub mod egress_cua;
+pub mod fingerprint;
+pub mod rules;
 
 use std::collections::BTreeMap;
 
@@ -87,6 +96,18 @@ pub enum DomainError {
     ReplyUnconfirmed,
     #[error("an earlier decision on this request awaits reconciliation")]
     DecisionPendingReconciliation,
+    #[error("this decision was already used for another request")]
+    DecisionReused,
+    #[error("the request does not target a directory")]
+    NotADirectoryTarget,
+    #[error("the target is a protected location")]
+    ProtectedTarget,
+    #[error("the target directory can no longer be identified")]
+    TargetUnavailable,
+    #[error("the fence refused the directory")]
+    FenceGrantFailed,
+    #[error("the fence grant was sent but its effect is not confirmed")]
+    FenceGrantUnconfirmed,
 }
 
 /// Policy persistence and the engine replies.
@@ -119,6 +140,16 @@ fn reply_error(failure: MutationFailure<DomainError>) -> DomainError {
         MutationFailure::Definite { .. } => DomainError::ReplyRefused,
         MutationFailure::Ambiguous { .. } => DomainError::ReplyUnconfirmed,
     }
+}
+
+/// How a decision enters the write path after the side-effect-free checks.
+pub(crate) enum Admission {
+    /// The same decision already settled: its receipt, no port call.
+    Settled(ApprovalReceipt),
+    /// A new decision on a pending request.
+    Fresh(AwaitingReconciliation),
+    /// The same decision again after an unconfirmed reply: reply again, persist nothing.
+    Reconciling(AwaitingReconciliation),
 }
 
 /// The single writer of approval decisions for one application instance.
@@ -184,22 +215,33 @@ impl PermissionsService {
         }
     }
 
-    /// Decides one request: idempotent replay first; a request awaiting reconciliation accepts
-    /// only the same decision again; then fence and fingerprint checks; then "persist policy,
-    /// record the decision, then exactly one `once` reply".
-    #[allow(clippy::too_many_arguments, reason = "one decision is these facts together")]
-    pub fn decide(
-        &mut self,
+    /// True when `decision` already belongs to a different request: a decision id is minted for
+    /// one request and cannot approve another.
+    fn decision_used_elsewhere(&self, request: &ApprovalRequestId, decision: &DecisionId) -> bool {
+        self.snapshot.receipts.iter().any(|receipt| &receipt.decision_id == decision && &receipt.request_id != request)
+            || self
+                .snapshot
+                .awaiting
+                .iter()
+                .any(|(other, awaiting)| &awaiting.decision_id == decision && other != request)
+    }
+
+    /// The side-effect-free part of every decision: idempotent replay first; a decision id used
+    /// for another request is refused; a request awaiting reconciliation accepts only the same
+    /// decision again; then fence and fingerprint checks.
+    pub(crate) fn admit(
+        &self,
         request: &ApprovalRequestId,
         decision: &DecisionId,
         fingerprint: &PermissionFingerprint,
         scope: &ApprovalScope,
         fence: &EpochFence,
-        ports: &dyn Ports,
-        clock: &dyn ClockPort,
-    ) -> Result<ApprovalReceipt, DomainError> {
+    ) -> Result<Admission, DomainError> {
         if let Some(receipt) = self.receipt_of(request, decision) {
-            return Ok(receipt.clone());
+            return Ok(Admission::Settled(receipt.clone()));
+        }
+        if self.decision_used_elsewhere(request, decision) {
+            return Err(DomainError::DecisionReused);
         }
         let candidate = AwaitingReconciliation {
             decision_id: decision.clone(),
@@ -220,19 +262,25 @@ impl PermissionsService {
             Some(shown) if shown != fingerprint => return Err(DomainError::FingerprintMismatch),
             Some(_) => {}
         }
-        if !replaying {
-            if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {
-                // Whether the failure is definite or ambiguous, the engine is not released: a
-                // retry re-persists the same policy before the single reply.
-                return Err(DomainError::SaveFailed);
-            }
-            // Write-ahead: the decision is durable before the reply can reach the engine.
-            if ports.record_decision_state(request, &DecisionState::AwaitingReconciliation(candidate.clone())).is_err()
-            {
-                return Err(DomainError::SaveFailed);
-            }
+        Ok(if replaying { Admission::Reconciling(candidate) } else { Admission::Fresh(candidate) })
+    }
+
+    /// Records the decision (unless replaying), sends exactly one `once` reply and settles.
+    pub(crate) fn reply_and_settle(
+        &mut self,
+        request: &ApprovalRequestId,
+        candidate: AwaitingReconciliation,
+        replaying: bool,
+        ports: &dyn Ports,
+        clock: &dyn ClockPort,
+    ) -> Result<ApprovalReceipt, DomainError> {
+        // Write-ahead: the decision is durable before the reply can reach the engine.
+        if !replaying
+            && ports.record_decision_state(request, &DecisionState::AwaitingReconciliation(candidate.clone())).is_err()
+        {
+            return Err(DomainError::SaveFailed);
         }
-        match ports.reply_once(request, fence) {
+        match ports.reply_once(request, &candidate.fence) {
             Ok(()) => {}
             Err(MutationFailure::Ambiguous { .. }) => {
                 self.snapshot.awaiting.insert(request.clone(), candidate);
@@ -246,12 +294,12 @@ impl PermissionsService {
             }
         }
         let receipt = ApprovalReceipt {
-            decision_id: decision.clone(),
+            decision_id: candidate.decision_id,
             request_id: request.clone(),
-            fingerprint: *fingerprint,
-            scope: scope.clone(),
+            fingerprint: candidate.fingerprint,
+            scope: candidate.scope,
             decided_at: clock.now_utc(),
-            fence: fence.clone(),
+            fence: candidate.fence,
         };
         self.snapshot.awaiting.remove(request);
         self.snapshot.pending.remove(request);
@@ -260,6 +308,34 @@ impl PermissionsService {
         // a restart settles it by replaying this same decision.
         ports.record_decision_state(request, &DecisionState::Settled(receipt.clone())).ok();
         Ok(receipt)
+    }
+
+    /// Decides one request: idempotent replay first; a request awaiting reconciliation accepts
+    /// only the same decision again; then fence and fingerprint checks; then "persist policy,
+    /// record the decision, then exactly one `once` reply".
+    #[allow(clippy::too_many_arguments, reason = "one decision is these facts together")]
+    pub fn decide(
+        &mut self,
+        request: &ApprovalRequestId,
+        decision: &DecisionId,
+        fingerprint: &PermissionFingerprint,
+        scope: &ApprovalScope,
+        fence: &EpochFence,
+        ports: &dyn Ports,
+        clock: &dyn ClockPort,
+    ) -> Result<ApprovalReceipt, DomainError> {
+        match self.admit(request, decision, fingerprint, scope, fence)? {
+            Admission::Settled(receipt) => Ok(receipt),
+            Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
+            Admission::Fresh(candidate) => {
+                if is_persistent(scope) && ports.persist_policy(scope, fingerprint).is_err() {
+                    // Whether the failure is definite or ambiguous, the engine is not released: a
+                    // retry re-persists the same policy before the single reply.
+                    return Err(DomainError::SaveFailed);
+                }
+                self.reply_and_settle(request, candidate, false, ports, clock)
+            }
+        }
     }
 
     fn reject(

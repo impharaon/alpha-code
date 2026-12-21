@@ -10,8 +10,10 @@ use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest, UtcTimestamp
 
 use super::*;
 
+pub(crate) mod support;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     #[default]
     None,
     PersistDefinite,
@@ -21,21 +23,21 @@ enum Fault {
 
 /// Records every port call in order.
 #[derive(Default)]
-struct Recorder {
-    calls: Mutex<Vec<String>>,
-    fault: Mutex<Fault>,
+pub(crate) struct Recorder {
+    pub(crate) calls: Mutex<Vec<String>>,
+    pub(crate) fault: Mutex<Fault>,
 }
 
 impl Recorder {
-    fn with(fault: Fault) -> Self {
+    pub(crate) fn with(fault: Fault) -> Self {
         Self { fault: Mutex::new(fault), ..Self::default() }
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(crate) fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
-    fn heal(&self) {
+    pub(crate) fn heal(&self) {
         *self.fault.lock().unwrap() = Fault::None;
     }
 }
@@ -93,7 +95,7 @@ impl Ports for Recorder {
 }
 
 /// Port calls without the durable decision-state records.
-fn engine_calls(ports: &Recorder) -> Vec<String> {
+pub(crate) fn engine_calls(ports: &Recorder) -> Vec<String> {
     ports
         .calls()
         .into_iter()
@@ -101,7 +103,7 @@ fn engine_calls(ports: &Recorder) -> Vec<String> {
         .collect()
 }
 
-fn fence(epoch: u64) -> EpochFence {
+pub(crate) fn fence(epoch: u64) -> EpochFence {
     EpochFence {
         account_epoch: AccountEpoch::new(epoch),
         engine_generation: EngineGeneration::new(2),
@@ -109,11 +111,11 @@ fn fence(epoch: u64) -> EpochFence {
     }
 }
 
-fn request(id: &str) -> ApprovalRequestId {
+pub(crate) fn request(id: &str) -> ApprovalRequestId {
     ApprovalRequestId::new(id).unwrap()
 }
 
-fn decision(id: &str) -> DecisionId {
+pub(crate) fn decision(id: &str) -> DecisionId {
     DecisionId::new(id).unwrap()
 }
 
@@ -121,11 +123,11 @@ fn fingerprint(byte: u8) -> PermissionFingerprint {
     PermissionFingerprint::new(Sha256Digest::from_bytes([byte; 32]))
 }
 
-fn project() -> ApprovalScope {
+pub(crate) fn project() -> ApprovalScope {
     ApprovalScope::Project { project_id: ProjectId::new("prj_1").unwrap(), workspace_key: String::from("ws") }
 }
 
-fn clock() -> ManualClock {
+pub(crate) fn clock() -> ManualClock {
     ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_700_000_000_000))
 }
 
@@ -318,4 +320,66 @@ fn a_new_identity_clears_awaiting_decisions() {
     service.handle(Command::FenceAdvanced(fence(2)), &ports, &clock).unwrap();
     assert!(service.snapshot().awaiting.is_empty());
     assert_eq!(ports.calls().last().map(String::as_str), Some("cleared:per_1"));
+}
+
+#[test]
+fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses_requests() {
+    // Window 1 approves, window 2 rejects: only the first takes effect.
+    let (ports, clock) = (Recorder::default(), clock());
+    let mut service = shown(&ports, &clock);
+    let receipt = decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w1").unwrap().unwrap();
+    let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
+    assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));
+    assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w2"), Err(DomainError::UnknownRequest));
+    assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_w1"), Ok(Some(receipt.clone())));
+    assert_eq!(engine_calls(&ports), ["once:per_1"], "one reply for the request");
+
+    // The reverse order: the rejection wins and the late approval is refused.
+    let (ports_b, clock_b) = (Recorder::default(), self::clock());
+    let mut other = shown(&ports_b, &clock_b);
+    other.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &ports_b, &clock_b).unwrap();
+    assert_eq!(decide(&mut other, &ports_b, &clock_b, ApprovalScope::Once, "dec_w1"), Err(DomainError::UnknownRequest));
+    assert_eq!(engine_calls(&ports_b), ["reject:per_1"]);
+
+    // An older decision id replayed on a new request approves nothing.
+    let asked = Command::Asked { request: request("per_2"), fingerprint: fingerprint(1), fence: fence(1) };
+    service.handle(asked, &ports, &clock).unwrap();
+    let replayed = Command::Decide {
+        request: request("per_2"),
+        decision: decision("dec_w1"),
+        fingerprint: fingerprint(1),
+        scope: ApprovalScope::Once,
+        fence: fence(1),
+    };
+    assert_eq!(service.handle(replayed, &ports, &clock), Err(DomainError::DecisionReused));
+    assert_eq!(engine_calls(&ports), ["once:per_1"], "no reply for the new request");
+    assert!(service.snapshot().pending.contains_key(&request("per_2")));
+    assert_eq!(service.snapshot().receipts, [receipt]);
+    // A fresh decision for the new request still works.
+    let fresh = Command::Decide {
+        request: request("per_2"),
+        decision: decision("dec_w3"),
+        fingerprint: fingerprint(1),
+        scope: ApprovalScope::Once,
+        fence: fence(1),
+    };
+    assert_eq!(service.handle(fresh, &ports, &clock).unwrap().unwrap().request_id, request("per_2"));
+
+    // A decision awaiting reconciliation cannot be reused for another request either.
+    let (ports_c, clock_c) = (Recorder::with(Fault::ReplyAmbiguous), self::clock());
+    let mut pending = shown(&ports_c, &clock_c);
+    assert_eq!(
+        decide(&mut pending, &ports_c, &clock_c, ApprovalScope::Once, "dec_a"),
+        Err(DomainError::ReplyUnconfirmed)
+    );
+    let asked = Command::Asked { request: request("per_2"), fingerprint: fingerprint(1), fence: fence(1) };
+    pending.handle(asked, &ports_c, &clock_c).unwrap();
+    let crossing = Command::Decide {
+        request: request("per_2"),
+        decision: decision("dec_a"),
+        fingerprint: fingerprint(1),
+        scope: ApprovalScope::Once,
+        fence: fence(1),
+    };
+    assert_eq!(pending.handle(crossing, &ports_c, &clock_c), Err(DomainError::DecisionReused));
 }

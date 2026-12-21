@@ -1,7 +1,21 @@
 //! The single isolated web surface carrier port (E1). Business and page code never use a
 //! web view library directly; they open one of four closed profiles here.
+//!
+//! [`ManagedWebSurfaceCarrier`] turns each profile into a fixed [`SurfacePolicy`] (partition,
+//! network reach, CSP, navigation scope), enforces it on every open and navigation, wipes
+//! wallet partitions when the account epoch changes, and is the single coordinator of native
+//! placement: occluded surfaces are detached at once and restored with their focus when the
+//! region is visible again. The operating system web view sits behind
+//! [`NativeWebViewBackend`], which performs mechanics and decides nothing.
 
-use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId, WebSurfaceProfile};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId, OcclusionState, WebSurfaceProfile};
+use codepuppy_contracts::primitives::Redacted;
+
+use crate::crypto::constant_time_eq;
+use crate::proxy::{EgressHost, parse_authority, parse_host};
 
 /// Request to open an isolated web surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,8 +26,18 @@ pub struct WebSurfaceRequest {
 }
 
 /// Handle of an open surface; closing releases it exactly once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WebSurfaceHandle(pub u64);
+
+/// A native web view operation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendOperation {
+    Create,
+    Load,
+    Place,
+    Destroy,
+    WipePartition,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WebSurfaceError {
@@ -21,6 +45,28 @@ pub enum WebSurfaceError {
     Unavailable(WebSurfaceProfile),
     #[error("the surface was already closed")]
     AlreadyClosed,
+    #[error("web surface profile {0:?} needs an explicit surface specification")]
+    SpecRequired(WebSurfaceProfile),
+    #[error("the request belongs to an earlier account epoch")]
+    StaleAccountEpoch,
+    #[error("no wallet origin is configured")]
+    NoWalletOrigin,
+    #[error("the origin is not https, or http on an explicit loopback development host")]
+    InvalidOrigin,
+    #[error("the MCP App binding is invalid")]
+    InvalidMcpBinding,
+    #[error("an MCP App view, origin or proxy token is already bound to an open surface")]
+    McpBindingInUse,
+    #[error("the offscreen capture dimensions, scale or timeout are out of bounds")]
+    CaptureOutOfBounds,
+    #[error("navigation outside the {0:?} profile's scope was refused")]
+    NavigationRefused(WebSurfaceProfile),
+    #[error("the operation does not apply to a {0:?} surface")]
+    WrongProfile(WebSurfaceProfile),
+    #[error("the MCP App sent a message without a credit")]
+    CreditExhausted,
+    #[error("the native web view failed to {0:?}")]
+    Backend(BackendOperation),
 }
 
 /// Opens and closes isolated web surfaces.
@@ -43,10 +89,763 @@ impl WebSurfaceCarrier for UnavailableWebSurfaces {
     }
 }
 
+/// Registered scheme of MCP App shells and app documents.
+pub const MCP_APP_SCHEME: &str = "codepuppy-mcp-app";
+/// Registered scheme of isolated HTML previews and offscreen captures.
+pub const HTML_PREVIEW_SCHEME: &str = "codepuppy-artifact-preview";
+/// Zero-network, zero-script CSP of HTML previews and offscreen captures (REQ-096).
+pub const HTML_PREVIEW_CSP: &str = "default-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; \
+     object-src 'none'; form-action 'none'; base-uri 'none'; style-src 'unsafe-inline'; \
+     img-src data: codepuppy-artifact-preview:; font-src data: codepuppy-artifact-preview:; media-src 'none'; \
+     frame-ancestors 'none'; sandbox";
+/// MCP App messages the shell may forward before the host returns a credit.
+pub const MCP_APP_CREDIT_WINDOW: u16 = 1;
+/// Largest offscreen capture edge in CSS pixels.
+pub const MAX_CAPTURE_EDGE: u32 = 4096;
+/// Device scale factors an offscreen capture accepts, in percent.
+pub const CAPTURE_SCALE_PERCENT: std::ops::RangeInclusive<u16> = 50..=400;
+/// Longest offscreen capture timeout.
+pub const MAX_CAPTURE_TIMEOUT_MS: u32 = 60_000;
+
+/// Scheme, host and port of a URL, when it has an authority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UrlParts {
+    scheme: String,
+    authority: String,
+}
+
+fn url_parts(url: &str) -> Option<UrlParts> {
+    if url.chars().any(|character| character.is_control() || character.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let mut characters = scheme.chars();
+    let valid = characters.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| character.is_ascii_alphanumeric() || "+-.".contains(character));
+    if !valid {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(UrlParts { scheme: scheme.to_ascii_lowercase(), authority: authority.to_ascii_lowercase() })
+}
+
+/// The pinned origin of a wallet session: https, or http on an explicit loopback dev host.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WebOrigin {
+    secure: bool,
+    host: EgressHost,
+    port: u16,
+}
+
+impl WebOrigin {
+    /// Parses a configured origin; a trailing `/` is allowed, any other path is not.
+    pub fn parse(text: &str) -> Result<Self, WebSurfaceError> {
+        let origin = Self::of_url(text).ok_or(WebSurfaceError::InvalidOrigin)?;
+        let authority_end = text.find("://").map_or(0, |at| at + 3);
+        let rest = text.get(authority_end..).unwrap_or_default();
+        let after = rest.find('/').map_or("", |at| rest.get(at..).unwrap_or_default());
+        if after.is_empty() || after == "/" { Ok(origin) } else { Err(WebSurfaceError::InvalidOrigin) }
+    }
+
+    /// The origin of an http(s) URL, if it is a permissible wallet origin.
+    fn of_url(url: &str) -> Option<Self> {
+        let parts = url_parts(url)?;
+        let secure = match parts.scheme.as_str() {
+            "https" => true,
+            "http" => false,
+            _ => return None,
+        };
+        let default_port = if secure { 443 } else { 80 };
+        let explicit_port = !parts.authority.ends_with(']') && parts.authority.contains(':');
+        let target = if explicit_port {
+            parse_authority(&parts.authority).ok()?
+        } else {
+            crate::proxy::EgressTarget { host: parse_host(&parts.authority).ok()?, port: default_port }
+        };
+        let loopback = match &target.host {
+            EgressHost::Name(name) => name == "localhost",
+            EgressHost::Ipv4(address) => address.is_loopback(),
+            EgressHost::Ipv6(address) => address.is_loopback(),
+        };
+        if !secure && !loopback {
+            return None;
+        }
+        Some(Self { secure, host: target.host, port: target.port })
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
+    /// The serialised origin (`https://host[:port]`).
+    pub fn serialize(&self) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        let default_port = if self.secure { 443 } else { 80 };
+        let host = match &self.host {
+            EgressHost::Name(name) => name.clone(),
+            EgressHost::Ipv4(address) => address.to_string(),
+            EgressHost::Ipv6(address) => format!("[{address}]"),
+        };
+        if self.port == default_port {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{}", self.port)
+        }
+    }
+}
+
+/// How long a surface's storage lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PartitionKind {
+    /// Kept on disk until wiped (wallet sessions of one account epoch).
+    Persistent,
+    /// In memory only; gone when the surface is destroyed.
+    Ephemeral,
+}
+
+/// The storage partition (cookies, cache, local storage) a surface uses.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PartitionSpec {
+    pub name: String,
+    pub persistent: bool,
+}
+
+/// Where a surface's network traffic may go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkAccess {
+    /// Direct traffic, with top-level navigation locked to the pinned origin.
+    PinnedOrigin(WebOrigin),
+    /// Every request through this view's own authenticated loopback proxy.
+    LoopbackProxy { port: u16, token: Redacted<String> },
+    /// No network at all.
+    None,
+}
+
+/// What a surface's top-level document may navigate to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationScope {
+    Origin(WebOrigin),
+    /// A registered scheme, optionally restricted to one host.
+    Scheme {
+        scheme: &'static str,
+        host: Option<String>,
+    },
+}
+
+/// The fixed security policy of one open surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfacePolicy {
+    pub profile: WebSurfaceProfile,
+    pub partition: PartitionSpec,
+    pub network: NetworkAccess,
+    /// CSP of the top-level document; `None` leaves the pinned site's own CSP.
+    pub document_csp: Option<String>,
+    /// CSP of the framed app document (MCP Apps only).
+    pub frame_csp: Option<String>,
+    pub navigation: NavigationScope,
+    /// Whether cookies and credentials are kept and sent.
+    pub credentials: bool,
+    /// `file://` access is never granted; kept explicit for the backend.
+    pub file_urls: bool,
+    /// Declared MCP App origins dropped because they are not exact public https origins.
+    pub rejected_origins: usize,
+    /// Whether the surface ever appears on screen.
+    pub on_screen: bool,
+}
+
+impl SurfacePolicy {
+    /// Whether a top-level navigation to `url` stays inside this surface's scope.
+    pub fn admits_navigation(&self, url: &str) -> bool {
+        match &self.navigation {
+            NavigationScope::Origin(origin) => WebOrigin::of_url(url).is_some_and(|target| target == *origin),
+            NavigationScope::Scheme { scheme, host } => url_parts(url).is_some_and(|parts| {
+                parts.scheme == *scheme && host.as_ref().is_none_or(|host| parts.authority == *host)
+            }),
+        }
+    }
+}
+
+/// The binding of one MCP App view to its private proxy and declared origins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpAppBinding {
+    pub view: McpAppViewId,
+    /// `[a-z0-9-]{1,64}`; the shell and app origins are minted from it.
+    pub origin_id: String,
+    pub proxy_port: u16,
+    /// 64 lowercase hex characters minted by the egress proxy host for this view only.
+    pub proxy_token: Redacted<String>,
+    pub connect_origins: Vec<String>,
+    pub resource_origins: Vec<String>,
+}
+
+/// Bounds of a deterministic offscreen capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffscreenCaptureSpec {
+    pub css_width: u32,
+    pub css_height: u32,
+    pub device_scale_factor_percent: u16,
+    pub timeout_ms: u32,
+}
+
+impl OffscreenCaptureSpec {
+    pub fn validate(&self) -> Result<(), WebSurfaceError> {
+        let edges =
+            (1..=MAX_CAPTURE_EDGE).contains(&self.css_width) && (1..=MAX_CAPTURE_EDGE).contains(&self.css_height);
+        let scale = CAPTURE_SCALE_PERCENT.contains(&self.device_scale_factor_percent);
+        let timeout = (1..=MAX_CAPTURE_TIMEOUT_MS).contains(&self.timeout_ms);
+        if edges && scale && timeout { Ok(()) } else { Err(WebSurfaceError::CaptureOutOfBounds) }
+    }
+}
+
+/// What to open: one of the four closed profiles with its profile-specific inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceSpec {
+    WalletSession,
+    McpAppSandbox(McpAppBinding),
+    HtmlPreviewSandbox,
+    OffscreenHtmlCapture(OffscreenCaptureSpec),
+}
+
+impl SurfaceSpec {
+    pub fn profile(&self) -> WebSurfaceProfile {
+        match self {
+            Self::WalletSession => WebSurfaceProfile::WalletSession,
+            Self::McpAppSandbox(_) => WebSurfaceProfile::McpAppSandbox,
+            Self::HtmlPreviewSandbox => WebSurfaceProfile::HtmlPreviewSandbox,
+            Self::OffscreenHtmlCapture(_) => WebSurfaceProfile::OffscreenHtmlCapture,
+        }
+    }
+}
+
+/// Keeps only exact public `https://` origins (optionally with one trailing slash); everything
+/// else is dropped and counted, never widened.
+pub fn validate_mcp_app_origins(declared: &[String]) -> (Vec<String>, usize) {
+    let mut origins = BTreeSet::new();
+    let mut rejected = 0;
+    for value in declared {
+        match public_https_origin(value) {
+            Some(origin) => {
+                origins.insert(origin);
+            }
+            None => rejected += 1,
+        }
+    }
+    (origins.into_iter().collect(), rejected)
+}
+
+fn public_https_origin(value: &str) -> Option<String> {
+    let bare = value.strip_suffix('/').unwrap_or(value);
+    let authority = bare.strip_prefix("https://")?;
+    if authority.is_empty() || authority.contains(['*', '/', '?', '#', '@']) {
+        return None;
+    }
+    let origin = WebOrigin::of_url(bare)?;
+    let public = match &origin.host {
+        EgressHost::Name(name) => {
+            name.contains('.')
+                && name != "localhost"
+                && ![".localhost", ".local", ".internal"].iter().any(|suffix| name.ends_with(suffix))
+        }
+        host => !host.is_non_public(),
+    };
+    public.then(|| origin.serialize())
+}
+
+/// CSP of the trusted MCP App shell: it may only frame this view's exact app origin.
+pub fn mcp_app_shell_csp(app_origin: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src {app_origin}; \
+         connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    )
+}
+
+/// CSP of the framed MCP App document. Only validated origins are interpolated.
+pub fn mcp_app_document_csp(connect_origins: &[String], resource_origins: &[String]) -> String {
+    let resources =
+        if resource_origins.is_empty() { String::new() } else { format!(" {}", resource_origins.join(" ")) };
+    let connect = if connect_origins.is_empty() { String::from("'none'") } else { connect_origins.join(" ") };
+    format!(
+        "default-src 'none'; script-src 'self' 'unsafe-inline'{resources}; style-src 'self' 'unsafe-inline'{resources}; \
+         img-src 'self' data: blob:{resources}; font-src 'self' data:{resources}; media-src 'self' data: blob:{resources}; \
+         connect-src {connect}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    )
+}
+
+fn valid_origin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn valid_proxy_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Builds the fixed policy of `spec`. Pure: the same inputs always give the same policy.
+pub fn policy_for(
+    spec: &SurfaceSpec,
+    epoch: AccountEpoch,
+    handle: WebSurfaceHandle,
+    wallet_origin: Option<&WebOrigin>,
+) -> Result<SurfacePolicy, WebSurfaceError> {
+    let profile = spec.profile();
+    let isolated = |prefix: &str| PartitionSpec { name: format!("{prefix}-{}", handle.0), persistent: false };
+    let preview_scope = NavigationScope::Scheme { scheme: HTML_PREVIEW_SCHEME, host: None };
+    match spec {
+        SurfaceSpec::WalletSession => {
+            let origin = wallet_origin.ok_or(WebSurfaceError::NoWalletOrigin)?.clone();
+            Ok(SurfacePolicy {
+                profile,
+                partition: wallet_partition(epoch),
+                network: NetworkAccess::PinnedOrigin(origin.clone()),
+                document_csp: None,
+                frame_csp: None,
+                navigation: NavigationScope::Origin(origin),
+                credentials: true,
+                file_urls: false,
+                rejected_origins: 0,
+                on_screen: true,
+            })
+        }
+        SurfaceSpec::McpAppSandbox(binding) => {
+            let valid = valid_origin_id(&binding.origin_id)
+                && binding.proxy_port != 0
+                && valid_proxy_token(binding.proxy_token.expose_secret());
+            if !valid {
+                return Err(WebSurfaceError::InvalidMcpBinding);
+            }
+            let (connect, connect_rejected) = validate_mcp_app_origins(&binding.connect_origins);
+            let (resource, resource_rejected) = validate_mcp_app_origins(&binding.resource_origins);
+            let app_origin = format!("{MCP_APP_SCHEME}://app-{}", binding.origin_id);
+            Ok(SurfacePolicy {
+                profile,
+                partition: PartitionSpec { name: format!("mcp-app-{}", binding.origin_id), persistent: false },
+                network: NetworkAccess::LoopbackProxy { port: binding.proxy_port, token: binding.proxy_token.clone() },
+                document_csp: Some(mcp_app_shell_csp(&app_origin)),
+                frame_csp: Some(mcp_app_document_csp(&connect, &resource)),
+                navigation: NavigationScope::Scheme {
+                    scheme: MCP_APP_SCHEME,
+                    host: Some(format!("shell-{}", binding.origin_id)),
+                },
+                credentials: false,
+                file_urls: false,
+                rejected_origins: connect_rejected + resource_rejected,
+                on_screen: true,
+            })
+        }
+        SurfaceSpec::HtmlPreviewSandbox => Ok(SurfacePolicy {
+            profile,
+            partition: isolated("html-preview"),
+            network: NetworkAccess::None,
+            document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+            frame_csp: None,
+            navigation: preview_scope,
+            credentials: false,
+            file_urls: false,
+            rejected_origins: 0,
+            on_screen: true,
+        }),
+        SurfaceSpec::OffscreenHtmlCapture(capture) => {
+            capture.validate()?;
+            Ok(SurfacePolicy {
+                profile,
+                partition: isolated("offscreen-capture"),
+                network: NetworkAccess::None,
+                document_csp: Some(String::from(HTML_PREVIEW_CSP)),
+                frame_csp: None,
+                navigation: preview_scope,
+                credentials: false,
+                file_urls: false,
+                rejected_origins: 0,
+                on_screen: false,
+            })
+        }
+    }
+}
+
+fn wallet_partition(epoch: AccountEpoch) -> PartitionSpec {
+    PartitionSpec { name: format!("wallet-epoch-{}", epoch.get()), persistent: true }
+}
+
+/// A rectangle in device-independent window coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SurfaceBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Where the native view currently is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfacePlacement {
+    Detached,
+    Attached { bounds: SurfaceBounds, focused: bool },
+}
+
+/// A native web view operation failed; the carrier reports which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BackendFailure;
+
+/// Operating system web view mechanics. Implementations apply the policy they are handed and
+/// must not call back into the carrier.
+pub trait NativeWebViewBackend: Send + Sync {
+    fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure>;
+    fn load(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), BackendFailure>;
+    fn place(&self, handle: WebSurfaceHandle, placement: SurfacePlacement) -> Result<(), BackendFailure>;
+    fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure>;
+    fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure>;
+}
+
+/// Outcome of an account epoch change: every wallet surface of an earlier epoch is closed and
+/// its partition wiped. Failed wipes stay pending and are retried on the next change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EpochWipeReport {
+    pub closed: Vec<WebSurfaceHandle>,
+    pub wiped: Vec<PartitionSpec>,
+    pub failures: Vec<BackendOperation>,
+}
+
+#[derive(Clone, Debug)]
+struct SurfaceEntry {
+    policy: SurfacePolicy,
+    epoch: AccountEpoch,
+    view: Option<McpAppViewId>,
+    bounds: Option<SurfaceBounds>,
+    placement: SurfacePlacement,
+    credits: u16,
+}
+
+#[derive(Debug)]
+struct CarrierState {
+    epoch: AccountEpoch,
+    next_handle: u64,
+    occlusion: OcclusionState,
+    focused: Option<WebSurfaceHandle>,
+    surfaces: BTreeMap<WebSurfaceHandle, SurfaceEntry>,
+    wallet_partitions: BTreeMap<AccountEpoch, PartitionSpec>,
+}
+
+/// Policy-enforcing carrier over a native web view backend.
+pub struct ManagedWebSurfaceCarrier<B> {
+    backend: B,
+    wallet_origin: Option<WebOrigin>,
+    state: Mutex<CarrierState>,
+}
+
+impl<B> std::fmt::Debug for ManagedWebSurfaceCarrier<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.lock();
+        f.debug_struct("ManagedWebSurfaceCarrier")
+            .field("wallet_origin", &self.wallet_origin)
+            .field("epoch", &state.epoch)
+            .field("surfaces", &state.surfaces.len())
+            .finish()
+    }
+}
+
+impl<B> ManagedWebSurfaceCarrier<B> {
+    fn lock(&self) -> MutexGuard<'_, CarrierState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<B: NativeWebViewBackend> ManagedWebSurfaceCarrier<B> {
+    pub fn new(backend: B, wallet_origin: Option<WebOrigin>, epoch: AccountEpoch) -> Self {
+        Self {
+            backend,
+            wallet_origin,
+            state: Mutex::new(CarrierState {
+                epoch,
+                next_handle: 0,
+                occlusion: OcclusionState::Visible,
+                focused: None,
+                surfaces: BTreeMap::new(),
+                wallet_partitions: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// The policy of an open surface.
+    pub fn policy(&self, handle: WebSurfaceHandle) -> Option<SurfacePolicy> {
+        self.lock().surfaces.get(&handle).map(|entry| entry.policy.clone())
+    }
+
+    /// Opens a surface of `spec` for a request issued under `epoch`.
+    pub fn open_surface(&self, spec: &SurfaceSpec, epoch: AccountEpoch) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        let mut state = self.lock();
+        if epoch != state.epoch {
+            return Err(WebSurfaceError::StaleAccountEpoch);
+        }
+        if let SurfaceSpec::McpAppSandbox(binding) = spec {
+            let in_use = state.surfaces.values().any(|entry| {
+                entry.view.as_ref() == Some(&binding.view)
+                    || entry.policy.partition.name == format!("mcp-app-{}", binding.origin_id)
+                    || matches!(&entry.policy.network, NetworkAccess::LoopbackProxy { token, .. }
+                        if constant_time_eq(token.expose_secret().as_bytes(), binding.proxy_token.expose_secret().as_bytes()))
+            });
+            if in_use {
+                return Err(WebSurfaceError::McpBindingInUse);
+            }
+        }
+        let handle = WebSurfaceHandle(state.next_handle.saturating_add(1));
+        let policy = policy_for(spec, epoch, handle, self.wallet_origin.as_ref())?;
+        self.backend.create(handle, &policy).map_err(|_| WebSurfaceError::Backend(BackendOperation::Create))?;
+        state.next_handle = handle.0;
+        if policy.partition.persistent {
+            state.wallet_partitions.insert(epoch, policy.partition.clone());
+        }
+        let view = match spec {
+            SurfaceSpec::McpAppSandbox(binding) => Some(binding.view.clone()),
+            _ => None,
+        };
+        state.surfaces.insert(
+            handle,
+            SurfaceEntry {
+                policy,
+                epoch,
+                view,
+                bounds: None,
+                placement: SurfacePlacement::Detached,
+                credits: MCP_APP_CREDIT_WINDOW,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// Loads `url` as the top-level document, refusing anything outside the profile's scope.
+    pub fn navigate(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), WebSurfaceError> {
+        let state = self.lock();
+        let entry = state.surfaces.get(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if !entry.policy.admits_navigation(url) {
+            return Err(WebSurfaceError::NavigationRefused(entry.policy.profile));
+        }
+        self.backend.load(handle, url).map_err(|_| WebSurfaceError::Backend(BackendOperation::Load))
+    }
+
+    /// Closes the wallet surfaces of every earlier epoch and wipes their partitions now.
+    pub fn on_account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
+        let mut state = self.lock();
+        state.epoch = epoch;
+        let mut report = EpochWipeReport::default();
+        let stale: Vec<WebSurfaceHandle> = state
+            .surfaces
+            .iter()
+            .filter(|(_, entry)| entry.policy.profile == WebSurfaceProfile::WalletSession && entry.epoch != epoch)
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in stale {
+            state.surfaces.remove(&handle);
+            if state.focused == Some(handle) {
+                state.focused = None;
+            }
+            if self.backend.destroy(handle).is_err() {
+                report.failures.push(BackendOperation::Destroy);
+            }
+            report.closed.push(handle);
+        }
+        let partitions: Vec<(AccountEpoch, PartitionSpec)> = state
+            .wallet_partitions
+            .iter()
+            .filter(|(owner, _)| **owner != epoch)
+            .map(|(owner, partition)| (*owner, partition.clone()))
+            .collect();
+        for (owner, partition) in partitions {
+            if self.backend.wipe_partition(&partition).is_ok() {
+                state.wallet_partitions.remove(&owner);
+                report.wiped.push(partition);
+            } else {
+                report.failures.push(BackendOperation::WipePartition);
+            }
+        }
+        report
+    }
+
+    /// Sets where a surface sits in its window; `None` while it has no layout.
+    pub fn set_bounds(&self, handle: WebSurfaceHandle, bounds: Option<SurfaceBounds>) -> Result<(), WebSurfaceError> {
+        let mut state = self.lock();
+        let entry = state.surfaces.get_mut(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        entry.bounds = bounds;
+        self.reconcile(&mut state, handle)
+    }
+
+    /// Gives keyboard focus to a surface; it is restored after an occlusion ends.
+    pub fn focus(&self, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
+        let mut state = self.lock();
+        if !state.surfaces.get(&handle).ok_or(WebSurfaceError::AlreadyClosed)?.policy.on_screen {
+            return Err(WebSurfaceError::WrongProfile(WebSurfaceProfile::OffscreenHtmlCapture));
+        }
+        let previous = state.focused.replace(handle);
+        if let Some(previous) = previous.filter(|previous| *previous != handle) {
+            self.reconcile(&mut state, previous)?;
+        }
+        self.reconcile(&mut state, handle)
+    }
+
+    /// Applies the window region's occlusion to every on-screen surface at once.
+    pub fn set_occlusion(&self, occlusion: OcclusionState) -> Result<(), WebSurfaceError> {
+        let mut state = self.lock();
+        state.occlusion = occlusion;
+        let handles: Vec<WebSurfaceHandle> = state.surfaces.keys().copied().collect();
+        let mut first_error = None;
+        for handle in handles {
+            if let Err(error) = self.reconcile(&mut state, handle) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The placement last applied to a surface.
+    pub fn placement(&self, handle: WebSurfaceHandle) -> Option<SurfacePlacement> {
+        self.lock().surfaces.get(&handle).map(|entry| entry.placement)
+    }
+
+    fn reconcile(&self, state: &mut CarrierState, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
+        let visible = state.occlusion == OcclusionState::Visible;
+        let focused = state.focused == Some(handle);
+        let Some(entry) = state.surfaces.get_mut(&handle) else {
+            return Ok(());
+        };
+        let desired = match entry.bounds {
+            Some(bounds) if visible && entry.policy.on_screen && bounds.width > 0 && bounds.height > 0 => {
+                SurfacePlacement::Attached { bounds, focused }
+            }
+            _ => SurfacePlacement::Detached,
+        };
+        if desired == entry.placement {
+            return Ok(());
+        }
+        self.backend.place(handle, desired).map_err(|_| WebSurfaceError::Backend(BackendOperation::Place))?;
+        entry.placement = desired;
+        Ok(())
+    }
+
+    /// Accepts one message from an MCP App; a message without a credit is a protocol violation.
+    pub fn accept_app_message(&self, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
+        let mut state = self.lock();
+        let entry = state.surfaces.get_mut(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if entry.policy.profile != WebSurfaceProfile::McpAppSandbox {
+            return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
+        }
+        entry.credits = entry.credits.checked_sub(1).ok_or(WebSurfaceError::CreditExhausted)?;
+        Ok(())
+    }
+
+    /// Returns one credit after the host handled a message; never exceeds the window.
+    pub fn return_app_credit(&self, handle: WebSurfaceHandle) -> Result<u16, WebSurfaceError> {
+        let mut state = self.lock();
+        let entry = state.surfaces.get_mut(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if entry.policy.profile != WebSurfaceProfile::McpAppSandbox {
+            return Err(WebSurfaceError::WrongProfile(entry.policy.profile));
+        }
+        entry.credits = entry.credits.saturating_add(1).min(MCP_APP_CREDIT_WINDOW);
+        Ok(entry.credits)
+    }
+}
+
+impl<B: NativeWebViewBackend> WebSurfaceCarrier for ManagedWebSurfaceCarrier<B> {
+    fn open(&self, request: &WebSurfaceRequest) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        let spec = match request.profile {
+            WebSurfaceProfile::WalletSession => SurfaceSpec::WalletSession,
+            WebSurfaceProfile::HtmlPreviewSandbox => SurfaceSpec::HtmlPreviewSandbox,
+            profile @ (WebSurfaceProfile::McpAppSandbox | WebSurfaceProfile::OffscreenHtmlCapture) => {
+                return Err(WebSurfaceError::SpecRequired(profile));
+            }
+        };
+        self.open_surface(&spec, request.account_epoch)
+    }
+
+    fn close(&self, handle: WebSurfaceHandle) -> Result<(), WebSurfaceError> {
+        let mut state = self.lock();
+        state.surfaces.remove(&handle).ok_or(WebSurfaceError::AlreadyClosed)?;
+        if state.focused == Some(handle) {
+            state.focused = None;
+        }
+        self.backend.destroy(handle).map_err(|_| WebSurfaceError::Backend(BackendOperation::Destroy))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Call {
+        Create(WebSurfaceHandle, String),
+        Load(WebSurfaceHandle, String),
+        Place(WebSurfaceHandle, SurfacePlacement),
+        Destroy(WebSurfaceHandle),
+        Wipe(String),
+    }
+
+    #[derive(Debug, Default)]
+    struct Recording {
+        calls: Mutex<Vec<Call>>,
+        fail_wipe: Mutex<bool>,
+    }
+
+    impl Recording {
+        fn take(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+
+        fn push(&self, call: Call) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl NativeWebViewBackend for Recording {
+        fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
+            self.push(Call::Create(handle, policy.partition.name.clone()));
+            Ok(())
+        }
+        fn load(&self, handle: WebSurfaceHandle, url: &str) -> Result<(), BackendFailure> {
+            self.push(Call::Load(handle, String::from(url)));
+            Ok(())
+        }
+        fn place(&self, handle: WebSurfaceHandle, placement: SurfacePlacement) -> Result<(), BackendFailure> {
+            self.push(Call::Place(handle, placement));
+            Ok(())
+        }
+        fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
+            self.push(Call::Destroy(handle));
+            Ok(())
+        }
+        fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure> {
+            self.push(Call::Wipe(partition.name.clone()));
+            if *self.fail_wipe.lock().unwrap() { Err(BackendFailure) } else { Ok(()) }
+        }
+    }
+
+    const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn carrier() -> ManagedWebSurfaceCarrier<Recording> {
+        ManagedWebSurfaceCarrier::new(
+            Recording::default(),
+            Some(WebOrigin::parse("https://wallet.example.com").unwrap()),
+            AccountEpoch::new(1),
+        )
+    }
+
+    fn binding(view: &str, origin_id: &str, token: &str) -> McpAppBinding {
+        McpAppBinding {
+            view: McpAppViewId::new(view).unwrap(),
+            origin_id: String::from(origin_id),
+            proxy_port: 47011,
+            proxy_token: Redacted::new(String::from(token)),
+            connect_origins: vec![String::from("https://api.example.com"), String::from("http://insecure.example.com")],
+            resource_origins: vec![String::from("https://cdn.example.com/")],
+        }
+    }
 
     #[test]
     fn unavailable_carrier_refuses_every_profile_by_name() {
@@ -55,5 +854,325 @@ mod tests {
             let request = WebSurfaceRequest { profile, account_epoch: AccountEpoch::new(1), view: None };
             assert_eq!(carrier.open(&request), Err(WebSurfaceError::Unavailable(profile)));
         }
+    }
+
+    #[test]
+    fn wallet_origins_are_https_or_an_explicit_loopback_dev_host() {
+        assert_eq!(WebOrigin::parse("https://Wallet.Example.com/").unwrap().serialize(), "https://wallet.example.com");
+        assert_eq!(WebOrigin::parse("http://127.0.0.1:5173").unwrap().serialize(), "http://127.0.0.1:5173");
+        assert_eq!(WebOrigin::parse("http://[::1]:8080").unwrap().serialize(), "http://[::1]:8080");
+        for bad in [
+            "http://wallet.example.com",
+            "https://wallet.example.com/pay",
+            "https://user@wallet.example.com",
+            "file:///etc/passwd",
+            "javascript://x",
+            "wallet.example.com",
+        ] {
+            assert_eq!(WebOrigin::parse(bad), Err(WebSurfaceError::InvalidOrigin), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wallet_sessions_lock_navigation_to_the_pinned_origin_over_https() {
+        let carrier = carrier();
+        let request = WebSurfaceRequest {
+            profile: WebSurfaceProfile::WalletSession,
+            account_epoch: AccountEpoch::new(1),
+            view: None,
+        };
+        let handle = carrier.open(&request).unwrap();
+        let policy = carrier.policy(handle).unwrap();
+        assert_eq!(policy.partition, PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true });
+        assert!(policy.credentials && !policy.file_urls);
+        carrier.navigate(handle, "https://wallet.example.com/checkout?plan=pro").unwrap();
+        for refused in [
+            "http://wallet.example.com/checkout",
+            "https://evil.example.com/",
+            "https://wallet.example.com.evil.com/",
+            "https://wallet.example.com:8443/",
+            "https://attacker@wallet.example.com/",
+            "file:///Users/a/.ssh/id_rsa",
+            "data:text/html,x",
+        ] {
+            assert_eq!(
+                carrier.navigate(handle, refused),
+                Err(WebSurfaceError::NavigationRefused(WebSurfaceProfile::WalletSession)),
+                "{refused}"
+            );
+        }
+        let stale = WebSurfaceRequest { account_epoch: AccountEpoch::new(0), ..request.clone() };
+        assert_eq!(carrier.open(&stale), Err(WebSurfaceError::StaleAccountEpoch));
+        let unconfigured = ManagedWebSurfaceCarrier::new(Recording::default(), None, AccountEpoch::new(1));
+        assert_eq!(unconfigured.open(&request), Err(WebSurfaceError::NoWalletOrigin));
+    }
+
+    #[test]
+    fn an_account_epoch_switch_immediately_closes_and_wipes_every_earlier_wallet_partition() {
+        let carrier = carrier();
+        let wallet = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+        let closed_earlier = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        carrier.close(closed_earlier).unwrap();
+        carrier.backend().take();
+
+        let report = carrier.on_account_epoch_changed(AccountEpoch::new(2));
+        assert_eq!(report.closed, vec![wallet]);
+        assert_eq!(report.wiped, vec![PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true }]);
+        assert!(report.failures.is_empty());
+        assert_eq!(carrier.backend().take(), vec![Call::Destroy(wallet), Call::Wipe(String::from("wallet-epoch-1"))]);
+        assert_eq!(carrier.navigate(wallet, "https://wallet.example.com/"), Err(WebSurfaceError::AlreadyClosed));
+        assert!(carrier.policy(preview).is_some(), "other profiles are not account-bound");
+        assert_eq!(
+            carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)),
+            Err(WebSurfaceError::StaleAccountEpoch)
+        );
+        let fresh = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(2)).unwrap();
+        assert_eq!(carrier.policy(fresh).unwrap().partition.name, "wallet-epoch-2");
+    }
+
+    #[test]
+    fn a_failed_wipe_is_reported_and_retried_on_the_next_change() {
+        let carrier = carrier();
+        carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        *carrier.backend().fail_wipe.lock().unwrap() = true;
+        let report = carrier.on_account_epoch_changed(AccountEpoch::new(2));
+        assert_eq!(report.failures, vec![BackendOperation::WipePartition]);
+        assert!(report.wiped.is_empty());
+        *carrier.backend().fail_wipe.lock().unwrap() = false;
+        let retry = carrier.on_account_epoch_changed(AccountEpoch::new(3));
+        assert_eq!(retry.wiped, vec![PartitionSpec { name: String::from("wallet-epoch-1"), persistent: true }]);
+    }
+
+    #[test]
+    fn mcp_app_views_bind_a_private_proxy_and_dual_frame_csp() {
+        let carrier = carrier();
+        let handle = carrier
+            .open_surface(&SurfaceSpec::McpAppSandbox(binding("view-1", "a1", TOKEN)), AccountEpoch::new(1))
+            .unwrap();
+        let policy = carrier.policy(handle).unwrap();
+        assert_eq!(policy.partition, PartitionSpec { name: String::from("mcp-app-a1"), persistent: false });
+        assert_eq!(
+            policy.network,
+            NetworkAccess::LoopbackProxy { port: 47011, token: Redacted::new(String::from(TOKEN)) }
+        );
+        assert!(!policy.credentials);
+        let shell = policy.document_csp.unwrap();
+        assert!(shell.contains("frame-src codepuppy-mcp-app://app-a1;"), "{shell}");
+        assert!(
+            shell.contains("connect-src 'none'")
+                && shell.contains("object-src 'none'")
+                && shell.contains("base-uri 'none'")
+        );
+        let frame = policy.frame_csp.unwrap();
+        assert!(frame.contains("connect-src https://api.example.com;"), "{frame}");
+        assert!(frame.contains("img-src 'self' data: blob: https://cdn.example.com;"), "{frame}");
+        assert!(!frame.contains("insecure"), "{frame}");
+        assert!(
+            frame.contains("frame-src 'none'")
+                && frame.contains("object-src 'none'")
+                && frame.contains("base-uri 'none'")
+        );
+        assert_eq!(policy.rejected_origins, 1);
+        carrier.navigate(handle, "codepuppy-mcp-app://shell-a1/index.html").unwrap();
+        for refused in ["codepuppy-mcp-app://app-a1/", "codepuppy-mcp-app://shell-b2/", "https://api.example.com/"] {
+            assert_eq!(
+                carrier.navigate(handle, refused),
+                Err(WebSurfaceError::NavigationRefused(WebSurfaceProfile::McpAppSandbox))
+            );
+        }
+        let shown = format!("{policy_network:?}", policy_network = carrier.policy(handle).unwrap().network);
+        assert!(!shown.contains(TOKEN), "{shown}");
+    }
+
+    #[test]
+    fn mcp_app_bindings_are_unique_per_view_origin_and_token_and_validated() {
+        let carrier = carrier();
+        carrier
+            .open_surface(&SurfaceSpec::McpAppSandbox(binding("view-1", "a1", TOKEN)), AccountEpoch::new(1))
+            .unwrap();
+        let other_token = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        for duplicate in
+            [binding("view-1", "b2", other_token), binding("view-2", "a1", other_token), binding("view-2", "b2", TOKEN)]
+        {
+            assert_eq!(
+                carrier.open_surface(&SurfaceSpec::McpAppSandbox(duplicate), AccountEpoch::new(1)),
+                Err(WebSurfaceError::McpBindingInUse)
+            );
+        }
+        for invalid in [
+            binding("view-3", "C3", other_token),
+            binding("view-3", "c3", "short"),
+            McpAppBinding { proxy_port: 0, ..binding("view-3", "c3", other_token) },
+        ] {
+            assert_eq!(
+                carrier.open_surface(&SurfaceSpec::McpAppSandbox(invalid), AccountEpoch::new(1)),
+                Err(WebSurfaceError::InvalidMcpBinding)
+            );
+        }
+        assert_eq!(
+            carrier.open(&WebSurfaceRequest {
+                profile: WebSurfaceProfile::McpAppSandbox,
+                account_epoch: AccountEpoch::new(1),
+                view: None
+            }),
+            Err(WebSurfaceError::SpecRequired(WebSurfaceProfile::McpAppSandbox))
+        );
+    }
+
+    #[test]
+    fn mcp_app_origins_keep_only_exact_public_https_origins() {
+        let declared: Vec<String> = [
+            "https://api.example.com",
+            "https://api.example.com/",
+            "https://API.example.com:8443",
+            "https://*.example.com",
+            "https://api.example.com/path",
+            "https://localhost",
+            "https://printer.local",
+            "https://metadata.internal",
+            "https://169.254.169.254",
+            "https://10.0.0.1",
+            "https://intranet",
+            "http://api.example.com",
+            "https://user@api.example.com",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (origins, rejected) = validate_mcp_app_origins(&declared);
+        assert_eq!(
+            origins,
+            vec![String::from("https://api.example.com"), String::from("https://api.example.com:8443")]
+        );
+        assert_eq!(rejected, 10);
+    }
+
+    #[test]
+    fn mcp_apps_forward_one_message_per_credit() {
+        let carrier = carrier();
+        let handle = carrier
+            .open_surface(&SurfaceSpec::McpAppSandbox(binding("view-1", "a1", TOKEN)), AccountEpoch::new(1))
+            .unwrap();
+        carrier.accept_app_message(handle).unwrap();
+        assert_eq!(carrier.accept_app_message(handle), Err(WebSurfaceError::CreditExhausted));
+        assert_eq!(carrier.return_app_credit(handle), Ok(1));
+        assert_eq!(carrier.return_app_credit(handle), Ok(MCP_APP_CREDIT_WINDOW), "never above the window");
+        carrier.accept_app_message(handle).unwrap();
+        let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+        assert_eq!(
+            carrier.accept_app_message(preview),
+            Err(WebSurfaceError::WrongProfile(WebSurfaceProfile::HtmlPreviewSandbox))
+        );
+    }
+
+    #[test]
+    fn html_previews_have_no_network_scripts_credentials_or_files() {
+        let carrier = carrier();
+        let handle = carrier
+            .open(&WebSurfaceRequest {
+                profile: WebSurfaceProfile::HtmlPreviewSandbox,
+                account_epoch: AccountEpoch::new(1),
+                view: None,
+            })
+            .unwrap();
+        let policy = carrier.policy(handle).unwrap();
+        assert_eq!(policy.network, NetworkAccess::None);
+        assert!(!policy.credentials && !policy.file_urls && !policy.partition.persistent);
+        let csp = policy.document_csp.unwrap();
+        for directive in [
+            "default-src 'none'",
+            "script-src 'none'",
+            "connect-src 'none'",
+            "frame-src 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "sandbox",
+        ] {
+            assert!(csp.split("; ").any(|part| part == directive), "{directive} in {csp}");
+        }
+        assert!(csp.contains(&format!("img-src data: {HTML_PREVIEW_SCHEME}:")));
+        carrier.navigate(handle, "codepuppy-artifact-preview://tok/index.html").unwrap();
+        for refused in ["file:///etc/passwd", "https://example.com/", "codepuppy-mcp-app://shell-a1/"] {
+            assert_eq!(
+                carrier.navigate(handle, refused),
+                Err(WebSurfaceError::NavigationRefused(WebSurfaceProfile::HtmlPreviewSandbox))
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_captures_are_bounded_offscreen_and_offline() {
+        let carrier = carrier();
+        let spec = OffscreenCaptureSpec {
+            css_width: 1280,
+            css_height: 720,
+            device_scale_factor_percent: 200,
+            timeout_ms: 10_000,
+        };
+        let handle = carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(spec), AccountEpoch::new(1)).unwrap();
+        let policy = carrier.policy(handle).unwrap();
+        assert_eq!(policy.network, NetworkAccess::None);
+        assert!(!policy.on_screen);
+        carrier.set_bounds(handle, Some(SurfaceBounds { x: 0, y: 0, width: 1280, height: 720 })).unwrap();
+        assert_eq!(carrier.placement(handle), Some(SurfacePlacement::Detached), "never attached to a window");
+        assert_eq!(
+            carrier.navigate(handle, "https://example.com/"),
+            Err(WebSurfaceError::NavigationRefused(WebSurfaceProfile::OffscreenHtmlCapture))
+        );
+        for bad in [
+            OffscreenCaptureSpec { css_width: 4097, ..spec },
+            OffscreenCaptureSpec { css_height: 0, ..spec },
+            OffscreenCaptureSpec { css_width: 4096, css_height: 100_000, ..spec },
+            OffscreenCaptureSpec { device_scale_factor_percent: 1000, ..spec },
+            OffscreenCaptureSpec { timeout_ms: 0, ..spec },
+            OffscreenCaptureSpec { timeout_ms: 600_000, ..spec },
+        ] {
+            assert_eq!(
+                carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(bad), AccountEpoch::new(1)),
+                Err(WebSurfaceError::CaptureOutOfBounds),
+                "{bad:?}"
+            );
+        }
+        assert!(OffscreenCaptureSpec { css_width: 4096, css_height: 4096, ..spec }.validate().is_ok());
+    }
+
+    #[test]
+    fn occlusion_detaches_at_once_and_visibility_restores_bounds_and_focus() {
+        let carrier = carrier();
+        let a = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(1)).unwrap();
+        let b = carrier.open_surface(&SurfaceSpec::WalletSession, AccountEpoch::new(1)).unwrap();
+        let rect_a = SurfaceBounds { x: 10, y: 20, width: 300, height: 200 };
+        let rect_b = SurfaceBounds { x: 400, y: 20, width: 300, height: 200 };
+        carrier.set_bounds(a, Some(rect_a)).unwrap();
+        carrier.set_bounds(b, Some(rect_b)).unwrap();
+        carrier.focus(b).unwrap();
+        assert_eq!(carrier.placement(b), Some(SurfacePlacement::Attached { bounds: rect_b, focused: true }));
+        carrier.backend().take();
+
+        for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
+            carrier.set_occlusion(occlusion).unwrap();
+            assert_eq!(carrier.placement(a), Some(SurfacePlacement::Detached), "{occlusion:?}");
+            assert_eq!(carrier.placement(b), Some(SurfacePlacement::Detached), "{occlusion:?}");
+            carrier.set_occlusion(OcclusionState::Visible).unwrap();
+            assert_eq!(carrier.placement(a), Some(SurfacePlacement::Attached { bounds: rect_a, focused: false }));
+            assert_eq!(carrier.placement(b), Some(SurfacePlacement::Attached { bounds: rect_b, focused: true }));
+        }
+        let calls = carrier.backend().take();
+        assert_eq!(calls.len(), 12, "one placement per surface per transition: {calls:?}");
+        assert_eq!(calls[0], Call::Place(a, SurfacePlacement::Detached));
+        assert_eq!(calls[1], Call::Place(b, SurfacePlacement::Detached));
+
+        // Bounds that change while occluded are applied when the region is visible again.
+        carrier.set_occlusion(OcclusionState::Occluded).unwrap();
+        let moved = SurfaceBounds { x: 0, y: 0, width: 640, height: 480 };
+        carrier.set_bounds(a, Some(moved)).unwrap();
+        assert_eq!(carrier.placement(a), Some(SurfacePlacement::Detached));
+        carrier.set_occlusion(OcclusionState::Visible).unwrap();
+        assert_eq!(carrier.placement(a), Some(SurfacePlacement::Attached { bounds: moved, focused: false }));
+        carrier.set_bounds(a, None).unwrap();
+        assert_eq!(carrier.placement(a), Some(SurfacePlacement::Detached));
+        carrier.close(b).unwrap();
+        assert_eq!(carrier.close(b), Err(WebSurfaceError::AlreadyClosed));
     }
 }

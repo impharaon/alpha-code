@@ -3,17 +3,39 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod crypto;
 pub mod data_root;
+pub mod fence;
 pub mod hardening;
+pub mod proxy;
+pub mod release_manifest;
 pub mod web_surface;
 
 pub use clock::SystemClock;
-pub use data_root::{ELECTRON_DATA_DIRS, PlatformError, default_data_root, native_data_dir, xdg_environment};
+pub use crypto::{OsSecretSource, SecretSource};
+pub use data_root::{
+    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
+    xdg_environment,
+};
+pub use fence::{
+    CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
+    WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
+};
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
-pub use web_surface::{WebSurfaceCarrier, WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest};
+pub use proxy::{
+    EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
+    PluginMcpConnector, ProxyFence, parse_request_head,
+};
+pub use release_manifest::{
+    ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
+};
+pub use web_surface::{
+    ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfacePolicy, SurfaceSpec, WebOrigin, WebSurfaceCarrier,
+    WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,
+};
 
 /// Operating system the binary was built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

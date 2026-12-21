@@ -30,6 +30,15 @@ fn body(frame: &PipeFrame) -> Value {
     }
 }
 
+/// What the sidecar hands its TypeScript parser: the frame without the four envelope members.
+fn ts_body(frame: &PipeFrame) -> Value {
+    let mut object = body(frame).as_object().cloned().unwrap();
+    for member in ["v", "generation", "requestId", "kind"] {
+        assert!(object.remove(member).is_some(), "envelope member {member} missing");
+    }
+    Value::Object(object)
+}
+
 /// An inbound control message as the multiplexer delivers it: envelope header plus `members`.
 fn inbound(generation: u32, request_id: u64, kind: &str, members: Value) -> InboundControl {
     let mut object = members.as_object().cloned().unwrap_or_default();
@@ -70,8 +79,9 @@ fn a_fenced_macos_start_without_a_seatbelt_profile_is_refused() {
     }
     let start = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)(deny default)"))).unwrap();
     let sent = body(&start.encode(&mut mux()).unwrap());
-    assert_eq!(sent["kind"], "start");
+    assert_eq!((sent["kind"].as_str(), sent["type"].as_str()), (Some("start"), Some("start")));
     assert_eq!(sent["fence"], json!({ "kind": "seatbelt", "profile": "(version 1)(deny default)" }));
+    assert!(sent.get("bootstrap").is_none(), "launch documents come only from with_launch");
     assert_eq!(sent["password"], "engine-pass-123");
     assert_eq!(sent["credentials"], json!({}));
 }
@@ -81,7 +91,7 @@ fn windows_launches_under_a_job_object_without_a_seatbelt_profile() {
     let start = StartCommand::build(start_input(HostTarget::Windows, true, None)).unwrap();
     assert_eq!(start.fence(), Some(&ProcessFence::JobObject));
     let sent = body(&start.encode(&mut mux()).unwrap());
-    assert_eq!(sent["fence"], json!({ "kind": "job-object" }));
+    assert!(sent.get("fence").is_none(), "the host applies the Job Object; a non-darwin start carries no fence");
     assert_eq!(
         StartCommand::build(start_input(HostTarget::Windows, true, Some("(version 1)"))).unwrap_err(),
         StartRefusal::SeatbeltProfileOnNonMac
@@ -93,6 +103,225 @@ fn windows_launches_under_a_job_object_without_a_seatbelt_profile() {
     );
     let unfenced = StartCommand::build(start_input(HostTarget::MacOs, false, None)).unwrap();
     assert!(body(&unfenced.encode(&mut mux()).unwrap()).get("fence").is_none());
+}
+
+fn storage(root: &str) -> codepuppy_contracts::layout::EngineStoragePaths {
+    let at = |tail: &str| std::path::PathBuf::from(format!("{root}/{tail}"));
+    codepuppy_contracts::layout::EngineStoragePaths {
+        data_home: at("data"),
+        cache_home: at("cache"),
+        state_home: at("state"),
+        data: at("data/codepuppy/prod/opencode"),
+        cache: at("cache/codepuppy/prod/opencode"),
+        state: at("state/codepuppy/prod/opencode"),
+        database: at("data/codepuppy/prod/opencode/opencode.db"),
+        config: at("U/state/engine/engine-global"),
+    }
+}
+
+fn bootstrap_input() -> BootstrapInput {
+    BootstrapInput {
+        purpose: codepuppy_contracts::entities::EnginePurpose::Interactive,
+        paths: BootstrapPaths {
+            user_data: "/u/U".into(),
+            global_root: "/u/U/state/global".into(),
+            runtime_snapshot: Some("/u/U/state/runtime-snapshot.json".into()),
+            user_config: Some("/u/U/config.jsonc".into()),
+            initial_directory: "/work/repo".into(),
+            engine_storage: storage("/u"),
+            standalone_config_directory: "/u/config/opencode".into(),
+            ext: Some(ExtPluginPaths {
+                plugin: "/app/Resources/ext/plugin.js".into(),
+                bundled_manifest: "/app/Resources/ext/manifest.json".into(),
+            }),
+            office_mcp_manifest: "/app/Resources/office/manifest.json".into(),
+        },
+        registry_channel: Some(codepuppy_contracts::entities::ReleaseChannel::Stable),
+        filewatcher: true,
+        platform: PlatformBootstrap {
+            credential_file: "/u/U/credentials/platform-token".into(),
+            model_proxy_base_url: Some("https://gateway.example.test/v1".into()),
+            direct_model_proxy_base_url: Some("http://127.0.0.1:47012".into()),
+            route_file: Some("/u/U/credentials/route".into()),
+            default_model_override: Some("model-a".into()),
+        },
+        web_search_kill_switch: false,
+        factory_skill_dirs: vec!["/app/Resources/skills".into()],
+        policy_account: Some(format!("acct:{HEX}")),
+        permission_ask_timeout_ms: Some(300_000),
+        egress_proxy_port: Some(47011),
+        switches: BootstrapSwitches { ext_verbose: true, ..BootstrapSwitches::default() },
+        sidecar_generation: Some(G1),
+        model_timeouts: Some(ModelTimeouts { headers_ms: 30_000, chunk_ms: 60_000 }),
+        memory_inject_disabled: true,
+    }
+}
+
+fn launch(fence_runtime: Option<FenceRuntime>) -> EngineLaunch {
+    let environment = std::collections::BTreeMap::from([("GOCACHE".to_owned(), "/u/U/cache/go-build".to_owned())]);
+    EngineLaunch {
+        bootstrap: CodePuppyBootstrap::new(bootstrap_input()).unwrap(),
+        package_manager_environment: PackageManagerEnvironment::new(environment).unwrap(),
+        fence_runtime,
+    }
+}
+
+fn fence_runtime() -> FenceRuntime {
+    let proxies =
+        std::collections::BTreeMap::from([("HTTPS_PROXY".to_owned(), Redacted::new("http://proxy.corp:3128".into()))]);
+    FenceRuntime::new("/app/Resources/native/codepuppy-fence.node", proxies).unwrap()
+}
+
+/// The body a launched macOS start carries: the `StartCommand` of `sidecar-protocol.ts`. The
+/// same JSON was fed to the real `parseSidecarCommand` (lane evidence) and parsed as a `start`.
+fn launched_start_golden() -> Value {
+    json!({
+        "type": "start",
+        "hostname": "127.0.0.1",
+        "port": 4096,
+        "password": "engine-pass-123",
+        "fence": {
+            "kind": "seatbelt",
+            "profile": "(version 1)(deny default)",
+            "addonPath": "/app/Resources/native/codepuppy-fence.node",
+            "originalProxyEnvironment": { "HTTPS_PROXY": "http://proxy.corp:3128" },
+        },
+        "bootstrap": {
+            "v": 3,
+            "purpose": "interactive",
+            "paths": {
+                "userData": "/u/U",
+                "globalRoot": "/u/U/state/global",
+                "runtimeSnapshot": "/u/U/state/runtime-snapshot.json",
+                "userConfig": "/u/U/config.jsonc",
+                "initialDirectory": "/work/repo",
+                "database": "/u/data/codepuppy/prod/opencode/opencode.db",
+                "engineConfigDirectory": "/u/U/state/engine/engine-global",
+                "engineStorage": {
+                    "dataHome": "/u/data",
+                    "cacheHome": "/u/cache",
+                    "stateHome": "/u/state",
+                    "data": "/u/data/codepuppy/prod/opencode",
+                    "cache": "/u/cache/codepuppy/prod/opencode",
+                    "state": "/u/state/codepuppy/prod/opencode",
+                    "database": "/u/data/codepuppy/prod/opencode/opencode.db",
+                    "config": "/u/U/state/engine/engine-global",
+                },
+                "standaloneConfigDirectory": "/u/config/opencode",
+                "extPlugin": "/app/Resources/ext/plugin.js",
+                "extBundledManifest": "/app/Resources/ext/manifest.json",
+                "officeMcpManifest": "/app/Resources/office/manifest.json",
+            },
+            "registryChannel": "stable",
+            "engine": { "modelsFetch": false, "filewatcher": true },
+            "platform": {
+                "credentialRef": "{file:/u/U/credentials/platform-token}",
+                "modelProxyBaseURL": "https://gateway.example.test/v1",
+                "directModelProxyBaseURL": "http://127.0.0.1:47012",
+                "routeRef": "{file:/u/U/credentials/route}",
+                "defaultModelOverride": "model-a",
+            },
+            "webSearch": { "killSwitch": false },
+            "skills": { "factoryDirs": ["/app/Resources/skills"] },
+            "policy": { "account": format!("acct:{HEX}") },
+            "permission": { "askTimeoutMs": 300_000 },
+            "network": { "egressProxy": "http://127.0.0.1:47011" },
+            "switches": {
+                "modelsDisabled": false,
+                "identityDisabled": false,
+                "behaviorDisabled": false,
+                "promptRebrandDisabled": false,
+                "automationDisabled": false,
+                "readonlyDisabled": false,
+                "ecosystemInherit": false,
+                "extVerbose": true,
+            },
+            "sidecarGeneration": 1,
+            "modelTimeouts": { "headersMs": 30_000, "chunkMs": 60_000 },
+            "memory": { "injectDisabled": true },
+        },
+        "packageManagerEnvironment": { "GOCACHE": "/u/U/cache/go-build" },
+        "credentials": {},
+    })
+}
+
+#[test]
+fn a_launched_start_is_the_sidecar_protocol_start_command() {
+    let start = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)(deny default)")))
+        .unwrap()
+        .with_launch(launch(Some(fence_runtime())))
+        .unwrap();
+    let frame = start.encode(&mut mux()).unwrap();
+    assert_eq!(body(&frame)["kind"], "start");
+    assert_eq!(ts_body(&frame), launched_start_golden());
+    assert!(!format!("{start:?}").contains("proxy.corp"), "proxy values may carry credentials");
+
+    // A Windows engine runs in a Job Object the host applies; its start carries no fence.
+    let windows =
+        StartCommand::build(start_input(HostTarget::Windows, true, None)).unwrap().with_launch(launch(None)).unwrap();
+    let sent = ts_body(&windows.encode(&mut mux()).unwrap());
+    let mut expected = launched_start_golden();
+    expected.as_object_mut().unwrap().remove("fence");
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn a_launch_must_match_the_planned_fence() {
+    let seatbelt = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)"))).unwrap();
+    assert_eq!(seatbelt.with_launch(launch(None)).unwrap_err(), StartRefusal::FenceRuntimeMissing);
+    let unfenced = StartCommand::build(start_input(HostTarget::MacOs, false, None)).unwrap();
+    assert_eq!(
+        unfenced.clone().with_launch(launch(Some(fence_runtime()))).unwrap_err(),
+        StartRefusal::FenceRuntimeWithoutSeatbelt
+    );
+    let job = StartCommand::build(start_input(HostTarget::Windows, true, None)).unwrap();
+    assert_eq!(job.with_launch(launch(Some(fence_runtime()))).unwrap_err(), StartRefusal::FenceRuntimeWithoutSeatbelt);
+    let sent = ts_body(&unfenced.with_launch(launch(None)).unwrap().encode(&mut mux()).unwrap());
+    assert!(sent.get("fence").is_none() && sent["bootstrap"]["v"] == 3);
+}
+
+#[test]
+fn a_bootstrap_is_refused_where_the_sidecar_would_refuse_it() {
+    type Edit = fn(&mut BootstrapInput);
+    let cases: [(Edit, &str); 10] = [
+        (|input| input.paths.user_data = "relative/U".into(), "paths.userData"),
+        (|input| input.paths.engine_storage.cache = "cache".into(), "paths.engineStorage.cache"),
+        (|input| input.factory_skill_dirs = vec!["skills".into()], "skills.factoryDirs"),
+        (|input| input.platform.credential_file = "/u/{x}".into(), "platform.credentialRef"),
+        (
+            |input| input.platform.model_proxy_base_url = Some("http://gateway.example.test".into()),
+            "platform.modelProxyBaseURL",
+        ),
+        (
+            |input| input.platform.model_proxy_base_url = Some("https://user:pw@gateway.test".into()),
+            "platform.modelProxyBaseURL",
+        ),
+        (
+            |input| input.platform.direct_model_proxy_base_url = Some("https://gateway.test/?key=1".into()),
+            "platform.directModelProxyBaseURL",
+        ),
+        (|input| input.policy_account = Some("acct:XYZ".into()), "policy.account"),
+        (|input| input.permission_ask_timeout_ms = Some(0), "permission.askTimeoutMs"),
+        (|input| input.platform.default_model_override = Some(String::new()), "platform.defaultModelOverride"),
+    ];
+    for (edit, field) in cases {
+        let mut input = bootstrap_input();
+        edit(&mut input);
+        assert_eq!(CodePuppyBootstrap::new(input).unwrap_err(), WireError::InvalidField(field), "{field}");
+    }
+    // The in-memory database is accepted and written for both database members.
+    let mut input = bootstrap_input();
+    input.paths.engine_storage.database = ":memory:".into();
+    let encoded = serde_json::to_value(CodePuppyBootstrap::new(input).unwrap()).unwrap();
+    assert_eq!(
+        (encoded["paths"]["database"].as_str(), encoded["paths"]["engineStorage"]["database"].as_str()),
+        (Some(":memory:"), Some(":memory:"))
+    );
+    let names = std::collections::BTreeMap::from([("GO CACHE".to_owned(), "/x".to_owned())]);
+    assert!(PackageManagerEnvironment::new(names).is_err());
+    let relative = std::collections::BTreeMap::from([("GOCACHE".to_owned(), "x".to_owned())]);
+    assert!(PackageManagerEnvironment::new(relative).is_err());
+    assert!(FenceRuntime::new("relative.node", std::collections::BTreeMap::new()).is_err());
 }
 
 #[test]
@@ -115,18 +344,24 @@ fn credentials_travel_as_the_codepuppy_credentials_record() {
         .unwrap(),
     ])
     .unwrap();
-    let frame =
-        HostNotice::Credentials(CredentialsSnapshot { revision: 4, credentials: table }).encode(&mut mux()).unwrap();
-    let sent = body(&frame);
-    assert_eq!(sent["kind"], "credentials.snapshot");
-    assert_eq!(sent["revision"], 4);
+    let frame = HostNotice::Credentials(CredentialsSnapshot { revision: 4, credentials: table.clone() })
+        .encode(&mut mux())
+        .unwrap();
+    assert_eq!(body(&frame)["kind"], "credentials.snapshot");
+    // The `credentials` push of `sidecar-credentials.ts`, exactly `{ type, revision, credentials }`.
     assert_eq!(
-        sent["credentials"],
+        ts_body(&frame),
         json!({
-            "/u/secrets/platform": { "value": "tok", "use": { "kind": "inline" } },
-            "/u/secrets/github": { "value": "ghp", "use": { "kind": "connector", "server": "github" } },
+            "type": "credentials",
+            "revision": 4,
+            "credentials": {
+                "/u/secrets/platform": { "value": "tok", "use": { "kind": "inline" } },
+                "/u/secrets/github": { "value": "ghp", "use": { "kind": "connector", "server": "github" } },
+            },
         })
     );
+    let unordered = HostNotice::Credentials(CredentialsSnapshot { revision: 0, credentials: table });
+    assert_eq!(unordered.encode(&mut mux()).unwrap_err(), WireError::InvalidField("credentials revision"));
     assert!(CredentialRefEntry::new("relative/key", Redacted::new("x".into()), CredentialUse::Inline).is_err());
     let duplicate = |key: &str| CredentialRefEntry::new(key, Redacted::new("x".into()), CredentialUse::Inline).unwrap();
     assert!(CredentialsTable::new(vec![duplicate("/a"), duplicate("/a")]).is_err());
@@ -198,29 +433,50 @@ fn an_untrusted_project_never_receives_executable_definitions() {
     assert!(trusted.allowed_sections().carries_executables());
 }
 
+/// Messages `createHostCodeRequester` (`packages/ui-mac/src/main/host-code-requester.ts`)
+/// posted, captured verbatim from a run of the real requester.
+const TS_BEGIN: &str = r#"{"type":"host-code.begin","requestId":"577af473-8e98-46f1-b2c1-2324d5de9f4b","packageId":"package:demo","scopeKey":"global","entryId":"plugin:main","directory":"/work/repo","digest":{"kind":"pinned","runtimeDigest":"sha256:abababababababababababababababababababababababababababababababab"}}"#;
+const TS_SETTLE_FAILED: &str = r#"{"type":"host-code.settle","requestId":"e500e12f-b93f-4a62-919d-fbff63bbbb3c","attemptId":"att-1","phase":"load-failed","reason":"load-failed","detail":"boom"}"#;
+const TS_SETTLE_COMPLETE: &str = r#"{"type":"host-code.settle","requestId":"b9b6cd9b-319d-412a-86c7-d7cef8a4a15b","attemptId":"att-1","phase":"setup-complete"}"#;
+
+/// A host-code message as it travels: the TypeScript message under `message`.
+fn host_code_inbound(request_id: u64, kind: &str, message: Value) -> InboundControl {
+    inbound(1, request_id, kind, json!({ "message": message }))
+}
+
+fn ts(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
 #[test]
-fn host_code_begin_and_settle_correlate_by_integer_id_and_answer_once() {
+fn host_code_begin_and_settle_echo_the_string_request_id_and_answer_once() {
     let mut mux = mux();
     let mut ledger = ledger();
-    let begin = inbound(
-        1,
-        7,
-        "host-code.begin",
-        json!({
-            "type": "host-code.begin", "id": 7, "packageId": "pkg-a", "scopeKey": "global", "entryId": "main",
-            "directory": "/work/repo", "digest": { "kind": "pinned", "runtimeDigest": format!("sha256:{HEX}") },
-        }),
-    );
-    let decoded = decode_inbound(&begin).unwrap();
+    let decoded = decode_inbound(&host_code_inbound(7, "host-code.begin", ts(TS_BEGIN))).unwrap();
     let SidecarInbound::HostCodeBegin(request) = &decoded.message else { panic!("{decoded:?}") };
-    assert_eq!(request.package_id.as_str(), "pkg-a");
-    assert_eq!(request.digest, HostCodeDigest::Pinned { runtime_digest: Sha256Digest::parse_hex(HEX).unwrap() });
+    assert_eq!(request.request_id.as_str(), "577af473-8e98-46f1-b2c1-2324d5de9f4b");
+    assert_eq!(request.package_id.as_str(), "package:demo");
+    assert_eq!(request.entry_id, "plugin:main");
+    assert_eq!(
+        request.digest,
+        HostCodeDigest::Pinned { runtime_digest: Sha256Digest::parse_hex(&"ab".repeat(32)).unwrap() }
+    );
 
     let ticket = ledger.admit(&decoded).unwrap();
+    assert_eq!(ticket.correlation().map(HostCodeRequestId::as_str), Some("577af473-8e98-46f1-b2c1-2324d5de9f4b"));
     assert_eq!(ledger.admit(&decoded).unwrap_err(), LedgerError::DuplicateRequest(7));
-    let attempt = HostCodeAttemptId::new("att-1").unwrap();
-    let wrong = HostReply::HostCodeSettle(HostCodeSettleReply { recorded: true });
-    let wrong_ticket = ReplyTicket { generation: G1, request_id: 7, method: RequestMethod::HostCodeBegin };
+    // The requester keys its pending table by the string id: a second open request reusing it
+    // under another envelope id is refused.
+    let reused = decode_inbound(&host_code_inbound(9, "host-code.begin", ts(TS_BEGIN))).unwrap();
+    assert_eq!(ledger.admit(&reused).unwrap_err(), LedgerError::DuplicateCorrelation(9));
+
+    let wrong = HostReply::HostCodeSettle(HostCodeSettleReply { ok: true });
+    let wrong_ticket = ReplyTicket {
+        generation: G1,
+        request_id: 7,
+        method: RequestMethod::HostCodeBegin,
+        correlation: ticket.correlation.clone(),
+    };
     assert_eq!(
         send_reply(&mut mux, &mut ledger, wrong_ticket, &wrong).unwrap_err(),
         WireError::Ledger(LedgerError::MethodMismatch {
@@ -229,34 +485,83 @@ fn host_code_begin_and_settle_correlate_by_integer_id_and_answer_once() {
             actual: RequestMethod::HostCodeSettle
         })
     );
+    let forged = ReplyTicket { generation: G1, request_id: 7, method: RequestMethod::HostCodeBegin, correlation: None };
+    let refused = HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::Quarantined));
+    assert_eq!(
+        send_reply(&mut mux, &mut ledger, forged, &refused).unwrap_err(),
+        WireError::Ledger(LedgerError::UnknownRequest(7)),
+        "a ticket must carry the correlation id the request was admitted with"
+    );
+
+    let attempt = HostCodeAttemptId::new("att-1").unwrap();
     let frame =
         send_reply(&mut mux, &mut ledger, ticket, &HostReply::HostCodeBegin(HostCodeBeginReply::admitted(attempt)))
             .unwrap();
     let sent = body(&frame);
+    assert_eq!((sent["kind"].as_str(), sent["requestId"].as_u64()), (Some("host-code.begin.reply"), Some(7)));
+    // Exactly the `HostCodeBeginReply` `server.ts` posts, which the requester resolves.
     assert_eq!(
-        (sent["kind"].as_str(), sent["requestId"].as_u64(), sent["type"].as_str(), sent["id"].as_u64()),
-        (Some("host-code.begin.reply"), Some(7), Some("host-code.begin.reply"), Some(7))
+        ts_body(&frame),
+        json!({ "message": {
+            "type": "host-code.begin.reply",
+            "requestId": "577af473-8e98-46f1-b2c1-2324d5de9f4b",
+            "result": { "ok": true, "attemptId": "att-1" },
+        } })
     );
-    assert_eq!((sent["admitted"].as_bool(), sent["attemptId"].as_str()), (Some(true), Some("att-1")));
-    assert!(sent.get("reason").is_none());
-    let replayed = ReplyTicket { generation: G1, request_id: 7, method: RequestMethod::HostCodeBegin };
-    let again = HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::Quarantined));
+    let replayed = ReplyTicket {
+        generation: G1,
+        request_id: 7,
+        method: RequestMethod::HostCodeBegin,
+        correlation: Some(HostCodeRequestId::new("577af473-8e98-46f1-b2c1-2324d5de9f4b").unwrap()),
+    };
     assert_eq!(
-        send_reply(&mut mux, &mut ledger, replayed, &again).unwrap_err(),
+        send_reply(&mut mux, &mut ledger, replayed, &refused).unwrap_err(),
         WireError::Ledger(LedgerError::UnknownRequest(7)),
         "a request is answered once"
     );
 
-    let settle = inbound(
-        1,
-        8,
-        "host-code.settle",
-        json!({
-            "type": "host-code.settle", "id": 8, "attemptId": "att-1", "phase": "load-failed",
-            "reason": "load-failed", "detail": "boom with Authorization: Bearer abcdefgh",
-        }),
+    // A refused begin carries `{ ok: false, code }`.
+    let refusal = decode_inbound(&host_code_inbound(10, "host-code.begin", ts(TS_BEGIN))).unwrap();
+    let ticket = ledger.admit(&refusal).unwrap();
+    let frame = send_reply(&mut mux, &mut ledger, ticket, &refused).unwrap();
+    assert_eq!(ts_body(&frame)["message"]["result"], json!({ "ok": false, "code": "quarantined" }));
+
+    let decoded = decode_inbound(&host_code_inbound(8, "host-code.settle", ts(TS_SETTLE_FAILED))).unwrap();
+    let SidecarInbound::HostCodeSettle(request) = &decoded.message else { panic!("{decoded:?}") };
+    assert_eq!(request.request_id.as_str(), "e500e12f-b93f-4a62-919d-fbff63bbbb3c");
+    assert_eq!(request.attempt_id.as_str(), "att-1");
+    assert_eq!(
+        request.outcome,
+        HostCodeOutcome::LoadFailed { reason: HostCodeLoadFailure::LoadFailed, detail: Some("boom".into()) }
     );
-    let decoded = decode_inbound(&settle).unwrap();
+    let ticket = ledger.admit(&decoded).unwrap();
+    let frame = send_reply(&mut mux, &mut ledger, ticket, &HostReply::HostCodeSettle(HostCodeSettleReply { ok: true }))
+        .unwrap();
+    assert_eq!(
+        ts_body(&frame),
+        json!({ "message": {
+            "type": "host-code.settle.reply",
+            "requestId": "e500e12f-b93f-4a62-919d-fbff63bbbb3c",
+            "ok": true,
+        } })
+    );
+
+    let decoded = decode_inbound(&host_code_inbound(11, "host-code.settle", ts(TS_SETTLE_COMPLETE))).unwrap();
+    let SidecarInbound::HostCodeSettle(request) = &decoded.message else { panic!("{decoded:?}") };
+    assert_eq!(request.outcome, HostCodeOutcome::SetupComplete);
+    let ticket = ledger.admit(&decoded).unwrap();
+    let frame =
+        send_reply(&mut mux, &mut ledger, ticket, &HostReply::HostCodeSettle(HostCodeSettleReply { ok: false }))
+            .unwrap();
+    assert_eq!(ts_body(&frame)["message"]["ok"], false);
+    assert_eq!(ledger.awaiting(), 0);
+}
+
+#[test]
+fn a_host_code_failure_detail_is_scrubbed_of_credentials() {
+    let mut message = ts(TS_SETTLE_FAILED);
+    message["detail"] = json!("boom with Authorization: Bearer abcdefgh");
+    let decoded = decode_inbound(&host_code_inbound(8, "host-code.settle", message)).unwrap();
     let SidecarInbound::HostCodeSettle(request) = &decoded.message else { panic!("{decoded:?}") };
     assert_eq!(
         request.outcome,
@@ -265,34 +570,52 @@ fn host_code_begin_and_settle_correlate_by_integer_id_and_answer_once() {
             detail: Some("boom with Authorization: [REDACTED]".into())
         }
     );
-    let ticket = ledger.admit(&decoded).unwrap();
-    let frame =
-        send_reply(&mut mux, &mut ledger, ticket, &HostReply::HostCodeSettle(HostCodeSettleReply { recorded: true }))
-            .unwrap();
-    assert_eq!(body(&frame)["recorded"], true);
-    assert_eq!(ledger.awaiting(), 0);
+}
+
+#[test]
+fn host_code_messages_must_agree_with_their_envelope() {
+    let mut settle_typed = ts(TS_BEGIN);
+    settle_typed["type"] = json!("host-code.settle");
+    assert_eq!(
+        decode_inbound(&host_code_inbound(7, "host-code.begin", settle_typed)).unwrap_err(),
+        WireError::TypeMismatch { envelope: "host-code.begin".into(), body: "host-code.settle".into() }
+    );
+    // The TypeScript message flattened next to the envelope collides with its integer
+    // `requestId` and is not a host-code body.
+    let mut flat = ts(TS_BEGIN).as_object().cloned().unwrap();
+    flat.remove("requestId");
+    assert!(matches!(
+        decode_inbound(&inbound(1, 7, "host-code.begin", Value::Object(flat))).unwrap_err(),
+        WireError::MalformedBody { .. }
+    ));
+    let mut anonymous = ts(TS_BEGIN);
+    anonymous["requestId"] = json!("");
+    assert!(matches!(
+        decode_inbound(&host_code_inbound(7, "host-code.begin", anonymous)).unwrap_err(),
+        WireError::MalformedBody { .. }
+    ));
 }
 
 #[test]
 fn family_two_bodies_must_agree_with_their_envelope() {
-    let base = json!({ "packageId": "p", "scopeKey": "s", "entryId": "e", "directory": "/w",
-        "digest": { "kind": "observed", "entryDigest": format!("sha256:{HEX}") } });
+    let base = json!({ "directory": "/w" });
     let with = |extra: Value| {
         let mut object = base.as_object().cloned().unwrap();
         object.extend(extra.as_object().cloned().unwrap());
         Value::Object(object)
     };
+    let hub = "codepuppy.hub.view.request";
     assert_eq!(
-        decode_inbound(&inbound(1, 7, "host-code.begin", with(json!({ "id": 8 })))).unwrap_err(),
+        decode_inbound(&inbound(1, 7, hub, with(json!({ "id": 8 })))).unwrap_err(),
         WireError::IdMismatch { envelope: 7, body: 8 }
     );
     assert_eq!(
-        decode_inbound(&inbound(1, 7, "host-code.begin", with(json!({ "id": 7, "type": "host-code.settle" }))))
+        decode_inbound(&inbound(1, 7, hub, with(json!({ "id": 7, "type": "codepuppy.hub.status.request" }))))
             .unwrap_err(),
-        WireError::TypeMismatch { envelope: "host-code.begin".into(), body: "host-code.settle".into() }
+        WireError::TypeMismatch { envelope: hub.into(), body: "codepuppy.hub.status.request".into() }
     );
     assert!(matches!(
-        decode_inbound(&inbound(1, 7, "host-code.begin", json!({ "id": 7 }))).unwrap_err(),
+        decode_inbound(&inbound(1, 7, hub, json!({ "id": 7 }))).unwrap_err(),
         WireError::MalformedBody { .. }
     ));
     assert_eq!(
@@ -498,7 +821,7 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
 }
 
 #[test]
-fn notices_carry_fence_egress_and_shutdown_bodies() {
+fn notices_carry_fence_egress_and_stop_bodies() {
     let mut mux = mux();
     let fence = HostNotice::FenceRevision(FenceRevision {
         revision: 9,
@@ -510,8 +833,10 @@ fn notices_carry_fence_egress_and_shutdown_bodies() {
     let sent = body(&HostNotice::EgressProxy(egress).encode(&mut mux).unwrap());
     assert_eq!(sent["proxyUrl"], "http://127.0.0.1:7777");
     assert!(EgressProxyEnv::new("socks5://x", Vec::new()).is_err());
-    let sent = body(&HostNotice::Shutdown(ShutdownCommand { grace_ms: 5000 }).encode(&mut mux).unwrap());
-    assert_eq!((sent["kind"].as_str(), sent["graceMs"].as_u64()), (Some("shutdown"), Some(5000)));
+    // `SidecarStopCommand` is exactly `{ type: "stop" }`; the host keeps its own deadline.
+    let stop = HostNotice::Stop.encode(&mut mux).unwrap();
+    assert_eq!(body(&stop)["kind"], "stop");
+    assert_eq!(ts_body(&stop), json!({ "type": "stop" }));
 }
 
 #[test]

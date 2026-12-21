@@ -18,6 +18,8 @@ use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use crate::InstalledPackage;
 use crate::sha256::sha256;
 
+mod tree_order;
+
 /// Highest package grammar revision this kernel interprets.
 pub const KERNEL_REVISION: u32 = 9;
 /// Lowest grammar revision that may declare a native host-code executable (kernel revision 5).
@@ -257,9 +259,16 @@ pub enum KernelFeature {
 /// Closed set of admission findings.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AdmissionDiagnosticCode {
-    UnsupportedKernelRevision { required: u32, supported: u32 },
+    UnsupportedKernelRevision {
+        required: u32,
+        supported: u32,
+    },
     InvalidKernelRevision,
-    FeatureRequiresKernelRevision { feature: KernelFeature, required: u32, declared: u32 },
+    FeatureRequiresKernelRevision {
+        feature: KernelFeature,
+        required: u32,
+        declared: u32,
+    },
     InvalidPackageId,
     InvalidName,
     InvalidVersion,
@@ -267,18 +276,39 @@ pub enum AdmissionDiagnosticCode {
     InvalidPublisher,
     NoInstallScopes,
     DuplicateInstallScope,
-    ScopeNotSupported { requested: ScopeKind },
+    ScopeNotSupported {
+        requested: ScopeKind,
+    },
     InvalidArchivePath(PathViolation),
     DuplicatePath,
-    CaseCollision { other: String },
-    AncestorNotDirectory { ancestor: String },
-    InvalidMode { mode: u32 },
+    CaseCollision {
+        other: String,
+    },
+    AncestorNotDirectory {
+        ancestor: String,
+    },
+    InvalidMode {
+        mode: u32,
+    },
     SymlinkTargetInvalid,
     SymlinkEscape,
     SymlinkCycle,
     SymlinkInHostCodePackage,
-    ContentDigestMismatch { declared: ContentDigest, computed: ContentDigest },
-    TooManyComponents { max: usize, found: usize },
+    ContentDigestMismatch {
+        declared: ContentDigest,
+        computed: ContentDigest,
+    },
+    /// The declared digest differs from the computed one and the kernel's order of these two
+    /// paths depends on a character this validator cannot collate, so it cannot tell a different
+    /// node order from different content. The package is refused either way.
+    PathCollationUnsupported {
+        first: String,
+        second: String,
+    },
+    TooManyComponents {
+        max: usize,
+        found: usize,
+    },
     InvalidComponentId,
     DuplicateComponentId,
     InvalidComponentSource(PathViolation),
@@ -286,19 +316,26 @@ pub enum AdmissionDiagnosticCode {
     SkillSourceNotSkillManifest,
     HostCodeDeclarationMissing,
     HostCodeNotAllowedForKind,
-    RuntimeNotAllowedForKind { runtime: NativeRuntime },
+    RuntimeNotAllowedForKind {
+        runtime: NativeRuntime,
+    },
     HostCodeSourceKeyMissing,
     PolicyResourcesUndeclared,
     WildcardPrivilege,
     InvalidPolicyResource,
     DuplicatePolicyResource,
     NativeRuntimeRequiresFirstParty,
-    HostCodeRiskMismatch { declared: bool, actual: bool },
+    HostCodeRiskMismatch {
+        declared: bool,
+        actual: bool,
+    },
     InvalidOptionKey,
     OptionDefaultTypeMismatch,
     SensitiveOptionDefault,
     UnknownOption,
-    OptionTypeMismatch { expected: OptionKind },
+    OptionTypeMismatch {
+        expected: OptionKind,
+    },
     SecretInPlainOption,
     CredentialBindingForPlainOption,
     EmptyCredentialBinding,
@@ -361,43 +398,53 @@ impl AdmittedPackage {
 
 // ── content digest ───────────────────────────────────────────────────────────────────────
 
-/// Digest of one archive entry's identity, tagged by kind so a file, directory and symlink never
-/// share a digest and a mode change (execute bit) changes the package digest.
-fn entry_digest(node: &ArchiveNode) -> Sha256Digest {
-    let mut bytes = Vec::with_capacity(64);
-    match node {
-        ArchiveNode::Directory { mode } => {
-            bytes.extend_from_slice(b"directory\0");
-            bytes.extend_from_slice(&mode.to_be_bytes());
-        }
-        ArchiveNode::File { mode, bytes: size, digest } => {
-            bytes.extend_from_slice(b"file\0");
-            bytes.extend_from_slice(&mode.to_be_bytes());
-            bytes.extend_from_slice(&size.to_be_bytes());
-            bytes.extend_from_slice(digest.as_bytes());
-        }
+/// Canonical JSON (sorted keys) of one tree node, as `canonicalJson` in
+/// `packages/codepuppy-kernel/src/canonical-json.ts` writes a `TreeNode`.
+fn canonical_node(entry: &ArchiveEntry, out: &mut String) {
+    let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
+    let path = text(&entry.path);
+    let node = match &entry.node {
+        ArchiveNode::Directory { mode } => format!(r#"{{"kind":"directory","mode":{mode},"path":{path}}}"#),
+        ArchiveNode::File { mode, bytes, digest } => format!(
+            r#"{{"bytes":{bytes},"digest":"sha256:{}","kind":"file","mode":{mode},"path":{path}}}"#,
+            digest.to_hex()
+        ),
         ArchiveNode::Symlink { target } => {
-            bytes.extend_from_slice(b"symlink\0");
-            bytes.extend_from_slice(target.as_bytes());
+            format!(r#"{{"kind":"symlink","path":{path},"target":{}}}"#, text(target))
         }
-    }
-    sha256(&bytes)
+    };
+    out.push_str(&node);
 }
 
-/// Canonical package content digest: entries sorted by path bytes, each contributing
-/// `path UTF-8 ‖ NUL ‖ entry digest (32 bytes)`, hashed with SHA-256. Paths cannot contain NUL
-/// and entry digests are fixed width, so the encoding is unambiguous.
+/// The archive entries in the kernel's node order.
+fn kernel_sorted(archive: &[ArchiveEntry]) -> Vec<&ArchiveEntry> {
+    let mut sorted: Vec<&ArchiveEntry> = archive.iter().collect();
+    sorted.sort_by(|a, b| tree_order::kernel_order(&a.path, &b.path));
+    sorted
+}
+
+/// Package content digest, byte for byte `pluginTreeDigest` of the kernel
+/// (`packages/codepuppy-kernel/src/plugin-package.ts`): the nodes sorted by `localeCompare` of
+/// their paths, the canonical JSON array of the sorted nodes, SHA-256. The order is exact for
+/// printable-ASCII paths; see [`unresolved_tree_order`] for the rest.
 pub fn package_content_digest(archive: &[ArchiveEntry]) -> ContentDigest {
-    let mut records: Vec<(&str, Sha256Digest)> =
-        archive.iter().map(|entry| (entry.path.as_str(), entry_digest(&entry.node))).collect();
-    records.sort();
-    let mut canonical = Vec::with_capacity(records.len().saturating_mul(64));
-    for (path, digest) in records {
-        canonical.extend_from_slice(path.as_bytes());
-        canonical.push(0);
-        canonical.extend_from_slice(digest.as_bytes());
+    let mut canonical = String::from("[");
+    for (index, entry) in kernel_sorted(archive).into_iter().enumerate() {
+        if index > 0 {
+            canonical.push(',');
+        }
+        canonical_node(entry, &mut canonical);
     }
-    ContentDigest::new(sha256(&canonical))
+    canonical.push(']');
+    ContentDigest::new(sha256(canonical.as_bytes()))
+}
+
+/// Two paths whose kernel order depends on a character the validator cannot collate (accented
+/// letters, Han, Hangul and other non-ASCII text); `None` when [`package_content_digest`] is
+/// exactly the kernel's digest.
+pub fn unresolved_tree_order(archive: &[ArchiveEntry]) -> Option<(String, String)> {
+    let paths: Vec<&str> = kernel_sorted(archive).into_iter().map(|entry| entry.path.as_str()).collect();
+    tree_order::undecided_pair(&paths).map(|(first, second)| (first.to_owned(), second.to_owned()))
 }
 
 // ── path rules ───────────────────────────────────────────────────────────────────────────
@@ -974,10 +1021,11 @@ pub fn validate_package(request: &AdmissionRequest) -> Result<AdmittedPackage, A
     let contents = check_archive(&pkg.archive, host_code, &mut findings);
     let computed = package_content_digest(&pkg.archive);
     if computed != pkg.content_digest {
-        findings.push(
-            "/contentDigest",
-            AdmissionDiagnosticCode::ContentDigestMismatch { declared: pkg.content_digest, computed },
-        );
+        let code = match unresolved_tree_order(&pkg.archive) {
+            Some((first, second)) => AdmissionDiagnosticCode::PathCollationUnsupported { first, second },
+            None => AdmissionDiagnosticCode::ContentDigestMismatch { declared: pkg.content_digest, computed },
+        };
+        findings.push("/contentDigest", code);
     }
     let components = check_components(pkg, &contents, &mut findings);
     let options = check_options(request, &mut findings);

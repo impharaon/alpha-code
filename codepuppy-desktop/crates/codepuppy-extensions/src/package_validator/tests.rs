@@ -526,8 +526,120 @@ fn the_content_digest_is_deterministic_and_binds_every_entry() {
     )));
 }
 
-/// Computed independently with Python `hashlib` from the encoding documented on `package_content_digest`.
-const GOLDEN_DIGEST: &str = "888b87d4995e174d108d5181484e2afe9a01723b2a3ec66d1be774e9daff7e15";
+/// `pluginTreeDigest` of the kernel (`packages/codepuppy-kernel/src/plugin-package.ts`) for the
+/// same three nodes, computed by running the kernel under Bun.
+const GOLDEN_DIGEST: &str = "f041d46f724cbb380f7ecec893dcdafb541a0c8b6b665efc11fa9b5000ec3fd2";
+
+/// The preinstalled seed packages the desktop ships, each with the `treeDigest` the kernel
+/// computed for its tree.
+const PREINSTALL_SEED: &str = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/preinstall-seed.json");
+
+fn archive_of(tree: &serde_json::Value) -> Vec<ArchiveEntry> {
+    let text = |node: &serde_json::Value, key: &str| node[key].as_str().unwrap().to_owned();
+    let number = |node: &serde_json::Value, key: &str| node[key].as_u64().unwrap();
+    tree.as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            let entry = match node["kind"].as_str().unwrap() {
+                "directory" => ArchiveNode::Directory { mode: u32::try_from(number(node, "mode")).unwrap() },
+                "file" => ArchiveNode::File {
+                    mode: u32::try_from(number(node, "mode")).unwrap(),
+                    bytes: number(node, "bytes"),
+                    digest: Sha256Digest::parse_prefixed(&text(node, "digest")).unwrap(),
+                },
+                "symlink" => ArchiveNode::Symlink { target: text(node, "target") },
+                other => panic!("unknown node kind {other}"),
+            };
+            ArchiveEntry { path: text(node, "path"), node: entry }
+        })
+        .collect()
+}
+
+#[test]
+fn every_preinstalled_seed_package_digest_matches_the_kernel() {
+    let seed: serde_json::Value = serde_json::from_str(PREINSTALL_SEED).unwrap();
+    let mut matched = Vec::new();
+    for package in seed["packages"].as_array().unwrap() {
+        let manifest = &package["manifest"];
+        let archive = archive_of(&manifest["tree"]);
+        let declared =
+            ContentDigest::new(Sha256Digest::parse_prefixed(manifest["treeDigest"].as_str().unwrap()).unwrap());
+        let id = package["id"].as_str().unwrap();
+        assert_eq!(unresolved_tree_order(&archive), None, "{id}");
+        assert_eq!(package_content_digest(&archive), declared, "{id}");
+        matched.push(id.to_owned());
+    }
+    for id in ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"] {
+        assert!(matched.iter().any(|seen| seen == id), "{id} is not in the seed");
+    }
+}
+
+#[test]
+fn nodes_are_ordered_by_icu_root_collation_like_the_kernel() {
+    // Kernel order: a"q, agents, README.md, skills/a b, skills/a_b, skills/a-b/x, skills/a.md,
+    // skills/A.md, skills/a/b, skills/a~b, skills/a$b, skills/a10, skills/a2, skills/a9, Zeta.
+    // Byte order would put README.md and Zeta first and skills/a/b before skills/a-b/x.
+    let archive = vec![
+        file("skills/a/b", 0o644, b"1"),
+        file("README.md", 0o644, b"2"),
+        dir("agents"),
+        file("skills/a-b/x", 0o755, b"3"),
+        file("skills/a_b", 0o644, b""),
+        link("skills/A.md", "a/b"),
+        file("skills/a.md", 0o644, b"5"),
+        file("skills/a10", 0o644, b"6"),
+        file("skills/a2", 0o644, b"7"),
+        file("Zeta", 0o644, b"a"),
+        file("a\"q", 0o644, b"b"),
+        file("skills/a b", 0o644, b"c"),
+        file("skills/a~b", 0o644, b"d"),
+        file("skills/a$b", 0o644, b"e"),
+        file("skills/a9", 0o644, b"f"),
+    ];
+    assert_eq!(unresolved_tree_order(&archive), None);
+    assert_eq!(
+        package_content_digest(&archive).digest().to_hex(),
+        "c6de1598fa529192c4a0555f413159b24f19e94618d94fd4ab9f6ac4733edbd9"
+    );
+    // Non-ASCII text the validator cannot collate is fine while ASCII decides every order.
+    let decided = vec![
+        file("skills/文档/b.md", 0o644, b"b"),
+        file("skills/文档/a.md", 0o644, b"a"),
+        dir("skills/文档"),
+        file("README.md", 0o644, b"r"),
+    ];
+    assert_eq!(unresolved_tree_order(&decided), None);
+    assert_eq!(
+        package_content_digest(&decided).digest().to_hex(),
+        "c01ccbe20de8ac38b78ec13dab45201f680a037ec78b4e3e2a17a809b67a45bf"
+    );
+}
+
+#[test]
+fn an_order_decided_by_text_the_validator_cannot_collate_is_named_not_guessed() {
+    // The kernel sorts Hangul before Han (한국 before 中文), the reverse of code point order, so
+    // the code-point fallback cannot reproduce its digest.
+    let undecided = vec![file("docs/中文.md", 0o644, b"b"), file("docs/한국.md", 0o644, b"a")];
+    let kernel = "afbcd9b0ea690cc3a9f7637318cff10987f7c2848a721539badbe772f6407748";
+    assert_ne!(package_content_digest(&undecided).digest().to_hex(), kernel);
+    let pair = (String::from("docs/中文.md"), String::from("docs/한국.md"));
+    assert_eq!(unresolved_tree_order(&undecided), Some(pair.clone()));
+    let mut package = declarative_package(undecided.clone());
+    package.content_digest = ContentDigest::new(Sha256Digest::parse_hex(kernel).unwrap());
+    let rejected = rejection(&request(package));
+    let (first, second) = pair;
+    assert!(rejected.diagnostics.iter().any(|item| item.code
+        == AdmissionDiagnosticCode::PathCollationUnsupported { first: first.clone(), second: second.clone() }));
+    assert!(
+        !rejected
+            .diagnostics
+            .iter()
+            .any(|item| matches!(item.code, AdmissionDiagnosticCode::ContentDigestMismatch { .. }))
+    );
+    // A declared digest that agrees with the validator's order proves the order and is admitted.
+    assert!(validate_package(&request(declarative_package(undecided))).is_ok());
+}
 
 #[test]
 fn diagnostics_are_sorted_deduplicated_and_order_independent() {

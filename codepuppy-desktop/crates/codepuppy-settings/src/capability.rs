@@ -21,18 +21,20 @@ use serde_json::Value;
 use crate::jsonc::{EditError, JsoncError, parse_object, remove_member, set_member};
 use crate::sha256::revision_of;
 
-/// The top-level capability members an edit may touch.
+/// The top-level capability members an edit may touch, spelled as OpenCode 2 reads them. The
+/// retired singular `agent` is never written: the engine projection reports it as a legacy
+/// spelling of `agents`, so an edit to it would be saved and then not take effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CapabilityKey {
     Mcp,
     Instructions,
     Plugin,
-    Agent,
+    Agents,
     Permission,
 }
 
 impl CapabilityKey {
-    pub const ALL: [CapabilityKey; 5] = [Self::Mcp, Self::Instructions, Self::Plugin, Self::Agent, Self::Permission];
+    pub const ALL: [CapabilityKey; 5] = [Self::Mcp, Self::Instructions, Self::Plugin, Self::Agents, Self::Permission];
 
     /// The member name in the document.
     pub const fn member(self) -> &'static str {
@@ -40,7 +42,7 @@ impl CapabilityKey {
             Self::Mcp => "mcp",
             Self::Instructions => "instructions",
             Self::Plugin => "plugin",
-            Self::Agent => "agent",
+            Self::Agents => "agents",
             Self::Permission => "permission",
         }
     }
@@ -54,7 +56,7 @@ impl CapabilityKey {
                 .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|text| !text.is_empty())))
         };
         match self {
-            Self::Mcp | Self::Agent => named_objects(value),
+            Self::Mcp | Self::Agents => named_objects(value),
             Self::Instructions | Self::Plugin => strings(value),
             Self::Permission => value.is_object() || value.is_string(),
         }
@@ -356,7 +358,7 @@ mod tests {
                 CapabilityEditError::NotAnObject { revision: revision.clone() }
             };
             assert_eq!(error, expected, "{text:?}");
-            let edit = [CapabilityEdit::Set { key: CapabilityKey::Agent, value: json!({}) }];
+            let edit = [CapabilityEdit::Set { key: CapabilityKey::Agents, value: json!({}) }];
             assert_eq!(service.apply(&revision, &edit).unwrap_err(), expected);
             assert_eq!(service.ports.text().as_deref(), Some(text));
             assert_eq!(service.ports.commits(), 0);
@@ -377,7 +379,7 @@ mod tests {
         let cases = [
             (CapabilityKey::Mcp, json!(["docs"])),
             (CapabilityKey::Mcp, json!({ "docs": "remote" })),
-            (CapabilityKey::Agent, json!(true)),
+            (CapabilityKey::Agents, json!(true)),
             (CapabilityKey::Instructions, json!(["", "AGENTS.md"])),
             (CapabilityKey::Plugin, json!("notify")),
             (CapabilityKey::Permission, json!(3)),
@@ -403,15 +405,30 @@ mod tests {
 
     #[test]
     fn duplicate_members_make_their_edit_ambiguous() {
-        let text = "{\"agent\": {}, \"agent\": {\"x\": {}}}";
+        let text = "{\"agents\": {}, \"agents\": {\"x\": {}}}";
         let service = CapabilityEditService::new(Memory::with(text));
         let revision = service.read().unwrap().revision;
-        let edit = [CapabilityEdit::Set { key: CapabilityKey::Agent, value: json!({}) }];
+        let edit = [CapabilityEdit::Set { key: CapabilityKey::Agents, value: json!({}) }];
         assert_eq!(
             service.apply(&revision, &edit).unwrap_err(),
-            CapabilityEditError::AmbiguousKey { key: CapabilityKey::Agent, revision }
+            CapabilityEditError::AmbiguousKey { key: CapabilityKey::Agents, revision }
         );
         assert_eq!(service.ports.commits(), 0);
+    }
+
+    #[test]
+    fn agents_are_edited_under_the_opencode_2_member_and_a_legacy_agent_is_left_alone() {
+        let text = "{\n  \"agent\": { \"old\": {} }\n}\n";
+        let service = CapabilityEditService::new(Memory::with(text));
+        let view = service.read().unwrap();
+        assert!(!view.values.contains_key(&CapabilityKey::Agents), "the retired spelling is not read as agents");
+        let reviewer = json!({ "reviewer": { "mode": "subagent" } });
+        let edit = [CapabilityEdit::Set { key: CapabilityKey::Agents, value: reviewer.clone() }];
+        assert!(service.apply(&view.revision, &edit).unwrap().changed);
+        let stored: Value = serde_json::from_str(&service.ports.text().unwrap()).unwrap();
+        assert_eq!(stored["agents"], reviewer, "the edit lands where OpenCode 2 reads agents");
+        assert_eq!(stored["agent"], json!({ "old": {} }), "the user's legacy member is not rewritten");
+        assert_eq!(service.read().unwrap().values[&CapabilityKey::Agents], reviewer);
     }
 
     #[test]

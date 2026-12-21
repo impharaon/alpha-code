@@ -1,0 +1,311 @@
+//! Host-code supervision on a virtual clock: immediate import quarantine, planned stops never
+//! counted, the rolling crash threshold with explicit re-enable, and the sleep/wake grace window.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use codepuppy_contracts::ports::ManualClock;
+
+use super::*;
+
+const T0: i64 = 1_700_000_000_000;
+
+fn package(name: &str) -> PackageId {
+    PackageId::new(format!("opencode:{name}")).unwrap()
+}
+
+fn attempt(name: &str) -> HostCodeAttemptId {
+    HostCodeAttemptId::new(name).unwrap()
+}
+
+struct Rig {
+    clock: ManualClock,
+    supervisor: HostCodeSupervisor,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(T0)),
+            supervisor: HostCodeSupervisor::default(),
+        }
+    }
+
+    fn now(&self) -> UtcTimestamp {
+        self.clock.now_utc()
+    }
+
+    fn start(&mut self, generation: u64) -> EngineGeneration {
+        let generation = EngineGeneration::new(generation);
+        self.supervisor.engine_started(generation, &self.clock);
+        generation
+    }
+
+    fn begin(&mut self, id: &str, pkg: &str, generation: EngineGeneration) -> Result<(), SupervisorError> {
+        self.supervisor.begin_attempt(BeginAttempt {
+            attempt_id: attempt(id),
+            package_id: package(pkg),
+            generation,
+            started_at: self.now(),
+        })
+    }
+
+    fn activate(&mut self, id: &str, pkg: &str, generation: EngineGeneration) {
+        self.begin(id, pkg, generation).unwrap();
+        self.supervisor.import_settled(&attempt(id), &self.clock).unwrap();
+    }
+
+    fn crash(&mut self, generation: EngineGeneration, id: Option<&str>, reason: TripReason) -> Vec<SupervisorEvent> {
+        self.supervisor.report_crash(&CrashReport { generation, attempt: id.map(attempt), reason }, &self.clock)
+    }
+
+    fn phase(&self, id: &str) -> AttemptPhase {
+        self.supervisor.attempt(&attempt(id)).unwrap().phase
+    }
+
+    fn advance(&self, millis: u32) {
+        self.clock.advance_millis(millis);
+    }
+}
+
+fn quarantined(events: &[SupervisorEvent]) -> Vec<(PackageId, QuarantineState)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SupervisorEvent::PackageQuarantined { package, state } => Some((package.clone(), *state)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_import_crash_quarantines_immediately_and_excludes_later_generations() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "fragile", generation).unwrap();
+    let events = rig.crash(generation, Some("a1"), TripReason::ImportCrash);
+    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: TripReason::ImportCrash });
+    assert_eq!(
+        quarantined(&events),
+        vec![(
+            package("fragile"),
+            QuarantineState::Tripped { reason: TripReason::ImportCrash, tripped_at: rig.now(), attempts: 1 }
+        )]
+    );
+    assert!(rig.supervisor.excluded_packages().contains(&package("fragile")));
+    let next = rig.start(2);
+    assert_eq!(rig.begin("a2", "fragile", next), Err(SupervisorError::Quarantined));
+}
+
+#[test]
+fn any_crash_while_still_importing_is_attributed_with_certainty() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "loading", generation).unwrap();
+    rig.activate("b1", "settled", generation);
+    let events = rig.crash(generation, None, TripReason::SidecarUnexpectedExit);
+    assert_eq!(quarantined(&events).len(), 1, "only the importing package trips on one exit: {events:?}");
+    assert!(matches!(
+        rig.supervisor.quarantine_state(&package("loading")),
+        QuarantineState::Tripped { reason: TripReason::SidecarUnexpectedExit, attempts: 1, .. }
+    ));
+    assert_eq!(rig.supervisor.quarantine_state(&package("settled")), QuarantineState::Clear);
+    assert!(
+        events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::SidecarUnexpectedExit })
+    );
+}
+
+#[test]
+fn a_planned_stop_never_counts_as_a_crash() {
+    let mut rig = Rig::new();
+    for index in 1..=5u64 {
+        let generation = rig.start(index);
+        rig.activate(&format!("a{index}"), "steady", generation);
+        rig.supervisor.planned_stop(generation);
+        assert_eq!(rig.phase(&format!("a{index}")), AttemptPhase::PlannedStop);
+        assert!(rig.crash(generation, None, TripReason::SidecarUnexpectedExit).is_empty(), "exit after a planned stop");
+    }
+    assert_eq!(rig.supervisor.quarantine_state(&package("steady")), QuarantineState::Clear);
+    assert_eq!(rig.begin("again", "steady", EngineGeneration::new(1)), Err(SupervisorError::GenerationUnavailable));
+}
+
+#[test]
+fn repeated_crashes_inside_the_window_trip_and_only_the_user_can_reset() {
+    let mut rig = Rig::new();
+    let first = rig.start(1);
+    rig.activate("a1", "flaky", first);
+    let events = rig.crash(first, Some("a1"), TripReason::UncaughtException);
+    assert!(quarantined(&events).is_empty(), "one crash stays below the threshold");
+    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: TripReason::UncaughtException });
+
+    rig.advance(60_000);
+    let second = rig.start(2);
+    rig.activate("a2", "flaky", second);
+    let events = rig.crash(second, None, TripReason::SidecarUnexpectedExit);
+    assert_eq!(
+        quarantined(&events),
+        vec![(
+            package("flaky"),
+            QuarantineState::Tripped { reason: TripReason::RepeatedCrashThreshold, tripped_at: rig.now(), attempts: 2 }
+        )]
+    );
+    let third = rig.start(3);
+    assert_eq!(rig.begin("a3", "flaky", third), Err(SupervisorError::Quarantined));
+
+    rig.supervisor.reenable(&package("flaky")).unwrap();
+    assert_eq!(rig.supervisor.quarantine_state(&package("flaky")), QuarantineState::Clear);
+    assert_eq!(rig.supervisor.reenable(&package("flaky")), Err(SupervisorError::NotQuarantined));
+    // History was cleared with the quarantine: one new crash does not trip again.
+    let fourth = rig.start(4);
+    rig.activate("a4", "flaky", fourth);
+    assert!(quarantined(&rig.crash(fourth, Some("a4"), TripReason::UncaughtException)).is_empty());
+}
+
+#[test]
+fn crashes_outside_the_rolling_window_are_forgotten() {
+    let mut rig = Rig::new();
+    let first = rig.start(1);
+    rig.activate("a1", "rare", first);
+    rig.crash(first, Some("a1"), TripReason::UncaughtException);
+    rig.advance(600_001);
+    let second = rig.start(2);
+    rig.activate("a2", "rare", second);
+    assert!(quarantined(&rig.crash(second, Some("a2"), TripReason::UncaughtException)).is_empty());
+}
+
+#[test]
+fn an_upgrade_clears_the_old_versions_quarantine() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "fixed", generation).unwrap();
+    rig.crash(generation, Some("a1"), TripReason::ImportCrash);
+    rig.supervisor.package_upgraded(&package("fixed"));
+    let next = rig.start(2);
+    rig.begin("a2", "fixed", next).unwrap();
+}
+
+#[test]
+fn a_stalled_import_trips_and_stops_its_generation_without_blaming_bystanders() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("ok", "bystander", generation);
+    rig.begin("hang", "hanger", generation).unwrap();
+    rig.advance(30_000);
+    rig.supervisor.heartbeat(generation, &rig.clock);
+    assert!(rig.supervisor.tick(&rig.clock).is_empty());
+    rig.advance(30_000);
+    rig.supervisor.heartbeat(generation, &rig.clock);
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(matches!(
+        rig.supervisor.quarantine_state(&package("hanger")),
+        QuarantineState::Tripped { reason: TripReason::HandshakeTimeout, .. }
+    ));
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout }));
+    assert_eq!(rig.phase("ok"), AttemptPhase::PlannedStop, "collateral stop is a planned stop");
+    assert_eq!(rig.supervisor.quarantine_state(&package("bystander")), QuarantineState::Clear);
+}
+
+#[test]
+fn a_lost_heartbeat_fails_the_generation_and_counts_once_per_package() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("a1", "quiet", generation);
+    rig.advance(29_999);
+    assert!(rig.supervisor.tick(&rig.clock).is_empty());
+    rig.advance(1);
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
+    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: TripReason::HeartbeatStall });
+    assert!(quarantined(&events).is_empty(), "one stall is below the crash threshold");
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "a failed generation is judged once");
+}
+
+#[test]
+fn sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("live", "awake", generation);
+    rig.begin("loading", "importer", generation).unwrap();
+    rig.advance(10_000);
+    rig.supervisor.heartbeat(generation, &rig.clock);
+
+    rig.supervisor.notify_system_sleep();
+    rig.advance(3_600_000); // the lid stayed closed for an hour
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "nothing is judged while asleep");
+    rig.supervisor.notify_system_wake(&rig.clock);
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "nothing is judged on wake");
+    rig.advance(29_999);
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "still inside the grace window");
+    rig.advance(29_000);
+    assert!(rig.supervisor.tick(&rig.clock).is_empty(), "heartbeat basis is the end of the grace window");
+    assert_eq!(rig.phase("live"), AttemptPhase::Active);
+    assert_eq!(rig.phase("loading"), AttemptPhase::Importing);
+
+    // A heartbeat resumes normal supervision; a truly stalled import is still caught later.
+    rig.supervisor.heartbeat(generation, &rig.clock);
+    rig.advance(2_000);
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HandshakeTimeout }));
+    assert_eq!(rig.supervisor.quarantine_state(&package("awake")), QuarantineState::Clear);
+}
+
+#[test]
+fn a_heartbeat_inside_the_grace_window_keeps_the_stall_clock_at_its_end() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("live", "awake", generation);
+    rig.supervisor.notify_system_sleep();
+    rig.advance(600_000);
+    rig.supervisor.notify_system_wake(&rig.clock);
+    rig.advance(5_000);
+    rig.supervisor.heartbeat(generation, &rig.clock);
+    rig.advance(54_000); // 29 s after the grace window ended
+    assert!(rig.supervisor.tick(&rig.clock).is_empty());
+    rig.advance(1_000); // 30 s after the grace window ended
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
+}
+
+#[test]
+fn without_the_grace_window_the_same_sleep_would_have_tripped() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("live", "awake", generation);
+    rig.advance(3_600_000);
+    let events = rig.supervisor.tick(&rig.clock);
+    assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
+}
+
+#[test]
+fn active_attempts_become_healthy_after_the_healthy_period() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.activate("a1", "good", generation);
+    for _ in 0..5 {
+        rig.advance(12_000);
+        rig.supervisor.heartbeat(generation, &rig.clock);
+        let events = rig.supervisor.tick(&rig.clock);
+        if rig.phase("a1") == AttemptPhase::Healthy {
+            assert_eq!(events, vec![SupervisorEvent::AttemptHealthy { attempt: attempt("a1") }]);
+        }
+    }
+    assert_eq!(rig.phase("a1"), AttemptPhase::Healthy);
+    // A post-healthy engine exit still counts toward the window.
+    rig.crash(generation, None, TripReason::SidecarUnexpectedExit);
+    assert_eq!(rig.phase("a1"), AttemptPhase::Failed { trip_reason: TripReason::SidecarUnexpectedExit });
+}
+
+#[test]
+fn transitions_are_checked() {
+    let mut rig = Rig::new();
+    let generation = rig.start(1);
+    rig.begin("a1", "p", generation).unwrap();
+    assert_eq!(rig.begin("a1", "p", generation), Err(SupervisorError::DuplicateAttempt));
+    rig.supervisor.import_settled(&attempt("a1"), &rig.clock).unwrap();
+    assert_eq!(rig.supervisor.import_settled(&attempt("a1"), &rig.clock), Err(SupervisorError::InvalidTransition));
+    assert_eq!(rig.supervisor.import_settled(&attempt("zz"), &rig.clock), Err(SupervisorError::UnknownAttempt));
+    let restored = HostCodeSupervisor::default().with_quarantines([(
+        package("p"),
+        QuarantineState::Tripped { reason: TripReason::HeartbeatStall, tripped_at: rig.now(), attempts: 2 },
+    )]);
+    assert!(restored.excluded_packages().contains(&package("p")));
+}

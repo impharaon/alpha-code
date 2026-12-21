@@ -52,3 +52,25 @@ pub fn root(name: &str) -> (Root, ResolvedDataLayout, Arc<Counting>) {
             .unwrap();
     (Root(path), layout, Arc::new(Counting::default()))
 }
+
+/// The repository root, for published sources and samples.
+pub fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
+}
+
+/// Runs `script` with Bun from `packages/ui-mac`, so it imports the published TypeScript sources, with
+/// `env` set, and returns the JSON it prints. Bun is found through `BUN`, else on the `PATH`; without it
+/// the check fails rather than passing unrun.
+#[allow(clippy::unwrap_used, clippy::panic)]
+pub fn published_script(script: &str, env: &[(&str, &Path)]) -> serde_json::Value {
+    let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
+    let mut command = std::process::Command::new(&bun);
+    command.args(["-e", script]).current_dir(repo().join("packages/ui-mac"));
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap_or_else(|error| panic!("the published sources need Bun ({bun:?}): {error}"));
+    assert!(output.status.success(), "script failed: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("script printed {}", String::from_utf8_lossy(&output.stdout)))
+}

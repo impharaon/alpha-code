@@ -132,6 +132,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
             ..ViewProps::new(None)
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
+        ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
     ];
     for props in states {
         let tree = view(&props);
@@ -333,4 +334,122 @@ fn many_attachments_are_counted_after_the_chips() {
     assert_eq!(tree.validate(), Ok(()));
     assert!(matches!(tree.find("conversation/attachments-more"), Some(Node::Text { text, .. }) if text == "+3"));
     assert!(tree.find("conversation/chip-7").is_some());
+}
+
+/// The text of the mounted row that shows `text`, if one does.
+fn shown(rt: &Runtime<Window>, text: &str) -> bool {
+    rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+}
+
+#[test]
+fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
+    let refused =
+        ViewProps { submission: SubmissionState::Refused, draft: String::from("再试一次"), ..ViewProps::new(None) };
+    let mut rt = runtime(&refused, Locale::ZhCn);
+    let alert = element(&rt, "conversation/rejected");
+    assert_eq!(
+        (alert.role, alert.label.as_deref()),
+        ("alert", Some("这条消息没有发送，草稿已保留，可以修改后重新发送"))
+    );
+    for key in ["conversation/composer", "conversation/send"] {
+        let info = element(&rt, key);
+        assert!(!info.inert && !info.disabled, "{key} stays usable after a definite refusal");
+    }
+    // Sending the same draft again asks for a send.
+    let send = press(&mut rt, "conversation/send").unwrap();
+    assert_eq!(intent_action(&refused, send), Some(FeatureAction::Send));
+    // So does sending an edited draft, while a turn runs too.
+    let edited =
+        ViewProps { draft: String::from("改过的问题"), execution: ExecutionView::Running, ..refused.clone() };
+    assert_eq!(intent_action(&edited, UiIntent::Command("conversation.send")), Some(FeatureAction::Send));
+    assert_eq!(
+        intent_action(&edited, UiIntent::Command("conversation.send-queue")),
+        Some(FeatureAction::SendWith(PromptDelivery::Queue))
+    );
+    // An empty draft has nothing to send.
+    let empty = ViewProps { draft: String::from("  "), ..refused };
+    assert!(matches!(view(&empty).find("conversation/send"), Some(Node::Button { enabled: false, .. })));
+    assert_eq!(intent_action(&empty, UiIntent::Command("conversation.send")), None);
+    assert_eq!(view(&empty).validate(), Ok(()));
+}
+
+#[test]
+fn an_unconfirmed_send_is_only_reconciled_while_the_draft_stays_editable() {
+    let props =
+        ViewProps { submission: SubmissionState::Reconciling, draft: String::from("hi"), ..ViewProps::new(None) };
+    let rt = runtime(&props, Locale::EnUs);
+    let composer = element(&rt, "conversation/composer");
+    assert!(!composer.inert && !composer.disabled, "the draft stays editable");
+    assert!(element(&rt, "conversation/send").disabled, "nothing is resent automatically");
+    assert!(rt.find("conversation/rejected").is_none(), "an unconfirmed send is not called refused");
+    assert_eq!(intent_action(&props, UiIntent::Command("conversation.send")), None);
+    assert_eq!(intent_action(&props, UiIntent::Command("conversation.reconcile")), Some(FeatureAction::ReconcileNow));
+}
+
+#[test]
+fn history_controls_reach_the_first_message_and_return_to_the_latest() {
+    let many: Vec<TimelineItemView> =
+        (1..=40).map(|number| TimelineItemView::UserText { text: format!("消息 {number}") }).collect();
+    let mut props = ViewProps { timeline: many, ..ViewProps::new(None) };
+    assert_eq!((props.viewport_start(), props.following_tail()), (16, true));
+    let mut rt = runtime(&props, Locale::ZhCn);
+    let history = element(&rt, "conversation/history");
+    assert_eq!((history.role, history.label.as_deref()), ("listbox", Some("浏览对话记录")));
+    assert!(shown(&rt, "消息 40") && !shown(&rt, "消息 1"));
+    // At the tail only "earlier" moves the window.
+    assert!(!element(&rt, "conversation/history-older").disabled);
+    assert!(
+        element(&rt, "conversation/history-newer").disabled && element(&rt, "conversation/history-latest").disabled
+    );
+
+    // Two presses of "earlier" reach the first message.
+    for expected_start in [4, 0] {
+        let intent = press(&mut rt, "conversation/history-older").unwrap();
+        assert_eq!(intent_action(&props, intent), None, "moving the window is not a page action");
+        let scroll = scroll_intent(&props, intent).unwrap();
+        assert_eq!(scroll, TimelineScroll::Older);
+        props.anchor = props.scrolled(scroll);
+        assert_eq!((props.viewport_start(), props.following_tail()), (expected_start, false));
+        rt = runtime(&props, Locale::ZhCn);
+    }
+    assert!(shown(&rt, "消息 1") && !shown(&rt, "消息 40"));
+    assert!(element(&rt, "conversation/history-older").disabled, "nothing is earlier than the first message");
+    assert_eq!(scroll_intent(&props, UiIntent::Choose { listbox: "conversation/history", index: 0 }), None);
+
+    // "Later" moves back half a window; "latest" follows the newest message again.
+    let intent = press(&mut rt, "conversation/history-newer").unwrap();
+    props.anchor = props.scrolled(scroll_intent(&props, intent).unwrap());
+    assert_eq!(props.viewport_start(), 12);
+    rt = runtime(&props, Locale::ZhCn);
+    let intent = press(&mut rt, "conversation/history-latest").unwrap();
+    assert_eq!(scroll_intent(&props, intent), Some(TimelineScroll::Latest));
+    props.anchor = props.scrolled(TimelineScroll::Latest);
+    assert_eq!((props.anchor, props.viewport_start()), (TimelineAnchor::FollowTail, 16));
+    let rt = runtime(&props, Locale::ZhCn);
+    assert!(shown(&rt, "消息 40"));
+    assert!(element(&rt, "conversation/history-latest").disabled);
+}
+
+#[test]
+fn history_controls_show_only_when_there_is_somewhere_to_go() {
+    let short = ViewProps { timeline: timeline(), ..ViewProps::new(None) };
+    assert!(view(&short).find("conversation/history").is_none(), "one window holds the whole conversation");
+    assert_eq!(scroll_intent(&short, UiIntent::Choose { listbox: "conversation/history", index: 2 }), None);
+    // A window pinned away from the tail can always return to it.
+    let pinned = ViewProps { anchor: TimelineAnchor::Pinned { item: 0 }, ..short };
+    assert!(view(&pinned).find("conversation/history").is_some());
+    assert_eq!(
+        scroll_intent(&pinned, UiIntent::Choose { listbox: "conversation/history", index: 2 }),
+        Some(TimelineScroll::Latest)
+    );
+
+    // The anchor names the timeline item, past rows the page hides.
+    let mut items = vec![TimelineItemView::Reasoning { summary: String::from("隐藏的推理") }];
+    items.extend((0..30).map(|index| TimelineItemView::AssistantText { text: format!("第 {index} 段") }));
+    let hidden = ViewProps { timeline: items, ..ViewProps::new(None) };
+    assert_eq!(hidden.viewport_start(), 6);
+    assert_eq!(hidden.scrolled(TimelineScroll::Older), TimelineAnchor::Pinned { item: 1 });
+    for locale in Locale::ALL {
+        assert_eq!(I18nCatalog::new(locale).missing_keys(&view(&pinned)), Vec::<&str>::new(), "{locale:?}");
+    }
 }

@@ -147,48 +147,62 @@ terminate_probe() {
 # 内存:2026-12-21 实测(Apple M4,bun 1.4.4)单包峰值 RSS ui-mac 1.8G / ext 1.1G / core 0.9G / plugin 0.4G /
 # schema 0.2G / contracts-consumer 0.1G;六个同时跑,进程树 RSS 采样的总峰值约 3.5G,在 [5/14] 测试 worker 起来之前就已退出。
 # 同一台机满载下(load ~16)墙钟:串行约 5.7s → 并行约 4.2s(编译器自己也多线程,收益有限但不为零)。
-# 函数体是子 shell:自己的 trap 不覆盖调用方的 EXIT trap。中断(INT/TERM)时沿子进程树收掉六个作业
-# (非交互 bash 的后台作业忽略 SIGINT,不收就会留下孤儿 tsc),再以同一信号结束自己,让调用方照常按中断退出。
-typecheck_packages() (
-  out="$(mktemp -d)"
-  self="$(exec sh -c 'echo "$PPID"')" # 本子 shell 的 PID(macOS 自带 bash 3.2 没有 $BASHPID)
-  pids=()
-  labels=()
-  reap_jobs() {
-    for pid in ${pids[@]+"${pids[@]}"}; do terminate_probe "$pid"; done
-    wait 2>/dev/null
-    rm -rf "$out"
-  }
-  trap reap_jobs EXIT
-  trap 'reap_jobs; trap - EXIT INT; kill -INT "$self"' INT
-  trap 'reap_jobs; trap - EXIT TERM; kill -TERM "$self"' TERM
-  typecheck_job() { # <标签> <命令…>:后台跑,输出写 $out/<序号>.log,退出码与耗时写 $out/<序号>.rc
-    local n="${#labels[@]}"
-    labels+=("$1")
-    shift
-    ( t0="$(static_now)"; rc=0; "$@" >"$out/$n.log" 2>&1 || rc=$?; echo "$rc $(static_since "$t0")" >"$out/$n.rc" ) &
-    pids+=("$!")
-  }
+# 作业在**主 shell** 里起、在主 shell 里 `wait`(`#2042` R1):TERM/INT 只发给顶层 PID(`bin/check` 是 exec,同一个 PID)时,
+# 主 shell 正等着的若是一个前台子 shell,trap 要等那个子 shell 结束才执行 —— 六个作业就成了孤儿。`wait` 内建会被已设 trap 的
+# 信号打断,handler 立即沿子进程树收掉作业(非交互 bash 的后台作业忽略 SIGINT,不收就留下孤儿 tsc)、删输出目录,
+# 再以同一信号结束本进程,调用方照常按中断退出。INT/TERM trap 只在等待期间挂:脚本级 trap 会让其他前台步骤
+# (例如几分钟的测试)收到 TERM 后也拖到那一步跑完才退。正常结束与任何退出路径下的 EXIT trap 都走同一个 typecheck_reap。
+typecheck_pids=()
+typecheck_out=""
+typecheck_labels=()
+typecheck_reap() { # 幂等:终止仍在跑的作业、收尸、删输出目录
+  local pid
+  for pid in ${typecheck_pids[@]+"${typecheck_pids[@]}"}; do terminate_probe "$pid"; done
+  for pid in ${typecheck_pids[@]+"${typecheck_pids[@]}"}; do wait "$pid" 2>/dev/null; done
+  typecheck_pids=()
+  if [ -n "$typecheck_out" ]; then rm -rf "$typecheck_out"; fi
+  typecheck_out=""
+}
+# 全量门的 cleanup 与 static_check 会换掉这个 EXIT trap;它们各自先调 typecheck_reap。
+trap typecheck_reap EXIT
+typecheck_job() { # <标签> <命令…>:后台跑,输出写 $typecheck_out/<序号>.log,退出码与耗时写 $typecheck_out/<序号>.rc
+  local n="${#typecheck_labels[@]}"
+  typecheck_labels+=("$1")
+  shift
+  ( t0="$(static_now)"; rc=0; "$@" >"$typecheck_out/$n.log" 2>&1 || rc=$?; echo "$rc $(static_since "$t0")" >"$typecheck_out/$n.rc" ) &
+  typecheck_pids+=("$!")
+}
+typecheck_packages() {
+  local i rc secs saved_traps failed=()
+  typecheck_reap
+  typecheck_out="$(mktemp -d "${TMPDIR:-/tmp}/codepuppy-typecheck.XXXXXX")" || return 1
+  typecheck_labels=()
+  saved_traps="$(trap -p INT TERM)"
+  trap 'typecheck_reap; trap - INT; kill -INT $$' INT
+  trap 'typecheck_reap; trap - TERM; kill -TERM $$' TERM
   typecheck_job contracts-consumer bun run --cwd packages/codepuppy-contracts-consumer typecheck
   typecheck_job ext bun run --cwd packages/ext typecheck
   typecheck_job ui-mac bun run --cwd packages/ui-mac typecheck
   typecheck_job plugin bun run --cwd packages/plugin typecheck
   typecheck_job core bun run --cwd packages/core typecheck
   typecheck_job schema bun run --cwd packages/schema typecheck
-  wait
-  failed=()
-  for i in "${!labels[@]}"; do
+  wait "${typecheck_pids[@]}"
+  typecheck_pids=() # 已全部退出;清掉,免得之后按可能被复用的 PID 去终止别的进程
+  trap - INT TERM
+  eval "$saved_traps"
+  for i in "${!typecheck_labels[@]}"; do
     rc=1 secs="?" # 作业没留下退出码 ⇒ 按红算,不当成通过
-    [ -f "$out/$i.rc" ] && read -r rc secs <"$out/$i.rc"
-    echo "  ── typecheck ${labels[$i]} (exit ${rc}, ${secs}s)"
-    cat "$out/$i.log" 2>/dev/null
-    [ "$rc" = 0 ] || failed+=("${labels[$i]}")
+    [ -f "$typecheck_out/$i.rc" ] && read -r rc secs <"$typecheck_out/$i.rc"
+    echo "  ── typecheck ${typecheck_labels[$i]} (exit ${rc}, ${secs}s)"
+    cat "$typecheck_out/$i.log" 2>/dev/null
+    [ "$rc" = 0 ] || failed+=("${typecheck_labels[$i]}")
   done
+  typecheck_reap
   if [ "${#failed[@]}" -gt 0 ]; then
     echo "    ✗ typecheck 红的包:${failed[*]}(诊断在上面各自那一段)"
-    exit 1
+    return 1
   fi
-)
+}
 
 # [14/14] 的三档退出码(说明见该步):0 在基准内 / 2 闸响了不拦(记 warned)/ 其余 = 登记簿或度量作废。
 module_size_gate() {
@@ -244,7 +258,7 @@ static_check() {
   static_census_log="$(mktemp)"
   ( t0="$(static_now)"; rc=0; census_tests || rc=$?; static_since "$t0" >"$static_census_log.secs"; exit "$rc" ) >"$static_census_log" 2>&1 &
   static_census_pid=$!
-  trap 'terminate_probe "$static_census_pid"; wait "$static_census_pid" 2>/dev/null; rm -f "$static_census_log" "$static_census_log.secs"' EXIT
+  trap 'typecheck_reap; terminate_probe "$static_census_pid"; wait "$static_census_pid" 2>/dev/null; rm -f "$static_census_log" "$static_census_log.secs"' EXIT
   static_step "[1/14] north-star guard (zero upstream edits; local origin refs, no fetch)" bash scripts/north-star-guard.sh --no-fetch
   static_step "[native] desktop architecture G1-G4" bun scripts/native-architecture/check.ts
   static_step "[3/14] no literal NUL bytes in version-controlled files" docs_gate_nul
@@ -374,6 +388,7 @@ export GATE_REPORT_DIR
 probe_pids=()
 cleanup() {
   # 非交互 bash 的后台作业忽略 SIGINT;父进程退出时显式终止每个探针及其直接子进程。
+  typecheck_reap
   for pid in ${probe_pids[@]+"${probe_pids[@]}"}; do
     terminate_probe "$pid"
     wait "$pid" 2>/dev/null || true

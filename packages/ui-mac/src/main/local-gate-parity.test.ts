@@ -28,7 +28,7 @@
 // 删掉本文件会失去什么:上面七条全部退回「靠人记得」。CI 改一个 job/步骤名、加一步、
 // 或者有人把 codepuppy-check 的某一步删掉,都不再有任何东西变红。
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
@@ -656,4 +656,122 @@ describe("`#1662` 本地门的 bun 版本前置步", () => {
     expect(unpinned.out).toContain("读不出")
     expect(unpinned.out).not.toContain("[1/14]")
   })
+})
+
+// ── `#2042` R1:中断顶层进程时 [4/14] 的六个 typecheck 作业一起收掉 ────────────────────────────────
+// `bin/check` 是 exec,顶层 PID 就是本脚本。中断只发给这个 PID(而不是整个进程组)时,此前的实现把六个作业放在一个前台
+// 子 shell 里:主 shell 的 trap 要等那个子 shell 跑完才执行,而子 shell 自己收不到信号 —— TERM 下顶层当场退出、六个 tsc
+// 成了孤儿、输出目录留在 TMPDIR;INT 下顶层一直等到作业自己跑完。下面跑**脚本本体**(--static,经 [1]/[native]/[3] 走到
+// [4]):假 bun 的 typecheck 记下自己的 PID 后 sleep 60,六个都起来之后只对顶层 PID 发信号。
+describe("`#2042` 中断顶层进程时 [4/14] 的六个 typecheck 作业一起收掉", () => {
+  const PINNED_BUN = /^bun@(.+)$/.exec(JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8")).packageManager ?? "")?.[1]
+  const OUT_DIR_PREFIX = "codepuppy-typecheck."
+
+  // <typecheck 分支的 sh 片段>:其余 bun 调用(--version 除外)一律失败,让 [native] 等步骤快速结束。
+  function fixture(typecheck: (files: { pids: string; seen: string }) => string) {
+    const root = mkdtempSync(join(tmpdir(), "codepuppy-typecheck-signal-"))
+    const bin = join(root, ".fake-bin")
+    const tmp = join(root, "tmp")
+    const files = { pids: join(root, "typecheck-pids"), seen: join(root, "tmpdir-during-typecheck") }
+    for (const dir of [join(root, "scripts"), bin, tmp]) mkdirSync(dir, { recursive: true })
+    for (const f of ["scripts/codepuppy-check.sh", "scripts/docs-gates.sh", "package.json"]) {
+      copyFileSync(resolve(REPO_ROOT, f), join(root, f))
+    }
+    writeFileSync(
+      join(bin, "bun"),
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo ${PINNED_BUN}; exit 0; fi\ncase "$*" in *" typecheck") ${typecheck(files)} ;; esac\nexit 1\n`,
+    )
+    chmodSync(join(bin, "bun"), 0o755)
+    const env = {
+      PATH: `${bin}:/usr/bin:/bin`,
+      HOME: root,
+      TMPDIR: tmp,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+      CODEPUPPY_HOOKS_DISABLE: "1",
+    }
+    expect(Bun.spawnSync(["git", "init", "-q"], { cwd: root, env }).exitCode).toBe(0)
+    return { root, tmp, env, ...files }
+  }
+  const outDirs = (tmp: string) => readdirSync(tmp).filter((n) => n.startsWith(OUT_DIR_PREFIX))
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  async function poll(cond: () => boolean, ms: number) {
+    const deadline = Date.now() + ms
+    while (!cond()) {
+      if (Date.now() > deadline) return false
+      await Bun.sleep(25)
+    }
+    return true
+  }
+
+  test.each(["SIGTERM", "SIGINT"] as const)(
+    "%s 只发给顶层 PID ⇒ 顶层按该信号退出、六个作业一个不剩、输出目录删掉",
+    async (signal) => {
+      expect(PINNED_BUN, "根 package.json 没有 packageManager: bun@<版本> —— 本次测量作废").toBeTruthy()
+      const fx = fixture(({ pids }) => `echo $$ >> ${JSON.stringify(pids)}; exec sleep 60`)
+      // 输出写文件而不是管道:没收掉的作业会继承并占住管道,读管道就要等到它们自己退出。
+      const log = join(fx.root, "check.log")
+      const proc = Bun.spawn(["bash", "scripts/codepuppy-check.sh", "--static"], {
+        cwd: fx.root,
+        env: fx.env,
+        stdout: Bun.file(log),
+        stderr: Bun.file(`${log}.err`),
+      })
+      let jobs: number[] = []
+      try {
+        const started = await poll(() => {
+          jobs = existsSync(fx.pids) ? readFileSync(fx.pids, "utf8").split("\n").filter(Boolean).map(Number) : []
+          return jobs.length >= 6
+        }, 20_000)
+        expect(started, `六个假 typecheck 没都起来(${jobs.length}/6)—— 夹具没走到 [4/14],本次测量作废`).toBe(true)
+        const dirsWhileRunning = outDirs(fx.tmp)
+        proc.kill(signal)
+        const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)])
+        expect(exited, `顶层收到 ${signal} 后没有退出 —— 它在等六个作业自己跑完`).toBe(true)
+        // 作业 exec 成了 sleep;被终止后若一时成了孤儿僵尸,由 launchd 收,给它一点时间。
+        await poll(() => !jobs.some(alive), 3_000)
+        expect(jobs.filter(alive), "顶层退出后仍活着的 typecheck 作业").toEqual([])
+        expect(proc.signalCode, readFileSync(log, "utf8") + readFileSync(`${log}.err`, "utf8")).toBe(signal)
+        expect(dirsWhileRunning, "跑的时候 TMPDIR 下没有 typecheck 输出目录 —— 下一条断言测不到东西").toHaveLength(1)
+        expect(outDirs(fx.tmp), "中断后留下的 typecheck 输出目录").toEqual([])
+      } finally {
+        proc.kill("SIGKILL")
+        for (const pid of jobs) {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {}
+        }
+        rmSync(fx.root, { recursive: true, force: true })
+      }
+    },
+    60_000,
+  )
+
+  test("控制组:正常跑完 ⇒ 每包一段、红的包逐个点名、输出目录在跑时存在、结束后删掉", () => {
+    expect(PINNED_BUN).toBeTruthy()
+    const fx = fixture(
+      ({ seen }) =>
+        `ls "$TMPDIR" >> ${JSON.stringify(seen)}; case "$3" in packages/ext|packages/core) echo "planted error in $3"; exit 2 ;; esac; exit 0`,
+    )
+    try {
+      const r = Bun.spawnSync(["bash", "scripts/codepuppy-check.sh", "--static"], { cwd: fx.root, env: fx.env })
+      const out = `${r.stdout.toString()}${r.stderr.toString()}`
+      expect(r.exitCode, out).toBe(1)
+      expect(out).toContain("── typecheck ext (exit 2,")
+      expect(out).toContain("planted error in packages/ext")
+      expect(out).toContain("── typecheck schema (exit 0,")
+      expect(out).toContain("✗ typecheck 红的包:ext core")
+      expect(readFileSync(fx.seen, "utf8"), "typecheck 跑的时候输出目录不在 TMPDIR 下").toContain(OUT_DIR_PREFIX)
+      expect(outDirs(fx.tmp), "跑完留下的 typecheck 输出目录").toEqual([])
+    } finally {
+      rmSync(fx.root, { recursive: true, force: true })
+    }
+  }, 60_000)
 })

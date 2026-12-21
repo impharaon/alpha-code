@@ -18,7 +18,8 @@ use codepuppy_contracts::models::{
 pub use recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
-    check_selected_model, is_byok_engine_id, preferred_model_ref, preflight_block_reason, resolve_default_model,
+    check_selected_model, is_byok_engine_id, model_choices, preferred_model_ref, preflight_block_reason,
+    resolve_default_model,
 };
 pub use service::{AccountFacts, CatalogFacts, ModelsService};
 

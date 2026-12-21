@@ -40,6 +40,17 @@ fn ordinary_send_queues_and_dock_insert_steers() {
 }
 
 #[test]
+fn a_followup_send_carries_the_users_followup_preference() {
+    let ids = SequentialIdMint::default();
+    for followup in [PromptDelivery::Queue, PromptDelivery::Steer] {
+        let origin = PromptOrigin::for_followup(followup);
+        assert_eq!(origin.delivery(), followup);
+        let next = PromptInput { origin, ..input(Some("ses_a")) };
+        assert_eq!(prepare_submission(None, next, &ids).unwrap().delivery, followup);
+    }
+}
+
+#[test]
 fn unchanged_content_reuses_session_and_message_ids() {
     let ids = SequentialIdMint::default();
     let first = prepare_submission(None, input(Some("ses_a")), &ids).unwrap();

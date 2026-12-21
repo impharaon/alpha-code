@@ -6,7 +6,7 @@
 use codepuppy_contracts::entities::I18nKey;
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason};
 use codepuppy_contracts::primitives::AmbiguousCause;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::SettingsWriteError;
 
 use crate::Node;
@@ -93,6 +93,14 @@ messages! {
     NavModels = "nav.models" { zh: "模型", en: "Models" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
     StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
+    StatusFollowupQueue = "app.status.followup-queue" {
+        zh: "回答进行中继续发送：排队",
+        en: "Sending while answering: queue"
+    }
+    StatusFollowupSteer = "app.status.followup-steer" {
+        zh: "回答进行中继续发送：插入",
+        en: "Sending while answering: steer"
+    }
 
     // ── models ──────────────────────────────────────────────────────────────────────────
     ModelsPickerOpen = "models.picker.open" { zh: "选择模型", en: "Choose model" }
@@ -143,6 +151,14 @@ messages! {
     SettingsNewChatModelLabel = "settings.new-chat-model.label" { zh: "新对话默认模型", en: "Default model for new chats" }
     SettingsNewChatModelAutomatic = "settings.new-chat-model.automatic" { zh: "自动", en: "Automatic" }
     SettingsRepair = "settings.repair" { zh: "修复设置文件", en: "Repair settings file" }
+    SettingsHealthUiInvalid = "settings.health.ui-invalid" {
+        zh: "设置文件里的界面偏好无效，其余设置照常可用。修复会先备份原文件，再恢复默认偏好",
+        en: "The interface preferences in the settings file are invalid; other settings still work. Repair backs up the file first, then restores the default preferences."
+    }
+    SettingsHealthCorrupt = "settings.health.corrupt" {
+        zh: "设置文件已损坏，暂时使用默认值。修复会先备份原文件，再重建设置文件",
+        en: "The settings file is damaged and defaults are in use. Repair backs up the file first, then rebuilds it."
+    }
     SettingsErrorInvalidInput = "settings.error.invalid-input" {
         zh: "这个值无效，没有保存",
         en: "That value is invalid and wasn’t saved."
@@ -173,6 +189,29 @@ messages! {
         en: "Ask anything, type / for commands, @ to add context…"
     }
     ConversationSend = "conversation.send" { zh: "发送", en: "Send" }
+    ConversationSendQueue = "conversation.send-queue" { zh: "排队发送", en: "Send to queue" }
+    ConversationSendSteer = "conversation.send-steer" { zh: "插入发送", en: "Steer now" }
+    ConversationReconcileNow = "conversation.reconcile" { zh: "核实发送结果", en: "Check whether it was sent" }
+    ConversationEngineOffline = "conversation.engine-offline" {
+        zh: "引擎尚未连接，草稿已保留，没有发送",
+        en: "The engine isn’t connected yet. Your draft is kept and nothing was sent."
+    }
+    ConversationRejectedConflict = "conversation.rejected.conflict" {
+        zh: "会话状态已变化，这条消息没有发送，草稿已保留",
+        en: "The session changed, so this message wasn’t sent. Your draft is kept."
+    }
+    ConversationRejectedInvalid = "conversation.rejected.invalid" {
+        zh: "这条消息无法发送，草稿已保留，请检查内容后重试",
+        en: "This message couldn’t be sent. Your draft is kept; check it and try again."
+    }
+    ConversationRejectedSessionGone = "conversation.rejected.session-gone" {
+        zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
+        en: "This session no longer exists. Your draft is kept; send it in a new session."
+    }
+    ConversationRejectedSelection = "conversation.rejected.selection" {
+        zh: "所选模型或助手不可用，这条消息没有发送，草稿已保留",
+        en: "The selected model or agent isn’t available, so this message wasn’t sent. Your draft is kept."
+    }
     ConversationReconciling = "conversation.reconciling" {
         zh: "暂未核实刚才的发送是否已受理，输入内容已保留，不会自动重发",
         en: "Not yet confirmed whether your last message was accepted. Your draft is kept and won’t be resent automatically."
@@ -250,6 +289,32 @@ impl Message {
             SettingsWriteError::ReadFailed => Self::SettingsErrorReadFailed,
             SettingsWriteError::RevisionConflict => Self::SettingsErrorRevisionConflict,
             SettingsWriteError::WriteFailed => Self::SettingsErrorWriteFailed,
+        }
+    }
+
+    /// The status line naming the follow-up delivery in effect.
+    pub const fn status_followup(delivery: PromptDelivery) -> Message {
+        match delivery {
+            PromptDelivery::Queue => Self::StatusFollowupQueue,
+            PromptDelivery::Steer => Self::StatusFollowupSteer,
+        }
+    }
+
+    /// The explicit send control for `delivery`.
+    pub const fn send_with(delivery: PromptDelivery) -> Message {
+        match delivery {
+            PromptDelivery::Queue => Self::ConversationSendQueue,
+            PromptDelivery::Steer => Self::ConversationSendSteer,
+        }
+    }
+
+    /// Alert shown when the engine definitely refused a submission; the draft is kept.
+    pub const fn send_rejected(error: DefiniteSendError) -> Message {
+        match error {
+            DefiniteSendError::Conflict => Self::ConversationRejectedConflict,
+            DefiniteSendError::InvalidRequest => Self::ConversationRejectedInvalid,
+            DefiniteSendError::SessionNotFound => Self::ConversationRejectedSessionGone,
+            DefiniteSendError::SelectionFailed => Self::ConversationRejectedSelection,
         }
     }
 
@@ -336,10 +401,21 @@ impl I18nCatalog {
             Node::Text { .. } => None,
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
+            | Node::Alert { message, .. }
             | Node::Button { message, .. }
             | Node::Switch { message, .. }
-            | Node::Listbox { message, .. }
             | Node::Textbox { message, .. } => Some(*message),
+            Node::Listbox { message, choices, .. } => {
+                if self.resolve_str(message).is_none() {
+                    missing.push(message);
+                }
+                for key in choices.iter().filter_map(crate::Choice::message_key) {
+                    if self.resolve_str(key).is_none() {
+                        missing.push(key);
+                    }
+                }
+                None
+            }
         };
         if let Some(key) = message.filter(|key| self.resolve_str(key).is_none()) {
             missing.push(key);

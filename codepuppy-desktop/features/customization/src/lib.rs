@@ -31,12 +31,7 @@ pub fn view(props: &ViewProps) -> Node {
             choices: props
                 .packages
                 .iter()
-                .map(|row| Choice {
-                    key: "customization/package",
-                    label: row.name.clone(),
-                    selected: row.enabled,
-                    enabled: true,
-                })
+                .map(|row| Choice::text("customization/package", row.name.clone(), row.enabled, true))
                 .collect(),
         }]
     };

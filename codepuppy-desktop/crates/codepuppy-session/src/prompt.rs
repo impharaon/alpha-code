@@ -17,6 +17,15 @@ pub enum PromptOrigin {
 }
 
 impl PromptOrigin {
+    /// The origin of a composer send while an answer may still be running: it follows the
+    /// user's `general.followup` preference (`Queue` joins the queue, `Steer` inserts now).
+    pub const fn for_followup(followup: PromptDelivery) -> PromptOrigin {
+        match followup {
+            PromptDelivery::Queue => Self::Composer,
+            PromptDelivery::Steer => Self::DockImmediateInsert,
+        }
+    }
+
     pub const fn delivery(self) -> PromptDelivery {
         match self {
             Self::Composer => PromptDelivery::Queue,

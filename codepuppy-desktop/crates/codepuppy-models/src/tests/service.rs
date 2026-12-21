@@ -247,3 +247,53 @@ fn registration_source_can_be_swapped_at_runtime() {
     assert_eq!(models.snapshot().engine.facts, EngineModelFacts::NotReady);
     assert_eq!(models.snapshot().preflight, Some(PreflightBlockReason::NotReady));
 }
+
+#[test]
+fn choices_list_platform_then_local_keyed_byok_then_registered_models_with_selection_verdicts() {
+    let registered = vec![
+        mref(PLATFORM, "claude-sonnet-5"),
+        mref(PLATFORM, "uncatalogued-paid"),
+        mref("zhipuai-byok", "glm-4.5-air"),
+        mref("openrouter-byok", "anthropic/claude"),
+        mref("my-endpoint", "qwen-local"),
+    ];
+    let (mut models, _) = service(Ok(facts(1, registered)));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &["zhipuai-byok"]))).unwrap();
+    let signed_out = models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap().clone();
+    let listed: Vec<(ModelSource, &str, &str, bool)> = signed_out
+        .choices
+        .iter()
+        .map(|c| (c.key.source, c.key.provider_id.as_str(), c.key.model_id.as_str(), c.selectable))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (ModelSource::Platform, PLATFORM, "claude-fable-5", false),
+            (ModelSource::Platform, PLATFORM, "claude-sonnet-5", false),
+            (ModelSource::Platform, PLATFORM, "deepseek-v4-flash", false),
+            (ModelSource::Byok, "zhipuai-byok", "glm-4.5-air", true),
+            (ModelSource::Byok, "openrouter-byok", "anthropic/claude", true),
+            (ModelSource::Custom, "my-endpoint", "qwen-local", true),
+        ],
+        "an uncatalogued platform model is never offered; a registered BYOK model is listed once"
+    );
+    assert_eq!(signed_out.choices[0].name, "Claude Fable 5");
+    // Signing in with a usable account makes the platform models selectable; nothing else moves.
+    let signed_in = models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert!(signed_in.choices.iter().all(|choice| choice.selectable));
+    assert_eq!(signed_in.choices.len(), 6);
+}
+
+#[test]
+fn choices_keep_a_local_keyed_byok_model_the_engine_has_not_registered() {
+    let (mut models, source) = service(Ok(facts(1, engine_with_ds())));
+    models.refresh().unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let snapshot = models.apply(Command::CatalogChanged(catalog_facts(&[], &["zhipuai-byok"]))).unwrap();
+    let byok = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    assert!(snapshot.choices.iter().any(|choice| choice.key == byok && choice.selectable), "#595");
+    source.set(Ok(facts(2, Vec::new())));
+    let snapshot = models.refresh().unwrap();
+    assert!(snapshot.choices.iter().any(|choice| choice.key == byok), "an empty registration keeps it listed");
+}

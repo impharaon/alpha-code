@@ -383,33 +383,26 @@ fn settings_page(followup: PromptDelivery, auto_save: bool) -> Node {
                 key: "settings/followup",
                 message: "settings.followup.label",
                 choices: vec![
-                    Choice {
-                        key: "settings/followup-queue",
-                        label: String::from("排队"),
-                        selected: followup == PromptDelivery::Queue,
-                        enabled: true,
-                    },
-                    Choice {
-                        key: "settings/followup-steer",
-                        label: String::from("插入"),
-                        selected: followup == PromptDelivery::Steer,
-                        enabled: true,
-                    },
+                    Choice::message(
+                        "settings/followup-queue",
+                        "settings.followup.queue",
+                        followup == PromptDelivery::Queue,
+                        true,
+                    ),
+                    Choice::message(
+                        "settings/followup-steer",
+                        "settings.followup.steer",
+                        followup == PromptDelivery::Steer,
+                        true,
+                    ),
                 ],
             },
             Node::Listbox {
                 key: "models/list",
                 message: "models.list.label",
                 choices: vec![
-                    Choice {
-                        key: "models/option",
-                        label: String::from("深度求索 Chat"),
-                        selected: true,
-                        enabled: true,
-                    },
-                    Choice {
-                        key: "models/option", label: String::from("不可用模型"), selected: false, enabled: false
-                    },
+                    Choice::text("models/option", "深度求索 Chat", true, true),
+                    Choice::text("models/option", "不可用模型", false, false),
                 ],
             },
             Node::Switch {

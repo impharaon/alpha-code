@@ -18,6 +18,9 @@ pub enum Command {
     SurfaceSettings,
     ModelPickerToggle,
     ConversationSend,
+    ConversationSendQueue,
+    ConversationSendSteer,
+    ConversationReconcile,
     ThemeToggle,
     SettingsRepair,
     WorkspaceChoose,
@@ -26,12 +29,15 @@ pub enum Command {
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 9] = [
+    pub const ALL: [Command; 12] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
         Command::ModelPickerToggle,
         Command::ConversationSend,
+        Command::ConversationSendQueue,
+        Command::ConversationSendSteer,
+        Command::ConversationReconcile,
         Command::ThemeToggle,
         Command::SettingsRepair,
         Command::WorkspaceChoose,
@@ -46,6 +52,9 @@ impl Command {
             Self::SurfaceSettings => "settings.open",
             Self::ModelPickerToggle => "models.picker.toggle",
             Self::ConversationSend => "conversation.send",
+            Self::ConversationSendQueue => "conversation.send-queue",
+            Self::ConversationSendSteer => "conversation.send-steer",
+            Self::ConversationReconcile => "conversation.reconcile",
             Self::ThemeToggle => "theme.toggle",
             Self::SettingsRepair => "settings.repair",
             Self::WorkspaceChoose => "workspace.choose",
@@ -72,6 +81,9 @@ impl Command {
             Self::SurfaceSettings => "mod+comma",
             Self::ModelPickerToggle => "mod+shift+m",
             Self::ConversationSend => "mod+enter",
+            // The explicit deliveries and the read-only check are buttons; `mod+enter` follows the
+            // user's follow-up preference.
+            Self::ConversationSendQueue | Self::ConversationSendSteer | Self::ConversationReconcile => "",
             Self::ThemeToggle => "mod+shift+l",
             Self::SettingsRepair => "",
             Self::WorkspaceChoose => "mod+o",
@@ -87,6 +99,9 @@ impl Command {
             Self::SurfaceSettings => Message::NavSettings,
             Self::ModelPickerToggle => Message::ModelsPickerOpen,
             Self::ConversationSend => Message::ConversationSend,
+            Self::ConversationSendQueue => Message::ConversationSendQueue,
+            Self::ConversationSendSteer => Message::ConversationSendSteer,
+            Self::ConversationReconcile => Message::ConversationReconcileNow,
             Self::ThemeToggle => Message::CommandThemeToggle,
             Self::SettingsRepair => Message::SettingsRepair,
             Self::WorkspaceChoose => Message::WorkspaceChoose,

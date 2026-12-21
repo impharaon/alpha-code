@@ -10,7 +10,7 @@ use crate::commands::Command;
 use crate::i18n::I18nCatalog;
 use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{BannerRole, action_button, info_banner, switch_control, text_preview_box};
-use crate::{Choice, Node, Role};
+use crate::{Choice, ChoiceLabel, Node, Role};
 
 /// What a press on a rendered node asks the application to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +36,14 @@ impl UiIntent {
 pub struct RenderContext<'a> {
     pub catalog: &'a I18nCatalog,
     pub theme: &'a DesktopTheme,
+}
+
+/// The text a choice shows in `catalog`'s locale.
+pub fn choice_text(choice: &Choice, catalog: &I18nCatalog) -> String {
+    match &choice.label {
+        ChoiceLabel::Message(message) => catalog.text_or_key(message).to_owned(),
+        ChoiceLabel::Text(text) => text.clone(),
+    }
 }
 
 /// Key of the option at `index` of a listbox. Choices that share a key get the index appended
@@ -81,6 +89,7 @@ where
             .color(palette.text_primary.color())
             .wrap(),
         Node::Notice { key, message } => info_banner(key, BannerRole::Status, say(message), "", Tone::Info, theme),
+        Node::Alert { key, message } => info_banner(key, BannerRole::Alert, say(message), "", Tone::Warning, theme),
         Node::Button { key, message, command, enabled } => {
             let dispatch = Rc::clone(dispatch);
             let command = *command;
@@ -98,7 +107,8 @@ where
         Node::Listbox { key, message, choices } => {
             col().key(*key).role(Role::Listbox.aria()).label(say(message)).w_full().gap(theme.space(1)).children(
                 choices.iter().enumerate().map(|(index, choice)| {
-                    listbox_option(key, &option_key(choices, index), index, choice, theme, dispatch)
+                    let label = choice_text(choice, context.catalog);
+                    listbox_option(key, &option_key(choices, index), index, choice, label, theme, dispatch)
                 }),
             )
         }
@@ -106,11 +116,13 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "one rendered option is these facts together")]
 fn listbox_option<S, F>(
     listbox: &'static str,
     key: &str,
     index: usize,
     choice: &Choice,
+    label: String,
     theme: &DesktopTheme,
     dispatch: &Rc<F>,
 ) -> El
@@ -128,7 +140,7 @@ where
     let option = row()
         .key(key)
         .role(Role::Option.aria())
-        .label(choice.label.clone())
+        .label(label.clone())
         .focusable(true)
         .a11y_selected(choice.selected)
         .disabled(!choice.enabled)
@@ -136,7 +148,7 @@ where
         .padding(theme.space(2))
         .radius(theme.radius())
         .fill(fill.color())
-        .child(text(choice.label.clone()).font(type_scale.regular(type_scale.body)).color(ink.color()).a11y_hidden());
+        .child(text(label).font(type_scale.regular(type_scale.body)).color(ink.color()).a11y_hidden());
     if choice.enabled {
         let dispatch = Rc::clone(dispatch);
         option.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox, index }))

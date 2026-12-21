@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, PreflightBlockReason, ProviderId, ReasoningVariantId,
-    ResolvedModel, SelectedInvalidReason, SelectedVerdict,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, PreflightBlockReason,
+    ProviderId, ReasoningVariantId, ResolvedModel, SelectedInvalidReason, SelectedVerdict,
 };
+
+use crate::ModelChoice;
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
 const BYOK_ENGINE_SUFFIX: &str = "-byok";
@@ -258,4 +260,50 @@ pub fn preflight_block_reason(selected: Option<&EngineModelRef>, ctx: &Preflight
         None if !ctx.logged_in && !ctx.has_configured_byok => Some(PreflightBlockReason::NothingUsable),
         None => None,
     }
+}
+
+/// The models the picker offers, in display order: platform catalog models, then the models of
+/// local-keyed BYOK providers (kept even when the engine has not registered them, #595), then the
+/// other registered models (BYOK direct nodes, custom endpoints). `selectable` is the selection
+/// verdict of [`check_selected_model`]; a registered platform model absent from the catalog is not
+/// offered, so the picker never surfaces an unpriced paid source.
+pub fn model_choices(ctx: &ModelResolveCtx) -> Vec<ModelChoice> {
+    let mut choices: Vec<ModelChoice> = Vec::new();
+    let mut push = |source: ModelSource, reference: EngineModelRef, name: String| {
+        if choices.iter().any(|choice| choice.key.engine_ref() == reference) {
+            return;
+        }
+        let selectable = check_selected_model(&reference, ctx).is_ok();
+        let key = ModelKey { source, provider_id: reference.provider_id, model_id: reference.model_id };
+        choices.push(ModelChoice { key, name, selectable });
+    };
+    let platform = ctx.platform_provider_id.as_ref();
+    if let (Some(platform), Some(catalog)) = (platform, ctx.catalog.as_ref()) {
+        for model in &catalog.platform_models {
+            let reference = EngineModelRef { provider_id: platform.clone(), model_id: model.id.clone() };
+            push(ModelSource::Platform, reference, model.name.clone());
+        }
+    }
+    if let Some(catalog) = ctx.catalog.as_ref() {
+        for engine_id in &ctx.local_keyed_byok_providers {
+            let Some(display_id) = engine_id.as_str().strip_suffix(BYOK_ENGINE_SUFFIX) else { continue };
+            let Some(provider) = catalog.byok_providers.iter().find(|provider| provider.id.as_str() == display_id)
+            else {
+                continue;
+            };
+            for model_id in provider.model_meta.keys() {
+                let reference = EngineModelRef { provider_id: engine_id.clone(), model_id: model_id.clone() };
+                push(ModelSource::Byok, reference, model_id.as_str().to_owned());
+            }
+        }
+    }
+    for model in registered(&ctx.engine_models) {
+        if is_platform(&model.provider_id, platform) {
+            continue;
+        }
+        let source =
+            if is_byok_engine_id(model.provider_id.as_str()) { ModelSource::Byok } else { ModelSource::Custom };
+        push(source, model.clone(), model.model_id.as_str().to_owned());
+    }
+    choices
 }

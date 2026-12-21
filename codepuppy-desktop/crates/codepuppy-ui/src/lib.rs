@@ -22,7 +22,7 @@ pub mod widgets;
 
 pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict};
 pub use i18n::{I18nCatalog, Locale, Message};
-pub use render::{RenderContext, UiIntent, option_key, render_node};
+pub use render::{RenderContext, UiIntent, choice_text, option_key, render_node};
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
@@ -73,27 +73,90 @@ impl Role {
     }
 }
 
+/// What a choice shows: a translated message, or text that is shown as is (model names,
+/// numbers, identifiers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChoiceLabel {
+    Message(&'static str),
+    Text(String),
+}
+
 /// One choice of a selection list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
     pub key: &'static str,
-    pub label: String,
+    pub label: ChoiceLabel,
     pub selected: bool,
     pub enabled: bool,
+}
+
+impl Choice {
+    /// A choice labelled with the message keyed `message`.
+    pub const fn message(key: &'static str, message: &'static str, selected: bool, enabled: bool) -> Choice {
+        Choice { key, label: ChoiceLabel::Message(message), selected, enabled }
+    }
+
+    /// A choice labelled with `text` as is.
+    pub fn text(key: &'static str, text: impl Into<String>, selected: bool, enabled: bool) -> Choice {
+        Choice { key, label: ChoiceLabel::Text(text.into()), selected, enabled }
+    }
+
+    /// The message key of a translated label.
+    pub const fn message_key(&self) -> Option<&'static str> {
+        match self.label {
+            ChoiceLabel::Message(message) => Some(message),
+            ChoiceLabel::Text(_) => None,
+        }
+    }
 }
 
 /// Declarative view node. Keys are `&'static str` in `domain/control` form; message keys
 /// are resolved by the catalog at render time. [`Node::validate`] checks every key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
-    Column { key: &'static str, children: Vec<Node> },
-    Heading { key: &'static str, message: &'static str },
-    Text { key: &'static str, text: String },
-    Notice { key: &'static str, message: &'static str },
-    Button { key: &'static str, message: &'static str, command: &'static str, enabled: bool },
-    Switch { key: &'static str, message: &'static str, on: bool, command: &'static str },
-    Listbox { key: &'static str, message: &'static str, choices: Vec<Choice> },
-    Textbox { key: &'static str, message: &'static str, value: String },
+    Column {
+        key: &'static str,
+        children: Vec<Node>,
+    },
+    Heading {
+        key: &'static str,
+        message: &'static str,
+    },
+    Text {
+        key: &'static str,
+        text: String,
+    },
+    Notice {
+        key: &'static str,
+        message: &'static str,
+    },
+    /// A refusal or failure announced at once (`role="alert"`).
+    Alert {
+        key: &'static str,
+        message: &'static str,
+    },
+    Button {
+        key: &'static str,
+        message: &'static str,
+        command: &'static str,
+        enabled: bool,
+    },
+    Switch {
+        key: &'static str,
+        message: &'static str,
+        on: bool,
+        command: &'static str,
+    },
+    Listbox {
+        key: &'static str,
+        message: &'static str,
+        choices: Vec<Choice>,
+    },
+    Textbox {
+        key: &'static str,
+        message: &'static str,
+        value: String,
+    },
 }
 
 /// Which key of a node failed validation.
@@ -111,6 +174,7 @@ impl Node {
             | Self::Heading { key, .. }
             | Self::Text { key, .. }
             | Self::Notice { key, .. }
+            | Self::Alert { key, .. }
             | Self::Button { key, .. }
             | Self::Switch { key, .. }
             | Self::Listbox { key, .. }
@@ -125,6 +189,7 @@ impl Node {
             Self::Heading { .. } => Role::Heading,
             Self::Text { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
+            Self::Alert { .. } => Role::Alert,
             Self::Button { .. } => Role::Button,
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
@@ -164,9 +229,10 @@ impl Node {
         };
         match self {
             Self::Column { children, .. } => children.iter().try_for_each(|child| child.validate_into(seen)),
-            Self::Heading { message, .. } | Self::Notice { message, .. } | Self::Textbox { message, .. } => {
-                check_message(message)
-            }
+            Self::Heading { message, .. }
+            | Self::Notice { message, .. }
+            | Self::Alert { message, .. }
+            | Self::Textbox { message, .. } => check_message(message),
             Self::Text { .. } => Ok(()),
             Self::Button { message, command, .. } | Self::Switch { message, command, .. } => {
                 check_message(message)?;
@@ -175,7 +241,8 @@ impl Node {
             Self::Listbox { message, choices, .. } => {
                 check_message(message)?;
                 choices.iter().try_for_each(|choice| {
-                    A11yNodeKey::new(choice.key).map(|_| ()).map_err(|error| InvalidKey { key: choice.key, error })
+                    A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
+                    choice.message_key().map_or(Ok(()), check_message)
                 })
             }
         }

@@ -2,8 +2,8 @@
 //! bearer leases (`local-connector-reach`).
 //!
 //! The fence lets fenced processes reach the network only through this proxy. This module
-//! parses each proxy request head, binds it to a live lease by its bearer token, refuses
-//! non-public and obfuscated destinations, and asks the [`EgressDecisionPort`] (the egress
+//! parses each proxy request head, binds it to a live lease by its bearer token, reads legacy
+//! IPv4 spellings as the address they name, refuses non-public destinations, and asks the [`EgressDecisionPort`] (the egress
 //! policy owner) whether a destination is admitted. It also keeps the registry of open tunnels
 //! so revoking a lease, switching account or retiring an engine generation tears down every
 //! tunnel it admitted. Socket I/O and DNS belong to the caller that owns the listener.
@@ -62,40 +62,123 @@ impl EgressTarget {
     }
 }
 
-/// Whether an IP address lies outside the public internet. 198.18.0.0/15 and 2001:2::/48 are
-/// treated as public: transparent proxies answer DNS with these benchmark-range fake IPs.
-pub fn is_non_public_ip(address: IpAddr) -> bool {
+/// Fake-IP ranges transparent proxies (Clash, Surge in TUN mode) answer DNS with; the proxy
+/// carries the real connection by name, so they count as public (`isFakeIpAddress`).
+fn is_fake_ip(address: IpAddr) -> bool {
     match address {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 0
-                || a == 10
-                || a == 127
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 169 && b == 254)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && b == 168)
-                || a >= 224
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(IpAddr::V4(v4));
-            }
-            let segments = v6.segments();
-            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0; 4] {
-                let [.., high, low] = segments;
-                let embedded = Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
-                return is_non_public_ip(IpAddr::V4(embedded));
-            }
-            v6.is_unspecified()
-                || v6.is_loopback()
-                || segments[..6] == [0; 6]
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] & 0xffc0) == 0xfec0
-                || (segments[0] & 0xff00) == 0xff00
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-        }
+        IpAddr::V4(v4) => matches!(v4.octets(), [198, 18 | 19, _, _]),
+        IpAddr::V6(v6) => matches!(v6.segments(), [0x2001, 0x0002, 0x0000, ..]),
+    }
+}
+
+/// The desktop baseline's literal IPv4 check (`isNonPublicV4Literal`).
+fn is_non_public_v4_literal(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || a >= 224
+}
+
+/// IANA special-purpose IPv4 rules of the desktop baseline (`egressAddressRules` in
+/// `network-egress-grants.ts`): `(network, prefix length, denied)`. Longest prefix wins.
+const IPV4_RULES: [(u32, u8, bool); 27] = [
+    (0x00000000, 8, true), // 0.0.0.0/8
+    (0x00000000, 32, true), // 0.0.0.0/32
+    (0x0a000000, 8, true), // 10.0.0.0/8
+    (0x64400000, 10, true), // 100.64.0.0/10
+    (0x7f000000, 8, true), // 127.0.0.0/8
+    (0xa9fe0000, 16, true), // 169.254.0.0/16
+    (0xac100000, 12, true), // 172.16.0.0/12
+    (0xc0000000, 24, true), // 192.0.0.0/24
+    (0xc0000000, 29, true), // 192.0.0.0/29
+    (0xc0000008, 32, true), // 192.0.0.8/32
+    (0xc0000009, 32, false), // 192.0.0.9/32
+    (0xc000000a, 32, false), // 192.0.0.10/32
+    (0xc00000aa, 32, true), // 192.0.0.170/32
+    (0xc00000ab, 32, true), // 192.0.0.171/32
+    (0xc0000200, 24, true), // 192.0.2.0/24
+    (0xc01fc400, 24, false), // 192.31.196.0/24
+    (0xc034c100, 24, false), // 192.52.193.0/24
+    (0xc0586300, 24, false), // 192.88.99.0/24
+    (0xc0586302, 32, true), // 192.88.99.2/32
+    (0xc0a80000, 16, true), // 192.168.0.0/16
+    (0xc0af3000, 24, false), // 192.175.48.0/24
+    (0xc6120000, 15, true), // 198.18.0.0/15
+    (0xc6336400, 24, true), // 198.51.100.0/24
+    (0xcb007100, 24, true), // 203.0.113.0/24
+    (0xf0000000, 4, true), // 240.0.0.0/4
+    (0xffffffff, 32, true), // 255.255.255.255/32
+    (0xe0000000, 4, true), // 224.0.0.0/4
+];
+
+/// IANA special-purpose IPv6 rules of the desktop baseline, as for [`IPV4_RULES`].
+const IPV6_RULES: [(u128, u8, bool); 28] = [
+    (0x00000000000000000000000000000001, 128, true), // ::1/128
+    (0x00000000000000000000000000000000, 128, true), // ::/128
+    (0x00000000000000000000ffff00000000, 96, true), // ::ffff:0:0/96
+    (0x0064ff9b000000000000000000000000, 96, false), // 64:ff9b::/96
+    (0x0064ff9b000100000000000000000000, 48, true), // 64:ff9b:1::/48
+    (0x01000000000000000000000000000000, 64, true), // 100::/64
+    (0x01000000000000010000000000000000, 64, true), // 100:0:0:1::/64
+    (0x20010000000000000000000000000000, 23, true), // 2001::/23
+    (0x20010000000000000000000000000000, 32, false), // 2001::/32
+    (0x20010001000000000000000000000001, 128, false), // 2001:1::1/128
+    (0x20010001000000000000000000000002, 128, false), // 2001:1::2/128
+    (0x20010001000000000000000000000003, 128, false), // 2001:1::3/128
+    (0x20010002000000000000000000000000, 48, true), // 2001:2::/48
+    (0x20010003000000000000000000000000, 32, false), // 2001:3::/32
+    (0x20010004011200000000000000000000, 48, false), // 2001:4:112::/48
+    (0x20010010000000000000000000000000, 28, false), // 2001:10::/28
+    (0x20010020000000000000000000000000, 28, false), // 2001:20::/28
+    (0x20010030000000000000000000000000, 28, false), // 2001:30::/28
+    (0x20010db8000000000000000000000000, 32, true), // 2001:db8::/32
+    (0x20020000000000000000000000000000, 16, false), // 2002::/16
+    (0x2620004f800000000000000000000000, 48, false), // 2620:4f:8000::/48
+    (0x3fff0000000000000000000000000000, 20, true), // 3fff::/20
+    (0x5f000000000000000000000000000000, 16, true), // 5f00::/16
+    (0xfc000000000000000000000000000000, 7, true), // fc00::/7
+    (0xfe800000000000000000000000000000, 10, true), // fe80::/10
+    (0x00000000000000000000000000000000, 3, true), // ::/3
+    (0x40000000000000000000000000000000, 2, true), // 4000::/2
+    (0x80000000000000000000000000000000, 1, true), // 8000::/1
+];
+
+/// Whether the longest matching rule denies `value`; no rule means public.
+fn longest_prefix_denies<T>(rules: &[(T, u8, bool)], value: T, bits: u32) -> bool
+where
+    T: Copy + PartialEq + std::ops::Shr<u32, Output = T>,
+{
+    rules
+        .iter()
+        .filter(|(network, length, _)| {
+            let shift = bits - u32::from(*length);
+            // A /0 rule matches everything; `x >> bits` would overflow.
+            shift == bits || (value >> shift) == (*network >> shift)
+        })
+        .max_by_key(|(_, length, _)| *length)
+        .is_some_and(|(_, _, denied)| *denied)
+}
+
+/// Whether an IP address lies outside the public internet, exactly as the desktop baseline
+/// decides it (`isNonPublicEgressAddress`): IPv4-mapped IPv6 is read as its IPv4 address, the
+/// fake-IP ranges are public, then the literal IPv4 check and the IANA special-purpose table
+/// (longest prefix, globally reachable exceptions included) decide.
+pub fn is_non_public_ip(address: IpAddr) -> bool {
+    let address = match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if is_fake_ip(address) {
+        return false;
+    }
+    match address {
+        IpAddr::V4(v4) => is_non_public_v4_literal(v4) || longest_prefix_denies(&IPV4_RULES, u32::from(v4), 32),
+        IpAddr::V6(v6) => longest_prefix_denies(&IPV6_RULES, u128::from(v6), 128),
     }
 }
 
@@ -122,7 +205,8 @@ pub enum ProxyParseError {
     OriginForm,
     #[error("only CONNECT tunnels and absolute http targets are served")]
     UnsupportedScheme,
-    #[error("the destination is a non-canonical IP literal")]
+    /// A numeric host that names no IPv4 address in any spelling the desktop baseline reads.
+    #[error("the destination is a numeric host that is no IPv4 address")]
     ObfuscatedIpLiteral,
 }
 
@@ -167,6 +251,45 @@ fn looks_numeric(label: &str) -> bool {
     }
 }
 
+/// One part of a legacy IPv4 host: `0x` hexadecimal, leading-zero octal or decimal.
+fn legacy_ipv4_part(part: &str) -> Option<u64> {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        return if hex.is_empty() { Some(0) } else { u64::from_str_radix(hex, 16).ok() };
+    }
+    if part.len() > 1
+        && let Some(octal) = part.strip_prefix('0')
+    {
+        return u64::from_str_radix(octal, 8).ok();
+    }
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// The WHATWG URL IPv4 parser the desktop baseline relies on (`new URL(...).hostname`): one to
+/// four parts, every part but the last one byte, the last part filling the remaining bytes.
+fn parse_legacy_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let numbers: Vec<u64> = parts.iter().map(|part| legacy_ipv4_part(part)).collect::<Option<_>>()?;
+    let (last, leading) = numbers.split_last()?;
+    if leading.iter().any(|number| *number > 255) {
+        return None;
+    }
+    let remaining_bits = 8 * (5 - u32::try_from(numbers.len()).ok()?);
+    if *last >= (1u64 << remaining_bits) {
+        return None;
+    }
+    let mut address = *last;
+    for (index, number) in leading.iter().enumerate() {
+        address += number << (8 * (3 - u32::try_from(index).ok()?));
+    }
+    u32::try_from(address).ok().map(Ipv4Addr::from)
+}
+
 fn valid_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     !bytes.is_empty()
@@ -176,8 +299,9 @@ fn valid_label(label: &str) -> bool {
         && bytes.last() != Some(&b'-')
 }
 
-/// Normalises a host: bracketed IPv6, canonical dotted IPv4 or a DNS name. Any other numeric
-/// spelling is refused instead of being guessed.
+/// Normalises a host: bracketed IPv6, an IPv4 address in any spelling the WHATWG URL parser
+/// reads (always returned canonical), or a DNS name. A numeric host that names no address is
+/// refused instead of being guessed.
 pub fn parse_host(text: &str) -> Result<EgressHost, ProxyParseError> {
     if let Some(inner) = text.strip_prefix('[') {
         let literal = inner.strip_suffix(']').ok_or(ProxyParseError::BadAuthority)?;
@@ -193,10 +317,9 @@ pub fn parse_host(text: &str) -> Result<EgressHost, ProxyParseError> {
     }
     let last = lower.rsplit('.').next().unwrap_or_default();
     if looks_numeric(last) {
-        return match lower.parse::<Ipv4Addr>() {
-            Ok(address) if address.to_string() == lower => Ok(EgressHost::Ipv4(address)),
-            _ => Err(ProxyParseError::ObfuscatedIpLiteral),
-        };
+        // The desktop baseline canonicalises legacy spellings (`127.1`, `0x7f.1`, `2130706433`)
+        // to the address they name and then decides on that address; it never guesses beyond it.
+        return parse_legacy_ipv4(&lower).map(EgressHost::Ipv4).ok_or(ProxyParseError::ObfuscatedIpLiteral);
     }
     if lower.split('.').all(valid_label) { Ok(EgressHost::Name(lower)) } else { Err(ProxyParseError::BadAuthority) }
 }
@@ -912,18 +1035,23 @@ mod tests {
     }
 
     #[test]
-    fn obfuscated_ip_literals_are_refused_and_canonical_ones_are_typed() {
-        for obfuscated in [
-            "127.1",
-            "0x7f.0.0.1",
-            "0x7f000001",
-            "2130706433",
-            "0251.0376.0251.0376",
-            "169.254.43518",
-            "10.1",
-            "1.2.3.04",
+    fn legacy_ipv4_spellings_read_as_the_address_they_name() {
+        for (spelling, canonical) in [
+            ("127.1", Ipv4Addr::new(127, 0, 0, 1)),
+            ("0x7f.0.0.1", Ipv4Addr::new(127, 0, 0, 1)),
+            ("0x7f000001", Ipv4Addr::new(127, 0, 0, 1)),
+            ("2130706433", Ipv4Addr::new(127, 0, 0, 1)),
+            ("0251.0376.0251.0376", Ipv4Addr::new(169, 254, 169, 254)),
+            ("169.254.43518", Ipv4Addr::new(169, 254, 169, 254)),
+            ("10.1", Ipv4Addr::new(10, 0, 0, 1)),
+            ("1.2.3.04", Ipv4Addr::new(1, 2, 3, 4)),
+            ("0x08080808", Ipv4Addr::new(8, 8, 8, 8)),
+            ("0x", Ipv4Addr::new(0, 0, 0, 0)),
         ] {
-            assert_eq!(parse_host(obfuscated), Err(ProxyParseError::ObfuscatedIpLiteral), "{obfuscated}");
+            assert_eq!(parse_host(spelling), Ok(EgressHost::Ipv4(canonical)), "{spelling}");
+        }
+        for not_an_address in ["1.2.3.4.5", "256.1.1.1", "1.2.3.256", "08.1.1.1", "4294967296"] {
+            assert_eq!(parse_host(not_an_address), Err(ProxyParseError::ObfuscatedIpLiteral), "{not_an_address}");
         }
         assert_eq!(parse_host("169.254.169.254").unwrap(), EgressHost::Ipv4(Ipv4Addr::new(169, 254, 169, 254)));
         assert_eq!(
@@ -931,8 +1059,21 @@ mod tests {
             EgressHost::Ipv4(Ipv4Addr::new(169, 254, 169, 254))
         );
         assert_eq!(parse_host("1password.com").unwrap(), name("1password.com"));
+        // A last label that is no number in any base makes the host a name (WHATWG ends-in-a-number).
+        assert_eq!(parse_host("1.0x1g").unwrap(), name("1.0x1g"));
+        // A legacy spelling of the metadata address is refused as the address it names.
         let refused = host().admit(&connect("2852039166:80", "x"), &Unreachable);
-        assert_eq!(refused, GateVerdict::Refuse(GateRefusal::Malformed(ProxyParseError::ObfuscatedIpLiteral)));
+        assert_eq!(refused, GateVerdict::Refuse(GateRefusal::InvalidProxyCredential));
+        let proxy = host();
+        let token = proxy.mint_engine_lease(fence(1, 1)).unwrap().token.expose_secret().clone();
+        assert_eq!(
+            proxy.admit(&connect("2852039166:80", &token), &Unreachable),
+            GateVerdict::Refuse(GateRefusal::NonPublicDestination)
+        );
+        assert_eq!(
+            proxy.admit(&connect("256.1.1.1:80", &token), &Unreachable),
+            GateVerdict::Refuse(GateRefusal::Malformed(ProxyParseError::ObfuscatedIpLiteral))
+        );
         assert_eq!(GateRefusal::Malformed(ProxyParseError::ObfuscatedIpLiteral).status(), 403);
     }
 
@@ -948,6 +1089,12 @@ mod tests {
             "192.168.1.1",
             "224.0.0.1",
             "255.255.255.255",
+            "192.0.0.8",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "240.0.0.1",
+            "192.88.99.2",
         ] {
             assert!(is_non_public_ip(address.parse().unwrap()), "{address}");
         }
@@ -957,16 +1104,40 @@ mod tests {
             "fc00::1",
             "fd12::1",
             "fe80::1",
+            "fec0::1",
             "ff02::1",
             "::ffff:10.0.0.1",
-            "64:ff9b::a9fe:a9fe",
             "2001:db8::1",
+            "2001:100::1",
+            "100::1",
+            "3fff::1",
+            "5f00::1",
+            "4000::1",
+            "8000::1",
+            "64:ff9b:1::1",
         ] {
             assert!(is_non_public_ip(address.parse().unwrap()), "{address}");
         }
-        for address in
-            ["1.1.1.1", "8.8.8.8", "198.18.7.205", "100.128.0.1", "2606:4700::1111", "2001:2::1", "64:ff9b::808:808"]
-        {
+        // Public, including the registry's globally reachable exceptions, the fake-IP ranges and
+        // NAT64 (`64:ff9b::/96` is globally reachable in the baseline table).
+        for address in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "198.18.7.205",
+            "198.19.0.1",
+            "100.128.0.1",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.31.196.1",
+            "192.88.99.1",
+            "2606:4700::1111",
+            "2001:2::1",
+            "2001::1",
+            "2001:20::1",
+            "2002::1",
+            "64:ff9b::808:808",
+            "64:ff9b::a9fe:a9fe",
+        ] {
             assert!(!is_non_public_ip(address.parse().unwrap()), "{address}");
         }
         assert!(name("localhost").is_non_public());

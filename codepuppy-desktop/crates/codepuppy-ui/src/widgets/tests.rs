@@ -428,6 +428,7 @@ fn settings_page(followup: PromptDelivery, auto_save: bool) -> Node {
                 key: "conversation/composer",
                 message: "conversation.composer.label",
                 value: String::from("帮我重构这个函数"),
+                preedit: None,
             },
         ],
     }

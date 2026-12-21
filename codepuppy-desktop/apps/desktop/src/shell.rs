@@ -22,7 +22,7 @@ use codepuppy_session::{
     DomainError as SessionError, DraftKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
-use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Key, KeyEvent, KeyPlatform, Runtime, Tx};
+use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, Runtime, Tx};
 use codepuppy_ui::{
     Command, CommandRegistry, DesktopTheme, I18nCatalog, Locale, Message, NavTab, Node, RenderContext, StartupTimeline,
     ThemeChoice, UiIntent, app_frame, render_node,
@@ -38,6 +38,9 @@ use crate::composition::{HostConfig, HostPorts, SettingsPortsBox, Workspace};
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
+
+/// Title of a headless window; nothing shows it.
+const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 
 /// The page a window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,6 +111,8 @@ struct WindowState {
     /// A send that never reached the session domain (blocked, or no engine).
     transient: Option<SendNotice>,
     settings_error: Option<SettingsWriteError>,
+    /// The input method's open composition in this window's draft.
+    preedit: Option<String>,
     presented: Option<Presented>,
     rendered_generation: u64,
 }
@@ -208,6 +213,7 @@ impl HostCore {
             &self.draft_key(window),
             followup(settings),
             state.summary.picker_open,
+            state.preedit.clone(),
             transient,
         )
     }
@@ -275,7 +281,14 @@ impl DesktopHost {
         let summary = WindowSummary { surface, theme, locale, picker_open: false };
         core.windows.insert(
             window,
-            WindowState { summary, transient: None, settings_error: None, presented: None, rendered_generation: 0 },
+            WindowState {
+                summary,
+                transient: None,
+                settings_error: None,
+                preedit: None,
+                presented: None,
+                rendered_generation: 0,
+            },
         );
         core.generation += 1;
         WindowShell { host: self.clone(), window }
@@ -569,6 +582,38 @@ impl DesktopHost {
         self.core.borrow().writer.pending()
     }
 
+    /// Routes an input method event: while the draft has focus, the open composition shows in
+    /// the draft without being part of it, and committed text is appended to it. Any other
+    /// event, or one while the draft lacks focus, is not this window's.
+    pub fn handle_ime(&self, window: WindowId, event: &Ime, focused: Option<&str>) -> bool {
+        let typing = {
+            let core = self.core.borrow();
+            let on_models = core.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Models);
+            on_models && focused == Some(feature_models::DRAFT_KEY)
+        };
+        if !typing {
+            return false;
+        }
+        let composing = match event {
+            Ime::Preedit(text, ..) => Some((!text.is_empty()).then(|| text.clone())),
+            Ime::Commit(_) | Ime::Disabled => Some(None),
+            _ => None,
+        };
+        let Some(preedit) = composing else { return false };
+        {
+            let mut core = self.core.borrow_mut();
+            if let Some(state) = core.windows.get_mut(&window) {
+                state.preedit = preedit;
+            }
+            core.generation += 1;
+        }
+        if let Ime::Commit(text) = event {
+            // A refused edit leaves the draft as it was; the commit is still consumed.
+            self.models_action(window, ModelsAction::AppendDraft(text.clone())).ok();
+        }
+        true
+    }
+
     /// Routes a key: typed text and backspace edit the draft while it has focus; other keys
     /// run the command bound to them in the user's keybinds.
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
@@ -694,9 +739,10 @@ impl WindowShell {
         &self.host
     }
 
-    /// A headless Rune runtime of this window (tests and `--headless-smoke`).
+    /// A headless Rune runtime of this window (tests and `--headless-smoke`): the same
+    /// application a real window runs, with its poll, key and input method hooks.
     pub fn headless(self, viewport: (f32, f32), env: Env) -> Runtime<WindowShell> {
-        Runtime::new(self, window_view, viewport, env)
+        self.app(HEADLESS_TITLE).headless_runtime(viewport, env)
     }
 
     /// The real Rune application of this window. Rune's own flags are not read from the
@@ -705,7 +751,7 @@ impl WindowShell {
         let mut spec = AppSpec::without_init(title, WINDOW_SIZE, window_view);
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
-        spec.with_state(self).args(Vec::new())
+        spec.with_state(self).on_ime(window_ime).args(Vec::new())
     }
 }
 
@@ -718,6 +764,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
     shell.host.poll_settings();
     shell.host.is_stale(shell.window)
+}
+
+/// Input method events for the draft the window draws itself.
+fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
+    shell.host.handle_ime(shell.window, event, tx.focused())
 }
 
 /// Keys no focused control handled, or every key while nothing has focus.

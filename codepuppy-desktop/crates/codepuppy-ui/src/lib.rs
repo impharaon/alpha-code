@@ -24,7 +24,8 @@ pub mod widgets;
 /// depends on Rune (D2); the application drives its windows and headless frames through these
 /// re-exports and never names Rune itself.
 pub mod host {
-    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+    pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
+    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
 }
 
 pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict};
@@ -159,10 +160,13 @@ pub enum Node {
         message: &'static str,
         choices: Vec<Choice>,
     },
+    /// An editable text box. `value` is the committed text; `preedit` is the input method's
+    /// open composition, shown after it and not yet part of it.
     Textbox {
         key: &'static str,
         message: &'static str,
         value: String,
+        preedit: Option<String>,
     },
 }
 

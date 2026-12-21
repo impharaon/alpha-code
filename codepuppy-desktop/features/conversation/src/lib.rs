@@ -34,6 +34,7 @@ pub fn view(props: &ViewProps) -> Node {
             key: "conversation/composer",
             message: "conversation.composer.label",
             value: props.draft.clone(),
+            preedit: None,
         },
         Node::Button {
             key: "conversation/send",

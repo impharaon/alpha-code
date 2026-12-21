@@ -57,6 +57,8 @@ pub struct ViewProps {
     pub picker_open: bool,
     /// The draft of this window, workspace and session, verbatim.
     pub draft: String,
+    /// The input method's open composition in this window's draft, not yet committed to it.
+    pub preedit: Option<String>,
     /// The follow-up delivery `mod+enter` and the main send button use (settings domain).
     pub followup: PromptDelivery,
     pub notice: Option<SendNotice>,
@@ -141,6 +143,7 @@ pub fn view(props: &ViewProps) -> Node {
         key: DRAFT_KEY,
         message: Message::ConversationComposerLabel.key(),
         value: props.draft.clone(),
+        preedit: props.preedit.clone(),
     });
     let has_draft = !props.draft.trim().is_empty();
     children.push(Node::Button {
@@ -227,6 +230,7 @@ mod tests {
             preflight: Some(PreflightBlockReason::ByokNotRegistered),
             picker_open: true,
             draft: String::from("请帮我验证五层原生架构"),
+            preedit: None,
             followup: PromptDelivery::Queue,
             notice: Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered))),
         }

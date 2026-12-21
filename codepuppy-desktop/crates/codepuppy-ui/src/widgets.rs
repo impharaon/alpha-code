@@ -241,9 +241,77 @@ pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone:
     }
 }
 
-/// Key of the text element inside a [`text_preview_box`] keyed `key`.
+/// Key of the text element inside a [`text_preview_box`] or [`composer_box`] keyed `key`.
 pub fn preview_text_key(key: &str) -> String {
     format!("{key}:text")
+}
+
+/// Key of the open input-method composition inside a [`composer_box`] keyed `key`.
+pub fn preedit_text_key(key: &str) -> String {
+    format!("{key}:preedit")
+}
+
+/// Key of the caret inside a [`composer_box`] keyed `key`.
+pub fn caret_key(key: &str) -> String {
+    format!("{key}:caret")
+}
+
+/// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
+/// `content` (or the muted `placeholder`), then the input method's open composition, then a caret
+/// that holds the window's input method, so typed text, dead keys and CJK composition reach
+/// `App::on_ime`. Its accessible value is the committed content only.
+pub fn composer_box(
+    key: &str,
+    label: &str,
+    content: &str,
+    preedit: Option<&str>,
+    placeholder: &str,
+    theme: &DesktopTheme,
+) -> El {
+    let palette = &theme.palette;
+    let type_scale = &theme.typography;
+    let composing = preedit.filter(|text| !text.is_empty());
+    let (shown, ink) = if content.is_empty() && composing.is_none() {
+        (placeholder, palette.text_muted)
+    } else {
+        (content, palette.text_primary)
+    };
+    let mut line = row().child(
+        text(shown.to_owned())
+            .key(preview_text_key(key))
+            .font(type_scale.regular(type_scale.body))
+            .color(paint(ink))
+            .wrap()
+            .a11y_hidden(),
+    );
+    if let Some(composition) = composing {
+        line = line.child(
+            text(composition.to_owned())
+                .key(preedit_text_key(key))
+                .font(type_scale.regular(type_scale.body))
+                .color(paint(palette.accent))
+                .a11y_hidden(),
+        );
+    }
+    let caret = el()
+        .key(caret_key(key))
+        .size(1.5, type_scale.body * 1.25)
+        .fill(paint(palette.text_primary))
+        .ime_cursor()
+        .a11y_hidden();
+    col()
+        .key(key)
+        .role(Role::Textbox.aria())
+        .label(label)
+        .focusable(true)
+        .a11y_value(content.to_owned())
+        .w_full()
+        .min_h(type_scale.body * 2.5)
+        .padding(theme.space(3))
+        .radius(theme.radius())
+        .fill(paint(palette.muted_background))
+        .border(1.0, paint(palette.border))
+        .child(line.child(caret))
 }
 
 /// A read-only text box (`role="textbox"`, `aria-readonly`) showing `content` as typed, CJK

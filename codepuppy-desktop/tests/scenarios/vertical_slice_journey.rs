@@ -17,7 +17,7 @@ use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::{DesktopHost, Surface};
 use codepuppy_session::ReconcileOutcome;
-use codepuppy_ui::host::{Key, Mods};
+use codepuppy_ui::host::{Ime, Key, Mods};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
 use support::*;
@@ -53,14 +53,30 @@ fn journey(locale: Locale, system_dark: bool) {
     let mut rt2 = runtime(w2, system_dark);
     assert_accessible(&rt1);
 
-    // Each window keeps its own draft for the same workspace.
+    // Each window keeps its own draft for the same workspace. Chinese arrives through the input
+    // method: the open composition shows in the draft but is not part of it until committed.
     press(&mut rt1, DRAFT_KEY);
     assert_eq!(focused(&rt1).as_deref(), Some(DRAFT_KEY), "a press focuses the draft");
-    type_text(&mut rt1, WINDOW1_DRAFT);
+    ime(&mut rt1, Ime::Preedit(String::from("qing bang wo"), Some((12, 12)), Vec::new()));
+    assert_eq!(text_of(&rt1, "models/draft:preedit").as_deref(), Some("qing bang wo"));
+    assert_eq!(host.draft(id1), "", "a composition is not part of the draft");
+    let composer = a11y_node(&rt1, DRAFT_KEY).expect("the draft is in the accessibility tree");
+    assert_eq!(composer.label(), Some(catalog.text(Message::ConversationComposerLabel)));
+    assert_eq!(composer.value().unwrap_or_default(), "", "assistive technology reads committed text only");
+    assert!(!composer.is_read_only(), "the composer is editable");
+    ime(&mut rt1, Ime::Commit(String::from(WINDOW1_DRAFT)));
+    assert!(element(&rt1, "models/draft:preedit").is_none(), "the commit ends the composition");
+    assert_eq!(a11y_node(&rt1, DRAFT_KEY).unwrap().value(), Some(WINDOW1_DRAFT));
     press(&mut rt2, DRAFT_KEY);
-    type_text(&mut rt2, WINDOW2_DRAFT);
+    ime(&mut rt2, Ime::Commit(format!("{WINDOW2_DRAFT}！")));
+    // Backspace removes one whole character, never part of a multi-byte one.
+    key(&mut rt2, Key::Backspace, Mods::NONE);
+    assert_eq!(host.draft(id2), WINDOW2_DRAFT);
     key(&mut rt2, Key::Text(String::from("!")), Mods::SHIFT);
     key(&mut rt2, Key::Backspace, Mods::NONE);
+    key(&mut rt2, Key::Backspace, Mods::NONE);
+    assert_eq!(host.draft(id2), WINDOW2_DRAFT.strip_suffix('稿').unwrap());
+    ime(&mut rt2, Ime::Commit(String::from("稿")));
     assert_eq!(host.draft(id1), WINDOW1_DRAFT);
     assert_eq!(host.draft(id2), WINDOW2_DRAFT);
     assert_eq!(text_of(&rt1, "models/draft:text").as_deref(), Some(WINDOW1_DRAFT));

@@ -9,7 +9,7 @@ use rune::{El, col, row, text};
 use crate::commands::Command;
 use crate::i18n::I18nCatalog;
 use crate::theme::{DesktopTheme, Tone};
-use crate::widgets::{BannerRole, action_button, info_banner, switch_control, text_preview_box};
+use crate::widgets::{BannerRole, action_button, composer_box, info_banner, switch_control};
 use crate::{Choice, ChoiceLabel, Node, Role};
 
 /// What a press on a rendered node asks the application to do.
@@ -112,7 +112,9 @@ where
                 }),
             )
         }
-        Node::Textbox { key, message, value } => text_preview_box(key, say(message), value, "", theme),
+        Node::Textbox { key, message, value, preedit } => {
+            composer_box(key, say(message), value, preedit.as_deref(), "", theme)
+        }
     }
 }
 

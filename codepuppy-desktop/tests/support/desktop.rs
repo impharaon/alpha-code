@@ -24,7 +24,7 @@ use codepuppy_models::{
 };
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 use codepuppy_ui::Locale;
-use codepuppy_ui::host::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
 
 pub const VIEWPORT: (f32, f32) = (960.0, 1400.0);
 pub const GENERATION: EngineGeneration = EngineGeneration::new(1);
@@ -399,6 +399,20 @@ pub fn key(rt: &mut Runtime<WindowShell>, key: Key, mods: Mods) {
     rt.settle_all();
     rt.frame(0.0);
     settle_writes(rt);
+}
+
+/// Delivers an input method event through Rune's dispatch, as the platform input method would.
+pub fn ime(rt: &mut Runtime<WindowShell>, event: Ime) {
+    rt.ime(event);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    settle_writes(rt);
+}
+
+/// The accessibility tree node Rune publishes for the element keyed `key`.
+pub fn a11y_node(rt: &Runtime<WindowShell>, key: &str) -> Option<A11yNode> {
+    rt.accessibility_tree().nodes.into_iter().map(|(_, node)| node).find(|node| node.author_id() == Some(key))
 }
 
 pub fn focused(rt: &Runtime<WindowShell>) -> Option<String> {

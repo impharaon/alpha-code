@@ -42,6 +42,7 @@ pub fn props(
     key: &DraftKey,
     followup: PromptDelivery,
     picker_open: bool,
+    preedit: Option<String>,
     transient: Option<SendNotice>,
 ) -> ViewProps {
     ViewProps {
@@ -60,6 +61,7 @@ pub fn props(
         preflight: models.preflight,
         picker_open,
         draft: draft_text(session, key).to_owned(),
+        preedit,
         followup,
         notice: transient.or_else(|| submission_notice(session, key)),
     }

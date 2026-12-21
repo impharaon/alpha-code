@@ -1,0 +1,312 @@
+//! Automation page states rendered headlessly, and their intents.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
+use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, Tone, UiIntent, render_node};
+
+use super::*;
+
+fn id(value: &str) -> AutomationId {
+    AutomationId::new(value).unwrap()
+}
+
+fn run(value: &str, badge: RunBadge) -> RunView {
+    RunView { run_id: AutomationRunId::new(value).unwrap(), badge }
+}
+
+fn task(name: &str, enabled: bool, last_run: Option<RunView>) -> AutomationRowView {
+    AutomationRowView {
+        id: id(&format!("auto_{name}")),
+        name: name.to_owned(),
+        enabled,
+        schedule: String::from("每天 09:00（UTC+8）"),
+        last_run,
+    }
+}
+
+fn history_row(value: &str, badge: RunBadge, label: &str) -> RunHistoryRowView {
+    RunHistoryRowView { run: run(value, badge), label: label.to_owned() }
+}
+
+/// One run of every state, newest first.
+fn every_state_history() -> Vec<RunHistoryRowView> {
+    vec![
+        history_row("run_6", RunBadge::Pending, "12-21 09:00"),
+        history_row("run_5", RunBadge::Running, "12-20 09:00"),
+        history_row("run_4", RunBadge::Succeeded, "12-19 09:00"),
+        history_row("run_3", RunBadge::Cancelled, "12-18 09:00"),
+        history_row("run_2", RunBadge::BlockedByModeration, "12-17 09:00"),
+        history_row("run_1", RunBadge::Failed, "12-16 09:00"),
+    ]
+}
+
+fn props(last_run: Option<RunView>) -> ViewProps {
+    ViewProps {
+        automations: vec![task("每日简报", true, last_run), task("周报", false, None)],
+        selected: None,
+        history: every_state_history(),
+    }
+}
+
+struct Window {
+    node: Node,
+    locale: Locale,
+    intents: Vec<UiIntent>,
+}
+
+fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let catalog = I18nCatalog::new(window.locale);
+    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
+        w.intents.push(intent);
+    })
+}
+
+fn runtime(props: &ViewProps, locale: Locale) -> Runtime<Window> {
+    let window = Window { node: view(props), locale, intents: Vec::new() };
+    let mut rt = Runtime::new(window, window_view, (720.0, 4000.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|info| info.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
+    let before = rt.state.intents.len();
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    (rt.state.intents.len() > before).then(|| rt.state.intents.last().copied()).flatten()
+}
+
+fn tone_of(tree: &Node, key: &str) -> Tone {
+    match tree.find(key) {
+        Some(Node::Badge { tone, .. }) => *tone,
+        other => panic!("{key} is not a badge: {other:?}"),
+    }
+}
+
+#[test]
+fn every_state_validates_and_resolves_in_both_locales() {
+    let mut many = props(None);
+    many.history = (0..HISTORY_ROWS + 5)
+        .map(|index| history_row(&format!("run_{index}"), RunBadge::Failed, &format!("#{index}")))
+        .collect();
+    let mut cases = vec![ViewProps { automations: Vec::new(), selected: None, history: Vec::new() }, many];
+    cases.extend(RunBadge::ALL.into_iter().map(|badge| props(Some(run("run_last", badge)))));
+    cases.push(ViewProps { history: Vec::new(), ..props(None) });
+    for props in cases {
+        let tree = view(&props);
+        assert_eq!(tree.validate(), Ok(()), "{props:?}");
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_page_says_so() {
+    let props = ViewProps { automations: Vec::new(), selected: None, history: Vec::new() };
+    let rt = runtime(&props, Locale::ZhCn);
+    assert_eq!(element(&rt, "automation/title").text.as_deref(), Some("自动化"));
+    let empty = element(&rt, "automation/empty");
+    assert_eq!((empty.role, empty.label.as_deref()), ("status", Some("还没有自动化任务")));
+    assert!(rt.find("automation/run-now").is_none());
+    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-now")), None);
+}
+
+#[test]
+fn the_list_names_every_task_and_choosing_selects_it() {
+    let props = props(None);
+    let mut rt = runtime(&props, Locale::ZhCn);
+    let list = element(&rt, "automation/tasks");
+    assert_eq!((list.role, list.label.as_deref()), ("listbox", Some("自动化任务")));
+    let second = element(&rt, "automation/task#1");
+    assert_eq!((second.role, second.label.as_deref()), ("option", Some("周报")));
+    let intent = press(&mut rt, "automation/task#1").unwrap();
+    assert_eq!(intent, UiIntent::Choose { listbox: "automation/tasks", index: 1 });
+    assert_eq!(intent_action(&props, intent), Some(FeatureAction::Select(id("auto_周报"))));
+
+    // The selected task is shown in detail; an unknown selection falls back to the first.
+    let chosen = ViewProps { selected: Some(id("auto_周报")), ..props.clone() };
+    let rt = runtime(&chosen, Locale::ZhCn);
+    assert_eq!(element(&rt, "automation/name").text.as_deref(), Some("周报"));
+    assert!(rt.find("automation/last-run").is_none(), "a task that never ran has no last-run badge");
+    let stale = ViewProps { selected: Some(id("auto_gone")), ..props };
+    assert!(matches!(view(&stale).find("automation/name"), Some(Node::Text { text, .. }) if text == "每日简报"));
+}
+
+#[test]
+fn the_detail_shows_the_schedule_switch_and_last_run() {
+    let props = props(Some(run("run_last", RunBadge::Succeeded)));
+    let mut rt = runtime(&props, Locale::ZhCn);
+    let schedule = element(&rt, "automation/schedule");
+    assert_eq!((schedule.role, schedule.label.as_deref()), ("textbox", Some("运行时间")));
+    assert_eq!(
+        element(&rt, &codepuppy_ui::widgets::preview_text_key("automation/schedule")).text.as_deref(),
+        Some("每天 09:00（UTC+8）")
+    );
+    let switch = element(&rt, "automation/enabled");
+    assert_eq!((switch.role, switch.label.as_deref()), ("switch", Some("启用")));
+    assert!(matches!(view(&props).find("automation/enabled"), Some(Node::Switch { on: true, .. })));
+    let last = element(&rt, "automation/last-run");
+    assert_eq!((last.role, last.label.as_deref()), ("status", Some("已完成")));
+
+    let intent = press(&mut rt, "automation/enabled").unwrap();
+    assert_eq!(
+        intent_action(&props, intent),
+        Some(FeatureAction::SetEnabled { id: id("auto_每日简报"), enabled: false })
+    );
+    let off = ViewProps { selected: Some(id("auto_周报")), ..props };
+    assert_eq!(
+        intent_action(&off, UiIntent::Command(ENABLED_COMMAND)),
+        Some(FeatureAction::SetEnabled { id: id("auto_周报"), enabled: true })
+    );
+}
+
+#[test]
+fn the_last_run_badge_follows_every_state() {
+    for (badge, label, tone) in [
+        (RunBadge::Pending, "等待运行", Tone::Neutral),
+        (RunBadge::Running, "运行中", Tone::Info),
+        (RunBadge::Succeeded, "已完成", Tone::Success),
+        (RunBadge::Cancelled, "已取消", Tone::Neutral),
+        (RunBadge::BlockedByModeration, "失败", Tone::Warning),
+        (RunBadge::Failed, "失败", Tone::Danger),
+    ] {
+        let props = props(Some(run("run_last", badge)));
+        let rt = runtime(&props, Locale::ZhCn);
+        assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some(label), "{badge:?}");
+        assert_eq!(tone_of(&view(&props), "automation/last-run"), tone, "{badge:?}");
+    }
+}
+
+#[test]
+fn run_now_and_cancel_follow_whether_a_run_is_active() {
+    let idle = props(Some(run("run_last", RunBadge::Failed)));
+    let mut rt = runtime(&idle, Locale::ZhCn);
+    let run_now = element(&rt, "automation/run-now");
+    assert_eq!((run_now.role, run_now.label.as_deref(), run_now.disabled), ("button", Some("立即运行"), false));
+    assert!(element(&rt, "automation/cancel-run").disabled);
+    let intent = press(&mut rt, "automation/run-now").unwrap();
+    assert_eq!(intent, UiIntent::Command("automation.run-now"));
+    assert_eq!(intent_action(&idle, intent), Some(FeatureAction::RunNow(id("auto_每日简报"))));
+    assert_eq!(press(&mut rt, "automation/cancel-run"), None, "nothing to cancel");
+    assert_eq!(intent_action(&idle, UiIntent::Command(CANCEL_RUN_COMMAND)), None);
+
+    for badge in [RunBadge::Pending, RunBadge::Running] {
+        let active = props(Some(run("run_live", badge)));
+        let mut rt = runtime(&active, Locale::ZhCn);
+        assert!(element(&rt, "automation/run-now").disabled, "{badge:?}");
+        let cancel = element(&rt, "automation/cancel-run");
+        assert_eq!((cancel.label.as_deref(), cancel.disabled), (Some("取消运行"), false));
+        let intent = press(&mut rt, "automation/cancel-run").unwrap();
+        assert_eq!(
+            intent_action(&active, intent),
+            Some(FeatureAction::CancelRun(AutomationRunId::new("run_live").unwrap()))
+        );
+        assert_eq!(intent_action(&active, UiIntent::Command("automation.run-now")), None, "no second start");
+    }
+}
+
+#[test]
+fn the_report_opens_only_for_a_finished_run_and_reruns_nothing() {
+    let done = props(Some(run("run_last", RunBadge::Succeeded)));
+    let mut rt = runtime(&done, Locale::ZhCn);
+    let report = element(&rt, "automation/view-report");
+    assert_eq!((report.label.as_deref(), report.disabled), (Some("查看报告"), false));
+    let intent = press(&mut rt, "automation/view-report").unwrap();
+    let action = intent_action(&done, intent).unwrap();
+    assert_eq!(action, FeatureAction::OpenRunReport(AutomationRunId::new("run_last").unwrap()));
+    assert!(!matches!(action, FeatureAction::RunNow(_)));
+    let note = element(&rt, "automation/report-note");
+    assert_eq!((note.role, note.label.as_deref()), ("status", Some("查看报告不会重新运行任务")));
+
+    for badge in
+        [RunBadge::Pending, RunBadge::Running, RunBadge::Cancelled, RunBadge::BlockedByModeration, RunBadge::Failed]
+    {
+        let unfinished = props(Some(run("run_last", badge)));
+        let mut rt = runtime(&unfinished, Locale::ZhCn);
+        assert!(element(&rt, "automation/view-report").disabled, "{badge:?}");
+        assert_eq!(press(&mut rt, "automation/view-report"), None, "{badge:?}");
+        assert_eq!(intent_action(&unfinished, UiIntent::Command(VIEW_REPORT_COMMAND)), None, "{badge:?}");
+    }
+}
+
+#[test]
+fn the_history_shows_every_run_state() {
+    let props = props(None);
+    let mut rt = runtime(&props, Locale::ZhCn);
+    let list = element(&rt, "automation/history");
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("运行记录")));
+    let tree = view(&props);
+    for (index, (label, status, tone)) in [
+        ("12-21 09:00", "等待运行", Tone::Neutral),
+        ("12-20 09:00", "运行中", Tone::Info),
+        ("12-19 09:00", "已完成", Tone::Success),
+        ("12-18 09:00", "已取消", Tone::Neutral),
+        ("12-17 09:00", "失败", Tone::Warning),
+        ("12-16 09:00", "失败", Tone::Danger),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(element(&rt, &format!("automation/run-{index}-label")).text.as_deref(), Some(label));
+        let badge = element(&rt, &format!("automation/run-{index}-status"));
+        assert_eq!((badge.role, badge.label.as_deref()), ("status", Some(status)), "row {index}");
+        assert_eq!(tone_of(&tree, &format!("automation/run-{index}-status")), tone, "row {index}");
+        let report = element(&rt, &format!("automation/run-{index}-report"));
+        assert_eq!(report.disabled, status != "已完成", "row {index}");
+    }
+
+    let intent = press(&mut rt, "automation/run-2-report").unwrap();
+    assert_eq!(intent, UiIntent::Command("automation.run-2.view-report"));
+    assert_eq!(
+        intent_action(&props, intent),
+        Some(FeatureAction::OpenRunReport(AutomationRunId::new("run_4").unwrap()))
+    );
+    assert_eq!(press(&mut rt, "automation/run-5-report"), None, "a failed run has no report");
+    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-5.view-report")), None);
+    assert_eq!(intent_action(&props, UiIntent::Command("automation.run-9.view-report")), None, "no such row");
+}
+
+#[test]
+fn the_history_draws_every_run_the_domain_keeps() {
+    let mut props = props(None);
+    props.history = (0..HISTORY_ROWS)
+        .map(|index| history_row(&format!("run_{index}"), RunBadge::Succeeded, &format!("#{index}")))
+        .collect();
+    let tree = view(&props);
+    let Some(Node::VirtualList { items, total_count, .. }) = tree.find("automation/history") else { panic!() };
+    assert_eq!((items.len(), *total_count), (HISTORY_ROWS, HISTORY_ROWS));
+    let last = HISTORY_ROWS - 1;
+    assert_eq!(
+        intent_action(&props, UiIntent::Command("automation.run-99.view-report")),
+        Some(FeatureAction::OpenRunReport(AutomationRunId::new(format!("run_{last}")).unwrap()))
+    );
+}
+
+#[test]
+fn english_labels_resolve() {
+    let props = props(Some(run("run_last", RunBadge::Running)));
+    let rt = runtime(&props, Locale::EnUs);
+    assert_eq!(element(&rt, "automation/run-now").label.as_deref(), Some("Run now"));
+    assert_eq!(element(&rt, "automation/cancel-run").label.as_deref(), Some("Cancel run"));
+    assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("Running"));
+    assert_eq!(element(&rt, "automation/history").label.as_deref(), Some("Run history"));
+}
+
+#[test]
+fn intents_from_elsewhere_do_nothing() {
+    let props = props(Some(run("run_last", RunBadge::Succeeded)));
+    assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "account/edition", index: 0 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "automation/tasks", index: 7 }), None);
+}

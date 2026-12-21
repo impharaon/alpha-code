@@ -1,50 +1,182 @@
 //! Automation domain: local schedules, catch-up after sleep and two-phase
 //! `queue -> steer` admission (writer `local-schedule`). Design §4.5.
+//!
+//! - [`schedule`]: deterministic slots over the injected clock, overlap and catch-up policies.
+//! - [`runner`]: the write-ahead run ledger. A due slot mints one run id; the prompt is staged
+//!   (`resume = false`, queued, with a pre-minted message id) and recorded as staged before it is
+//!   steered. A receipt lost across a crash is resolved read-only by the staged reference, so a
+//!   slot executes at most once (AC-11). Opening a run's report never dispatches anything.
+//!
+//! The domain performs no I/O: the engine, the automation state, the clock and identifiers are
+//! ports the composition root supplies; the storage adapter decides where the state lives.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId, StagedPromptRef};
-use codepuppy_contracts::primitives::UtcTimestamp;
+pub mod runner;
+pub mod schedule;
 
-/// One scheduled automation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Schedule {
-    pub id: AutomationId,
-    pub enabled: bool,
-    pub next_due: Option<UtcTimestamp>,
-}
+pub use runner::{
+    AutomationService, AutomationTask, BeginOutcome, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TickReport,
+    run_id_for,
+};
+pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+
+use codepuppy_contracts::entities::{
+    AutomationId, AutomationRunId, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
+};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub schedules: Vec<Schedule>,
-    pub staged: Vec<StagedPromptRef>,
+    pub tasks: Vec<AutomationTask>,
+    /// Every recorded run, newest last.
+    pub runs: Vec<RunRecord>,
+    /// True when the last change is not yet known to be on disk.
+    pub unsaved: bool,
 }
 
+impl Snapshot {
+    /// References of runs staged and not yet finished.
+    pub fn staged(&self) -> Vec<&StagedPromptRef> {
+        self.runs.iter().filter(|run| !run.phase.is_terminal()).map(|run| &run.staged).collect()
+    }
+}
+
+/// State changes the composition root applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    SetEnabled { id: AutomationId, enabled: bool },
-    Tick { now: UtcTimestamp },
-    RunSettled { run: AutomationRunId },
+    SetEnabled {
+        id: AutomationId,
+        enabled: bool,
+    },
+    /// Evaluate every schedule at the clock's current instant (timer, wake from sleep).
+    Tick,
+    /// The engine reported the end of a run's turn.
+    RunSettled {
+        run: AutomationRunId,
+        outcome: TurnOutcome,
+    },
 }
 
+/// Why the automation domain refused or could not finish an operation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DomainError {
     #[error("the automation does not exist")]
     UnknownAutomation,
+    #[error("the run does not exist")]
+    UnknownRun,
+    #[error("the schedule is not valid")]
+    InvalidSchedule,
+    #[error("a run of this automation is already in progress")]
+    AlreadyRunning,
+    #[error("the run is in a state that does not allow this")]
+    InvalidState,
+    #[error("the run has no report")]
+    NoReport,
+    #[error("the automation state could not be stored")]
+    Storage(StorageFailure),
+    #[error("the automation state may not have been stored")]
+    StorageUnconfirmed,
+    #[error("the automation state file is unreadable; it was left untouched")]
+    CorruptState,
+    #[error("an identifier was malformed")]
+    InvalidIdentifier(IdError),
 }
 
-/// Staging and steering of automation prompts in the engine.
-pub trait Ports: Send + Sync {
-    fn stage(&self, automation: &AutomationId) -> Result<StagedPromptRef, DomainError>;
+impl From<IdError> for DomainError {
+    fn from(value: IdError) -> Self {
+        Self::InvalidIdentifier(value)
+    }
+}
+
+impl From<MutationFailure<StorageFailure>> for DomainError {
+    fn from(value: MutationFailure<StorageFailure>) -> Self {
+        match value {
+            MutationFailure::Definite { error } => Self::Storage(error),
+            MutationFailure::Ambiguous { .. } => Self::StorageUnconfirmed,
+        }
+    }
+}
+
+/// How a run's turn ended, as the engine reports it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TurnOutcome {
+    /// The turn finished and its report can be reopened.
+    Completed {
+        report: PreviewResourceRef,
+    },
+    Failed,
+    /// The provider or the moderation list blocked the content.
+    BlockedByModeration,
+    Cancelled,
+}
+
+/// The engine definitely refused a staging, steering or cancel request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum EngineRefusal {
+    #[error("the session no longer exists")]
+    SessionNotFound,
+    #[error("the request conflicts with the session state")]
+    Conflict,
+    #[error("the request was invalid")]
+    InvalidRequest,
+}
+
+/// Phase 1 of a run: the prompt to stage as a queued inbox item, never resuming a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageRequest {
+    pub staged: StagedPromptRef,
+    pub automation: AutomationId,
+    pub prompt: String,
+    pub delivery: PromptDelivery,
+    pub resume: bool,
+}
+
+/// What a read-only probe of a staged item found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StagedProbe {
+    /// The engine has no such item: it was never admitted, or it was withdrawn.
+    Absent,
+    /// The item waits in the session inbox with this delivery.
+    Pending { delivery: PromptDelivery },
+    /// The engine took the item and runs its turn.
+    Running { turn: TurnId },
+    /// The item's turn ended.
+    Finished { turn: TurnId, outcome: TurnOutcome },
+    /// The probe got no answer.
+    Unreachable { cause: AmbiguousCause },
+}
+
+/// The engine's session inbox as automation uses it.
+pub trait AutomationEnginePort: Send + Sync {
+    /// Phase 1: stage the item. Sent once per run; never repeated automatically.
+    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>>;
+    /// Phase 2: switch the same item from `queue` to `steer`. Repeating it is harmless.
+    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>>;
+    /// Withdraw the item or stop its turn.
+    fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>>;
+    /// Read-only state of the item.
+    fn probe(&self, staged: &StagedPromptRef) -> StagedProbe;
+}
+
+/// The automation state document. The storage adapter decides its file.
+pub trait AutomationStoragePort: Send + Sync {
+    fn read(&self) -> Result<RawReadOutcome, StorageFailure>;
+    fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+}
+
+/// The ports one automation operation uses.
+#[derive(Clone, Copy)]
+pub struct AutomationContext<'a> {
+    pub engine: &'a dyn AutomationEnginePort,
+    pub storage: &'a dyn AutomationStoragePort,
+    pub ids: &'a dyn IdMintPort,
+    pub clock: &'a dyn ClockPort,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_starts_without_schedules() {
-        assert!(Snapshot::default().schedules.is_empty());
-    }
-}
+mod tests;

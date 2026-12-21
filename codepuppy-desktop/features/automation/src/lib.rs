@@ -1,41 +1,319 @@
-//! Automations page: schedules and run/enable intents.
+//! Automations page: the list of automation tasks and, for the one selected, its schedule, its
+//! last run, the on/off switch, the run-now, cancel and open-report intents, and its run history.
+//!
+//! Opening a report is read-only: it names a finished run whose report the automation domain
+//! already holds, and never starts the task again. The page renders what it is given and decides
+//! nothing about schedules or runs.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::AutomationId;
-use codepuppy_ui::Node;
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
+const TASKS_KEY: &str = "automation/tasks";
+/// Every task in the list shares this choice key; the renderer numbers the rows.
+const TASK_CHOICE_KEY: &str = "automation/task";
+const HISTORY_KEY: &str = "automation/history";
+/// Command id of the selected task's on/off switch.
+pub const ENABLED_COMMAND: &str = "automation.enabled.toggle";
+/// Command id of the button that cancels the selected task's active run.
+pub const CANCEL_RUN_COMMAND: &str = "automation.cancel-run";
+/// Command id of the button that opens the report of the selected task's last run.
+pub const VIEW_REPORT_COMMAND: &str = "automation.view-report";
+
+/// History rows the page draws: the number of finished runs the automation domain keeps per
+/// task, so every kept run has a row.
+pub const HISTORY_ROWS: usize = 100;
+
+/// Where a run stands, as the page shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunBadge {
+    /// Recorded or staged; its turn has not started.
+    Pending,
+    Running,
+    Succeeded,
+    Cancelled,
+    /// The provider or the moderation list blocked the content.
+    BlockedByModeration,
+    Failed,
+}
+
+impl RunBadge {
+    pub const ALL: [RunBadge; 6] = [
+        RunBadge::Pending,
+        RunBadge::Running,
+        RunBadge::Succeeded,
+        RunBadge::Cancelled,
+        RunBadge::BlockedByModeration,
+        RunBadge::Failed,
+    ];
+
+    /// The label. A moderation block reads as a failure in a warning tone until the catalog has
+    /// its own wording.
+    pub const fn message(self) -> Message {
+        match self {
+            Self::Pending => Message::AutomationRunPending,
+            Self::Running => Message::AutomationRunRunning,
+            Self::Succeeded => Message::AutomationRunSucceeded,
+            Self::Cancelled => Message::AutomationRunCancelled,
+            Self::BlockedByModeration | Self::Failed => Message::AutomationRunFailed,
+        }
+    }
+
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::Pending | Self::Cancelled => Tone::Neutral,
+            Self::Running => Tone::Info,
+            Self::Succeeded => Tone::Success,
+            Self::BlockedByModeration => Tone::Warning,
+            Self::Failed => Tone::Danger,
+        }
+    }
+
+    /// The run has not ended: it can be cancelled and blocks another start.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+
+    /// The run finished with a report that can be opened.
+    pub const fn has_report(self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+}
+
+/// One run of a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutomationRow {
+pub struct RunView {
+    pub run_id: AutomationRunId,
+    pub badge: RunBadge,
+}
+
+/// One automation task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationRowView {
     pub id: AutomationId,
     pub name: String,
     pub enabled: bool,
+    /// The schedule worded in the page's locale by the caller (`每天 09:00`).
+    pub schedule: String,
+    /// The latest run, if the task has run.
+    pub last_run: Option<RunView>,
+}
+
+impl AutomationRowView {
+    fn active_run(&self) -> Option<&RunView> {
+        self.last_run.as_ref().filter(|run| run.badge.is_active())
+    }
+
+    fn report_run(&self) -> Option<&RunView> {
+        self.last_run.as_ref().filter(|run| run.badge.has_report())
+    }
+}
+
+/// One row of the selected task's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunHistoryRowView {
+    pub run: RunView,
+    /// When the run was due, worded in the page's locale by the caller.
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
-    pub automations: Vec<AutomationRow>,
+    pub automations: Vec<AutomationRowView>,
+    /// The task shown in detail; the first task when `None` or no longer listed.
+    pub selected: Option<AutomationId>,
+    /// Runs of the selected task, newest first.
+    pub history: Vec<RunHistoryRowView>,
+}
+
+impl ViewProps {
+    fn selected_index(&self) -> Option<usize> {
+        let listed = self.selected.as_ref().and_then(|id| self.automations.iter().position(|row| &row.id == id));
+        listed.or_else(|| (!self.automations.is_empty()).then_some(0))
+    }
+
+    fn selected_row(&self) -> Option<&AutomationRowView> {
+        self.selected_index().and_then(|index| self.automations.get(index))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
+    Select(AutomationId),
+    SetEnabled {
+        id: AutomationId,
+        enabled: bool,
+    },
     RunNow(AutomationId),
-    SetEnabled { id: AutomationId, enabled: bool },
+    CancelRun(AutomationRunId),
+    /// Show the stored report of a finished run; starts nothing.
+    OpenRunReport(AutomationRunId),
+}
+
+/// The keys and command of one history row.
+struct HistorySlot {
+    row: &'static str,
+    label: &'static str,
+    status: &'static str,
+    report: &'static str,
+    report_command: &'static str,
+}
+
+macro_rules! history_slots {
+    ($($n:literal)*) => {
+        const HISTORY_SLOTS: [HistorySlot; HISTORY_ROWS] = [$(HistorySlot {
+            row: concat!("automation/run-", $n),
+            label: concat!("automation/run-", $n, "-label"),
+            status: concat!("automation/run-", $n, "-status"),
+            report: concat!("automation/run-", $n, "-report"),
+            report_command: concat!("automation.run-", $n, ".view-report"),
+        },)*];
+    };
+}
+
+history_slots!(
+    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34
+    35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66
+    67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98
+    99
+);
+
+fn badge(key: &'static str, run: RunBadge) -> Node {
+    Node::Badge { key, tone: run.tone(), label: ChoiceLabel::Message(run.message().key()) }
+}
+
+fn button(key: &'static str, message: Message, command: &'static str, enabled: bool) -> Node {
+    Node::Button { key, message: message.key(), command, enabled }
+}
+
+fn task_list(props: &ViewProps, selected: Option<usize>) -> Node {
+    Node::Listbox {
+        key: TASKS_KEY,
+        message: Message::AutomationListLabel.key(),
+        choices: props
+            .automations
+            .iter()
+            .enumerate()
+            .map(|(index, row)| Choice::text(TASK_CHOICE_KEY, row.name.clone(), Some(index) == selected, true))
+            .collect(),
+    }
+}
+
+fn detail(row: &AutomationRowView) -> Vec<Node> {
+    let mut status = Vec::new();
+    if let Some(run) = &row.last_run {
+        status.push(badge("automation/last-run", run.badge));
+    }
+    status.push(Node::Switch {
+        key: "automation/enabled",
+        message: Message::CustomizationEnable.key(),
+        on: row.enabled,
+        command: ENABLED_COMMAND,
+    });
+    vec![
+        Node::Text { key: "automation/name", text: row.name.clone() },
+        Node::TextInput {
+            key: "automation/schedule",
+            label_message: Message::AutomationScheduleLabel.key(),
+            value: row.schedule.clone(),
+            placeholder_message: Message::AutomationScheduleLabel.key(),
+            editable: false,
+        },
+        Node::Row { key: "automation/status", children: status },
+        Node::Row {
+            key: "automation/actions",
+            children: vec![
+                button(
+                    "automation/run-now",
+                    Message::AutomationRunNow,
+                    Command::AutomationRunNow.id_str(),
+                    row.active_run().is_none(),
+                ),
+                button(
+                    "automation/cancel-run",
+                    Message::AutomationCancelRun,
+                    CANCEL_RUN_COMMAND,
+                    row.active_run().is_some(),
+                ),
+                button(
+                    "automation/view-report",
+                    Message::AutomationViewReport,
+                    VIEW_REPORT_COMMAND,
+                    row.report_run().is_some(),
+                ),
+            ],
+        },
+    ]
+}
+
+fn history(rows: &[RunHistoryRowView]) -> Vec<Node> {
+    let items = rows
+        .iter()
+        .zip(HISTORY_SLOTS.iter())
+        .map(|(row, slot)| Node::Row {
+            key: slot.row,
+            children: vec![
+                Node::Text { key: slot.label, text: row.label.clone() },
+                badge(slot.status, row.run.badge),
+                button(slot.report, Message::AutomationViewReport, slot.report_command, row.run.badge.has_report()),
+            ],
+        })
+        .collect();
+    vec![
+        Node::VirtualList {
+            key: HISTORY_KEY,
+            label_message: Message::AutomationHistoryLabel.key(),
+            total_count: rows.len(),
+            viewport_start: 0,
+            items,
+        },
+        Node::Notice { key: "automation/report-note", message: Message::AutomationReportNoRerun.key() },
+    ]
 }
 
 pub fn view(props: &ViewProps) -> Node {
-    let count = Node::Text { key: "automation/count", text: props.automations.len().to_string() };
-    Node::Column { key: "automation/root", children: vec![count] }
+    let mut children = vec![Node::Heading { key: "automation/title", message: Message::NavAutomations.key() }];
+    let selected = props.selected_index();
+    match props.selected_row() {
+        None => children.push(Node::Notice { key: "automation/empty", message: Message::AutomationEmpty.key() }),
+        Some(row) => {
+            children.push(task_list(props, selected));
+            children.extend(detail(row));
+            if !props.history.is_empty() {
+                children.extend(history(&props.history));
+            }
+        }
+    }
+    Node::Column { key: "automation/root", children }
+}
+
+/// The page action a rendered control asks for, or `None` when the intent is not this page's or
+/// does not apply to the state shown (no start while a run is active, no report before success).
+pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    match intent {
+        UiIntent::Choose { listbox: TASKS_KEY, index } => {
+            props.automations.get(index).map(|row| FeatureAction::Select(row.id.clone()))
+        }
+        UiIntent::Command(id) => {
+            let row = props.selected_row()?;
+            match id {
+                ENABLED_COMMAND => Some(FeatureAction::SetEnabled { id: row.id.clone(), enabled: !row.enabled }),
+                CANCEL_RUN_COMMAND => row.active_run().map(|run| FeatureAction::CancelRun(run.run_id.clone())),
+                VIEW_REPORT_COMMAND => row.report_run().map(|run| FeatureAction::OpenRunReport(run.run_id.clone())),
+                _ if Command::from_id_str(id) == Some(Command::AutomationRunNow) => {
+                    row.active_run().is_none().then(|| FeatureAction::RunNow(row.id.clone()))
+                }
+                _ => HISTORY_SLOTS
+                    .iter()
+                    .position(|slot| slot.report_command == id)
+                    .and_then(|index| props.history.get(index))
+                    .filter(|row| row.run.badge.has_report())
+                    .map(|row| FeatureAction::OpenRunReport(row.run.run_id.clone())),
+            }
+        }
+        UiIntent::Choose { .. } => None,
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn view_reports_the_number_of_automations() {
-        let tree = view(&ViewProps { automations: Vec::new() });
-        assert_eq!(tree.validate(), Ok(()));
-        assert!(matches!(tree.find("automation/count"), Some(Node::Text { text, .. }) if text == "0"));
-    }
-}
+mod tests;

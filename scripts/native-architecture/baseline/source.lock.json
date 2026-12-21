@@ -1,0 +1,11 @@
+{
+  "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
+  "commit": "9081db193421d5f078dc1aea3d713926e68a2bee",
+  "files": {
+    "architecture.json": "1b8470f38ecfcbeebdab06add362c464437330efff1db94679bf57ffb9229187",
+    "contracts.json": "fa9f02a596344b354a356ca6dcb526b0d8f645e5ac203a984677c422141d6808",
+    "recovery.json": "66d771bb47b12e9c8ea1bc0c5aedb650d82af0471af085a73e762930ba38aa4a",
+    "settings.example.json": "e4fd543a0cc353cc3ea698fdce29a1c4ac9a82c140084a12a78ac537543e7f79",
+    "verify_contracts.mjs": "09fb0d38ad6c8eb74a0664dc2d291c14633a4eaaef41f288dbe08fc6b5f804b5"
+  }
+}

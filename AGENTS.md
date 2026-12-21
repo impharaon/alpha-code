@@ -22,6 +22,17 @@
 - `.remember/` is ignored local state with zero authority and must not be
   committed. Do not delete a user's local memory unless explicitly requested.
 
+## CodePuppy native desktop boundaries
+
+Use the [native architecture checks](scripts/native-architecture/README.md) and the [decision registry](docs/architecture/codepuppy-authority-registry.json) before changing the desktop boundary. The [phase-one criteria](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/spec.md#第一阶段架构验收) apply together. These instructions do not authorize starting the migration.
+
+- **G1 Unified configuration.** Derive paths from the channel layout. Route authorized edits through the settings owner. Keep preferences, user JSONC, credentials and durable state separate. Never write a derived engine projection back to the user's files or use one engine purpose's projection for another.
+- **G2 Single decision authority.** Preserve CodePuppy product policy and existing takeovers across upstream updates. OpenCode owns the agent loop, tool execution and engine history. The service owns settlement. Find the existing decision, enforcement point and writer before adding an adapter. Missing mappings do not transfer authority.
+- **G3 Typed contracts.** Reuse the producer definition, version, validation tier, error variants and original tests. Keep recovery exhaustive and anchored to admission and identity. Never turn an uncertain send into an automatic retry.
+- **G4 Dependency direction.** Compose in the desktop app. Features use UI and receive projections through bindings. Domains define ports. Adapters implement only their assigned ports. Keep Rune in UI, OpenCode client dependencies in the engine adapter and the model SDK in the engine process. Check aliases, target-specific and build dependencies.
+
+Run `bun scripts/native-architecture/check.ts` for the focused check, then the applicable tests and `bin/check --static`. Report the evidence for each affected boundary. A passing policy check alone cannot certify a native build or behavior.
+
 ## Branch Names
 
 Use a short branch name of at most three words, separated by hyphens. Do not use slashes or type prefixes such as `feat/` or `fix/`.

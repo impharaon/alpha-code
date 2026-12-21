@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "status": "draft",
+  "alphaCode": "f6957191a30406fb23c9faad250aba5012a026ce",
+  "contracts": {
+    "ModelCatalogV4": {
+      "writer": "model-choice", "tasks": ["T03", "T14"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v4/model-catalog.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ByokCatalogV2": {
+      "writer": "model-choice", "tasks": ["T03", "T14"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v2/byok-catalog.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "AccountSummaryV1": {
+      "writer": "account-epoch", "tasks": ["T13", "T14"], "tier": "POSTEL_READ",
+      "schema": "alpha-web/contracts/web-account/account-summary.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ApiErrorV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T13", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/ApiErrorV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "SelectedVerdict": {
+      "writer": "model-choice", "tasks": ["T03", "T05", "T14"],
+      "source": "packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.ts",
+      "test": "packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.test.ts",
+      "related": ["checkSelectedModel", "DefaultResolution", "resolveDefaultModel"]
+    },
+    "PromptAdmission": {
+      "writer": "message-projection", "tasks": ["T11", "T15", "T22"],
+      "source": "packages/ui-mac/src/renderer/services/engine-client.ts",
+      "test": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+      "related": ["PromptDelivery", "SendFailure", "PromptSubmission", "classifySendFailure"]
+    },
+    "UserSettingsV1": {
+      "writer": "settings-merge", "tasks": ["T01", "T03", "T04", "T05", "T10", "T14"],
+      "source": "packages/ui-mac/src/main/layer-state.ts",
+      "test": "packages/ui-mac/src/main/settings-adapters.test.ts",
+      "related": ["readUserSettings", "readUserSettingsFile"]
+    },
+    "SettingsWriteResult": {
+      "writer": "settings-merge", "tasks": ["T03", "T04", "T05", "T10", "T14"],
+      "source": "packages/ui-mac/src/shared/settings-adapters.ts",
+      "test": "packages/ui-mac/src/main/settings-adapters.test.ts",
+      "related": ["SettingsAuthority", "CodePuppySettings"]
+    },
+    "ApprovalCommand": {
+      "writer": "approval-receipt", "tasks": ["T11", "T16"],
+      "source": "packages/ui-mac/src/shared/engine-types.ts",
+      "test": "packages/ui-mac/src/renderer/codepuppy-ui/PermissionDialog.test.ts",
+      "related": ["ApprovalRequest", "PermissionDecision", "ApprovalReceipt"]
+    },
+    "DirectoryWriteApprovalResult": {
+      "writer": "approval-receipt", "tasks": ["T16", "T17"],
+      "source": "packages/ui-mac/src/shared/directory-write-approval.ts",
+      "test": "packages/ui-mac/src/main/directory-write-approval.test.ts",
+      "related": ["DirectoryWriteApproval"]
+    },
+    "StagedInputState": {
+      "writer": "local-schedule", "tasks": ["T11", "T20"],
+      "source": "packages/ui-mac/src/main/engine-session-turn.ts",
+      "test": "packages/ui-mac/src/main/engine-session-turn.test.ts",
+      "related": ["StagedInputRef", "AutomationTurnResult", "probeStagedInput"]
+    },
+    "CloudAuth": {
+      "writer": "cloud-reconciliation", "tasks": ["T13", "T21"],
+      "source": "packages/ui-mac/src/main/main-cloud-http-client.ts",
+      "test": "packages/ui-mac/src/main/main-cloud-http-client.test.ts",
+      "related": ["CloudSendInit", "CloudFailure", "ApiErrorDetail"]
+    },
+    "ConvertedPlugin": {
+      "writer": "packages-ledger", "tasks": ["T08", "T19"],
+      "source": "packages/codepuppy-kernel/src/plugin-conversion.ts",
+      "test": "packages/codepuppy-kernel/src/plugin-conversion.test.ts",
+      "related": ["convertPluginTree", "PluginIdentity"]
+    }
+  }
+}

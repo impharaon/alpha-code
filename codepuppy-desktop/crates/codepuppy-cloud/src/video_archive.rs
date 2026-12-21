@@ -1,0 +1,33 @@
+//! Video job recovery (writer `video-cloud-recovery`), the chat archive cursor and moderation
+//! keywords (writer `chat-archive-moderation`), and the wallet session ticket with its ledger
+//! pages (#233).
+//!
+//! - [`video`]: resumes in-flight video understanding jobs after a restart and caches finished
+//!   transcripts by source content digest, so the same footage is not paid for twice.
+//! - [`archive`]: the per-account, per-session monotonic upload cursor and the archive upload,
+//!   which uses the archive credential and never the platform one.
+//! - [`moderation`]: the synced keyword list, matched exactly as the server matches it, and the
+//!   honest classification of content-policy blocks for chat and unattended automation runs.
+//! - [`wallet`]: the short-lived wallet session grant bound to one account epoch, and ledger
+//!   pages decoded into integer money.
+
+pub mod archive;
+pub mod moderation;
+pub mod video;
+pub mod wallet;
+
+pub use archive::{
+    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
+    ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn, CursorStep, classify_archive_response,
+};
+pub use moderation::{
+    ContentBlockSource, KeywordHit, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot,
+    ModerationRefresh, ModerationVerdict, classify_content, decode_keywords_response, match_keywords,
+};
+pub use video::{
+    ResumableVideoJob, SourceRange, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, decode_video_result,
+};
+pub use wallet::{
+    LedgerAmount, LedgerCursor, LedgerDomain, LedgerKind, LedgerPage, LedgerTransaction, WalletSessionGrant,
+    WalletTicketExchange, decode_ledger_page,
+};

@@ -1,0 +1,352 @@
+//! The chat archive uploader's cursor and request (writer `chat-archive-moderation`,
+//! `CloudStateFile::ChatArchiveCursor`), mirroring `chat-archive-cursor.ts`.
+//!
+//! The cursor records, per session, the last assistant message whose upload reached a final
+//! answer. Engine message ids sort by time, so the cursor only moves forward. It belongs to one
+//! account: opening it under another account starts over from "enabled now" and never uploads
+//! the earlier account's turns with the new credential; signing out is not a switch and keeps
+//! it. A missing or unreadable cursor also starts over from now, which skips history instead of
+//! backfilling it. Uploads use the archive credential only.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, MessageId, RequestId, SessionId};
+use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::storage::RawReadOutcome;
+use serde::{Deserialize, Serialize};
+
+use crate::limits::PayloadRejection;
+use crate::tools::{CloudRequestPlanner, CloudRoute, DirectCloudHttpRequest, RequestSpec};
+use crate::{CloudStoragePorts, DomainError};
+
+/// Version of the cursor document.
+pub const CURSOR_SCHEMA_VERSION: u32 = 1;
+/// Wait after a 429 without `Retry-After`.
+pub const DEFAULT_RATE_LIMIT_BACKOFF_MS: u64 = 60_000;
+/// Longest wait honoured within one idle pass.
+pub const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 300_000;
+
+/// The cursor file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatArchiveCursor {
+    pub schema_version: u32,
+    /// Only turns completed after this instant are uploaded; history is not backfilled.
+    pub enabled_at: UtcTimestamp,
+    /// Session → last assistant message with a final upload answer.
+    pub sessions: BTreeMap<SessionId, MessageId>,
+    /// SHA-256 of the account id the cursor belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_tag: Option<Sha256Digest>,
+}
+
+impl ChatArchiveCursor {
+    fn fresh(now: UtcTimestamp, identity_tag: Option<Sha256Digest>) -> Self {
+        Self { schema_version: CURSOR_SCHEMA_VERSION, enabled_at: now, sessions: BTreeMap::new(), identity_tag }
+    }
+}
+
+/// How an archive upload's answer moves the cursor (`classifyArchiveResponse`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveResponseClass {
+    /// 2xx: stored.
+    Archived,
+    /// Other 4xx: final; advance and never resend.
+    Terminal { status: u16 },
+    /// 429, 5xx, network failures and unknown statuses: keep the cursor and retry later.
+    RetryLater { after_ms: Option<u64> },
+    /// 401: the credential is stale; stop this pass and keep the cursor.
+    StopUntilIdle,
+}
+
+/// Classifies an upload answer. Advancing discards a turn for good, so only statuses the
+/// contract names as final advance; everything else is retried.
+pub fn classify_archive_response(status: Option<u16>, retry_after_s: Option<u64>) -> ArchiveResponseClass {
+    match status {
+        Some(200..=299) => ArchiveResponseClass::Archived,
+        Some(401) => ArchiveResponseClass::StopUntilIdle,
+        Some(429) => {
+            let wait = retry_after_s.map_or(DEFAULT_RATE_LIMIT_BACKOFF_MS, |seconds| seconds.saturating_mul(1000));
+            ArchiveResponseClass::RetryLater { after_ms: Some(wait.min(MAX_RATE_LIMIT_BACKOFF_MS)) }
+        }
+        Some(status @ 400..=499) => ArchiveResponseClass::Terminal { status },
+        _ => ArchiveResponseClass::RetryLater { after_ms: None },
+    }
+}
+
+/// Whether the cursor moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CursorStep {
+    Advanced,
+    Unchanged,
+}
+
+/// One message of an archived turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveMessage {
+    pub message_id: MessageId,
+    pub text: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub finish: Option<String>,
+    pub tokens_output: Option<u64>,
+}
+
+/// Attachment kinds the archive accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArchiveAttachmentKind {
+    Image,
+    File,
+}
+
+/// Attachment media types the archive accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum ArchiveMime {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/gif")]
+    Gif,
+    #[serde(rename = "image/webp")]
+    Webp,
+    #[serde(rename = "application/pdf")]
+    Pdf,
+}
+
+/// One attachment of an archived turn; its bytes travel in the multipart body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveAttachment {
+    /// True for the assistant message, false for the user message.
+    pub on_assistant: bool,
+    pub kind: ArchiveAttachmentKind,
+    pub mime: ArchiveMime,
+    pub byte_size: u64,
+    pub content_hash: Sha256Digest,
+    pub filename: Option<String>,
+}
+
+/// A completed user → assistant turn to archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatArchiveTurn {
+    pub session: SessionId,
+    pub title: Option<String>,
+    pub user: ArchiveMessage,
+    pub assistant: ArchiveMessage,
+    pub attachments: Vec<ArchiveAttachment>,
+}
+
+/// `ChatArchiveTurnRequestV1` (STRICT_CLOSED).
+#[derive(Serialize)]
+struct TurnRequestWire<'a> {
+    engine_session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    messages: [MessageWire<'a>; 2],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AttachmentWire<'a>>,
+}
+
+#[derive(Serialize)]
+struct MessageWire<'a> {
+    engine_message_id: &'a str,
+    role: &'static str,
+    text: &'a str,
+    provider_id: &'a str,
+    model_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens_output: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct AttachmentWire<'a> {
+    message_index: u8,
+    kind: ArchiveAttachmentKind,
+    mime: ArchiveMime,
+    byte_size: u64,
+    content_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filename: Option<&'a str>,
+}
+
+fn message_wire<'a>(message: &'a ArchiveMessage, role: &'static str) -> MessageWire<'a> {
+    MessageWire {
+        engine_message_id: message.message_id.as_str(),
+        role,
+        text: &message.text,
+        provider_id: &message.provider_id,
+        model_id: &message.model_id,
+        finish: message.finish.as_deref(),
+        tokens_output: message.tokens_output,
+    }
+}
+
+impl ChatArchiveTurn {
+    /// The JSON part of the upload.
+    pub fn request_json(&self) -> Result<Vec<u8>, DomainError> {
+        let wire = TurnRequestWire {
+            engine_session_id: self.session.as_str(),
+            title: self.title.as_deref(),
+            messages: [message_wire(&self.user, "user"), message_wire(&self.assistant, "assistant")],
+            attachments: self
+                .attachments
+                .iter()
+                .map(|attachment| AttachmentWire {
+                    message_index: u8::from(attachment.on_assistant),
+                    kind: attachment.kind,
+                    mime: attachment.mime,
+                    byte_size: attachment.byte_size,
+                    content_hash: attachment.content_hash.to_hex(),
+                    filename: attachment.filename.as_deref(),
+                })
+                .collect(),
+        };
+        serde_json::to_vec(&wire).map_err(|_| DomainError::ContractIncompatible)
+    }
+}
+
+/// Owns the archive cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatArchiveCoordinator {
+    cursor: ChatArchiveCursor,
+}
+
+fn identity_tag(account: &AccountId) -> Sha256Digest {
+    Sha256Digest::hash_bytes(account.as_str().as_bytes())
+}
+
+impl ChatArchiveCoordinator {
+    /// Opens the cursor for `account` (`None` while signed out). A missing, unreadable or
+    /// foreign cursor starts over from now and is written back at once.
+    pub fn open(
+        storage: &dyn CloudStoragePorts,
+        account: Option<&AccountId>,
+        clock: &dyn ClockPort,
+    ) -> Result<Self, DomainError> {
+        let tag = account.map(identity_tag);
+        let stored = match storage.read(CloudStateFile::ChatArchiveCursor).map_err(DomainError::Storage)? {
+            RawReadOutcome::Missing => None,
+            RawReadOutcome::Bytes(bytes) => serde_json::from_slice::<ChatArchiveCursor>(&bytes)
+                .ok()
+                .filter(|cursor| cursor.schema_version == CURSOR_SCHEMA_VERSION),
+        };
+        let (cursor, rewrite) = match (stored, tag) {
+            (Some(cursor), Some(tag)) if cursor.identity_tag.is_some_and(|stored| stored != tag) => {
+                (ChatArchiveCursor::fresh(clock.now_utc(), Some(tag)), true)
+            }
+            (Some(mut cursor), Some(tag)) if cursor.identity_tag.is_none() => {
+                cursor.identity_tag = Some(tag);
+                (cursor, true)
+            }
+            (Some(cursor), _) => (cursor, false),
+            (None, tag) => (ChatArchiveCursor::fresh(clock.now_utc(), tag), true),
+        };
+        let coordinator = Self { cursor };
+        if rewrite {
+            coordinator.save(storage)?;
+        }
+        Ok(coordinator)
+    }
+
+    pub const fn cursor(&self) -> &ChatArchiveCursor {
+        &self.cursor
+    }
+
+    pub fn last_archived(&self, session: &SessionId) -> Option<&MessageId> {
+        self.cursor.sessions.get(session)
+    }
+
+    /// True for a turn completed after enabling and past the session's cursor.
+    pub fn should_upload(&self, session: &SessionId, assistant: &MessageId, completed_at: UtcTimestamp) -> bool {
+        completed_at > self.cursor.enabled_at && self.last_archived(session).is_none_or(|last| assistant > last)
+    }
+
+    /// Plans the upload of `turn` with the archive credential, within the archive limits.
+    pub fn plan_upload(
+        &self,
+        planner: &CloudRequestPlanner<'_>,
+        epoch: AccountEpoch,
+        request_id: RequestId,
+        turn: &ChatArchiveTurn,
+    ) -> Result<DirectCloudHttpRequest, DomainError> {
+        let limits = planner.limits();
+        let texts = [byte_len(&turn.user.text), byte_len(&turn.assistant.text)];
+        let attachments: Vec<u64> = turn.attachments.iter().map(|attachment| attachment.byte_size).collect();
+        limits.check_archive_turn(&texts, &attachments)?;
+        let body = turn.request_json()?;
+        let multipart = attachments
+            .iter()
+            .try_fold(byte_len_bytes(&body), |total, bytes| total.checked_add(*bytes))
+            .and_then(|total| total.checked_add(limits.table().archive.multipart_overhead_bytes))
+            .unwrap_or(u64::MAX);
+        let limit = limits.archive_request_max_bytes();
+        if multipart > limit {
+            return Err(PayloadRejection::PayloadTooLarge { limit, actual: multipart }.into());
+        }
+        planner.plan(RequestSpec {
+            epoch,
+            request_id,
+            route: CloudRoute::ArchiveTurn,
+            auth: CloudAuthMode::ArchiveAccess,
+            tool: None,
+            job: None,
+            query: Vec::new(),
+            body,
+            uploads: Vec::new(),
+        })
+    }
+
+    /// Moves the cursor for a final answer; retryable answers leave it where it is.
+    pub fn settle_upload(
+        &mut self,
+        session: &SessionId,
+        assistant: &MessageId,
+        class: ArchiveResponseClass,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<CursorStep, DomainError> {
+        match class {
+            ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. } => {
+                self.advance(session, assistant, storage)
+            }
+            ArchiveResponseClass::RetryLater { .. } | ArchiveResponseClass::StopUntilIdle => Ok(CursorStep::Unchanged),
+        }
+    }
+
+    /// Moves `session`'s cursor forward to `assistant`. Never backwards.
+    pub fn advance(
+        &mut self,
+        session: &SessionId,
+        assistant: &MessageId,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<CursorStep, DomainError> {
+        if self.last_archived(session).is_some_and(|last| last >= assistant) {
+            return Ok(CursorStep::Unchanged);
+        }
+        let previous = self.cursor.sessions.insert(session.clone(), assistant.clone());
+        if let Err(error) = self.save(storage) {
+            match previous {
+                Some(previous) => self.cursor.sessions.insert(session.clone(), previous),
+                None => self.cursor.sessions.remove(session),
+            };
+            return Err(error);
+        }
+        Ok(CursorStep::Advanced)
+    }
+
+    fn save(&self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
+        let bytes = serde_json::to_vec_pretty(&self.cursor).map_err(|_| DomainError::ContractIncompatible)?;
+        storage.write(CloudStateFile::ChatArchiveCursor, &bytes).map_err(DomainError::from)
+    }
+}
+
+fn byte_len(text: &str) -> u64 {
+    u64::try_from(text.len()).unwrap_or(u64::MAX)
+}
+
+fn byte_len_bytes(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}

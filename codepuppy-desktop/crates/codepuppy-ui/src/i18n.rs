@@ -236,6 +236,9 @@ messages! {
         zh: "有快捷键被两个命令同时使用，只有排在前面的命令会响应",
         en: "Some shortcuts are shared by two commands; only the first one runs."
     }
+    SettingsKeybindsReset = "settings.keybinds.reset" { zh: "恢复默认快捷键", en: "Restore default shortcuts" }
+    SettingsFontReset = "settings.font.reset" { zh: "恢复默认字体", en: "Restore default fonts" }
+    SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
     SettingsAutoApprove = "settings.auto-approve" { zh: "自动批准工具请求", en: "Approve tool requests automatically" }
     SettingsAutoApproveHint = "settings.auto-approve.hint" {
         zh: "开启后，工具请求不再逐次询问",

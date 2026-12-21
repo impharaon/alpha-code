@@ -224,6 +224,47 @@ pub struct KeybindConflict {
     pub shadowed: Command,
 }
 
+/// One command's effective shortcut as the shortcut list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutRow {
+    pub command: Command,
+    /// Platform-styled chord label; empty when unbound.
+    pub chord: String,
+    /// The user's `keybinds` names this command (a valid override or an unparsable one).
+    pub overridden: bool,
+}
+
+/// The shortcut list of one platform: every command's effective chord, the overrides that do not
+/// parse and the chords two commands share. The composition root builds it for the platform it
+/// runs on; pages only show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutReport {
+    pub rows: Vec<ShortcutRow>,
+    pub invalid: Vec<InvalidKeybind>,
+    pub conflicts: Vec<KeybindConflict>,
+}
+
+impl ShortcutReport {
+    /// The report for `keybinds` (command id → chord text) on `platform`.
+    pub fn new(keybinds: &BTreeMap<String, String>, platform: KeyPlatform) -> ShortcutReport {
+        let registry = CommandRegistry::from_overrides(keybinds);
+        let rows = Command::ALL
+            .into_iter()
+            .map(|command| ShortcutRow {
+                command,
+                chord: registry.shortcut_label(command, platform),
+                overridden: keybinds.get(command.id_str()).is_some_and(|spec| !spec.trim().is_empty()),
+            })
+            .collect();
+        ShortcutReport { rows, invalid: registry.invalid().to_vec(), conflicts: registry.conflicts(platform) }
+    }
+
+    /// Whether any shown command carries a user override.
+    pub fn has_overrides(&self) -> bool {
+        self.rows.iter().any(|row| row.overridden)
+    }
+}
+
 /// Effective shortcuts: defaults merged with the user's overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandRegistry {
@@ -377,6 +418,38 @@ mod tests {
         let three = press(Key::Command('3'), Mods::CMD);
         let customization = StagedCommand::SurfaceCustomization.default_keybind().parse::<Keybind>().unwrap();
         assert!(customization.matches_on(&three, KeyPlatform::Mac));
+    }
+
+    #[test]
+    fn shortcut_report_lists_every_command_with_its_diagnostics() {
+        let report = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
+        assert_eq!(report.rows.len(), Command::ALL.len());
+        assert!(report.invalid.is_empty() && report.conflicts.is_empty() && !report.has_overrides());
+        let settings = report.rows.iter().find(|row| row.command == Command::SurfaceSettings).unwrap();
+        assert_eq!(
+            settings.chord,
+            CommandRegistry::default().shortcut_label(Command::SurfaceSettings, KeyPlatform::Mac)
+        );
+        let repair = report.rows.iter().find(|row| row.command == Command::SettingsRepair).unwrap();
+        assert_eq!(repair.chord, "", "repair is unbound by default");
+        let keybinds = BTreeMap::from([
+            (String::from("account.sign-in"), String::from("mod+1")),
+            (String::from("theme.toggle"), String::from("mod+shift+")),
+            (String::from("mode.models"), String::from("  ")),
+            (String::from("session.new"), String::from("mod+n")),
+        ]);
+        let report = ShortcutReport::new(&keybinds, KeyPlatform::Windows);
+        assert!(report.has_overrides());
+        let overridden: Vec<Command> = report.rows.iter().filter(|row| row.overridden).map(|row| row.command).collect();
+        assert_eq!(overridden, [Command::ThemeToggle, Command::AccountSignIn]);
+        assert_eq!(
+            report.invalid,
+            [InvalidKeybind { command: Command::ThemeToggle, spec: String::from("mod+shift+") }]
+        );
+        assert_eq!(
+            report.conflicts,
+            [KeybindConflict { winner: Command::SurfaceConversation, shadowed: Command::AccountSignIn }]
+        );
     }
 
     #[test]

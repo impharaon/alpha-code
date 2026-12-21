@@ -28,7 +28,9 @@ pub mod host {
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
 }
 
-pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict, StagedCommand};
+pub use commands::{
+    Command, CommandRegistry, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow, StagedCommand,
+};
 pub use i18n::{I18nCatalog, Locale, Message};
 pub use render::{
     RenderContext, UiIntent, approval_part_key, choice_text, list_item_key, option_key, render_node, section_title_key,

@@ -266,3 +266,74 @@ fn each_engine_purpose_keeps_its_own_last_good_config_and_never_rewrites_the_use
     assert_eq!(fs::read(&config_path).unwrap(), b"{ broken");
     assert_ne!(last_good(EnginePurpose::Interactive), last_good(EnginePurpose::Automation));
 }
+
+/// A settings commit stuck in storage (a slow fsync) never holds up a frame, typing in another
+/// window, or a read of the published settings; the commit lands once storage returns.
+#[test]
+fn a_stalled_settings_commit_never_blocks_a_frame() {
+    use codepuppy_ui::host::{Key, KeyEvent, Mods};
+
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let host =
+        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let editor = host.open_window(Surface::Settings);
+    let typist = host.open_window(Surface::Models);
+    let typist_id = typist.window();
+    let mut rt1 = runtime(editor, false);
+    let mut rt2 = runtime(typist, false);
+    let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
+    assert_ne!(before, 16);
+
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
+    press_only(&mut rt1, "settings/font-size-option#4");
+    gate.wait_entered();
+    // The commit is parked inside storage. Frames, input and reads all go on.
+    assert!(!gate.rescued(), "the press waited for the commit");
+    assert_eq!(host.pending_settings_writes(), 1);
+    rt1.invalidate();
+    rt1.frame(0.0);
+    press_only(&mut rt2, DRAFT_KEY);
+    rt2.key(KeyEvent { key: Key::Text(String::from("仍可输入")), mods: Mods::NONE });
+    rt2.frame(0.0);
+    assert_eq!(host.draft(typist_id), "仍可输入");
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, before);
+    assert!(!host.poll_settings(), "nothing has landed yet");
+    assert!(!gate.rescued(), "a frame or a read waited for the commit");
+
+    gate.open();
+    settle_writes(&mut rt1);
+    assert_eq!(host.pending_settings_writes(), 0);
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
+    refresh(&mut rt2);
+    assert_eq!(host.presented(typist_id).unwrap().font_size, 16, "the other window shows the commit");
+}
+
+/// Several edits queued from one window before it saw the first land each build on the one
+/// before, instead of colliding with the window's own earlier commit.
+#[test]
+fn edits_queued_before_the_first_lands_all_commit() {
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let host =
+        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let editor = host.open_window(Surface::Settings);
+    let id = editor.window();
+    let mut rt = runtime(editor, false);
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
+    press_only(&mut rt, "settings/font-size-option#4");
+    gate.wait_entered();
+    press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/followup-steer");
+    assert!(!gate.rescued(), "a press waited for the commit");
+    assert_eq!(host.pending_settings_writes(), 3);
+    gate.open();
+    settle_writes(&mut rt);
+    let ui = host.settings_snapshot().ui.unwrap().value;
+    assert_eq!(ui.appearance.font_size, 18, "the second font edit applied on top of the first");
+    assert_eq!(ui.general.followup, PromptDelivery::Steer);
+    let page = host.page(id).unwrap();
+    assert!(page.find("settings/error").is_none(), "no queued edit was refused");
+}

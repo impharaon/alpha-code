@@ -256,12 +256,83 @@ pub fn memory_ports(
     registration: Box<dyn RegistrationSource>,
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
 ) -> HostPorts {
-    HostPorts {
-        settings: Box::new(settings),
-        registration,
-        prompts,
-        clock: clock(),
-        ids: Arc::new(SequentialIdMint::default()),
+    ports_with_settings(Box::new(settings), registration, prompts)
+}
+
+/// Ports over any settings store and a registration source.
+pub fn ports_with_settings(
+    settings: Box<dyn codepuppy_settings::Ports>,
+    registration: Box<dyn RegistrationSource>,
+    prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+) -> HostPorts {
+    HostPorts { settings, registration, prompts, clock: clock(), ids: Arc::new(SequentialIdMint::default()) }
+}
+
+/// A gate a settings commit waits at, like an fsync that has not returned yet.
+#[derive(Default)]
+pub struct CommitGate {
+    state: Mutex<(bool, usize)>,
+    changed: std::sync::Condvar,
+    rescued: std::sync::atomic::AtomicBool,
+}
+
+impl CommitGate {
+    /// Opens the gate after `after` from a separate thread, so a test whose own thread is stuck
+    /// behind the commit fails instead of hanging. [`CommitGate::rescued`] reports it.
+    pub fn watchdog(gate: &Arc<CommitGate>, after: std::time::Duration) {
+        let gate = Arc::clone(gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if !gate.state.lock().unwrap().0 {
+                gate.rescued.store(true, Ordering::SeqCst);
+                gate.open();
+            }
+        });
+    }
+
+    /// Whether the watchdog had to open the gate.
+    pub fn rescued(&self) -> bool {
+        self.rescued.load(Ordering::SeqCst)
+    }
+
+    /// Lets every waiting and later commit through.
+    pub fn open(&self) {
+        self.state.lock().unwrap().0 = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until a commit has reached the gate.
+    pub fn wait_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.1 == 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        self.changed.notify_all();
+        while !state.0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
+/// In-memory settings whose commits wait at a [`CommitGate`].
+pub struct GatedSettings {
+    pub inner: MemorySettings,
+    pub gate: Arc<CommitGate>,
+}
+
+impl codepuppy_settings::Ports for GatedSettings {
+    fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+        codepuppy_settings::Ports::read_document(&self.inner)
+    }
+
+    fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.gate.pass();
+        codepuppy_settings::Ports::commit_document(&self.inner, bytes)
     }
 }
 
@@ -300,7 +371,8 @@ pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
     element(rt, key).and_then(|info| info.label.or(info.accessible_name))
 }
 
-pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
+/// Presses `key` and draws the next frames, without waiting for queued settings writes.
+pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -309,11 +381,24 @@ pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     rt.frame(0.0);
 }
 
+/// Lets queued settings writes land and redraws, as the window's poll would.
+pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
+    rt.state.flush_settings();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
+    press_only(rt, key);
+    settle_writes(rt);
+}
+
 pub fn key(rt: &mut Runtime<WindowShell>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
     rt.frame(1.0 / 60.0);
     rt.settle_all();
     rt.frame(0.0);
+    settle_writes(rt);
 }
 
 pub fn focused(rt: &Runtime<WindowShell>) -> Option<String> {

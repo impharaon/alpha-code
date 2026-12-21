@@ -10,6 +10,7 @@ pub mod shell;
 pub mod bindings {
     pub mod models;
     pub mod settings;
+    pub mod settings_writer;
     pub mod status;
 }
 

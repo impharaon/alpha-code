@@ -482,3 +482,60 @@ fn queued_desktop_patches_replace_only_the_fields_they_carry() {
     assert_eq!(stored.desktop.pinch_zoom_enabled, Some(true));
     assert_eq!(stored.updater.ready.map(|ready| ready.version).as_deref(), Some("2.0.0"));
 }
+
+/// A store whose commit announces itself and then waits to be released, like a slow fsync.
+struct StallingCommit {
+    memory: Memory,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Ports for StallingCommit {
+    fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.memory.read_document()
+    }
+
+    fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        self.memory.commit_document(bytes)
+    }
+}
+
+#[test]
+fn a_reader_never_waits_for_a_commit_in_progress() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let settings = Arc::new(SettingsService::new(StallingCommit {
+        memory: Memory::with(EXAMPLE),
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    }));
+    let before = settings.read_ui().unwrap();
+    let writer = {
+        let settings = Arc::clone(&settings);
+        let base = before.clone();
+        std::thread::spawn(move || settings.submit_ui(Some(&base.value), &base.revision, with_font(&base.value, 18)))
+    };
+    // The writer now holds the queue inside its commit.
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (read_tx, read) = mpsc::channel();
+    {
+        let settings = Arc::clone(&settings);
+        std::thread::spawn(move || {
+            let shared = settings.shared_snapshot();
+            let owned = settings.snapshot();
+            read_tx.send((shared, owned)).ok();
+        });
+    }
+    let (shared, owned) = read.recv_timeout(Duration::from_secs(2)).expect("a read waited for the commit");
+    assert_eq!(shared.ui.as_ref(), Some(&before), "the reader sees the last published value");
+    assert_eq!(*shared, owned);
+    release.send(()).unwrap();
+    let committed = writer.join().unwrap().unwrap();
+    assert!(committed.changed);
+    assert_eq!(settings.shared_snapshot().ui.as_ref().unwrap().value.appearance.font_size, 18);
+}

@@ -69,6 +69,15 @@ pub fn props(
 /// Forwards `action` to the serial queue. `base` is the authority the window showed: it is the
 /// expected revision and, when another window committed meanwhile, the rebase base.
 pub fn apply(service: &DesktopSettings, base: Option<&SettingsAuthority>, action: FeatureAction) -> SettingsEffect {
+    apply_with(service, base, action).0
+}
+
+/// [`apply`], also returning the authority the queue now holds after an accepted request.
+pub fn apply_with(
+    service: &DesktopSettings,
+    base: Option<&SettingsAuthority>,
+    action: FeatureAction,
+) -> (SettingsEffect, Option<SettingsAuthority>) {
     let edit: fn(&mut CodePuppySettings, &FeatureAction) = |ui, action| match action {
         FeatureAction::SetFollowup(delivery) => ui.general.followup = *delivery,
         FeatureAction::SetFontSize(size) => ui.appearance.font_size = *size,
@@ -77,26 +86,28 @@ pub fn apply(service: &DesktopSettings, base: Option<&SettingsAuthority>, action
         FeatureAction::SetTheme(_) | FeatureAction::Repair => {}
     };
     match &action {
-        FeatureAction::SetTheme(choice) => return SettingsEffect::Theme(*choice),
+        FeatureAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
         FeatureAction::Repair => return committed(service.repair(None)),
         // The persisted new-chat model is read back with the models domain's parser; a value it
         // cannot parse is refused before the queue.
         FeatureAction::SetNewChatModel(reference)
             if !reference.is_empty() && preferred_model_ref(reference).is_none() =>
         {
-            return SettingsEffect::Refused(SettingsWriteError::InvalidInput);
+            return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
         }
         _ => {}
     }
-    let Some(base) = base else { return SettingsEffect::Refused(SettingsWriteError::ReadFailed) };
+    let Some(base) = base else { return (SettingsEffect::Refused(SettingsWriteError::ReadFailed), None) };
     let mut candidate = base.value.clone();
     edit(&mut candidate, &action);
     committed(service.submit_ui(Some(&base.value), &base.revision, candidate))
 }
 
-fn committed(result: codepuppy_contracts::settings::SettingsWriteResult) -> SettingsEffect {
+fn committed(
+    result: codepuppy_contracts::settings::SettingsWriteResult,
+) -> (SettingsEffect, Option<SettingsAuthority>) {
     match result {
-        Ok(success) => SettingsEffect::Committed { changed: success.changed },
-        Err(rejection) => SettingsEffect::Refused(rejection.code),
+        Ok(success) => (SettingsEffect::Committed { changed: success.changed }, Some(success.authority)),
+        Err(rejection) => (SettingsEffect::Refused(rejection.code), None),
     }
 }

@@ -4,13 +4,17 @@
 //! the parent document, changes only what its requester owns, commits atomically, then reads
 //! the persisted bytes back. Reads never repair; an invalid or corrupt authority is replaced
 //! only by [`SettingsService::repair`].
+//!
+//! The published view lives in its own slot, apart from the queue: [`SettingsService::snapshot`]
+//! takes only that slot, held just long enough to clone a pointer, so a reader never waits for
+//! a commit (and its fsync) in progress on the queue.
 #![allow(
     clippy::result_large_err,
     reason = "SettingsWriteResult is the frozen submission contract; its rejection carries the authoritative value"
 )]
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{
@@ -40,13 +44,14 @@ pub enum SettingsReadError {
     AuthorityInvalid { revision: RevisionToken },
 }
 
+/// The queue's own state; the published snapshot is not in it.
 struct Inner {
-    snapshot: Snapshot,
     seen: VecDeque<SettingsAuthority>,
 }
 
 impl Inner {
-    fn publish(&mut self, document: &SettingsDocument) {
+    /// Remembers the document's authority and returns the view to publish.
+    fn observe(&mut self, document: &SettingsDocument) -> Snapshot {
         let ui = document.authority();
         if let Some(authority) = &ui
             && !self.seen.iter().any(|seen| seen.revision == authority.revision)
@@ -62,7 +67,7 @@ impl Inner {
             SettingsDocument::UiInvalid { .. } => DocumentState::UiInvalid,
             SettingsDocument::Corrupt { .. } => DocumentState::Corrupt,
         };
-        self.snapshot = Snapshot { state, ui };
+        Snapshot { state, ui }
     }
 
     fn seen_value(&self, revision: &RevisionToken) -> Option<CodePuppySettings> {
@@ -136,7 +141,10 @@ fn write_failed(persisted: Option<&SettingsDocument>) -> SettingsWriteResult {
 /// Serial coordinator of one channel's settings document.
 pub struct SettingsService<P> {
     ports: P,
+    /// The serial queue: held for a whole operation, including its commit.
     inner: Mutex<Inner>,
+    /// The latest published view; replaced, never mutated, and never held across I/O.
+    published: Mutex<Arc<Snapshot>>,
 }
 
 impl<P> std::fmt::Debug for SettingsService<P> {
@@ -147,12 +155,22 @@ impl<P> std::fmt::Debug for SettingsService<P> {
 
 impl<P: Ports> SettingsService<P> {
     pub fn new(ports: P) -> Self {
-        Self { ports, inner: Mutex::new(Inner { snapshot: Snapshot::unread(), seen: VecDeque::new() }) }
+        Self {
+            ports,
+            inner: Mutex::new(Inner { seen: VecDeque::new() }),
+            published: Mutex::new(Arc::new(Snapshot::unread())),
+        }
     }
 
-    /// The last published view; `Unread` until the first operation.
+    /// The last published view; `Unread` until the first operation. Never waits for the queue.
     pub fn snapshot(&self) -> Snapshot {
-        self.lock().snapshot.clone()
+        Snapshot::clone(&self.shared_snapshot())
+    }
+
+    /// The last published view, shared. Never waits for the queue and never touches storage.
+    pub fn shared_snapshot(&self) -> Arc<Snapshot> {
+        // The slot only ever holds a complete value, so a poisoned lock still holds a good one.
+        Arc::clone(&self.published.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -160,10 +178,14 @@ impl<P: Ports> SettingsService<P> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn publish(&self, snapshot: Snapshot) {
+        *self.published.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+    }
+
     fn load(&self, inner: &mut Inner) -> Result<Loaded, SettingsWriteError> {
         let raw = self.ports.read_document().map_err(|_| SettingsWriteError::ReadFailed)?;
         let document = decode_settings_document(&raw);
-        inner.publish(&document);
+        self.publish(inner.observe(&document));
         Ok(Loaded { raw, document })
     }
 
@@ -198,7 +220,7 @@ impl<P: Ports> SettingsService<P> {
     /// Re-reads the document and publishes it.
     pub fn reload(&self) -> Result<Snapshot, DomainError> {
         let mut inner = self.lock();
-        self.load(&mut inner).map(|_| inner.snapshot.clone()).map_err(DomainError::Write)
+        self.load(&mut inner).map(|_| self.snapshot()).map_err(DomainError::Write)
     }
 
     /// The current UI preferences. Never writes, renames or repairs.
@@ -271,14 +293,14 @@ impl<P: Ports> SettingsService<P> {
         let before = sections.clone();
         edit(&mut sections);
         if sections == before {
-            return Ok(inner.snapshot.clone());
+            return Ok(self.snapshot());
         }
         let payload = match &owned_ui {
             Ok(ui) => UiPayload::Typed(ui),
             Err(raw) => UiPayload::Raw(raw),
         };
         match self.commit(&mut inner, payload, &sections) {
-            Ok(_) => Ok(inner.snapshot.clone()),
+            Ok(_) => Ok(self.snapshot()),
             Err(_) => Err(DomainError::Write(SettingsWriteError::WriteFailed)),
         }
     }

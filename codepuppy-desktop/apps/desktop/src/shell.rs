@@ -32,6 +32,7 @@ use feature_settings::FeatureAction as SettingsAction;
 
 use crate::bindings::models::{self as models_binding, SendResult, SendTarget};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect};
+use crate::bindings::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::composition::{HostConfig, HostPorts, SettingsPortsBox, Workspace};
 
@@ -113,6 +114,8 @@ struct WindowState {
 
 struct HostCore {
     settings: Arc<DesktopSettings>,
+    /// Settings actions run here, off the frame and input path.
+    writer: SettingsWriter,
     models: ModelsService,
     session: SessionService,
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
@@ -129,6 +132,31 @@ struct HostCore {
 impl HostCore {
     fn draft_key(&self, window: WindowId) -> DraftKey {
         DraftKey { window, workspace: self.workspace.id.clone(), session: None }
+    }
+
+    /// Applies finished settings writes to the windows that asked for them.
+    fn absorb(&mut self, ready: Vec<WriteDone>) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        let published = self.settings.shared_snapshot();
+        for WriteDone { window, effect } in ready {
+            let Some(state) = self.windows.get_mut(&window) else { continue };
+            match effect {
+                SettingsEffect::Theme(choice) => state.summary.theme = choice,
+                SettingsEffect::Committed { .. } => {
+                    state.settings_error = None;
+                    // The window now shows its own commit; its next edit is based on it.
+                    if let Some(presented) = state.presented.as_mut() {
+                        presented.settings.clone_from(&published.ui);
+                    }
+                }
+                SettingsEffect::Refused(code) => state.settings_error = Some(code),
+            }
+        }
+        self.sync_preference(&published);
+        self.generation += 1;
+        true
     }
 
     fn mark(&mut self, milestone: StartupMilestone) {
@@ -214,8 +242,10 @@ impl DesktopHost {
         models.apply(ModelsCommand::CatalogChanged(catalog)).ok();
         // A catalog failure leaves the facts unknown, which the snapshot already says.
         models.refresh().ok();
+        let writer = SettingsWriter::start(Arc::clone(&settings));
         let mut core = HostCore {
             settings,
+            writer,
             models,
             session: SessionService::new(),
             prompts,
@@ -228,7 +258,7 @@ impl DesktopHost {
             published_preference: None,
             generation: 0,
         };
-        let snapshot = core.settings.snapshot();
+        let snapshot = core.settings.shared_snapshot();
         core.sync_preference(&snapshot);
         DesktopHost { core: Rc::new(RefCell::new(core)) }
     }
@@ -281,7 +311,7 @@ impl DesktopHost {
     /// The status bar summary: a second read-only consumer of both projections.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
-        status_binding::summary(core.models.snapshot(), &core.settings.snapshot())
+        status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())
     }
 
     pub fn timeline(&self) -> StartupTimeline {
@@ -310,7 +340,7 @@ impl DesktopHost {
     /// The page tree `window` would render now.
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
-        let settings = core.settings.snapshot();
+        let settings = core.settings.shared_snapshot();
         core.page(window, &settings)
     }
 
@@ -318,8 +348,9 @@ impl DesktopHost {
     pub fn is_stale(&self, window: WindowId) -> bool {
         let core = self.core.borrow();
         let Some(state) = core.windows.get(&window) else { return false };
-        let shown = state.presented.as_ref().map(|presented| presented.settings.clone());
-        state.rendered_generation != core.generation || shown != Some(core.settings.snapshot().ui)
+        let published = core.settings.shared_snapshot();
+        let shown = state.presented.as_ref().map(|presented| &presented.settings);
+        state.rendered_generation != core.generation || shown != Some(&published.ui)
     }
 
     /// Re-reads the settings document (after a background requester committed) and republishes.
@@ -401,7 +432,7 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let settings = core.settings.snapshot();
+            let settings = core.settings.shared_snapshot();
             feature_models::intent_action(&core.models_props(window, state, &settings), intent)
         };
         match action {
@@ -415,7 +446,7 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let settings = core.settings.snapshot();
+            let settings = core.settings.shared_snapshot();
             let props =
                 settings_binding::props(&settings, core.models.snapshot(), state.summary.theme, state.settings_error);
             feature_settings::intent_action(&props, intent)
@@ -436,7 +467,7 @@ impl DesktopHost {
         core.mark(StartupMilestone::InputReady);
         core.generation += 1;
         let key = core.draft_key(window);
-        let settings = core.settings.snapshot();
+        let settings = core.settings.shared_snapshot();
         let delivery = match action {
             ModelsAction::TogglePicker => {
                 if let Some(state) = core.windows.get_mut(&window) {
@@ -498,31 +529,44 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::InputReady);
-        let current = core.settings.snapshot();
-        let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let current = core.settings.shared_snapshot();
+        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        // The theme is the window's own choice; nothing is written.
+        if let SettingsAction::SetTheme(choice) = action {
+            state.summary.theme = choice;
+            core.generation += 1;
+            return Ok(());
+        }
         // The window edits what it showed; before its first frame that is the current value.
         let base = match &state.presented {
             Some(presented) => presented.settings.clone(),
             None => current.ui.clone(),
         };
-        let effect = settings_binding::apply(&core.settings, base.as_ref(), action);
-        let published = core.settings.snapshot();
-        if let Some(state) = core.windows.get_mut(&window) {
-            match effect {
-                SettingsEffect::Theme(choice) => state.summary.theme = choice,
-                SettingsEffect::Committed { .. } => {
-                    state.settings_error = None;
-                    // The window now shows its own commit; its next edit is based on it.
-                    if let Some(presented) = state.presented.as_mut() {
-                        presented.settings.clone_from(&published.ui);
-                    }
-                }
-                SettingsEffect::Refused(code) => state.settings_error = Some(code),
-            }
-        }
-        core.sync_preference(&published);
-        core.generation += 1;
+        // The commit runs on the writer; the window shows its result once the host absorbs it.
+        core.writer.submit(WriteJob { window, base, action });
+        let ready = core.writer.drain();
+        core.absorb(ready);
         Ok(())
+    }
+
+    /// Absorbs settings writes that have finished, without waiting. Returns whether any did.
+    pub fn poll_settings(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        let ready = core.writer.drain();
+        core.absorb(ready)
+    }
+
+    /// Waits for every queued settings write and absorbs the results. Never called from a frame:
+    /// tests, the headless smoke run and shutdown use it.
+    pub fn flush_settings(&self) {
+        let mut core = self.core.borrow_mut();
+        let ready = core.writer.finish();
+        core.absorb(ready);
+    }
+
+    /// Settings writes queued and not yet absorbed.
+    pub fn pending_settings_writes(&self) -> usize {
+        self.core.borrow().writer.pending()
     }
 
     /// Routes a key: typed text and backspace edit the draft while it has focus; other keys
@@ -531,7 +575,7 @@ impl DesktopHost {
         let (typing, registry) = {
             let core = self.core.borrow();
             let on_models = core.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Models);
-            let settings = core.settings.snapshot();
+            let settings = core.settings.shared_snapshot();
             let registry = match &settings.ui {
                 Some(ui) => CommandRegistry::from_overrides(&ui.value.keybinds),
                 None => CommandRegistry::with_defaults(),
@@ -565,7 +609,7 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
-        let settings = core.settings.snapshot();
+        let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
         let status = status_binding::view(&status_binding::summary(core.models.snapshot(), &settings));
         let page = core.page(window, &settings);
@@ -637,6 +681,11 @@ pub struct WindowShell {
 }
 
 impl WindowShell {
+    /// Waits for this host's queued settings writes; off the frame path only.
+    pub fn flush_settings(&self) {
+        self.host.flush_settings();
+    }
+
     pub const fn window(&self) -> WindowId {
         self.window
     }
@@ -667,6 +716,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 
 /// Redraws a window when another window or a background requester changed what it shows.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+    shell.host.poll_settings();
     shell.host.is_stale(shell.window)
 }
 

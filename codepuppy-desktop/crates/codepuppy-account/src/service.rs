@@ -329,6 +329,37 @@ impl AccountService {
         Ok(self.applied(&state, persisted))
     }
 
+    /// Abandons the pending browser sign-in: a callback that arrives later finds nothing to match.
+    pub fn cancel_pkce_sign_in(&self) -> Applied {
+        let mut state = self.state();
+        state.pkce = None;
+        let persisted = self.ports.clear(CredentialSlot::Pkce);
+        self.applied(&state, persisted)
+    }
+
+    /// A credentials clear: a new epoch begins without an identity, and every credential this
+    /// domain holds (tokens, pending sign-in, BYOK keys, environment secrets) is dropped in memory
+    /// and its slot removed. The login discovery is not a credential and stays. The outcome
+    /// reports the first slot that could not be removed.
+    pub fn forget_all_credentials(&self) -> Applied {
+        let mut state = self.state();
+        state.next_epoch();
+        state.identity = None;
+        state.auth = AuthState::SignedOut;
+        state.edition = None;
+        state.pkce = None;
+        state.byok = ByokKeyTable::default();
+        state.env_secrets = AllowedEnvSecrets::default();
+        let mut persisted = Ok(());
+        for slot in CredentialSlot::ALL {
+            let cleared = self.ports.clear(slot);
+            if persisted.is_ok() {
+                persisted = cleared;
+            }
+        }
+        self.applied(&state, persisted)
+    }
+
     /// Checks a callback against the pending sign-in and, when it matches and has not expired,
     /// consumes it: the code can be exchanged once. A mismatched callback leaves the pending
     /// sign-in in place; an expired one is discarded.

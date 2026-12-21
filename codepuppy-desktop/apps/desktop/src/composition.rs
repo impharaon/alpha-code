@@ -6,19 +6,32 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, WorkspaceId};
-use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, ResolvedDataLayout};
+use codepuppy_account::{
+    CredentialRecord, CredentialSlot, DiscoveredEndpoints, EnvironmentTier, EnvironmentsV1, Persisted,
+    ProcessEndpointOverrides, RestoredAccount,
+};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, WorkspaceId};
+use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
-    EngineConfigFiles, EngineConfigPathError, EngineStorageSet, FileRegistrationSource, ProjectionReport,
-    project_user_engine_config, resolve_engine_storage,
+    EngineConfigFiles, EngineConfigPathError, EngineStorageSet, FileRegistrationSource, PerceptionFiles,
+    ProjectionReport, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::PlatformError;
-use codepuppy_storage::{EngineStorageError, SettingsFileStore, WriteHardening, resolve_data_layout};
+use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
+use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource};
+use codepuppy_settings::CapabilityEditService;
+use codepuppy_storage::{
+    AppStateFileStore, CapabilityConfigFileStore, CredentialFileStore, CredentialSealer, EngineInputFiles,
+    EngineStorageError, MemoryFileStore, SettingsFileStore, UnavailableSealer, WriteHardening, resolve_data_layout,
+    user_memory_dir,
+};
 use codepuppy_ui::Locale;
+use codepuppy_workspace::MemoryPorts;
+
+use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,16 +67,53 @@ pub struct Composition {
     pub engine_storage: EngineStorageSet,
     /// The user capability config and the last-good input of each engine purpose.
     pub engine_config: EngineConfigFiles,
+    /// The account's credential files; login credentials are sealed by the key store.
+    pub credentials: CredentialFileStore,
+    /// The app-shell state file.
+    pub app_state: AppStateFileStore,
+    /// The user capability config, for the settings domain's capability editor.
+    pub capability_config: CapabilityConfigFileStore,
+    /// The identity and behavior files the engine reads.
+    pub perception: PerceptionFiles,
+    /// The endpoint route word and the imported instructions directory the engine reads.
+    pub engine_inputs: EngineInputFiles,
+    hardening: Arc<PlatformWriteHardening>,
 }
 
-/// Composes the adapters of `layout`. Pure construction: nothing is read or written.
+/// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
+/// has no operating-system key store, so a sign-in is kept in memory only for the run.
 pub fn compose(layout: &DataRootLayout, engine_roots: &EngineStorageRoots) -> Result<Composition, CompositionError> {
+    compose_with_sealer(layout, engine_roots, Arc::new(UnavailableSealer))
+}
+
+/// [`compose`] with the key store that seals login credentials.
+pub fn compose_with_sealer(
+    layout: &DataRootLayout,
+    engine_roots: &EngineStorageRoots,
+    sealer: Arc<dyn CredentialSealer>,
+) -> Result<Composition, CompositionError> {
     let resolved = resolve_data_layout(layout)?;
     let hardening = Arc::new(PlatformWriteHardening);
     let settings = SettingsFileStore::new(&resolved, hardening.clone());
     let engine_storage = resolve_engine_storage(&resolved, engine_roots, None)?;
-    let engine_config = EngineConfigFiles::new(&resolved, hardening)?;
-    Ok(Composition { layout: resolved, settings, engine_storage, engine_config })
+    let engine_config = EngineConfigFiles::new(&resolved, hardening.clone())?;
+    let credentials = CredentialFileStore::new(&resolved, hardening.clone(), sealer);
+    let app_state = AppStateFileStore::new(&resolved, hardening.clone());
+    let capability_config = CapabilityConfigFileStore::new(&resolved, hardening.clone());
+    let perception = PerceptionFiles::new(&resolved, hardening.clone())?;
+    let engine_inputs = EngineInputFiles::new(&resolved, hardening.clone());
+    Ok(Composition {
+        layout: resolved,
+        settings,
+        engine_storage,
+        engine_config,
+        credentials,
+        app_state,
+        capability_config,
+        perception,
+        engine_inputs,
+        hardening,
+    })
 }
 
 impl Composition {
@@ -88,6 +138,112 @@ impl Composition {
     /// purpose keeps its own last-good document; a broken config never borrows the other's.
     pub fn project_engine_config(&self, purpose: EnginePurpose) -> ProjectionReport {
         project_user_engine_config(&self.engine_config, purpose, None)
+    }
+
+    /// The capability editor over this data root's config file.
+    pub fn capability_service(&self) -> CapabilityEditService<CapabilityConfigFileStore> {
+        CapabilityEditService::new(self.capability_config.clone())
+    }
+
+    /// The user's memory files inside `user_workspace` (the user-visible workspace directory).
+    pub fn memory_store(&self, user_workspace: &Path) -> MemoryFileStore {
+        MemoryFileStore::new(user_memory_dir(user_workspace), self.hardening.clone())
+    }
+
+    /// Account, memory and app-state ports of this data root. The credential files are read once
+    /// here, without changing them; process endpoint pins come from `read_variable`.
+    pub fn wave1_ports(
+        &self,
+        user_workspace: Option<&Path>,
+        read_variable: impl Fn(&str) -> Option<String>,
+    ) -> Wave1Ports {
+        let report = self.credentials.read_restored();
+        let mut ports = Wave1Ports::detached();
+        ports.credentials = Box::new(self.credentials.clone());
+        ports.restored = report.restored;
+        ports.unreadable_credentials = report.unreadable;
+        ports.process_endpoints = process_endpoints(read_variable);
+        ports.memory = user_workspace.map(|dir| Box::new(self.memory_store(dir)) as Box<dyn MemoryPorts>);
+        ports.app_state = Some(self.app_state.clone());
+        ports
+    }
+}
+
+/// Something that must forget the previous account when the account epoch advances.
+pub trait AccountEpochSink: Send + Sync {
+    /// Closes or wipes whatever belongs to an earlier epoch.
+    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport;
+}
+
+impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
+    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
+        self.on_account_epoch_changed(epoch)
+    }
+}
+
+/// Credential storage that keeps nothing: every write is refused, so a sign-in lives in memory
+/// for the run and a key edit is refused.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCredentialStorage;
+
+impl codepuppy_account::Ports for NoCredentialStorage {
+    fn store(&self, _record: CredentialRecord<'_>) -> Persisted {
+        Err(MutationFailure::definite(StorageFailure::Other))
+    }
+
+    fn clear(&self, _slot: CredentialSlot) -> Persisted {
+        Ok(())
+    }
+
+    fn store_discovery(&self, _discovery: &DiscoveredEndpoints) -> Persisted {
+        Err(MutationFailure::definite(StorageFailure::Other))
+    }
+}
+
+/// The account, memory, app-state and fence ports of the first wave of desktop domains.
+pub struct Wave1Ports {
+    pub credentials: Box<dyn codepuppy_account::Ports>,
+    /// What the credential files held at start.
+    pub restored: RestoredAccount,
+    /// Credential files that exist but could not be read; kept as they are.
+    pub unreadable_credentials: Vec<LayoutKey>,
+    pub tier: EnvironmentTier,
+    pub process_endpoints: ProcessEndpointOverrides,
+    pub gateway: Arc<dyn AccountGateway>,
+    pub secrets: Arc<dyn SecretSource>,
+    /// The user's memory files; `None` shows the memory as unavailable.
+    pub memory: Option<Box<dyn MemoryPorts>>,
+    pub app_state: Option<AppStateFileStore>,
+    /// The web surface carrier whose wallet sessions belong to one account epoch.
+    pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    /// The engine's egress proxy, fenced by account epoch and engine generation.
+    pub egress: Option<Arc<EgressProxyHost>>,
+    pub engine_generation: EngineGeneration,
+}
+
+impl Wave1Ports {
+    /// Ports that keep nothing and reach nothing: no credential is written, no memory file is
+    /// read, no network sign-in is possible.
+    pub fn detached() -> Wave1Ports {
+        Wave1Ports {
+            credentials: Box::new(NoCredentialStorage),
+            restored: RestoredAccount::default(),
+            unreadable_credentials: Vec::new(),
+            tier: EnvironmentTier::Prod,
+            process_endpoints: ProcessEndpointOverrides::default(),
+            gateway: Arc::new(UnavailableAccountGateway),
+            secrets: Arc::new(OsSecretSource),
+            memory: None,
+            app_state: None,
+            web_surfaces: None,
+            egress: None,
+            engine_generation: EngineGeneration::new(1),
+        }
+    }
+
+    /// The locked endpoint registry of this build.
+    pub fn registry() -> Option<EnvironmentsV1> {
+        EnvironmentsV1::locked().ok()
     }
 }
 

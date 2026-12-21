@@ -736,6 +736,18 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::SettingsRepair => "settings/keybind-repair",
         Command::WorkspaceChoose => "settings/keybind-workspace",
         Command::AccountSignIn => "settings/keybind-sign-in",
+        Command::SurfaceCustomization => "settings/keybind-mode-extensions",
+        Command::SurfaceAutomations => "settings/keybind-mode-automations",
+        Command::SurfaceWorkspace => "settings/keybind-mode-workspace",
+        Command::SurfaceAccount => "settings/keybind-account-open",
+        Command::ConversationStop => "settings/keybind-stop",
+        Command::ApprovalAllowOnce => "settings/keybind-approval-allow-once",
+        Command::ApprovalAllowAlways => "settings/keybind-approval-allow-always",
+        Command::ApprovalDeny => "settings/keybind-approval-deny",
+        Command::ApprovalDismiss => "settings/keybind-approval-dismiss",
+        Command::AutomationRunNow => "settings/keybind-automation-run-now",
+        Command::CustomizationRefresh => "settings/keybind-customization-refresh",
+        Command::AccountSignOut => "settings/keybind-sign-out",
     }
 }
 

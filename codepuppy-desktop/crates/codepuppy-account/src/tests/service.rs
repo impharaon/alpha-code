@@ -12,9 +12,9 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
-use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
 use crate::service::{
     PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
     SignInGrant, StoredAuth,
@@ -290,11 +290,14 @@ fn a_sign_in_without_discovery_keeps_the_last_one_and_an_announced_one_replaces_
     h.service.settle_renewal(ticket, epoch, renewed).unwrap();
     let replaced = h.service.resolve_endpoints(&process, &manual).unwrap();
     assert_eq!(replaced.preferred.platform.as_str(), "https://second.test");
-    assert_eq!(h.store.events().last(), Some(&StoreEvent::Stored {
-        slot: CredentialSlot::Auth,
-        epoch: Some(epoch),
-        refresh: Some(String::from("b2-refresh")),
-    }));
+    assert_eq!(
+        h.store.events().last(),
+        Some(&StoreEvent::Stored {
+            slot: CredentialSlot::Auth,
+            epoch: Some(epoch),
+            refresh: Some(String::from("b2-refresh")),
+        })
+    );
     assert!(h.store.events().contains(&StoreEvent::Discovery(String::from("https://second.test"))));
 }
 

@@ -16,9 +16,9 @@ use std::thread::JoinHandle;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
-use feature_settings::FeatureAction;
+use feature_settings::FullSettingsAction;
 
-use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply_with};
+use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -29,7 +29,7 @@ pub struct WriteJob {
     pub window: WindowId,
     /// The authority the window showed when the user acted.
     pub base: Option<SettingsAuthority>,
-    pub action: FeatureAction,
+    pub action: FullSettingsAction,
 }
 
 /// What a queued action did, for the window that asked.
@@ -54,7 +54,7 @@ impl WriterState {
             Some((from, produced)) if *from == named => Some(produced.clone()),
             _ => job.base,
         };
-        let (effect, produced) = apply_with(&self.service, base.as_ref(), job.action);
+        let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);
         if let Some(produced) = produced {
             self.chain.insert(job.window, (named, produced));
         }

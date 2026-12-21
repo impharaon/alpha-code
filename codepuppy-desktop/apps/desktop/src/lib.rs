@@ -8,10 +8,12 @@ pub mod shell;
 
 /// Per-feature read-only projections and action forwarding.
 pub mod bindings {
+    pub mod account;
     pub mod models;
     pub mod settings;
     pub mod settings_writer;
     pub mod status;
+    pub mod workspace;
 }
 
 use std::path::{Path, PathBuf};
@@ -25,10 +27,14 @@ use codepuppy_platform::SystemClock;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Env;
 
+pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use composition::{
-    Composition, CompositionError, HostConfig, HostPorts, PlatformWriteHardening, SettingsPortsBox, Workspace, compose,
+    AccountEpochSink, Composition, CompositionError, HostConfig, HostPorts, NoCredentialStorage,
+    PlatformWriteHardening, SettingsPortsBox, Wave1Ports, Workspace, compose, compose_with_sealer,
 };
-pub use shell::{DesktopHost, HostError, Presented, Surface, WINDOW_SIZE, WindowShell, WindowSummary};
+pub use shell::{
+    DesktopHost, EpochPropagation, HostError, LinkOutcome, Presented, Surface, WINDOW_SIZE, WindowShell, WindowSummary,
+};
 
 /// Channel of this build.
 pub const BUILD_CHANNEL: BuildChannel = BuildChannel::Dev;

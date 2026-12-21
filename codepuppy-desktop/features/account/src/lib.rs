@@ -5,7 +5,7 @@
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::primitives::MoneyMinor;
-use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, StagedCommand, Tone, UiIntent, format_money};
+use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, format_money};
 
 const EDITION_KEY: &str = "account/edition";
 /// Command id of the cancel button while the browser sign-in is open.
@@ -235,7 +235,7 @@ fn signed_in(
         key: "account/actions",
         children: vec![
             button("account/switch", Message::AccountSwitch, SWITCH_ACCOUNT_COMMAND),
-            button("account/sign-out", Message::AccountSignOut, StagedCommand::AccountSignOut.id_str()),
+            button("account/sign-out", Message::AccountSignOut, Command::AccountSignOut.id_str()),
         ],
     });
     nodes
@@ -289,7 +289,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             match id {
                 SWITCH_ACCOUNT_COMMAND => Some(FeatureAction::SwitchAccount { epoch }),
                 REAUTH_COMMAND => reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
-                _ => (StagedCommand::from_id_str(id) == Some(StagedCommand::AccountSignOut))
+                _ => (Command::from_id_str(id) == Some(Command::AccountSignOut))
                     .then_some(FeatureAction::SignOut { epoch }),
             }
         }

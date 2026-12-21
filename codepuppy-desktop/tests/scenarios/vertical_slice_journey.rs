@@ -116,6 +116,7 @@ fn journey(locale: Locale, system_dark: bool) {
     press(&mut rt1, Surface::Settings.tab_key());
     assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
     assert_accessible(&rt1);
+    press(&mut rt1, "settings/tab-appearance");
     let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
     press(&mut rt1, dark_choice);
     let toggled = host.window(id1).unwrap().theme;

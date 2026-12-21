@@ -7,7 +7,7 @@ use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
-use crate::commands::StagedCommand;
+use crate::commands::Command as UiCommand;
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
@@ -175,9 +175,9 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
                 title: String::from("运行命令：cargo test"),
                 scope_detail: String::from("在当前工作区内执行"),
                 risk,
-                allow_once_cmd: StagedCommand::ApprovalAllowOnce.id_str(),
-                allow_always_cmd: allow_always.then_some(StagedCommand::ApprovalAllowAlways.id_str()),
-                deny_cmd: StagedCommand::ApprovalDeny.id_str(),
+                allow_once_cmd: UiCommand::ApprovalAllowOnce.id_str(),
+                allow_always_cmd: allow_always.then_some(UiCommand::ApprovalAllowAlways.id_str()),
+                deny_cmd: UiCommand::ApprovalDeny.id_str(),
             },
         ],
     }

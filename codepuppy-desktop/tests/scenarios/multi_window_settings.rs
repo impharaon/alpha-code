@@ -66,6 +66,8 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
+    // The full page shows one section at a time: window 2 edits the font on its appearance tab.
+    press(&mut rt2, "settings/tab-appearance");
     let base = host.presented(id1).unwrap().settings.unwrap();
     assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
     assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
@@ -88,6 +90,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     press(&mut rt2, "settings/font-size-option#4");
     background.join().unwrap();
     host.reload_settings().unwrap();
+    press_only(&mut rt2, "settings/tab-general");
 
     for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
         assert!(host.is_stale(id) || host.presented(id).unwrap().font_size == 16);
@@ -285,6 +288,7 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     let mut rt2 = runtime(typist, false);
     let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_ne!(before, 16);
+    press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     press_only(&mut rt1, "settings/font-size-option#4");
@@ -322,10 +326,12 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let editor = host.open_window(Surface::Settings);
     let id = editor.window();
     let mut rt = runtime(editor, false);
+    press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     press_only(&mut rt, "settings/font-size-option#4");
     gate.wait_entered();
     press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/followup-steer");
     assert!(!gate.rescued(), "a press waited for the commit");
     assert_eq!(host.pending_settings_writes(), 3);

@@ -8,9 +8,14 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::WindowId;
+use codepuppy_account::{
+    AccountService, DomainError as AccountError, PkceCallback, RouteSelection, Snapshot as AccountSnapshot,
+};
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, WindowId};
+use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority, SettingsWriteError};
 use codepuppy_contracts::telemetry::StartupMilestone;
@@ -18,23 +23,33 @@ use codepuppy_models::{
     AccountFacts, Command as ModelsCommand, DomainError as ModelsError, ModelsService, RegistrationSource,
     Snapshot as ModelsSnapshot, preferred_model_ref,
 };
+use codepuppy_platform::web_surface::EpochWipeReport;
+use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
     DomainError as SessionError, DraftKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
+use codepuppy_storage::{AppStateFileStore, AppStateWriteError, app_state_revision};
 use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, Runtime, Tx};
 use codepuppy_ui::{
     Command, CommandRegistry, DesktopTheme, I18nCatalog, Locale, Message, NavTab, Node, RenderContext, StartupTimeline,
     ThemeChoice, UiIntent, app_frame, render_node,
 };
+use codepuppy_workspace::{
+    AppStateCommand, AppStateDocument, ClearError, ClearGeneration, ClearLevel, ClearPhase, ClearSubsystem,
+    DataClearCoordinator, DeepLinkError, DeepLinkQueue, DeepLinkRoute, Ingested, MemoryError, MemoryScope,
+};
+use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_models::{FeatureAction as ModelsAction, SendNotice};
-use feature_settings::FeatureAction as SettingsAction;
+use feature_settings::{FullSettingsAction as SettingsAction, SettingsSectionTab};
 
+use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
 use crate::bindings::models::{self as models_binding, SendResult, SendTarget};
-use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect};
+use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
 use crate::bindings::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use crate::bindings::status::{self as status_binding, StatusSummary};
-use crate::composition::{HostConfig, HostPorts, SettingsPortsBox, Workspace};
+use crate::bindings::workspace::{self as workspace_binding, DesktopMemory, MemoryPortsBox, SharedClock, WindowMemory};
+use crate::composition::{AccountEpochSink, HostConfig, HostPorts, SettingsPortsBox, Wave1Ports, Workspace};
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
@@ -47,16 +62,20 @@ const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 pub enum Surface {
     Models,
     Settings,
+    Account,
+    Workspace,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 2] = [Surface::Models, Surface::Settings];
+    pub const ALL: [Surface; 4] = [Surface::Models, Surface::Settings, Surface::Account, Surface::Workspace];
 
     /// Accessibility key of the surface's navigation tab.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::Models => "nav/models",
             Self::Settings => "nav/settings",
+            Self::Account => "nav/account",
+            Self::Workspace => "nav/workspace",
         }
     }
 
@@ -68,8 +87,39 @@ impl Surface {
         match self {
             Self::Models => Message::NavModels,
             Self::Settings => Message::NavSettings,
+            Self::Account => Message::NavAccount,
+            Self::Workspace => Message::NavWorkspace,
         }
     }
+}
+
+/// How long a pending browser sign-in stays valid: until it is used or replaced, like the
+/// desktop baseline.
+const PKCE_LIFETIME_MS: Option<u32> = None;
+
+/// What one account epoch change reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochPropagation {
+    pub epoch: AccountEpoch,
+    /// The epoch the models domain holds afterwards.
+    pub models_epoch: AccountEpoch,
+    /// Wallet sessions of earlier epochs closed and their storage wiped.
+    pub wiped: EpochWipeReport,
+    /// Egress tunnels of the previous fence that were revoked.
+    pub revoked_tunnels: usize,
+}
+
+/// What became of a deep link handed to the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkOutcome {
+    /// Delivered to a ready window.
+    Delivered(WindowId),
+    /// No window is ready yet; it waits in arrival order.
+    Queued,
+    /// Delivered, but its domain is not connected in this build; nothing changed.
+    NotConnected(WindowId),
+    /// The sign-in callback completed a sign-in; `stored` says whether it outlives the run.
+    SignedIn { stored: bool },
 }
 
 /// The window-local choices of one window.
@@ -104,10 +154,67 @@ pub enum HostError {
     UnknownWindow,
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error("the domain of {0:?} is not connected in this build")]
+    NotConnected(Command),
+    #[error("no account domain is available")]
+    AccountUnavailable,
+    #[error(transparent)]
+    Account(#[from] AccountError),
+    #[error(transparent)]
+    Gateway(#[from] GatewayError),
+    #[error(transparent)]
+    DeepLink(#[from] DeepLinkError),
+    #[error("no memory is available")]
+    MemoryUnavailable,
+    #[error(transparent)]
+    Memory(#[from] MemoryError),
+    #[error(transparent)]
+    Clear(#[from] ClearError),
+    #[error("only a credentials clear is connected in this build")]
+    ClearLevelNotConnected,
+    #[error("no app state is available")]
+    AppStateUnavailable,
+    #[error(transparent)]
+    AppState(#[from] AppStateWriteError),
+    #[error("the operating system's random source failed")]
+    RandomSource,
+}
+
+/// The account domain of a host and its sign-in seams.
+struct AccountHost {
+    service: Arc<AccountService>,
+    gateway: Arc<dyn AccountGateway>,
+    secrets: Arc<dyn SecretSource>,
+    process: codepuppy_account::ProcessEndpointOverrides,
+    /// The region the next sign-in uses.
+    edition: AccountEditionChoice,
+    /// The public nonce of the pending sign-in, for the short code the page shows.
+    pending_nonce: Option<String>,
+    unreadable: Vec<LayoutKey>,
+}
+
+/// The first wave of desktop domains a host runs besides settings, models and session.
+struct Wave1 {
+    account: Option<AccountHost>,
+    memory: Option<DesktopMemory>,
+    memory_scope: MemoryScope,
+    app_state: Option<AppStateFileStore>,
+    deep_links: DeepLinkQueue,
+    clear: DataClearCoordinator,
+    web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    egress: Option<Arc<EgressProxyHost>>,
+    engine_generation: EngineGeneration,
+    /// The epoch every subscriber was last told about.
+    published_epoch: AccountEpoch,
+    epoch_log: Vec<EpochPropagation>,
 }
 
 struct WindowState {
     summary: WindowSummary,
+    section: SettingsSectionTab,
+    memory: WindowMemory,
+    /// The window took the deep-link stream on its first frame.
+    links_ready: bool,
     /// A send that never reached the session domain (blocked, or no engine).
     transient: Option<SendNotice>,
     settings_error: Option<SettingsWriteError>,
@@ -132,6 +239,7 @@ struct HostCore {
     timeline: StartupTimeline,
     published_preference: Option<Option<EngineModelRef>>,
     generation: u64,
+    wave1: Wave1,
 }
 
 impl HostCore {
@@ -181,18 +289,114 @@ impl HostCore {
         }
     }
 
+    fn settings_props(&self, state: &WindowState, settings: &SettingsSnapshot) -> feature_settings::FullSettingsProps {
+        let window = WindowSettings {
+            section: state.section,
+            theme: state.summary.theme,
+            last_error: state.settings_error,
+            memory: state.memory.view(),
+        };
+        settings_binding::props(settings, self.models.snapshot(), window)
+    }
+
+    fn account_props(&self, settings: &SettingsSnapshot) -> feature_account::ViewProps {
+        let manual = account_binding::manual_endpoints(settings.endpoints.as_ref());
+        match &self.wave1.account {
+            Some(account) => {
+                let route = self.resolve(settings).ok().map(|selection| selection.route_mode);
+                account_binding::props(
+                    &account.service.snapshot(),
+                    account.edition,
+                    route,
+                    account.pending_nonce.as_deref(),
+                    manual,
+                )
+            }
+            None => account_binding::props(
+                &AccountSnapshot::signed_out(self.wave1.published_epoch),
+                AccountEditionChoice::default(),
+                None,
+                None,
+                manual,
+            ),
+        }
+    }
+
+    fn resolve(&self, settings: &SettingsSnapshot) -> Result<RouteSelection, HostError> {
+        let account = self.wave1.account.as_ref().ok_or(HostError::AccountUnavailable)?;
+        let manual = settings.endpoints.clone().unwrap_or_default();
+        Ok(account.service.resolve_endpoints(&account.process, &manual)?)
+    }
+
     fn page(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Node> {
         let state = self.windows.get(&window)?;
-        let models = self.models.snapshot();
         Some(match state.summary.surface {
             Surface::Models => feature_models::view(&self.models_props(window, state, settings)),
-            Surface::Settings => feature_settings::view(&settings_binding::props(
-                settings,
-                models,
-                state.summary.theme,
-                state.settings_error,
-            )),
+            Surface::Settings => feature_settings::view_full(&self.settings_props(state, settings)),
+            Surface::Account => feature_account::view(&self.account_props(settings)),
+            Surface::Workspace => {
+                feature_workspace::view(&workspace_binding::workspace_props(&self.workspace.directory))
+            }
         })
+    }
+
+    /// Tells every subscriber about the account domain's current state: the models domain its
+    /// facts and, when the epoch advanced, the web surfaces and the egress fence.
+    fn publish_account(&mut self) {
+        let Some(account) = &self.wave1.account else { return };
+        let snapshot = account.service.snapshot();
+        let facts = account_binding::facts(&snapshot);
+        // Facts of the account domain's current epoch are never older than the models domain's.
+        self.models.apply(ModelsCommand::AccountFactsArrived(facts)).ok();
+        if snapshot.epoch != self.wave1.published_epoch {
+            let wiped = self
+                .wave1
+                .web_surfaces
+                .as_ref()
+                .map(|sink| sink.account_epoch_changed(snapshot.epoch))
+                .unwrap_or_default();
+            let fence = ProxyFence { account_epoch: snapshot.epoch, engine_generation: self.wave1.engine_generation };
+            let revoked_tunnels = self.wave1.egress.as_ref().map_or(0, |egress| egress.advance_fence(fence).len());
+            self.wave1.published_epoch = snapshot.epoch;
+            let models_epoch = self.models.snapshot().account_epoch;
+            self.wave1.epoch_log.push(EpochPropagation { epoch: snapshot.epoch, models_epoch, wiped, revoked_tunnels });
+        }
+        self.generation += 1;
+    }
+
+    fn read_memory(&self) -> Option<Result<codepuppy_workspace::MemoryProjection, MemoryError>> {
+        self.wave1.memory.as_ref().map(|memory| memory.read(&self.wave1.memory_scope))
+    }
+
+    /// Takes a fresh read of the memory into every window (or only `only`).
+    fn observe_memory(&mut self, only: Option<WindowId>) {
+        let Some(current) = self.read_memory() else { return };
+        for (window, state) in &mut self.windows {
+            if only.is_none_or(|only| only == *window) {
+                state.memory.observe(current.clone());
+            }
+        }
+        self.generation += 1;
+    }
+
+    /// Opens the page a delivered link asks for in `window`.
+    fn land(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
+        let Some((surface, section)) = workspace_binding::landing(&route) else {
+            return LinkOutcome::NotConnected(window);
+        };
+        if let DeepLinkRoute::OpenChat { prompt: Some(prompt), .. } = &route {
+            let key = self.draft_key(window);
+            // A refused edit leaves the draft as it was; the page still opens.
+            models_binding::append_draft(&mut self.session, &key, prompt).ok();
+        }
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.summary.surface = surface;
+            if let Some(section) = section {
+                state.section = section;
+            }
+        }
+        self.generation += 1;
+        LinkOutcome::Delivered(window)
     }
 
     fn models_props(
@@ -235,13 +439,21 @@ pub struct DesktopHost {
 
 impl DesktopHost {
     /// Builds the services from `ports` and reads the settings document and engine facts once.
+    /// The first-wave domains keep nothing and reach nothing (see [`Wave1Ports::detached`]).
     pub fn new(ports: HostPorts, config: HostConfig) -> DesktopHost {
+        DesktopHost::assemble(ports, config, Wave1Ports::detached())
+    }
+
+    /// [`DesktopHost::new`] with the account, memory, app-state and fence ports of `wave1`. A
+    /// stored sign-in is restored before the first frame.
+    pub fn assemble(ports: HostPorts, config: HostConfig, wave1: Wave1Ports) -> DesktopHost {
         let HostPorts { settings, registration, prompts, clock, ids } = ports;
         let timeline = StartupTimeline::start(clock.monotonic());
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
         let HostConfig { workspace, account, catalog, locale } = config;
+        let start_epoch = account.epoch;
         let mut models = ModelsService::new(registration, account.epoch);
         // Facts of the epoch the service was built for are accepted; nothing can be stale yet.
         models.apply(ModelsCommand::AccountFactsArrived(account)).ok();
@@ -249,6 +461,55 @@ impl DesktopHost {
         // A catalog failure leaves the facts unknown, which the snapshot already says.
         models.refresh().ok();
         let writer = SettingsWriter::start(Arc::clone(&settings));
+        let Wave1Ports {
+            credentials,
+            restored,
+            unreadable_credentials,
+            tier,
+            process_endpoints,
+            gateway,
+            secrets,
+            memory,
+            app_state,
+            web_surfaces,
+            egress,
+            engine_generation,
+        } = wave1;
+        let restoring = restored.auth.is_some();
+        let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
+        let account_host = Wave1Ports::registry().map(|registry| {
+            let service = AccountService::new(
+                credentials,
+                Box::new(SharedClock(Arc::clone(&clock))),
+                registry,
+                tier,
+                start_epoch,
+            );
+            let snapshot = service.restore_signed_in(restored);
+            AccountHost {
+                service: Arc::new(service),
+                gateway,
+                secrets,
+                process: process_endpoints,
+                edition: snapshot.edition.map_or_else(AccountEditionChoice::default, account_binding::choice_of),
+                pending_nonce: pending_nonce.filter(|_| snapshot.sign_in_pending),
+                unreadable: unreadable_credentials,
+            }
+        });
+        let memory = memory.map(|ports| DesktopMemory::new(MemoryPortsBox(ports), SharedClock(Arc::clone(&clock))));
+        let wave1 = Wave1 {
+            account: account_host,
+            memory,
+            memory_scope: MemoryScope::UserPrivate,
+            app_state,
+            deep_links: DeepLinkQueue::default(),
+            clear: DataClearCoordinator::default(),
+            web_surfaces,
+            egress,
+            engine_generation,
+            published_epoch: start_epoch,
+            epoch_log: Vec::new(),
+        };
         let mut core = HostCore {
             settings,
             writer,
@@ -263,9 +524,15 @@ impl DesktopHost {
             timeline,
             published_preference: None,
             generation: 0,
+            wave1,
         };
         let snapshot = core.settings.shared_snapshot();
         core.sync_preference(&snapshot);
+        // A restored sign-in is the account's current state: every subscriber hears it before the
+        // first frame. Without one, the configured start facts stay as they are.
+        if restoring {
+            core.publish_account();
+        }
         DesktopHost { core: Rc::new(RefCell::new(core)) }
     }
 
@@ -283,6 +550,9 @@ impl DesktopHost {
             window,
             WindowState {
                 summary,
+                section: SettingsSectionTab::default(),
+                memory: WindowMemory::default(),
+                links_ready: false,
                 transient: None,
                 settings_error: None,
                 preedit: None,
@@ -291,6 +561,7 @@ impl DesktopHost {
             },
         );
         core.generation += 1;
+        core.observe_memory(Some(window));
         WindowShell { host: self.clone(), window }
     }
 
@@ -299,6 +570,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let key = core.draft_key(window);
         core.windows.remove(&window);
+        core.wave1.deep_links.window_gone(window);
         // Discarding a draft cannot fail.
         core.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
         core.generation += 1;
@@ -434,10 +706,318 @@ impl DesktopHost {
             }
             Command::ConversationReconcile => return self.models_action(window, ModelsAction::Reconcile),
             Command::SettingsRepair => self.settings_action(window, SettingsAction::Repair)?,
-            // Workspace choice and sign-in arrive with their domains.
-            Command::WorkspaceChoose | Command::AccountSignIn => {}
+            Command::SurfaceAccount => self.set_surface(window, Surface::Account),
+            Command::SurfaceWorkspace => self.set_surface(window, Surface::Workspace),
+            Command::AccountSignIn => {
+                let edition = self.core.borrow().wave1.account.as_ref().map(|account| account.edition);
+                let edition = edition.ok_or(HostError::AccountUnavailable)?;
+                return self.account_action(window, AccountAction::SignIn(edition));
+            }
+            Command::AccountSignOut => {
+                let epoch = self.account_snapshot().ok_or(HostError::AccountUnavailable)?.epoch;
+                return self.account_action(window, AccountAction::SignOut { epoch });
+            }
+            // These domains are not connected in this build: the command is refused by name and
+            // nothing changes.
+            Command::WorkspaceChoose
+            | Command::SurfaceCustomization
+            | Command::SurfaceAutomations
+            | Command::ConversationStop
+            | Command::ApprovalAllowOnce
+            | Command::ApprovalAllowAlways
+            | Command::ApprovalDeny
+            | Command::ApprovalDismiss
+            | Command::AutomationRunNow
+            | Command::CustomizationRefresh => return Err(HostError::NotConnected(command)),
         }
         Ok(())
+    }
+
+    /// The account domain's published snapshot; `None` when this build has no account domain.
+    pub fn account_snapshot(&self) -> Option<AccountSnapshot> {
+        self.core.borrow().wave1.account.as_ref().map(|account| account.service.snapshot())
+    }
+
+    /// The account domain itself, for adapters that lease credentials and report expiries from
+    /// other threads (renewal coalescing is the domain's).
+    pub fn account_service(&self) -> Option<Arc<AccountService>> {
+        self.core.borrow().wave1.account.as_ref().map(|account| Arc::clone(&account.service))
+    }
+
+    /// Credential files that existed at start but could not be read; left as they are.
+    pub fn unreadable_credentials(&self) -> Vec<LayoutKey> {
+        self.core.borrow().wave1.account.as_ref().map(|account| account.unreadable.clone()).unwrap_or_default()
+    }
+
+    /// Re-publishes the account domain's state after an adapter changed it (a renewal settled,
+    /// a status arrived). Subscribers hear an epoch change exactly once.
+    pub fn account_changed(&self) {
+        self.core.borrow_mut().publish_account();
+    }
+
+    /// Every account epoch change the host propagated, oldest first.
+    pub fn epoch_log(&self) -> Vec<EpochPropagation> {
+        self.core.borrow().wave1.epoch_log.clone()
+    }
+
+    /// Resolves the routed endpoints now: process pins, then the settings document's manual pins,
+    /// then the last login discovery, then the locked registry.
+    pub fn resolve_endpoints(&self) -> Result<RouteSelection, HostError> {
+        let core = self.core.borrow();
+        let settings = core.settings.shared_snapshot();
+        core.resolve(&settings)
+    }
+
+    /// A press on the account page.
+    pub fn account_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let action = {
+            let core = self.core.borrow();
+            if !core.windows.contains_key(&window) {
+                return Err(HostError::UnknownWindow);
+            }
+            let settings = core.settings.shared_snapshot();
+            feature_account::intent_action(&core.account_props(&settings), intent)
+        };
+        match action {
+            Some(action) => self.account_action(window, action),
+            None => Ok(()),
+        }
+    }
+
+    /// Forwards an account page action to the account domain. A press carrying an earlier
+    /// account epoch is dropped: it belongs to an account that is gone.
+    pub fn account_action(&self, window: WindowId, action: AccountAction) -> Result<(), HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        if !core.windows.contains_key(&window) {
+            return Err(HostError::UnknownWindow);
+        }
+        core.mark(StartupMilestone::InputReady);
+        let account = core.wave1.account.as_mut().ok_or(HostError::AccountUnavailable)?;
+        let epoch = account.service.snapshot().epoch;
+        let edition = match action {
+            AccountAction::ChooseEdition(edition) => {
+                account.edition = edition;
+                core.generation += 1;
+                return Ok(());
+            }
+            AccountAction::CancelSignIn => {
+                // Removing the stored challenge is best effort; the in-memory one is gone.
+                let _ = account.service.cancel_pkce_sign_in();
+                account.pending_nonce = None;
+                core.generation += 1;
+                return Ok(());
+            }
+            AccountAction::SignOut { epoch: shown } => {
+                if shown == epoch {
+                    // The tokens are gone in memory even when the file could not be removed.
+                    let _ = account.service.sign_out();
+                    account.pending_nonce = None;
+                    core.publish_account();
+                }
+                return Ok(());
+            }
+            AccountAction::SignIn(edition) => edition,
+            AccountAction::SwitchAccount { epoch: shown } | AccountAction::Reauthenticate { epoch: shown } => {
+                if shown != epoch {
+                    return Ok(());
+                }
+                account.edition
+            }
+        };
+        let mut verifier = [0u8; VERIFIER_BYTES];
+        let mut nonce = [0u8; NONCE_BYTES];
+        account.secrets.fill(&mut verifier).map_err(|_| HostError::RandomSource)?;
+        account.secrets.fill(&mut nonce).map_err(|_| HostError::RandomSource)?;
+        let verifier = account_binding::base64url(&verifier);
+        let nonce = account_binding::base64url(&nonce);
+        let challenge = account_binding::code_challenge(&verifier);
+        account.service.begin_pkce_sign_in(nonce.clone(), Redacted::new(verifier), PKCE_LIFETIME_MS)?;
+        if let Err(error) = account.gateway.open_authorize(account_binding::edition_of(edition), &nonce, &challenge) {
+            // Nothing waits for a browser that never opened.
+            let _ = account.service.cancel_pkce_sign_in();
+            account.pending_nonce = None;
+            core.generation += 1;
+            return Err(error.into());
+        }
+        account.edition = edition;
+        account.pending_nonce = Some(nonce);
+        core.generation += 1;
+        Ok(())
+    }
+
+    /// Hands a `codepuppy://` link from the operating system (a cold-start argument, a second
+    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow;
+    /// every other link goes to the newest ready window, or waits for the first one.
+    pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        let ingested = self.core.borrow_mut().wave1.deep_links.ingest(link)?;
+        match ingested {
+            Ingested::Queued => Ok(LinkOutcome::Queued),
+            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().land(window, route)),
+            Ingested::Auth(route) => self.complete_sign_in(route),
+        }
+    }
+
+    /// Links waiting for a ready window.
+    pub fn pending_deep_links(&self) -> usize {
+        self.core.borrow().wave1.deep_links.pending()
+    }
+
+    fn complete_sign_in(&self, route: DeepLinkRoute) -> Result<LinkOutcome, HostError> {
+        let DeepLinkRoute::AuthCallback { state, code } = route else {
+            return Err(HostError::DeepLink(DeepLinkError::UnknownRoute));
+        };
+        let (service, gateway) = {
+            let core = self.core.borrow();
+            let account = core.wave1.account.as_ref().ok_or(HostError::AccountUnavailable)?;
+            (Arc::clone(&account.service), Arc::clone(&account.gateway))
+        };
+        let exchange = service.accept_pkce_callback(PkceCallback { state_nonce: state, code })?;
+        let mut core = self.core.borrow_mut();
+        if let Some(account) = core.wave1.account.as_mut() {
+            account.pending_nonce = None;
+        }
+        core.generation += 1;
+        drop(core);
+        let grant = gateway.exchange(&exchange)?;
+        let applied = service.complete_sign_in(exchange.expected_epoch, grant)?;
+        let mut core = self.core.borrow_mut();
+        if let Some(account) = core.wave1.account.as_mut()
+            && let Some(edition) = applied.snapshot.edition
+        {
+            account.edition = account_binding::choice_of(edition);
+        }
+        core.publish_account();
+        Ok(LinkOutcome::SignedIn { stored: applied.persisted.is_ok() })
+    }
+
+    /// The settings section `window` shows.
+    pub fn settings_section(&self, window: WindowId) -> Option<SettingsSectionTab> {
+        self.core.borrow().windows.get(&window).map(|state| state.section)
+    }
+
+    /// The window's unsaved memory text, typed by the user.
+    pub fn set_memory_draft(&self, window: WindowId, text: &str) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        if state.memory.base.is_none() {
+            return Err(HostError::MemoryUnavailable);
+        }
+        state.memory.draft = Some(text.to_owned());
+        core.generation += 1;
+        Ok(())
+    }
+
+    /// Re-reads the memory after it changed outside the desktop (the user edited the file). A
+    /// window without a draft shows the new text; one with a draft is told it changed.
+    pub fn refresh_memory(&self) {
+        self.core.borrow_mut().observe_memory(None);
+    }
+
+    /// Writes `text` as the memory `window` edited, guarded by the revision the window read.
+    fn save_memory(&self, window: WindowId, text: &str) -> Result<(), HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let base = state.memory.base.clone().ok_or(HostError::MemoryUnavailable)?;
+        let memory = core.wave1.memory.as_ref().ok_or(HostError::MemoryUnavailable)?;
+        let outcome = memory.edit(&core.wave1.memory_scope, &base.revision, text);
+        core.generation += 1;
+        match outcome {
+            Ok(edited) => {
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.memory = WindowMemory { base: Some(edited.projection.clone()), draft: None, conflict: false };
+                }
+                for (other, state) in &mut core.windows {
+                    if *other != window {
+                        state.memory.observe(Ok(edited.projection.clone()));
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.memory.draft = Some(text.to_owned());
+                    state.memory.observe(Err(error.clone()));
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// The app-shell state as stored; `None` without an app-state store.
+    pub fn app_state(&self) -> Option<Result<AppStateDocument, codepuppy_contracts::storage::StorageFailure>> {
+        self.core.borrow().wave1.app_state.as_ref().map(AppStateFileStore::read)
+    }
+
+    /// Applies an app-shell state change against what is stored now.
+    pub fn apply_app_state(&self, command: AppStateCommand) -> Result<(), HostError> {
+        let core = self.core.borrow();
+        let store = core.wave1.app_state.as_ref().ok_or(HostError::AppStateUnavailable)?;
+        let document = store.read().map_err(|failure| HostError::AppState(AppStateWriteError::Read(failure)))?;
+        store.apply(app_state_revision(&document), command)?;
+        Ok(())
+    }
+
+    /// Where the data clear is.
+    pub fn clear_phase(&self) -> ClearPhase {
+        self.core.borrow().wave1.clear.phase().clone()
+    }
+
+    /// Starts a clear of `level`. The host's own background writers are drained here; the engine
+    /// and the package store report for themselves before `deadline_ms`.
+    pub fn begin_clear(&self, level: ClearLevel, deadline_ms: u64) -> Result<ClearGeneration, HostError> {
+        if level != ClearLevel::Credentials {
+            return Err(HostError::ClearLevelNotConnected);
+        }
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let generation = core.wave1.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
+        // Every queued settings write lands before the writers count as drained.
+        let ready = core.writer.finish();
+        core.absorb(ready);
+        core.wave1.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
+        core.generation += 1;
+        Ok(generation)
+    }
+
+    /// A subsystem's quiesce report for `generation`.
+    pub fn report_clear(
+        &self,
+        generation: ClearGeneration,
+        subsystem: ClearSubsystem,
+        drained: bool,
+    ) -> Result<ClearPhase, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let now = core.clock.monotonic();
+        let phase = if drained {
+            core.wave1.clear.report_drained(generation, subsystem, now)?.clone()
+        } else {
+            core.wave1.clear.report_failed(generation, subsystem)?.clone()
+        };
+        core.generation += 1;
+        Ok(phase)
+    }
+
+    /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
+    /// every credential in memory and on disk and starts a new account epoch.
+    pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let now = core.clock.monotonic();
+        core.wave1.clear.check_deadline(now);
+        let authorization = core.wave1.clear.authorize_wipe(generation)?;
+        let wiped = match &core.wave1.account {
+            Some(account) => account.service.forget_all_credentials().persisted.is_ok(),
+            None => false,
+        };
+        if let Some(account) = core.wave1.account.as_mut() {
+            account.pending_nonce = None;
+        }
+        let phase = core.wave1.clear.finish(authorization, wiped)?.clone();
+        core.publish_account();
+        Ok(phase)
     }
 
     /// A press on the models page.
@@ -460,9 +1040,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let props =
-                settings_binding::props(&settings, core.models.snapshot(), state.summary.theme, state.settings_error);
-            feature_settings::intent_action(&props, intent)
+            feature_settings::full_intent_action(&core.settings_props(state, &settings), intent)
         };
         match action {
             Some(action) => self.settings_action(window, action),
@@ -537,18 +1115,42 @@ impl DesktopHost {
         Ok(())
     }
 
-    /// Forwards a settings page action to the settings domain (the theme stays in the window).
+    /// Forwards a settings page action: the theme and the section stay in the window, the memory
+    /// text goes to the memory domain, everything else to the settings domain.
     pub fn settings_action(&self, window: WindowId, action: SettingsAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::InputReady);
         let current = core.settings.shared_snapshot();
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        // The theme is the window's own choice; nothing is written.
-        if let SettingsAction::SetTheme(choice) = action {
-            state.summary.theme = choice;
-            core.generation += 1;
-            return Ok(());
+        match action {
+            // The theme is the window's own choice; nothing is written.
+            SettingsAction::SetTheme(choice) => {
+                state.summary.theme = choice;
+                core.generation += 1;
+                return Ok(());
+            }
+            SettingsAction::SelectSection(section) => {
+                state.section = section;
+                if section == SettingsSectionTab::Memory {
+                    core.observe_memory(Some(window));
+                }
+                core.generation += 1;
+                return Ok(());
+            }
+            SettingsAction::ReloadMemory => {
+                let current = core.read_memory().ok_or(HostError::MemoryUnavailable)?;
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.memory.reload(current);
+                }
+                core.generation += 1;
+                return Ok(());
+            }
+            SettingsAction::SaveMemory(text) => {
+                drop(guard);
+                return self.save_memory(window, &text);
+            }
+            _ => {}
         }
         // The window edits what it showed; before its first frame that is the current value.
         let base = match &state.presented {
@@ -654,6 +1256,15 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
+        // On its first frame a window takes the deep-link stream and what waited for it.
+        if let Some(state) = core.windows.get_mut(&window)
+            && !state.links_ready
+        {
+            state.links_ready = true;
+            for route in core.wave1.deep_links.mark_ready(window) {
+                core.land(window, route);
+            }
+        }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
         let status = status_binding::view(&status_binding::summary(core.models.snapshot(), &settings));
@@ -692,6 +1303,10 @@ impl DesktopHost {
             Surface::Settings => render_node(&page, context, |shell: &mut WindowShell, intent| {
                 shell.host.settings_intent(shell.window, intent).ok();
             }),
+            Surface::Account => render_node(&page, context, |shell: &mut WindowShell, intent| {
+                shell.host.account_intent(shell.window, intent).ok();
+            }),
+            Surface::Workspace => render_node(&page, context, ignore),
         };
         let status = render_node(&status, context, ignore);
         let tabs: Vec<NavTab<'_>> = Surface::ALL

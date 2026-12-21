@@ -18,8 +18,8 @@ use codepuppy_contracts::storage::StorageFailure;
 use crate::claims::AccountIdentity;
 use crate::credentials::{AccessToken, IssuedCredentials, PlatformPurposeScope};
 use crate::environments::{
-    DiscoveredEndpoints, Edition, EndpointKey, EndpointSpec, EnvironmentSpec, EnvironmentTier, EnvironmentsV1, RegionRoutingSpec, RegistryPolicy,
-    RelaySpec, RouteMode,
+    DiscoveredEndpoints, Edition, EndpointKey, EndpointSpec, EnvironmentSpec, EnvironmentTier, EnvironmentsV1,
+    RegionRoutingSpec, RegistryPolicy, RelaySpec, RouteMode,
 };
 use crate::service::{AccountService, PkceCallback, SignInGrant};
 use crate::{CredentialRecord, CredentialSlot, Persisted, Ports};
@@ -109,7 +109,11 @@ pub(crate) fn test_registry() -> EnvironmentsV1 {
 /// One durable write the fake store saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoreEvent {
-    Stored { slot: CredentialSlot, epoch: Option<AccountEpoch>, refresh: Option<String> },
+    Stored {
+        slot: CredentialSlot,
+        epoch: Option<AccountEpoch>,
+        refresh: Option<String>,
+    },
     Cleared(CredentialSlot),
     /// The platform endpoint of a kept discovery.
     Discovery(String),

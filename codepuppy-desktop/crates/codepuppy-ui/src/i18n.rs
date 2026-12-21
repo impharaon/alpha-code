@@ -767,9 +767,9 @@ mod tests {
         assert_eq!(zh.text(Message::CustomizationConnectors), "连接器");
         assert_eq!(zh.text(Message::CustomizationPackages), "扩展包");
         assert!(en.text(Message::AutomationReportNoRerun).contains("doesn’t run"));
-        // Every staged command is labelled.
-        for staged in crate::commands::StagedCommand::ALL {
-            assert!(!zh.text(staged.label()).is_empty(), "{staged:?}");
+        // Every command is labelled.
+        for command in crate::commands::Command::ALL {
+            assert!(!zh.text(command.label()).is_empty(), "{command:?}");
         }
     }
 

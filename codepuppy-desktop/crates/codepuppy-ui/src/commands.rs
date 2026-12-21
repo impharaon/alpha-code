@@ -25,11 +25,23 @@ pub enum Command {
     SettingsRepair,
     WorkspaceChoose,
     AccountSignIn,
+    SurfaceCustomization,
+    SurfaceAutomations,
+    SurfaceWorkspace,
+    SurfaceAccount,
+    ConversationStop,
+    ApprovalAllowOnce,
+    ApprovalAllowAlways,
+    ApprovalDeny,
+    ApprovalDismiss,
+    AutomationRunNow,
+    CustomizationRefresh,
+    AccountSignOut,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 12] = [
+    pub const ALL: [Command; 24] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -42,6 +54,18 @@ impl Command {
         Command::SettingsRepair,
         Command::WorkspaceChoose,
         Command::AccountSignIn,
+        Command::SurfaceCustomization,
+        Command::SurfaceAutomations,
+        Command::SurfaceWorkspace,
+        Command::SurfaceAccount,
+        Command::ConversationStop,
+        Command::ApprovalAllowOnce,
+        Command::ApprovalAllowAlways,
+        Command::ApprovalDeny,
+        Command::ApprovalDismiss,
+        Command::AutomationRunNow,
+        Command::CustomizationRefresh,
+        Command::AccountSignOut,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -59,6 +83,18 @@ impl Command {
             Self::SettingsRepair => "settings.repair",
             Self::WorkspaceChoose => "workspace.choose",
             Self::AccountSignIn => "account.sign-in",
+            Self::SurfaceCustomization => "mode.extensions",
+            Self::SurfaceAutomations => "mode.automations",
+            Self::SurfaceWorkspace => "mode.workspace",
+            Self::SurfaceAccount => "account.open",
+            Self::ConversationStop => "conversation.stop",
+            Self::ApprovalAllowOnce => "approval.allow-once",
+            Self::ApprovalAllowAlways => "approval.allow-always",
+            Self::ApprovalDeny => "approval.deny",
+            Self::ApprovalDismiss => "approval.dismiss",
+            Self::AutomationRunNow => "automation.run-now",
+            Self::CustomizationRefresh => "customization.refresh",
+            Self::AccountSignOut => "account.sign-out",
         }
     }
 
@@ -73,7 +109,9 @@ impl Command {
     }
 
     /// Default chord text; empty binds nothing. Repairing settings rewrites the document, so it
-    /// is never one keystroke away unless the user binds it.
+    /// is never one keystroke away unless the user binds it. Stopping an answer and answering an
+    /// approval are buttons: Escape already returns focus or collapses the approval bar, and an
+    /// answer is never one stray keystroke away.
     pub const fn default_keybind(self) -> &'static str {
         match self {
             Self::SurfaceConversation => "mod+1",
@@ -87,7 +125,19 @@ impl Command {
             Self::ThemeToggle => "mod+shift+l",
             Self::SettingsRepair => "",
             Self::WorkspaceChoose => "mod+o",
-            Self::AccountSignIn => "",
+            Self::SurfaceCustomization => "mod+3",
+            Self::SurfaceAutomations => "mod+4",
+            Self::SurfaceWorkspace => "mod+5",
+            Self::AccountSignIn
+            | Self::SurfaceAccount
+            | Self::ConversationStop
+            | Self::ApprovalAllowOnce
+            | Self::ApprovalAllowAlways
+            | Self::ApprovalDeny
+            | Self::ApprovalDismiss
+            | Self::AutomationRunNow
+            | Self::CustomizationRefresh
+            | Self::AccountSignOut => "",
         }
     }
 
@@ -106,94 +156,6 @@ impl Command {
             Self::SettingsRepair => Message::SettingsRepair,
             Self::WorkspaceChoose => Message::WorkspaceChoose,
             Self::AccountSignIn => Message::AccountSignIn,
-        }
-    }
-}
-
-/// A command whose id, label and default chord are fixed, but which the desktop shell does not run
-/// yet. Pages already name it in their view trees (a press arrives as `UiIntent::Command` with its
-/// id). It moves into [`Command`], and its chord into the [`CommandRegistry`], in the same change
-/// that gives the shell's exhaustive command dispatch its arm, so nothing is bound that runs
-/// nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum StagedCommand {
-    SurfaceCustomization,
-    SurfaceAutomations,
-    SurfaceWorkspace,
-    SurfaceAccount,
-    ConversationStop,
-    ApprovalAllowOnce,
-    ApprovalAllowAlways,
-    ApprovalDeny,
-    ApprovalDismiss,
-    AutomationRunNow,
-    CustomizationRefresh,
-    AccountSignOut,
-}
-
-impl StagedCommand {
-    /// Every staged command.
-    pub const ALL: [StagedCommand; 12] = [
-        StagedCommand::SurfaceCustomization,
-        StagedCommand::SurfaceAutomations,
-        StagedCommand::SurfaceWorkspace,
-        StagedCommand::SurfaceAccount,
-        StagedCommand::ConversationStop,
-        StagedCommand::ApprovalAllowOnce,
-        StagedCommand::ApprovalAllowAlways,
-        StagedCommand::ApprovalDeny,
-        StagedCommand::ApprovalDismiss,
-        StagedCommand::AutomationRunNow,
-        StagedCommand::CustomizationRefresh,
-        StagedCommand::AccountSignOut,
-    ];
-
-    /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
-    pub const fn id_str(self) -> &'static str {
-        match self {
-            Self::SurfaceCustomization => "mode.extensions",
-            Self::SurfaceAutomations => "mode.automations",
-            Self::SurfaceWorkspace => "mode.workspace",
-            Self::SurfaceAccount => "account.open",
-            Self::ConversationStop => "conversation.stop",
-            Self::ApprovalAllowOnce => "approval.allow-once",
-            Self::ApprovalAllowAlways => "approval.allow-always",
-            Self::ApprovalDeny => "approval.deny",
-            Self::ApprovalDismiss => "approval.dismiss",
-            Self::AutomationRunNow => "automation.run-now",
-            Self::CustomizationRefresh => "customization.refresh",
-            Self::AccountSignOut => "account.sign-out",
-        }
-    }
-
-    /// The staged command whose wire id is `id`.
-    pub fn from_id_str(id: &str) -> Option<StagedCommand> {
-        Self::ALL.into_iter().find(|command| command.id_str() == id)
-    }
-
-    /// Default chord text it takes when it joins the registry; empty binds nothing. Stopping an
-    /// answer and answering an approval are buttons: Escape already returns focus or collapses
-    /// the approval bar, and an answer is never one stray keystroke away.
-    pub const fn default_keybind(self) -> &'static str {
-        match self {
-            Self::SurfaceCustomization => "mod+3",
-            Self::SurfaceAutomations => "mod+4",
-            Self::SurfaceWorkspace => "mod+5",
-            Self::SurfaceAccount
-            | Self::ConversationStop
-            | Self::ApprovalAllowOnce
-            | Self::ApprovalAllowAlways
-            | Self::ApprovalDeny
-            | Self::ApprovalDismiss
-            | Self::AutomationRunNow
-            | Self::CustomizationRefresh
-            | Self::AccountSignOut => "",
-        }
-    }
-
-    /// The message that names this command in menus, tooltips and the shortcut list.
-    pub const fn label(self) -> Message {
-        match self {
             Self::SurfaceCustomization => Message::NavCustomization,
             Self::SurfaceAutomations => Message::NavAutomations,
             Self::SurfaceWorkspace => Message::NavWorkspace,
@@ -384,24 +346,24 @@ mod tests {
     }
 
     #[test]
-    fn staged_commands_have_unique_ids_and_chords_that_clash_with_nothing() {
+    fn every_command_has_a_unique_id_and_default_chords_clash_with_nothing() {
         let mut ids = std::collections::BTreeSet::new();
         for command in Command::ALL {
-            assert!(ids.insert(command.id_str()));
+            assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        for staged in StagedCommand::ALL {
-            assert!(CommandId::new(staged.id_str()).is_ok(), "{staged:?}");
-            assert!(ids.insert(staged.id_str()), "{staged:?} reuses an id");
-            assert_eq!(StagedCommand::from_id_str(staged.id_str()), Some(staged));
-            assert_eq!(Command::from_id_str(staged.id_str()), None, "{staged:?} is not run by the shell yet");
+        assert_eq!(ids.len(), 24);
+        for (id, command) in [
+            ("mode.extensions", Command::SurfaceCustomization),
+            ("account.open", Command::SurfaceAccount),
+            ("conversation.stop", Command::ConversationStop),
+            ("approval.allow-once", Command::ApprovalAllowOnce),
+            ("account.sign-out", Command::AccountSignOut),
+        ] {
+            assert_eq!(Command::from_id_str(id), Some(command));
         }
-        assert_eq!(StagedCommand::from_id_str("mode.chat"), None);
-        // Every default chord, current and staged, is distinct on every platform.
-        let chords: Vec<(String, Keybind)> = Command::ALL
+        let chords: Vec<(Command, Keybind)> = Command::ALL
             .iter()
-            .map(|command| (format!("{command:?}"), command.default_keybind()))
-            .chain(StagedCommand::ALL.iter().map(|staged| (format!("{staged:?}"), staged.default_keybind())))
-            .map(|(name, spec)| (name, spec.parse::<Keybind>().unwrap()))
+            .map(|command| (*command, command.default_keybind().parse::<Keybind>().unwrap()))
             .collect();
         for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
             for (index, (first, a)) in chords.iter().enumerate() {
@@ -410,14 +372,19 @@ mod tests {
                         .chords_on(platform)
                         .iter()
                         .any(|chord| b.chords_on(platform).iter().any(|other| chord.same_keys(other, platform)));
-                    assert!(!clash, "{first} and {second} share a chord on {platform:?}");
+                    assert!(!clash, "{first:?} and {second:?} share a chord on {platform:?}");
                 }
             }
         }
-        // The surface chords are real chords, not blanks.
+        // The surface chords are real chords that the registry runs.
         let three = press(Key::Command('3'), Mods::CMD);
-        let customization = StagedCommand::SurfaceCustomization.default_keybind().parse::<Keybind>().unwrap();
-        assert!(customization.matches_on(&three, KeyPlatform::Mac));
+        assert_eq!(CommandRegistry::default().lookup(&three, KeyPlatform::Mac), Some(Command::SurfaceCustomization));
+        let five = press(Key::Command('5'), Mods::CMD);
+        assert_eq!(CommandRegistry::default().lookup(&five, KeyPlatform::Linux), Some(Command::SurfaceWorkspace));
+        // Answers and sign-out stay buttons.
+        for command in [Command::ApprovalAllowAlways, Command::ConversationStop, Command::AccountSignOut] {
+            assert_eq!(command.default_keybind(), "", "{command:?}");
+        }
     }
 
     #[test]

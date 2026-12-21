@@ -42,7 +42,9 @@ fn journey(ports: impl FnOnce(Arc<dyn codepuppy_session::Ports>) -> HostPorts) -
     let mut settings_rt = runtime(settings_window, true);
 
     press(&mut settings_rt, "settings/followup-steer");
+    press(&mut settings_rt, "settings/tab-appearance");
     press(&mut settings_rt, "settings/font-size-option#4");
+    press(&mut settings_rt, "settings/tab-models");
     press(&mut settings_rt, "settings/new-chat-option#2");
     refresh(&mut models_rt);
     press(&mut models_rt, "models/picker");

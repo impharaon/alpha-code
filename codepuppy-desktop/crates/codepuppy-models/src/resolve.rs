@@ -5,6 +5,11 @@
 //! Selection retention and executability are separate questions. A local BYOK selection is
 //! kept even when the engine list lacks it (#595), and the preflight then refuses to submit
 //! it. An empty `Ready` list is a fact ("nothing registered"), not "not ready" (#686).
+//!
+//! Custom endpoints are judged the same way once the user's endpoint list is known: a model of a
+//! usable endpoint is kept and offered before the engine registers it, and the preflight holds the
+//! send until it does; a disabled, keyless or removed endpoint is a definite negative fact. While
+//! the list is unknown, only the engine list judges custom models.
 
 use std::collections::BTreeMap;
 
@@ -14,6 +19,8 @@ use codepuppy_contracts::models::{
 };
 
 use crate::ModelChoice;
+use crate::catalog_wire::{ModelTraits, ModelTraitsIndex};
+use crate::custom_providers::CustomProvidersV1;
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
 const BYOK_ENGINE_SUFFIX: &str = "-byok";
@@ -76,6 +83,8 @@ pub struct ModelResolveCtx {
     /// The user's new-chat default model (`settings.ui.models.new_chat`, #2000).
     pub preferred: Option<EngineModelRef>,
     pub catalog: Option<ModelCatalog>,
+    /// The user's custom endpoints; `None` while unknown.
+    pub custom_providers: Option<CustomProvidersV1>,
 }
 
 /// Inputs of the send preflight. Readiness is carried by `engine_models` itself, so a
@@ -86,6 +95,8 @@ pub struct PreflightCtx {
     pub logged_in: bool,
     pub platform_provider_id: Option<ProviderId>,
     pub has_configured_byok: bool,
+    /// Models of usable custom endpoints, by local facts only; the engine may not list them yet.
+    pub local_custom_models: Vec<EngineModelRef>,
 }
 
 /// Registered models; `NotReady` registers nothing that could revoke a selection.
@@ -102,6 +113,14 @@ fn is_platform(provider_id: &ProviderId, platform: Option<&ProviderId>) -> bool 
 
 fn has_provider(models: &[EngineModelRef], provider_id: &ProviderId) -> bool {
     models.iter().any(|model| &model.provider_id == provider_id)
+}
+
+/// The endpoint list's verdict on a custom model: `None` when it has no say (the list is unknown
+/// or `reference` is not a custom model), else whether a usable endpoint serves it.
+fn custom_verdict(reference: &EngineModelRef, ctx: &ModelResolveCtx) -> Option<bool> {
+    let custom = ctx.custom_providers.as_ref()?;
+    let source = model_source(&reference.provider_id, ctx.platform_provider_id.as_ref(), Some(custom));
+    (source == ModelSource::Custom).then(|| custom.allows(reference))
 }
 
 /// Variant names of a BYOK catalog model, or none when the catalog does not list it.
@@ -177,6 +196,11 @@ pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) ->
     if ctx.local_keyed_byok_providers.contains(&selected.provider_id) {
         return Ok(());
     }
+    match custom_verdict(selected, ctx) {
+        Some(true) => return Ok(()),
+        Some(false) => return Err(SelectedInvalidReason::ProviderGone),
+        None => {}
+    }
     let models = registered(&ctx.engine_models);
     if !models.is_empty() && !has_provider(models, &selected.provider_id) {
         return Err(SelectedInvalidReason::ProviderGone);
@@ -210,11 +234,18 @@ pub fn resolve_default_model(ctx: &ModelResolveCtx) -> DefaultResolution {
         return platform_model(platform, pick);
     }
 
+    let runnable = |model: &&EngineModelRef| custom_verdict(model, ctx) != Some(false);
     for provider_id in &ctx.configured_providers {
         if is_platform(provider_id, platform) {
             continue;
         }
-        if let Some(model) = models.iter().find(|model| &model.provider_id == provider_id) {
+        if let Some(model) = models.iter().filter(runnable).find(|model| &model.provider_id == provider_id) {
+            return direct_model(catalog, model);
+        }
+    }
+    for entry in ctx.custom_providers.iter().flat_map(CustomProvidersV1::usable) {
+        let served = |model: &&EngineModelRef| model.provider_id == entry.provider_id && entry.serves(&model.model_id);
+        if let Some(model) = models.iter().find(served) {
             return direct_model(catalog, model);
         }
     }
@@ -238,7 +269,7 @@ fn preferred_model(
         }
         return Some(platform_model(&reference.provider_id, pick));
     }
-    if !models.contains(reference) {
+    if !models.contains(reference) || custom_verdict(reference, ctx) == Some(false) {
         return None;
     }
     Some(direct_model(catalog, reference))
@@ -253,7 +284,10 @@ pub fn preflight_block_reason(selected: Option<&EngineModelRef>, ctx: &Preflight
         Some(model) if is_platform(&model.provider_id, ctx.platform_provider_id.as_ref()) && !ctx.logged_in => {
             Some(PreflightBlockReason::PlatformNeedsLogin)
         }
-        Some(model) if is_byok_engine_id(model.provider_id.as_str()) && !models.contains(model) => {
+        Some(model)
+            if (is_byok_engine_id(model.provider_id.as_str()) || ctx.local_custom_models.contains(model))
+                && !models.contains(model) =>
+        {
             Some(PreflightBlockReason::ByokNotRegistered)
         }
         Some(_) => None,
@@ -262,11 +296,18 @@ pub fn preflight_block_reason(selected: Option<&EngineModelRef>, ctx: &Preflight
     }
 }
 
-/// The source a registered engine model belongs to: the platform provider, an injected BYOK
-/// direct node, or a custom endpoint. Same rule the picker rows use.
-pub fn model_source(provider_id: &ProviderId, platform: Option<&ProviderId>) -> ModelSource {
+/// The source a registered engine model belongs to: the platform provider, one of the user's
+/// custom endpoints, an injected BYOK direct node, or another custom endpoint. Same rule the
+/// picker rows use. A known custom endpoint wins over the `-byok` suffix rule.
+pub fn model_source(
+    provider_id: &ProviderId,
+    platform: Option<&ProviderId>,
+    custom: Option<&CustomProvidersV1>,
+) -> ModelSource {
     if is_platform(provider_id, platform) {
         ModelSource::Platform
+    } else if custom.is_some_and(|custom| custom.contains(provider_id)) {
+        ModelSource::Custom
     } else if is_byok_engine_id(provider_id.as_str()) {
         ModelSource::Byok
     } else {
@@ -284,6 +325,7 @@ pub fn send_verdict(
     preflight: Option<PreflightBlockReason>,
     default: &DefaultResolution,
     platform: Option<&ProviderId>,
+    custom: Option<&CustomProvidersV1>,
 ) -> Result<ModelKey, SendBlockReason> {
     if let Some(reason) = selected_invalid {
         return Err(SendBlockReason::Selected(reason));
@@ -296,7 +338,7 @@ pub fn send_verdict(
     }
     match default {
         DefaultResolution::Model(model) => Ok(ModelKey {
-            source: model_source(&model.provider_id, platform),
+            source: model_source(&model.provider_id, platform, custom),
             provider_id: model.provider_id.clone(),
             model_id: model.model_id.clone(),
         }),
@@ -305,22 +347,63 @@ pub fn send_verdict(
     }
 }
 
+/// The reasoning variants of a model, in catalog order: platform models from the platform catalog,
+/// BYOK direct nodes from the BYOK catalog, none for custom endpoints.
+pub fn model_variants(reference: &EngineModelRef, ctx: &ModelResolveCtx) -> Vec<ReasoningVariantId> {
+    let catalog = ctx.catalog.as_ref();
+    if is_platform(&reference.provider_id, ctx.platform_provider_id.as_ref()) {
+        return catalog
+            .and_then(|catalog| catalog.platform_models.iter().find(|model| model.id == reference.model_id))
+            .map(|model| model.variants.clone())
+            .unwrap_or_default();
+    }
+    if ctx.custom_providers.as_ref().is_some_and(|custom| custom.contains(&reference.provider_id)) {
+        return Vec::new();
+    }
+    direct_variants(catalog, reference)
+}
+
+/// The picker facts of a model: catalog traits for platform and BYOK models, the user's image
+/// declaration for custom endpoints.
+pub fn model_traits(
+    source: ModelSource,
+    reference: &EngineModelRef,
+    index: &ModelTraitsIndex,
+    custom: Option<&CustomProvidersV1>,
+) -> Option<ModelTraits> {
+    match source {
+        ModelSource::Platform => index.platform.get(&reference.model_id).cloned(),
+        ModelSource::Byok => {
+            let display = reference.provider_id.as_str().strip_suffix(BYOK_ENGINE_SUFFIX)?;
+            let display = ProviderId::new(display).ok()?;
+            index.byok.get(&(display, reference.model_id.clone())).cloned()
+        }
+        ModelSource::Custom => {
+            let model = custom?.get(&reference.provider_id)?.model(&reference.model_id)?;
+            Some(ModelTraits { reasoning: false, image_input: model.image_input, limits: None })
+        }
+    }
+}
+
 /// The models the picker offers, in display order: platform catalog models, then the models of
 /// local-keyed BYOK providers (kept even when the engine has not registered them, #595), then the
-/// other registered models (BYOK direct nodes, custom endpoints). `selectable` is the selection
-/// verdict of [`check_selected_model`]; a registered platform model absent from the catalog is not
-/// offered, so the picker never surfaces an unpriced paid source.
-pub fn model_choices(ctx: &ModelResolveCtx) -> Vec<ModelChoice> {
+/// models of usable custom endpoints, then the other registered models (BYOK direct nodes, custom
+/// endpoints). `unavailable` is the selection verdict of [`check_selected_model`]; a registered
+/// platform model absent from the catalog is not offered, so the picker never surfaces an unpriced
+/// paid source, and a registered model of a disabled, keyless or removed endpoint is not offered.
+pub fn model_choices(ctx: &ModelResolveCtx, traits: &ModelTraitsIndex) -> Vec<ModelChoice> {
+    let platform = ctx.platform_provider_id.as_ref();
+    let custom = ctx.custom_providers.as_ref();
     let mut choices: Vec<ModelChoice> = Vec::new();
     let mut push = |source: ModelSource, reference: EngineModelRef, name: String| {
         if choices.iter().any(|choice| choice.key.engine_ref() == reference) {
             return;
         }
-        let selectable = check_selected_model(&reference, ctx).is_ok();
+        let unavailable = check_selected_model(&reference, ctx).err();
+        let traits = model_traits(source, &reference, traits, custom);
         let key = ModelKey { source, provider_id: reference.provider_id, model_id: reference.model_id };
-        choices.push(ModelChoice { key, name, selectable });
+        choices.push(ModelChoice { key, name, selectable: unavailable.is_none(), unavailable, traits });
     };
-    let platform = ctx.platform_provider_id.as_ref();
     if let (Some(platform), Some(catalog)) = (platform, ctx.catalog.as_ref()) {
         for model in &catalog.platform_models {
             let reference = EngineModelRef { provider_id: platform.clone(), model_id: model.id.clone() };
@@ -340,11 +423,17 @@ pub fn model_choices(ctx: &ModelResolveCtx) -> Vec<ModelChoice> {
             }
         }
     }
+    for entry in custom.into_iter().flat_map(CustomProvidersV1::usable) {
+        for reference in entry.engine_refs() {
+            let name = reference.model_id.as_str().to_owned();
+            push(ModelSource::Custom, reference, name);
+        }
+    }
     for model in registered(&ctx.engine_models) {
-        if is_platform(&model.provider_id, platform) {
+        if is_platform(&model.provider_id, platform) || custom_verdict(model, ctx) == Some(false) {
             continue;
         }
-        push(model_source(&model.provider_id, platform), model.clone(), model.model_id.as_str().to_owned());
+        push(model_source(&model.provider_id, platform, custom), model.clone(), model.model_id.as_str().to_owned());
     }
     choices
 }

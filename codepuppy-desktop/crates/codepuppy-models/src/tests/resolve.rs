@@ -23,6 +23,7 @@ fn ctx() -> ModelResolveCtx {
         local_keyed_byok_providers: Vec::new(),
         preferred: None,
         catalog: Some(catalog()),
+        custom_providers: None,
     }
 }
 
@@ -279,6 +280,7 @@ fn pctx() -> PreflightCtx {
         logged_in: false,
         platform_provider_id: Some(pid(PLATFORM)),
         has_configured_byok: false,
+        local_custom_models: Vec::new(),
     }
 }
 

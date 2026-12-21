@@ -579,7 +579,16 @@ fn an_invalid_endpoint_is_refused_before_anything_is_read_or_written() {
     let memory = Memory::with(EXAMPLE);
     *memory.fault.lock().unwrap() = Fault::ReadFails;
     let settings = service(memory);
-    for raw in ["ftp://files.test", "https://user:pw@example.test", "https://exa mple.test", "https://x.test/\u{1b}"] {
+    for raw in [
+        "ftp://files.test",
+        "https://user:pw@example.test",
+        "https://exa mple.test",
+        "https://x.test/\u{1b}",
+        // Plain http is routable only on loopback (`codepuppy-account` `EndpointUrl::parse_override`).
+        "http://example.test",
+        "http://192.168.1.10:4096",
+        "http://localhost.example.test",
+    ] {
         let patch = EndpointOverridesV1 { cloud: Some(String::from(raw)), ..EndpointOverridesV1::default() };
         assert_eq!(
             settings.handle(Command::PatchEndpoints(patch)),

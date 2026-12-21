@@ -56,6 +56,14 @@ fn paint(swatch: Swatch) -> rune::Color {
     swatch.color()
 }
 
+/// `body` inside a container keyed `scope`. Rune delivers a press to the control at the path of
+/// keys the press was drawn under, after re-running the view, so a press on a frame drawn under
+/// another scope (an account that has since been replaced) reaches nothing in a frame drawn under
+/// this one instead of the control that took its place.
+pub fn press_scope(scope: String, body: El) -> El {
+    col().key(scope).w_full().grow(1.0).child(body)
+}
+
 /// The window frame: a navigation tab list, the content panel and an optional status strip.
 /// Pressing a tab calls `on_select` with the tab's key.
 pub fn app_frame<S, F>(

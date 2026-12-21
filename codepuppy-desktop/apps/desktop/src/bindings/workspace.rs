@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+use codepuppy_contracts::primitives::{MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
-    DeepLinkRoute, MemoryError, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, SettingsSectionId,
+    DeepLinkRoute, DomainError as WorkspaceError, MemoryCommitError, MemoryError, MemoryPorts, MemoryProjection,
+    MemoryScope, MemoryService, SettingsSectionId, WorkspaceFsPorts, WorkspaceService,
 };
-use feature_settings::{MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab};
+use feature_settings::{MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab};
 use feature_workspace::ViewProps as WorkspaceProps;
 
 use crate::shell::Surface;
@@ -25,10 +26,37 @@ impl MemoryPorts for MemoryPortsBox {
         self.0.read_memory(scope)
     }
 
-    fn commit_memory(&self, scope: &MemoryScope, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-        self.0.commit_memory(scope, bytes)
+    fn commit_memory(
+        &self,
+        scope: &MemoryScope,
+        expected: Option<&RevisionToken>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<MemoryCommitError>> {
+        self.0.commit_memory(scope, expected, bytes)
     }
 }
+
+/// Workspace identity as this build resolves it: a directory names a workspace only when it is
+/// already a canonical absolute path. Nothing is read from the disk, so a link spelled
+/// differently opens its own workspace until the platform resolves real paths; and no resource
+/// lease is taken yet, so there is nothing to release.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LexicalWorkspaces;
+
+impl WorkspaceFsPorts for LexicalWorkspaces {
+    fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
+        CanonicalDirectory::new(raw).map_err(|_| StorageFailure::NotAFile)
+    }
+}
+
+impl codepuppy_workspace::Ports for LexicalWorkspaces {
+    fn release_lease(&self, _lease: &ResourceLease) -> Result<(), WorkspaceError> {
+        Ok(())
+    }
+}
+
+/// The workspace registry of one desktop host.
+pub type DesktopWorkspaces = WorkspaceService<LexicalWorkspaces>;
 
 /// The host clock handed to services that take a clock by value.
 #[derive(Clone)]
@@ -56,6 +84,10 @@ pub struct WindowMemory {
     pub draft: Option<String>,
     /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
     pub conflict: bool,
+    /// The window's own writes still with the memory worker.
+    pub writing: usize,
+    /// The last write of this window refused for a reason other than a conflict.
+    pub refused: Option<MemoryError>,
 }
 
 impl WindowMemory {
@@ -90,15 +122,48 @@ impl WindowMemory {
     pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
         self.draft = None;
         self.conflict = false;
+        self.refused = None;
         self.base = current.ok();
+    }
+
+    /// The result of this window's own write. A text typed while the write was in flight stays.
+    pub fn written(&mut self, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
+        self.writing = self.writing.saturating_sub(1);
+        match result {
+            Ok(projection) => {
+                if self.draft.as_deref() == saved_text {
+                    self.draft = None;
+                }
+                self.base = Some(projection);
+                self.conflict = false;
+                self.refused = None;
+            }
+            Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
+            Err(error) => self.refused = Some(error),
+        }
     }
 
     pub fn view(&self) -> MemoryProjectionView {
         let Some(base) = &self.base else {
-            return MemoryProjectionView { status: MemoryProjectionStatus::Unavailable, text: String::new() };
+            return MemoryProjectionView {
+                status: MemoryProjectionStatus::Unavailable,
+                text: String::new(),
+                candidates: Vec::new(),
+            };
         };
-        let status = if self.conflict { MemoryProjectionStatus::Conflict } else { MemoryProjectionStatus::Synced };
-        MemoryProjectionView { status, text: self.draft.clone().unwrap_or_else(|| base.text.clone()) }
+        let status = if self.conflict {
+            MemoryProjectionStatus::Conflict
+        } else if self.writing > 0 {
+            MemoryProjectionStatus::Pending
+        } else {
+            MemoryProjectionStatus::Synced
+        };
+        let candidates = base
+            .candidates
+            .iter()
+            .map(|entry| MemoryCandidateView { id: entry.id.as_str().to_owned(), text: entry.text.clone() })
+            .collect();
+        MemoryProjectionView { status, text: self.draft.clone().unwrap_or_else(|| base.text.clone()), candidates }
     }
 }
 

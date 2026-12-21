@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
-use codepuppy_desktop::{DesktopHost, HostPorts, Presented, Surface};
+use codepuppy_desktop::{Composition, HostEnvironment, Presented, Surface};
 use codepuppy_engine::ReplayRegistrationSource;
 use codepuppy_ui::Locale;
 use feature_models::DRAFT_KEY;
@@ -32,9 +32,14 @@ struct Observed {
     delivered: Vec<(PromptDelivery, String)>,
 }
 
-fn journey(ports: impl FnOnce(Arc<dyn codepuppy_session::Ports>) -> HostPorts) -> Observed {
+/// The journey over `composition`'s host, with the environment `environment` builds around the
+/// engine transport.
+fn journey(
+    composition: &Composition,
+    environment: impl FnOnce(Arc<dyn codepuppy_session::Ports>) -> HostEnvironment,
+) -> Observed {
     let transport = ScriptedTransport::new(vec![PromptAdmission::Admitted], Vec::new());
-    let host = DesktopHost::new(ports(transport.clone()), config(Locale::ZhCn));
+    let host = composition.desktop_host(config(Locale::ZhCn), environment(transport.clone()));
     let models_window = host.open_window(Surface::Models);
     let settings_window = host.open_window(Surface::Settings);
     let (models_id, settings_id) = (models_window.window(), settings_window.window());
@@ -67,15 +72,16 @@ fn journey(ports: impl FnOnce(Arc<dyn codepuppy_session::Ports>) -> HostPorts) -
 #[test]
 fn swapping_replay_and_memory_ports_for_file_ports_changes_nothing_observable() {
     let memory = MemorySettings::default();
-    let in_memory = journey(|prompts| {
+    let scratch = TempRoot::new("ports-memory", BuildChannel::Prod);
+    let in_memory = journey(&scratch.compose(), |prompts| {
         let replay = ReplayRegistrationSource::new(Ok(ready(&REGISTERED)));
-        memory_ports(memory.clone(), Box::new(replay), Some(prompts))
+        memory_environment(memory.clone(), Box::new(replay), Some(prompts))
     });
 
     let root = TempRoot::new("ports", BuildChannel::Prod);
     let composition = root.compose();
     write_engine_models(&composition, &REGISTERED);
-    let on_disk = journey(|prompts| file_ports(&composition, Some(prompts)));
+    let on_disk = journey(&composition, |prompts| environment(Some(prompts)));
 
     assert_eq!(in_memory.delivered, vec![(PromptDelivery::Steer, String::from("端口替换前后行为一致"))]);
     let ui = &in_memory.settings.ui.as_ref().unwrap().value;
@@ -91,7 +97,7 @@ fn swapping_replay_and_memory_ports_for_file_ports_changes_nothing_observable() 
 fn a_missing_engine_models_file_is_loading_not_an_empty_registration() {
     let root = TempRoot::new("ports-missing", BuildChannel::Dev);
     let composition = root.compose();
-    let host = DesktopHost::new(file_ports(&composition, None), config(Locale::ZhCn));
+    let host = file_host(&composition, None, config(Locale::ZhCn));
     let models = host.models_snapshot();
     assert_eq!(models.engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady);
     assert_eq!(models.preflight, Some(codepuppy_contracts::models::PreflightBlockReason::NotReady));

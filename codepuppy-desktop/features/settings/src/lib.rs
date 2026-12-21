@@ -14,8 +14,9 @@ use codepuppy_ui::{Choice, Command, Message, Node, ThemeChoice, UiIntent};
 mod full;
 
 pub use full::{
-    AlertKind, EndpointKind, FontSlot, FullSettingsAction, FullSettingsProps, GeneralToggle, MEMORY_LIMITS,
-    MEMORY_MAX_ITEMS, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab, full_intent_action, view_full,
+    AlertKind, EndpointKind, FontSlot, FullSettingsAction, FullSettingsProps, GeneralToggle, MEMORY_MAX_ITEMS,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab, SettingsTextField,
+    full_intent_action, view_full,
 };
 
 /// Font sizes offered by the page; a committed size outside the list is shown too.

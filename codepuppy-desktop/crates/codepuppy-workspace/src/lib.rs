@@ -24,18 +24,20 @@ pub use deeplink::{
     MAX_DEEP_LINK_BYTES, SettingsSectionId, parse_deep_link,
 };
 pub use identity::{
-    DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, WorkspaceFsPorts,
-    WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
+    DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
+    WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
 };
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
-    MEMORY_INJECTION_MAX_BYTES, MemoryDocument, MemoryEditOutcome, MemoryEntry, MemoryEntryId, MemoryError,
-    MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection, decode_memory,
-    encode_memory,
+    MEMORY_INJECTION_MAX_BYTES, MemoryCommitError, MemoryDocument, MemoryEditOutcome, MemoryEntry, MemoryEntryId,
+    MemoryError, MemoryInjection, MemoryPorts, MemoryProjection, MemoryScope, MemoryService, build_injection,
+    decode_memory, encode_memory, memory_revision,
 };
 pub use registry::{Attached, Released, WorkspaceRegistry};
 
-use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId, ServerOwner, WindowId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,
+};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, ResourceLease};
 
 /// One open workspace.
@@ -60,9 +62,10 @@ pub struct Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Open or focus `directory` on `owner`'s server in `window`.
+    /// Open or focus `directory` on `owner`'s server (at `endpoint`) in `window`.
     Attach {
         owner: ServerOwner,
+        endpoint: Option<ServerEndpoint>,
         directory: String,
         window: WindowId,
     },
@@ -158,8 +161,8 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
     /// Runs one command: resolve, transition the registry, then release what it gave up.
     pub fn handle(&self, command: Command) -> Result<CommandOutcome, DomainError> {
         let (attached, released) = match command {
-            Command::Attach { owner, directory, window } => {
-                let request = DirectoryRequest { owner, raw: directory };
+            Command::Attach { owner, endpoint, directory, window } => {
+                let request = DirectoryRequest { owner, endpoint, raw: directory };
                 let location = resolve_location(&self.ports, &request, self.options).map_err(DomainError::Identity)?;
                 (Some(self.registry().attach(location, window)?), Released::default())
             }
@@ -230,6 +233,7 @@ mod tests {
     fn attach(service: &WorkspaceService<Adapter>, directory: &str, window: u64) -> WorkspaceId {
         let command = Command::Attach {
             owner: ServerOwner::Managed,
+            endpoint: None,
             directory: directory.to_owned(),
             window: WindowId::new(window),
         };
@@ -281,8 +285,12 @@ mod tests {
     #[test]
     fn an_unresolvable_directory_opens_nothing() {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
-        let command =
-            Command::Attach { owner: ServerOwner::Managed, directory: "relative".into(), window: WindowId::new(1) };
+        let command = Command::Attach {
+            owner: ServerOwner::Managed,
+            endpoint: None,
+            directory: "relative".into(),
+            window: WindowId::new(1),
+        };
         assert_eq!(
             service.handle(command),
             Err(DomainError::Identity(IdentityError::Unresolvable(StorageFailure::NotAFile)))

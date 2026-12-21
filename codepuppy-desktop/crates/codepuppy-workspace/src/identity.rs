@@ -5,7 +5,7 @@
 //! keep their distribution, so `/home/u/app` in Ubuntu and in Debian are never the same project.
 //! The project identity is a pure digest of the file-system namespace and the folded directory.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, IdError, ProjectId, ServerOwner};
+use codepuppy_contracts::entities::{CanonicalDirectory, IdError, ProjectId, ServerEndpoint, ServerOwner};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::sha256::sha256;
@@ -26,6 +26,8 @@ pub enum IdentityError {
     InvalidDistro,
     #[error("the path names a different WSL distribution than its server")]
     DistroMismatch,
+    #[error("an external server request does not name the server's endpoint")]
+    MissingEndpoint,
 }
 
 /// Resolution the adapter performs on the host file system.
@@ -104,7 +106,29 @@ pub fn wsl_unc_path(location: &WslLocation) -> String {
 pub struct DirectoryRequest {
     /// The server the workspace opens on.
     pub owner: ServerOwner,
+    /// The server's endpoint; an external server is told apart from another only by it.
+    pub endpoint: Option<ServerEndpoint>,
     pub raw: String,
+}
+
+/// The server a workspace is open on, compared the way connections are: every managed server is
+/// one target, external servers differ by endpoint, and WSL servers by distribution name with its
+/// letter case folded (Windows resolves `Ubuntu` and `ubuntu` to one distribution).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ServerTarget {
+    Managed,
+    External(ServerEndpoint),
+    Wsl { distro_key: String },
+}
+
+impl ServerTarget {
+    fn of(owner: &ServerOwner, endpoint: Option<&ServerEndpoint>) -> Result<ServerTarget, IdentityError> {
+        Ok(match owner {
+            ServerOwner::Managed => ServerTarget::Managed,
+            ServerOwner::External => ServerTarget::External(endpoint.cloned().ok_or(IdentityError::MissingEndpoint)?),
+            ServerOwner::Wsl { distro } => ServerTarget::Wsl { distro_key: distro.to_ascii_lowercase() },
+        })
+    }
 }
 
 /// The comparison key of a resolved directory: namespace plus folded path.
@@ -117,7 +141,10 @@ pub struct DirectoryKey {
 /// A resolved directory with everything identity needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceLocation {
+    /// The server as the request spelled it, kept for display.
     pub owner: ServerOwner,
+    /// The server as workspaces are told apart.
+    pub server: ServerTarget,
     /// The directory as resolved, original letter case kept for display.
     pub directory: CanonicalDirectory,
     pub key: DirectoryKey,
@@ -145,6 +172,7 @@ fn wsl_location(owner_distro: &str, location: WslLocation) -> WorkspaceLocation 
     let folded = location.linux_path.as_str().to_owned();
     WorkspaceLocation {
         owner: ServerOwner::Wsl { distro: owner_distro.to_owned() },
+        server: ServerTarget::Wsl { distro_key: owner_distro.to_ascii_lowercase() },
         key: DirectoryKey { namespace: PathNamespace::Wsl { distro_key: owner_distro.to_ascii_lowercase() }, folded },
         directory: location.linux_path,
     }
@@ -184,11 +212,13 @@ pub fn resolve_location<P: WorkspaceFsPorts + ?Sized>(
             Ok(wsl_location(distro, WslLocation { distro: distro.clone(), linux_path }))
         }
         ServerOwner::Managed | ServerOwner::External => {
+            let server = ServerTarget::of(&request.owner, request.endpoint.as_ref())?;
             let directory = ports.resolve_realpath(&request.raw).map_err(IdentityError::Unresolvable)?;
             let slashed = directory.as_str().replace('\\', "/");
             let folded = if options.case_insensitive { slashed.to_lowercase() } else { slashed };
             Ok(WorkspaceLocation {
                 owner: request.owner.clone(),
+                server,
                 directory,
                 key: DirectoryKey { namespace: PathNamespace::Host, folded },
             })
@@ -223,7 +253,8 @@ mod tests {
     }
 
     fn request(owner: ServerOwner, raw: &str) -> DirectoryRequest {
-        DirectoryRequest { owner, raw: raw.to_owned() }
+        let endpoint = (owner == ServerOwner::External).then(|| ServerEndpoint::new("http://10.0.0.5:4096").unwrap());
+        DirectoryRequest { owner, endpoint, raw: raw.to_owned() }
     }
 
     fn ubuntu() -> ServerOwner {
@@ -330,6 +361,30 @@ mod tests {
         }
         let blank = ServerOwner::Wsl { distro: String::new() };
         assert_eq!(resolve_location(&host(), &request(blank, "/x"), options), Err(IdentityError::InvalidDistro));
+    }
+
+    #[test]
+    fn servers_are_told_apart_by_endpoint_and_by_folded_distribution_name() {
+        let options = IdentityOptions::default();
+        let external = |endpoint: Option<&str>| DirectoryRequest {
+            owner: ServerOwner::External,
+            endpoint: endpoint.map(|endpoint| ServerEndpoint::new(endpoint).unwrap()),
+            raw: String::from("/Users/a/repo"),
+        };
+        let first = resolve_location(&host(), &external(Some("http://10.0.0.5:4096")), options).unwrap();
+        let second = resolve_location(&host(), &external(Some("http://10.0.0.6:4096")), options).unwrap();
+        assert_ne!(first.server, second.server);
+        assert_eq!(first.key, second.key, "the directory is the same");
+        assert_eq!(resolve_location(&host(), &external(None), options), Err(IdentityError::MissingEndpoint));
+        let upper = resolve_location(&host(), &request(ubuntu(), "/home/u/app"), options).unwrap();
+        let lower = resolve_location(
+            &host(),
+            &request(ServerOwner::Wsl { distro: String::from("ubuntu") }, "/home/u/app"),
+            options,
+        )
+        .unwrap();
+        assert_eq!(upper.server, lower.server);
+        assert_eq!(upper.owner, ubuntu(), "the spelling the request used is kept");
     }
 
     #[test]

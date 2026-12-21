@@ -3,6 +3,8 @@
 //! nothing itself; the theme and the section are the window's own choices and the memory text
 //! belongs to the memory domain.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
 use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_settings::{DocumentState, DomainError, SettingsService, Snapshot as SettingsSnapshot};
@@ -10,10 +12,61 @@ use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
     DocumentHealth, EndpointKind, FullSettingsAction, FullSettingsProps, MemoryProjectionView, ModelOption,
-    SettingsSectionTab,
+    SettingsSectionTab, SettingsTextField,
 };
 
 use crate::composition::{SettingsPortsBox, short_revision};
+
+/// The notification sounds that ship with the desktop, in the order the page offers them. The
+/// same ids and order as the current desktop's `SOUND_OPTIONS`
+/// (`packages/app/src/shell/notifications/sound.ts`), so a stored choice keeps its meaning.
+pub const BUILT_IN_SOUNDS: [&str; 45] = [
+    "alert-01",
+    "alert-02",
+    "alert-03",
+    "alert-04",
+    "alert-05",
+    "alert-06",
+    "alert-07",
+    "alert-08",
+    "alert-09",
+    "alert-10",
+    "bip-bop-01",
+    "bip-bop-02",
+    "bip-bop-03",
+    "bip-bop-04",
+    "bip-bop-05",
+    "bip-bop-06",
+    "bip-bop-07",
+    "bip-bop-08",
+    "bip-bop-09",
+    "bip-bop-10",
+    "staplebops-01",
+    "staplebops-02",
+    "staplebops-03",
+    "staplebops-04",
+    "staplebops-05",
+    "staplebops-06",
+    "staplebops-07",
+    "nope-01",
+    "nope-02",
+    "nope-03",
+    "nope-04",
+    "nope-05",
+    "nope-06",
+    "nope-07",
+    "nope-08",
+    "nope-09",
+    "nope-10",
+    "nope-11",
+    "nope-12",
+    "yup-01",
+    "yup-02",
+    "yup-03",
+    "yup-04",
+    "yup-05",
+    "yup-06",
+];
 
 /// The settings serial queue of one channel data root.
 pub type DesktopSettings = SettingsService<SettingsPortsBox>;
@@ -56,6 +109,10 @@ pub struct WindowSettings {
     pub theme: ThemeChoice,
     pub last_error: Option<SettingsWriteError>,
     pub memory: MemoryProjectionView,
+    /// What the window typed into text fields and has not applied.
+    pub text_drafts: BTreeMap<SettingsTextField, String>,
+    /// The input method's open composition and the field it is in.
+    pub composing: Option<(SettingsTextField, String)>,
 }
 
 /// Full page props from the published snapshots and the window's own state.
@@ -75,8 +132,10 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.last_error,
         new_chat_options: new_chat_options(models),
-        sound_options: Vec::new(),
+        sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         shortcuts,
+        text_drafts: window.text_drafts,
+        composing: window.composing,
     }
 }
 

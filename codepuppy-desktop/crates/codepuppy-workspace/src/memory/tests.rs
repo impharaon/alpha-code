@@ -13,6 +13,8 @@ struct Files {
     commits: Mutex<usize>,
     unreadable: Mutex<Vec<MemoryScope>>,
     lose_bytes: Mutex<bool>,
+    /// An editor that saves this text into the scope's file just before the next commit lands.
+    edit_before_commit: Mutex<Option<String>>,
 }
 
 impl Files {
@@ -37,10 +39,23 @@ impl MemoryPorts for Files {
         Ok(self.files.lock().unwrap().get(scope).cloned().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
     }
 
-    fn commit_memory(&self, scope: &MemoryScope, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+    fn commit_memory(
+        &self,
+        scope: &MemoryScope,
+        expected: Option<&RevisionToken>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<MemoryCommitError>> {
+        if let Some(text) = self.edit_before_commit.lock().unwrap().take() {
+            self.put(scope, &text);
+        }
         *self.commits.lock().unwrap() += 1;
+        let mut files = self.files.lock().unwrap();
+        let stored = files.get(scope).cloned().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes);
+        if expected.is_some_and(|expected| *expected != memory_revision(&stored)) {
+            return Err(MutationFailure::definite(MemoryCommitError::RevisionConflict));
+        }
         if !*self.lose_bytes.lock().unwrap() {
-            self.files.lock().unwrap().insert(scope.clone(), bytes.to_vec());
+            files.insert(scope.clone(), bytes.to_vec());
         }
         Ok(())
     }
@@ -311,4 +326,23 @@ fn an_unchanged_edit_commits_nothing() {
     let same = memory.edit(&scope, &saved.revision, "a\n\n  * b  \n").unwrap();
     assert!(!same.changed);
     assert_eq!(memory.ports.commits(), commits);
+}
+
+#[test]
+fn an_edit_saved_between_the_read_and_the_commit_is_a_conflict_not_an_overwrite() {
+    let memory = service();
+    let scope = MemoryScope::UserPrivate;
+    let base = memory.read(&scope).unwrap();
+    let first = memory.edit(&scope, &base.revision, "- prefer small commits\n").unwrap();
+    // The service reads the file at the revision the window edited; the user's editor saves
+    // the file again before the commit lands.
+    let by_hand = "- [x] keep the changelog current\n";
+    *memory.ports.edit_before_commit.lock().unwrap() = Some(by_hand.to_owned());
+    let refused = memory.edit(&scope, &first.projection.revision, "- prefer small commits\n- run the gate\n");
+    let Err(MemoryError::RevisionConflict { current }) = refused else { panic!("{refused:?}") };
+    assert_eq!(current.text, "- keep the changelog current\n", "the conflict shows the file as it is now");
+    assert_eq!(memory.ports.text(&scope).as_deref(), Some(by_hand), "the hand edit is kept byte for byte");
+    let proposed = memory.propose(&scope, "use tabs");
+    assert!(proposed.is_ok(), "a later change reads the hand edit and builds on it: {proposed:?}");
+    assert!(memory.ports.text(&scope).unwrap().contains("keep the changelog current"));
 }

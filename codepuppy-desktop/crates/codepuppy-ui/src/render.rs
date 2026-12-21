@@ -31,6 +31,12 @@ pub fn list_item_key(key: &str, position: usize) -> String {
     format!("{key}#{position}")
 }
 
+/// Key of a part of entry `entry` of the [`Node::ActionList`] keyed `key`: `text`, or a
+/// button's part.
+pub fn action_list_key(key: &str, entry: usize, part: &str) -> String {
+    format!("{}:{part}", list_item_key(key, entry))
+}
+
 /// What a press on a rendered node asks the application to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UiIntent {
@@ -194,6 +200,42 @@ where
                 ApprovalCommands { allow_once: allow_once_cmd, allow_always: *allow_always_cmd, deny: deny_cmd },
                 context,
                 dispatch,
+            )
+        }
+        Node::ActionList { key, label_message, buttons, entries, enabled } => {
+            let count = entries.len();
+            let width = buttons.len();
+            col().key(*key).role(Role::List.aria()).label(say(label_message)).w_full().gap(theme.space(1)).children(
+                entries.iter().enumerate().map(|(entry, shown)| {
+                    let line = text(shown.clone())
+                        .key(action_list_key(key, entry, "text"))
+                        .font(type_scale.regular(type_scale.body))
+                        .color(palette.text_primary.color())
+                        .wrap()
+                        .a11y_hidden();
+                    row()
+                        .key(list_item_key(key, entry))
+                        .role(Role::ListItem.aria())
+                        .label(shown.clone())
+                        .position_in_set(entry.saturating_add(1), count)
+                        .w_full()
+                        .items_center()
+                        .gap(theme.space(2))
+                        .child(line)
+                        .children(buttons.iter().enumerate().map(|(index, button)| {
+                            let dispatch = Rc::clone(dispatch);
+                            let listbox = *key;
+                            let choice = entry.saturating_mul(width).saturating_add(index);
+                            action_button(
+                                &action_list_key(key, entry, button.part),
+                                say(button.message),
+                                *enabled,
+                                false,
+                                theme,
+                                move |state: &mut S| dispatch(state, UiIntent::Choose { listbox, index: choice }),
+                            )
+                        }))
+                }),
             )
         }
         Node::VirtualList { key, label_message, total_count, viewport_start, items } => {

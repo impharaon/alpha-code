@@ -9,14 +9,14 @@ use codepuppy_contracts::settings::{
     CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SettingsWriteError, SoundSettings,
     TitlebarPosition,
 };
-use codepuppy_ui::{Choice, Command, Message, Node, ShortcutReport, ThemeChoice, UiIntent};
+use std::collections::BTreeMap;
+
+use codepuppy_ui::{ActionListButton, Choice, Command, Message, Node, ShortcutReport, ThemeChoice, UiIntent};
 
 use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 
-/// The memory projection's item limit the document accepts.
+/// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
-/// Limits the page offers; a committed limit outside the list is shown too.
-pub const MEMORY_LIMITS: [u32; 8] = [1, 3, 5, 10, 15, 20, 30, 40];
 
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
@@ -32,7 +32,16 @@ const AUTO_APPROVE_COMMAND: &str = "settings.auto-approve";
 const MEMORY_INJECT_COMMAND: &str = "settings.memory.inject";
 const MEMORY_SAVE: &str = "settings.memory.save";
 const MEMORY_RELOAD: &str = "settings.memory.reload";
+const MEMORY_CANDIDATES_KEY: &str = "settings/memory-candidates";
+/// The buttons of every memory candidate, in order: confirm, then dismiss.
+const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
+    ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
+    ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+];
 const ENDPOINTS_RESET: &str = "settings.endpoints.reset";
+const OPEN_FILES_WITH_APPLY: &str = "settings.open-files-with.apply";
+const FONTS_APPLY: &str = "settings.fonts.apply";
+const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
 const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
 
@@ -239,7 +248,7 @@ impl GeneralToggle {
 }
 
 /// A font family field of the appearance group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FontSlot {
     Sans,
     Mono,
@@ -353,6 +362,16 @@ impl AlertKind {
         }
     }
 
+    /// Key of each choice in the sound list; one per list, so the same sound in two lists is
+    /// two distinct controls.
+    const fn sound_option_key(self) -> &'static str {
+        match self {
+            Self::Agent => "settings/sound-agent-option",
+            Self::Permissions => "settings/sound-permissions-option",
+            Self::Errors => "settings/sound-errors-option",
+        }
+    }
+
     const fn sound_list_message(self) -> Message {
         match self {
             Self::Agent => Message::SettingsSoundAgent,
@@ -387,7 +406,7 @@ impl AlertKind {
 }
 
 /// A manually overridable service endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EndpointKind {
     Web,
     Platform,
@@ -442,6 +461,76 @@ impl EndpointKind {
     }
 }
 
+/// A field of the page the user types into. Keystrokes and input method events reach the field
+/// that has focus; what is typed stays the window's own draft until it is applied (single-line
+/// fields: Return or the section's apply button) or saved (the memory text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SettingsTextField {
+    OpenFilesWith,
+    Font(FontSlot),
+    Endpoint(EndpointKind),
+    /// The memory projection; its draft belongs to the memory editor, not to this page.
+    Memory,
+}
+
+impl SettingsTextField {
+    pub const ALL: [SettingsTextField; 10] = [
+        SettingsTextField::OpenFilesWith,
+        SettingsTextField::Font(FontSlot::Sans),
+        SettingsTextField::Font(FontSlot::Mono),
+        SettingsTextField::Font(FontSlot::Terminal),
+        SettingsTextField::Endpoint(EndpointKind::Web),
+        SettingsTextField::Endpoint(EndpointKind::Platform),
+        SettingsTextField::Endpoint(EndpointKind::Account),
+        SettingsTextField::Endpoint(EndpointKind::Cloud),
+        SettingsTextField::Endpoint(EndpointKind::Mcp),
+        SettingsTextField::Memory,
+    ];
+
+    /// Key of the field's text box.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::OpenFilesWith => "settings/open-files-with",
+            Self::Font(slot) => slot.key(),
+            Self::Endpoint(kind) => kind.key(),
+            Self::Memory => "settings/memory-text",
+        }
+    }
+
+    /// The field whose text box is keyed `key`.
+    pub fn from_key(key: &str) -> Option<SettingsTextField> {
+        Self::ALL.into_iter().find(|field| field.key() == key)
+    }
+
+    /// Return starts a new line instead of applying the field.
+    pub const fn multiline(self) -> bool {
+        matches!(self, Self::Memory)
+    }
+
+    /// The value committed for this field, as the field shows it; `None` while it cannot be read.
+    pub fn committed(self, ui: Option<&CodePuppySettings>, endpoints: Option<&EndpointOverridesV1>) -> Option<String> {
+        match self {
+            Self::OpenFilesWith => ui.map(|ui| ui.general.open_files_with.clone()),
+            Self::Font(slot) => ui.map(|ui| slot.value(ui).to_owned()),
+            Self::Endpoint(kind) => endpoints.map(|endpoints| kind.get(endpoints).cloned().unwrap_or_default()),
+            Self::Memory => None,
+        }
+    }
+
+    /// Whether a draft of `text` would commit exactly `committed`, so nothing is left to apply.
+    pub fn settled(self, text: &str, committed: &str) -> bool {
+        match self {
+            Self::Endpoint(_) => text.trim() == committed,
+            _ => text == committed,
+        }
+    }
+
+    /// The action applying `text` to this single-line field; `None` for the memory text.
+    pub fn apply(self, text: String) -> Option<FullSettingsAction> {
+        (!self.multiline()).then(|| FullSettingsAction::ApplyText(vec![(self, text)]))
+    }
+}
+
 /// Whether the memory projection shown matches what conversations receive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryProjectionStatus {
@@ -454,12 +543,22 @@ pub enum MemoryProjectionStatus {
     Unavailable,
 }
 
+/// An agent-proposed memory waiting for the user (never part of the editable text).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryCandidateView {
+    /// The entry's identity in the memory file.
+    pub id: String,
+    pub text: String,
+}
+
 /// The memory projection as the memory domain publishes it, with the window's draft of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryProjectionView {
     pub status: MemoryProjectionStatus,
     /// The text shown and edited (the window's draft once the user types).
     pub text: String,
+    /// Candidates the user may confirm or dismiss, in stored order.
+    pub candidates: Vec<MemoryCandidateView>,
 }
 
 impl MemoryProjectionView {
@@ -496,6 +595,45 @@ pub struct FullSettingsProps {
     pub sound_options: Vec<String>,
     /// The shortcut list of the platform the window runs on, built from `settings.keybinds`.
     pub shortcuts: ShortcutReport,
+    /// What the window typed into single-line fields and has not applied yet.
+    pub text_drafts: BTreeMap<SettingsTextField, String>,
+    /// The input method's open composition and the field it is in; shown after the field's
+    /// text and not part of it.
+    pub composing: Option<(SettingsTextField, String)>,
+}
+
+impl FullSettingsProps {
+    /// The text a single-line field shows: the window's draft, else the committed value.
+    pub fn field_text(&self, field: SettingsTextField) -> Option<String> {
+        if field == SettingsTextField::Memory {
+            return Some(self.memory.text.clone());
+        }
+        self.text_drafts
+            .get(&field)
+            .cloned()
+            .or_else(|| field.committed(self.settings.as_ref(), self.endpoints.as_ref()))
+    }
+
+    /// Drafts of `fields` that differ from what is committed, in field order.
+    fn pending(&self, fields: impl IntoIterator<Item = SettingsTextField>) -> Vec<(SettingsTextField, String)> {
+        fields
+            .into_iter()
+            .filter_map(|field| {
+                let draft = self.text_drafts.get(&field)?;
+                let committed = field.committed(self.settings.as_ref(), self.endpoints.as_ref())?;
+                (!field.settled(draft, &committed)).then(|| (field, draft.clone()))
+            })
+            .collect()
+    }
+
+    /// Whether `field` takes typing now.
+    pub fn editable(&self, field: SettingsTextField) -> bool {
+        match field {
+            SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
+            SettingsTextField::Endpoint(_) => self.endpoints.is_some(),
+            SettingsTextField::OpenFilesWith | SettingsTextField::Font(_) => self.settings.is_some(),
+        }
+    }
 }
 
 /// What a press on the full page asks for.
@@ -523,6 +661,12 @@ pub enum FullSettingsAction {
     SaveMemory(String),
     /// Throw away the draft and show the memory as it is now.
     ReloadMemory,
+    /// The user confirms the candidate with this identity: it enters conversations from now on.
+    ConfirmMemoryCandidate(String),
+    /// The user dismisses the candidate with this identity: it is deleted (ADR-031 §6).
+    DismissMemoryCandidate(String),
+    /// The window's typed text of these single-line fields, applied together.
+    ApplyText(Vec<(SettingsTextField, String)>),
     /// `provider/model`, or empty for automatic.
     SetNewChatModel(String),
     SetNotification(AlertKind, bool),
@@ -552,6 +696,20 @@ impl FullSettingsAction {
             Self::SetAutoApprove(on) => ui.permissions.auto_approve = *on,
             Self::SetMemoryInject(on) => ui.memory.inject = *on,
             Self::SetMemoryMaxItems(limit) if MEMORY_MAX_ITEMS.contains(limit) => ui.memory.max_items = *limit,
+            Self::ApplyText(fields) => {
+                let mut next = ui.clone();
+                for (field, text) in fields {
+                    match field {
+                        SettingsTextField::OpenFilesWith => next.general.open_files_with.clone_from(text),
+                        SettingsTextField::Font(slot) => slot.slot(&mut next).clone_from(text),
+                        SettingsTextField::Endpoint(_) | SettingsTextField::Memory => return false,
+                    }
+                }
+                if fields.is_empty() {
+                    return false;
+                }
+                *ui = next;
+            }
             Self::SetNewChatModel(reference) => ui.models.new_chat.clone_from(reference),
             Self::SetNotification(kind, on) => match kind {
                 AlertKind::Agent => ui.notifications.agent = *on,
@@ -573,6 +731,8 @@ impl FullSettingsAction {
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
+            | Self::ConfirmMemoryCandidate(_)
+            | Self::DismissMemoryCandidate(_)
             | Self::SetEndpoint(..)
             | Self::ResetEndpoints
             | Self::Repair => return false,
@@ -588,6 +748,19 @@ impl FullSettingsAction {
                 *kind.slot(endpoints) = url.as_deref().map(str::trim).filter(|url| !url.is_empty()).map(str::to_owned);
             }
             Self::ResetEndpoints => EndpointKind::ALL.into_iter().for_each(|kind| *kind.slot(endpoints) = None),
+            Self::ApplyText(fields) => {
+                let kinds: Option<Vec<(EndpointKind, &String)>> = fields
+                    .iter()
+                    .map(|(field, text)| match field {
+                        SettingsTextField::Endpoint(kind) => Some((*kind, text)),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(kinds) = kinds.filter(|kinds| !kinds.is_empty()) else { return false };
+                for (kind, url) in kinds {
+                    *kind.slot(endpoints) = Some(url.trim()).filter(|url| !url.is_empty()).map(str::to_owned);
+                }
+            }
             _ => return false,
         }
         true
@@ -616,11 +789,35 @@ fn numbers_with(offered: &[u32], committed: Option<u32>) -> Vec<u32> {
     numbers
 }
 
+/// Every limit the document accepts, and a committed limit outside them.
 fn memory_limits(committed: Option<u32>) -> Vec<u32> {
-    numbers_with(&MEMORY_LIMITS, committed)
+    let offered: Vec<u32> = MEMORY_MAX_ITEMS.collect();
+    numbers_with(&offered, committed)
 }
 
-fn general(ui: &CodePuppySettings) -> Vec<Node> {
+/// The field's text box: a text input showing the window's draft (or the committed value), or,
+/// while the input method composes in it, a text box showing the composition after the text.
+fn text_field(props: &FullSettingsProps, field: SettingsTextField, label: Message, placeholder: Message) -> Node {
+    let value = props.field_text(field).unwrap_or_default();
+    match &props.composing {
+        Some((composing, preedit)) if *composing == field => {
+            Node::Textbox { key: field.key(), message: label.key(), value, preedit: Some(preedit.clone()) }
+        }
+        _ => Node::TextInput {
+            key: field.key(),
+            label_message: label.key(),
+            value,
+            placeholder_message: placeholder.key(),
+            editable: props.editable(field),
+        },
+    }
+}
+
+fn apply_button(key: &'static str, message: Message, command: &'static str, enabled: bool) -> Node {
+    Node::Button { key, message: message.key(), command, enabled }
+}
+
+fn general(props: &FullSettingsProps, ui: &CodePuppySettings) -> Vec<Node> {
     let mut nodes: Vec<Node> = GeneralToggle::ALL
         .into_iter()
         .map(|toggle| Node::Switch {
@@ -659,13 +856,18 @@ fn general(ui: &CodePuppySettings) -> Vec<Node> {
             })
             .collect(),
     ));
-    nodes.push(Node::TextInput {
-        key: "settings/open-files-with",
-        label_message: Message::SettingsOpenFilesWith.key(),
-        value: ui.general.open_files_with.clone(),
-        placeholder_message: Message::SettingsOpenFilesWithDefault.key(),
-        editable: true,
-    });
+    nodes.push(text_field(
+        props,
+        SettingsTextField::OpenFilesWith,
+        Message::SettingsOpenFilesWith,
+        Message::SettingsOpenFilesWithDefault,
+    ));
+    nodes.push(apply_button(
+        "settings/open-files-with-apply",
+        Message::SettingsOpenFilesWithApply,
+        OPEN_FILES_WITH_APPLY,
+        !props.pending([SettingsTextField::OpenFilesWith]).is_empty(),
+    ));
     nodes.push(Node::Button {
         key: "settings/open-files-with-reset",
         message: Message::SettingsOpenFilesWithReset.key(),
@@ -688,7 +890,7 @@ fn theme_control(theme: ThemeChoice) -> Node {
     )
 }
 
-fn appearance(ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+fn appearance(props: &FullSettingsProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         let size = ui.appearance.font_size;
@@ -701,14 +903,14 @@ fn appearance(ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
                 .collect(),
         ));
         for slot in FontSlot::ALL {
-            nodes.push(Node::TextInput {
-                key: slot.key(),
-                label_message: slot.message().key(),
-                value: slot.value(ui).to_owned(),
-                placeholder_message: Message::SettingsFontDefault.key(),
-                editable: true,
-            });
+            nodes.push(text_field(props, SettingsTextField::Font(slot), slot.message(), Message::SettingsFontDefault));
         }
+        nodes.push(apply_button(
+            "settings/fonts-apply",
+            Message::SettingsFontsApply,
+            FONTS_APPLY,
+            !props.pending(FontSlot::ALL.map(SettingsTextField::Font)).is_empty(),
+        ));
         nodes.push(Node::Button {
             key: "settings/fonts-reset",
             message: Message::SettingsFontReset.key(),
@@ -802,7 +1004,7 @@ fn permissions(ui: &CodePuppySettings) -> Vec<Node> {
     ]
 }
 
-fn memory(ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
+fn memory(props: &FullSettingsProps, ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         nodes.push(Node::Switch {
@@ -837,13 +1039,12 @@ fn memory(ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> 
             Node::Alert { key: "settings/memory-status", message: status }
         }
     });
-    nodes.push(Node::TextInput {
-        key: "settings/memory-text",
-        label_message: Message::SettingsMemoryText.key(),
-        value: projection.text.clone(),
-        placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
-        editable: projection.status != MemoryProjectionStatus::Unavailable,
-    });
+    nodes.push(text_field(
+        props,
+        SettingsTextField::Memory,
+        Message::SettingsMemoryText,
+        Message::SettingsMemoryTextPlaceholder,
+    ));
     nodes.push(Node::Row {
         key: "settings/memory-actions",
         children: vec![
@@ -861,6 +1062,15 @@ fn memory(ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> 
             },
         ],
     });
+    if !projection.candidates.is_empty() {
+        nodes.push(Node::ActionList {
+            key: MEMORY_CANDIDATES_KEY,
+            label_message: Message::SettingsMemoryCandidates.key(),
+            buttons: MEMORY_CANDIDATE_BUTTONS.to_vec(),
+            entries: projection.candidates.iter().map(|candidate| candidate.text.clone()).collect(),
+            enabled: projection.can_save(),
+        });
+    }
     nodes
 }
 
@@ -918,7 +1128,7 @@ fn sounds(ui: &CodePuppySettings, options: &[String]) -> Vec<Node> {
                 .map(|sound| {
                     let selected = sound == committed;
                     let offered = options.contains(&sound);
-                    Choice::text("settings/sound-option", sound, selected, enabled && offered)
+                    Choice::text(kind.sound_option_key(), sound, selected, enabled && offered)
                 })
                 .collect(),
         ));
@@ -926,7 +1136,7 @@ fn sounds(ui: &CodePuppySettings, options: &[String]) -> Vec<Node> {
     nodes
 }
 
-fn endpoints(overrides: &EndpointOverridesV1) -> Vec<Node> {
+fn endpoints(props: &FullSettingsProps, overrides: &EndpointOverridesV1) -> Vec<Node> {
     let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
     let mut nodes =
         vec![Node::Notice { key: "settings/endpoints-intro", message: Message::SettingsEndpointsIntro.key() }];
@@ -936,14 +1146,19 @@ fn endpoints(overrides: &EndpointOverridesV1) -> Vec<Node> {
         Node::Notice { key: "settings/endpoints-status", message: Message::SettingsEndpointsDefault.key() }
     });
     for kind in EndpointKind::ALL {
-        nodes.push(Node::TextInput {
-            key: kind.key(),
-            label_message: kind.message().key(),
-            value: kind.get(overrides).cloned().unwrap_or_default(),
-            placeholder_message: Message::SettingsEndpointDefault.key(),
-            editable: true,
-        });
+        nodes.push(text_field(
+            props,
+            SettingsTextField::Endpoint(kind),
+            kind.message(),
+            Message::SettingsEndpointDefault,
+        ));
     }
+    nodes.push(apply_button(
+        "settings/endpoints-apply",
+        Message::SettingsEndpointsApply,
+        ENDPOINTS_APPLY,
+        !props.pending(EndpointKind::ALL.map(SettingsTextField::Endpoint)).is_empty(),
+    ));
     nodes.push(Node::Button {
         key: "settings/endpoints-reset",
         message: Message::SettingsEndpointsReset.key(),
@@ -956,15 +1171,17 @@ fn endpoints(overrides: &EndpointOverridesV1) -> Vec<Node> {
 fn section_body(props: &FullSettingsProps) -> Vec<Node> {
     let ui = props.settings.as_ref();
     match props.section {
-        SettingsSectionTab::General => ui.map(general).unwrap_or_default(),
-        SettingsSectionTab::Appearance => appearance(ui, props.theme),
+        SettingsSectionTab::General => ui.map(|ui| general(props, ui)).unwrap_or_default(),
+        SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
         SettingsSectionTab::Permissions => ui.map(permissions).unwrap_or_default(),
-        SettingsSectionTab::Memory => memory(ui, &props.memory),
+        SettingsSectionTab::Memory => memory(props, ui, &props.memory),
         SettingsSectionTab::Models => ui.map(|ui| models(ui, &props.new_chat_options)).unwrap_or_default(),
         SettingsSectionTab::Notifications => ui.map(notifications).unwrap_or_default(),
         SettingsSectionTab::Sounds => ui.map(|ui| sounds(ui, &props.sound_options)).unwrap_or_default(),
-        SettingsSectionTab::Endpoints => props.endpoints.as_ref().map(endpoints).unwrap_or_default(),
+        SettingsSectionTab::Endpoints => {
+            props.endpoints.as_ref().map(|overrides| endpoints(props, overrides)).unwrap_or_default()
+        }
     }
 }
 
@@ -1024,6 +1241,9 @@ fn command_action(props: &FullSettingsProps, id: &str) -> Option<FullSettingsAct
             let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
             return manual.then_some(FullSettingsAction::ResetEndpoints);
         }
+        OPEN_FILES_WITH_APPLY => return applied(props.pending([SettingsTextField::OpenFilesWith])),
+        FONTS_APPLY => return applied(props.pending(FontSlot::ALL.map(SettingsTextField::Font))),
+        ENDPOINTS_APPLY => return applied(props.pending(EndpointKind::ALL.map(SettingsTextField::Endpoint))),
         _ => {}
     }
     let ui = props.settings.as_ref()?;
@@ -1050,10 +1270,28 @@ fn command_action(props: &FullSettingsProps, id: &str) -> Option<FullSettingsAct
     }
 }
 
+fn applied(fields: Vec<(SettingsTextField, String)>) -> Option<FullSettingsAction> {
+    (!fields.is_empty()).then_some(FullSettingsAction::ApplyText(fields))
+}
+
+/// The candidate action of button `index` in the candidate list (confirm, then dismiss, per entry).
+fn candidate_action(props: &FullSettingsProps, index: usize) -> Option<FullSettingsAction> {
+    if !props.memory.can_save() {
+        return None;
+    }
+    let width = MEMORY_CANDIDATE_BUTTONS.len();
+    let candidate = props.memory.candidates.get(index / width)?;
+    Some(match index % width {
+        0 => FullSettingsAction::ConfirmMemoryCandidate(candidate.id.clone()),
+        _ => FullSettingsAction::DismissMemoryCandidate(candidate.id.clone()),
+    })
+}
+
 fn choose_action(props: &FullSettingsProps, listbox: &str, index: usize) -> Option<FullSettingsAction> {
     match listbox {
         TABS_KEY => return SettingsSectionTab::ALL.get(index).copied().map(FullSettingsAction::SelectSection),
         THEME_KEY => return ThemeChoice::ALL.get(index).copied().map(FullSettingsAction::SetTheme),
+        MEMORY_CANDIDATES_KEY => return candidate_action(props, index),
         _ => {}
     }
     let ui = props.settings.as_ref()?;

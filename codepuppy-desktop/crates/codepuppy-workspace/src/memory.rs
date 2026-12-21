@@ -386,10 +386,39 @@ pub fn build_injection(
     MemoryInjection { items, unavailable: Vec::new() }
 }
 
+/// The revision of stored memory bytes, as [`decode_memory`] gives it: a missing file is the
+/// revision of an empty one.
+pub fn memory_revision(raw: &RawReadOutcome) -> RevisionToken {
+    match raw {
+        RawReadOutcome::Missing => revision_of(b""),
+        RawReadOutcome::Bytes(bytes) => revision_of(bytes),
+    }
+}
+
+/// Why a memory commit did not replace the stored bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryCommitError {
+    /// What is stored now is no longer the revision the commit was based on: something else
+    /// (the user's editor) changed the file. Nothing was written.
+    #[error("the memory file changed since it was read")]
+    RevisionConflict,
+    #[error("the memory file could not be written: {0:?}")]
+    Storage(StorageFailure),
+}
+
 /// Storage of the per-scope memory files: a side-effect-free read and an atomic commit.
 pub trait MemoryPorts: Send + Sync {
     fn read_memory(&self, scope: &MemoryScope) -> Result<RawReadOutcome, StorageFailure>;
-    fn commit_memory(&self, scope: &MemoryScope, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Replaces the scope's bytes, but only while what is stored is still `expected` (see
+    /// [`memory_revision`]); the check and the write are one step, so a change made between the
+    /// caller's read and this commit is reported as a conflict instead of being overwritten.
+    /// `None` writes whatever is stored.
+    fn commit_memory(
+        &self,
+        scope: &MemoryScope,
+        expected: Option<&RevisionToken>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<MemoryCommitError>>;
 }
 
 /// Result of an edit.
@@ -454,7 +483,13 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
             });
         }
         let bytes = encode_memory(&next);
-        let committed = self.ports.commit_memory(scope, &bytes);
+        let committed = self.ports.commit_memory(scope, Some(&current.revision), &bytes);
+        if let Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) = committed {
+            // The file changed after it was read; what is there now is what the caller sees.
+            let now = self.load(scope)?;
+            let projection = projection_of(scope, &now.document, now.revision);
+            return Err(MemoryError::RevisionConflict { current: Box::new(projection) });
+        }
         let stored = self.ports.read_memory(scope).map_err(|_| MemoryError::WriteFailed)?;
         if committed.is_err() || stored != RawReadOutcome::Bytes(bytes) {
             return Err(MemoryError::WriteFailed);

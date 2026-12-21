@@ -58,8 +58,12 @@ function cleanLockfile() {
     '[[package]]\nname = "codepuppy-platform"\nversion = "0.1.0"\ndependencies = ["codepuppy-contracts 0.1.0"]',
     '[[package]]\nname = "codepuppy-storage"\nversion = "0.1.0"',
     '[[package]]\nname = "serde"\nversion = "1.0.0"',
-    '[[package]]\nname = "rune"\nversion = "0.1.0"',
+    '[[package]]\nname = "rune"\nversion = "0.1.0"\n' + runeLockSource(architecture.pins.rune),
   ].join("\n")
+}
+
+function runeLockSource(rev: string) {
+  return `source = "git+${architecture.pins.runeGit}?rev=${rev}#${rev}"`
 }
 
 test("G1: all 68 live LAYER_LAYOUT paths and legacy/derived filenames are rejected outside codepuppy-storage", () => {
@@ -126,6 +130,17 @@ test("G3 R1 & E3: grouped Value imports and unredacted secrets in contract or do
     "pub struct Redacted<T>(T);\npub struct Cred { pub password: Option<Redacted<String>>, pub has_password: bool }",
   )
   expect(() => checkManifests(redactedDomainSecret, rules)).not.toThrow()
+
+  // An alias is judged by the path it names: `sj::Value` is `serde_json::Value`.
+  for (const snippet of [
+    "use serde_json as sj;\npub struct H { pub v: sj::Value }",
+    "extern crate serde_json as sj;\npub struct H { pub v: sj::Value }",
+    "use serde_json::Value as AnyJson;\npub struct H { pub v: AnyJson }",
+  ]) {
+    const aliased = declarations()
+    aliased.set("crates/codepuppy-contracts/src/lib.rs", snippet)
+    expect(() => checkManifests(aliased, rules), snippet).toThrow("G3 R1")
+  }
 
   const goldenTestOnly = declarations()
   goldenTestOnly.set(
@@ -194,8 +209,10 @@ test("G4 D1, D2 & E5: UI prod allowlist, mandatory Rune git+rev pin, and version
   poisonedUiLock.set(
     "Cargo.lock",
     cleanLockfile().replace(
-      '[[package]]\nname = "rune"\nversion = "0.1.0"',
-      '[[package]]\nname = "rune"\nversion = "0.1.0"\ndependencies = ["opencode-kit 0.1.0"]\n[[package]]\nname = "opencode-kit"\nversion = "0.1.0"',
+      '[[package]]\nname = "rune"\nversion = "0.1.0"\n' + runeLockSource(architecture.pins.rune),
+      '[[package]]\nname = "rune"\nversion = "0.1.0"\ndependencies = ["opencode-kit 0.1.0"]\n' +
+        runeLockSource(architecture.pins.rune) +
+        '\n[[package]]\nname = "opencode-kit"\nversion = "0.1.0"',
     ),
   )
   expect(() => checkManifests(poisonedUiLock, rules)).toThrow("G4 D2 Cargo.lock")
@@ -209,6 +226,34 @@ test("G4 D1, D2 & E5: UI prod allowlist, mandatory Rune git+rev pin, and version
     ),
   )
   expect(() => checkManifests(poisonedContractLock, rules)).toThrow("G4 D1 Cargo.lock")
+})
+
+test("G4 R5 & E6: paths through a `use ... as` alias are judged by the path the alias names", () => {
+  for (const snippet of [
+    'use std as system;\nfn f() { let _ = system::fs::read("a"); }',
+    'use std::{fs as f};\nfn g() { let _ = f::read("a"); }',
+    'use std as system;\nuse system::fs as files;\nfn h() { let _ = files::read("a"); }',
+    'use std::process as proc;\nfn k() { let _ = proc::Command::new("a"); }',
+  ]) {
+    const aliased = declarations()
+    aliased.set("features/settings/src/lib.rs", snippet)
+    expect(() => checkManifests(aliased, rules), snippet).toThrow("G4 R5")
+  }
+  for (const snippet of [
+    'use std::env as e;\npub fn f() -> bool { e::var("HOME").is_ok() }',
+    "use std::time::SystemTime as Wall;\npub fn g() { let _ = Wall::now(); }",
+  ]) {
+    const aliased = declarations()
+    aliased.set("crates/codepuppy-models/src/lib.rs", snippet)
+    expect(() => checkManifests(aliased, rules), snippet).toThrow("G4 E6")
+  }
+  // An alias of an allowed path stays allowed, and `as _` binds nothing.
+  const harmless = declarations()
+  harmless.set(
+    "features/settings/src/lib.rs",
+    "use std::collections::BTreeMap as Map;\nuse std::fmt::Write as _;\npub fn f() -> Map<u8, u8> { Map::new() }",
+  )
+  expect(() => checkManifests(harmless, rules)).not.toThrow()
 })
 
 test("G4 R5, E5 & E6: lexer handles nested comments, field #[cfg(test)], grouped imports, nested cfg, app layer and unsafe{}", () => {
@@ -447,11 +492,32 @@ const mutations: Array<{ name: string; expected: string; apply: (tree: Tree) => 
     expected: "G4 incomplete workspace: missing codepuppy-preview",
     apply: tree => withoutCrate(tree, "codepuppy-preview"),
   },
+  {
+    name: "G4 crate manifest without its entry source",
+    expected: "G4 missing crate entry source crates/codepuppy-models/src/lib.rs",
+    apply: tree => {
+      const next = new Map(tree)
+      next.delete("crates/codepuppy-models/src/lib.rs")
+      return next
+    },
+  },
+  {
+    name: "G4 E5 Cargo.lock Rune package off the pinned rev",
+    expected: "G4 E5 Cargo.lock: Rune package rune-drift drifted from pinned git/rev",
+    apply: tree =>
+      new Map(tree).set(
+        "Cargo.lock",
+        (tree.get("Cargo.lock") ?? "") +
+          '\n[[package]]\nname = "rune-drift"\nversion = "0.0.1"\n' +
+          runeLockSource("0000000000000000000000000000000000000000") +
+          "\n",
+      ),
+  },
 ]
 
 function proveGate(tree: Tree) {
   expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
-  expect(mutations.length).toBe(10)
+  expect(mutations.length).toBe(12)
   for (const mutation of mutations) {
     const mutated = mutation.apply(tree)
     expect(() => checkManifests(mutated, rules, { requireCompleteWorkspace: true }), mutation.name).toThrow(

@@ -1,11 +1,11 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
-  "commit": "9081db193421d5f078dc1aea3d713926e68a2bee",
+  "commit": "818cd84c9d8fdada02d1934234c897cb8dbfff5e",
   "files": {
-    "architecture.json": "1b8470f38ecfcbeebdab06add362c464437330efff1db94679bf57ffb9229187",
-    "contracts.json": "fa9f02a596344b354a356ca6dcb526b0d8f645e5ac203a984677c422141d6808",
-    "recovery.json": "66d771bb47b12e9c8ea1bc0c5aedb650d82af0471af085a73e762930ba38aa4a",
+    "architecture.json": "a53449472e55e3fa32b4398e04d8be6d3e28f5008a20083ab080c16d228ac39f",
+    "contracts.json": "2bd9ed183f6d23792e9538c98943128a6f142e61364aa539408957b389eef05d",
+    "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
     "settings.example.json": "e4fd543a0cc353cc3ea698fdce29a1c4ac9a82c140084a12a78ac537543e7f79",
-    "verify_contracts.mjs": "09fb0d38ad6c8eb74a0664dc2d291c14633a4eaaef41f288dbe08fc6b5f804b5"
+    "verify_contracts.mjs": "941e190c067e2e83f06001e3500f49cacb8434dcf0f4c161d30e087c454be756"
   }
 }

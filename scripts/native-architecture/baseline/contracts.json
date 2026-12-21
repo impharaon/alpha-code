@@ -1,8 +1,24 @@
 {
   "version": 1,
   "status": "draft",
-  "alphaCode": "f6957191a30406fb23c9faad250aba5012a026ce",
+  "alphaCode": "76d57bd1b007f81b2d6df61b82d82f01826ce5ce",
   "contracts": {
+    "EnvironmentsV1": {
+      "writer": "endpoint-routing", "tasks": ["T01", "T13"], "tier": "STRICT_CLOSED",
+      "configSchema": "alpha-platform/contracts/config/environments.v1.schema.json",
+      "configData": "alpha-platform/contracts/config/environments.v1.json",
+      "source": "packages/codepuppy-contracts-consumer/src/config.ts",
+      "related": ["EnvironmentId", "EndpointSet", "ENVIRONMENTS", "loadEnvironments", "selectEnvironment"],
+      "test": "packages/codepuppy-contracts-consumer/src/config.fast.test.ts"
+    },
+    "LIMITS": {
+      "writer": "cloud-reconciliation", "tasks": ["T01", "T21"], "tier": "STRICT_CLOSED",
+      "configSchema": "alpha-platform/contracts/config/limits.v1.schema.json",
+      "configData": "alpha-platform/contracts/config/limits.v1.json",
+      "source": "packages/codepuppy-contracts-consumer/src/config.ts",
+      "related": ["loadLimits", "archiveRequestMaxBytes"],
+      "test": "packages/codepuppy-contracts-consumer/src/config.fast.test.ts"
+    },
     "ModelCatalogV4": {
       "writer": "model-choice", "tasks": ["T03", "T14"], "tier": "POSTEL_READ",
       "schema": "alpha-platform/contracts/v4/model-catalog.schema.json",
@@ -18,9 +34,164 @@
       "schema": "alpha-web/contracts/web-account/account-summary.v1.schema.json",
       "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
     },
+    "AccountStatusV1": {
+      "writer": "account-epoch", "tasks": ["T13"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/AccountStatusV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "TokenClaimsV1": {
+      "writer": "account-epoch", "tasks": ["T13"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/TokenClaimsV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "LedgerPageV1": {
+      "writer": "account-epoch", "tasks": ["T13", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/LedgerPageV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
     "ApiErrorV1": {
       "writer": "cloud-reconciliation", "tasks": ["T13", "T21"], "tier": "POSTEL_READ",
       "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/ApiErrorV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "UploadManifestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/UploadManifestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CloudJobRequestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/CloudJobRequestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CloudJobAcceptedV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/CloudJobAcceptedV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CloudJobStatusV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/CloudJobStatusV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CloudJobSseEventV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/CloudJobSseEventV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CloudJobCancelResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/CloudJobCancelResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ArtifactListV1": {
+      "writer": "preview-identity", "tasks": ["T18", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/ArtifactListV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ArtifactDescriptorV1": {
+      "writer": "preview-identity", "tasks": ["T18", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/artifact-descriptor.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "WebSearchRequestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/WebSearchRequestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "WebSearchResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/WebSearchResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "WebFetchRequestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/WebFetchRequestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "WebFetchResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/WebFetchResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VisionRequestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/VisionRequestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VisionResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/VisionResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "DecideRequestV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/DecideRequestV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "DecideResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/DecideResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ImageGenerationInputV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/ImageGenerationInputV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ImageGenerationResultV1": {
+      "writer": "cloud-reconciliation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json#/$defs/ImageGenerationResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VideoUnderstandingInputV1": {
+      "writer": "video-cloud-recovery", "tasks": ["T15", "T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-platform/contracts/v1/video-understanding.schema.json#/$defs/VideoUnderstandingInputV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VideoModelsV1": {
+      "writer": "video-cloud-recovery", "tasks": ["T15", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/video-understanding.schema.json#/$defs/VideoModelsV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VideoUnderstandingResultV1": {
+      "writer": "video-cloud-recovery", "tasks": ["T15", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/video-understanding.schema.json#/$defs/VideoUnderstandingResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "VideoJobResultV1": {
+      "writer": "video-cloud-recovery", "tasks": ["T15", "T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-platform/contracts/v1/video-understanding.schema.json#/$defs/VideoJobResultV1",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ChatArchiveTurnRequestV1": {
+      "writer": "chat-archive-moderation", "tasks": ["T21"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-web/contracts/web-chat-archive/turn-upload-request.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ChatArchiveTurnResponseV1": {
+      "writer": "chat-archive-moderation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-web/contracts/web-chat-archive/turn-upload-response.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "ChatArchiveKeywordsResponseV1": {
+      "writer": "chat-archive-moderation", "tasks": ["T21"], "tier": "POSTEL_READ",
+      "schema": "alpha-web/contracts/web-chat-archive/keywords-response.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CatalogTrustV1": {
+      "writer": "package-admission", "tasks": ["T19"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-web/contracts/catalog-channels/trust.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CatalogChannelMetadataV1": {
+      "writer": "package-admission", "tasks": ["T19"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-web/contracts/catalog-channels/channel-metadata.v1.schema.json",
+      "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
+    },
+    "CatalogSnapshotV1": {
+      "writer": "package-admission", "tasks": ["T19"], "tier": "STRICT_CLOSED",
+      "schema": "alpha-web/contracts/catalog-channels/snapshot.v1.schema.json",
       "test": "packages/codepuppy-contracts-consumer/src/contract-tiers.test.ts"
     },
     "SelectedVerdict": {
@@ -29,8 +200,14 @@
       "test": "packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.test.ts",
       "related": ["checkSelectedModel", "DefaultResolution", "resolveDefaultModel"]
     },
+    "PreflightBlockReason": {
+      "writer": "model-choice", "tasks": ["T03", "T05", "T14"],
+      "source": "packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.ts",
+      "test": "packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.test.ts",
+      "related": ["EngineModelRef", "ResolvedModel", "ModelResolveCtx", "preflightBlockReason", "preferredModelRef"]
+    },
     "PromptAdmission": {
-      "writer": "message-projection", "tasks": ["T11", "T15", "T22"],
+      "writer": "message-projection", "tasks": ["T03", "T05", "T11", "T15", "T22"],
       "source": "packages/ui-mac/src/renderer/services/engine-client.ts",
       "test": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
       "related": ["PromptDelivery", "SendFailure", "PromptSubmission", "classifySendFailure"]
@@ -39,13 +216,13 @@
       "writer": "settings-merge", "tasks": ["T01", "T03", "T04", "T05", "T10", "T14"],
       "source": "packages/ui-mac/src/main/layer-state.ts",
       "test": "packages/ui-mac/src/main/settings-adapters.test.ts",
-      "related": ["readUserSettings", "readUserSettingsFile"]
+      "related": ["AppStateV1", "readUserSettings", "readUserSettingsFile", "readAppState"]
     },
     "SettingsWriteResult": {
       "writer": "settings-merge", "tasks": ["T03", "T04", "T05", "T10", "T14"],
       "source": "packages/ui-mac/src/shared/settings-adapters.ts",
       "test": "packages/ui-mac/src/main/settings-adapters.test.ts",
-      "related": ["SettingsAuthority", "CodePuppySettings"]
+      "related": ["SettingsAuthority", "SettingsReadResult", "CodePuppySettings", "CODEPUPPY_SETTINGS_DEFAULTS"]
     },
     "ApprovalCommand": {
       "writer": "approval-receipt", "tasks": ["T11", "T16"],
@@ -53,11 +230,29 @@
       "test": "packages/ui-mac/src/renderer/codepuppy-ui/PermissionDialog.test.ts",
       "related": ["ApprovalRequest", "PermissionDecision", "ApprovalReceipt"]
     },
+    "PermissionFingerprintFacts": {
+      "writer": "approval-receipt", "tasks": ["T11", "T16"],
+      "source": "packages/ui-mac/src/shared/permission-fingerprint.ts",
+      "test": "packages/ui-mac/src/renderer/codepuppy-ui/PermissionDialog.test.ts",
+      "related": ["PermissionDecision", "canonicalJson", "requestFingerprint"]
+    },
     "DirectoryWriteApprovalResult": {
       "writer": "approval-receipt", "tasks": ["T16", "T17"],
       "source": "packages/ui-mac/src/shared/directory-write-approval.ts",
       "test": "packages/ui-mac/src/main/directory-write-approval.test.ts",
       "related": ["DirectoryWriteApproval"]
+    },
+    "CapabilityRulesDocument": {
+      "writer": "tool-policy", "tasks": ["T04", "T16"],
+      "source": "packages/ui-mac/src/shared/tool-policy-wire.ts",
+      "test": "packages/ui-mac/src/main/tool-policy-client.test.ts",
+      "related": ["CapabilityRule", "ApprovalScope", "ToolPolicyReadFailureCode", "ToolPolicyWriteFailureCode", "ToolPolicyInventoryResult"]
+    },
+    "ToolDisplaySnapshotV1": {
+      "writer": "tool-policy", "tasks": ["T04", "T16"],
+      "source": "packages/schema/src/tool-identity.ts",
+      "test": "packages/schema/test/codepuppy-authority-names.test.ts",
+      "related": ["ToolIdentity", "ToolAuthority", "ToolLocation", "canonicalToolIdentity"]
     },
     "StagedInputState": {
       "writer": "local-schedule", "tasks": ["T11", "T20"],
@@ -65,17 +260,178 @@
       "test": "packages/ui-mac/src/main/engine-session-turn.test.ts",
       "related": ["StagedInputRef", "AutomationTurnResult", "probeStagedInput"]
     },
+    "AutomationTask": {
+      "writer": "local-schedule", "tasks": ["T20"],
+      "source": "packages/ui-mac/src/shared/automation-types.ts",
+      "test": "packages/ui-mac/src/main/automation-run-outcome.test.ts",
+      "related": ["AutomationSchedule", "AutomationRunRecord", "AutomationRunReasonCode", "AutomationStoreErrorCode"]
+    },
     "CloudAuth": {
       "writer": "cloud-reconciliation", "tasks": ["T13", "T21"],
       "source": "packages/ui-mac/src/main/main-cloud-http-client.ts",
       "test": "packages/ui-mac/src/main/main-cloud-http-client.test.ts",
       "related": ["CloudSendInit", "CloudFailure", "ApiErrorDetail"]
     },
+    "CloudCallRequest": {
+      "writer": "cloud-reconciliation", "tasks": ["T11", "T21"],
+      "source": "packages/ui-mac/src/shared/cloud-native-bridge.ts",
+      "test": "packages/ui-mac/src/main/cloud-native-tools.test.ts",
+      "related": ["CloudCallTool", "CloudCallReply", "CloudAccessStateV1", "CloudRunReady", "CloudRunAdmissionStatus"]
+    },
+    "VideoBridgeRequest": {
+      "writer": "video-cloud-recovery", "tasks": ["T11", "T15", "T21"],
+      "source": "packages/ui-mac/src/shared/video-understanding.ts",
+      "test": "packages/ui-mac/src/main/video-contracts.fast.test.ts",
+      "related": ["VideoBridgeReply", "VideoCloudRequest", "VideoCloudResult", "VideoCloudState"]
+    },
     "ConvertedPlugin": {
       "writer": "packages-ledger", "tasks": ["T08", "T19"],
       "source": "packages/codepuppy-kernel/src/plugin-conversion.ts",
       "test": "packages/codepuppy-kernel/src/plugin-conversion.test.ts",
       "related": ["convertPluginTree", "PluginIdentity"]
+    },
+    "PACKAGES_SCHEMA": {
+      "writer": "packages-ledger", "tasks": ["T01", "T19"],
+      "source": "packages/ui-mac/src/main/packages-store/schema.ts",
+      "test": "packages/ui-mac/src/main/packages-store/store.scenario.test.ts",
+      "related": ["PACKAGES_MIGRATIONS", "PACKAGES_DB_VERSION"],
+      "tables": [
+        "builtin_governance",
+        "channel_state",
+        "components",
+        "connections",
+        "grants",
+        "host_code_attempts",
+        "mcp_skill_consents",
+        "native_source_bindings",
+        "package_files",
+        "package_options",
+        "package_secrets",
+        "packages",
+        "preinstalled_tombstones",
+        "project_trust",
+        "tx_log"
+      ]
+    },
+    "ExtensionRuntimeSnapshotV1": {
+      "writer": "packages-ledger", "tasks": ["T11", "T19"],
+      "source": "packages/ui-mac/src/shared/extension-runtime-snapshot.ts",
+      "test": "packages/ui-mac/src/main/packages-store/store.test.ts",
+      "related": ["declaredAddonCommands", "addonCommandText"]
+    },
+    "SidecarControlMessage": {
+      "writer": "engine-subscription", "tasks": ["T01", "T11"],
+      "source": "packages/ui-mac/src/main/sidecar-protocol.ts",
+      "test": "packages/ui-mac/src/main/sidecar-lifecycle.test.ts",
+      "related": ["StartCommand", "SidecarMessage", "PluginMcpProxyUpdate", "parseSidecarCommand"]
+    },
+    "CodePuppyBootstrap": {
+      "writer": "engine-config-projection", "tasks": ["T01", "T11"],
+      "source": "packages/util/src/codepuppy-bootstrap.ts",
+      "test": "packages/util/src/codepuppy-bootstrap.test.ts",
+      "related": ["EngineStoragePaths", "DocumentBootstrap", "parseCodePuppyBootstrap"]
+    },
+    "CodePuppyCredentials": {
+      "writer": "credential-use", "tasks": ["T11", "T13"],
+      "source": "packages/util/src/codepuppy-credentials.ts",
+      "test": "packages/util/src/codepuppy-credentials.test.ts",
+      "related": ["CodePuppyCredentialEntry", "parseCodePuppyCredentials"]
+    },
+    "CodePuppySidecarInbound": {
+      "writer": "engine-subscription", "tasks": ["T11", "T19", "T21"],
+      "source": "packages/ui-mac/src/main/codepuppy-sidecar-messages.ts",
+      "test": "packages/ui-mac/src/main/codepuppy-sidecar-messages.test.ts",
+      "related": ["CodePuppySidecarOutbound", "NativeFileSync", "NativeFileSyncReply", "ReloadRequestMessage", "ToolPolicyWriteRequest", "WriteScopeRequest", "PackageManagerControlRequest"]
+    },
+    "HostCodeBeginRequest": {
+      "writer": "host-code-supervisor", "tasks": ["T11", "T19"],
+      "source": "packages/schema/src/codepuppy-runtime-plugins.ts",
+      "test": "packages/ui-mac/src/main/host-code-supervisor.test.ts",
+      "related": ["HostCodeBeginReply", "HostCodeSettle", "HostCodeOutcome", "RuntimePluginRefusal", "EnginePurpose"]
+    },
+    "ConnectorLaunchSidecarMessage": {
+      "writer": "local-connector-reach", "tasks": ["T11", "T19"],
+      "source": "packages/util/src/codepuppy-connector-launch.ts",
+      "test": "packages/ui-mac/src/main/connector-launch-sidecar.test.ts",
+      "related": ["ConnectorLaunchMainMessage", "ContainerStartV1", "ContainerStartedV1", "CuaHostGrantV1", "AppEndpointsV1", "PinnedFileRequest"]
+    },
+    "CuaHostCallRequestV1": {
+      "writer": "computer-use-host", "tasks": ["T16", "T23"],
+      "source": "packages/ui-mac/src/shared/computer-use-service.ts",
+      "test": "packages/ui-mac/src/shared/computer-use-service.test.ts",
+      "related": ["CuaHostCallResponseV1", "CuaHostFailureCode", "ComputerUseToolClass"]
+    },
+    "CustomProviderRecord": {
+      "writer": "custom-providers", "tasks": ["T14"],
+      "source": "packages/ui-mac/src/main/custom-provider-truth.ts",
+      "test": "packages/ui-mac/src/main/custom-provider-truth.test.ts",
+      "related": ["CustomProviderCompat", "CustomProviderTruthRead", "readCustomProviderTruth"]
+    },
+    "WorkspaceTruthRead": {
+      "writer": "fence-policy", "tasks": ["T16", "T17"],
+      "source": "packages/ui-mac/src/main/process-fence-workspaces.ts",
+      "test": "packages/ui-mac/src/main/process-fence-workspaces.test.ts",
+      "related": ["WritableLocationTruth", "WritableLocationTruthRead", "readWorkspaceTruth", "readWritableLocationTruth"]
+    },
+    "EgressGrantRecord": {
+      "writer": "egress-policy", "tasks": ["T16", "T19"],
+      "source": "packages/ui-mac/src/main/egress-grant-truth.ts",
+      "test": "packages/ui-mac/src/main/egress-grant-truth.test.ts",
+      "related": ["EgressGrantTruthRead", "readEgressGrantTruth"]
+    },
+    "BuiltinPolicy": {
+      "writer": "tool-policy", "tasks": ["T10", "T16"],
+      "source": "packages/ui-mac/src/main/codepuppy-builtin-policy.ts",
+      "test": "packages/ui-mac/src/main/codepuppy-builtin-policy.test.ts",
+      "related": ["DEFAULT_BUILTIN_POLICY", "CODEPUPPY_INJECTED_AGENTS", "validateBuiltinPolicy", "projectBuiltinPolicy"]
+    },
+    "NativePlacement": {
+      "writer": "preview-identity", "tasks": ["T10", "T18"],
+      "source": "packages/ui-mac/src/shared/native-view.ts",
+      "test": "packages/ui-mac/src/main/native-view-coordinator.test.ts",
+      "related": ["NativeHost", "DesktopMode", "NativePlacementResult", "parseNativePlacement"]
+    },
+    "McpAppNetworkPolicy": {
+      "writer": "web-surface-carrier", "tasks": ["T18", "T19"],
+      "source": "packages/ui-mac/src/shared/mcp-app.ts",
+      "test": "packages/ui-mac/src/main/mcp-app-host.test.ts",
+      "related": ["MCP_APP_SCHEME", "McpViewState", "McpViewAction", "mcpAppOriginOf"]
+    },
+    "RenderRequest": {
+      "writer": "web-surface-carrier", "tasks": ["T18"],
+      "source": "packages/util/src/codepuppy-document.ts",
+      "test": "packages/util/src/codepuppy-document.test.ts",
+      "related": ["RenderResult", "DocumentArtifactRecord", "DocumentHostRequest", "DocumentHostReplyMessage"]
+    },
+    "ReleaseManifestV1": {
+      "writer": "release-distribution", "tasks": ["T23", "T25"],
+      "source": "packages/ui-mac/src/main/release-manifest.ts",
+      "test": "packages/ui-mac/src/main/release-manifest.test.ts",
+      "related": ["ReleaseTrustDoc", "WindowsSigningFactsDoc", "SbomFact", "UpdaterFeedFact", "buildReleaseManifest", "verifyReleaseManifestBytes"]
+    },
+    "StartupTimelineRecord": {
+      "writer": "windows", "tasks": ["T02", "T24"],
+      "source": "packages/ui-mac/src/main/startup-timeline.ts",
+      "test": "packages/ui-mac/src/main/startup-timeline.test.ts",
+      "related": ["createStartupTimeline", "markStartupTimeline"]
+    },
+    "ToolProbe": {
+      "writer": "execution-fence", "tasks": ["T01", "T19", "T23"],
+      "source": "packages/ui-mac/src/main/platform/index.ts",
+      "test": "packages/ui-mac/src/main/platform/platform.fast.test.ts",
+      "related": ["toolProbe", "sqliteBinary", "posixModesEffective", "safeStorageBackend", "hostTargetPlatform"]
+    },
+    "DesktopMenu": {
+      "writer": "windows", "tasks": ["T02", "T10"],
+      "source": "packages/ui-mac/src/shared/desktop-menu-contract.ts",
+      "test": "packages/ui-mac/src/main/desktop-menu-publication.test.ts",
+      "related": ["DesktopNativeLocale", "DesktopNativeKey", "DesktopMenuAction", "DESKTOP_MENU"]
+    },
+    "DesktopTheme": {
+      "writer": "windows", "tasks": ["T02", "T10"],
+      "source": "packages/ui-mac/src/shared/theme-contract.ts",
+      "test": "packages/ui-mac/src/main/brand-guard.test.ts",
+      "related": ["ThemeSeedColors", "ThemePaletteColors", "ColorMode", "resolveColorMode"]
     }
   }
 }

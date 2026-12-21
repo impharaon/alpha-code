@@ -4,6 +4,12 @@
     "needs-credit": "show-existing-billing-entry",
     "provider-gone": "keep-selection-show-unavailable"
   },
+  "PreflightBlockReason": {
+    "not-ready": "wait-for-engine-facts",
+    "platform-needs-login": "prompt-login-keep-input",
+    "nothing-usable": "guide-login-or-byok-setup",
+    "byok-not-registered": "keep-selection-explain-unregistered"
+  },
   "PromptAdmission": {
     "definite": {
       "conflict": "keep-draft-show-conflict",

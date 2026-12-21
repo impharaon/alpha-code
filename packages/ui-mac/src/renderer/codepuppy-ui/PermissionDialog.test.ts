@@ -1170,8 +1170,7 @@ describe("folder-write card through PermissionWatcher (production wiring)", () =
   test("「允许一次」 grants the fence write once, then the engine hears once", async () => {
     const order: string[] = []
     watch(order)
-    await flush(); await flush()
-    expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside")
+    await waitFor(() => expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside"))
     decision("allow_once").click()
     await waitFor(() => expect(order).toEqual(["fence:once", "engine:once"]))
   })
@@ -1179,7 +1178,7 @@ describe("folder-write card through PermissionWatcher (production wiring)", () =
   test("「始终允许」 saves the folder rule, grants the fence write always, then the engine hears once", async () => {
     const order: string[] = []
     watch(order)
-    await flush(); await flush()
+    await waitFor(() => expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside"))
     decision("allow_always").click()
     await waitFor(() => expect(order).toEqual(["save", "fence:always", "engine:once"]))
   })
@@ -1187,7 +1186,7 @@ describe("folder-write card through PermissionWatcher (production wiring)", () =
   test("「拒绝」 never grants the fence write", async () => {
     const order: string[] = []
     watch(order)
-    await flush(); await flush()
+    await waitFor(() => expect(document.querySelector("[data-permission-real-directory]")?.textContent).toBe("/outside"))
     decision("deny").click()
     await waitFor(() => expect(order).toContain("engine:reject"))
     expect(order).toEqual(["engine:reject"])

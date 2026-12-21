@@ -117,7 +117,6 @@ fn control_envelopes_need_version_one_and_a_printable_kind() {
         r#"{"v":1,"generation":7,"kind":"ready"}"#,
         r#"{"v":1,"generation":7,"requestId":1,"kind":""}"#,
         r#"{"v":1,"generation":7,"requestId":1,"kind":"has space"}"#,
-        r#"[1]"#,
     ] {
         assert_eq!(ControlEnvelopeHeader::parse(bad.as_bytes()), Err(PipeFrameError::InvalidControlEnvelope), "{bad}");
         assert!(PipeFrame::control(bad.as_bytes().to_vec()).is_err());
@@ -178,4 +177,38 @@ fn credit_window_ignores_stale_generations_and_closes_once() {
     assert!(!old.retire_unless(7));
     assert!(old.retire_unless(8));
     assert_eq!((old.available(), old.grant(7, 5, 1)), (0, Err(CreditError::Closed)));
+}
+
+#[test]
+fn a_json_array_is_never_a_control_envelope() {
+    let array = br#"[1, 7, 42, "ready"]"#.to_vec();
+    let malformed = PipeFrameError::MalformedPayload { kind: 0x01, len: array.len() };
+    assert_eq!(ControlEnvelopeHeader::parse(&array), Err(malformed.clone()));
+    assert_eq!(PipeFrame::control(array.clone()), Err(malformed.clone()));
+    let mut wire = vec![0x01];
+    wire.extend_from_slice(&u32::try_from(array.len()).unwrap().to_be_bytes());
+    wire.extend_from_slice(&array);
+    assert_eq!(PipeFrame::decode_exact(&wire), Err(malformed));
+    // Surrounding whitespace is fine; a trailing non-brace is not.
+    let spaced = br#"  {"v":1,"generation":7,"requestId":42,"kind":"ready"}  "#;
+    assert!(ControlEnvelopeHeader::parse(spaced).is_ok());
+    let trailing = br#"{"v":1,"generation":7,"requestId":42,"kind":"ready"} 1"#;
+    assert!(matches!(ControlEnvelopeHeader::parse(trailing), Err(PipeFrameError::MalformedPayload { .. })));
+}
+
+#[test]
+fn oversized_payloads_are_refused_before_any_payload_copy() {
+    let max = usize::try_from(MAX_PIPE_FRAME_BYTES).unwrap();
+    // Exactly at the cap encodes (8 address bytes + data).
+    let at_cap = PipeFrame::StreamData { generation: 1, channel_id: 2, bytes: vec![0; max - 8] };
+    assert_eq!(at_cap.encode().unwrap().len(), max + PIPE_FRAME_HEADER_BYTES);
+    let over = PipeFrame::StreamData { generation: 1, channel_id: 2, bytes: vec![0; max - 7] };
+    assert_eq!(over.encode(), Err(PipeFrameError::Oversized { announced: u64::from(MAX_PIPE_FRAME_BYTES) + 1, max: MAX_PIPE_FRAME_BYTES }));
+    let mut control = br#"{"v":1,"generation":1,"requestId":1,"kind":"big","pad":""#.to_vec();
+    control.resize(max + 1, b' ');
+    assert!(matches!(ControlEnvelopeHeader::parse(&control), Err(PipeFrameError::Oversized { .. })));
+    // A decoder refuses the header alone: the 5 header bytes announce more than the cap.
+    let mut header = vec![0x03];
+    header.extend_from_slice(&(MAX_PIPE_FRAME_BYTES + 1).to_be_bytes());
+    assert!(matches!(PipeFrame::decode_prefix(&header), Err(PipeFrameError::Oversized { .. })));
 }

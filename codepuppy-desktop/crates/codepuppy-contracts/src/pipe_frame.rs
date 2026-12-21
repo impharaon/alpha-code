@@ -195,49 +195,53 @@ impl PipeFrame {
         }
     }
 
-    fn payload(&self) -> Result<Vec<u8>, PipeFrameError> {
+    /// Payload length of this frame, computed without building the payload.
+    fn payload_len(&self) -> Option<usize> {
+        match self {
+            Self::ControlJson { payload } => Some(payload.len()),
+            Self::StreamOpen { .. } | Self::StreamCredit { .. } => Some(12),
+            Self::StreamData { bytes, .. } => bytes.len().checked_add(8),
+            Self::StreamClose { .. } => Some(9),
+        }
+    }
+
+    /// The wire bytes of this frame. The length is checked against [`MAX_PIPE_FRAME_BYTES`]
+    /// before any buffer is allocated or any payload byte is copied.
+    pub fn encode(&self) -> Result<Vec<u8>, PipeFrameError> {
         if let Some((_, channel_id)) = self.stream_address()
             && channel_id == RESERVED_CHANNEL_ID
         {
             return Err(PipeFrameError::ReservedChannel);
         }
-        Ok(match self {
-            Self::ControlJson { payload } => {
-                ControlEnvelopeHeader::parse(payload)?;
-                payload.clone()
-            }
-            Self::StreamOpen { generation, channel_id, window_bytes } => {
-                [generation.to_be_bytes(), channel_id.to_be_bytes(), window_bytes.to_be_bytes()].concat()
-            }
-            Self::StreamData { generation, channel_id, bytes } => {
-                let mut payload = Vec::with_capacity(bytes.len().saturating_add(8));
-                payload.extend_from_slice(&generation.to_be_bytes());
-                payload.extend_from_slice(&channel_id.to_be_bytes());
-                payload.extend_from_slice(bytes);
-                payload
-            }
-            Self::StreamCredit { generation, channel_id, granted_bytes } => {
-                [generation.to_be_bytes(), channel_id.to_be_bytes(), granted_bytes.to_be_bytes()].concat()
-            }
-            Self::StreamClose { generation, channel_id, reason } => {
-                let mut payload = [generation.to_be_bytes(), channel_id.to_be_bytes()].concat();
-                payload.push(reason.wire());
-                payload
-            }
-        })
-    }
-
-    /// The wire bytes of this frame.
-    pub fn encode(&self) -> Result<Vec<u8>, PipeFrameError> {
-        let payload = self.payload()?;
-        let announced = u32::try_from(payload.len())
-            .ok()
-            .filter(|len| *len <= MAX_PIPE_FRAME_BYTES)
-            .ok_or(PipeFrameError::Oversized { announced: payload.len() as u64, max: MAX_PIPE_FRAME_BYTES })?;
-        let mut bytes = Vec::with_capacity(payload.len().saturating_add(PIPE_FRAME_HEADER_BYTES));
+        let len = self.payload_len().unwrap_or(usize::MAX);
+        let announced = u32::try_from(len).ok().filter(|len| *len <= MAX_PIPE_FRAME_BYTES).ok_or(
+            PipeFrameError::Oversized { announced: u64::try_from(len).unwrap_or(u64::MAX), max: MAX_PIPE_FRAME_BYTES },
+        )?;
+        if let Self::ControlJson { payload } = self {
+            ControlEnvelopeHeader::parse(payload)?;
+        }
+        let mut bytes = Vec::with_capacity(len.saturating_add(PIPE_FRAME_HEADER_BYTES));
         bytes.push(self.kind());
         bytes.extend_from_slice(&announced.to_be_bytes());
-        bytes.extend_from_slice(&payload);
+        match self {
+            Self::ControlJson { payload } => bytes.extend_from_slice(payload),
+            Self::StreamOpen { generation, channel_id, window_bytes: value }
+            | Self::StreamCredit { generation, channel_id, granted_bytes: value } => {
+                bytes.extend_from_slice(&generation.to_be_bytes());
+                bytes.extend_from_slice(&channel_id.to_be_bytes());
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            Self::StreamData { generation, channel_id, bytes: data } => {
+                bytes.extend_from_slice(&generation.to_be_bytes());
+                bytes.extend_from_slice(&channel_id.to_be_bytes());
+                bytes.extend_from_slice(data);
+            }
+            Self::StreamClose { generation, channel_id, reason } => {
+                bytes.extend_from_slice(&generation.to_be_bytes());
+                bytes.extend_from_slice(&channel_id.to_be_bytes());
+                bytes.push(reason.wire());
+            }
+        }
         Ok(bytes)
     }
 
@@ -347,10 +351,23 @@ pub struct ControlEnvelopeHeader {
 }
 
 impl ControlEnvelopeHeader {
-    /// Parses and validates the header of a control payload: UTF-8, JSON object, version 1,
+    /// Parses and validates the header of a control payload: at most [`MAX_PIPE_FRAME_BYTES`],
+    /// a JSON object (never an array), UTF-8, version 1,
     /// non-empty printable `kind`.
     pub fn parse(payload: &[u8]) -> Result<ControlEnvelopeHeader, PipeFrameError> {
+        let len = u32::try_from(payload.len()).ok().filter(|len| *len <= MAX_PIPE_FRAME_BYTES).ok_or(
+            PipeFrameError::Oversized {
+                announced: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+                max: MAX_PIPE_FRAME_BYTES,
+            },
+        )?;
         let text = std::str::from_utf8(payload).map_err(|_| PipeFrameError::InvalidUtf8)?;
+        // A JSON array would deserialize positionally into the header; only an object is an envelope.
+        let significant = |byte: &&u8| !byte.is_ascii_whitespace();
+        let object = payload.iter().find(significant) == Some(&b'{') && payload.iter().rev().find(significant) == Some(&b'}');
+        if !object {
+            return Err(PipeFrameError::MalformedPayload { kind: KIND_CONTROL_JSON, len: len as usize });
+        }
         let header: ControlEnvelopeHeader =
             serde_json::from_str(text).map_err(|_| PipeFrameError::InvalidControlEnvelope)?;
         let printable =

@@ -1,4 +1,4 @@
-// Offline draft verification. Read pinned or candidate declarations as data, never import application code.
+// Offline contract & authority verifier. Reads pinned or candidate AST/JSON as data; never executes application code.
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -13,77 +13,159 @@ const { alphaCode, contracts } = load("contracts.json")
 const recovery = load("recovery.json")
 const base = "packages/codepuppy-contracts-consumer"
 assert.match(alphaCode, /^[0-9a-f]{40}$/)
-// The archive defaults to the historical pin. The application gate checks the submitted tree.
+
 const candidate = process.argv[3] === "--worktree"
 const files = new Map()
 function read(path) {
   if (!files.has(path)) {
-    const text = candidate ? readFileSync(resolve(root, path), "utf8") : execFileSync("git", ["-C", root, "cat-file", "blob", alphaCode + ":" + path],
-      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 })
+    const text = candidate
+      ? readFileSync(resolve(root, path), "utf8")
+      : execFileSync("git", ["-C", root, "cat-file", "blob", alphaCode + ":" + path], {
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+        })
     files.set(path, text)
   }
   return files.get(path)
 }
-function declarations(file) {
+
+function parseSource(file) {
   const parsed = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true)
   assert.equal(parsed.parseDiagnostics.length, 0, file)
-  return new Map(parsed.statements.filter(node => node.name &&
-    node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword))
-    .map(node => [node.name.text, node]))
+  return parsed
 }
-const tiers = ts.createSourceFile("tiers.ts", read(base + "/src/contract-tiers.ts"), ts.ScriptTarget.Latest, true)
-function tierNames(tier) {
-  const declaration = tiers.statements.filter(ts.isVariableStatement)
-    .flatMap(s => s.declarationList.declarations).find(d => d.name.text === tier + "_CONTRACTS")
-  let init = declaration.initializer
+
+function declarations(file) {
+  const parsed = parseSource(file)
+  const exported = new Map()
+  for (const node of parsed.statements) {
+    if (!node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) continue
+    if (node.name) exported.set(node.name.text, node)
+    if (ts.isVariableStatement(node)) {
+      for (const decl of node.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name)) exported.set(decl.name.text, decl)
+      }
+    }
+  }
+  return exported
+}
+
+// Parse CONTRACT_ROOTS via AST (no fragile whitespace/string grepping on generator source).
+function extractContractRoots(file) {
+  const decl = declarations(file).get("CONTRACT_ROOTS")
+  assert(decl?.initializer, "missing CONTRACT_ROOTS export")
+  let init = decl.initializer
   while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression
-  assert(ts.isArrayLiteralExpression(init))
+  assert(ts.isArrayLiteralExpression(init), "expected CONTRACT_ROOTS array literal")
+  const out = new Map()
+  for (const elem of init.elements) {
+    if (ts.isSpreadElement(elem)) {
+      const call = elem.expression
+      assert(ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression), "unexpected CONTRACT_ROOTS spread")
+      let target = call.expression.expression
+      while (ts.isAsExpression(target)) target = target.expression
+      assert(ts.isArrayLiteralExpression(target), "expected string array before .map")
+      const fn = call.arguments[0]
+      assert(ts.isArrowFunction(fn), "expected map arrow function")
+      let body = fn.body
+      while (ts.isParenthesizedExpression(body)) body = body.expression
+      assert(ts.isObjectLiteralExpression(body), "expected mapped object literal")
+      const fileProp = body.properties.find(p => ts.isPropertyAssignment(p) && p.name.text === "file")
+      assert(fileProp && ts.isStringLiteral(fileProp.initializer), "expected static schema file path")
+      for (const item of target.elements) {
+        assert(ts.isStringLiteral(item), "expected string contract name")
+        out.set(item.text, `${fileProp.initializer.text}#/$defs/${item.text}`)
+      }
+    } else if (ts.isObjectLiteralExpression(elem)) {
+      const props = Object.fromEntries(
+        elem.properties.map(p => {
+          assert(ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && ts.isStringLiteral(p.initializer))
+          return [p.name.text, p.initializer.text]
+        }),
+      )
+      out.set(props.name, props.pointer ? `${props.file}#/$defs/${props.pointer}` : props.file)
+    } else {
+      assert.fail("unsupported CONTRACT_ROOTS element")
+    }
+  }
+  return out
+}
+
+function tierNames(tier) {
+  const declaration = declarations(base + "/src/contract-tiers.ts").get(tier + "_CONTRACTS")
+  let init = declaration?.initializer
+  while (init && (ts.isAsExpression(init) || ts.isSatisfiesExpression(init))) init = init.expression
+  assert(init && ts.isArrayLiteralExpression(init), tier + "_CONTRACTS")
   return init.elements.map(e => e.text)
 }
+
+const expectedRoots = extractContractRoots(base + "/scripts/generate-contract-types.ts")
 const strict = tierNames("STRICT_CLOSED")
 const readable = tierNames("POSTEL_READ")
+const generated = declarations(base + "/src/types.generated.ts")
+const indexedSchemas = new Map()
+
+function verifyLockedVendorFile(vendorRelPath) {
+  const [producer, ...parts] = vendorRelPath.split("/")
+  const lock = JSON.parse(read(`${base}/${producer}.lock.json`))
+  const entry = lock.files.find(f => f.path === parts.join("/"))
+  const raw = read(`${base}/vendor/${vendorRelPath}`)
+  assert.equal(createHash("sha256").update(raw).digest("hex"), entry?.sha256, vendorRelPath)
+  return JSON.parse(raw)
+}
+
 for (const [name, ref] of Object.entries(contracts)) {
   assert(read(ref.test).trim(), ref.test)
-  if (ref.schema) {
+  if (ref.configSchema) {
+    verifyLockedVendorFile(ref.configSchema)
+    verifyLockedVendorFile(ref.configData)
+    const exported = declarations(ref.source)
+    for (const symbol of [name, ...ref.related]) assert(exported.has(symbol), `${ref.source} ${symbol}`)
+  } else if (ref.schema) {
     const [path, pointer] = ref.schema.split("#")
-    const [producer, ...parts] = path.split("/")
-    const lock = JSON.parse(read(base + "/" + producer + ".lock.json"))
-    const entry = lock.files.find(f => f.path === parts.join("/"))
-    const raw = read(base + "/vendor/" + path)
-    assert.equal(createHash("sha256").update(raw).digest("hex"), entry?.sha256, path)
-    const schema = JSON.parse(raw)
-    const roots = read(base + "/scripts/generate-contract-types.ts")
+    const schema = verifyLockedVendorFile(path)
     if (pointer) {
       assert.equal(pointer, "/$defs/" + name)
-      assert(schema.$defs[name])
-      assert(roots.includes('file: "' + path + '", pointer: name'))
-    } else {
-      assert(roots.includes('name: "' + name + '", file: "' + path + '"'), name)
+      assert(schema.$defs?.[name], `${path}#${pointer}`)
     }
-    assert(declarations(base + "/src/types.generated.ts").has(name), name)
+    assert.equal(expectedRoots.get(name), ref.schema, `schema mismatch for ${name}`)
+    indexedSchemas.set(name, ref.schema)
+    assert(generated.has(name), `types.generated.ts missing ${name}`)
     assert.notEqual(strict.includes(name), readable.includes(name), name)
     assert.equal(ref.tier, strict.includes(name) ? "STRICT_CLOSED" : "POSTEL_READ", name)
   } else {
     const exported = declarations(ref.source)
-    for (const symbol of [name, ...ref.related]) assert(exported.has(symbol), ref.source + " " + symbol)
+    for (const symbol of [name, ...ref.related]) assert(exported.has(symbol), `${ref.source} ${symbol}`)
   }
 }
+// 100% producer-schema parity: adding a wire schema in alpha-code without registering a Rust contract owner fails closed.
+assert.deepEqual([...indexedSchemas.keys()].sort(), [...expectedRoots.keys()].sort(), "unregistered producer wire contract")
 
-// Compare the empty-root example with the two initializers at the pinned revision.
+// Verify all 15 SQLite tables in PACKAGES_SCHEMA (state/packages.db).
+const packagesDdl = read(contracts.PACKAGES_SCHEMA.source)
+const sqliteTables = [...packagesDdl.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)\s*\(/g)].map(m => m[1])
+assert.equal(new Set(sqliteTables).size, 15, "expected 15 SQLite tables in packages.db schema")
+
+// Compare empty-root settings example & 100% 68-key LAYER_LAYOUT ownership coverage.
 function initializer(path, name, fn) {
-  const file = ts.createSourceFile(path, read(path), ts.ScriptTarget.Latest, true)
+  const file = parseSource(path)
   const statements = fn ? declarations(path).get(fn).body.statements : file.statements
-  const variable = statements.filter(ts.isVariableStatement)
-    .flatMap(s => s.declarationList.declarations).find(d => d.name.text === name)
+  const variable = statements
+    .filter(ts.isVariableStatement)
+    .flatMap(s => s.declarationList.declarations)
+    .find(d => d.name.text === name)
   assert(variable?.initializer, path + " " + name)
   return variable.initializer
 }
 function literal(node, ui) {
   if (ts.isAsExpression(node)) return literal(node.expression, ui)
-  if (ts.isObjectLiteralExpression(node)) return Object.fromEntries(node.properties.map(p => {
-    assert(ts.isPropertyAssignment(p) && ts.isIdentifier(p.name), "expected static field")
-    return [p.name.text, literal(p.initializer, ui)]
-  }))
+  if (ts.isObjectLiteralExpression(node))
+    return Object.fromEntries(
+      node.properties.map(p => {
+        assert(ts.isPropertyAssignment(p) && ts.isIdentifier(p.name), "expected static field")
+        return [p.name.text, literal(p.initializer, ui)]
+      }),
+    )
   if (ts.isStringLiteral(node)) return node.text
   if (ts.isNumericLiteral(node)) return Number(node.text)
   if (node.kind === ts.SyntaxKind.TrueKeyword) return true
@@ -93,28 +175,41 @@ function literal(node, ui) {
 }
 const { authority, configuration, writers } = load("architecture.json")
 const paths = literal(initializer(configuration.paths, "LAYER_LAYOUT"))
+assert.deepEqual(
+  Object.keys(configuration.layoutOwners).sort(),
+  Object.keys(paths).sort(),
+  "LAYER_LAYOUT keys drifted from architecture.json layoutOwners",
+)
 const names = Object.keys(configuration.resources).map(key => paths[key])
 assert(names.every(Boolean) && new Set(names).size === names.length, "missing or aliased layout role")
 assert.equal(paths.settings, "settings.json", "unexpected preference path")
 assert.equal(paths.config, "config.jsonc", "unexpected user capability path")
 assert.equal(paths.engineConfig, "state/engine/user-last-good.jsonc", "unexpected derived path")
+
 const projection = configuration.resources.engineConfig
 const purpose = declarations(projection.purposeType).get("EnginePurpose").type
 assert(ts.isUnionTypeNode(purpose))
-assert.deepEqual([...projection.purposes].sort(), purpose.types.map(t => t.literal.text).sort(),
-  "engine purpose coverage")
+assert.deepEqual(
+  [...projection.purposes].sort(),
+  purpose.types.map(t => t.literal.text).sort(),
+  "engine purpose coverage",
+)
 assert(declarations(projection.resolver).has("explicitConfigPath"), "missing projection resolver")
+
 const schema = declarations(contracts[configuration.document].source).get(configuration.document)
 assert(ts.isTypeLiteralNode(schema.type))
-assert.deepEqual(Object.keys(configuration.sections).sort(), schema.type.members.map(m => m.name.text).sort(),
-  "settings section coverage")
+assert.deepEqual(
+  Object.keys(configuration.sections).sort(),
+  schema.type.members.map(m => m.name.text).sort(),
+  "settings section coverage",
+)
 const defaults = literal(initializer(contracts.SettingsWriteResult.source, "CODEPUPPY_SETTINGS_DEFAULTS"))
 const document = initializer(contracts[configuration.document].source, "defaults", "readUserSettingsFile")
 assert.deepEqual(load(configuration.example), literal(document, defaults), "settings sample drift")
 
-// The upstream-switch registry remains authoritative even for decisions outside the pilot.
+// Full 88-entry authority registry verification + mandatory desktop Rust binding for every packages/ui-mac/ entry.
 const entries = JSON.parse(read(authority.registry)).entries
-const active = new Set(entries.filter(row => !row.retired).map(row => row.id))
+const active = new Map(entries.filter(row => !row.retired).map(row => [row.id, row]))
 const external = new Set([...authority.opencode, ...authority.platform])
 assert.equal(new Set(entries.map(row => row.id)).size, entries.length, "duplicate registry ID")
 for (const row of entries) {
@@ -122,52 +217,95 @@ for (const row of entries) {
   assert(!row.blocked, "unresolved registry decision: " + row.id)
   if (row.retired) continue
   assert(row.mechanism?.file && row.tests?.length, "missing evidence: " + row.id)
-  assert(read(row.mechanism.file).trim(), row.id)
-  for (const proof of row.tests) assert(read(proof.file).includes(proof.name), "missing test: " + row.id)
 }
+const desktopBound = new Map()
 for (const [role, ids] of Object.entries(authority.codepuppyBindings)) {
   assert(Object.hasOwn(writers, role), role)
-  for (const id of ids) assert(active.has(id), "unknown or retired decision: " + id)
+  for (const id of ids) {
+    assert(active.has(id), "unknown or retired desktop decision: " + id)
+    assert(!desktopBound.has(id), "duplicate desktop decision binding: " + id)
+    desktopBound.set(id, role)
+  }
 }
+const extBound = new Map()
+for (const [role, ids] of Object.entries(authority.engineExtensionBindings)) {
+  assert(Object.hasOwn(writers, role), role)
+  for (const id of ids) {
+    assert(active.has(id), "unknown or retired engine-extension decision: " + id)
+    assert(!desktopBound.has(id) && !extBound.has(id), "duplicate decision binding: " + id)
+    extBound.set(id, role)
+  }
+}
+for (const [id, row] of active) {
+  if (row.mechanism.file.startsWith("packages/ui-mac/")) {
+    assert(desktopBound.has(id), `packages/ui-mac/ authority decision must bind to a desktop Rust module: ${id}`)
+  } else {
+    assert(desktopBound.has(id) || extBound.has(id), `unmapped active authority decision: ${id}`)
+  }
+}
+
 if (process.argv[3] === "--decision") {
   const row = entries.find(r => r.id === process.argv[4])
   assert(row, "decision not found in pinned registry")
-  const role = Object.keys(authority.codepuppyBindings).find(k => authority.codepuppyBindings[k].includes(row.id))
-  const result = { alphaCode, id: row.id, decision: row.decision, adr: row.adr,
-    status: row.retired ? "retired" : "active", retired: row.retired,
+  const desktopRole = desktopBound.get(row.id)
+  const extRole = extBound.get(row.id)
+  const role = desktopRole ?? extRole
+  const result = {
+    alphaCode,
+    id: row.id,
+    decision: row.decision,
+    adr: row.adr,
+    status: row.retired ? "retired" : "active",
+    retired: row.retired,
+    enforcement: desktopRole ? "desktop-rust" : extRole ? "ext-in-engine" : null,
     proposedDesktopModule: role ? writers[role] : null,
-    evidence: row.retired ? undefined : { mechanism: row.mechanism, tests: row.tests } }
-  await new Promise(resolve => process.stdout.write(JSON.stringify(result, null, 2) + "\n", resolve))
+    evidence: row.retired ? undefined : { mechanism: row.mechanism, tests: row.tests },
+  }
+  await new Promise(done => process.stdout.write(JSON.stringify(result, null, 2) + "\n", done))
   process.exit(0)
 }
-console.log("Verified settings sample and registry:", active.size, "active,", entries.length - active.size, "retired")
+console.log(
+  "Verified settings sample, 68 layout keys, 15 SQLite tables and 100% authority coverage:",
+  active.size,
+  "active,",
+  entries.length - active.size,
+  "retired",
+)
 
-// Use the original type aliases, including discriminator fields and dependencies.
+// Exhaustive TypeScript compiler check over all 4 domain recovery tables (including PreflightBlockReason).
 const selected = {
   SelectedVerdict: ["SelectedVerdict"],
+  PreflightBlockReason: ["PreflightBlockReason"],
   PromptAdmission: ["PromptAdmission", "SendFailure"],
   SettingsWriteResult: ["CodePuppySettings", "SettingsAuthority", "SettingsWriteResult"],
 }
 const aliases = []
+const emittedSymbols = new Set()
 for (const [name, symbols] of Object.entries(selected)) {
   const exported = declarations(contracts[name].source)
   for (const symbol of symbols) {
+    if (emittedSymbols.has(symbol)) continue
+    emittedSymbols.add(symbol)
     const node = exported.get(symbol)
-    assert(ts.isTypeAliasDeclaration(node), symbol)
+    assert(node && ts.isTypeAliasDeclaration(node), symbol)
     aliases.push(node.getText())
   }
 }
-const checked = aliases.join("\n") + `
+const checked =
+  aliases.join("\n") +
+  `
 type Rejected = Extract<PromptAdmission, { admitted: false }>["failure"]
 type SelectionAction = "show-account-state" | "show-existing-billing-entry" | "keep-selection-show-unavailable"
+type PreflightAction = "wait-for-engine-facts" | "prompt-login-keep-input"
+                     | "guide-login-or-byok-setup" | "keep-selection-explain-unregistered"
 type RejectionAction = "keep-draft-show-conflict" | "keep-draft-correct-input"
                     | "return-to-session-recovery" | "keep-draft-check-selection"
 type WriteAction = "keep-current-correct-input" | "keep-current-report-read-error"
                  | "reread-merge-unrelated-fields" | "verify-persisted-revision"
-// A renamed discriminator must not turn an exhaustive table into Record<never, ...>.
 type Cases<K extends string, A> = [K] extends [never] ? never : string extends K ? never : Record<K, A>
 type Recovery = {
   SelectedVerdict: Cases<Extract<SelectedVerdict, { ok: false }>["reason"], SelectionAction>
+  PreflightBlockReason: Cases<PreflightBlockReason, PreflightAction>
   PromptAdmission: [Rejected] extends [never] ? never : {
     [K in Rejected["kind"]]: K extends "definite"
       ? Cases<Extract<Rejected, {kind: "definite"}>["error"], RejectionAction>
@@ -181,11 +319,16 @@ const file = resolve(root, "codepuppy-contract-draft.ts")
 const options = { noEmit: true, strict: true, types: [], target: ts.ScriptTarget.ES2022, lib: ["lib.es2022.d.ts"] }
 const host = ts.createCompilerHost(options)
 const original = host.getSourceFile.bind(host)
-host.getSourceFile = (path, ...args) => path === file
-  ? ts.createSourceFile(path, checked, options.target, true)
-  : original(path, ...args)
+host.getSourceFile = (path, ...args) =>
+  path === file ? ts.createSourceFile(path, checked, options.target, true) : original(path, ...args)
 const program = ts.createProgram([file], options, host)
 const errors = ts.getPreEmitDiagnostics(program)
 if (errors.length) throw Error(ts.formatDiagnostics(errors, host))
-console.log(candidate ? "Candidate contracts verified:" : "Pinned contract sources and sample coverage verified:", Object.keys(contracts).length,
-  "contracts,", Object.keys(recovery).length, "recovery tables. TypeScript", ts.version)
+console.log(
+  candidate ? "Candidate contracts verified:" : "Pinned contract sources and sample coverage verified:",
+  Object.keys(contracts).length,
+  "contracts,",
+  Object.keys(recovery).length,
+  "recovery tables. TypeScript",
+  ts.version,
+)

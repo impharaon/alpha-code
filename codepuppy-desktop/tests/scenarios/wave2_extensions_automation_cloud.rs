@@ -367,3 +367,106 @@ fn an_ambiguous_billable_cloud_dispatch_is_reconciled_by_request_id_after_a_rest
     assert!(matches!(second, DispatchOutcome::Accepted { .. }), "{second:?}");
     assert_eq!(cloud.send_count(), 2);
 }
+
+#[test]
+fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_card_decides_only_itself() {
+    use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, CanonicalToolId, SessionId};
+    use codepuppy_contracts::ports::TimestampedIdMint;
+    use codepuppy_contracts::primitives::EpochFence;
+    use codepuppy_desktop::bindings::conversation::{
+        ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
+    };
+    use codepuppy_desktop::bindings::local::LocalDirectoryApprovals;
+    use codepuppy_permissions::DomainError;
+    use codepuppy_permissions::directory_fence::ProtectedRoots;
+    use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+
+    let root = TempRoot::new("w2-desk", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let clock = clock();
+    let replies = RecordingReplies::new(&composition);
+    let port: Arc<dyn ApprovalReplyPort> = replies.clone();
+    let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
+    let protected = ProtectedRoots::default();
+    let stores = DecisionStores {
+        policy: &composition.policy,
+        replies: Some(&port),
+        directory: &directory,
+        protected: &protected,
+    };
+    let fence = EpochFence {
+        account_epoch: codepuppy_contracts::entities::AccountEpoch::new(1),
+        engine_generation: codepuppy_contracts::entities::EngineGeneration::new(1),
+        workspace_id: None,
+    };
+    let facts = |program: &str| ApprovalFacts {
+        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+        origin: codepuppy_contracts::entities::ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Shell { program: program.to_owned() },
+        normalized_resources: vec![program.to_owned(), String::from("test")],
+        binding_evidence_digest: None,
+        workspace_directory: Some(CanonicalDirectory::new("/work/repo").unwrap()),
+        target_identity: None,
+    };
+    let session = SessionId::new("ses_desk").unwrap();
+    let first = ApprovalRequestId::new("apr_first").unwrap();
+    let second = ApprovalRequestId::new("apr_second").unwrap();
+    let context = DecisionContext { account: None };
+
+    // Two requests wait; a card drawn for the second decides the second only.
+    let ids = TimestampedIdMint::new(clock.now_utc().epoch_millis(), 7);
+    let mut desk = ApprovalDesk::new(fence.clone(), Some(composition.approval_journal.clone()));
+    desk.ask(first.clone(), session.clone(), facts("cargo"), String::from("cargo test"), fence.clone(), clock.as_ref())
+        .unwrap();
+    desk.ask(second.clone(), session.clone(), facts("npm"), String::from("npm test"), fence.clone(), clock.as_ref())
+        .unwrap();
+    let card = desk.get(&second).unwrap().presented();
+    desk.decide(&card, ApprovalChoice::Deny, &context, &stores, clock.as_ref(), &ids).unwrap();
+    assert_eq!(replies.sent().len(), 1);
+    assert_eq!(replies.sent()[0].request, second, "the press decided the card it was drawn on");
+    assert!(desk.get(&first).is_some(), "the other request still waits");
+    // A press on the gone card decides nothing, even though another request waits.
+    assert_eq!(
+        desk.decide(&card, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &ids),
+        Err(ApprovalError::Unknown)
+    );
+
+    // The reply to the first is lost: its decision stays journaled with its id.
+    *replies.lose.lock().unwrap() = 1;
+    let card = desk.get(&first).unwrap().presented();
+    let lost = desk.decide(&card, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &ids);
+    assert_eq!(lost, Err(ApprovalError::Permissions(DomainError::ReplyUnconfirmed)));
+    let journaled = composition.approval_journal.load().unwrap().remove(&first).expect("journaled before the reply");
+    drop(desk);
+
+    // After a restart the same request is answered again with the original decision id.
+    let restarted_ids = TimestampedIdMint::new(clock.now_utc().epoch_millis(), 8);
+    let mut desk = ApprovalDesk::new(fence.clone(), Some(composition.approval_journal.clone()));
+    assert_eq!(desk.journaled(&first).map(|record| record.decision_id), Some(journaled.decision_id.clone()));
+    desk.ask(first.clone(), session.clone(), facts("cargo"), String::from("cargo test"), fence.clone(), clock.as_ref())
+        .unwrap();
+    // A different answer than the unconfirmed one is refused rather than sent as a second decision.
+    let card = desk.get(&first).unwrap().presented();
+    assert_eq!(
+        desk.decide(&card, ApprovalChoice::Deny, &context, &stores, clock.as_ref(), &restarted_ids),
+        Err(ApprovalError::Permissions(DomainError::DecisionPendingReconciliation))
+    );
+    let receipt =
+        desk.decide(&card, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &restarted_ids).unwrap().unwrap();
+    assert_eq!(receipt.decision_id, journaled.decision_id, "the replay keeps the original decision id");
+    assert!(
+        !composition.approval_journal.load().unwrap().contains_key(&first),
+        "a settled decision leaves the journal"
+    );
+
+    // A card drawn before the engine generation changed decides nothing.
+    desk.ask(second.clone(), session, facts("npm"), String::from("npm test"), fence.clone(), clock.as_ref()).unwrap();
+    let stale = desk.get(&second).unwrap().presented();
+    let next = EpochFence { engine_generation: codepuppy_contracts::entities::EngineGeneration::new(2), ..fence };
+    desk.fence_advanced(next, clock.as_ref());
+    assert_eq!(
+        desk.decide(&stale, ApprovalChoice::Once, &context, &stores, clock.as_ref(), &restarted_ids),
+        Err(ApprovalError::Unknown)
+    );
+}

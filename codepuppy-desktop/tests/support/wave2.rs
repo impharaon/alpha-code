@@ -74,6 +74,8 @@ pub struct SentReply {
 pub struct RecordingReplies {
     rules: PathBuf,
     pub sent: Mutex<Vec<SentReply>>,
+    /// Replies still to be lost in transit: recorded, then reported as unconfirmed.
+    pub lose: Mutex<usize>,
 }
 
 impl RecordingReplies {
@@ -81,6 +83,7 @@ impl RecordingReplies {
         Arc::new(Self {
             rules: composition.policy.path(PolicyDocument::CapabilityRules).to_path_buf(),
             sent: Mutex::new(Vec::new()),
+            lose: Mutex::new(0),
         })
     }
 
@@ -88,9 +91,18 @@ impl RecordingReplies {
         self.sent.lock().unwrap().clone()
     }
 
-    fn record(&self, request: &ApprovalRequestId, reply: Reply) {
+    fn record(&self, request: &ApprovalRequestId, reply: Reply) -> Result<(), MutationFailure<PermissionsError>> {
         let rules_on_disk = self.rules.exists();
         self.sent.lock().unwrap().push(SentReply { request: request.clone(), reply, rules_on_disk });
+        let mut lose = self.lose.lock().unwrap();
+        if *lose == 0 {
+            return Ok(());
+        }
+        *lose -= 1;
+        Err(MutationFailure::Ambiguous {
+            correlation_id: request.as_str().to_owned(),
+            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+        })
     }
 }
 
@@ -100,8 +112,7 @@ impl ApprovalReplyPort for RecordingReplies {
         request: &ApprovalRequestId,
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<PermissionsError>> {
-        self.record(request, Reply::Once);
-        Ok(())
+        self.record(request, Reply::Once)
     }
 
     fn reply_reject(
@@ -109,8 +120,7 @@ impl ApprovalReplyPort for RecordingReplies {
         request: &ApprovalRequestId,
         _fence: &EpochFence,
     ) -> Result<(), MutationFailure<PermissionsError>> {
-        self.record(request, Reply::Reject);
-        Ok(())
+        self.record(request, Reply::Reject)
     }
 }
 

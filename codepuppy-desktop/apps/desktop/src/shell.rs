@@ -60,11 +60,12 @@ use crate::bindings::account::{self as account_binding, AccountGateway, GatewayE
 use crate::bindings::automation::{AutomationError, AutomationHost};
 use crate::bindings::conversation::{
     self as conversation_binding, ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, ControlFailure,
-    DecisionContext, EngineControl, EngineControlPort, PendingApproval,
+    DecisionContext, DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use crate::bindings::customization::{
     ConnectorFacts, CustomizationError, CustomizationWindow, ExtensionsHost, LedgerRecovery,
 };
+use crate::bindings::local::{LocalDirectoryApprovals, WorkspaceRoots};
 use crate::bindings::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use crate::bindings::models::{self as models_binding, SendResult, SendTarget};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
@@ -75,6 +76,7 @@ use crate::bindings::workspace::{
     WindowMemory, WorkspaceFacts, WorkspaceWindow,
 };
 use crate::composition::{AccountEpochSink, HostConfig, HostEnvironment, HostParts, SettingsPortsBox};
+use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
@@ -209,6 +211,8 @@ pub struct Presented {
     pub page: Node,
     /// The status bar tree rendered under the body.
     pub status: Node,
+    /// The approval card the window drew, if any: its buttons decide exactly this request.
+    pub approval: Option<PresentedApproval>,
 }
 
 /// Failure of a forwarded action. Every case leaves the domains as they were.
@@ -341,6 +345,10 @@ struct Wave2 {
     approvals: ApprovalDesk,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
     policy: codepuppy_storage::PolicyJsonStores,
+    /// Locations no directory-write approval may reach.
+    protected: ProtectedRoots,
+    /// The canonical directory of every open workspace; previews and approvals are confined to them.
+    roots: WorkspaceRoots,
     engine_control: Option<Arc<dyn EngineControlPort>>,
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
     extensions: ExtensionsHost,
@@ -446,9 +454,16 @@ impl HostCore {
             window,
         };
         let outcome = self.workspaces.handle(command).ok()?;
+        self.sync_roots();
         let attached = outcome.attached?;
         let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace)?;
         Some((open.id, open.directory))
+    }
+
+    /// Shares the open workspaces with the preview authority and the approval check.
+    fn sync_roots(&self) {
+        let open = self.workspaces.snapshot().open;
+        self.wave2.roots.replace(open.into_iter().map(|open| (open.id, open.directory)));
     }
 
     /// Queues a memory job of this host's scope.
@@ -771,6 +786,24 @@ impl HostCore {
         self.generation += 1;
     }
 
+    /// A new engine generation started: requests, previews and tunnels of the earlier one can no
+    /// longer be decided or served, exactly as when the account changes.
+    fn advance_engine_generation(&mut self, generation: EngineGeneration) {
+        if generation == self.wave1.engine_generation {
+            return;
+        }
+        self.wave1.engine_generation = generation;
+        let account_epoch = self.wave1.published_epoch;
+        let proxy = ProxyFence { account_epoch, engine_generation: generation };
+        if let Some(egress) = self.wave1.egress.as_ref() {
+            egress.advance_fence(proxy);
+        }
+        let fence = self.fence();
+        self.wave2.approvals.fence_advanced(fence, self.clock.as_ref());
+        let changed = codepuppy_preview::Command::FenceChanged { account_epoch, engine_generation: generation };
+        self.preview(changed).ok();
+    }
+
     /// Notes what the custom endpoint document holds. No list reaches the models domain from it
     /// (see [`CustomListState`]): its edits are refused rather than overwriting the file.
     fn load_custom_providers(&mut self) {
@@ -843,6 +876,7 @@ impl HostCore {
         if let Some(previous) = current.filter(|chat| chat.workspace != workspace) {
             // Leaving a workspace the window was attached to cannot fail for an attached window.
             self.workspaces.handle(WorkspaceCommand::Detach { workspace: previous.workspace, window }).ok();
+            self.sync_roots();
         }
         if let Some(state) = self.windows.get_mut(&window) {
             state.chat = Some(ChatSlot { workspace, directory, session });
@@ -932,6 +966,9 @@ impl DesktopHost {
             runtime_snapshot,
             custom_providers,
             policy,
+            approval_journal,
+            protected,
+            roots,
             automations,
             cloud_state,
         } = parts;
@@ -940,25 +977,22 @@ impl DesktopHost {
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
         let HostConfig { workspace: default_directory, account, catalog, locale } = config;
-        let start_epoch = account.epoch;
-        let mut models = ModelsService::new(registration, account.epoch);
-        // Facts of the epoch the service was built for are accepted; nothing can be stale yet.
-        models.apply(ModelsCommand::AccountFactsArrived(account)).ok();
-        models.apply(ModelsCommand::CatalogChanged(catalog)).ok();
-        // A catalog failure leaves the facts unknown, which the snapshot already says.
-        models.refresh().ok();
-        let writer = SettingsWriter::start(Arc::clone(&settings));
+        let configured_epoch = account.epoch;
         let restoring = restored.auth.is_some();
         let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
+        // The persisted identity is restored first: every service below starts at the account epoch
+        // it settles on, so nothing is built for an account that is already gone.
+        let mut boot_epoch = configured_epoch;
         let account_host = HostEnvironment::registry().map(|registry| {
             let service = AccountService::new(
                 credentials,
                 Box::new(SharedClock(Arc::clone(&clock))),
                 registry,
                 tier,
-                start_epoch,
+                configured_epoch,
             );
             let snapshot = service.restore_signed_in(restored);
+            boot_epoch = snapshot.epoch;
             AccountHost {
                 service: Arc::new(service),
                 gateway,
@@ -969,6 +1003,15 @@ impl DesktopHost {
                 unreadable: unreadable_credentials,
             }
         });
+        let start_epoch = boot_epoch;
+        let mut models = ModelsService::new(registration, start_epoch);
+        // Facts of an earlier epoch than the restored one are refused; the restored account's
+        // facts follow when the account is published.
+        models.apply(ModelsCommand::AccountFactsArrived(account)).ok();
+        models.apply(ModelsCommand::CatalogChanged(catalog)).ok();
+        // A catalog failure leaves the facts unknown, which the snapshot already says.
+        models.refresh().ok();
+        let writer = SettingsWriter::start(Arc::clone(&settings));
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
         let wave1 = Wave1 {
@@ -1013,9 +1056,11 @@ impl DesktopHost {
         }
         let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
         let wave2 = Wave2 {
-            approvals: ApprovalDesk::new(start_fence),
+            approvals: ApprovalDesk::new(start_fence, Some(approval_journal)),
             replies: approvals,
             policy,
+            protected,
+            roots,
             engine_control,
             controls: Vec::new(),
             extensions,
@@ -1111,6 +1156,7 @@ impl DesktopHost {
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         // Detaching a closed window from every workspace cannot fail.
         core.workspaces.handle(WorkspaceCommand::CloseWindow { window }).ok();
+        core.sync_roots();
         let keys: Vec<DraftKey> =
             core.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
         for key in keys {
@@ -1758,6 +1804,17 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+        // The press decides the card this window drew; a window that never drew one decides the
+        // oldest request of its chat. A card that has gone decides nothing.
+        let target = match core.windows.get(&window).and_then(|state| state.presented.as_ref()) {
+            Some(presented) => presented.approval.clone().ok_or(ApprovalError::Unknown)?,
+            None => core
+                .wave2
+                .approvals
+                .first_for(&session)
+                .map(PendingApproval::presented)
+                .ok_or(ApprovalError::Unknown)?,
+        };
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
@@ -1767,17 +1824,18 @@ impl DesktopHost {
             }
         };
         let account = core.wave1.account.as_ref().and_then(|account| account.service.snapshot().account.clone());
-        let context = DecisionContext { account };
         core.mark(StartupMilestone::InputReady);
         core.generation += 1;
-        let receipt = core.wave2.approvals.decide(
-            &session,
-            choice,
-            &context,
-            &core.wave2.policy,
-            core.wave2.replies.as_ref(),
-            core.clock.as_ref(),
-        )?;
+        let directory = LocalDirectoryApprovals { stores: &core.wave2.policy, account: account.clone() };
+        let context = DecisionContext { account };
+        let stores = DecisionStores {
+            policy: &core.wave2.policy,
+            replies: core.wave2.replies.as_ref(),
+            directory: &directory,
+            protected: &core.wave2.protected,
+        };
+        let receipt =
+            core.wave2.approvals.decide(&target, choice, &context, &stores, core.clock.as_ref(), core.ids.as_ref())?;
         Ok(receipt)
     }
 
@@ -1790,7 +1848,29 @@ impl DesktopHost {
         facts: codepuppy_permissions::fingerprint::ApprovalFacts,
         title: &str,
     ) -> Result<(), HostError> {
+        let generation = self.core.borrow().wave1.engine_generation;
+        self.approval_asked_from(generation, request, session, facts, title)
+    }
+
+    /// An approval request from the engine of `source`. A request from an engine generation that
+    /// has been replaced, or for a workspace that is not open, is refused: it cannot be decided
+    /// under the current fence.
+    pub fn approval_asked_from(
+        &self,
+        source: EngineGeneration,
+        request: ApprovalRequestId,
+        session: SessionId,
+        facts: codepuppy_permissions::fingerprint::ApprovalFacts,
+        title: &str,
+    ) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
+        if source != core.wave1.engine_generation {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
+        // A request naming a workspace that is not open came from a session of another workspace.
+        if facts.workspace_directory.as_ref().is_some_and(|directory| !core.wave2.roots.is_open(directory)) {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
         let fence = core.fence();
         let clock = Arc::clone(&core.clock);
         core.wave2.approvals.ask(request, session, facts, title.to_owned(), fence, clock.as_ref())?;
@@ -1852,6 +1932,7 @@ impl DesktopHost {
     /// The event stream is back under `generation`.
     pub fn session_stream_reconnected(&self, generation: EngineGeneration) {
         let mut core = self.core.borrow_mut();
+        core.advance_engine_generation(generation);
         core.generation += 1;
         core.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();
     }
@@ -2707,6 +2788,13 @@ impl DesktopHost {
         let generation = core.generation;
         let account_epoch = core.wave1.account.as_ref().map(|account| account.service.snapshot().epoch);
         let published_epoch = core.wave1.published_epoch;
+        let approval = core
+            .windows
+            .get(&window)
+            .and_then(|state| state.chat.as_ref())
+            .and_then(|chat| chat.session.as_ref())
+            .and_then(|session| core.wave2.approvals.first_for(session))
+            .map(PendingApproval::presented);
         let Some(state) = core.windows.get_mut(&window) else {
             // A closed window draws nothing until Rune drops it.
             let catalog = I18nCatalog::new(core.locale);
@@ -2728,6 +2816,7 @@ impl DesktopHost {
             font_size: ui.appearance.font_size,
             page: page.clone(),
             status: status.clone(),
+            approval,
         });
         state.rendered_generation = generation;
         drop(guard);

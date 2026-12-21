@@ -9,7 +9,7 @@ use std::sync::Arc;
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose};
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::ports::{ClockPort, IdMintPort, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
@@ -21,17 +21,19 @@ use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier,
 use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
-    AppStateFileStore, AutomationsFileStore, CapabilityConfigFileStore, CloudStateFileStore, CredentialFileStore,
-    CredentialSealer, CustomProvidersFileStore, DataRootWiper, EngineInputFiles, EngineStorageError,
-    ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError, PolicyJsonStores, SettingsFileStore,
-    UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
+    CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
+    EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
+    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::MemoryPorts;
 
 use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
 use crate::bindings::conversation::{ApprovalReplyPort, EngineControlPort};
+use crate::bindings::local::{LocalPreviewAuthority, WorkspaceRoots};
 use crate::shell::DesktopHost;
+use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,6 +93,8 @@ pub struct Composition {
     pub automations: AutomationsFileStore,
     /// Pending cloud runs and the chat archive cursor.
     pub cloud_state: CloudStateFileStore,
+    /// The write-ahead record of approval decisions whose engine reply is not yet confirmed.
+    pub approval_journal: ApprovalDecisionJournalStore,
     /// How every store of this data root restricts and syncs its files; the extensions ledger
     /// opens with it when a host is built.
     hardening: Hardening,
@@ -135,6 +139,7 @@ pub fn compose_with_sealer(
     let policy = PolicyJsonStores::new(&resolved, hardening.clone());
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
+    let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
     Ok(Composition {
         layout: resolved,
         settings,
@@ -152,6 +157,7 @@ pub fn compose_with_sealer(
         policy,
         automations,
         cloud_state,
+        approval_journal,
         hardening: Hardening(hardening),
     })
 }
@@ -173,6 +179,16 @@ impl Composition {
     /// `environment` supplies only what lies outside it. The credential files are read once here,
     /// without changing them, and a stored sign-in is restored before the first frame. The binary
     /// and every test build their host here: there is no second way to assemble one.
+    /// The data root as no directory-write approval may reach it.
+    fn protected_roots(&self) -> ProtectedRoots {
+        let root = self.layout.root();
+        let canonical = codepuppy_platform::directory_identity(root).map_or_else(
+            |_| root.to_string_lossy().into_owned(),
+            |identity| identity.canonical.to_string_lossy().into_owned(),
+        );
+        ProtectedRoots::new(CanonicalDirectory::new(canonical).into_iter().collect())
+    }
+
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
         let report = self.credentials.read_restored();
         // The extensions ledger opens here, not in `compose`. Only an existing one is opened (and
@@ -185,6 +201,7 @@ impl Composition {
                 create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
             }
         };
+        let roots = WorkspaceRoots::default();
         let HostEnvironment {
             clock,
             ids,
@@ -228,12 +245,15 @@ impl Composition {
             approvals,
             automation_engine,
             cloud_transport,
-            preview_authority: preview_authority.unwrap_or_else(|| Arc::new(DenyPreviews)),
+            preview_authority: preview_authority.unwrap_or_else(|| Arc::new(LocalPreviewAuthority::new(roots.clone()))),
             packages,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
             automations: Box::new(self.automations.clone()),
+            approval_journal: self.approval_journal.clone(),
+            protected: self.protected_roots(),
+            roots,
             cloud_state: Box::new(self.cloud_state.clone()),
         };
         DesktopHost::assemble(parts, config)
@@ -295,9 +315,10 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
         HostEnvironment {
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SequentialIdMint::default()),
+            clock: Arc::clone(&clock),
+            ids: Arc::new(boot_id_mint(clock.as_ref())),
             engine_generation: EngineGeneration::new(1),
             prompts: None,
             gateway: Arc::new(UnavailableAccountGateway),
@@ -320,6 +341,17 @@ impl HostEnvironment {
     pub fn registry() -> Option<EnvironmentsV1> {
         EnvironmentsV1::locked().ok()
     }
+}
+
+/// Ids unique across restarts: seeded with the boot time and a random nonce, so an id minted in
+/// this run never equals one an earlier run journaled.
+fn boot_id_mint(clock: &dyn ClockPort) -> TimestampedIdMint {
+    let mut nonce = [0_u8; 8];
+    let seeded = OsSecretSource.fill(&mut nonce).is_ok();
+    let millis = clock.now_utc().epoch_millis();
+    let nonce =
+        if seeded { u64::from_le_bytes(nonce) } else { millis.unsigned_abs().rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15 };
+    TimestampedIdMint::new(millis, nonce)
 }
 
 /// Everything one host is assembled from; only [`Composition::desktop_host`] fills it.
@@ -357,6 +389,12 @@ pub(crate) struct HostParts {
     pub policy: PolicyJsonStores,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Box<dyn codepuppy_cloud::CloudStoragePorts>,
+    /// The write-ahead record of approval decisions whose reply is unconfirmed.
+    pub approval_journal: ApprovalDecisionJournalStore,
+    /// Locations no directory-write approval may reach: the data root itself.
+    pub protected: ProtectedRoots,
+    /// The open workspaces, shared with the local preview authority.
+    pub roots: WorkspaceRoots,
 }
 
 /// The extensions ledger of a data root: the one that exists (if any) and how the first change

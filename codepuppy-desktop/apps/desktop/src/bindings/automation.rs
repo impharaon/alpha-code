@@ -187,7 +187,7 @@ impl AutomationHost {
                 name: task.name.clone(),
                 enabled: task.enabled,
                 schedule: schedule_label(&task.schedule, locale),
-                last_run: service.history(&task.id).first().map(|run| run_view(run)),
+                last_run: service.history(&task.id).last().map(|run| run_view(run)),
             })
             .collect();
         let chosen = selected.cloned().or_else(|| automations.first().map(|row| row.id.clone()));

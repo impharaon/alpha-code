@@ -304,7 +304,8 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         kind: TrustedAuthorityKind::Cloud,
         binding_id: CLOUD_BINDING.to_owned(),
         evidence_digest: digest(0xab),
-    }]));
+    }
+    .for_tools(ToolOrigin::Mcp, [id(CanonicalToolId::new("mcp:codepuppy:web_search"))])]));
     let cloud = |byte: u8| ToolAuthority::CodepuppyCloud {
         binding_id: CLOUD_BINDING.to_owned(),
         evidence_digest: digest(byte),
@@ -386,7 +387,19 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(receipt.request_id, request);
     assert!(matches!(&receipt.scope, ApprovalScope::Project { .. }), "{:?}", receipt.scope);
     let rules = std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
-    assert!(rules.contains("builtin:shell"), "{rules}");
+    // The remembered decision is the V1 capability rule of the exact command line, in the
+    // project partition; never the whole shell tool.
+    let document: serde_json::Value = serde_json::from_str(&rules).unwrap();
+    assert_eq!(document["version"], 1, "{rules}");
+    assert!(rules.contains("\"cargo test\""), "{rules}");
+    assert!(!rules.contains("builtin:shell"), "the tool is never saved as a whole: {rules}");
+    // The decision settled: nothing is left waiting in the approval journal.
+    let journal = composition.approval_journal.load().unwrap();
+    assert!(
+        journal
+            .values()
+            .all(|record| record.state != codepuppy_storage::PersistedDecisionState::AwaitingReconciliation)
+    );
     assert!(element(&rt, "conversation/approval").is_none());
     assert_eq!(host_of(&rt).draft(window), "先写一点", "answering kept the draft");
 

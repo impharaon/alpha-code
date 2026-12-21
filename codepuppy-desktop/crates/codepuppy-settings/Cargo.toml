@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 codepuppy-contracts = { workspace = true }
+serde = { workspace = true }
+# `raw_value` keeps an invalid `ui` section byte-exact while other sections are rewritten.
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 
 [lints]

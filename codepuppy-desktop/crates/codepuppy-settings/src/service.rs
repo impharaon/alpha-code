@@ -1,0 +1,373 @@
+//! The single serial writer of the settings document (writer `settings-merge`, design §4.7).
+//!
+//! Every operation holds the queue for its whole read–modify–write–verify cycle: it re-reads
+//! the parent document, changes only what its requester owns, commits atomically, then reads
+//! the persisted bytes back. Reads never repair; an invalid or corrupt authority is replaced
+//! only by [`SettingsService::repair`].
+#![allow(
+    clippy::result_large_err,
+    reason = "SettingsWriteResult is the frozen submission contract; its rejection carries the authoritative value"
+)]
+
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use codepuppy_contracts::primitives::RevisionToken;
+use codepuppy_contracts::settings::{
+    CodePuppySettings, SettingsAuthority, SettingsWriteError, SettingsWriteRejection, SettingsWriteResult,
+    SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
+};
+use codepuppy_contracts::storage::RawReadOutcome;
+
+use crate::document::{
+    RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
+};
+use crate::merge::rebase;
+use crate::sha256::revision_of;
+use crate::validate::{checked_ui, normalize_ui, validate_ui};
+use crate::{Command, DocumentState, DomainError, Ports, Snapshot};
+
+/// Authorities remembered so a revision-only submission can still rebase on its base.
+const SEEN_CAPACITY: usize = 32;
+
+/// Why the UI preferences cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsReadError {
+    #[error("the settings document could not be read")]
+    ReadFailed,
+    /// The stored `ui` section (or the whole document) is unusable until explicitly repaired.
+    #[error("the stored UI preferences are invalid and need explicit repair")]
+    AuthorityInvalid { revision: RevisionToken },
+}
+
+struct Inner {
+    snapshot: Snapshot,
+    seen: VecDeque<SettingsAuthority>,
+}
+
+impl Inner {
+    fn publish(&mut self, document: &SettingsDocument) {
+        let ui = document.authority();
+        if let Some(authority) = &ui
+            && !self.seen.iter().any(|seen| seen.revision == authority.revision)
+        {
+            if self.seen.len() == SEEN_CAPACITY {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(authority.clone());
+        }
+        let state = match document {
+            SettingsDocument::Missing { .. } => DocumentState::Missing,
+            SettingsDocument::Valid { .. } => DocumentState::Valid,
+            SettingsDocument::UiInvalid { .. } => DocumentState::UiInvalid,
+            SettingsDocument::Corrupt { .. } => DocumentState::Corrupt,
+        };
+        self.snapshot = Snapshot { state, ui };
+    }
+
+    fn seen_value(&self, revision: &RevisionToken) -> Option<CodePuppySettings> {
+        self.seen.iter().find(|seen| seen.revision == *revision).map(|seen| seen.value.clone())
+    }
+}
+
+struct Loaded {
+    raw: RawReadOutcome,
+    document: SettingsDocument,
+}
+
+/// The parent document split into what a commit may change.
+enum Parent {
+    Typed { ui: Box<CodePuppySettings>, revision: RevisionToken, sections: Sections },
+    Raw { raw_ui: RawUiJson, revision: RevisionToken, sections: Sections },
+    Corrupt { raw_bytes: Vec<u8> },
+}
+
+impl From<SettingsDocument> for Parent {
+    fn from(document: SettingsDocument) -> Self {
+        match document {
+            SettingsDocument::Missing { document, revision } => {
+                Self::Typed { ui: Box::new(document.ui), revision, sections: Sections::default() }
+            }
+            SettingsDocument::Valid { document, revision, unknown } => Self::Typed {
+                ui: Box::new(document.ui),
+                revision,
+                sections: Sections {
+                    desktop: document.desktop,
+                    updater: document.updater,
+                    endpoints: document.endpoints,
+                    unknown,
+                },
+            },
+            SettingsDocument::UiInvalid { raw_ui_json, desktop, updater, endpoints, unknown, raw_revision } => {
+                Self::Raw {
+                    raw_ui: raw_ui_json,
+                    revision: raw_revision,
+                    sections: Sections { desktop, updater, endpoints, unknown },
+                }
+            }
+            SettingsDocument::Corrupt { raw_bytes } => Self::Corrupt { raw_bytes },
+        }
+    }
+}
+
+fn reject(
+    code: SettingsWriteError,
+    authoritative: Option<SettingsAuthority>,
+    revision: Option<RevisionToken>,
+) -> SettingsWriteResult {
+    Err(SettingsWriteRejection { code, authoritative, revision })
+}
+
+fn success(authority: SettingsAuthority, changed: bool) -> SettingsWriteResult {
+    Ok(SettingsWriteSuccess { authority, changed })
+}
+
+/// `write-failed` with whatever the persisted document now says.
+fn write_failed(persisted: Option<&SettingsDocument>) -> SettingsWriteResult {
+    match persisted {
+        Some(document) => match document.authority() {
+            Some(authority) => reject(SettingsWriteError::WriteFailed, Some(authority), None),
+            None => reject(SettingsWriteError::WriteFailed, None, Some(document.revision())),
+        },
+        None => reject(SettingsWriteError::WriteFailed, None, None),
+    }
+}
+
+/// Serial coordinator of one channel's settings document.
+pub struct SettingsService<P> {
+    ports: P,
+    inner: Mutex<Inner>,
+}
+
+impl<P> std::fmt::Debug for SettingsService<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsService").finish_non_exhaustive()
+    }
+}
+
+impl<P: Ports> SettingsService<P> {
+    pub fn new(ports: P) -> Self {
+        Self { ports, inner: Mutex::new(Inner { snapshot: Snapshot::unread(), seen: VecDeque::new() }) }
+    }
+
+    /// The last published view; `Unread` until the first operation.
+    pub fn snapshot(&self) -> Snapshot {
+        self.lock().snapshot.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panicking holder leaves no half-applied state: commits are atomic at the port.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn load(&self, inner: &mut Inner) -> Result<Loaded, SettingsWriteError> {
+        let raw = self.ports.read_document().map_err(|_| SettingsWriteError::ReadFailed)?;
+        let document = decode_settings_document(&raw);
+        inner.publish(&document);
+        Ok(Loaded { raw, document })
+    }
+
+    /// Commits the next document and reads it back. `Ok` only when the persisted bytes are
+    /// exactly the bytes written (hence the persisted revision is the intended one).
+    fn commit(
+        &self,
+        inner: &mut Inner,
+        ui: UiPayload<'_>,
+        sections: &Sections,
+    ) -> Result<SettingsDocument, Option<SettingsDocument>> {
+        let bytes = encode_settings_document(ui, sections).map_err(|_| None)?;
+        let committed = self.ports.commit_document(&bytes);
+        let persisted = self.load(inner).map_err(|_| None)?;
+        if committed.is_ok() && persisted.raw == RawReadOutcome::Bytes(bytes) {
+            Ok(persisted.document)
+        } else {
+            Err(Some(persisted.document))
+        }
+    }
+
+    fn commit_ui(&self, inner: &mut Inner, ui: &CodePuppySettings, sections: &Sections) -> SettingsWriteResult {
+        match self.commit(inner, UiPayload::Typed(ui), sections) {
+            Ok(document) => match document.authority() {
+                Some(authority) => success(authority, true),
+                None => write_failed(Some(&document)),
+            },
+            Err(persisted) => write_failed(persisted.as_ref()),
+        }
+    }
+
+    /// Re-reads the document and publishes it.
+    pub fn reload(&self) -> Result<Snapshot, DomainError> {
+        let mut inner = self.lock();
+        self.load(&mut inner).map(|_| inner.snapshot.clone()).map_err(DomainError::Write)
+    }
+
+    /// The current UI preferences. Never writes, renames or repairs.
+    pub fn read_ui(&self) -> Result<SettingsAuthority, SettingsReadError> {
+        let mut inner = self.lock();
+        let loaded = self.load(&mut inner).map_err(|_| SettingsReadError::ReadFailed)?;
+        loaded
+            .document
+            .authority()
+            .ok_or_else(|| SettingsReadError::AuthorityInvalid { revision: loaded.document.revision() })
+    }
+
+    /// Submits `candidate_ui` against `expected_revision`. A stale submission with its `base_ui`
+    /// rebases when its changed fields do not conflict with the concurrent commit.
+    pub fn submit_ui(
+        &self,
+        base_ui: Option<&CodePuppySettings>,
+        expected_revision: &RevisionToken,
+        candidate_ui: CodePuppySettings,
+    ) -> SettingsWriteResult {
+        let Ok(candidate) = checked_ui(candidate_ui) else {
+            return reject(SettingsWriteError::InvalidInput, None, None);
+        };
+        let mut inner = self.lock();
+        let current = match self.load(&mut inner) {
+            Ok(loaded) => loaded.document,
+            Err(code) => return reject(code, None, None),
+        };
+        let (ui, revision, sections) = match Parent::from(current) {
+            Parent::Typed { ui, revision, sections } => (*ui, revision, sections),
+            // Only an explicit repair may replace an invalid or corrupt authority.
+            Parent::Raw { revision, .. } => return reject(SettingsWriteError::ReadFailed, None, Some(revision)),
+            Parent::Corrupt { raw_bytes } => {
+                return reject(SettingsWriteError::ReadFailed, None, Some(revision_of(&raw_bytes)));
+            }
+        };
+        let authority = SettingsAuthority { value: ui.clone(), revision: revision.clone() };
+        if candidate == ui {
+            return success(authority, false);
+        }
+        let next = if revision == *expected_revision {
+            candidate
+        } else {
+            let merged = base_ui
+                .map(|base| normalize_ui(base.clone()))
+                .filter(|base| ui_revision(base) == *expected_revision)
+                .and_then(|base| rebase(&base, &candidate, &ui))
+                .filter(|merged| validate_ui(merged).is_ok());
+            match merged {
+                Some(merged) => merged,
+                None => return reject(SettingsWriteError::RevisionConflict, Some(authority), Some(revision)),
+            }
+        };
+        if next == ui {
+            return success(authority, false);
+        }
+        self.commit_ui(&mut inner, &next, &sections)
+    }
+
+    /// Background requesters change only their own fields; `v`, `endpoints` and `ui` are
+    /// carried over, an invalid `ui` byte-exact.
+    fn patch_sections(&self, edit: impl FnOnce(&mut Sections)) -> Result<Snapshot, DomainError> {
+        let mut inner = self.lock();
+        let current = self.load(&mut inner).map_err(DomainError::Write)?;
+        let (owned_ui, mut sections) = match Parent::from(current.document) {
+            Parent::Typed { ui, sections, .. } => (Ok(*ui), sections),
+            Parent::Raw { raw_ui, sections, .. } => (Err(raw_ui), sections),
+            Parent::Corrupt { .. } => return Err(DomainError::DocumentCorrupt),
+        };
+        let before = sections.clone();
+        edit(&mut sections);
+        if sections == before {
+            return Ok(inner.snapshot.clone());
+        }
+        let payload = match &owned_ui {
+            Ok(ui) => UiPayload::Typed(ui),
+            Err(raw) => UiPayload::Raw(raw),
+        };
+        match self.commit(&mut inner, payload, &sections) {
+            Ok(_) => Ok(inner.snapshot.clone()),
+            Err(_) => Err(DomainError::Write(SettingsWriteError::WriteFailed)),
+        }
+    }
+
+    /// Window requester: pinch zoom.
+    pub fn patch_desktop_window(&self, pinch_zoom_enabled: Option<bool>) -> Result<Snapshot, DomainError> {
+        self.patch_sections(|sections| sections.desktop.pinch_zoom_enabled = pinch_zoom_enabled)
+    }
+
+    /// Server requester: default server URL.
+    pub fn patch_desktop_server(&self, default_server_url: Option<String>) -> Result<Snapshot, DomainError> {
+        self.patch_sections(|sections| sections.desktop.default_server_url = default_server_url)
+    }
+
+    /// WSL requester: configured WSL servers.
+    pub fn patch_desktop_wsl(&self, wsl_servers: Option<Vec<WslServerConfigV1>>) -> Result<Snapshot, DomainError> {
+        self.patch_sections(|sections| sections.desktop.wsl_servers = wsl_servers)
+    }
+
+    /// Background updater: its persistent state.
+    pub fn patch_updater(&self, updater: UpdaterPersistentStateV1) -> Result<Snapshot, DomainError> {
+        self.patch_sections(|sections| sections.updater = updater)
+    }
+
+    /// Explicit repair. An invalid or corrupt document is first preserved through
+    /// [`Ports::quarantine_corrupt`], then replaced by a valid document whose `ui` is
+    /// `replacement_ui` (or the defaults); usable sections are kept. On a healthy document it
+    /// replaces `ui` with `replacement_ui`, or does nothing without one.
+    pub fn repair(&self, replacement_ui: Option<CodePuppySettings>) -> SettingsWriteResult {
+        let Ok(replacement) = replacement_ui.map(checked_ui).transpose() else {
+            return reject(SettingsWriteError::InvalidInput, None, None);
+        };
+        let mut inner = self.lock();
+        let Loaded { raw, document } = match self.load(&mut inner) {
+            Ok(loaded) => loaded,
+            Err(code) => return reject(code, None, None),
+        };
+        let (ui, sections) = match Parent::from(document) {
+            Parent::Typed { ui, revision, sections } => match replacement {
+                Some(next) if next != *ui => (next, sections),
+                _ => return success(SettingsAuthority { value: *ui, revision }, false),
+            },
+            Parent::Raw { revision, sections, .. } => {
+                let RawReadOutcome::Bytes(bytes) = &raw else {
+                    return reject(SettingsWriteError::ReadFailed, None, Some(revision));
+                };
+                if self.ports.quarantine_corrupt(bytes).is_err() {
+                    return reject(SettingsWriteError::WriteFailed, None, Some(revision));
+                }
+                (replacement.unwrap_or_default(), sections)
+            }
+            Parent::Corrupt { raw_bytes } => {
+                if self.ports.quarantine_corrupt(&raw_bytes).is_err() {
+                    return reject(SettingsWriteError::WriteFailed, None, Some(revision_of(&raw_bytes)));
+                }
+                (replacement.unwrap_or_default(), Sections::default())
+            }
+        };
+        self.commit_ui(&mut inner, &ui, &sections)
+    }
+
+    /// Runs one queued command and returns the published snapshot.
+    pub fn handle(&self, command: Command) -> Result<Snapshot, DomainError> {
+        match command {
+            Command::Reload => self.reload(),
+            Command::SubmitUi { expected, value } => {
+                // The revision names the value the window edited; it is the rebase base.
+                let base = self.lock().seen_value(&expected);
+                self.submit_ui(base.as_ref(), &expected, *value)
+                    .map(|_| self.snapshot())
+                    .map_err(|rejection| DomainError::Write(rejection.code))
+            }
+            Command::PatchDesktop(patch) => self.patch_sections(|sections| {
+                // Each present field replaces its requester's field; absent fields are kept.
+                let desktop = &mut sections.desktop;
+                if patch.default_server_url.is_some() {
+                    desktop.default_server_url = patch.default_server_url;
+                }
+                if patch.wsl_servers.is_some() {
+                    desktop.wsl_servers = patch.wsl_servers;
+                }
+                if patch.pinch_zoom_enabled.is_some() {
+                    desktop.pinch_zoom_enabled = patch.pinch_zoom_enabled;
+                }
+            }),
+            Command::PatchUpdater(updater) => self.patch_updater(updater),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

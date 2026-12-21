@@ -132,6 +132,8 @@ name = "codepuppy-settings"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

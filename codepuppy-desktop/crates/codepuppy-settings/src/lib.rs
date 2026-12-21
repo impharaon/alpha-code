@@ -5,6 +5,20 @@
 //! parent document, applies only the requested section or fields and keeps the others.
 #![forbid(unsafe_code)]
 
+mod document;
+mod merge;
+mod service;
+mod sha256;
+mod validate;
+
+pub use document::{
+    RawUiJson, Sections, SettingsDocument, UiPayload, UnknownSections, decode_settings_document,
+    encode_settings_document, ui_revision,
+};
+pub use merge::rebase;
+pub use service::{SettingsReadError, SettingsService};
+pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, normalize_ui, validate_ui};
+
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
     CodePuppySettings, DesktopSettingsSection, SettingsAuthority, SettingsWriteError, UpdaterPersistentStateV1,
@@ -54,10 +68,17 @@ pub enum DomainError {
     DocumentCorrupt,
 }
 
-/// Storage the queue needs: a side-effect-free read and an atomic durable commit.
+/// Storage the queue needs: a side-effect-free read, an atomic durable commit and, for an
+/// explicit repair, a place to keep the unusable bytes it replaces.
 pub trait Ports: Send + Sync {
     fn read_document(&self) -> Result<RawReadOutcome, StorageFailure>;
     fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Durably keeps `raw` (the exact document an explicit repair is about to replace)
+    /// outside the live document. The default refuses, so a store that cannot keep the bytes
+    /// fails the repair instead of destroying them.
+    fn quarantine_corrupt(&self, _raw: &[u8]) -> Result<(), StorageFailure> {
+        Err(StorageFailure::Other)
+    }
 }
 
 #[cfg(test)]

@@ -9,6 +9,11 @@
 //! Reconnecting is snapshot-first: after the stream drops, live events are buffered until a
 //! history snapshot arrives. The snapshot is the base; buffered events newer than the snapshot are
 //! applied on top and older ones are dropped (the snapshot already contains them).
+//!
+//! Within one generation sequences only move forward. A snapshot older than live events the
+//! timeline already applied adds the history it lacks, but never rolls back what those newer
+//! events wrote: the execution status, a dequeued or newly queued inbox item, a removed message or
+//! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
 use std::collections::BTreeMap;
 
@@ -275,7 +280,12 @@ pub struct SessionTimeline {
     messages: Vec<TimelineMessage>,
     status: ExecutionStatus,
     status_seq: Option<EventSeq>,
-    /// Events up to this sequence are covered by the last history snapshot.
+    /// The execution status the engine last reported (at `status_seq`), without the local
+    /// `Stopping` and `Disconnected` overlays.
+    reported_status: ExecutionStatus,
+    /// The highest sequence applied in the current generation, by a live event or a snapshot.
+    last_seq: Option<EventSeq>,
+    /// Events up to this sequence are covered by a history snapshot.
     floor: Option<EventSeq>,
     /// Removed messages (part `None`) and parts, with the sequence of the removal.
     removed: BTreeMap<(MessageId, Option<PartId>), EventSeq>,
@@ -296,6 +306,8 @@ impl SessionTimeline {
             messages: Vec::new(),
             status: ExecutionStatus::Idle,
             status_seq: None,
+            reported_status: ExecutionStatus::Idle,
+            last_seq: None,
             floor: None,
             removed: BTreeMap::new(),
             inbox_seq: BTreeMap::new(),
@@ -325,6 +337,11 @@ impl SessionTimeline {
 
     pub const fn status(&self) -> &ExecutionStatus {
         &self.status
+    }
+
+    /// The highest sequence applied in the current generation; it never moves back within one.
+    pub const fn last_seq(&self) -> Option<EventSeq> {
+        self.last_seq
     }
 
     pub(crate) fn status_mut(&mut self) -> &mut ExecutionStatus {
@@ -408,7 +425,8 @@ impl SessionTimeline {
     }
 
     /// Merges a history snapshot. A snapshot older than the timeline's generation is ignored and
-    /// reported as `None`.
+    /// reported as `None`. Within the same generation, what live events newer than the snapshot
+    /// wrote is kept (sequences never move back); a newer generation replaces the timeline.
     pub fn apply_history(&mut self, snapshot: HistorySnapshot, trusted: &TrustedBindingSet) -> Option<MergeReport> {
         let oldest_accepted = self.pending_generation.max(self.generation);
         if oldest_accepted.is_some_and(|oldest| snapshot.generation < oldest) {
@@ -416,14 +434,23 @@ impl SessionTimeline {
         }
         let same_generation = self.generation == Some(snapshot.generation);
         let floor = snapshot.seq;
+        if !same_generation {
+            self.removed.clear();
+            self.inbox_seq.clear();
+        }
         let previous = std::mem::take(&mut self.messages);
         let mut merged: Vec<TimelineMessage> = Vec::new();
         for history in snapshot.messages {
-            let parts = history.parts.into_iter().map(|part| TimelinePart {
-                id: part.id,
-                seq: floor,
-                content: part.payload.into_content(trusted),
-            });
+            // Removed by a live event newer than the snapshot: not resurrected.
+            if removed_after(&self.removed, &history.id, None, floor) {
+                continue;
+            }
+            let message_id = history.id.clone();
+            let parts = history
+                .parts
+                .into_iter()
+                .filter(|part| !removed_after(&self.removed, &message_id, Some(&part.id), floor))
+                .map(|part| TimelinePart { id: part.id, seq: floor, content: part.payload.into_content(trusted) });
             let index = match merged.iter().position(|message| message.id == history.id) {
                 Some(index) => index,
                 None => {
@@ -455,20 +482,35 @@ impl SessionTimeline {
             }
         }
         self.messages = merged;
-        if same_generation {
-            self.removed.retain(|_, seq| *seq > floor);
+        self.removed.retain(|_, seq| *seq > floor);
+
+        // A status written by a live event newer than the snapshot stays; only the local
+        // disconnected overlay gives way to what the engine last reported.
+        let status_is_newer = same_generation && self.status_seq.is_some_and(|last| last > floor);
+        if status_is_newer {
+            if matches!(self.status, ExecutionStatus::Disconnected { .. }) {
+                self.status = self.reported_status.clone();
+            }
         } else {
-            self.removed.clear();
+            let reported = match snapshot.execution {
+                HistoryExecution::Idle => ExecutionStatus::Idle,
+                HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
+            };
+            self.reported_status = reported.clone();
+            self.status = reported;
+            self.status_seq = Some(floor);
+        }
+        let inbox = self.merge_inbox(snapshot.inbox, floor);
+        self.dock.reset(inbox);
+
+        if same_generation {
+            self.floor = self.floor.max(Some(floor));
+            self.last_seq = self.last_seq.max(Some(floor));
+        } else {
+            self.floor = Some(floor);
+            self.last_seq = Some(floor);
         }
         self.generation = Some(snapshot.generation);
-        self.floor = Some(floor);
-        self.status = match snapshot.execution {
-            HistoryExecution::Idle => ExecutionStatus::Idle,
-            HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
-        };
-        self.status_seq = Some(floor);
-        self.inbox_seq = snapshot.inbox.iter().map(|item| (item.id.clone(), floor)).collect();
-        self.dock.reset(snapshot.inbox);
         self.awaiting_snapshot = false;
         self.pending_generation = None;
 
@@ -502,6 +544,36 @@ impl SessionTimeline {
         Some(report)
     }
 
+    /// The inbox after a snapshot as of `floor`: the snapshot's items, except that an item a live
+    /// event newer than the snapshot wrote keeps what that event said (still queued with its
+    /// latest content, or gone), and items queued after the snapshot stay at the end.
+    fn merge_inbox(&mut self, inbox: Vec<QueuedPrompt>, floor: EventSeq) -> Vec<QueuedPrompt> {
+        self.inbox_seq.retain(|_, seq| *seq > floor);
+        let local = self.dock.queue();
+        let mut merged: Vec<QueuedPrompt> = Vec::new();
+        for item in inbox {
+            if merged.iter().any(|kept| kept.id == item.id) {
+                continue;
+            }
+            if self.inbox_seq.contains_key(&item.id) {
+                if let Some(newer) = local.iter().find(|queued| queued.id == item.id) {
+                    merged.push(newer.clone());
+                }
+            } else {
+                merged.push(item);
+            }
+        }
+        for queued in local {
+            if self.inbox_seq.contains_key(&queued.id) && !merged.iter().any(|kept| kept.id == queued.id) {
+                merged.push(queued.clone());
+            }
+        }
+        for item in &merged {
+            self.inbox_seq.entry(item.id.clone()).or_insert(floor);
+        }
+        merged
+    }
+
     fn covered(&self, seq: EventSeq) -> bool {
         self.floor.is_some_and(|floor| seq <= floor)
     }
@@ -515,6 +587,15 @@ impl SessionTimeline {
     }
 
     fn apply_now(&mut self, event: LiveEvent, trusted: &TrustedBindingSet) -> LiveOutcome {
+        let seq = event.seq;
+        let outcome = self.write_event(event, trusted);
+        if outcome == LiveOutcome::Applied {
+            self.last_seq = self.last_seq.max(Some(seq));
+        }
+        outcome
+    }
+
+    fn write_event(&mut self, event: LiveEvent, trusted: &TrustedBindingSet) -> LiveOutcome {
         let seq = event.seq;
         if self.covered(seq) {
             return LiveOutcome::DroppedOutOfOrder;
@@ -624,6 +705,7 @@ impl SessionTimeline {
             return LiveOutcome::DroppedOutOfOrder;
         }
         self.status_seq = Some(seq);
+        self.reported_status = status.clone();
         self.status = status;
         LiveOutcome::Applied
     }
@@ -646,6 +728,17 @@ impl SessionTimeline {
         };
         &mut self.messages[index]
     }
+}
+
+/// True when a live event newer than the snapshot as of `floor` removed this message (`part`
+/// `None`) or part.
+fn removed_after(
+    removed: &BTreeMap<(MessageId, Option<PartId>), EventSeq>,
+    message: &MessageId,
+    part: Option<&PartId>,
+    floor: EventSeq,
+) -> bool {
+    removed.get(&(message.clone(), part.cloned())).is_some_and(|seq| *seq > floor)
 }
 
 /// Writes `part` by id. A tool card keeps the provenance of its first snapshot (ADR-041 §4).

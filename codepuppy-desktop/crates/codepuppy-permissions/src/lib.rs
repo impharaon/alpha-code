@@ -33,6 +33,9 @@ pub struct Snapshot {
     /// Decisions whose `once` reply may or may not have reached the engine. Until the same
     /// decision is replayed and settles, no other decision on the request is accepted.
     pub awaiting: BTreeMap<ApprovalRequestId, AwaitingReconciliation>,
+    /// Rejections whose reply may or may not have reached the engine. Until the rejection is
+    /// replayed and settles, no decision on the request is accepted.
+    pub awaiting_rejections: BTreeMap<ApprovalRequestId, AwaitingRejection>,
     /// Pending requests asked as directory writes. Only
     /// [`PermissionsService::decide_directory_write`] decides them, because only it re-stats the
     /// target's real path and `(device, inode)` before anything is released.
@@ -59,15 +62,28 @@ pub struct AwaitingReconciliation {
     pub fence: EpochFence,
 }
 
+/// A rejection whose reply outcome is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AwaitingRejection {
+    /// The fingerprint the request was shown with.
+    pub fingerprint: PermissionFingerprint,
+    /// The fence the rejection was sent under; a replay sends it under the same one.
+    pub fence: EpochFence,
+}
+
 /// The durable state of one request's decision, recorded through [`Ports::record_decision_state`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecisionState {
     /// Written before the reply is sent: after a crash or an unconfirmed reply, only this exact
     /// decision may be replayed.
     AwaitingReconciliation(AwaitingReconciliation),
+    /// A rejection was sent and its arrival is not confirmed: only the rejection may be replayed,
+    /// and no approval is accepted meanwhile.
+    RejectionAwaitingReconciliation(AwaitingRejection),
     /// The reply was confirmed.
     Settled(ApprovalReceipt),
-    /// The engine refused the reply, or the request's identity ended; nothing is awaited.
+    /// The engine refused the reply, a rejection was confirmed, or the request's identity ended;
+    /// nothing is awaited.
     Cleared,
 }
 
@@ -154,13 +170,6 @@ pub const fn is_persistent(scope: &ApprovalScope) -> bool {
     matches!(scope, ApprovalScope::Project { .. } | ApprovalScope::User)
 }
 
-fn reply_error(failure: MutationFailure<DomainError>) -> DomainError {
-    match failure {
-        MutationFailure::Definite { .. } => DomainError::ReplyRefused,
-        MutationFailure::Ambiguous { .. } => DomainError::ReplyUnconfirmed,
-    }
-}
-
 /// How a decision enters the write path after the side-effect-free checks.
 pub(crate) enum Admission {
     /// The same decision already settled: its receipt, no port call.
@@ -227,7 +236,9 @@ impl PermissionsService {
                     // the engine generation that might have received an unconfirmed reply is gone.
                     self.snapshot.pending.clear();
                     self.snapshot.directory_writes.clear();
-                    for request in std::mem::take(&mut self.snapshot.awaiting).into_keys() {
+                    let awaiting = std::mem::take(&mut self.snapshot.awaiting).into_keys();
+                    let rejections = std::mem::take(&mut self.snapshot.awaiting_rejections).into_keys();
+                    for request in awaiting.chain(rejections) {
                         // A record left at "awaiting" only keeps refusing a decision that can no
                         // longer be made; it never releases anything.
                         ports.record_decision_state(&request, &DecisionState::Cleared).ok();
@@ -266,6 +277,10 @@ impl PermissionsService {
         }
         if self.decision_used_elsewhere(request, decision) {
             return Err(DomainError::DecisionReused);
+        }
+        if self.snapshot.awaiting_rejections.contains_key(request) {
+            // The rejection may already have reached the engine.
+            return Err(DomainError::DecisionPendingReconciliation);
         }
         let candidate = AwaitingReconciliation {
             decision_id: decision.clone(),
@@ -368,6 +383,9 @@ impl PermissionsService {
         }
     }
 
+    /// Rejects one request with exactly one `reject` reply. When its arrival is not confirmed,
+    /// the rejection is recorded as awaiting reconciliation and only the same rejection is
+    /// accepted again; its replay settles the request.
     fn reject(
         &mut self,
         request: &ApprovalRequestId,
@@ -380,12 +398,37 @@ impl PermissionsService {
         if self.snapshot.awaiting.contains_key(request) {
             return Err(DomainError::DecisionPendingReconciliation);
         }
-        if !self.snapshot.pending.contains_key(request) {
-            return Err(DomainError::UnknownRequest);
+        let candidate = match self.snapshot.awaiting_rejections.get(request) {
+            Some(awaiting) => awaiting.clone(),
+            None => match self.snapshot.pending.get(request) {
+                Some(fingerprint) => AwaitingRejection { fingerprint: *fingerprint, fence: fence.clone() },
+                None => return Err(DomainError::UnknownRequest),
+            },
+        };
+        match ports.reply_reject(request, &candidate.fence) {
+            Ok(()) => {}
+            Err(MutationFailure::Ambiguous { .. }) => {
+                // The record is what keeps an approval out after a restart; the rejection stays
+                // unconfirmed whether or not it was saved.
+                ports
+                    .record_decision_state(request, &DecisionState::RejectionAwaitingReconciliation(candidate.clone()))
+                    .ok();
+                self.snapshot.awaiting_rejections.insert(request.clone(), candidate);
+                return Err(DomainError::ReplyUnconfirmed);
+            }
+            Err(MutationFailure::Definite { .. }) => {
+                if self.snapshot.awaiting_rejections.remove(request).is_some() {
+                    ports.record_decision_state(request, &DecisionState::Cleared).ok();
+                }
+                return Err(DomainError::ReplyRefused);
+            }
         }
-        ports.reply_reject(request, fence).map_err(reply_error)?;
+        let was_awaiting = self.snapshot.awaiting_rejections.remove(request).is_some();
         self.snapshot.pending.remove(request);
         self.snapshot.directory_writes.remove(request);
+        if was_awaiting {
+            ports.record_decision_state(request, &DecisionState::Cleared).ok();
+        }
         Ok(())
     }
 }

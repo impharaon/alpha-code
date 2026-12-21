@@ -3,7 +3,8 @@
 //!
 //! Whether a turn runs is owned by the timeline's [`ExecutionStatus`]; the dock only reads it. A
 //! request only asks the engine; the queue changes when the engine reports it. Repeated presses
-//! are idempotent: one steer request per item, one stop request per turn.
+//! are idempotent: one steer request per item, one stop request per turn, and withdrawing a queued
+//! item names it by id, so asking again only repeats the same request.
 
 use std::collections::BTreeSet;
 
@@ -44,6 +45,13 @@ pub enum InboxEvent {
 pub enum DockEffect {
     SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
     Interrupt { session: SessionId, turn_id: Option<TurnId> },
+}
+
+/// The request to withdraw a queued follow-up before the engine delivers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelQueuedRequest {
+    pub session: SessionId,
+    pub item: InboxItemId,
 }
 
 /// Why a dock request was not sent.
@@ -124,6 +132,15 @@ impl SessionDock {
             item: id.clone(),
             delivery: PromptDelivery::Steer,
         }))
+    }
+
+    /// Asks the engine to withdraw a queued item. Whether a turn runs does not matter; the item
+    /// leaves the queue when the engine reports it cancelled.
+    pub fn request_cancel(&self, session: &SessionId, id: &InboxItemId) -> Result<CancelQueuedRequest, DockRefusal> {
+        if !self.queue.iter().any(|queued| &queued.id == id) {
+            return Err(DockRefusal::UnknownItem);
+        }
+        Ok(CancelQueuedRequest { session: session.clone(), item: id.clone() })
     }
 
     /// The turn went idle: requests for items that are gone are dropped.

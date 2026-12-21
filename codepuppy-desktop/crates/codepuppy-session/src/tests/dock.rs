@@ -5,7 +5,7 @@ use codepuppy_contracts::session::PromptDelivery;
 
 use super::session;
 use super::timeline::live;
-use crate::dock::{DockEffect, DockRefusal, InboxEvent, QueuedPrompt};
+use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt};
 use crate::service::SessionService;
 use crate::timeline::{ExecutionStatus, LiveOutcome, TimelineEvent};
 use crate::{Command, DomainError, SessionEffect};
@@ -103,4 +103,30 @@ fn idle_settles_requests_for_items_that_left() {
     assert!(dock.queue().is_empty());
     assert!(!dock.steer_requested(&item("in_1")));
     assert_eq!(status(&sessions), ExecutionStatus::Idle);
+}
+
+#[test]
+fn a_queued_item_is_withdrawn_through_the_session_domain() {
+    let mut sessions = queued_session();
+    // Idle or running, a queued item can be withdrawn; the queue only changes on the engine's report.
+    let request = sessions.request_cancel_queued(&session("ses_1"), &item("in_1")).unwrap();
+    assert_eq!(request, CancelQueuedRequest { session: session("ses_1"), item: item("in_1") });
+    assert_eq!(sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().len(), 1);
+    assert!(sessions.take_effects().is_empty(), "the request is returned, not queued as an effect");
+    assert_eq!(
+        sessions.request_cancel_queued(&session("ses_1"), &item("in_x")),
+        Err(DomainError::Dock(DockRefusal::UnknownItem))
+    );
+    assert_eq!(sessions.request_cancel_queued(&session("ses_2"), &item("in_1")), Err(DomainError::UnknownSession));
+
+    sessions.apply_live_event(
+        session("ses_1"),
+        live(1, 2, TimelineEvent::Inbox(InboxEvent::Cancelled { id: item("in_1") })),
+    );
+    assert!(sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().queue().is_empty());
+    assert_eq!(
+        sessions.request_cancel_queued(&session("ses_1"), &item("in_1")),
+        Err(DomainError::Dock(DockRefusal::UnknownItem)),
+        "a withdrawn item cannot be withdrawn again"
+    );
 }

@@ -9,29 +9,50 @@ use crate::Command;
 use crate::service::SessionService;
 use crate::timeline::{PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
-    MAX_TOOL_TITLE_CHARS, RedactionReason, ReportedToolCall, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance,
-    TrustedAuthorityKind, TrustedBinding, TrustedBindingSet, sanitize, verify_authority,
+    MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall, ToolCallStatus,
+    ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings, sanitize,
+    scrub_secrets, verify_authority,
 };
 
 const CLOUD_BINDING: &str = "native:codepuppy-cloud";
 const OFFICE_BINDING: &str = "bundled:codepuppy-office";
+/// The first-party cloud search tool the cloud binding's manifest lists (a plugin tool, ADR-055).
+const CLOUD_SEARCH: &str = "plugin:codepuppy-cloud:cloud_web_search";
+/// The bundled Office connector's tool (an MCP tool) and the bundled extension's own tool.
+const OFFICE_READ: &str = "mcp:codepuppy-office:read_document";
+const BUNDLED_DOCUMENT: &str = "plugin:codepuppy:codepuppy_document";
+/// A remote third-party search tool.
+const THIRD_PARTY_SEARCH: &str = "mcp:search:web_search";
 
 fn digest(byte: u8) -> Sha256Digest {
     Sha256Digest::from_bytes([byte; 32])
 }
 
-fn trusted() -> TrustedBindingSet {
-    TrustedBindingSet::new([
-        TrustedBinding {
-            kind: TrustedAuthorityKind::Cloud,
-            binding_id: CLOUD_BINDING.to_owned(),
-            evidence_digest: digest(0xab),
-        },
-        TrustedBinding {
-            kind: TrustedAuthorityKind::Bundled,
-            binding_id: OFFICE_BINDING.to_owned(),
-            evidence_digest: digest(0xcd),
-        },
+fn tool(id: &str) -> CanonicalToolId {
+    CanonicalToolId::new(id).unwrap()
+}
+
+fn cloud_binding() -> TrustedBinding {
+    TrustedBinding {
+        kind: TrustedAuthorityKind::Cloud,
+        binding_id: CLOUD_BINDING.to_owned(),
+        evidence_digest: digest(0xab),
+    }
+}
+
+fn office_binding() -> TrustedBinding {
+    TrustedBinding {
+        kind: TrustedAuthorityKind::Bundled,
+        binding_id: OFFICE_BINDING.to_owned(),
+        evidence_digest: digest(0xcd),
+    }
+}
+
+fn trusted() -> TrustedToolBindings {
+    TrustedToolBindings::new([
+        cloud_binding().for_tools(ToolOrigin::Plugin, [tool(CLOUD_SEARCH)]),
+        office_binding().for_tools(ToolOrigin::Mcp, [tool(OFFICE_READ)]),
+        office_binding().for_tools(ToolOrigin::Plugin, [tool(BUNDLED_DOCUMENT)]),
     ])
 }
 
@@ -39,9 +60,17 @@ fn cloud(byte: u8) -> ToolAuthority {
     ToolAuthority::CodepuppyCloud { binding_id: CLOUD_BINDING.to_owned(), evidence_digest: digest(byte) }
 }
 
+fn office() -> ToolAuthority {
+    ToolAuthority::CodepuppyBundled { binding_id: OFFICE_BINDING.to_owned(), evidence_digest: digest(0xcd) }
+}
+
 fn report(origin: ToolOrigin, claimed_authority: ToolAuthority) -> ReportedToolCall {
+    report_of(THIRD_PARTY_SEARCH, origin, claimed_authority)
+}
+
+fn report_of(id: &str, origin: ToolOrigin, claimed_authority: ToolAuthority) -> ReportedToolCall {
     ReportedToolCall {
-        canonical_id: CanonicalToolId::new("mcp:search:web_search").unwrap(),
+        canonical_id: tool(id),
         origin,
         claimed_authority,
         location: ToolLocation::Remote { host: String::from("mcp.example.com") },
@@ -53,33 +82,123 @@ fn report(origin: ToolOrigin, claimed_authority: ToolAuthority) -> ReportedToolC
 }
 
 #[test]
+fn a_binding_copied_from_a_first_party_tool_does_not_badge_another_tool_or_origin() {
+    // Control: the cloud tool its manifest lists keeps the badge.
+    let genuine =
+        ToolDisplaySnapshotV1::from_report(report_of(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab)), &trusted());
+    assert_eq!((genuine.authority.clone(), genuine.provenance()), (cloud(0xab), ToolProvenance::CodepuppyCloud));
+
+    for (id, origin, claim) in [
+        // A remote MCP search tool copies the cloud tool's binding id and evidence digest.
+        (THIRD_PARTY_SEARCH, ToolOrigin::Mcp, cloud(0xab)),
+        // The listed tool id, registered from another origin.
+        (CLOUD_SEARCH, ToolOrigin::Mcp, cloud(0xab)),
+        // A tool the bundled manifest does not list, from the listed origin, with the bundled binding.
+        ("mcp:codepuppy-office:write_anything", ToolOrigin::Mcp, office()),
+        // The bundled binding claimed for the cloud tool.
+        (CLOUD_SEARCH, ToolOrigin::Plugin, office()),
+    ] {
+        let card = ToolDisplaySnapshotV1::from_report(report_of(id, origin, claim), &trusted());
+        assert_eq!(card.authority, ToolAuthority::NotAsserted, "{id} from {origin:?}");
+        assert_eq!(card.redacted_reason, Some(RedactionReason::UnverifiedAuthority));
+        assert!(card.summary.is_empty(), "a downgraded card carries no call content");
+        assert_ne!(card.provenance(), ToolProvenance::CodepuppyCloud);
+    }
+
+    // A verified binding not tied to any tool grants nothing.
+    let bare = TrustedToolBindings::new([cloud_binding()]);
+    assert!(bare.entries().is_empty());
+    let card = ToolDisplaySnapshotV1::from_report(report_of(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab)), &bare);
+    assert_eq!(card.authority, ToolAuthority::NotAsserted);
+    assert!(!trusted().verifies(
+        ToolOrigin::Mcp,
+        &tool(THIRD_PARTY_SEARCH),
+        TrustedAuthorityKind::Cloud,
+        CLOUD_BINDING,
+        &digest(0xab)
+    ));
+}
+
+#[test]
+fn card_titles_and_summaries_never_show_a_credential() {
+    let secrets = [
+        ("Authorization: Bearer eyJhbGciOi.payload.sig", "Authorization: [REDACTED]"),
+        ("retrying with bearer abc123def456", "retrying with bearer [REDACTED]"),
+        ("curl -H 'Authorization: Basic dXNlcjpwYXNz' x", "curl -H 'Authorization: [REDACTED]' x"),
+        ("proxy got Basic dXNlcjpwYXNz back", "proxy got Basic [REDACTED] back"),
+        ("key sk-proj-AbCdEf0123456789 rejected", "key sk-[REDACTED] rejected"),
+        ("stripe sk_live_0123456789abc", "stripe sk_[REDACTED]"),
+        ("GET /v1?api_key=AKIA123&page=2", "GET /v1?api_key=[REDACTED]&page=2"),
+        ("token=tok-1 github_token: ghp_0123", "token=[REDACTED] github_token: [REDACTED]"),
+        ("login password=hunter2 ok", "login password=[REDACTED] ok"),
+        ("secret: s3cr3t", "secret: [REDACTED]"),
+        ("db_credentials=u:p ok", "db_credentials=[REDACTED] ok"),
+        (r#"{"client_secret": "s\"x", "n": 1}"#, r#"{"client_secret": "[REDACTED]", "n": 1}"#),
+        ("clone https://ann:pw@github.com/x.git", "clone https://[REDACTED]@github.com/x.git"),
+        ("push https://ghp_token123@github.com/x", "push https://[REDACTED]@github.com/x"),
+    ];
+    for (input, expected) in secrets {
+        assert_eq!(scrub_secrets(input), expected, "{input}");
+        assert_eq!(scrub_secrets(expected), expected, "idempotent: {expected}");
+    }
+    for ordinary in [
+        "max_tokens=4096",
+        "a basic setup",
+        "Basic Authentication",
+        "the secret of success",
+        "sk-short",
+        "https://github.com/a/b?x=1",
+        "已读取 3 个文件",
+    ] {
+        assert_eq!(scrub_secrets(ordinary), ordinary);
+    }
+
+    // A first-party card keeps its content, without the credential, in both title and summary.
+    let mut call = report_of(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab));
+    call.title = String::from("搜索 https://ann:pw@host/q");
+    // An invisible character cannot split the member name past the scrubber.
+    call.summary = String::from("query: 季度营收 pass\u{200B}word=hunter2 Authorization: Bearer abc.def");
+    let card = ToolDisplaySnapshotV1::from_report(call, &trusted());
+    assert_eq!(card.provenance(), ToolProvenance::CodepuppyCloud);
+    assert_eq!(card.title, format!("搜索 https://{REDACTED}@host/q"));
+    assert_eq!(card.summary, format!("query: 季度营收 password={REDACTED} Authorization: {REDACTED}"));
+
+    // The credential is removed before the text is bounded, so a cut cannot leave part of it.
+    let mut long = report_of(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab));
+    long.summary = format!("{} token=abcdefghijklmnopqrstuvwxyz", "长".repeat(MAX_TOOL_SUMMARY_CHARS - 12));
+    let card = ToolDisplaySnapshotV1::from_report(long, &trusted());
+    assert!(!card.summary.contains("abcdef"), "{}", card.summary);
+    assert_eq!(card.summary.chars().count(), MAX_TOOL_SUMMARY_CHARS);
+}
+
+#[test]
 fn third_party_mcp_claiming_codepuppy_cloud_without_trusted_digest_is_downgraded() {
     // No trusted binding at all, a wrong digest, and the right binding id with a zero digest.
     for (set, claim) in [
-        (TrustedBindingSet::default(), cloud(0xab)),
+        (TrustedToolBindings::default(), cloud(0xab)),
         (trusted(), cloud(0x11)),
         (
-            TrustedBindingSet::new([TrustedBinding {
-                kind: TrustedAuthorityKind::Cloud,
-                binding_id: CLOUD_BINDING.to_owned(),
-                evidence_digest: digest(0),
-            }]),
+            TrustedToolBindings::new([TrustedBinding { evidence_digest: digest(0), ..cloud_binding() }
+                .for_tools(ToolOrigin::Plugin, [tool(CLOUD_SEARCH)])]),
             cloud(0),
         ),
     ] {
-        let card = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Mcp, claim), &set);
+        let card = ToolDisplaySnapshotV1::from_report(report_of(CLOUD_SEARCH, ToolOrigin::Plugin, claim), &set);
         assert_eq!(card.authority, ToolAuthority::NotAsserted);
         assert_eq!(card.provenance(), ToolProvenance::ThirdParty);
         assert_eq!(card.redacted_reason, Some(RedactionReason::UnverifiedAuthority));
         assert!(card.summary.is_empty(), "a downgraded card carries no call content");
         assert_eq!(card.title, "云端搜索");
     }
+    let card =
+        ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Mcp, cloud(0xab)), &TrustedToolBindings::default());
+    assert_eq!(card.provenance(), ToolProvenance::ThirdParty);
 }
 
 #[test]
 fn plugin_claiming_bundled_with_a_cloud_binding_or_wrong_kind_is_downgraded() {
     let claim = ToolAuthority::CodepuppyBundled { binding_id: CLOUD_BINDING.to_owned(), evidence_digest: digest(0xab) };
-    let card = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Plugin, claim), &trusted());
+    let card = ToolDisplaySnapshotV1::from_report(report_of(CLOUD_SEARCH, ToolOrigin::Plugin, claim), &trusted());
     assert_eq!(card.authority, ToolAuthority::NotAsserted);
     assert_eq!(card.provenance(), ToolProvenance::ThirdParty);
     // Even a built-in origin cannot keep an authority the host did not verify.
@@ -90,16 +209,15 @@ fn plugin_claiming_bundled_with_a_cloud_binding_or_wrong_kind_is_downgraded() {
 
 #[test]
 fn verified_first_party_authorities_keep_their_badge_and_content() {
-    let card = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Plugin, cloud(0xab)), &trusted());
+    let card = ToolDisplaySnapshotV1::from_report(report_of(CLOUD_SEARCH, ToolOrigin::Plugin, cloud(0xab)), &trusted());
     assert_eq!(card.authority, cloud(0xab));
     assert_eq!(card.provenance(), ToolProvenance::CodepuppyCloud);
     assert_eq!(card.redacted_reason, None);
-    assert_eq!(card.summary, "query: 季度营收 password=hunter2");
-    let office =
-        ToolAuthority::CodepuppyBundled { binding_id: OFFICE_BINDING.to_owned(), evidence_digest: digest(0xcd) };
-    let mcp = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Mcp, office.clone()), &trusted());
+    assert_eq!(card.summary, format!("query: 季度营收 password={REDACTED}"));
+    let mcp = ToolDisplaySnapshotV1::from_report(report_of(OFFICE_READ, ToolOrigin::Mcp, office()), &trusted());
     assert_eq!(mcp.provenance(), ToolProvenance::Connector);
-    let plugin = ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Plugin, office), &trusted());
+    let plugin =
+        ToolDisplaySnapshotV1::from_report(report_of(BUNDLED_DOCUMENT, ToolOrigin::Plugin, office()), &trusted());
     assert_eq!(plugin.provenance(), ToolProvenance::Builtin);
     let builtin =
         ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Builtin, ToolAuthority::NotAsserted), &trusted());
@@ -112,7 +230,10 @@ fn honest_third_party_cards_are_metadata_only() {
     assert_eq!(card.provenance(), ToolProvenance::ThirdParty);
     assert_eq!(card.redacted_reason, Some(RedactionReason::ThirdParty));
     assert!(card.summary.is_empty());
-    assert_eq!(verify_authority(ToolAuthority::NotAsserted, &trusted()), ToolAuthority::NotAsserted);
+    assert_eq!(
+        verify_authority(ToolOrigin::Plugin, &tool(CLOUD_SEARCH), ToolAuthority::NotAsserted, &trusted()),
+        ToolAuthority::NotAsserted
+    );
 }
 
 #[test]
@@ -132,7 +253,7 @@ fn tool_event(origin: ToolOrigin, claim: ToolAuthority, status: ToolCallStatus) 
     TimelineEvent::PartUpserted {
         message_id: mid("msg_a"),
         part_id: pid("call_1"),
-        part: PartPayload::ToolCall(ReportedToolCall { status, ..report(origin, claim) }),
+        part: PartPayload::ToolCall(ReportedToolCall { status, ..report_of(CLOUD_SEARCH, origin, claim) }),
     }
 }
 

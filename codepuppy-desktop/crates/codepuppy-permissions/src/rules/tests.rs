@@ -331,60 +331,327 @@ fn partition(account: &str, project: Option<&str>) -> PolicyPartition {
     }
 }
 
-#[test]
-fn the_rules_document_round_trips_and_quarantines_bad_input() {
+const SAVED: &str = "2023-11-14T22:13:20.000Z";
+
+fn saved() -> SavedAt {
+    SavedAt::parse(SAVED).unwrap()
+}
+
+fn grant(action: &str, resource: &str, exact: bool) -> CapabilityRule {
+    CapabilityRule::from(CapabilityGrant {
+        action: action.to_owned(),
+        resource: resource.to_owned(),
+        exact,
+        saved_at: saved(),
+    })
+}
+
+fn anonymous_user_global() -> PolicyPartition {
+    PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal }
+}
+
+/// What `JSON.stringify(document, null, 2) + "\n"` writes for [`v1_document`].
+const V1_FILE: &str = r#"{
+  "version": 1,
+  "partitions": {
+    "anonymous": {
+      "user-global": [
+        {
+          "action": "shell",
+          "resource": "cargo test",
+          "effect": "allow",
+          "match": "exact",
+          "at": "2023-11-14T22:13:20.000Z"
+        }
+      ]
+    },
+    "acct:abc": {
+      "7": [
+        {
+          "action": "shell",
+          "resource": "npm run build *",
+          "effect": "allow",
+          "at": "2023-11-14T22:13:20.000Z"
+        }
+      ],
+      "prj_1": [
+        {
+          "action": "external_directory",
+          "resource": "/work/out/*",
+          "effect": "allow",
+          "at": "2023-11-14T22:13:20.000Z"
+        }
+      ]
+    }
+  }
+}
+"#;
+
+fn v1_document() -> CapabilityRulesDocument {
     let mut document = CapabilityRulesDocument::default();
-    let mine = partition("acct_a", Some("prj_1"));
-    document.upsert(&mine, bound(github(), 1)).unwrap();
+    document.upsert(&anonymous_user_global(), grant("shell", "cargo test", true)).unwrap();
+    document.upsert(&partition("acct:abc", Some("prj_1")), grant("external_directory", "/work/out/*", false)).unwrap();
+    // An array-index key goes first, as in the JavaScript object V1 stringifies.
+    document.upsert(&partition("acct:abc", Some("7")), grant("shell", "npm run build *", false)).unwrap();
     document
-        .upsert(
-            &mine,
-            rule(
-                PolicySelector::EgressHost { host: String::from("api.github.com"), port: Some(443) },
-                RuleEffect::Deny,
-            ),
-        )
-        .unwrap();
-    document.upsert(&partition("acct_a", None), rule(PolicySelector::Global, RuleEffect::Ask)).unwrap();
-    // Upserting the same selector replaces the rule.
-    document.upsert(&mine, bound(github(), 2)).unwrap();
-    assert_eq!(document.rules_for(&mine).len(), 2);
-    assert_eq!(document.rules_for(&mine)[1].binding_evidence_digest, Some(digest(2)));
-    assert!(document.rules_for(&partition("acct_b", Some("prj_1"))).is_empty(), "accounts are isolated");
+}
 
-    let bytes = serde_json::to_vec(&document).unwrap();
-    assert_eq!(CapabilityRulesDocument::decode(&bytes).unwrap(), document);
-    let wire = String::from_utf8(bytes).unwrap();
-    assert!(wire.contains(r#"{"level":"tool","target":"mcp::github::create_issue"}"#), "{wire}");
-    assert!(wire.contains(&format!(r#""bindingEvidenceDigest":"sha256:{}""#, "02".repeat(32))), "{wire}");
-    assert!(wire.contains(r#"{"level":"global"}"#), "{wire}");
+/// Prints the encoded [`v1_document`] between `V1-CAPABILITY-RULES` markers (seen with
+/// `--nocapture`), for the V1 parser (`parseCapabilityRulesDocument`) to read in a parity check.
+#[test]
+fn the_rules_document_is_the_v1_file_byte_for_byte() {
+    let document = v1_document();
+    let bytes = document.encode().unwrap();
+    let encoded = String::from_utf8(bytes).unwrap();
+    print!("V1-CAPABILITY-RULES\n{encoded}V1-CAPABILITY-RULES\n");
+    assert_eq!(encoded, V1_FILE);
+    // A V1 file reads back into the same document and encodes to the same bytes.
+    assert_eq!(CapabilityRulesDocument::decode(V1_FILE.as_bytes()).unwrap(), document);
+    assert_eq!(serde_json::to_vec_pretty(&document).unwrap(), V1_FILE.trim_end().as_bytes());
+    let mine = partition("acct:abc", Some("prj_1"));
+    assert_eq!(document.grants_for(&mine).len(), 1);
+    assert!(document.grants_for(&partition("acct:other", Some("prj_1"))).is_empty(), "accounts are isolated");
+    assert!(document.rules_for(&mine).iter().all(|rule| rule.effect == RuleEffect::Allow));
 
-    assert!(document.remove(&mine, &github()));
-    assert!(!document.remove(&mine, &github()));
+    // Entries are read in any key order and a repeated key keeps its first place with the last
+    // value, as `JSON.parse` does; V1 writes them back in its own order.
+    let shuffled = r#"{"partitions":{"anonymous":{"user-global":[
+        {"at":"2023-11-14T22:13:20.000Z","match":"exact","resource":"cargo test","effect":"allow","action":"shell"}]},
+        "acct:abc":{"prj_1":[],"7":[{"resource":"npm run build *","action":"shell","effect":"allow","at":"x"}],
+        "prj_1":[{"effect":"allow","action":"external_directory","resource":"/work/out/*","at":"2023-11-14T22:13:20.000Z"}],
+        "7":[{"resource":"npm run build *","action":"shell","effect":"allow","at":"2023-11-14T22:13:20.000Z"}]}},
+        "version":1.0}"#;
+    assert_eq!(CapabilityRulesDocument::decode(shuffled.as_bytes()).unwrap().encode().unwrap(), V1_FILE.as_bytes());
 
+    // Removing the last grant of a workspace drops it, then its account.
+    let mut document = v1_document();
+    let cargo = PolicySelector::Capability(CapabilityGrant {
+        action: String::from("shell"),
+        resource: String::from("cargo test"),
+        exact: false,
+        saved_at: SavedAt::from_utc(UtcTimestamp::UNIX_EPOCH),
+    });
+    assert!(document.remove(&anonymous_user_global(), &cargo), "a grant is identified by action and resource");
+    assert!(!document.remove(&anonymous_user_global(), &cargo));
+    assert!(!document.remove(&mine, &github()), "the document holds no tool selectors");
+    let encoded = String::from_utf8(document.encode().unwrap()).unwrap();
+    assert!(!encoded.contains("anonymous") && encoded.contains("acct:abc"), "{encoded}");
+    assert_eq!(
+        CapabilityRulesDocument::default().encode().unwrap(),
+        b"{\n  \"version\": 1,\n  \"partitions\": {}\n}\n"
+    );
+}
+
+#[test]
+fn a_document_v1_would_not_read_is_quarantined() {
     let quarantined = |text: &str| CapabilityRulesDocument::decode(text.as_bytes()).unwrap_err();
-    assert_eq!(quarantined(r#"{"version":2,"partitions":[]}"#), RulesDocumentError::UnsupportedVersion { found: 2 });
-    assert_eq!(quarantined(r#"{"version":1,"partitions":[],"extra":true}"#), RulesDocumentError::Malformed);
-    assert_eq!(quarantined("not json"), RulesDocumentError::Malformed);
-    let anon = r#"{"account":{"kind":"anonymous"},"workspace":{"kind":"user-global"}}"#;
-    let global = r#"{"selector":{"level":"global"},"effect":"allow"}"#;
+    let with_entry =
+        |entry: &str| format!(r#"{{"version":1,"partitions":{{"anonymous":{{"user-global":[{entry}]}}}}}}"#);
+    let entry = |extra: &str| {
+        with_entry(&format!(
+            r#"{{"action":"shell","resource":"ls","effect":"allow","at":"2023-11-14T22:13:20Z"{extra}}}"#
+        ))
+    };
+    assert!(CapabilityRulesDocument::decode(entry("").as_bytes()).is_ok());
+    assert!(CapabilityRulesDocument::decode(entry(r#","match":"exact""#).as_bytes()).is_ok());
+    assert!(
+        CapabilityRulesDocument::decode(br#"{"version":1,"partitions":{"acct:a":{},"anonymous":{"p":[]}}}"#).is_ok()
+    );
+
+    assert_eq!(quarantined(r#"{"version":2,"partitions":{}}"#), RulesDocumentError::UnsupportedVersion { found: 2 });
+    for text in [
+        "not json",
+        "[]",
+        r#"{"version":"1","partitions":{}}"#,
+        r#"{"version":1,"partitions":{},"extra":true}"#,
+        r#"{"version":1}"#,
+        r#"{"version":1,"partitions":[]}"#,
+        r#"{"version":1,"partitions":{"anonymous":[]}}"#,
+        r#"{"version":1,"partitions":{"anonymous":{"user-global":{}}}}"#,
+        r#"{"version":1,"partitions":{"":{"user-global":[]}}}"#,
+        r#"{"version":1,"partitions":{"anonymous":{"":[]}}}"#,
+        // The legacy selector-and-effect shape is not a V1 entry.
+        r#"{"version":1,"partitions":{"anonymous":{"user-global":[{"selector":{"level":"global"},"effect":"allow"}]}}}"#,
+    ] {
+        assert_eq!(quarantined(text), RulesDocumentError::Malformed, "{text}");
+    }
+    for extra in [r#","match":"prefix""#, r#","match":null"#, r#","binding":"x""#] {
+        assert_eq!(quarantined(&entry(extra)), RulesDocumentError::Malformed, "{extra}");
+    }
+    for bad in [
+        r#"{"action":"shell","resource":"ls","effect":"deny","at":"2023-11-14T22:13:20Z"}"#,
+        r#"{"action":"","resource":"ls","effect":"allow","at":"2023-11-14T22:13:20Z"}"#,
+        r#"{"action":"shell","resource":"","effect":"allow","at":"2023-11-14T22:13:20Z"}"#,
+        r#"{"action":"shell","resource":"ls","effect":"allow"}"#,
+        r#"{"action":"shell","resource":"ls","effect":"allow","at":"yesterday"}"#,
+        r#"{"action":"shell","resource":"ls","effect":"allow","at":42}"#,
+        r#"{"action":"shell","resource":7,"effect":"allow","at":"2023-11-14T22:13:20Z"}"#,
+    ] {
+        assert_eq!(quarantined(&with_entry(bad)), RulesDocumentError::Malformed, "{bad}");
+    }
+}
+
+#[test]
+fn saved_times_are_the_iso_strings_v1_writes_and_reads() {
+    assert_eq!(SavedAt::from_utc(UtcTimestamp::from_epoch_millis(1_700_000_000_000)).as_str(), SAVED);
+    assert_eq!(SavedAt::from_utc(UtcTimestamp::UNIX_EPOCH).as_str(), "1970-01-01T00:00:00.000Z");
+    assert_eq!(SavedAt::from_utc(UtcTimestamp::from_epoch_millis(-1)).as_str(), "1969-12-31T23:59:59.999Z");
     assert_eq!(
-        quarantined(&format!(r#"{{"version":1,"partitions":[{{"partition":{anon},"rules":[{global},{global}]}}]}}"#)),
-        RulesDocumentError::DuplicateSelector
+        SavedAt::from_utc(UtcTimestamp::from_epoch_millis(951_782_400_123)).as_str(),
+        "2000-02-29T00:00:00.123Z"
     );
     assert_eq!(
-        quarantined(&format!(
-            r#"{{"version":1,"partitions":[{{"partition":{anon},"rules":[]}},{{"partition":{anon},"rules":[]}}]}}"#
-        )),
-        RulesDocumentError::DuplicatePartition
+        SavedAt::from_utc(UtcTimestamp::from_epoch_millis(253_402_300_800_000)).as_str(),
+        "+010000-01-01T00:00:00.000Z"
     );
-    let upper = r#"{"selector":{"level":"egress-host","target":{"host":"API.github.com"}},"effect":"deny"}"#;
-    assert_eq!(
-        quarantined(&format!(r#"{{"version":1,"partitions":[{{"partition":{anon},"rules":[{upper}]}}]}}"#)),
-        RulesDocumentError::InvalidSelector
-    );
-    assert_eq!(
-        document.upsert(&mine, rule(PolicySelector::Namespace(String::new()), RuleEffect::Deny)),
-        Err(RulesDocumentError::InvalidSelector)
-    );
+    for text in [
+        SAVED,
+        "2024-02-29",
+        "2023-11-14T22:13",
+        "2023-11-14 22:13:20",
+        "2023-11-14T22:13:20.5+08:00",
+        "2023-11-14T22:13:20-0530",
+        "+010000-01-01T00:00:00.000Z",
+    ] {
+        assert!(SavedAt::parse(text).is_ok(), "{text}");
+    }
+    for text in [
+        "",
+        "2023-02-29",
+        "2023-13-01",
+        "2023-11-14T24:00",
+        "2023-11-14T22:13:60",
+        "2023-11-14T",
+        "-000000-01-01",
+        "2023-11-14Z0",
+    ] {
+        assert!(SavedAt::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn wildcards_match_as_v1_matches_them() {
+    for (input, pattern) in [
+        ("cargo test", "cargo test *"),
+        ("cargo test --lib", "cargo test *"),
+        ("rm -rf /tmp/x", "rm *"),
+        ("/work/repo/a.txt", "/work/repo/*"),
+        ("C:\\work\\a.txt", "C:/work/*"),
+        ("ls", "l?"),
+        ("printf 'a\nb'", "printf *"),
+        ("anything", "*"),
+    ] {
+        assert!(wildcard_match(input, pattern), "{input} ~ {pattern}");
+    }
+    for (input, pattern) in [
+        ("cargo testx", "cargo test *"),
+        ("cargo", "cargo test *"),
+        ("xcargo test", "cargo test *"),
+        ("/work/repo2/a.txt", "/work/repo/*"),
+        ("ls", "l??"),
+        ("a.b", "a?c"),
+    ] {
+        assert!(!wildcard_match(input, pattern), "{input} !~ {pattern}");
+    }
+}
+
+/// The capability rules document refuses everything V1 cannot state, so no rule there can be
+/// wider than one command or one action's saved resource.
+#[test]
+fn only_a_grant_v1_can_state_is_saved() {
+    let mut document = v1_document();
+    let mine = anonymous_user_global();
+    for (rule, error) in [
+        // The blanket grant of a whole tool, the old "allow always".
+        (rule(PolicySelector::Tool(tool("builtin:shell")), RuleEffect::Allow), RulesDocumentError::NotPersistable),
+        (bound(github(), 1), RulesDocumentError::NotPersistable),
+        (rule(PolicySelector::Global, RuleEffect::Allow), RulesDocumentError::NotPersistable),
+        (rule(PolicySelector::DirectoryScope(dir("/work")), RuleEffect::Allow), RulesDocumentError::NotPersistable),
+        (
+            CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", "rm *", false) },
+            RulesDocumentError::NotPersistable,
+        ),
+        (
+            CapabilityRule { effect: RuleEffect::Ask, ..grant("shell", "rm *", false) },
+            RulesDocumentError::NotPersistable,
+        ),
+        (
+            CapabilityRule { binding_evidence_digest: Some(digest(1)), ..grant("shell", "rm *", false) },
+            RulesDocumentError::NotPersistable,
+        ),
+        // A shell pattern made of wildcards would allow every command.
+        (grant("shell", "*", false), RulesDocumentError::NotPersistable),
+        (grant("shell", " * ? ", false), RulesDocumentError::NotPersistable),
+        (grant("shell", "", true), RulesDocumentError::InvalidSelector),
+        (grant("", "ls", true), RulesDocumentError::InvalidSelector),
+    ] {
+        assert_eq!(document.upsert(&mine, rule.clone()), Err(error), "{rule:?}");
+    }
+    let aliases = [
+        PolicyPartition {
+            account: AccountPartition::Account { account_id: AccountId::new("anonymous").unwrap() },
+            workspace: WorkspacePartition::UserGlobal,
+        },
+        partition("acct:abc", Some("user-global")),
+    ];
+    for partition in aliases {
+        assert_eq!(document.upsert(&partition, grant("shell", "ls", true)), Err(RulesDocumentError::InvalidPartition));
+    }
+    assert_eq!(document, v1_document(), "a refused rule leaves the document as it was");
+    // A `*` command is fine once it is read literally.
+    assert_eq!(document.upsert(&mine, grant("shell", "*", true)), Ok(()));
+}
+
+fn shell(pieces: &[&str]) -> ApprovalFacts {
+    ApprovalFacts {
+        canonical_tool_id: tool("builtin:shell"),
+        ..facts(ApprovalAction::Shell { program: pieces.first().copied().unwrap_or_default().to_owned() }, pieces)
+    }
+}
+
+#[test]
+fn allowing_a_command_always_allows_that_command_and_nothing_else() {
+    let cargo_test = shell(&["cargo", "test"]);
+    let rules = persistable_rules_for_call(&cargo_test, saved()).unwrap();
+    assert_eq!(rules, [grant("shell", "cargo test", true)]);
+
+    // The rule round-trips through the document the next evaluation reads.
+    let mine = partition("acct:abc", Some("prj_1"));
+    let mut document = CapabilityRulesDocument::default();
+    for rule in rules {
+        document.upsert(&mine, rule).unwrap();
+    }
+    let document = CapabilityRulesDocument::decode(&document.encode().unwrap()).unwrap();
+    let saved_rules = document.rules_for(&mine);
+    let case = Case { project: LayerView::Rules(&saved_rules), ..Case::new(TierMode::RequestApproval) };
+    assert!(matches!(
+        case.verdict(&cargo_test),
+        PolicyVerdict::Allow(AllowBasis::Rule { layer: RuleLayer::Project, selector: PolicySelector::Capability(_) })
+    ));
+    for other in [
+        shell(&["rm", "-rf", "/"]),
+        shell(&["cargo", "test", "&&", "rm", "-rf", "/"]),
+        shell(&["cargo", "test", "--lib"]),
+        shell(&["cargo"]),
+    ] {
+        assert_eq!(case.verdict(&other), PolicyVerdict::Ask(AskBasis::TierDefault), "{other:?}");
+    }
+    // A call that is not a command reaches no grant of `shell`, and has no grant of its own.
+    assert_eq!(case.verdict(&mcp_facts(1)), PolicyVerdict::Ask(AskBasis::TierDefault));
+    for call in [mcp_facts(1), facts(ApprovalAction::Write, &["a.txt"]), shell(&[])] {
+        assert_eq!(persistable_rules_for_call(&call, saved()), Err(RulesDocumentError::NotPersistable), "{call:?}");
+    }
+    // The saved command is read literally: a `*` in it is not a wildcard.
+    let glob_command = shell(&["rm", "*.log"]);
+    let literal = persistable_rules_for_call(&glob_command, saved()).unwrap();
+    let case = Case { project: LayerView::Rules(&literal), ..Case::new(TierMode::RequestApproval) };
+    assert!(matches!(case.verdict(&glob_command), PolicyVerdict::Allow(AllowBasis::Rule { .. })));
+    assert_eq!(case.verdict(&shell(&["rm", "important.log"])), PolicyVerdict::Ask(AskBasis::TierDefault));
+    // A user's deny of the command still outranks the saved grant.
+    let deny = [CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", "cargo *", false) }];
+    let case = Case { session: &deny, project: LayerView::Rules(&saved_rules), ..Case::new(TierMode::RequestApproval) };
+    assert!(matches!(
+        case.verdict(&cargo_test),
+        PolicyVerdict::Deny(DenyReason::Rule { layer: RuleLayer::Session, .. })
+    ));
 }

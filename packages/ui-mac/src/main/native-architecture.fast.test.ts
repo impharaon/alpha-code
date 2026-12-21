@@ -1,10 +1,20 @@
 import { expect, test } from "bun:test"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
-import { checkManifests, checkPolicy, checkRepoManifestLocations } from "../../../../scripts/native-architecture/rules"
+import {
+  checkManifests,
+  checkPolicy,
+  checkRepoManifestLocations,
+  readWorkspaceSources,
+} from "../../../../scripts/native-architecture/rules"
 import { layoutPaths } from "./user-data-layout"
 
 const rules = checkPolicy(architecture, catalog.contracts)
+const repoRoot = join(import.meta.dir, "../../../..")
+const realWorkspaceRoot = join(repoRoot, architecture.workspace)
+const crates = [...rules.layers.keys()]
 
 function declarations(extra = "") {
   return new Map([
@@ -290,3 +300,196 @@ test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adap
   adapterCycle.allowed_adapter_edges["codepuppy-storage"].push("codepuppy-engine")
   expect(() => checkPolicy(adapterCycle, catalog.contracts)).toThrow("G4 cycle")
 })
+
+function crateDir(name: string) {
+  const layer = rules.layers.get(name)
+  if (layer === "application") return "apps/desktop"
+  if (layer === "feature") return "features/" + name.replace(/^feature-/, "")
+  return "crates/" + name
+}
+
+// Every legal internal edge the policy grants a crate, so the synthetic tree exercises the full DAG.
+function legalDependencies(name: string) {
+  const layer = rules.layers.get(name)
+  if (layer === "application") return crates.filter(other => other !== name)
+  if (layer === "contract") return []
+  if (layer === "feature") return ["codepuppy-ui", "codepuppy-contracts"]
+  if (layer === "adapter") {
+    const adapters: Record<string, string[]> = architecture.allowed_adapter_edges
+    const domains: Record<string, string[]> = architecture.adapter_domains
+    return [...adapters[name]!, ...domains[name]!.map(domain => "codepuppy-" + domain), "codepuppy-contracts"]
+  }
+  return ["codepuppy-contracts"]
+}
+
+function completeWorkspace() {
+  const files = new Map<string, string>()
+  files.set(
+    "Cargo.toml",
+    '[workspace]\nresolver = "2"\nmembers = ["apps/*", "features/*", "crates/*"]\n[workspace.dependencies]\n' +
+      crates.map(name => `${name} = { path = "${crateDir(name)}" }`).join("\n") +
+      "\n",
+  )
+  const lock = ["version = 4"]
+  for (const name of crates) {
+    const deps = legalDependencies(name)
+    const dir = crateDir(name)
+    files.set(
+      dir + "/Cargo.toml",
+      `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2024"\n\n[dependencies]\n` +
+        deps.map(dep => `${dep} = { workspace = true }`).join("\n") +
+        "\n",
+    )
+    const binary = rules.layers.get(name) === "application"
+    files.set(
+      dir + (binary ? "/src/main.rs" : "/src/lib.rs"),
+      binary ? "fn main() {}\n" : "pub fn ready() -> u8 {\n    1\n}\n",
+    )
+    lock.push(
+      `[[package]]\nname = "${name}"\nversion = "0.1.0"` +
+        (deps.length ? `\ndependencies = [\n${deps.map(dep => ` "${dep}",`).join("\n")}\n]` : ""),
+    )
+  }
+  files.set("Cargo.lock", lock.join("\n\n") + "\n")
+  return files
+}
+
+type Tree = Map<string, string>
+
+function withoutCrate(tree: Tree, name: string) {
+  const prefix = crateDir(name) + "/"
+  return new Map([...tree].filter(([file]) => !file.startsWith(prefix)))
+}
+
+function appendSource(file: string, snippet: string) {
+  return (tree: Tree) => new Map(tree).set(file, (tree.get(file) ?? "") + "\n" + snippet + "\n")
+}
+
+// Inserts under the existing [dependencies] header so real manifests stay valid TOML.
+function addDependency(file: string, line: string) {
+  const header = /^\[dependencies\][ \t]*(?:#.*)?$/m
+  return (tree: Tree) => {
+    const raw = tree.get(file) ?? ""
+    const next = header.test(raw)
+      ? raw.replace(header, found => found + "\n" + line)
+      : raw + "\n[dependencies]\n" + line + "\n"
+    return new Map(tree).set(file, next)
+  }
+}
+
+// One intentional violation per category; each must fail closed with its own gate code at its own location.
+const mutations: Array<{ name: string; expected: string; apply: (tree: Tree) => Tree }> = [
+  {
+    name: "G1 hardcoded controlled path in a feature",
+    expected: "G1 features/settings/src/lib.rs",
+    apply: appendSource("features/settings/src/lib.rs", 'pub const MUTATION_PATH: &str = "settings.json";'),
+  },
+  {
+    name: "G2 E4 upstream brand literal in UI",
+    expected: "G2 E4 crates/codepuppy-ui/src/lib.rs",
+    apply: appendSource("crates/codepuppy-ui/src/lib.rs", 'pub const MUTATION_COPY: &str = "OpenCode Zen";'),
+  },
+  {
+    name: "G3 R1 untyped serde_json::Value in contracts",
+    expected: "G3 R1 crates/codepuppy-contracts/src/lib.rs",
+    apply: appendSource(
+      "crates/codepuppy-contracts/src/lib.rs",
+      "pub struct MutationHole { pub payload: serde_json::Value }",
+    ),
+  },
+  {
+    name: "G3 E3 unredacted secret field in a domain",
+    expected: "G3 E3 crates/codepuppy-models/src/lib.rs",
+    apply: appendSource("crates/codepuppy-models/src/lib.rs", "pub struct MutationLeak { pub api_key: String }"),
+  },
+  {
+    name: "G4 illegal feature -> adapter edge",
+    expected: "G4 features/settings/Cargo.toml dependencies.mutation_storage: feature-settings -> codepuppy-storage",
+    apply: addDependency(
+      "features/settings/Cargo.toml",
+      'mutation_storage = { package = "codepuppy-storage", path = "../../crates/codepuppy-storage" }',
+    ),
+  },
+  {
+    name: "G4 E5 OS-conditional compilation outside codepuppy-platform",
+    expected: "G4 E5 crates/codepuppy-models/src/lib.rs",
+    apply: appendSource(
+      "crates/codepuppy-models/src/lib.rs",
+      '#[cfg(target_os = "macos")]\npub fn mutation_macos_only() {}',
+    ),
+  },
+  {
+    name: "G4 R5 direct std::fs IO in the application",
+    expected: "G4 R5 apps/desktop/src/main.rs: direct std::fs IO",
+    apply: appendSource(
+      "apps/desktop/src/main.rs",
+      "fn mutation_read(path: &str) {\n    let _ = std::fs::read(path);\n}",
+    ),
+  },
+  {
+    name: "G4 R5 production unwrap in the application",
+    expected: "G4 R5 apps/desktop/src/main.rs: .unwrap()",
+    apply: appendSource(
+      "apps/desktop/src/main.rs",
+      "fn mutation_unwrap(value: Option<u8>) -> u8 {\n    value.unwrap()\n}",
+    ),
+  },
+  {
+    name: "G4 E6 ambient clock in a domain",
+    expected: "G4 E6 crates/codepuppy-models/src/lib.rs",
+    apply: appendSource(
+      "crates/codepuppy-models/src/lib.rs",
+      "pub fn mutation_clock() {\n    let _ = std::time::SystemTime::now();\n}",
+    ),
+  },
+  {
+    name: "G4 incomplete workspace",
+    expected: "G4 incomplete workspace: missing codepuppy-preview",
+    apply: tree => withoutCrate(tree, "codepuppy-preview"),
+  },
+]
+
+function proveGate(tree: Tree) {
+  expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
+  expect(mutations.length).toBe(10)
+  for (const mutation of mutations) {
+    const mutated = mutation.apply(tree)
+    expect(() => checkManifests(mutated, rules, { requireCompleteWorkspace: true }), mutation.name).toThrow(
+      mutation.expected,
+    )
+  }
+  for (const name of crates) {
+    expect(() => checkManifests(withoutCrate(tree, name), rules, { requireCompleteWorkspace: true }), name).toThrow(
+      "G4 incomplete workspace: missing " + name,
+    )
+  }
+}
+
+test("G4: a complete 23-crate workspace passes and removing any one crate fails closed by name", () => {
+  expect(crates.length).toBe(23)
+  const full = completeWorkspace()
+  expect(() => checkManifests(full, rules, { requireCompleteWorkspace: true })).not.toThrow()
+  for (const name of crates) {
+    expect(() => checkManifests(withoutCrate(full, name), rules, { requireCompleteWorkspace: true })).toThrow(
+      "G4 incomplete workspace: missing " + name,
+    )
+  }
+  // Completeness is opt-in: the partial synthetic trees above stay valid without it and fail with it.
+  expect(() => checkManifests(declarations(), rules)).not.toThrow()
+  expect(() => checkManifests(declarations(), rules, { requireCompleteWorkspace: true })).toThrow(
+    "G4 incomplete workspace",
+  )
+})
+
+test("G1–G4: every mutation category fails closed against the synthetic complete workspace", () => {
+  proveGate(completeWorkspace())
+})
+
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))(
+  "G1–G4: the real codepuppy-desktop workspace passes and every mutation category fails closed against it",
+  () => {
+    const real = readWorkspaceSources(realWorkspaceRoot)
+    expect(real.has("Cargo.lock")).toBe(true)
+    proveGate(real)
+  },
+)

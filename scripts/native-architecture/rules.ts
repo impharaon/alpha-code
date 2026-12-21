@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { posix } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { join, posix } from "node:path"
 import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
 
@@ -264,13 +265,33 @@ export function checkRepoManifestLocations(
   }
 }
 
-export function checkManifests(files: Map<string, string>, rules: ReturnType<typeof checkPolicy>) {
+// The gate and its tests read the same inputs: every Cargo manifest, lockfile and Rust source outside target/.
+export function readWorkspaceSources(workspace: string) {
+  const files = new Map<string, string>()
+  if (!existsSync(workspace)) return files
+  for (const file of new Bun.Glob("**/{Cargo.toml,Cargo.lock,*.rs}").scanSync({ cwd: workspace, dot: true })) {
+    if (!file.startsWith("target/")) files.set(file, readFileSync(join(workspace, file), "utf8"))
+  }
+  return files
+}
+
+export function checkManifests(
+  files: Map<string, string>,
+  rules: ReturnType<typeof checkPolicy>,
+  options?: { requireCompleteWorkspace?: boolean },
+) {
   const manifests = new Map<string, Manifest>()
   for (const [file, raw] of files) {
     if (file === "Cargo.toml" || file.endsWith("/Cargo.toml")) manifests.set(file, Bun.TOML.parse(raw) as Manifest)
   }
   const root = manifests.get("Cargo.toml")
   assert(root?.workspace && !root.package, "G4 expected a virtual workspace in codepuppy-desktop/Cargo.toml")
+  if (options?.requireCompleteWorkspace) {
+    // Checked before edges so a partial tree names every absent crate instead of the first dangling path.
+    const named = new Set([...manifests.values()].map(manifest => manifest.package?.name))
+    const missing = [...rules.layers.keys()].filter(name => !named.has(name))
+    assert(missing.length === 0, "G4 incomplete workspace: missing " + missing.join(", "))
+  }
   for (const [alias, spec] of Object.entries(root.workspace.dependencies ?? {})) {
     const to = typeof spec === "string" ? alias : spec.package ?? alias
     assert(!rules.policy.engine_process_only.includes(to), "G4 Cargo.toml workspace.dependencies." + alias)

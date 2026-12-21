@@ -1,0 +1,393 @@
+//! The model picker rendered from the models domain's decisions, filtered by search text, and
+//! the intents its controls produce.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::I18nKey;
+use codepuppy_contracts::models::{ModelId, PreflightBlockReason};
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
+use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
+
+use super::*;
+
+fn key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
+    ModelKey { source, provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
+}
+
+fn variant(id: &str) -> ReasoningVariantId {
+    ReasoningVariantId::new(id).unwrap()
+}
+
+fn row(key: ModelKey, name: &str) -> PickerRow {
+    PickerRow { key, name: String::from(name), unavailable: None, image_input: false, reasoning: false }
+}
+
+fn custom(id: &str, name: &str, enabled: bool) -> CustomProviderRow {
+    CustomProviderRow { provider_id: ProviderId::new(id).unwrap(), display_name: String::from(name), enabled }
+}
+
+/// Signed out: the platform model is kept but needs a sign-in; BYOK and custom models stay usable.
+fn props() -> PickerProps {
+    PickerProps {
+        readiness: Readiness::Ready,
+        rows: vec![
+            PickerRow {
+                unavailable: Some(SelectedInvalidReason::NeedsLogin),
+                reasoning: true,
+                ..row(key(ModelSource::Platform, "codepuppy", "deepseek-v4-flash"), "DeepSeek V4 Flash")
+            },
+            PickerRow {
+                image_input: true,
+                reasoning: true,
+                ..row(key(ModelSource::Byok, "deepseek-byok", "deepseek-reasoner"), "DeepSeek Reasoner")
+            },
+            row(key(ModelSource::Custom, "lab", "qwen3-coder"), "Qwen3 Coder"),
+            row(key(ModelSource::Custom, "lab", "glm-5"), "GLM 5"),
+        ],
+        selected: Some(key(ModelSource::Byok, "deepseek-byok", "deepseek-reasoner")),
+        query: String::new(),
+        variant_choices: vec![variant("低"), variant("高")],
+        variant: Some(variant("高")),
+        send_block: None,
+        recovery: None,
+        custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
+    }
+}
+
+fn names(tree: &Node, list: &str) -> Vec<String> {
+    match tree.find(list) {
+        Some(Node::Listbox { choices, .. }) => choices
+            .iter()
+            .map(|choice| match &choice.label {
+                ChoiceLabel::Text(text) => text.clone(),
+                ChoiceLabel::Message(message) => (*message).to_owned(),
+            })
+            .collect(),
+        Some(other) => panic!("{list} is not a listbox: {other:?}"),
+        None => Vec::new(),
+    }
+}
+
+fn missing(tree: &Node) -> BTreeSet<&'static str> {
+    Locale::ALL.iter().flat_map(|locale| I18nCatalog::new(*locale).missing_keys(tree)).collect()
+}
+
+#[test]
+fn every_state_validates_and_only_the_pending_keys_are_unresolved() {
+    let pending: BTreeSet<&str> = PENDING_MESSAGES.into_iter().collect();
+    assert_eq!(pending.len(), PENDING_MESSAGES.len(), "pending keys are unique");
+    for message in PENDING_MESSAGES {
+        assert!(I18nKey::new(message).is_ok(), "{message}");
+    }
+    let blocked = PickerProps {
+        send_block: Some(SendBlockReason::Preflight(PreflightBlockReason::PlatformNeedsLogin)),
+        recovery: Some(RecoveryLink::SignIn),
+        ..props()
+    };
+    let states = [
+        props(),
+        blocked.clone(),
+        PickerProps { recovery: Some(RecoveryLink::OpenAccount), ..blocked.clone() },
+        PickerProps { send_block: Some(SendBlockReason::NoModel), recovery: None, ..props() },
+        PickerProps { readiness: Readiness::Loading, rows: Vec::new(), selected: None, ..props() },
+        PickerProps { query: String::from("没有这个模型"), ..props() },
+        PickerProps { variant_choices: Vec::new(), variant: None, custom_providers: Vec::new(), ..props() },
+    ];
+    for state in &states {
+        let tree = view_picker(state);
+        assert_eq!(tree.validate(), Ok(()), "{state:?}");
+        assert!(missing(&tree).is_subset(&pending), "{state:?}: {:?}", missing(&tree));
+    }
+    // With every control shown, the unresolved keys are exactly the pending list: a key the
+    // catalog gains must leave it, and nothing else may go untranslated.
+    assert_eq!(missing(&view_picker(&blocked)), pending);
+}
+
+#[test]
+fn rows_are_grouped_by_source_with_the_domain_verdicts() {
+    let tree = view_picker(&props());
+    for (section, title) in [
+        ("models/group-platform", "models.source.platform"),
+        ("models/group-byok", "models.source.byok"),
+        ("models/group-custom", "models.source.custom"),
+    ] {
+        assert!(matches!(tree.find(section), Some(Node::Section { title_message, .. }) if *title_message == title));
+    }
+    let Some(Node::Listbox { choices, .. }) = tree.find("models/picker-list-platform") else { panic!() };
+    assert!(!choices[0].enabled, "needs a sign-in: shown, not choosable");
+    let Some(Node::Listbox { choices, .. }) = tree.find("models/picker-list-byok") else { panic!() };
+    assert!(choices[0].enabled && choices[0].selected);
+    assert_eq!(names(&tree, "models/picker-list-custom"), ["Qwen3 Coder", "GLM 5"]);
+    let loading = view_picker(&PickerProps { readiness: Readiness::Loading, ..props() });
+    assert!(loading.find("models/picker-loading").is_some());
+    assert!(loading.find("models/group-byok").is_none());
+}
+
+#[test]
+fn search_matches_name_reference_and_group_name_in_either_language() {
+    let all = props();
+    let hits = |query: &str| -> Vec<String> {
+        all.rows.iter().filter(|row| matches_query(row, query)).map(|row| row.name.clone()).collect()
+    };
+    assert_eq!(hits(""), ["DeepSeek V4 Flash", "DeepSeek Reasoner", "Qwen3 Coder", "GLM 5"]);
+    assert_eq!(hits("  "), hits(""), "a blank query matches everything");
+    assert_eq!(hits(" qwen3 "), ["Qwen3 Coder"], "trimmed, case-insensitive name match");
+    assert_eq!(hits("deepseek-byok/deepseek-r"), ["DeepSeek Reasoner"], "provider/model reference");
+    assert_eq!(hits("LAB/GLM"), ["GLM 5"]);
+    assert_eq!(hits("自定义"), ["Qwen3 Coder", "GLM 5"], "group name, Chinese");
+    assert_eq!(hits("custom endpoint"), ["Qwen3 Coder", "GLM 5"], "group name, English");
+    assert_eq!(hits("直连"), ["DeepSeek Reasoner"]);
+    assert_eq!(hits("v4-flash"), ["DeepSeek V4 Flash"]);
+    assert_eq!(hits("没有这个模型"), Vec::<String>::new());
+
+    let filtered = view_picker(&PickerProps { query: String::from("glm"), ..props() });
+    assert_eq!(names(&filtered, "models/picker-list-custom"), ["GLM 5"]);
+    assert!(filtered.find("models/group-platform").is_none(), "groups without a match are not shown");
+    assert!(filtered.find("models/group-byok").is_none());
+    assert!(matches!(filtered.find(SEARCH_KEY), Some(Node::TextInput { value, editable: true, .. }) if value == "glm"));
+    let nothing = view_picker(&PickerProps { query: String::from("没有这个模型"), ..props() });
+    assert!(GROUPS.iter().all(|group| nothing.find(group.section).is_none()));
+    assert!(nothing.find("models/custom").is_some(), "the endpoint list does not filter by model search");
+}
+
+#[test]
+fn choosing_follows_the_filtered_rows_and_never_picks_an_unavailable_model() {
+    let filtered = PickerProps { query: String::from("glm"), ..props() };
+    assert_eq!(
+        picker_intent_action(&filtered, UiIntent::Choose { listbox: "models/picker-list-custom", index: 0 }),
+        Some(PickerAction::Select(key(ModelSource::Custom, "lab", "glm-5"))),
+        "position 0 of the filtered list, not of all custom rows"
+    );
+    let all = props();
+    assert_eq!(
+        picker_intent_action(&all, UiIntent::Choose { listbox: "models/picker-list-custom", index: 0 }),
+        Some(PickerAction::Select(key(ModelSource::Custom, "lab", "qwen3-coder")))
+    );
+    assert_eq!(picker_intent_action(&all, UiIntent::Choose { listbox: "models/picker-list-platform", index: 0 }), None);
+    assert_eq!(picker_intent_action(&all, UiIntent::Choose { listbox: "models/picker-list-byok", index: 1 }), None);
+    assert_eq!(picker_intent_action(&all, UiIntent::Choose { listbox: "models/list-byok", index: 0 }), None);
+}
+
+#[test]
+fn the_selected_model_shows_its_badges() {
+    let tree = view_picker(&props());
+    assert!(
+        matches!(tree.find("models/picker-selected-name"), Some(Node::Text { text, .. }) if text == "DeepSeek Reasoner")
+    );
+    assert!(matches!(
+        tree.find("models/badge-image"),
+        Some(Node::Badge { tone: Tone::Info, label: ChoiceLabel::Message("models.badge.image"), .. })
+    ));
+    assert!(tree.find("models/badge-reasoning").is_some());
+    assert!(tree.find("models/badge-unavailable").is_none());
+
+    let kept = PickerProps { selected: Some(key(ModelSource::Platform, "codepuppy", "deepseek-v4-flash")), ..props() };
+    let tree = view_picker(&kept);
+    assert!(matches!(
+        tree.find("models/badge-unavailable"),
+        Some(Node::Badge { tone: Tone::Warning, label: ChoiceLabel::Message("models.selected.needs-login"), .. })
+    ));
+    assert!(tree.find("models/badge-image").is_none());
+
+    let gone = PickerProps { selected: Some(key(ModelSource::Custom, "old", "model")), ..props() };
+    assert!(
+        matches!(view_picker(&gone).find("models/picker-selected-name"), Some(Node::Text { text, .. }) if text == "old/model")
+    );
+}
+
+#[test]
+fn reasoning_variants_offer_the_default_level_first() {
+    let props = props();
+    let tree = view_picker(&props);
+    let Some(Node::Tabs { tabs, label_message, .. }) = tree.find("models/variant") else { panic!() };
+    assert_eq!(*label_message, "models.variant.label");
+    assert_eq!(tabs[0].label, ChoiceLabel::Message("models.variant.default"));
+    assert_eq!(tabs.iter().map(|tab| tab.selected).collect::<Vec<_>>(), [false, false, true]);
+    let choose = |index| picker_intent_action(&props, UiIntent::Choose { listbox: "models/variant", index });
+    assert_eq!(choose(0), Some(PickerAction::SelectVariant(None)));
+    assert_eq!(choose(1), Some(PickerAction::SelectVariant(Some(variant("低")))));
+    assert_eq!(choose(2), Some(PickerAction::SelectVariant(Some(variant("高")))));
+    assert_eq!(choose(3), None);
+    let default = view_picker(&PickerProps { variant: None, ..props.clone() });
+    let Some(Node::Tabs { tabs, .. }) = default.find("models/variant") else { panic!() };
+    assert!(tabs[0].selected);
+    let none = view_picker(&PickerProps { variant_choices: Vec::new(), variant: None, ..props });
+    assert!(none.find("models/variant").is_none(), "a model without variants shows no selector");
+}
+
+#[test]
+fn a_blocked_send_names_the_reason_and_offers_the_domain_recovery() {
+    let blocked = PickerProps {
+        send_block: Some(SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin)),
+        recovery: Some(RecoveryLink::SignIn),
+        ..props()
+    };
+    let tree = view_picker(&blocked);
+    assert!(matches!(
+        tree.find("models/picker-send-blocked"),
+        Some(Node::Alert { message: "models.selected.needs-login", .. })
+    ));
+    assert!(matches!(tree.find("models/picker-recovery"), Some(Node::Button { command: "account.sign-in", .. })));
+    let account = view_picker(&PickerProps { recovery: Some(RecoveryLink::OpenAccount), ..blocked.clone() });
+    assert!(matches!(account.find("models/picker-recovery"), Some(Node::Button { command: "account.open", .. })));
+    let no_recovery = view_picker(&PickerProps { recovery: None, ..blocked.clone() });
+    assert!(no_recovery.find("models/picker-recovery").is_none());
+    let unblocked = view_picker(&PickerProps { send_block: None, ..blocked.clone() });
+    assert!(unblocked.find("models/picker-send-blocked").is_none());
+    assert!(unblocked.find("models/picker-recovery").is_none(), "no recovery without a block");
+    for command in ["account.sign-in", "account.open"] {
+        assert_eq!(picker_intent_action(&blocked, UiIntent::Command(command)), None, "the shell routes it");
+    }
+}
+
+#[test]
+fn custom_endpoints_can_be_added_toggled_and_removed() {
+    let props = props();
+    let tree = view_picker(&props);
+    assert!(
+        matches!(tree.find("models/custom-enabled"), Some(Node::ActionList { entries, .. }) if entries == &["实验室网关"])
+    );
+    assert!(
+        matches!(tree.find("models/custom-disabled"), Some(Node::ActionList { entries, .. }) if entries == &["家里的节点"])
+    );
+    let choose = |listbox, index| picker_intent_action(&props, UiIntent::Choose { listbox, index });
+    let lab = ProviderId::new("lab").unwrap();
+    let home = ProviderId::new("home-lab").unwrap();
+    assert_eq!(
+        choose("models/custom-enabled", 0),
+        Some(PickerAction::ToggleCustomProvider { provider_id: lab.clone(), enabled: false })
+    );
+    assert_eq!(choose("models/custom-enabled", 1), Some(PickerAction::RemoveCustomProvider(lab)));
+    assert_eq!(
+        choose("models/custom-disabled", 0),
+        Some(PickerAction::ToggleCustomProvider { provider_id: home.clone(), enabled: true })
+    );
+    assert_eq!(choose("models/custom-disabled", 1), Some(PickerAction::RemoveCustomProvider(home)));
+    assert_eq!(choose("models/custom-disabled", 2), None);
+    assert_eq!(
+        picker_intent_action(&props, UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND)),
+        Some(PickerAction::AddCustomProvider)
+    );
+    assert_eq!(picker_intent_action(&props, UiIntent::Command("models.picker.toggle")), None);
+    let empty = view_picker(&PickerProps { custom_providers: Vec::new(), ..props });
+    assert!(empty.find("models/custom-enabled").is_none() && empty.find("models/custom-disabled").is_none());
+    assert!(empty.find("models/custom-add").is_some(), "adding is always offered");
+}
+
+#[test]
+fn search_edits_produce_the_next_query() {
+    let props = PickerProps { query: String::from("qw"), ..props() };
+    assert_eq!(
+        edit_search(&props, SearchEdit::Append(String::from("en"))),
+        PickerAction::SetSearchQuery("qwen".into())
+    );
+    assert_eq!(edit_search(&props, SearchEdit::DeleteBackward), PickerAction::SetSearchQuery("q".into()));
+    assert_eq!(edit_search(&props, SearchEdit::Clear), PickerAction::SetSearchQuery(String::new()));
+    let chinese = PickerProps { query: String::from("自定"), ..props };
+    assert_eq!(edit_search(&chinese, SearchEdit::DeleteBackward), PickerAction::SetSearchQuery("自".into()));
+}
+
+struct Window {
+    node: Node,
+    locale: Locale,
+    intents: Vec<UiIntent>,
+}
+
+fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let catalog = I18nCatalog::new(window.locale);
+    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
+        w.intents.push(intent);
+    })
+}
+
+fn runtime(props: &PickerProps, locale: Locale) -> Runtime<Window> {
+    let window = Window { node: view_picker(props), locale, intents: Vec::new() };
+    let mut rt = Runtime::new(window, window_view, (720.0, 2400.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|info| info.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.state.intents.last().copied()
+}
+
+#[test]
+fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
+    let props = PickerProps {
+        send_block: Some(SendBlockReason::Preflight(PreflightBlockReason::PlatformNeedsLogin)),
+        recovery: Some(RecoveryLink::SignIn),
+        ..props()
+    };
+    let mut rt = runtime(&props, Locale::ZhCn);
+    assert_eq!(element(&rt, SEARCH_KEY).role, "textbox");
+    for (key, role, label) in [
+        ("models/group-platform", "group", Some("Code Puppy 模型")),
+        ("models/group-platform:title", "heading", None),
+        ("models/group-byok", "group", Some("国内直连 · 自带密钥")),
+        ("models/group-custom", "group", Some("自定义节点")),
+        ("models/picker-list-byok", "listbox", Some("可用模型")),
+        ("models/picker-option-byok", "option", Some("DeepSeek Reasoner")),
+        ("models/picker-option-custom#0", "option", Some("Qwen3 Coder")),
+        ("models/picker-option-custom#1", "option", Some("GLM 5")),
+        ("models/badge-image", "status", None),
+        ("models/badge-reasoning", "status", None),
+        ("models/variant", "tablist", None),
+        ("models/variant-option#0", "tab", None),
+        ("models/variant-option#2", "tab", Some("高")),
+        ("models/picker-send-blocked", "alert", None),
+        ("models/picker-recovery", "button", Some("登录 Code Puppy")),
+        ("models/custom", "group", Some("自定义节点")),
+        ("models/custom-enabled", "list", None),
+        ("models/custom-enabled#0", "listitem", Some("实验室网关")),
+        ("models/custom-disabled#0", "listitem", Some("家里的节点")),
+        ("models/custom-add", "button", None),
+    ] {
+        let info = element(&rt, key);
+        assert_eq!(info.role, role, "{key}");
+        if let Some(label) = label {
+            assert_eq!(info.label.as_deref(), Some(label), "{key}");
+        }
+    }
+    assert!(element(&rt, "models/picker-option-platform").disabled, "needs a sign-in: not choosable");
+    assert!(!element(&rt, "models/picker-option-byok").disabled);
+
+    let intent = press(&mut rt, "models/picker-option-custom#1").unwrap();
+    assert_eq!(
+        picker_intent_action(&props, intent),
+        Some(PickerAction::Select(key(ModelSource::Custom, "lab", "glm-5")))
+    );
+    let intent = press(&mut rt, "models/variant-option#0").unwrap();
+    assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::SelectVariant(None)));
+    let intent = press(&mut rt, "models/custom-enabled#0:remove").unwrap();
+    assert_eq!(
+        picker_intent_action(&props, intent),
+        Some(PickerAction::RemoveCustomProvider(ProviderId::new("lab").unwrap()))
+    );
+    let intent = press(&mut rt, "models/custom-disabled#0:toggle").unwrap();
+    assert_eq!(
+        picker_intent_action(&props, intent),
+        Some(PickerAction::ToggleCustomProvider { provider_id: ProviderId::new("home-lab").unwrap(), enabled: true })
+    );
+    let intent = press(&mut rt, "models/custom-add").unwrap();
+    assert_eq!(picker_intent_action(&props, intent), Some(PickerAction::AddCustomProvider));
+    let intent = press(&mut rt, "models/picker-recovery").unwrap();
+    assert_eq!(intent.command(), Some(Command::AccountSignIn), "the recovery is the shell's sign-in");
+    assert_eq!(picker_intent_action(&props, intent), None);
+
+    let english = runtime(&props, Locale::EnUs);
+    assert_eq!(element(&english, "models/group-custom").label.as_deref(), Some("Custom endpoint"));
+    assert_eq!(element(&english, "models/picker-recovery").label.as_deref(), Some("Sign in to Code Puppy"));
+}

@@ -1,0 +1,1906 @@
+//! Typed codecs and correlation for the three sidecar message families (design §4.3, T11;
+//! contracts `SidecarControlMessage`, `CodePuppySidecarInbound`, `ConnectorLaunchSidecarMessage`).
+//!
+//! Every message travels in one control frame built by [`PipeMultiplexer`]; the envelope header
+//! owns the generation, the request id and the kind. The body members differ per family:
+//!
+//! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle) carries native bodies; the
+//!   envelope `requestId` is the correlation id of requests such as the write probe.
+//! - Family 2 (`codepuppy.*`) carries the TypeScript body verbatim, including its integer `id`
+//!   and, where the TypeScript message has one, its `type`. Decoding checks that `id` equals the
+//!   envelope `requestId` and `type` equals the envelope kind. The native-source sync reply has
+//!   no `type` member (DESIGN-local-plugin-install §4.6); only its envelope kind names it.
+//! - Family 3 (connector launch and pinned files) carries native bodies.
+//!
+//! Requests the sidecar sends are admitted into an [`InboundRequestLedger`] and answered at most
+//! once, by the generation that received them. No public type exposes an untyped JSON value.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use codepuppy_contracts::entities::{
+    CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
+};
+use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
+use codepuppy_platform::HostTarget;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
+
+/// Envelope kinds of every message of the three families.
+pub mod kind {
+    // Family 1, host → sidecar.
+    pub const START: &str = "start";
+    pub const FENCE_REVISION: &str = "fence-revision";
+    pub const CREDENTIALS_SNAPSHOT: &str = "credentials.snapshot";
+    pub const EGRESS_PROXY: &str = "egress-proxy";
+    pub const PROJECT_CONFIG_VIEW_REPLY: &str = "project-config-view-reply";
+    pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
+    pub const SHUTDOWN: &str = "shutdown";
+    // Family 1, sidecar → host.
+    pub const READY: &str = "ready";
+    pub const HEARTBEAT: &str = "engine.heartbeat";
+    pub const WRITE_PROBE: &str = "write-probe";
+    pub const PROJECT_CONFIG_VIEW: &str = "project-config-view";
+    pub const FATAL_STARTUP_ERROR: &str = "fatal-startup-error";
+    // Family 2.
+    pub const HOST_CODE_BEGIN: &str = "host-code.begin";
+    pub const HOST_CODE_BEGIN_REPLY: &str = "host-code.begin.reply";
+    pub const HOST_CODE_SETTLE: &str = "host-code.settle";
+    pub const HOST_CODE_SETTLE_REPLY: &str = "host-code.settle.reply";
+    pub const HUB_VIEW_REQUEST: &str = "codepuppy.hub.view.request";
+    pub const HUB_VIEW_REPLY: &str = "codepuppy.hub.view.reply";
+    pub const HUB_STATUS_REQUEST: &str = "codepuppy.hub.status.request";
+    pub const HUB_STATUS_REPLY: &str = "codepuppy.hub.status.reply";
+    pub const HUB_INSTALL_SUBJECT_REQUEST: &str = "codepuppy.hub.install-subject.request";
+    pub const HUB_INSTALL_SUBJECT_REPLY: &str = "codepuppy.hub.install-subject.reply";
+    pub const WRITE_SCOPE_REQUEST: &str = "codepuppy.write-scope.request";
+    pub const WRITE_SCOPE_REPLY: &str = "codepuppy.write-scope.reply";
+    pub const CLOUD_ACCESS_GET: &str = "codepuppy.cloud.access.get";
+    pub const CLOUD_ACCESS: &str = "codepuppy.cloud.access";
+    pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
+    pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
+    pub const PACKAGE_SOURCE: &str = "codepuppy.package.source";
+    /// Envelope-only: the body of this reply has no `type` member.
+    pub const PACKAGE_SOURCE_REPLY: &str = "codepuppy.package.source.reply";
+    pub const UNATTENDED_LIVE: &str = "codepuppy.unattended.live";
+    pub const UNATTENDED_ACK: &str = "codepuppy.unattended.ack";
+    // Family 3.
+    pub const CONNECTOR_LAUNCH_CONTEXT: &str = "codepuppy.connector.launch-context";
+    pub const PINNED_FILE_ENSURE: &str = "codepuppy.pinned-file.ensure";
+    pub const PINNED_FILE_RESULT: &str = "codepuppy.pinned-file.result";
+}
+
+/// Why a message could not be built, decoded or answered.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WireError {
+    #[error(transparent)]
+    Mux(#[from] MuxError),
+    #[error(transparent)]
+    Frame(#[from] PipeFrameError),
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    #[error(transparent)]
+    Start(#[from] StartRefusal),
+    #[error("unknown control kind {0}")]
+    UnknownKind(String),
+    #[error("the {kind} body is malformed")]
+    MalformedBody { kind: String },
+    #[error("the body id {body} does not match the envelope request id {envelope}")]
+    IdMismatch { envelope: u64, body: u64 },
+    #[error("the body type {body:?} does not match the envelope kind {envelope}")]
+    TypeMismatch { envelope: String, body: String },
+    #[error("{0} is not supported by this codec yet")]
+    Unsupported(&'static str),
+    #[error("the field {0} is invalid")]
+    InvalidField(&'static str),
+    #[error("an untrusted project view would carry executable definitions")]
+    UntrustedExecutable,
+    #[error("channel {0} is not an open stream")]
+    StreamNotOpen(u32),
+}
+
+fn malformed(kind: &str) -> WireError {
+    WireError::MalformedBody { kind: kind.to_owned() }
+}
+
+fn decode_body<B: DeserializeOwned>(kind: &str, payload: &[u8]) -> Result<B, WireError> {
+    serde_json::from_slice(payload).map_err(|_| malformed(kind))
+}
+
+// ── Family 1: host → sidecar ────────────────────────────────────────────────────────────────
+
+/// How a host contains the engine process.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ProcessFence {
+    /// macOS: the engine runs under this compiled Seatbelt profile.
+    Seatbelt { profile: String },
+    /// Windows: the engine runs inside a Job Object.
+    JobObject,
+}
+
+impl fmt::Debug for ProcessFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Seatbelt { profile } => write!(f, "Seatbelt({} bytes)", profile.len()),
+            Self::JobObject => f.write_str("JobObject"),
+        }
+    }
+}
+
+/// Why the host refuses to launch an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StartRefusal {
+    #[error("a fenced macOS engine needs a non-empty Seatbelt profile")]
+    SeatbeltProfileMissing,
+    #[error("a Seatbelt profile was given for a host that has no Seatbelt")]
+    SeatbeltProfileOnNonMac,
+    #[error("this host has no process fence and a fence is required")]
+    FenceUnavailable,
+    #[error("the listen address is invalid")]
+    InvalidListenAddress,
+}
+
+/// Inputs of one engine start.
+#[derive(Clone, Debug)]
+pub struct StartCommandInput {
+    pub host_target: HostTarget,
+    /// The permissions owner decided this engine must run fenced.
+    pub fence_required: bool,
+    pub seatbelt_profile: Option<String>,
+    pub hostname: String,
+    pub port: u16,
+    pub password: Redacted<String>,
+    pub credentials: CredentialsTable,
+}
+
+/// The start command. Only [`StartCommand::build`] makes one, and it refuses a fenced macOS
+/// engine without a Seatbelt profile; encoding checks the same invariant again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartCommand {
+    host_target: HostTarget,
+    fence_required: bool,
+    hostname: String,
+    port: u16,
+    password: Redacted<String>,
+    fence: Option<ProcessFence>,
+    credentials: CredentialsTable,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartBody<'a> {
+    hostname: &'a str,
+    port: u16,
+    password: &'a Redacted<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fence: Option<&'a ProcessFence>,
+    credentials: &'a CredentialsTable,
+}
+
+fn plan_fence(
+    host_target: HostTarget,
+    fence_required: bool,
+    profile: Option<&str>,
+) -> Result<Option<ProcessFence>, StartRefusal> {
+    let profile = profile.filter(|profile| !profile.trim().is_empty());
+    match host_target {
+        HostTarget::MacOs => match (fence_required, profile) {
+            (true, None) => Err(StartRefusal::SeatbeltProfileMissing),
+            (_, Some(profile)) => Ok(Some(ProcessFence::Seatbelt { profile: profile.to_owned() })),
+            (false, None) => Ok(None),
+        },
+        HostTarget::Windows | HostTarget::Linux | HostTarget::Other if profile.is_some() => {
+            Err(StartRefusal::SeatbeltProfileOnNonMac)
+        }
+        HostTarget::Windows => Ok(fence_required.then_some(ProcessFence::JobObject)),
+        HostTarget::Linux | HostTarget::Other if fence_required => Err(StartRefusal::FenceUnavailable),
+        HostTarget::Linux | HostTarget::Other => Ok(None),
+    }
+}
+
+impl StartCommand {
+    pub fn build(input: StartCommandInput) -> Result<StartCommand, StartRefusal> {
+        if input.hostname.trim().is_empty() || input.hostname.chars().any(char::is_whitespace) || input.port == 0 {
+            return Err(StartRefusal::InvalidListenAddress);
+        }
+        let fence = plan_fence(input.host_target, input.fence_required, input.seatbelt_profile.as_deref())?;
+        Ok(StartCommand {
+            host_target: input.host_target,
+            fence_required: input.fence_required,
+            hostname: input.hostname,
+            port: input.port,
+            password: input.password,
+            fence,
+            credentials: input.credentials,
+        })
+    }
+
+    pub fn fence(&self) -> Option<&ProcessFence> {
+        self.fence.as_ref()
+    }
+
+    fn check_fence(&self) -> Result<(), StartRefusal> {
+        let profile = match &self.fence {
+            Some(ProcessFence::Seatbelt { profile }) => Some(profile.as_str()),
+            _ => None,
+        };
+        let planned = plan_fence(self.host_target, self.fence_required, profile)?;
+        if planned.as_ref() == self.fence.as_ref() { Ok(()) } else { Err(StartRefusal::SeatbeltProfileMissing) }
+    }
+
+    pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
+        self.check_fence()?;
+        let body = StartBody {
+            hostname: &self.hostname,
+            port: self.port,
+            password: &self.password,
+            fence: self.fence.as_ref(),
+            credentials: &self.credentials,
+        };
+        Ok(mux.notify(kind::START, &body)?)
+    }
+}
+
+/// Who may receive one credential (`CodePuppyCredentialEntry.use`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CredentialUse {
+    Inline,
+    Package { key: String },
+    Connector { server: String },
+}
+
+/// One credential, keyed by the resolved absolute path its `{file:}` references use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRefEntry {
+    key: String,
+    value: Redacted<String>,
+    usage: CredentialUse,
+}
+
+impl CredentialRefEntry {
+    /// The key must be an absolute normalised path; package and connector uses name their
+    /// receiver.
+    pub fn new(key: impl Into<String>, value: Redacted<String>, usage: CredentialUse) -> Result<Self, WireError> {
+        let key = key.into();
+        CanonicalDirectory::new(key.clone()).map_err(|_| WireError::InvalidField("credential key"))?;
+        let named = match &usage {
+            CredentialUse::Inline => true,
+            CredentialUse::Package { key: receiver } | CredentialUse::Connector { server: receiver } => {
+                !receiver.is_empty()
+            }
+        };
+        if !named {
+            return Err(WireError::InvalidField("credential use"));
+        }
+        Ok(Self { key, value, usage })
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+/// The whole credential table handed to the engine (`{}` is valid).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialsTable {
+    entries: Vec<CredentialRefEntry>,
+}
+
+impl CredentialsTable {
+    /// Two entries for one key are refused.
+    pub fn new(entries: Vec<CredentialRefEntry>) -> Result<Self, WireError> {
+        let mut seen = BTreeSet::new();
+        if !entries.iter().all(|entry| seen.insert(entry.key.clone())) {
+            return Err(WireError::InvalidField("duplicate credential key"));
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Serialize)]
+struct CredentialWire<'a> {
+    value: &'a Redacted<String>,
+    #[serde(rename = "use")]
+    usage: &'a CredentialUse,
+}
+
+impl Serialize for CredentialsTable {
+    /// The `CodePuppyCredentials` record form: `{ "<key>": { value, use } }`.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for entry in &self.entries {
+            map.serialize_entry(&entry.key, &CredentialWire { value: &entry.value, usage: &entry.usage })?;
+        }
+        map.end()
+    }
+}
+
+/// A credential table pushed after a renewal; `revision` orders pushes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsSnapshot {
+    pub revision: u64,
+    pub credentials: CredentialsTable,
+}
+
+/// The directories the fenced engine may write after this revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FenceRevision {
+    pub revision: u64,
+    pub writable_roots: Vec<CanonicalDirectory>,
+}
+
+/// The loopback egress proxy the engine's outbound requests go through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressProxyEnv {
+    proxy_url: String,
+    bypass: Vec<String>,
+}
+
+impl EgressProxyEnv {
+    pub fn new(proxy_url: impl Into<String>, bypass: Vec<String>) -> Result<Self, WireError> {
+        let proxy_url = proxy_url.into();
+        let scheme = proxy_url.starts_with("http://") || proxy_url.starts_with("https://");
+        if !scheme || proxy_url.chars().any(char::is_whitespace) {
+            return Err(WireError::InvalidField("proxy url"));
+        }
+        if bypass.iter().any(|host| host.is_empty() || host.chars().any(char::is_whitespace)) {
+            return Err(WireError::InvalidField("proxy bypass"));
+        }
+        Ok(Self { proxy_url, bypass })
+    }
+}
+
+/// Stop request; the sidecar closes its engine within `grace_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShutdownCommand {
+    pub grace_ms: u32,
+}
+
+/// Kind of a project-config entry withheld from an untrusted project (`WITHHELD_KINDS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WithheldKind {
+    Mcp,
+    Plugin,
+    CommandRun,
+}
+
+/// An entry the view withholds: its name and file, never its value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct WithheldItem {
+    pub kind: WithheldKind,
+    pub name: String,
+    pub file: String,
+}
+
+/// An executable project definition (MCP server, plugin target or command).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExecutableDefinition {
+    pub name: String,
+    pub file: String,
+    pub definition: JsonDocument,
+}
+
+/// The project's config sections as read, before the trust decision applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectConfigSections {
+    pub instructions: Vec<String>,
+    pub skills: Vec<String>,
+    pub agents: Vec<String>,
+    pub mcp: Vec<ExecutableDefinition>,
+    pub plugins: Vec<ExecutableDefinition>,
+    pub commands: Vec<ExecutableDefinition>,
+}
+
+/// What the engine may load from one project (`project-opencode-config-trust`). An untrusted
+/// project never receives MCP, plugin or command definitions; they are listed as withheld.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectConfigTrustView {
+    instructions: Vec<String>,
+    skills: Vec<String>,
+    agents: Vec<String>,
+    mcp: Vec<ExecutableDefinition>,
+    plugins: Vec<ExecutableDefinition>,
+    commands: Vec<ExecutableDefinition>,
+    withheld: Vec<WithheldItem>,
+}
+
+impl ProjectConfigTrustView {
+    pub fn project(trusted: bool, sections: ProjectConfigSections) -> Self {
+        let ProjectConfigSections { instructions, skills, agents, mcp, plugins, commands } = sections;
+        if trusted {
+            return Self { instructions, skills, agents, mcp, plugins, commands, withheld: Vec::new() };
+        }
+        let withhold = |kind: WithheldKind, items: Vec<ExecutableDefinition>| {
+            items.into_iter().map(move |item| WithheldItem { kind, name: item.name, file: item.file })
+        };
+        let mut withheld: Vec<WithheldItem> = withhold(WithheldKind::Mcp, mcp)
+            .chain(withhold(WithheldKind::Plugin, plugins))
+            .chain(withhold(WithheldKind::CommandRun, commands))
+            .collect();
+        withheld.sort();
+        withheld.dedup();
+        Self { instructions, skills, agents, mcp: Vec::new(), plugins: Vec::new(), commands: Vec::new(), withheld }
+    }
+
+    fn carries_executables(&self) -> bool {
+        !(self.mcp.is_empty() && self.plugins.is_empty() && self.commands.is_empty())
+    }
+
+    pub fn withheld(&self) -> &[WithheldItem] {
+        &self.withheld
+    }
+}
+
+/// Reply to a [`ProjectConfigViewRequest`]; its request id is the envelope's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectConfigViewReply {
+    directory: CanonicalDirectory,
+    trusted: bool,
+    allowed_sections: ProjectConfigTrustView,
+}
+
+impl ProjectConfigViewReply {
+    pub fn new(directory: CanonicalDirectory, trusted: bool, sections: ProjectConfigSections) -> Self {
+        Self { directory, trusted, allowed_sections: ProjectConfigTrustView::project(trusted, sections) }
+    }
+
+    pub fn trusted(&self) -> bool {
+        self.trusted
+    }
+
+    pub fn allowed_sections(&self) -> &ProjectConfigTrustView {
+        &self.allowed_sections
+    }
+}
+
+/// Outcome of a workspace write probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteProbeOutcome {
+    Writable,
+    Denied,
+    Unknown,
+}
+
+/// Reply to a [`WorkspaceWriteProbe`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWriteProbeReply {
+    pub outcome: WriteProbeOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Family-1 notifications from the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostNotice {
+    FenceRevision(FenceRevision),
+    Credentials(CredentialsSnapshot),
+    EgressProxy(EgressProxyEnv),
+    Shutdown(ShutdownCommand),
+}
+
+impl HostNotice {
+    pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
+        Ok(match self {
+            Self::FenceRevision(body) => mux.notify(kind::FENCE_REVISION, body)?,
+            Self::Credentials(body) => mux.notify(kind::CREDENTIALS_SNAPSHOT, body)?,
+            Self::EgressProxy(body) => mux.notify(kind::EGRESS_PROXY, body)?,
+            Self::Shutdown(body) => mux.notify(kind::SHUTDOWN, body)?,
+        })
+    }
+}
+
+// ── Family 1: sidecar → host ────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarReady {
+    pub listen_url: ServerEndpoint,
+    pub engine_version: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineHeartbeat {
+    pub monotonic_ms: u64,
+    pub active_turns: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWriteProbe {
+    pub directory: CanonicalDirectory,
+    pub target_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectConfigViewRequest {
+    pub directory: CanonicalDirectory,
+}
+
+/// The engine could not start. The message is scrubbed of credentials when decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatalStartupError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+struct FatalStartupBody {
+    code: String,
+    message: String,
+}
+
+// ── Family 2: `codepuppy.*` integer-id messages ─────────────────────────────────────────────
+
+/// The digest a host-code attempt is bound to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum HostCodeDigest {
+    Pinned {
+        #[serde(rename = "runtimeDigest", with = "sha256_prefixed")]
+        runtime_digest: Sha256Digest,
+    },
+    Observed {
+        #[serde(rename = "entryDigest", with = "sha256_prefixed")]
+        entry_digest: Sha256Digest,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCodeBeginRequest {
+    pub package_id: PackageId,
+    pub scope_key: String,
+    pub entry_id: String,
+    pub directory: CanonicalDirectory,
+    pub digest: HostCodeDigest,
+}
+
+/// Why a host-code attempt was not admitted (`HostCodeError`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostCodeError {
+    UnknownPreview,
+    SourceChanged,
+    ProjectChanged,
+    RevisionChanged,
+    ConsentRequired,
+    ManagedInstallRequired,
+    PolicyDenied,
+    ProjectUntrusted,
+    IntegrityMismatch,
+    AbiIncompatible,
+    PathEscape,
+    ReservedId,
+    Quarantined,
+    RuntimeUnavailable,
+    TransactionFailed,
+}
+
+/// Reply to a [`HostCodeBeginRequest`]: admitted with an attempt id, or refused with a reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCodeBeginReply {
+    admitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    attempt_id: Option<HostCodeAttemptId>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    reason: Option<HostCodeError>,
+}
+
+impl HostCodeBeginReply {
+    pub fn admitted(attempt_id: HostCodeAttemptId) -> Self {
+        Self { admitted: true, attempt_id: Some(attempt_id), reason: None }
+    }
+
+    pub fn refused(reason: HostCodeError) -> Self {
+        Self { admitted: false, attempt_id: None, reason: Some(reason) }
+    }
+
+    pub fn attempt_id(&self) -> Option<&HostCodeAttemptId> {
+        self.attempt_id.as_ref()
+    }
+
+    pub fn reason(&self) -> Option<HostCodeError> {
+        self.reason
+    }
+
+    fn consistent(&self) -> bool {
+        self.admitted == self.attempt_id.is_some() && self.admitted != self.reason.is_some()
+    }
+}
+
+/// Why a host-code load failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostCodeLoadFailure {
+    LoadFailed,
+    ReservedId,
+}
+
+/// The outcome a host-code attempt reports (`HostCodeOutcome`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "phase", rename_all = "kebab-case")]
+pub enum HostCodeOutcome {
+    SetupComplete,
+    LoadFailed {
+        reason: HostCodeLoadFailure,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCodeSettleRequest {
+    pub attempt_id: HostCodeAttemptId,
+    #[serde(flatten)]
+    pub outcome: HostCodeOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCodeSettleReply {
+    pub recorded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HubViewRequest {
+    pub directory: String,
+    #[serde(rename = "sessionID", default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+/// Installation scope of a hub row; absent for a catalog row that is not installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubRowScope {
+    Global,
+    Project,
+}
+
+/// State word of a hub row (§2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubStateWord {
+    NotInstalled,
+    Installed,
+    ReloadPending,
+    Available,
+}
+
+/// Machine reason of a hub row's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HubReasonCode {
+    Disabled,
+    ReloadWaiting,
+    ReloadFailed,
+    NotLoaded,
+    CloudConnection,
+    CloudTools,
+    CloudPolicy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HubStateReason {
+    pub code: HubReasonCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubViewRow {
+    pub id: String,
+    pub scope: Option<HubRowScope>,
+    pub name: String,
+    pub kind: String,
+    pub display_name: String,
+    pub description: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub state: HubStateWord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<HubStateReason>,
+    /// `none`, `secret:<VAR,…>` or `platform-login`: variable names only, never values.
+    pub authorization: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HubView {
+    pub directory: String,
+    pub rows: Vec<HubViewRow>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HubViewReply {
+    View { view: HubView },
+    Failed { error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubStatusRequest {
+    pub directory: String,
+    #[serde(default)]
+    pub package_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatusObservation {
+    Current,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubStatusItem {
+    pub package_id: String,
+    pub scope_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub state: String,
+    pub actions: Vec<String>,
+    pub operation: String,
+    pub observation: StatusObservation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HubStatusReply {
+    Items { items: Vec<HubStatusItem> },
+    Failed { error: String },
+}
+
+/// Where an install card installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallSubjectScope {
+    AllProjects,
+    ThisProject,
+}
+
+/// One file of the user's own plugin draft.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftFile {
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedPluginDraft {
+    pub search_id: String,
+    pub name: String,
+    pub description: String,
+    pub files: Vec<DraftFile>,
+}
+
+/// What an install card asks about: a catalog or source reference, or the user's own draft.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum InstallSubjectRef {
+    Reference(String),
+    Created(CreatedDraftRef),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CreatedDraftRef {
+    Created { draft: CreatedPluginDraft },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubInstallSubjectRequest {
+    pub subject: InstallSubjectRef,
+    pub scope: Option<InstallSubjectScope>,
+    pub directory: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HubInstallSubjectBody {
+    #[serde(rename = "ref")]
+    subject: InstallSubjectRef,
+    #[serde(default)]
+    scope: Option<InstallSubjectScope>,
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    connector: Option<IgnoredMember>,
+}
+
+/// Presence marker for a member this codec does not model.
+#[derive(Deserialize)]
+struct IgnoredMember(serde::de::IgnoredAny);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum InstallSubjectFailure {
+    #[serde(rename = "unknown_entry")]
+    UnknownEntry,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+/// Reply to an install-subject request. The success shape (`InstallSubjectV1`) belongs to the
+/// extensions domain and is not modelled here yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HubInstallSubjectReply {
+    ok: bool,
+    code: InstallSubjectFailure,
+}
+
+impl HubInstallSubjectReply {
+    pub fn failed(code: InstallSubjectFailure) -> Self {
+        Self { ok: false, code }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirectoryAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryAccessTarget {
+    pub absolute: String,
+    pub directory: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct WriteScopeRequest {
+    pub access: DirectoryAccess,
+    pub targets: Vec<DirectoryAccessTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteScopeOutcome {
+    Fixed,
+    Writable,
+    NeedsApproval,
+    Ineligible,
+    Protected,
+    NoFence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteApprovalKind {
+    Directory,
+    NewPath,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteScopeTarget {
+    pub absolute: String,
+    pub outcome: WriteScopeOutcome,
+    pub real_directory: String,
+    pub kind: WriteApprovalKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum WriteScopeUnavailable {
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum WriteScopeResult {
+    Resolved { revision: u64, targets: Vec<WriteScopeTarget> },
+    Failed { error: WriteScopeUnavailable },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WriteScopeReply {
+    pub result: WriteScopeResult,
+}
+
+/// Cloud readiness (`CloudAccessStateV1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudAccessState {
+    Ready,
+    Recovering,
+    LoggedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CloudAccessReply {
+    pub state: CloudAccessState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// Native cloud tools main executes (`CloudCallTool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCallTool {
+    CloudWebSearch,
+    CloudWebFetch,
+    CloudVision,
+    CloudImageGenerate,
+    CloudDecide,
+    CloudAccountStatus,
+    CloudDispatch,
+    CloudStatus,
+    CloudCancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CloudCallContext {
+    pub directory: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub agent: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CloudCallRequest {
+    pub call: CloudCallContext,
+    pub tool: CloudCallTool,
+    pub input: JsonDocument,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudFailureNext {
+    CodepuppyAccess,
+    CloudAccountStatus,
+    None,
+}
+
+/// A cloud tool failure as the platform returned it (`CloudToolFailureV1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CloudToolFailure {
+    ok: bool,
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<JsonDocument>,
+    pub next: CloudFailureNext,
+}
+
+impl CloudToolFailure {
+    pub fn new(code: impl Into<String>, message: impl Into<String>, next: CloudFailureNext) -> Self {
+        Self {
+            ok: false,
+            code: code.into(),
+            message: message.into(),
+            retryable: None,
+            request_id: None,
+            allowance: None,
+            next,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum CloudCallReply {
+    Succeeded {
+        ok: bool,
+        output: JsonDocument,
+    },
+    Failed {
+        ok: bool,
+        failure: CloudToolFailure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    },
+}
+
+impl CloudCallReply {
+    pub fn succeeded(output: JsonDocument) -> Self {
+        Self::Succeeded { ok: true, output }
+    }
+
+    pub fn failed(failure: CloudToolFailure, status: Option<u16>) -> Self {
+        Self::Failed { ok: false, failure, status }
+    }
+}
+
+/// Kind of a native file source (`NativeFileKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeFileKind {
+    Skill,
+    Agent,
+    Command,
+    Mcp,
+    Plugin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFileSource {
+    pub file: String,
+    pub kind: NativeFileKind,
+    pub entry: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub target: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesiredState {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeFileState {
+    pub file: String,
+    pub kind: NativeFileKind,
+    pub entry: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub target: Option<String>,
+    pub desired_state: DesiredState,
+    pub removed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SyncOperation {
+    Sync,
+}
+
+/// `syncNativeSources`: the native file sources ext found in this Location's generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeFileSync {
+    pub directory: String,
+    pub sources: Vec<NativeFileSource>,
+}
+
+#[derive(Deserialize)]
+struct NativeFileSyncBody {
+    operation: SyncOperation,
+    directory: String,
+    sources: Vec<NativeFileSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeFileSyncFailure {
+    WriteFailed,
+    Unavailable,
+}
+
+/// Reply to a [`NativeFileSync`]: the binding states, or why they could not be recorded. On
+/// the wire this body has no `type` member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativeFileSyncReply {
+    Recorded { states: Vec<NativeFileState> },
+    Failed { code: NativeFileSyncFailure, message: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeFileSyncReplyWire {
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    states: Option<Vec<NativeFileState>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    code: Option<NativeFileSyncFailure>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    message: Option<String>,
+}
+
+impl NativeFileSyncReply {
+    fn to_wire(&self, id: u64) -> NativeFileSyncReplyWire {
+        match self {
+            Self::Recorded { states } => {
+                NativeFileSyncReplyWire { id, ok: true, states: Some(states.clone()), code: None, message: None }
+            }
+            Self::Failed { code, message } => NativeFileSyncReplyWire {
+                id,
+                ok: false,
+                states: None,
+                code: Some(*code),
+                message: Some(message.clone()),
+            },
+        }
+    }
+
+    /// Decodes the untyped reply object `{ id, ok, states }` / `{ id, ok: false, code, message }`
+    /// and returns its id with the reply. Any other member, or a mix of both shapes, is refused.
+    pub fn decode(body: &[u8]) -> Result<(u64, NativeFileSyncReply), WireError> {
+        let wire: NativeFileSyncReplyWire =
+            serde_json::from_slice(body).map_err(|_| malformed(kind::PACKAGE_SOURCE_REPLY))?;
+        let reply = match wire {
+            NativeFileSyncReplyWire { ok: true, states: Some(states), code: None, message: None, .. } => {
+                NativeFileSyncReply::Recorded { states }
+            }
+            NativeFileSyncReplyWire { ok: false, states: None, code: Some(code), message: Some(message), .. } => {
+                NativeFileSyncReply::Failed { code, message }
+            }
+            _ => return Err(malformed(kind::PACKAGE_SOURCE_REPLY)),
+        };
+        Ok((wire.id, reply))
+    }
+}
+
+/// One unattended session in the live list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnattendedSession {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(rename = "promptID")]
+    pub prompt_id: String,
+}
+
+/// The full unattended list main pushes; only the ack of this exact `(seq, nonce)` counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnattendedLive {
+    pub seq: u64,
+    pub nonce: String,
+    pub sessions: Vec<UnattendedSession>,
+}
+
+#[derive(Serialize)]
+struct UnattendedLiveBody<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    seq: u64,
+    nonce: &'a str,
+    sessions: &'a [UnattendedSession],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UnattendedAck {
+    pub seq: u64,
+    pub nonce: String,
+}
+
+#[derive(Deserialize)]
+struct UnattendedAckBody {
+    #[serde(rename = "type", default)]
+    message_type: Option<String>,
+    seq: u64,
+    nonce: String,
+}
+
+/// Why an unattended ack was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UnattendedAckError {
+    #[error("no unattended list has been published")]
+    NothingPublished,
+    #[error("the ack is for sequence {acked}, the current list is {current}")]
+    Stale { acked: u64, current: u64 },
+    #[error("the ack nonce does not match the current list")]
+    NonceMismatch,
+    #[error("the current list was already acknowledged")]
+    Duplicate,
+}
+
+/// Correlates the unattended list main publishes with the ack ext returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnattendedLedger {
+    seq: u64,
+    current: Option<(u64, String, bool)>,
+}
+
+impl UnattendedLedger {
+    /// Publishes the next list under `nonce`, minted fresh by the caller for every list.
+    pub fn publish(
+        &mut self,
+        mux: &mut PipeMultiplexer,
+        nonce: String,
+        sessions: Vec<UnattendedSession>,
+    ) -> Result<(UnattendedLive, PipeFrame), WireError> {
+        if nonce.is_empty() {
+            return Err(WireError::InvalidField("unattended nonce"));
+        }
+        let seq = self.seq.saturating_add(1);
+        let body = UnattendedLiveBody { message_type: kind::UNATTENDED_LIVE, seq, nonce: &nonce, sessions: &sessions };
+        let frame = mux.notify(kind::UNATTENDED_LIVE, &body)?;
+        self.seq = seq;
+        self.current = Some((seq, nonce.clone(), false));
+        Ok((UnattendedLive { seq, nonce, sessions }, frame))
+    }
+
+    pub fn accept_ack(&mut self, ack: &UnattendedAck) -> Result<(), UnattendedAckError> {
+        let Some((seq, nonce, acked)) = self.current.as_mut() else {
+            return Err(UnattendedAckError::NothingPublished);
+        };
+        if ack.seq != *seq {
+            return Err(UnattendedAckError::Stale { acked: ack.seq, current: *seq });
+        }
+        if ack.nonce != *nonce {
+            return Err(UnattendedAckError::NonceMismatch);
+        }
+        if *acked {
+            return Err(UnattendedAckError::Duplicate);
+        }
+        *acked = true;
+        Ok(())
+    }
+}
+
+// ── Family 3: connector launch and pinned files ─────────────────────────────────────────────
+
+/// Logical key of a pinned file in the bundle manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PinnedFileKey(String);
+
+impl PinnedFileKey {
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(IdError::Empty);
+        }
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@');
+        if !value.chars().all(allowed) || value.starts_with('.') {
+            return Err(IdError::Malformed);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PinnedFileKey {
+    type Error = IdError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PinnedFileKey> for String {
+    fn from(value: PinnedFileKey) -> Self {
+        value.0
+    }
+}
+
+/// The integrity a pinned file must have (`PinnedFileIntegrityRecord`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedFileIntegrityRecord {
+    pub logical_key: PinnedFileKey,
+    pub sha256: Sha256Digest,
+    pub size_bytes: u64,
+}
+
+/// A pinned file whose bytes do not match its record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IntegrityMismatch {
+    #[error("the file has {observed} bytes, {expected} expected")]
+    Size { expected: u64, observed: u64 },
+    #[error("the file digest differs from the pinned digest")]
+    Digest,
+}
+
+impl PinnedFileIntegrityRecord {
+    /// Checks observed bytes against the record: size first, then digest.
+    pub fn verify(&self, observed_sha256: &Sha256Digest, observed_size: u64) -> Result<(), IntegrityMismatch> {
+        if observed_size != self.size_bytes {
+            return Err(IntegrityMismatch::Size { expected: self.size_bytes, observed: observed_size });
+        }
+        if observed_sha256 != &self.sha256 {
+            return Err(IntegrityMismatch::Digest);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedFileRequest {
+    pub file_id: PinnedFileKey,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedFileRequestBody {
+    file_id: PinnedFileKey,
+    #[serde(default)]
+    entry_for: Option<IgnoredMember>,
+}
+
+/// Why a pinned file could not be delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinnedFileFailure {
+    Connect,
+    Timeout,
+    Http,
+    Resolution,
+    Integrity,
+    Disk,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PinnedFileResult {
+    Delivered { record: PinnedFileIntegrityRecord },
+    Failed { failure: PinnedFileFailure, detail: String },
+}
+
+/// How a package-manager launch passed the frozen package-manager gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageManagerGate {
+    /// The gate is frozen: no package-manager launch is admitted.
+    Frozen,
+    /// The gate admitted this execution.
+    Admitted { execution_id: String },
+}
+
+/// Package runners a connector may launch through (`PackageRunner`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageRunner {
+    UvTool,
+    NpmExec,
+}
+
+/// What runs a connector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ConnectorCommand {
+    /// A first-party runtime from the bundle whose executable matched its pinned record.
+    BundledRuntime { runtime: PinnedFileIntegrityRecord, args: Vec<String> },
+    /// A package-manager launch the gate admitted.
+    PackageManager {
+        runner: PackageRunner,
+        #[serde(rename = "packageKey")]
+        package_key: String,
+        #[serde(rename = "executionId")]
+        execution_id: String,
+    },
+}
+
+/// Why a connector command could not be built.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectorCommandError {
+    #[error(transparent)]
+    Integrity(#[from] IntegrityMismatch),
+    #[error("the package-manager gate is frozen")]
+    GateFrozen,
+    #[error("the package key is empty")]
+    EmptyPackageKey,
+}
+
+impl ConnectorCommand {
+    /// A bundled runtime, only when its executable's observed bytes match the pinned record.
+    pub fn bundled(
+        runtime: PinnedFileIntegrityRecord,
+        observed_sha256: &Sha256Digest,
+        observed_size: u64,
+        args: Vec<String>,
+    ) -> Result<Self, ConnectorCommandError> {
+        runtime.verify(observed_sha256, observed_size)?;
+        Ok(Self::BundledRuntime { runtime, args })
+    }
+
+    /// A package-manager launch, only through an admission of the gate.
+    pub fn package_manager(
+        runner: PackageRunner,
+        package_key: impl Into<String>,
+        gate: &PackageManagerGate,
+    ) -> Result<Self, ConnectorCommandError> {
+        let package_key = package_key.into();
+        if package_key.is_empty() {
+            return Err(ConnectorCommandError::EmptyPackageKey);
+        }
+        match gate {
+            PackageManagerGate::Frozen => Err(ConnectorCommandError::GateFrozen),
+            PackageManagerGate::Admitted { execution_id } => {
+                Ok(Self::PackageManager { runner, package_key, execution_id: execution_id.clone() })
+            }
+        }
+    }
+}
+
+/// Names of the environment a launch provides and lacks; never values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorEnvironmentDiagnostics {
+    provided: Vec<String>,
+    missing: Vec<String>,
+}
+
+impl ConnectorEnvironmentDiagnostics {
+    /// Every entry must be a bare variable name; a `NAME=value` pair is refused so a value
+    /// cannot leak into diagnostics.
+    pub fn new(provided: Vec<String>, missing: Vec<String>) -> Result<Self, WireError> {
+        let is_name = |name: &String| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !provided.iter().chain(&missing).all(is_name) {
+            return Err(WireError::InvalidField("environment variable name"));
+        }
+        Ok(Self { provided, missing })
+    }
+}
+
+/// Transport of a connector's container or process stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectorStreamTransport {
+    Stdio,
+    DockerAttach,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorStreamBinding {
+    pub channel_id: u32,
+    pub transport: ConnectorStreamTransport,
+}
+
+/// Everything the sidecar needs to launch one connector.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorLaunchContext {
+    pub server: String,
+    pub command: ConnectorCommand,
+    pub environment: ConnectorEnvironmentDiagnostics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<ConnectorStreamBinding>,
+}
+
+impl ConnectorLaunchContext {
+    /// Sends the context; a bound stream must already be open on the multiplexer.
+    pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
+        if self.server.is_empty() {
+            return Err(WireError::InvalidField("connector server"));
+        }
+        if let Some(binding) = self.stream
+            && !mux.has_channel(binding.channel_id)
+        {
+            return Err(WireError::StreamNotOpen(binding.channel_id));
+        }
+        Ok(mux.notify(kind::CONNECTOR_LAUNCH_CONTEXT, self)?)
+    }
+}
+
+// ── Opaque JSON documents ───────────────────────────────────────────────────────────────────
+
+/// A JSON document whose shape belongs to another owner (a tool's input or output). It is
+/// carried verbatim and only exposed as text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JsonDocument(serde_json::Value);
+
+impl JsonDocument {
+    pub fn from_json_text(text: &str) -> Result<Self, WireError> {
+        serde_json::from_str(text).map(Self).map_err(|_| WireError::InvalidField("json document"))
+    }
+
+    pub fn to_json_text(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl fmt::Debug for JsonDocument {
+    /// Tool inputs and outputs may carry user data and are not printed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JsonDocument(..)")
+    }
+}
+
+// ── Inbound decoding ────────────────────────────────────────────────────────────────────────
+
+/// Sidecar requests the host answers; the method fixes which reply is accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RequestMethod {
+    WriteProbe,
+    ProjectConfigView,
+    HostCodeBegin,
+    HostCodeSettle,
+    HubView,
+    HubStatus,
+    HubInstallSubject,
+    WriteScope,
+    CloudAccess,
+    CloudCall,
+    PackageSource,
+    PinnedFile,
+}
+
+/// A message from the sidecar, typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidecarInbound {
+    Ready(SidecarReady),
+    Heartbeat(EngineHeartbeat),
+    WriteProbe(WorkspaceWriteProbe),
+    ProjectConfigView(ProjectConfigViewRequest),
+    FatalStartup(FatalStartupError),
+    HostCodeBegin(HostCodeBeginRequest),
+    HostCodeSettle(HostCodeSettleRequest),
+    HubView(HubViewRequest),
+    HubStatus(HubStatusRequest),
+    HubInstallSubject(HubInstallSubjectRequest),
+    WriteScope(WriteScopeRequest),
+    CloudAccess,
+    CloudCall(CloudCallRequest),
+    PackageSource(NativeFileSync),
+    UnattendedAck(UnattendedAck),
+    PinnedFile(PinnedFileRequest),
+}
+
+impl SidecarInbound {
+    /// The method of a message that expects a reply.
+    pub fn method(&self) -> Option<RequestMethod> {
+        Some(match self {
+            Self::WriteProbe(_) => RequestMethod::WriteProbe,
+            Self::ProjectConfigView(_) => RequestMethod::ProjectConfigView,
+            Self::HostCodeBegin(_) => RequestMethod::HostCodeBegin,
+            Self::HostCodeSettle(_) => RequestMethod::HostCodeSettle,
+            Self::HubView(_) => RequestMethod::HubView,
+            Self::HubStatus(_) => RequestMethod::HubStatus,
+            Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::WriteScope(_) => RequestMethod::WriteScope,
+            Self::CloudAccess => RequestMethod::CloudAccess,
+            Self::CloudCall(_) => RequestMethod::CloudCall,
+            Self::PackageSource(_) => RequestMethod::PackageSource,
+            Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Ready(_) | Self::Heartbeat(_) | Self::FatalStartup(_) | Self::UnattendedAck(_) => return None,
+        })
+    }
+}
+
+/// A decoded sidecar message with its envelope identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedInbound {
+    pub generation: EngineGeneration,
+    pub request_id: u64,
+    pub message: SidecarInbound,
+}
+
+#[derive(Deserialize)]
+struct Family2Header {
+    #[serde(rename = "type", default)]
+    message_type: Option<String>,
+    id: u64,
+}
+
+/// Checks the TypeScript `id`/`type` members against the envelope and decodes the body.
+fn family2<B: DeserializeOwned>(control: &InboundControl) -> Result<B, WireError> {
+    let header: Family2Header = decode_body(&control.kind, &control.payload)?;
+    if header.id != control.request_id {
+        return Err(WireError::IdMismatch { envelope: control.request_id, body: header.id });
+    }
+    if let Some(body_type) = header.message_type
+        && body_type != control.kind
+    {
+        return Err(WireError::TypeMismatch { envelope: control.kind.clone(), body: body_type });
+    }
+    decode_body(&control.kind, &control.payload)
+}
+
+/// Decodes one inbound control message. Unknown kinds and malformed bodies are typed errors.
+pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireError> {
+    // The envelope was validated when the frame was read; parse again so a hand-built
+    // `InboundControl` cannot carry a payload whose header disagrees with its fields.
+    let header = ControlEnvelopeHeader::parse(&control.payload)?;
+    if header.request_id != control.request_id || header.kind != control.kind {
+        return Err(malformed(&control.kind));
+    }
+    let payload = control.payload.as_slice();
+    let kind = control.kind.as_str();
+    let message = match kind {
+        kind::READY => SidecarInbound::Ready(decode_body(kind, payload)?),
+        kind::HEARTBEAT => SidecarInbound::Heartbeat(decode_body(kind, payload)?),
+        kind::WRITE_PROBE => SidecarInbound::WriteProbe(decode_body(kind, payload)?),
+        kind::PROJECT_CONFIG_VIEW => SidecarInbound::ProjectConfigView(decode_body(kind, payload)?),
+        kind::FATAL_STARTUP_ERROR => {
+            let body: FatalStartupBody = decode_body(kind, payload)?;
+            SidecarInbound::FatalStartup(FatalStartupError {
+                code: body.code,
+                message: scrub_diagnostic_line(&body.message),
+            })
+        }
+        kind::HOST_CODE_BEGIN => SidecarInbound::HostCodeBegin(family2(control)?),
+        kind::HOST_CODE_SETTLE => {
+            let mut request: HostCodeSettleRequest = family2(control)?;
+            if let HostCodeOutcome::LoadFailed { detail: Some(detail), .. } = &mut request.outcome {
+                *detail = scrub_diagnostic_line(detail);
+            }
+            SidecarInbound::HostCodeSettle(request)
+        }
+        kind::HUB_VIEW_REQUEST => SidecarInbound::HubView(family2(control)?),
+        kind::HUB_STATUS_REQUEST => SidecarInbound::HubStatus(family2(control)?),
+        kind::HUB_INSTALL_SUBJECT_REQUEST => {
+            let body: HubInstallSubjectBody = family2(control)?;
+            if body.connector.is_some() {
+                return Err(WireError::Unsupported("an install-subject connector declaration"));
+            }
+            SidecarInbound::HubInstallSubject(HubInstallSubjectRequest {
+                subject: body.subject,
+                scope: body.scope,
+                directory: body.directory,
+            })
+        }
+        kind::WRITE_SCOPE_REQUEST => SidecarInbound::WriteScope(family2(control)?),
+        kind::CLOUD_ACCESS_GET => {
+            let _: NoBodyIn = family2(control)?;
+            SidecarInbound::CloudAccess
+        }
+        kind::CLOUD_CALL => SidecarInbound::CloudCall(family2(control)?),
+        kind::PACKAGE_SOURCE => {
+            let body: NativeFileSyncBody = family2(control)?;
+            let SyncOperation::Sync = body.operation;
+            SidecarInbound::PackageSource(NativeFileSync { directory: body.directory, sources: body.sources })
+        }
+        kind::UNATTENDED_ACK => {
+            let body: UnattendedAckBody = decode_body(kind, payload)?;
+            if let Some(body_type) = body.message_type
+                && body_type != kind
+            {
+                return Err(WireError::TypeMismatch { envelope: kind.to_owned(), body: body_type });
+            }
+            SidecarInbound::UnattendedAck(UnattendedAck { seq: body.seq, nonce: body.nonce })
+        }
+        kind::PINNED_FILE_ENSURE => {
+            let body: PinnedFileRequestBody = family2(control)?;
+            if body.entry_for.is_some() {
+                return Err(WireError::Unsupported("a pinned-file first-party entry binding"));
+            }
+            SidecarInbound::PinnedFile(PinnedFileRequest { file_id: body.file_id })
+        }
+        other => return Err(WireError::UnknownKind(other.to_owned())),
+    };
+    Ok(DecodedInbound { generation: control.generation, request_id: control.request_id, message })
+}
+
+#[derive(Deserialize)]
+struct NoBodyIn {}
+
+// ── Inbound request ledger ──────────────────────────────────────────────────────────────────
+
+/// Why a sidecar request could not be admitted or answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LedgerError {
+    #[error("no engine generation is attached to the ledger")]
+    NoGeneration,
+    #[error("request {request_id} came from generation {request}, the current one is {current}")]
+    StaleGeneration { request_id: u64, request: u64, current: u64 },
+    #[error("request {0} is already awaiting a reply")]
+    DuplicateRequest(u64),
+    #[error("request {0} is not awaiting a reply (never admitted or already answered)")]
+    UnknownRequest(u64),
+    #[error("request {request_id} expects a {expected:?} reply, not {actual:?}")]
+    MethodMismatch { request_id: u64, expected: RequestMethod, actual: RequestMethod },
+    #[error("the message expects no reply")]
+    NotARequest,
+}
+
+/// Proof that one sidecar request was admitted; spent by the reply.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReplyTicket {
+    generation: EngineGeneration,
+    request_id: u64,
+    method: RequestMethod,
+}
+
+impl ReplyTicket {
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub fn method(&self) -> RequestMethod {
+        self.method
+    }
+
+    pub fn generation(&self) -> EngineGeneration {
+        self.generation
+    }
+}
+
+/// Sidecar requests awaiting the host's reply, by request id, for the current generation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundRequestLedger {
+    generation: Option<EngineGeneration>,
+    open: BTreeMap<u64, RequestMethod>,
+}
+
+impl InboundRequestLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Moves to `generation`; requests of the previous generation can no longer be answered
+    /// and are returned.
+    pub fn begin_generation(&mut self, generation: EngineGeneration) -> Vec<(u64, RequestMethod)> {
+        self.generation = Some(generation);
+        std::mem::take(&mut self.open).into_iter().collect()
+    }
+
+    pub fn awaiting(&self) -> usize {
+        self.open.len()
+    }
+
+    fn fence(&self, request_id: u64, generation: EngineGeneration) -> Result<(), LedgerError> {
+        let current = self.generation.ok_or(LedgerError::NoGeneration)?;
+        if generation != current {
+            return Err(LedgerError::StaleGeneration { request_id, request: generation.get(), current: current.get() });
+        }
+        Ok(())
+    }
+
+    /// Admits a decoded sidecar request. A second request with an id that is still awaiting a
+    /// reply, or a request of another generation, is refused.
+    pub fn admit(&mut self, inbound: &DecodedInbound) -> Result<ReplyTicket, LedgerError> {
+        let method = inbound.message.method().ok_or(LedgerError::NotARequest)?;
+        self.fence(inbound.request_id, inbound.generation)?;
+        if self.open.contains_key(&inbound.request_id) {
+            return Err(LedgerError::DuplicateRequest(inbound.request_id));
+        }
+        self.open.insert(inbound.request_id, method);
+        Ok(ReplyTicket { generation: inbound.generation, request_id: inbound.request_id, method })
+    }
+
+    fn settle(&mut self, ticket: &ReplyTicket, method: RequestMethod) -> Result<(), LedgerError> {
+        self.fence(ticket.request_id, ticket.generation)?;
+        let expected = *self.open.get(&ticket.request_id).ok_or(LedgerError::UnknownRequest(ticket.request_id))?;
+        if expected != method || ticket.method != method {
+            return Err(LedgerError::MethodMismatch { request_id: ticket.request_id, expected, actual: method });
+        }
+        self.open.remove(&ticket.request_id);
+        Ok(())
+    }
+}
+
+/// A host reply to one sidecar request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostReply {
+    WriteProbe(WorkspaceWriteProbeReply),
+    ProjectConfigView(ProjectConfigViewReply),
+    HostCodeBegin(HostCodeBeginReply),
+    HostCodeSettle(HostCodeSettleReply),
+    HubView(HubViewReply),
+    HubStatus(HubStatusReply),
+    HubInstallSubject(HubInstallSubjectReply),
+    WriteScope(WriteScopeReply),
+    CloudAccess(CloudAccessReply),
+    CloudCall(CloudCallReply),
+    PackageSource(NativeFileSyncReply),
+    PinnedFile(PinnedFileResult),
+}
+
+impl HostReply {
+    pub fn method(&self) -> RequestMethod {
+        match self {
+            Self::WriteProbe(_) => RequestMethod::WriteProbe,
+            Self::ProjectConfigView(_) => RequestMethod::ProjectConfigView,
+            Self::HostCodeBegin(_) => RequestMethod::HostCodeBegin,
+            Self::HostCodeSettle(_) => RequestMethod::HostCodeSettle,
+            Self::HubView(_) => RequestMethod::HubView,
+            Self::HubStatus(_) => RequestMethod::HubStatus,
+            Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
+            Self::WriteScope(_) => RequestMethod::WriteScope,
+            Self::CloudAccess(_) => RequestMethod::CloudAccess,
+            Self::CloudCall(_) => RequestMethod::CloudCall,
+            Self::PackageSource(_) => RequestMethod::PackageSource,
+            Self::PinnedFile(_) => RequestMethod::PinnedFile,
+        }
+    }
+
+    fn validate(&self) -> Result<(), WireError> {
+        match self {
+            Self::ProjectConfigView(reply) if !reply.trusted && reply.allowed_sections.carries_executables() => {
+                Err(WireError::UntrustedExecutable)
+            }
+            Self::HostCodeBegin(reply) if !reply.consistent() => Err(WireError::InvalidField("host-code begin reply")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The TypeScript reply body: `type` (when it has one), `id`, then the reply's members.
+#[derive(Serialize)]
+struct Family2Out<'a, B: Serialize> {
+    #[serde(rename = "type")]
+    message_type: &'a str,
+    id: u64,
+    #[serde(flatten)]
+    body: &'a B,
+}
+
+fn family2_reply<B: Serialize>(
+    mux: &mut PipeMultiplexer,
+    ticket: &ReplyTicket,
+    reply_kind: &str,
+    body: &B,
+) -> Result<PipeFrame, WireError> {
+    let out = Family2Out { message_type: reply_kind, id: ticket.request_id, body };
+    Ok(mux.reply(ticket.generation, ticket.request_id, reply_kind, &out)?)
+}
+
+/// Answers one admitted sidecar request. The ledger refuses a reply to an unknown or already
+/// answered request, to a request of another generation, or of the wrong method; the
+/// multiplexer refuses a reply once the generation has moved on.
+pub fn send_reply(
+    mux: &mut PipeMultiplexer,
+    ledger: &mut InboundRequestLedger,
+    ticket: ReplyTicket,
+    reply: &HostReply,
+) -> Result<PipeFrame, WireError> {
+    reply.validate()?;
+    if mux.generation() != Some(ticket.generation) {
+        return Err(WireError::Ledger(LedgerError::StaleGeneration {
+            request_id: ticket.request_id,
+            request: ticket.generation.get(),
+            current: mux.generation().map_or(0, |generation| generation.get()),
+        }));
+    }
+    ledger.settle(&ticket, reply.method())?;
+    let (generation, id) = (ticket.generation, ticket.request_id);
+    match reply {
+        HostReply::WriteProbe(body) => Ok(mux.reply(generation, id, kind::WRITE_PROBE_RESULT, body)?),
+        HostReply::ProjectConfigView(body) => Ok(mux.reply(generation, id, kind::PROJECT_CONFIG_VIEW_REPLY, body)?),
+        HostReply::HostCodeBegin(body) => family2_reply(mux, &ticket, kind::HOST_CODE_BEGIN_REPLY, body),
+        HostReply::HostCodeSettle(body) => family2_reply(mux, &ticket, kind::HOST_CODE_SETTLE_REPLY, body),
+        HostReply::HubView(body) => family2_reply(mux, &ticket, kind::HUB_VIEW_REPLY, body),
+        HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
+        HostReply::HubInstallSubject(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_SUBJECT_REPLY, body),
+        HostReply::WriteScope(body) => family2_reply(mux, &ticket, kind::WRITE_SCOPE_REPLY, body),
+        HostReply::CloudAccess(body) => family2_reply(mux, &ticket, kind::CLOUD_ACCESS, body),
+        HostReply::CloudCall(body) => family2_reply(mux, &ticket, kind::CLOUD_CALL_REPLY, body),
+        HostReply::PackageSource(body) => {
+            Ok(mux.reply(generation, id, kind::PACKAGE_SOURCE_REPLY, &body.to_wire(id))?)
+        }
+        HostReply::PinnedFile(body) => family2_reply(mux, &ticket, kind::PINNED_FILE_RESULT, body),
+    }
+}
+
+#[cfg(test)]
+mod tests;

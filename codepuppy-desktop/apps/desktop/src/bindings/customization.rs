@@ -85,8 +85,18 @@ pub struct ExtensionsHost {
     /// Content each package's committed row had when the current engine generation loaded it.
     loaded: HashMap<PackageKey, ContentDigest>,
     connectors: BTreeMap<PackageId, ConnectorFacts>,
+    /// The committed rows as last read after a recovery or a commit. Pages and projections read
+    /// this copy, so drawing a frame never queries the database (R5).
+    committed: Committed,
     revision: u64,
     recovery: LedgerRecovery,
+}
+
+/// Committed package rows and the trust decisions of their projects.
+#[derive(Clone, Debug, Default)]
+struct Committed {
+    packages: Vec<LedgerPackage>,
+    trust: BTreeMap<ProjectId, TrustDecision>,
 }
 
 #[derive(serde::Serialize)]
@@ -134,11 +144,39 @@ impl ExtensionsHost {
             supervisor,
             loaded: HashMap::new(),
             connectors: BTreeMap::new(),
+            committed: Committed::default(),
             revision: 0,
             recovery: LedgerRecovery::default(),
         };
         host.recover(clock.now_utc(), true);
         host
+    }
+
+    /// Reads the committed rows again. A ledger that cannot be read is reported, never shown as
+    /// empty.
+    fn reload(&mut self) {
+        let Ledger::Open(db) = &self.ledger else {
+            self.committed = Committed::default();
+            return;
+        };
+        let read = db.installed_packages().and_then(|packages| {
+            let mut trust = BTreeMap::new();
+            for package in &packages {
+                if let InstallScope::Project { project_id } = &package.key.scope
+                    && let Some(record) = db.project_trust(project_id)?
+                {
+                    trust.insert(project_id.clone(), record.decision);
+                }
+            }
+            Ok(Committed { packages, trust })
+        });
+        match read {
+            Ok(committed) => self.committed = committed,
+            Err(error) => {
+                self.committed = Committed::default();
+                self.ledger = Ledger::Unavailable(error);
+            }
+        }
     }
 
     /// Rolls back interrupted transactions and republishes-then-finishes committed ones. The
@@ -151,6 +189,7 @@ impl ExtensionsHost {
         match report {
             Ok(report) => {
                 self.recovery.aborted += report.aborted.len();
+                self.reload();
                 if startup {
                     self.publish(report.proof()).ok();
                 }
@@ -196,9 +235,10 @@ impl ExtensionsHost {
         }
     }
 
-    /// Every committed package row.
+    /// Every committed package row, as last read.
     pub fn installed(&self) -> Result<Vec<LedgerPackage>, CustomizationError> {
-        Ok(self.existing()?.map(PackagesDb::installed_packages).transpose()?.unwrap_or_default())
+        self.existing()?;
+        Ok(self.committed.packages.clone())
     }
 
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, CustomizationError> {
@@ -207,8 +247,8 @@ impl ExtensionsHost {
 
     fn trust_of(&self, package: &LedgerPackage) -> ProjectTrustState {
         let InstallScope::Project { project_id } = &package.key.scope else { return ProjectTrustState::NotRequired };
-        match self.existing().ok().flatten().and_then(|db| db.project_trust(project_id).ok().flatten()) {
-            Some(record) if record.decision == TrustDecision::Trusted => ProjectTrustState::Trusted,
+        match self.committed.trust.get(project_id) {
+            Some(TrustDecision::Trusted) => ProjectTrustState::Trusted,
             Some(_) => ProjectTrustState::Denied,
             None => ProjectTrustState::Undecided,
         }
@@ -277,6 +317,7 @@ impl ExtensionsHost {
     /// Republishes from `committed` and finishes it. A publication that fails leaves the
     /// transaction committed: the next startup's recovery republishes it.
     fn settle(&mut self, committed: CommittedTx, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.reload();
         self.publish(committed.proof())?;
         self.db(at)?.finish(committed, at)?;
         Ok(())

@@ -39,6 +39,8 @@ fn string_end(bytes: &[u8], start: usize) -> usize {
 
 /// Replaces comments with spaces (keeping newlines) and drops trailing commas.
 pub fn strip_jsonc(text: &[u8]) -> Result<String, JsoncError> {
+    // The raw bytes must be UTF-8 before anything is rewritten.
+    std::str::from_utf8(text).map_err(|_| JsoncError::NotUtf8)?;
     let mut out = Vec::with_capacity(text.len());
     let mut index = 0;
     if text.starts_with(BOM) {
@@ -90,19 +92,37 @@ pub fn strip_jsonc(text: &[u8]) -> Result<String, JsoncError> {
     String::from_utf8(out).map_err(|_| JsoncError::NotUtf8)
 }
 
+/// Whether `byte`, the last significant byte before a comma, can end a JSON value: a string,
+/// a number, `true`, `false`, `null`, an object or an array.
+const fn ends_value(byte: u8) -> bool {
+    matches!(byte, b'"' | b'0'..=b'9' | b'e' | b'l' | b'}' | b']')
+}
+
+/// Blanks a comma only when it closes a container after a value (`[1,]`, `{"a":1,}`). A comma
+/// after `{`, `[`, `,` or `:` is left for the parser to refuse (`{,}`, `[,]`, `{"a":,}`).
 fn drop_trailing_commas(bytes: &mut [u8]) {
     let mut index = 0;
+    let mut previous: Option<u8> = None;
     while index < bytes.len() {
         match bytes[index] {
-            b'"' => index = string_end(bytes, index),
+            b'"' => {
+                index = string_end(bytes, index);
+                previous = Some(b'"');
+            }
             b',' => {
                 let next = bytes[index + 1..].iter().find(|byte| !byte.is_ascii_whitespace());
-                if matches!(next, Some(b'}' | b']')) {
+                if matches!(next, Some(b'}' | b']')) && previous.is_some_and(ends_value) {
                     bytes[index] = b' ';
+                } else {
+                    previous = Some(b',');
                 }
                 index += 1;
             }
-            _ => index += 1,
+            byte if byte.is_ascii_whitespace() => index += 1,
+            byte => {
+                previous = Some(byte);
+                index += 1;
+            }
         }
     }
 }
@@ -170,6 +190,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_comma_after_an_opener_a_comma_or_a_colon_is_never_a_trailing_comma() {
+        for broken in ["{,}", "[,]", r#"{"a":,}"#, "[1,,2]", "[1,,]", r#"{"a":1,,}"#, "[ , ]"] {
+            assert!(matches!(parse_jsonc(broken.as_bytes()), Err(JsoncError::Syntax { .. })), "{broken}");
+        }
+        for fine in ["[1,]", r#"{"a":"x",}"#, "[true,]", "[null , ]", r#"{"a":{},}"#, "[[],]", "[1.5e3,]"] {
+            assert!(parse_jsonc(fine.as_bytes()).is_ok(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn raw_bytes_that_are_not_utf8_are_refused_before_any_rewrite() {
+        assert_eq!(parse_jsonc(b"{\"a\": \"\xff\"}"), Err(JsoncError::NotUtf8));
+        assert_eq!(parse_jsonc(b"// \xc3\x28\n{}"), Err(JsoncError::NotUtf8));
+    }
 
     #[test]
     fn comments_and_trailing_commas_are_accepted_and_strings_are_untouched() {

@@ -11,7 +11,7 @@ pub mod storage;
 pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
-    ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,
+    ProjectionOutcome, ProjectionReport, PurposeLocks, UserConfigError, merge_runtime_overlay, project_user_engine_config,
 };
 pub use registration::ReplayRegistrationSource;
 pub use storage::{EngineStorageSet, resolve_engine_storage};

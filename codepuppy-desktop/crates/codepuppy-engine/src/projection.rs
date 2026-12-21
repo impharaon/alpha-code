@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
@@ -34,6 +34,30 @@ pub trait EngineConfigStore {
     fn user_config_dir(&self) -> Option<&Path>;
     fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure>;
     fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Runs `critical` (read the user config, read the last-good document, write it) while no
+    /// other projection of `purpose` through this store runs, so a stale read can never
+    /// overwrite a newer projection of the same purpose.
+    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport;
+}
+
+/// One projection lock per purpose, shared by every clone of a store.
+#[derive(Debug, Default)]
+pub struct PurposeLocks {
+    interactive: Mutex<()>,
+    automation: Mutex<()>,
+}
+
+impl PurposeLocks {
+    /// Runs `critical` holding `purpose`'s lock. The lock guards no data, so a poisoned lock is
+    /// taken over rather than refused.
+    pub fn run(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        let lock = match purpose {
+            EnginePurpose::Interactive => &self.interactive,
+            EnginePurpose::Automation => &self.automation,
+        };
+        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        critical()
+    }
 }
 
 /// A retired spelling found in the user config.
@@ -261,6 +285,15 @@ pub fn project_user_engine_config(
     purpose: EnginePurpose,
     overlay: Option<&Map<String, Value>>,
 ) -> ProjectionReport {
+    store.with_purpose_lock(purpose, &mut || project_locked(store, purpose, overlay))
+}
+
+/// The read-to-commit section of one projection; runs under `purpose`'s lock.
+fn project_locked(
+    store: &dyn EngineConfigStore,
+    purpose: EnginePurpose,
+    overlay: Option<&Map<String, Value>>,
+) -> ProjectionReport {
     let report = |outcome, diagnostics| ProjectionReport { purpose, outcome, diagnostics };
     let keep = |cause| ProjectionOutcome::KeptLastGood { cause, last_good: last_good_state(store, purpose) };
     let source = match store.read_user_config() {
@@ -302,6 +335,7 @@ pub struct EngineConfigFiles {
     interactive: PathBuf,
     automation: PathBuf,
     hardening: Arc<dyn WriteHardening>,
+    locks: Arc<PurposeLocks>,
 }
 
 /// Why the engine config files could not be located.
@@ -321,6 +355,7 @@ impl EngineConfigFiles {
             interactive: engine_config_path(layout, EnginePurpose::Interactive),
             automation: engine_config_path(layout, EnginePurpose::Automation),
             hardening,
+            locks: Arc::default(),
         })
     }
 
@@ -359,6 +394,10 @@ impl EngineConfigStore for EngineConfigFiles {
     fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         // The user config may inline credentials, so the derived copy is owner-only.
         write_durable(self.last_good_path(purpose), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+
+    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        self.locks.run(purpose, critical)
     }
 }
 

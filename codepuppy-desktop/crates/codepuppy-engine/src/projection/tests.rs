@@ -76,6 +76,11 @@ impl EngineConfigStore for Memory {
         self.last_good.borrow_mut().insert(purpose, bytes.to_vec());
         Ok(())
     }
+
+    fn with_purpose_lock(&self, _: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        // Single-threaded store: nothing can interleave.
+        critical()
+    }
 }
 
 use EnginePurpose::{Automation, Interactive};
@@ -351,4 +356,114 @@ fn file_store_projects_both_purposes_without_touching_the_user_config() {
         ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Present, .. }
     ));
     assert_eq!(fs::read(files.last_good_path(Interactive)).unwrap(), good);
+}
+
+#[test]
+fn malformed_commas_and_non_utf8_bytes_never_overwrite_a_valid_last_good() {
+    for broken in ["{,}", "[,]", r#"{"a":,}"#, "[1,,2]"] {
+        for purpose in [Interactive, Automation] {
+            let store = Memory::user(broken).seeded(purpose, b"{\"kept\":true}\n");
+            let report = project_user_engine_config(&store, purpose, None);
+            assert!(
+                matches!(
+                    report.outcome,
+                    ProjectionOutcome::KeptLastGood {
+                        cause: KeepCause::UserError(UserConfigError::Jsonc(JsoncError::Syntax { .. })),
+                        last_good: LastGoodState::Present,
+                    }
+                ),
+                "{broken}: {:?}",
+                report.outcome
+            );
+            assert_eq!(store.stored(purpose), Some(json!({ "kept": true })), "{broken}");
+            assert!(store.touched().1.is_empty(), "{broken}: nothing is written");
+        }
+    }
+    let store = Memory::with(Ok(RawReadOutcome::Bytes(b"{\"a\": \"\xff\"}".to_vec()))).seeded(Interactive, b"PRIOR");
+    let report = project_user_engine_config(&store, Interactive, None);
+    assert_eq!(
+        report.outcome,
+        ProjectionOutcome::KeptLastGood {
+            cause: KeepCause::UserError(UserConfigError::Jsonc(JsoncError::NotUtf8)),
+            last_good: LastGoodState::Present,
+        }
+    );
+    assert_eq!(store.last_good.borrow().get(&Interactive).map(Vec::as_slice), Some(&b"PRIOR"[..]));
+}
+
+/// A file store whose user-config read can be held open, to interleave two projections.
+struct Paused {
+    files: EngineConfigFiles,
+    user_path: PathBuf,
+    first_read: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl EngineConfigStore for Paused {
+    fn read_user_config(&self) -> Result<RawReadOutcome, StorageFailure> {
+        let read = self.files.read_user_config();
+        // Only the first reader pauses: it reports its read, then waits to be released.
+        let pause = self.first_read.lock().unwrap().take();
+        if let Some((read_done, release)) = pause {
+            read_done.send(()).unwrap();
+            release.recv().unwrap();
+        }
+        read
+    }
+
+    fn user_config_dir(&self) -> Option<&Path> {
+        self.files.user_config_dir()
+    }
+
+    fn read_last_good(&self, purpose: EnginePurpose) -> Result<RawReadOutcome, StorageFailure> {
+        self.files.read_last_good(purpose)
+    }
+
+    fn write_last_good(&self, purpose: EnginePurpose, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.files.write_last_good(purpose, bytes)
+    }
+
+    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+        self.files.with_purpose_lock(purpose, critical)
+    }
+}
+
+#[test]
+fn a_stale_projection_of_a_purpose_cannot_overwrite_a_newer_one() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = Root::new("race");
+    let layout = root.layout();
+    let user_path = layout.path(LayoutKey::Config).to_path_buf();
+    fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+    fs::write(&user_path, br#"{ "model": "old/one" }"#).unwrap();
+    let (read_done_tx, read_done) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let store = Arc::new(Paused {
+        files: EngineConfigFiles::new(&layout, Arc::new(NoHardening)).unwrap(),
+        user_path: user_path.clone(),
+        first_read: std::sync::Mutex::new(Some((read_done_tx, release_rx))),
+    });
+
+    // A reads the old config and stalls inside its read-to-commit section.
+    let first = Arc::clone(&store);
+    let a = std::thread::spawn(move || project_user_engine_config(first.as_ref(), Interactive, None));
+    read_done.recv().unwrap();
+    // The user saves a newer config; B projects the same purpose meanwhile.
+    fs::write(&store.user_path, br#"{ "model": "new/two" }"#).unwrap();
+    let second = Arc::clone(&store);
+    let (b_done_tx, b_done) = mpsc::channel();
+    let b = std::thread::spawn(move || {
+        let report = project_user_engine_config(second.as_ref(), Interactive, None);
+        b_done_tx.send(()).unwrap();
+        report
+    });
+    assert!(b_done.recv_timeout(Duration::from_millis(200)).is_err(), "B must wait for A's read-to-commit section");
+    // The other purpose is not held up by A.
+    assert_eq!(project_user_engine_config(store.as_ref(), Automation, None).outcome, ProjectionOutcome::Written);
+    release.send(()).unwrap();
+    assert_eq!(a.join().unwrap().outcome, ProjectionOutcome::Written);
+    assert_eq!(b.join().unwrap().outcome, ProjectionOutcome::Written);
+    let last_good: Value = serde_json::from_slice(&fs::read(store.files.last_good_path(Interactive)).unwrap()).unwrap();
+    assert_eq!(last_good, json!({ "model": "new/two" }), "the newer projection wins");
 }

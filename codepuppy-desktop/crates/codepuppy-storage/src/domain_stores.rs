@@ -1,0 +1,474 @@
+//! Owner-only, atomically replaced documents of the remaining controlled paths: the engine's runtime
+//! snapshot, custom providers, policy documents, automation definitions and runs, and cloud state.
+//! Reads never create, rename or repair anything; each commit is one [`write_durable`]. The stores own
+//! paths and durability only; the domains own every document's encoding.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+
+use crate::io::{WriteHardening, classify, read_raw, write_durable};
+use crate::layout::cloud_state_path;
+use crate::packages_db::LedgerCommit;
+
+/// One owner-only document at a fixed path.
+#[derive(Clone)]
+struct DocumentFile {
+    path: PathBuf,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl DocumentFile {
+    fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { path: path.to_path_buf(), hardening }
+    }
+
+    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.path)
+    }
+
+    fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+
+impl std::fmt::Debug for DocumentFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentFile").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+/// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). It is published only
+/// from committed ledger rows: every publication needs a [`LedgerCommit`], which only a committed
+/// `packages.db` transaction or a completed recovery hands out.
+#[derive(Clone, Debug)]
+pub struct ExtensionRuntimeSnapshotStore {
+    file: DocumentFile,
+}
+
+impl ExtensionRuntimeSnapshotStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(layout.path(LayoutKey::RuntimeSnapshot), hardening) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    pub fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.file.read()
+    }
+
+    /// Atomically replaces the snapshot with `snapshot`, encoded by the extensions domain from the
+    /// ledger state `committed` proves durable.
+    pub fn publish(&self, _committed: &LedgerCommit, snapshot: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(snapshot)
+    }
+}
+
+/// The user's custom model providers document.
+#[derive(Clone, Debug)]
+pub struct CustomProvidersFileStore {
+    file: DocumentFile,
+}
+
+impl CustomProvidersFileStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { file: DocumentFile::new(layout.path(LayoutKey::CustomProviders), hardening) }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file.path
+    }
+
+    pub fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.file.read()
+    }
+
+    pub fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file.commit(bytes)
+    }
+}
+
+/// The policy documents with a controlled path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyDocument {
+    /// Saved capability rules of the permission domain.
+    CapabilityRules,
+    /// Folders the process fence lets the engine write.
+    WriteLocations,
+    /// Sites the egress fence admits.
+    EgressSites,
+    /// Granted egress passes, one JSON object per line.
+    EgressPasses,
+    /// Materialized built-in governance the engine reads.
+    GovernanceMaterialized,
+}
+
+impl PolicyDocument {
+    pub const ALL: [PolicyDocument; 5] = [
+        Self::CapabilityRules,
+        Self::WriteLocations,
+        Self::EgressSites,
+        Self::EgressPasses,
+        Self::GovernanceMaterialized,
+    ];
+
+    const fn layout_key(self) -> LayoutKey {
+        match self {
+            Self::CapabilityRules => LayoutKey::PolicyCapabilityRules,
+            Self::WriteLocations => LayoutKey::WriteLocations,
+            Self::EgressSites => LayoutKey::EgressSites,
+            Self::EgressPasses => LayoutKey::EgressPasses,
+            Self::GovernanceMaterialized => LayoutKey::GovernanceMaterialized,
+        }
+    }
+}
+
+/// Every [`PolicyDocument`] of one data root.
+#[derive(Clone)]
+pub struct PolicyJsonStores {
+    layout: ResolvedDataLayout,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl std::fmt::Debug for PolicyJsonStores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyJsonStores").field("root", &self.layout.root()).finish_non_exhaustive()
+    }
+}
+
+impl PolicyJsonStores {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { layout: layout.clone(), hardening }
+    }
+
+    pub fn path(&self, document: PolicyDocument) -> &Path {
+        self.layout.path(document.layout_key())
+    }
+
+    fn file(&self, document: PolicyDocument) -> DocumentFile {
+        DocumentFile::new(self.path(document), Arc::clone(&self.hardening))
+    }
+
+    pub fn read(&self, document: PolicyDocument) -> Result<RawReadOutcome, StorageFailure> {
+        self.file(document).read()
+    }
+
+    pub fn commit(&self, document: PolicyDocument, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.file(document).commit(bytes)
+    }
+}
+
+/// Files of one automation run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AutomationRunFile {
+    /// Machine-readable run status.
+    Status,
+    /// The run's report for the user.
+    Report,
+}
+
+impl AutomationRunFile {
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Status => "status.json",
+            Self::Report => "report.md",
+        }
+    }
+}
+
+const DEFINITION_SUFFIX: &str = ".json";
+const RUNS_DIR: &str = "runs";
+
+/// One path segment the automation tree may use: letters, digits, `.`, `_` and `-`, not starting with
+/// `.`. Anything else could leave the automations directory and is refused.
+fn segment(text: &str) -> Result<&str, StorageFailure> {
+    let valid = !text.is_empty()
+        && !text.starts_with('.')
+        && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if valid { Ok(text) } else { Err(StorageFailure::OutsideDataRoot) }
+}
+
+/// Automation definitions (`<automations>/<id>.json`) and run files
+/// (`<automations>/runs/<id>/<run>/{status.json,report.md}`), all confined to the automations directory.
+#[derive(Clone)]
+pub struct AutomationsFileStore {
+    root: PathBuf,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl std::fmt::Debug for AutomationsFileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutomationsFileStore").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+impl AutomationsFileStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { root: layout.path(LayoutKey::Automations).to_path_buf(), hardening }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of an automation's definition.
+    pub fn definition_path(&self, automation: &AutomationId) -> Result<PathBuf, StorageFailure> {
+        Ok(self.root.join(format!("{}{DEFINITION_SUFFIX}", segment(automation.as_str())?)))
+    }
+
+    /// Directory of one run's files.
+    pub fn run_dir(&self, automation: &AutomationId, run: &AutomationRunId) -> Result<PathBuf, StorageFailure> {
+        Ok(self.root.join(RUNS_DIR).join(segment(automation.as_str())?).join(segment(run.as_str())?))
+    }
+
+    pub fn run_file_path(
+        &self,
+        automation: &AutomationId,
+        run: &AutomationRunId,
+        file: AutomationRunFile,
+    ) -> Result<PathBuf, StorageFailure> {
+        Ok(self.run_dir(automation, run)?.join(file.file_name()))
+    }
+
+    pub fn read_definition(&self, automation: &AutomationId) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.definition_path(automation)?)
+    }
+
+    pub fn commit_definition(
+        &self,
+        automation: &AutomationId,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let path = self.definition_path(automation).map_err(MutationFailure::definite)?;
+        write_durable(&path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+
+    /// Removes a definition; an absent one is already removed. Its runs are kept.
+    pub fn remove_definition(&self, automation: &AutomationId) -> Result<(), MutationFailure<StorageFailure>> {
+        let path = self.definition_path(automation).map_err(MutationFailure::definite)?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(MutationFailure::definite(classify(&error))),
+        }
+        self.hardening.sync_directory(&self.root).map_err(|_| MutationFailure::Ambiguous {
+            correlation_id: path.display().to_string(),
+            cause: codepuppy_contracts::primitives::AmbiguousCause::DurabilityUnconfirmed,
+        })
+    }
+
+    /// Ids of every stored definition, sorted. Files that are not a definition are ignored.
+    pub fn definitions(&self) -> Result<Vec<AutomationId>, StorageFailure> {
+        let listing = match fs::read_dir(&self.root) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(classify(&error)),
+            Ok(listing) => listing,
+        };
+        let mut ids = Vec::new();
+        for entry in listing {
+            let entry = entry.map_err(|error| classify(&error))?;
+            if !entry.file_type().map_err(|error| classify(&error))?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let id = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(DEFINITION_SUFFIX))
+                .filter(|stem| segment(stem).is_ok())
+                .and_then(|stem| AutomationId::new(stem).ok());
+            ids.extend(id);
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub fn read_run_file(
+        &self,
+        automation: &AutomationId,
+        run: &AutomationRunId,
+        file: AutomationRunFile,
+    ) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.run_file_path(automation, run, file)?)
+    }
+
+    pub fn commit_run_file(
+        &self,
+        automation: &AutomationId,
+        run: &AutomationRunId,
+        file: AutomationRunFile,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let path = self.run_file_path(automation, run, file).map_err(MutationFailure::definite)?;
+        write_durable(&path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+
+/// Cloud-owned state (D3): pending runs and the chat archive cursor live in the cloud state directory,
+/// never in the application lifecycle file.
+#[derive(Clone)]
+pub struct CloudStateFileStore {
+    layout: ResolvedDataLayout,
+    hardening: Arc<dyn WriteHardening>,
+}
+
+impl std::fmt::Debug for CloudStateFileStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudStateFileStore").field("root", &self.layout.root()).finish_non_exhaustive()
+    }
+}
+
+impl CloudStateFileStore {
+    pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
+        Self { layout: layout.clone(), hardening }
+    }
+
+    pub fn path(&self, file: CloudStateFile) -> PathBuf {
+        cloud_state_path(&self.layout, file)
+    }
+
+    pub fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.path(file))
+    }
+
+    pub fn commit(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        write_durable(&self.path(file), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::{CanonicalDirectory, ProjectId};
+    use codepuppy_contracts::primitives::UtcTimestamp;
+
+    use super::*;
+    use crate::packages_db::{PackagesDb, ProjectTrustRecord, TrustDecision, TxOp};
+    use crate::test_support::root;
+
+    const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
+
+    #[test]
+    fn the_runtime_snapshot_is_published_from_committed_ledger_state() {
+        let (root, layout, hardening) = root("stores-snapshot");
+        let db = PackagesDb::open(&layout, hardening.clone()).unwrap();
+        let store = ExtensionRuntimeSnapshotStore::new(&layout, hardening.clone());
+        assert_eq!(store.read(), Ok(RawReadOutcome::Missing));
+        let recovered = db.recover_incomplete_transactions(AT).unwrap();
+        store.publish(recovered.proof(), br#"{"v":1,"revision":1,"packages":[]}"#).unwrap();
+        let committed = db
+            .record_project_trust_tx(&ProjectTrustRecord {
+                project: ProjectId::new("project-7f").unwrap(),
+                path: CanonicalDirectory::new("/Users/a/project").unwrap(),
+                decision: TrustDecision::Trusted,
+                prompt_version: 1,
+                decided_at: AT,
+            })
+            .unwrap();
+        assert!(committed.after_commit().runtime_snapshot);
+        store.publish(committed.proof(), br#"{"v":1,"revision":2,"packages":[]}"#).unwrap();
+        db.finish(committed, AT).unwrap();
+        assert_eq!(store.read(), Ok(RawReadOutcome::Bytes(br#"{"v":1,"revision":2,"packages":[]}"#.to_vec())));
+        assert_eq!(store.path(), root.0.join("state").join("engine").join("runtime-snapshot.json"));
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        assert!(!prepared.staging_dir().starts_with(store.path().parent().unwrap()));
+        db.abort(&prepared, AT).unwrap();
+    }
+
+    #[test]
+    fn custom_providers_and_policy_documents_round_trip_atomically() {
+        let (root, layout, hardening) = root("stores-policy");
+        let providers = CustomProvidersFileStore::new(&layout, hardening.clone());
+        assert_eq!(providers.read(), Ok(RawReadOutcome::Missing));
+        assert!(!root.0.exists(), "a read creates nothing");
+        providers.commit(br#"{"v":1,"providers":[]}"#).unwrap();
+        providers.commit(br#"{"v":1,"providers":[{"id":"local"}]}"#).unwrap();
+        assert_eq!(providers.read(), Ok(RawReadOutcome::Bytes(br#"{"v":1,"providers":[{"id":"local"}]}"#.to_vec())));
+        assert_eq!(providers.path(), root.0.join("state").join("custom-providers.json"));
+
+        let policy = PolicyJsonStores::new(&layout, hardening.clone());
+        let paths: std::collections::BTreeSet<&Path> =
+            PolicyDocument::ALL.iter().map(|document| policy.path(*document)).collect();
+        assert_eq!(paths.len(), PolicyDocument::ALL.len(), "each document has its own path");
+        for (index, document) in PolicyDocument::ALL.into_iter().enumerate() {
+            assert_eq!(policy.read(document), Ok(RawReadOutcome::Missing));
+            let bytes = format!(r#"{{"document":{index}}}"#);
+            policy.commit(document, bytes.as_bytes()).unwrap();
+            assert_eq!(policy.read(document), Ok(RawReadOutcome::Bytes(bytes.into_bytes())));
+        }
+        assert_eq!(policy.path(PolicyDocument::EgressPasses), root.0.join("state").join("egress").join("passes.jsonl"));
+        let directory = policy.path(PolicyDocument::EgressSites).parent().unwrap();
+        let leftovers: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary file remains");
+        assert_eq!(hardening.restricted(), 2 + PolicyDocument::ALL.len());
+    }
+
+    #[test]
+    fn automation_files_stay_inside_the_automations_directory() {
+        let (root, layout, hardening) = root("stores-automations");
+        let store = AutomationsFileStore::new(&layout, hardening);
+        let automation = AutomationId::new("daily-summary").unwrap();
+        let run = AutomationRunId::new("run-20261221").unwrap();
+        assert_eq!(store.definitions(), Ok(Vec::new()));
+        assert_eq!(store.read_definition(&automation), Ok(RawReadOutcome::Missing));
+        store.commit_definition(&automation, br#"{"name":"Daily summary"}"#).unwrap();
+        store.commit_definition(&AutomationId::new("weekly").unwrap(), b"{}").unwrap();
+        assert_eq!(store.definitions().unwrap(), vec![automation.clone(), AutomationId::new("weekly").unwrap()]);
+        store.commit_run_file(&automation, &run, AutomationRunFile::Status, br#"{"status":"ok"}"#).unwrap();
+        store.commit_run_file(&automation, &run, AutomationRunFile::Report, b"# Report").unwrap();
+        assert_eq!(
+            store.read_run_file(&automation, &run, AutomationRunFile::Report),
+            Ok(RawReadOutcome::Bytes(b"# Report".to_vec()))
+        );
+        let run_dir = store.run_dir(&automation, &run).unwrap();
+        assert!(run_dir.starts_with(root.0.join("state").join("automations")));
+        assert_eq!(store.definitions().unwrap().len(), 2, "the runs directory is not a definition");
+        for hostile in ["../escape", "..", ".hidden", "a/b", "a\\b", "c:x"] {
+            let id = AutomationId::new(hostile).unwrap();
+            assert_eq!(store.definition_path(&id), Err(StorageFailure::OutsideDataRoot), "{hostile}");
+            assert_eq!(
+                store.run_dir(&automation, &AutomationRunId::new(hostile).unwrap()),
+                Err(StorageFailure::OutsideDataRoot)
+            );
+            assert_eq!(
+                store.commit_definition(&id, b"{}"),
+                Err(MutationFailure::definite(StorageFailure::OutsideDataRoot))
+            );
+        }
+        store.remove_definition(&automation).unwrap();
+        store.remove_definition(&automation).unwrap();
+        assert_eq!(store.definitions().unwrap(), vec![AutomationId::new("weekly").unwrap()]);
+        assert!(run_dir.join("report.md").is_file(), "removing a definition keeps its runs");
+    }
+
+    #[test]
+    fn cloud_state_never_touches_the_application_lifecycle_file() {
+        let (root, layout, hardening) = root("stores-cloud");
+        let store = CloudStateFileStore::new(&layout, hardening);
+        let app = layout.path(LayoutKey::App).to_path_buf();
+        for file in [CloudStateFile::PendingRuns, CloudStateFile::ChatArchiveCursor] {
+            assert_eq!(store.read(file), Ok(RawReadOutcome::Missing));
+            assert_ne!(store.path(file), app);
+            assert!(store.path(file).starts_with(root.0.join("state").join("cloud")));
+        }
+        store.commit(CloudStateFile::PendingRuns, br#"{"v":1,"runs":[]}"#).unwrap();
+        store.commit(CloudStateFile::ChatArchiveCursor, br#"{"cursor":"c-1"}"#).unwrap();
+        assert_eq!(
+            store.read(CloudStateFile::PendingRuns),
+            Ok(RawReadOutcome::Bytes(br#"{"v":1,"runs":[]}"#.to_vec()))
+        );
+        assert!(!app.exists(), "writing cloud state does not create the app state file");
+        assert_ne!(store.path(CloudStateFile::PendingRuns), store.path(CloudStateFile::ChatArchiveCursor));
+    }
+}

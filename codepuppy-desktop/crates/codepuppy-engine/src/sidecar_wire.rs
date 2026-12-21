@@ -2,14 +2,25 @@
 //! contracts `SidecarControlMessage`, `CodePuppySidecarInbound`, `ConnectorLaunchSidecarMessage`).
 //!
 //! Every message travels in one control frame built by [`PipeMultiplexer`]; the envelope header
-//! owns the generation, the request id and the kind. The body members differ per family:
+//! owns the generation, the request id and the kind. The sidecar removes the four envelope
+//! members (`v`, `generation`, `requestId`, `kind`) and hands the remaining body to the
+//! TypeScript parser of its family. The body members differ per family:
 //!
-//! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle) carries native bodies; the
-//!   envelope `requestId` is the correlation id of requests such as the write probe.
+//! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle). The start, stop and
+//!   credential commands carry the TypeScript `SidecarControlMessage` body verbatim, `type`
+//!   included, so `parseSidecarCommand` (`packages/ui-mac/src/main/sidecar-protocol.ts`) accepts
+//!   it; the envelope kind stays the native routing name. The other family-1 messages still
+//!   carry native bodies. The envelope `requestId` is the correlation id of requests such as the
+//!   write probe.
 //! - Family 2 (`codepuppy.*`) carries the TypeScript body verbatim, including its integer `id`
 //!   and, where the TypeScript message has one, its `type`. Decoding checks that `id` equals the
 //!   envelope `requestId` and `type` equals the envelope kind. The native-source sync reply has
 //!   no `type` member (DESIGN-local-plugin-install §4.6); only its envelope kind names it.
+//! - Host code (`host-code.*`, `packages/schema/src/codepuppy-runtime-plugins.ts`). Its
+//!   TypeScript messages correlate by a string `requestId`, a member name the envelope already
+//!   uses for its integer id, so the whole TypeScript message travels verbatim as the single
+//!   body member `message`. The sidecar hands `message` to `createHostCodeRequester().receive()`
+//!   (`packages/ui-mac/src/main/host-code-requester.ts`); a reply echoes the string id exactly.
 //! - Family 3 (connector launch and pinned files) carries native bodies.
 //!
 //! Requests the sidecar sends are admitted into an [`InboundRequestLedger`] and answered at most
@@ -29,6 +40,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
+mod launch;
+
+pub use launch::{
+    BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, EngineLaunch,
+    ExtPluginPaths, FenceRuntime, ModelTimeouts, PackageManagerEnvironment, PlatformBootstrap,
+};
+
 /// Envelope kinds of every message of the three families.
 pub mod kind {
     // Family 1, host → sidecar.
@@ -38,7 +56,7 @@ pub mod kind {
     pub const EGRESS_PROXY: &str = "egress-proxy";
     pub const PROJECT_CONFIG_VIEW_REPLY: &str = "project-config-view-reply";
     pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
-    pub const SHUTDOWN: &str = "shutdown";
+    pub const STOP: &str = "stop";
     // Family 1, sidecar → host.
     pub const READY: &str = "ready";
     pub const HEARTBEAT: &str = "engine.heartbeat";
@@ -142,6 +160,10 @@ pub enum StartRefusal {
     FenceUnavailable,
     #[error("the listen address is invalid")]
     InvalidListenAddress,
+    #[error("a Seatbelt-fenced engine needs the fence addon and the original proxy environment")]
+    FenceRuntimeMissing,
+    #[error("a fence runtime was given for an engine without a Seatbelt fence")]
+    FenceRuntimeWithoutSeatbelt,
 }
 
 /// Inputs of one engine start.
@@ -159,6 +181,10 @@ pub struct StartCommandInput {
 
 /// The start command. Only [`StartCommand::build`] makes one, and it refuses a fenced macOS
 /// engine without a Seatbelt profile; encoding checks the same invariant again.
+///
+/// The sidecar accepts a start only with its launch documents ([`StartCommand::with_launch`]):
+/// without them `parseSidecarCommand` classifies the frame as `invalid-start` and the sidecar
+/// exits at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartCommand {
     host_target: HostTarget,
@@ -168,16 +194,45 @@ pub struct StartCommand {
     password: Redacted<String>,
     fence: Option<ProcessFence>,
     credentials: CredentialsTable,
+    launch: Option<EngineLaunch>,
 }
 
+/// The `type` member of the family-1 commands this codec writes in their TypeScript form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ControlType {
+    Start,
+    Stop,
+    Credentials,
+}
+
+/// `StartCommand.fence`: only a Seatbelt fence travels; a Job Object is applied by the host.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeatbeltFenceWire<'a> {
+    kind: &'static str,
+    profile: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addon_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_proxy_environment: Option<&'a BTreeMap<String, Redacted<String>>>,
+}
+
+/// The `StartCommand` body of `sidecar-protocol.ts`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StartBody<'a> {
+    #[serde(rename = "type")]
+    message_type: ControlType,
     hostname: &'a str,
     port: u16,
     password: &'a Redacted<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fence: Option<&'a ProcessFence>,
+    fence: Option<SeatbeltFenceWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bootstrap: Option<&'a CodePuppyBootstrap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package_manager_environment: Option<&'a PackageManagerEnvironment>,
     credentials: &'a CredentialsTable,
 }
 
@@ -216,11 +271,29 @@ impl StartCommand {
             password: input.password,
             fence,
             credentials: input.credentials,
+            launch: None,
         })
+    }
+
+    /// Attaches the launch documents. A Seatbelt fence needs a fence runtime; any other engine
+    /// must not carry one.
+    pub fn with_launch(mut self, launch: EngineLaunch) -> Result<StartCommand, StartRefusal> {
+        let seatbelt = matches!(self.fence, Some(ProcessFence::Seatbelt { .. }));
+        match (seatbelt, launch.fence_runtime.is_some()) {
+            (true, false) => return Err(StartRefusal::FenceRuntimeMissing),
+            (false, true) => return Err(StartRefusal::FenceRuntimeWithoutSeatbelt),
+            _ => {}
+        }
+        self.launch = Some(launch);
+        Ok(self)
     }
 
     pub fn fence(&self) -> Option<&ProcessFence> {
         self.fence.as_ref()
+    }
+
+    pub fn launch(&self) -> Option<&EngineLaunch> {
+        self.launch.as_ref()
     }
 
     fn check_fence(&self) -> Result<(), StartRefusal> {
@@ -234,11 +307,24 @@ impl StartCommand {
 
     pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
         self.check_fence()?;
+        let runtime = self.launch.as_ref().and_then(|launch| launch.fence_runtime.as_ref());
+        let fence = match &self.fence {
+            Some(ProcessFence::Seatbelt { profile }) => Some(SeatbeltFenceWire {
+                kind: "seatbelt",
+                profile,
+                addon_path: runtime.map(FenceRuntime::addon_path),
+                original_proxy_environment: runtime.map(FenceRuntime::original_proxy_environment),
+            }),
+            Some(ProcessFence::JobObject) | None => None,
+        };
         let body = StartBody {
+            message_type: ControlType::Start,
             hostname: &self.hostname,
             port: self.port,
             password: &self.password,
-            fence: self.fence.as_ref(),
+            fence,
+            bootstrap: self.launch.as_ref().map(|launch| &launch.bootstrap),
+            package_manager_environment: self.launch.as_ref().map(|launch| &launch.package_manager_environment),
             credentials: &self.credentials,
         };
         Ok(mux.notify(kind::START, &body)?)
@@ -330,8 +416,7 @@ impl Serialize for CredentialsTable {
 }
 
 /// A credential table pushed after a renewal; `revision` orders pushes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialsSnapshot {
     pub revision: u64,
     pub credentials: CredentialsTable,
@@ -367,11 +452,21 @@ impl EgressProxyEnv {
     }
 }
 
-/// Stop request; the sidecar closes its engine within `grace_ms`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ShutdownCommand {
-    pub grace_ms: u32,
+/// The `credentials` push of `sidecar-credentials.ts`: `{ type, revision, credentials }`.
+#[derive(Serialize)]
+struct CredentialsPushBody<'a> {
+    #[serde(rename = "type")]
+    message_type: ControlType,
+    revision: u64,
+    credentials: &'a CredentialsTable,
+}
+
+/// `{ "type": "stop" }` (`SidecarStopCommand`). The host keeps its own stop deadline; the
+/// command carries no other member.
+#[derive(Serialize)]
+struct StopBody {
+    #[serde(rename = "type")]
+    message_type: ControlType,
 }
 
 /// Kind of a project-config entry withheld from an untrusted project (`WITHHELD_KINDS`).
@@ -496,18 +591,30 @@ pub struct WorkspaceWriteProbeReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostNotice {
     FenceRevision(FenceRevision),
+    /// A credential table pushed after a renewal; the revision must be positive.
     Credentials(CredentialsSnapshot),
     EgressProxy(EgressProxyEnv),
-    Shutdown(ShutdownCommand),
+    /// Close the engine and exit.
+    Stop,
 }
 
 impl HostNotice {
     pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
         Ok(match self {
             Self::FenceRevision(body) => mux.notify(kind::FENCE_REVISION, body)?,
-            Self::Credentials(body) => mux.notify(kind::CREDENTIALS_SNAPSHOT, body)?,
+            Self::Credentials(snapshot) => {
+                if snapshot.revision == 0 || snapshot.revision > (1 << 53) - 1 {
+                    return Err(WireError::InvalidField("credentials revision"));
+                }
+                let body = CredentialsPushBody {
+                    message_type: ControlType::Credentials,
+                    revision: snapshot.revision,
+                    credentials: &snapshot.credentials,
+                };
+                mux.notify(kind::CREDENTIALS_SNAPSHOT, &body)?
+            }
             Self::EgressProxy(body) => mux.notify(kind::EGRESS_PROXY, body)?,
-            Self::Shutdown(body) => mux.notify(kind::SHUTDOWN, body)?,
+            Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
     }
 }
@@ -570,9 +677,59 @@ pub enum HostCodeDigest {
     },
 }
 
+/// The string correlation id of one host-code request (`requestId`, a UUID in practice). A
+/// reply echoes it exactly.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HostCodeRequestId(String);
+
+impl HostCodeRequestId {
+    /// Longest accepted id, in bytes.
+    pub const MAX_BYTES: usize = 128;
+
+    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(IdError::Empty);
+        }
+        if value.len() > Self::MAX_BYTES {
+            return Err(IdError::TooLong { max: Self::MAX_BYTES });
+        }
+        if value.chars().any(char::is_control) {
+            return Err(IdError::ControlCharacter);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for HostCodeRequestId {
+    type Error = IdError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<HostCodeRequestId> for String {
+    fn from(value: HostCodeRequestId) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Debug for HostCodeRequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HostCodeRequestId({:?})", self.0)
+    }
+}
+
+/// `HostCodeBeginRequest` without its `type`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostCodeBeginRequest {
+    pub request_id: HostCodeRequestId,
     pub package_id: PackageId,
     pub scope_key: String,
     pub entry_id: String,
@@ -602,35 +759,56 @@ pub enum HostCodeError {
 }
 
 /// Reply to a [`HostCodeBeginRequest`]: admitted with an attempt id, or refused with a reason.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostCodeBeginReply {
-    admitted: bool,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    attempt_id: Option<HostCodeAttemptId>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    reason: Option<HostCodeError>,
+/// On the wire it is the `result` of `HostCodeBeginReply`: `{ ok: true, attemptId }` or
+/// `{ ok: false, code }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostCodeBeginReply {
+    Admitted(HostCodeAttemptId),
+    Refused(HostCodeError),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HostCodeBeginResultWire<'a> {
+    Admitted {
+        ok: bool,
+        #[serde(rename = "attemptId")]
+        attempt_id: &'a HostCodeAttemptId,
+    },
+    Refused {
+        ok: bool,
+        code: HostCodeError,
+    },
 }
 
 impl HostCodeBeginReply {
     pub fn admitted(attempt_id: HostCodeAttemptId) -> Self {
-        Self { admitted: true, attempt_id: Some(attempt_id), reason: None }
+        Self::Admitted(attempt_id)
     }
 
     pub fn refused(reason: HostCodeError) -> Self {
-        Self { admitted: false, attempt_id: None, reason: Some(reason) }
+        Self::Refused(reason)
     }
 
     pub fn attempt_id(&self) -> Option<&HostCodeAttemptId> {
-        self.attempt_id.as_ref()
+        match self {
+            Self::Admitted(attempt_id) => Some(attempt_id),
+            Self::Refused(_) => None,
+        }
     }
 
     pub fn reason(&self) -> Option<HostCodeError> {
-        self.reason
+        match self {
+            Self::Admitted(_) => None,
+            Self::Refused(reason) => Some(*reason),
+        }
     }
 
-    fn consistent(&self) -> bool {
-        self.admitted == self.attempt_id.is_some() && self.admitted != self.reason.is_some()
+    fn result(&self) -> HostCodeBeginResultWire<'_> {
+        match self {
+            Self::Admitted(attempt_id) => HostCodeBeginResultWire::Admitted { ok: true, attempt_id },
+            Self::Refused(code) => HostCodeBeginResultWire::Refused { ok: false, code: *code },
+        }
     }
 }
 
@@ -654,17 +832,20 @@ pub enum HostCodeOutcome {
     },
 }
 
+/// `HostCodeSettle` without its `type`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostCodeSettleRequest {
+    pub request_id: HostCodeRequestId,
     pub attempt_id: HostCodeAttemptId,
     #[serde(flatten)]
     pub outcome: HostCodeOutcome,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Reply to a [`HostCodeSettleRequest`]: `ok` is whether the outcome was recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostCodeSettleReply {
-    pub recorded: bool,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -1612,6 +1793,28 @@ struct Family2Header {
     id: u64,
 }
 
+/// The body of a host-code message: the TypeScript message under `message`.
+#[derive(Deserialize)]
+struct HostCodeIn<M> {
+    message: M,
+}
+
+#[derive(Deserialize)]
+struct HostCodeType {
+    #[serde(rename = "type")]
+    message_type: String,
+}
+
+/// Checks the TypeScript message's `type` against the envelope kind and decodes it.
+fn host_code<M: DeserializeOwned>(control: &InboundControl) -> Result<M, WireError> {
+    let header: HostCodeIn<HostCodeType> = decode_body(&control.kind, &control.payload)?;
+    if header.message.message_type != control.kind {
+        return Err(WireError::TypeMismatch { envelope: control.kind.clone(), body: header.message.message_type });
+    }
+    let body: HostCodeIn<M> = decode_body(&control.kind, &control.payload)?;
+    Ok(body.message)
+}
+
 /// Checks the TypeScript `id`/`type` members against the envelope and decodes the body.
 fn family2<B: DeserializeOwned>(control: &InboundControl) -> Result<B, WireError> {
     let header: Family2Header = decode_body(&control.kind, &control.payload)?;
@@ -1648,9 +1851,9 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
                 message: scrub_diagnostic_line(&body.message),
             })
         }
-        kind::HOST_CODE_BEGIN => SidecarInbound::HostCodeBegin(family2(control)?),
+        kind::HOST_CODE_BEGIN => SidecarInbound::HostCodeBegin(host_code(control)?),
         kind::HOST_CODE_SETTLE => {
-            let mut request: HostCodeSettleRequest = family2(control)?;
+            let mut request: HostCodeSettleRequest = host_code(control)?;
             if let HostCodeOutcome::LoadFailed { detail: Some(detail), .. } = &mut request.outcome {
                 *detail = scrub_diagnostic_line(detail);
             }
@@ -1715,6 +1918,8 @@ pub enum LedgerError {
     StaleGeneration { request_id: u64, request: u64, current: u64 },
     #[error("request {0} is already awaiting a reply")]
     DuplicateRequest(u64),
+    #[error("request {0} reuses the correlation id of a request still awaiting a reply")]
+    DuplicateCorrelation(u64),
     #[error("request {0} is not awaiting a reply (never admitted or already answered)")]
     UnknownRequest(u64),
     #[error("request {request_id} expects a {expected:?} reply, not {actual:?}")]
@@ -1729,9 +1934,15 @@ pub struct ReplyTicket {
     generation: EngineGeneration,
     request_id: u64,
     method: RequestMethod,
+    /// The host-code string correlation id the reply must echo.
+    correlation: Option<HostCodeRequestId>,
 }
 
 impl ReplyTicket {
+    pub fn correlation(&self) -> Option<&HostCodeRequestId> {
+        self.correlation.as_ref()
+    }
+
     pub fn request_id(&self) -> u64 {
         self.request_id
     }
@@ -1745,11 +1956,18 @@ impl ReplyTicket {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenRequest {
+    method: RequestMethod,
+    correlation: Option<HostCodeRequestId>,
+}
+
 /// Sidecar requests awaiting the host's reply, by request id, for the current generation.
+/// Host-code requests also keep their string correlation id, which no two open requests share.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InboundRequestLedger {
     generation: Option<EngineGeneration>,
-    open: BTreeMap<u64, RequestMethod>,
+    open: BTreeMap<u64, OpenRequest>,
 }
 
 impl InboundRequestLedger {
@@ -1761,7 +1979,7 @@ impl InboundRequestLedger {
     /// and are returned.
     pub fn begin_generation(&mut self, generation: EngineGeneration) -> Vec<(u64, RequestMethod)> {
         self.generation = Some(generation);
-        std::mem::take(&mut self.open).into_iter().collect()
+        std::mem::take(&mut self.open).into_iter().map(|(id, open)| (id, open.method)).collect()
     }
 
     pub fn awaiting(&self) -> usize {
@@ -1784,18 +2002,37 @@ impl InboundRequestLedger {
         if self.open.contains_key(&inbound.request_id) {
             return Err(LedgerError::DuplicateRequest(inbound.request_id));
         }
-        self.open.insert(inbound.request_id, method);
-        Ok(ReplyTicket { generation: inbound.generation, request_id: inbound.request_id, method })
+        let correlation = match &inbound.message {
+            SidecarInbound::HostCodeBegin(request) => Some(request.request_id.clone()),
+            SidecarInbound::HostCodeSettle(request) => Some(request.request_id.clone()),
+            _ => None,
+        };
+        if correlation.is_some() && self.open.values().any(|open| open.correlation == correlation) {
+            return Err(LedgerError::DuplicateCorrelation(inbound.request_id));
+        }
+        self.open.insert(inbound.request_id, OpenRequest { method, correlation: correlation.clone() });
+        Ok(ReplyTicket { generation: inbound.generation, request_id: inbound.request_id, method, correlation })
     }
 
-    fn settle(&mut self, ticket: &ReplyTicket, method: RequestMethod) -> Result<(), LedgerError> {
+    /// Releases the ticket's request and returns the correlation id its reply must echo.
+    fn settle(
+        &mut self,
+        ticket: &ReplyTicket,
+        method: RequestMethod,
+    ) -> Result<Option<HostCodeRequestId>, LedgerError> {
         self.fence(ticket.request_id, ticket.generation)?;
-        let expected = *self.open.get(&ticket.request_id).ok_or(LedgerError::UnknownRequest(ticket.request_id))?;
-        if expected != method || ticket.method != method {
-            return Err(LedgerError::MethodMismatch { request_id: ticket.request_id, expected, actual: method });
+        let open = self.open.get(&ticket.request_id).ok_or(LedgerError::UnknownRequest(ticket.request_id))?;
+        if open.method != method || ticket.method != method {
+            return Err(LedgerError::MethodMismatch {
+                request_id: ticket.request_id,
+                expected: open.method,
+                actual: method,
+            });
         }
-        self.open.remove(&ticket.request_id);
-        Ok(())
+        if open.correlation != ticket.correlation {
+            return Err(LedgerError::UnknownRequest(ticket.request_id));
+        }
+        Ok(self.open.remove(&ticket.request_id).and_then(|open| open.correlation))
     }
 }
 
@@ -1839,7 +2076,6 @@ impl HostReply {
             Self::ProjectConfigView(reply) if !reply.trusted && reply.allowed_sections.carries_executables() => {
                 Err(WireError::UntrustedExecutable)
             }
-            Self::HostCodeBegin(reply) if !reply.consistent() => Err(WireError::InvalidField("host-code begin reply")),
             _ => Ok(()),
         }
     }
@@ -1853,6 +2089,31 @@ struct Family2Out<'a, B: Serialize> {
     id: u64,
     #[serde(flatten)]
     body: &'a B,
+}
+
+/// `HostCodeBeginReply` of `codepuppy-runtime-plugins.ts`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostCodeBeginReplyMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    request_id: &'a HostCodeRequestId,
+    result: HostCodeBeginResultWire<'a>,
+}
+
+/// The settle reply `server.ts` posts: `{ type, requestId, ok }`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostCodeSettleReplyMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    request_id: &'a HostCodeRequestId,
+    ok: bool,
+}
+
+#[derive(Serialize)]
+struct HostCodeOut<M: Serialize> {
+    message: M,
 }
 
 fn family2_reply<B: Serialize>(
@@ -1882,13 +2143,28 @@ pub fn send_reply(
             current: mux.generation().map_or(0, |generation| generation.get()),
         }));
     }
-    ledger.settle(&ticket, reply.method())?;
+    let correlation = ledger.settle(&ticket, reply.method())?;
     let (generation, id) = (ticket.generation, ticket.request_id);
+    let host_code_id = || correlation.as_ref().ok_or(WireError::InvalidField("host-code correlation id"));
     match reply {
         HostReply::WriteProbe(body) => Ok(mux.reply(generation, id, kind::WRITE_PROBE_RESULT, body)?),
         HostReply::ProjectConfigView(body) => Ok(mux.reply(generation, id, kind::PROJECT_CONFIG_VIEW_REPLY, body)?),
-        HostReply::HostCodeBegin(body) => family2_reply(mux, &ticket, kind::HOST_CODE_BEGIN_REPLY, body),
-        HostReply::HostCodeSettle(body) => family2_reply(mux, &ticket, kind::HOST_CODE_SETTLE_REPLY, body),
+        HostReply::HostCodeBegin(body) => {
+            let message = HostCodeBeginReplyMessage {
+                message_type: kind::HOST_CODE_BEGIN_REPLY,
+                request_id: host_code_id()?,
+                result: body.result(),
+            };
+            Ok(mux.reply(generation, id, kind::HOST_CODE_BEGIN_REPLY, &HostCodeOut { message })?)
+        }
+        HostReply::HostCodeSettle(body) => {
+            let message = HostCodeSettleReplyMessage {
+                message_type: kind::HOST_CODE_SETTLE_REPLY,
+                request_id: host_code_id()?,
+                ok: body.ok,
+            };
+            Ok(mux.reply(generation, id, kind::HOST_CODE_SETTLE_REPLY, &HostCodeOut { message })?)
+        }
         HostReply::HubView(body) => family2_reply(mux, &ticket, kind::HUB_VIEW_REPLY, body),
         HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
         HostReply::HubInstallSubject(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_SUBJECT_REPLY, body),

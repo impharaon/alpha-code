@@ -1,0 +1,447 @@
+//! Headless `rune::Runtime` tests of the composite nodes: layout, WAI-ARIA roles and states read
+//! back from the published accessibility tree, keyboard behaviour and dispatched intents.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use codepuppy_contracts::entities::{IdError, RiskClassification};
+use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
+use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
+
+use super::*;
+use crate::commands::StagedCommand;
+use crate::i18n::{I18nCatalog, Locale, Message};
+use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
+use crate::widgets::preview_text_key;
+use crate::{
+    ApprovalEscapeOutcome, Choice, ChoiceLabel, InvalidKey, Node, TabsIntent, handle_approval_escape, tabs_key,
+};
+
+const VIEWPORT: (f32, f32) = (960.0, 1600.0);
+const COMPOSER: &str = "conversation/composer";
+const TABS: &str = "workspace/tabs";
+const TIMELINE: &str = "conversation/timeline";
+const BAR: &str = "approval/bar";
+
+struct Page {
+    node: Node,
+    locale: Locale,
+    intents: Vec<UiIntent>,
+    escapes: Vec<ApprovalEscapeOutcome>,
+}
+
+impl Page {
+    fn new(node: Node) -> Page {
+        Page { node, locale: Locale::ZhCn, intents: Vec::new(), escapes: Vec::new() }
+    }
+}
+
+/// Renders the page and wires Escape the way the conversation surface does: through
+/// [`handle_approval_escape`], with the composer as the focus-return target.
+fn page_view(page: &Page, cx: &mut Cx<Page>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let catalog = I18nCatalog::new(page.locale);
+    col()
+        .key("page/root")
+        .w_full()
+        .h_full()
+        .child(render_node(&page.node, RenderContext { catalog: &catalog, theme: &theme }, |p: &mut Page, intent| {
+            p.intents.push(intent);
+        }))
+        .on_key(|p: &mut Page, event: &KeyEvent, tx| {
+            if event.key != Key::Escape || event.mods != Mods::NONE {
+                return false;
+            }
+            let outcome = handle_approval_escape(tx.focused() == Some(COMPOSER));
+            p.escapes.push(outcome);
+            if outcome == ApprovalEscapeOutcome::ReturnFocusToComposer {
+                tx.focus(COMPOSER, true);
+            }
+            true
+        })
+}
+
+fn runtime(page: Page) -> Runtime<Page> {
+    let mut rt = Runtime::new(page, page_view, VIEWPORT, Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn element(rt: &Runtime<Page>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|info| info.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+fn a11y(rt: &Runtime<Page>, key: &str) -> A11yNode {
+    rt.accessibility_tree()
+        .nodes
+        .into_iter()
+        .map(|(_, node)| node)
+        .find(|node| node.author_id() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is not in the accessibility tree"))
+}
+
+fn press_at(rt: &mut Runtime<Page>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+fn key(rt: &mut Runtime<Page>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+}
+
+fn focused(rt: &Runtime<Page>) -> Option<String> {
+    rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key)
+}
+
+fn tab_to(rt: &mut Runtime<Page>, target: &str) -> Vec<String> {
+    let mut visited = Vec::new();
+    for _ in 0..64 {
+        if focused(rt).as_deref() == Some(target) {
+            return visited;
+        }
+        key(rt, Key::Tab);
+        visited.extend(focused(rt));
+    }
+    panic!("{target} is not reachable with Tab; visited {visited:?}")
+}
+
+fn tabs() -> Vec<Choice> {
+    vec![
+        Choice::message("workspace/tab-files", "workspace.file-tree.label", true, true),
+        Choice::message("workspace/tab-diff", "workspace.diff.label", false, true),
+        Choice::message("workspace/tab-terminal", "workspace.terminal.tab", false, false),
+        Choice::message("workspace/tab-preview", "workspace.preview.label", false, true),
+    ]
+}
+
+fn timeline_row(position: usize) -> Node {
+    // Static keys are needed for nodes; the two mounted rows are distinguished by position.
+    let key = if position == 40 { "conversation/turn-a" } else { "conversation/turn-b" };
+    Node::Text { key, text: format!("第 {position} 轮回答") }
+}
+
+/// A conversation page: workspace tabs, a windowed timeline with a file button, the composer and
+/// the approval bar under it.
+fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
+    Node::Column {
+        key: "conversation/root",
+        children: vec![
+            Node::Tabs { key: TABS, label_message: Message::NavWorkspace.key(), tabs: tabs() },
+            Node::Row {
+                key: "conversation/badges",
+                children: vec![
+                    Node::Badge {
+                        key: "conversation/provenance",
+                        tone: Tone::Info,
+                        label: ChoiceLabel::Message(Message::ToolProvenanceCloud.key()),
+                    },
+                    Node::Badge {
+                        key: "conversation/model",
+                        tone: Tone::Neutral,
+                        label: ChoiceLabel::Text(String::from("深度求索 Chat")),
+                    },
+                ],
+            },
+            Node::VirtualList {
+                key: TIMELINE,
+                label_message: Message::ConversationTimelineLabel.key(),
+                total_count: 500,
+                viewport_start: 40,
+                items: vec![
+                    timeline_row(40),
+                    Node::Button {
+                        key: "conversation/open-file",
+                        message: Message::WorkspacePreviewLabel.key(),
+                        command: "workspace.choose",
+                        enabled: true,
+                    },
+                    timeline_row(42),
+                ],
+            },
+            Node::Textbox {
+                key: COMPOSER,
+                message: Message::ConversationComposerLabel.key(),
+                value: String::from("请继续"),
+                preedit: None,
+            },
+            Node::ApprovalBanner {
+                key: BAR,
+                title: String::from("运行命令：cargo test"),
+                scope_detail: String::from("在当前工作区内执行"),
+                risk,
+                allow_once_cmd: StagedCommand::ApprovalAllowOnce.id_str(),
+                allow_always_cmd: allow_always.then_some(StagedCommand::ApprovalAllowAlways.id_str()),
+                deny_cmd: StagedCommand::ApprovalDeny.id_str(),
+            },
+        ],
+    }
+}
+
+fn settings_section() -> Node {
+    Node::Section {
+        key: "settings/general",
+        title_message: Message::SettingsTabGeneral.key(),
+        children: vec![
+            Node::TextInput {
+                key: "settings/open-files-with",
+                label_message: Message::SettingsOpenFilesWith.key(),
+                value: String::new(),
+                placeholder_message: Message::SettingsOpenFilesWithDefault.key(),
+                editable: false,
+            },
+            Node::TextInput {
+                key: "settings/memory-text",
+                label_message: Message::SettingsMemoryText.key(),
+                value: String::from("偏好简洁的中文回答"),
+                placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
+                editable: true,
+            },
+        ],
+    }
+}
+
+#[test]
+fn composite_trees_validate_and_resolve_in_every_locale() {
+    let tree = Node::Column {
+        key: "page/all",
+        children: vec![conversation(RiskClassification::High, true), settings_section()],
+    };
+    assert_eq!(tree.validate(), Ok(()));
+    for locale in Locale::ALL {
+        assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
+    }
+    // Lookup walks rows, sections and list windows.
+    assert_eq!(tree.find("conversation/open-file").map(Node::role), Some(Role::Button));
+    assert_eq!(tree.find("settings/memory-text").map(Node::role), Some(Role::Textbox));
+    assert_eq!(tree.find(BAR).map(Node::role), Some(Role::Group));
+    assert_eq!(tree.find(TIMELINE).map(Node::role), Some(Role::List));
+    assert_eq!(tree.find(TABS).map(Node::role), Some(Role::TabList));
+    assert_eq!(tree.find("conversation/model").map(Node::role), Some(Role::Status));
+    // Untranslated labels inside composites are reported.
+    let probe = Node::Section {
+        key: "probe/section",
+        title_message: "probe.title",
+        children: vec![Node::Tabs {
+            key: "probe/tabs",
+            label_message: "probe.tabs",
+            tabs: vec![Choice::message("probe/tab", "probe.tab", true, true)],
+        }],
+    };
+    assert_eq!(I18nCatalog::new(Locale::EnUs).missing_keys(&probe), ["probe.title", "probe.tabs", "probe.tab"]);
+}
+
+#[test]
+fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
+    let bad_command = Node::ApprovalBanner {
+        key: "approval/bar",
+        title: String::new(),
+        scope_detail: String::new(),
+        risk: RiskClassification::Low,
+        allow_once_cmd: "approval.allow-once",
+        allow_always_cmd: Some(""),
+        deny_cmd: "approval.deny",
+    };
+    assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "", error: IdError::Empty });
+    let window = |viewport_start, total_count| Node::VirtualList {
+        key: "runs/table",
+        label_message: "automation.history.label",
+        total_count,
+        viewport_start,
+        items: vec![Node::Text { key: "runs/row", text: String::new() }],
+    };
+    assert_eq!(window(9, 10).validate(), Ok(()));
+    assert_eq!(window(10, 10).validate().unwrap_err(), InvalidKey { key: "runs/table", error: IdError::Malformed });
+    assert_eq!(window(usize::MAX, usize::MAX).validate().unwrap_err().key, "runs/table");
+    let duplicate = Node::Row {
+        key: "dup/row",
+        children: vec![
+            Node::Section { key: "dup/section", title_message: "settings.title", children: vec![] },
+            Node::Badge { key: "dup/section", tone: Tone::Info, label: ChoiceLabel::Text(String::new()) },
+        ],
+    };
+    assert_eq!(duplicate.validate().unwrap_err(), InvalidKey { key: "dup/section", error: IdError::Malformed });
+    let bad_tab = Node::Tabs {
+        key: "settings/tabs",
+        label_message: "settings.sections.label",
+        tabs: vec![Choice::message("nodomain", "settings.tab.general", true, true)],
+    };
+    assert_eq!(bad_tab.validate().unwrap_err().key, "nodomain");
+}
+
+#[test]
+fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
+    let tree = Node::Column {
+        key: "page/all",
+        children: vec![conversation(RiskClassification::Low, false), settings_section()],
+    };
+    let rt = runtime(Page::new(tree));
+    // A row lays its children out side by side.
+    let first = element(&rt, "conversation/provenance");
+    let second = element(&rt, "conversation/model");
+    assert_eq!(first.rect[1], second.rect[1]);
+    assert!(second.rect[0] >= first.rect[0] + first.rect[2], "{:?} then {:?}", first.rect, second.rect);
+    let provenance = a11y(&rt, "conversation/provenance");
+    assert_eq!((provenance.role(), provenance.label()), (A11yRole::Status, Some("Code Puppy 云能力")));
+    assert_eq!(a11y(&rt, "conversation/model").label(), Some("深度求索 Chat"));
+    assert_eq!(first.fill, Palette::LIGHT.tone(Tone::Info).surface.color());
+    // A section is a group named by its level-2 heading.
+    let section = a11y(&rt, "settings/general");
+    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("通用")));
+    let heading = a11y(&rt, &section_title_key("settings/general"));
+    // The published model stores levels 0-based: `Some(1)` is `aria-level="2"`.
+    assert_eq!((heading.role(), heading.level()), (A11yRole::Heading, Some(1)));
+    // A read-only field shows its placeholder; an editable one shows its value and takes edits.
+    let readonly = element(&rt, "settings/open-files-with");
+    assert_eq!((readonly.role, readonly.label.as_deref()), ("textbox", Some("打开文件使用的编辑器")));
+    assert!(a11y(&rt, "settings/open-files-with").is_read_only());
+    assert_eq!(element(&rt, "settings/memory-text").role, "textbox");
+    assert_eq!(element(&rt, &preview_text_key("settings/open-files-with")).text.as_deref(), Some("系统默认"));
+    let editable = a11y(&rt, "settings/memory-text");
+    assert!(!editable.is_read_only());
+    assert_eq!(editable.value(), Some("偏好简洁的中文回答"));
+    assert!(element(&rt, &crate::widgets::caret_key("settings/memory-text")).key.is_some());
+}
+
+#[test]
+fn virtual_list_rows_announce_their_place_in_the_whole_list() {
+    let rt = runtime(Page::new(conversation(RiskClassification::Mid, true)));
+    let list = a11y(&rt, TIMELINE);
+    assert_eq!((list.role(), list.label()), (A11yRole::List, Some("对话记录")));
+    // The set size sits on the list; rows carry their place, stored 0-based in the published
+    // model (`Some(40)` is `aria-posinset="41"` of `aria-setsize="500"`).
+    assert_eq!(list.size_of_set(), Some(500));
+    for offset in 0..3 {
+        let row = a11y(&rt, &list_item_key(TIMELINE, 40 + offset));
+        assert_eq!(row.role(), A11yRole::ListItem);
+        assert_eq!(row.position_in_set(), Some(40 + offset));
+    }
+    assert!(rt.elements().iter().all(|info| info.key.as_deref() != Some(&list_item_key(TIMELINE, 39))));
+    assert_eq!(element(&rt, "conversation/turn-b").text.as_deref(), Some("第 42 轮回答"));
+}
+
+#[test]
+fn tabs_move_with_arrows_skip_disabled_tabs_and_pick_by_press() {
+    let mut rt = runtime(Page::new(conversation(RiskClassification::Low, true)));
+    let list = a11y(&rt, TABS);
+    assert_eq!((list.role(), list.label()), (A11yRole::TabList, Some("工作区")));
+    let files = a11y(&rt, "workspace/tab-files");
+    assert_eq!((files.role(), files.is_selected()), (A11yRole::Tab, Some(true)));
+    assert_eq!(a11y(&rt, "workspace/tab-diff").is_selected(), Some(false));
+    assert!(a11y(&rt, "workspace/tab-terminal").is_disabled());
+    // The tab list is one Tab stop entered on the selected tab.
+    tab_to(&mut rt, "workspace/tab-files");
+    key(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("workspace/tab-diff"));
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: TABS, index: 1 }));
+    // The disabled terminal tab is skipped; the end wraps to the start.
+    key(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("workspace/tab-preview"));
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: TABS, index: 3 }));
+    key(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("workspace/tab-files"));
+    let before = rt.state.intents.len();
+    press_at(&mut rt, "workspace/tab-terminal");
+    assert_eq!(rt.state.intents.len(), before, "a disabled tab is never picked");
+    press_at(&mut rt, "workspace/tab-preview");
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: TABS, index: 3 }));
+}
+
+#[test]
+fn tabs_key_decodes_the_roving_policy_without_a_runtime() {
+    let press = |key| KeyEvent { key, mods: Mods::NONE };
+    let tabs = tabs();
+    assert_eq!(tabs_key(&press(Key::Right), Some(0), &tabs), Some(TabsIntent::Move(1)));
+    assert_eq!(tabs_key(&press(Key::Right), Some(1), &tabs), Some(TabsIntent::Move(3)), "disabled tab skipped");
+    assert_eq!(tabs_key(&press(Key::Right), Some(3), &tabs), Some(TabsIntent::Move(0)), "wraps");
+    assert_eq!(tabs_key(&press(Key::Left), Some(0), &tabs), Some(TabsIntent::Move(3)));
+    assert_eq!(tabs_key(&press(Key::End), Some(0), &tabs), Some(TabsIntent::Move(3)));
+    assert_eq!(tabs_key(&press(Key::Home), Some(3), &tabs), Some(TabsIntent::Move(0)));
+    assert_eq!(tabs_key(&press(Key::Enter), Some(1), &tabs), Some(TabsIntent::Activate(1)));
+    assert_eq!(tabs_key(&press(Key::Escape), Some(1), &tabs), Some(TabsIntent::Dismiss));
+    assert_eq!(tabs_key(&KeyEvent { key: Key::Right, mods: Mods::CMD }, Some(0), &tabs), None);
+}
+
+#[test]
+fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
+    let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
+    let bar = a11y(&rt, BAR);
+    assert_eq!((bar.role(), bar.label()), (A11yRole::Group, Some("等待你批准的工具请求")));
+    let risk = a11y(&rt, &approval_part_key(BAR, "risk"));
+    assert_eq!((risk.role(), risk.label()), (A11yRole::Status, Some("高风险")));
+    assert_eq!(element(&rt, &approval_part_key(BAR, "risk")).fill, Palette::LIGHT.tone(Tone::Danger).surface.color());
+    assert_eq!(element(&rt, &approval_part_key(BAR, "title")).text.as_deref(), Some("运行命令：cargo test"));
+    assert_eq!(element(&rt, &approval_part_key(BAR, "detail")).text.as_deref(), Some("在当前工作区内执行"));
+    // Nothing around the bar is inert: the timeline, files and tabs keep working.
+    assert!(rt.elements().iter().all(|info| !info.inert), "the bar must not make the page inert");
+    press_at(&mut rt, "conversation/open-file");
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Command("workspace.choose")));
+    press_at(&mut rt, "workspace/tab-diff");
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: TABS, index: 1 }));
+    // Tab moves past the bar's buttons back into the page: focus is never trapped.
+    tab_to(&mut rt, &approval_part_key(BAR, "deny"));
+    let after: Vec<String> = (0..6)
+        .filter_map(|_| {
+            key(&mut rt, Key::Tab);
+            focused(&rt)
+        })
+        .collect();
+    assert!(after.iter().any(|key| !key.starts_with(BAR)), "Tab left the bar: {after:?}");
+    // Each answer button runs its command.
+    for (part, command) in
+        [("allow-once", "approval.allow-once"), ("allow-always", "approval.allow-always"), ("deny", "approval.deny")]
+    {
+        let button = a11y(&rt, &approval_part_key(BAR, part));
+        assert_eq!(button.role(), A11yRole::Button);
+        press_at(&mut rt, &approval_part_key(BAR, part));
+        assert_eq!(rt.state.intents.last(), Some(&UiIntent::Command(command)));
+    }
+}
+
+#[test]
+fn approval_banner_without_always_allow_offers_only_once_and_deny() {
+    let rt = runtime(Page::new(conversation(RiskClassification::Mid, false)));
+    assert!(rt.find(&approval_part_key(BAR, "allow-always")).is_none());
+    assert!(rt.find(&approval_part_key(BAR, "allow-once")).is_some());
+    assert_eq!(a11y(&rt, &approval_part_key(BAR, "risk")).label(), Some("中风险"));
+    for risk in [RiskClassification::Low, RiskClassification::Mid, RiskClassification::High] {
+        let rt = runtime(Page::new(conversation(risk, true)));
+        let badge = element(&rt, &approval_part_key(BAR, "risk"));
+        assert_eq!(badge.fill, Palette::LIGHT.tone(risk_tone(risk)).surface.color(), "{risk:?}");
+        assert_eq!(badge.label.as_deref(), Some(I18nCatalog::new(Locale::ZhCn).text(Message::risk(risk))));
+    }
+}
+
+#[test]
+fn escape_returns_focus_to_the_composer_then_collapses_without_answering() {
+    assert_eq!(handle_approval_escape(false), ApprovalEscapeOutcome::ReturnFocusToComposer);
+    assert_eq!(handle_approval_escape(true), ApprovalEscapeOutcome::Dismiss);
+    let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
+    tab_to(&mut rt, &approval_part_key(BAR, "deny"));
+    key(&mut rt, Key::Escape);
+    assert_eq!(focused(&rt).as_deref(), Some(COMPOSER));
+    assert_eq!(rt.state.escapes, [ApprovalEscapeOutcome::ReturnFocusToComposer]);
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.escapes.last(), Some(&ApprovalEscapeOutcome::Dismiss));
+    assert!(rt.state.intents.is_empty(), "Escape never answers the request: {:?}", rt.state.intents);
+}
+
+#[test]
+fn composites_follow_the_locale() {
+    let mut page = Page::new(Node::Column {
+        key: "page/all",
+        children: vec![conversation(RiskClassification::Low, true), settings_section()],
+    });
+    page.locale = Locale::EnUs;
+    let rt = runtime(page);
+    assert_eq!(a11y(&rt, BAR).label(), Some("Tool request waiting for your approval"));
+    assert_eq!(a11y(&rt, &approval_part_key(BAR, "risk")).label(), Some("Low risk"));
+    assert_eq!(a11y(&rt, &approval_part_key(BAR, "allow-always")).label(), Some("Always allow"));
+    assert_eq!(a11y(&rt, "settings/general").label(), Some("General"));
+    assert_eq!(a11y(&rt, TIMELINE).label(), Some("Conversation"));
+}

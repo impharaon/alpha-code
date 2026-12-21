@@ -3,9 +3,9 @@
 //! Each locale is one exhaustive `match`, so a message without a translation does not compile.
 //! The typed helpers map domain reason codes to their messages in one place.
 
-use codepuppy_contracts::entities::I18nKey;
+use codepuppy_contracts::entities::{I18nKey, RiskClassification};
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
-use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::primitives::{AmbiguousCause, MoneyMinor};
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::SettingsWriteError;
 
@@ -92,7 +92,12 @@ messages! {
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
     NavModels = "nav.models" { zh: "模型", en: "Models" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
+    NavCustomization = "nav.customization" { zh: "定制中心", en: "Customize" }
+    NavAutomations = "nav.automations" { zh: "自动化", en: "Automations" }
+    NavWorkspace = "nav.workspace" { zh: "工作区", en: "Workspace" }
+    NavAccount = "nav.account" { zh: "账户", en: "Account" }
     NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
+    CommonLoading = "common.loading" { zh: "正在载入…", en: "Loading…" }
     StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
@@ -180,12 +185,195 @@ messages! {
         zh: "没有保存下来，请重试",
         en: "Couldn’t save. Try again."
     }
+    SettingsSectionsLabel = "settings.sections.label" { zh: "设置分组", en: "Settings sections" }
+    SettingsTabGeneral = "settings.tab.general" { zh: "通用", en: "General" }
+    SettingsTabAppearance = "settings.tab.appearance" { zh: "外观", en: "Appearance" }
+    SettingsTabKeybinds = "settings.tab.keybinds" { zh: "快捷键", en: "Shortcuts" }
+    SettingsTabPermissions = "settings.tab.permissions" { zh: "权限", en: "Permissions" }
+    SettingsTabMemory = "settings.tab.memory" { zh: "记忆", en: "Memory" }
+    SettingsTabModels = "settings.tab.models" { zh: "模型", en: "Models" }
+    SettingsTabNotifications = "settings.tab.notifications" { zh: "通知", en: "Notifications" }
+    SettingsTabSounds = "settings.tab.sounds" { zh: "声音", en: "Sounds" }
+    SettingsTabEndpoints = "settings.tab.endpoints" { zh: "服务地址", en: "Service endpoints" }
+    SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示新版说明", en: "Show release notes after updates" }
+    SettingsShowFileTree = "settings.show-file-tree" { zh: "显示文件树", en: "Show file tree" }
+    SettingsShowNavigation = "settings.show-navigation" { zh: "显示导航栏", en: "Show navigation" }
+    SettingsShowSearch = "settings.show-search" { zh: "显示搜索", en: "Show search" }
+    SettingsShowStatus = "settings.show-status" { zh: "显示状态栏", en: "Show status bar" }
+    SettingsShowTerminal = "settings.show-terminal" { zh: "显示终端", en: "Show terminal" }
+    SettingsShowReasoningSummaries = "settings.show-reasoning-summaries" {
+        zh: "显示思考摘要",
+        en: "Show reasoning summaries"
+    }
+    SettingsShellToolExpanded = "settings.shell-tool-expanded" {
+        zh: "默认展开命令行步骤",
+        en: "Expand command steps by default"
+    }
+    SettingsEditToolExpanded = "settings.edit-tool-expanded" {
+        zh: "默认展开文件编辑步骤",
+        en: "Expand file edit steps by default"
+    }
+    SettingsShowSessionProgress = "settings.show-session-progress" { zh: "显示会话进度条", en: "Show session progress bar" }
+    SettingsShowCustomAgents = "settings.show-custom-agents" { zh: "显示自定义助手", en: "Show custom agents" }
+    SettingsTabsToast = "settings.tabs-toast" { zh: "显示标签页使用提示", en: "Show the tabs tip" }
+    SettingsOpenFilesWith = "settings.open-files-with" { zh: "打开文件使用的编辑器", en: "Open files with" }
+    SettingsOpenFilesWithDefault = "settings.open-files-with.default" { zh: "系统默认", en: "System default" }
+    SettingsTitlebarLabel = "settings.titlebar.label" { zh: "移动端标题栏位置", en: "Mobile title bar position" }
+    SettingsTitlebarTop = "settings.titlebar.top" { zh: "顶部", en: "Top" }
+    SettingsTitlebarBottom = "settings.titlebar.bottom" { zh: "底部", en: "Bottom" }
+    SettingsFontSans = "settings.font.sans" { zh: "界面字体", en: "Interface font" }
+    SettingsFontMono = "settings.font.mono" { zh: "代码字体", en: "Code font" }
+    SettingsFontTerminal = "settings.font.terminal" { zh: "终端字体", en: "Terminal font" }
+    SettingsFontDefault = "settings.font.default" { zh: "默认字体", en: "Default font" }
+    SettingsKeybindsLabel = "settings.keybinds.label" { zh: "快捷键列表", en: "Shortcut list" }
+    SettingsKeybindUnbound = "settings.keybinds.unbound" { zh: "未绑定", en: "Not bound" }
+    SettingsKeybindsValid = "settings.keybinds.valid" { zh: "所有快捷键均有效", en: "All shortcuts are valid" }
+    SettingsKeybindsInvalid = "settings.keybinds.invalid" {
+        zh: "有快捷键写法无效，已沿用默认快捷键",
+        en: "Some shortcuts aren’t valid, so their defaults are in use."
+    }
+    SettingsKeybindsConflict = "settings.keybinds.conflict" {
+        zh: "有快捷键被两个命令同时使用，只有排在前面的命令会响应",
+        en: "Some shortcuts are shared by two commands; only the first one runs."
+    }
+    SettingsAutoApprove = "settings.auto-approve" { zh: "自动批准工具请求", en: "Approve tool requests automatically" }
+    SettingsAutoApproveHint = "settings.auto-approve.hint" {
+        zh: "开启后，工具请求不再逐次询问",
+        en: "When on, tool requests aren’t asked one by one."
+    }
+    SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
+    SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
+    SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
+    SettingsMemoryTextPlaceholder = "settings.memory.text.placeholder" { zh: "还没有记忆内容", en: "No memory yet" }
+    SettingsMemorySynced = "settings.memory.synced" { zh: "记忆已是最新", en: "Memory is up to date" }
+    SettingsMemoryPending = "settings.memory.pending" { zh: "记忆正在更新", en: "Memory is updating" }
+    SettingsMemoryConflict = "settings.memory.conflict" {
+        zh: "记忆已在别处修改，请重新载入后再保存",
+        en: "Memory changed elsewhere. Reload it before saving."
+    }
+    SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
+    SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
+    SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
+    SettingsNotifyAgent = "settings.notify.agent" { zh: "回答完成时通知", en: "Notify when an answer finishes" }
+    SettingsNotifyPermissions = "settings.notify.permissions" { zh: "需要批准时通知", en: "Notify when approval is needed" }
+    SettingsNotifyErrors = "settings.notify.errors" { zh: "出错时通知", en: "Notify on errors" }
+    SettingsSoundAgentEnabled = "settings.sound.agent-enabled" { zh: "回答完成时播放提示音", en: "Play a sound when an answer finishes" }
+    SettingsSoundPermissionsEnabled = "settings.sound.permissions-enabled" {
+        zh: "需要批准时播放提示音",
+        en: "Play a sound when approval is needed"
+    }
+    SettingsSoundErrorsEnabled = "settings.sound.errors-enabled" { zh: "出错时播放提示音", en: "Play a sound on errors" }
+    SettingsSoundAgent = "settings.sound.agent" { zh: "回答完成提示音", en: "Answer finished sound" }
+    SettingsSoundPermissions = "settings.sound.permissions" { zh: "需要批准提示音", en: "Approval needed sound" }
+    SettingsSoundErrors = "settings.sound.errors" { zh: "出错提示音", en: "Error sound" }
+    SettingsEndpointsIntro = "settings.endpoints.intro" {
+        zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
+        en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."
+    }
+    SettingsEndpointWeb = "settings.endpoint.web" { zh: "官网地址", en: "Website endpoint" }
+    SettingsEndpointPlatform = "settings.endpoint.platform" { zh: "平台地址", en: "Platform endpoint" }
+    SettingsEndpointAccount = "settings.endpoint.account" { zh: "账户服务地址", en: "Account endpoint" }
+    SettingsEndpointCloud = "settings.endpoint.cloud" { zh: "云服务地址", en: "Cloud endpoint" }
+    SettingsEndpointMcp = "settings.endpoint.mcp" { zh: "工具服务地址", en: "Tool service endpoint" }
+    SettingsEndpointDefault = "settings.endpoint.default" { zh: "默认地址", en: "Default" }
+    SettingsEndpointsManual = "settings.endpoints.manual" { zh: "正在使用手动服务地址", en: "Manual endpoints are in use" }
+    SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
+    SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
+    WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
+    WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
+    WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
+    WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
+    WorkspacePreviewEmpty = "workspace.preview.empty" { zh: "选择文件后在此预览", en: "Choose a file to preview it here" }
+    WorkspaceIntegrityMismatch = "workspace.preview.integrity-mismatch" {
+        zh: "文件内容与记录不一致，没有显示预览",
+        en: "The file doesn’t match its record, so no preview is shown."
+    }
+    WorkspaceAuthorizationRequired = "workspace.authorization-required" {
+        zh: "需要你授权后才能访问这个目录",
+        en: "Code Puppy needs your permission to open this folder."
+    }
+    WorkspaceAuthorize = "workspace.authorize" { zh: "授权访问", en: "Grant access" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
+    AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
+    AccountSignedOutPrompt = "account.signed-out.prompt" {
+        zh: "登录后即可使用 Code Puppy 模型与云能力",
+        en: "Sign in to use Code Puppy models and cloud features."
+    }
+    AccountEditionLabel = "account.edition.label" { zh: "服务区域", en: "Service region" }
+    AccountEditionCn = "account.edition.cn" { zh: "中国大陆", en: "Mainland China" }
+    AccountEditionIntl = "account.edition.intl" { zh: "国际版", en: "International" }
+    AccountPkceWaiting = "account.pkce.waiting" {
+        zh: "请在浏览器中完成登录，完成后会自动回到这里",
+        en: "Finish signing in in your browser. You’ll come back here automatically."
+    }
+    AccountPkceCancel = "account.pkce.cancel" { zh: "取消登录", en: "Cancel sign-in" }
+    AccountIdentityLabel = "account.identity.label" { zh: "当前账户", en: "Signed in as" }
+    AccountRouteLabel = "account.route.label" { zh: "连接方式", en: "Connection" }
+    AccountRouteRelay = "account.route.relay" { zh: "平台中继", en: "Platform relay" }
+    AccountRouteDirect = "account.route.direct" { zh: "直连", en: "Direct" }
+    AccountMembershipActive = "account.membership.active" { zh: "会员有效", en: "Membership active" }
+    AccountMembershipGrace = "account.membership.grace" { zh: "会员宽限期", en: "Membership grace period" }
+    AccountMembershipSuspended = "account.membership.suspended" { zh: "会员已暂停", en: "Membership suspended" }
+    AccountMembershipNone = "account.membership.none" { zh: "未开通会员", en: "No membership" }
+    AccountBalanceLabel = "account.balance.label" { zh: "余额", en: "Balance" }
+    AccountBalanceUnknown = "account.balance.unknown" { zh: "余额暂不可用", en: "Balance unavailable" }
+    AccountSignOut = "account.sign-out" { zh: "退出登录", en: "Sign out" }
+    AccountSwitch = "account.switch" { zh: "切换账户", en: "Switch account" }
+    AccountReauthRequired = "account.reauth.required" {
+        zh: "登录已失效，请重新登录",
+        en: "Your sign-in has expired. Sign in again."
+    }
+    AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
+    CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
+    CustomizationSkills = "customization.skills" { zh: "技能", en: "Skills" }
+    CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
+    CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
+    CustomizationPackages = "customization.packages" { zh: "扩展包", en: "Packages" }
+    CustomizationSearchLabel = "customization.search.label" { zh: "搜索扩展", en: "Search extensions" }
+    CustomizationSearchPlaceholder = "customization.search.placeholder" { zh: "输入名称或描述", en: "Name or description" }
+    CustomizationInstall = "customization.install" { zh: "安装", en: "Install" }
+    CustomizationEnable = "customization.enable" { zh: "启用", en: "Enable" }
+    CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
+    CustomizationUninstall = "customization.uninstall" { zh: "卸载", en: "Uninstall" }
+    CustomizationNeedsAuth = "customization.needs-auth" { zh: "需要授权后才能使用", en: "Needs authorization before use" }
+    CustomizationAuthorize = "customization.authorize" { zh: "去授权", en: "Authorize" }
+    CustomizationProjectTrust = "customization.project-trust" {
+        zh: "这个项目自带扩展，你允许后才会加载",
+        en: "This project includes its own extensions. They load only after you allow them."
+    }
+    CustomizationProjectTrustAllow = "customization.project-trust.allow" {
+        zh: "允许这个项目的扩展",
+        en: "Allow this project’s extensions"
+    }
+    CustomizationQuarantined = "customization.quarantined" {
+        zh: "有扩展多次崩溃，已暂时停用",
+        en: "An extension crashed repeatedly and was turned off."
+    }
+    CustomizationQuarantineReset = "customization.quarantine.reset" { zh: "重新启用", en: "Turn it back on" }
+    CustomizationRefresh = "customization.refresh" { zh: "刷新", en: "Refresh" }
+
+    // ── automation ──────────────────────────────────────────────────────────────────────
+    AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
+    AutomationEmpty = "automation.empty" { zh: "还没有自动化任务", en: "No automation tasks yet" }
+    AutomationScheduleLabel = "automation.schedule.label" { zh: "运行时间", en: "Schedule" }
+    AutomationRunNow = "automation.run-now" { zh: "立即运行", en: "Run now" }
+    AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }
+    AutomationHistoryLabel = "automation.history.label" { zh: "运行记录", en: "Run history" }
+    AutomationRunPending = "automation.run.pending" { zh: "等待运行", en: "Pending" }
+    AutomationRunRunning = "automation.run.running" { zh: "运行中", en: "Running" }
+    AutomationRunSucceeded = "automation.run.succeeded" { zh: "已完成", en: "Succeeded" }
+    AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
+    AutomationRunCancelled = "automation.run.cancelled" { zh: "已取消", en: "Cancelled" }
+    AutomationViewReport = "automation.view-report" { zh: "查看报告", en: "View report" }
+    AutomationReportNoRerun = "automation.report.no-rerun" {
+        zh: "查看报告不会重新运行任务",
+        en: "Viewing a report doesn’t run the task again."
+    }
 
     // ── conversation ────────────────────────────────────────────────────────────────────
     ConversationComposerLabel = "conversation.composer.label" { zh: "输入消息", en: "Message" }
@@ -237,6 +425,33 @@ messages! {
         zh: "消息可能已保存但未确认，正在只读核实",
         en: "The message may be saved but isn’t confirmed yet. Checking without resending it."
     }
+    ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
+    ConversationStreaming = "conversation.streaming" { zh: "正在回答…", en: "Answering…" }
+    ConversationQueued = "conversation.queued" {
+        zh: "已排队，当前回答结束后发送",
+        en: "Queued. It sends when the current answer finishes."
+    }
+    ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
+    ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
+    ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
+    ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
+    ConversationTranscriptReady = "conversation.transcript.ready" { zh: "文字稿已就绪", en: "Transcript ready" }
+    ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
+    ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
+    ToolProvenanceConnector = "tool.provenance.connector" { zh: "连接器", en: "Connector" }
+    ToolProvenanceThirdParty = "tool.provenance.third-party" { zh: "第三方扩展", en: "Third-party extension" }
+    RiskLow = "risk.low" { zh: "低风险", en: "Low risk" }
+    RiskMid = "risk.mid" { zh: "中风险", en: "Medium risk" }
+    RiskHigh = "risk.high" { zh: "高风险", en: "High risk" }
+
+    // ── approval ────────────────────────────────────────────────────────────────────────
+    ApprovalBarLabel = "approval.bar.label" { zh: "等待你批准的工具请求", en: "Tool request waiting for your approval" }
+    ApprovalPending = "approval.pending" { zh: "有工具请求等待批准", en: "A tool request is waiting for approval" }
+    ApprovalAllowOnce = "approval.allow-once" { zh: "允许一次", en: "Allow once" }
+    ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
+    ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
+    ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
+    ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
 
     // ── commands ────────────────────────────────────────────────────────────────────────
     CommandThemeToggle = "command.theme.toggle" { zh: "切换浅色与深色", en: "Toggle light and dark" }
@@ -287,6 +502,15 @@ impl Message {
         match delivery {
             PromptDelivery::Queue => Self::SettingsFollowupQueue,
             PromptDelivery::Steer => Self::SettingsFollowupSteer,
+        }
+    }
+
+    /// Label of a risk badge (#1314).
+    pub const fn risk(risk: RiskClassification) -> Message {
+        match risk {
+            RiskClassification::Low => Self::RiskLow,
+            RiskClassification::Mid => Self::RiskMid,
+            RiskClassification::High => Self::RiskHigh,
         }
     }
 
@@ -400,6 +624,29 @@ impl I18nCatalog {
         }
     }
 
+    /// A money amount as shown to the user, from integer minor units (never through a float):
+    /// `¥12.34`, `$0.05`, `-¥1.00`; currencies without a symbol here read `12.34 EUR`.
+    pub fn money(&self, money: &MoneyMinor) -> String {
+        let code = money.currency.as_str();
+        let decimals: u32 = match code {
+            "JPY" | "KRW" => 0,
+            _ => 2,
+        };
+        let magnitude = money.amount_minor.unsigned_abs();
+        let sign = if money.amount_minor < 0 { "-" } else { "" };
+        let number = if decimals == 0 {
+            magnitude.to_string()
+        } else {
+            let scale = 10u64.pow(decimals);
+            format!("{}.{:0width$}", magnitude / scale, magnitude % scale, width = decimals as usize)
+        };
+        match code {
+            "CNY" => format!("{sign}¥{number}"),
+            "USD" => format!("{sign}${number}"),
+            _ => format!("{sign}{number} {code}"),
+        }
+    }
+
     /// Every message key in `node` that this catalog cannot resolve, in tree order.
     pub fn missing_keys(&self, node: &Node) -> Vec<&'static str> {
         let mut missing = Vec::new();
@@ -408,33 +655,36 @@ impl I18nCatalog {
     }
 
     fn collect_missing(&self, node: &Node, missing: &mut Vec<&'static str>) {
-        let message = match node {
-            Node::Column { children, .. } => {
-                children.iter().for_each(|child| self.collect_missing(child, missing));
-                None
+        let mut check = |key: &'static str| {
+            if self.resolve_str(key).is_none() {
+                missing.push(key);
             }
-            Node::Text { .. } => None,
+        };
+        match node {
+            Node::Column { .. } | Node::Row { .. } | Node::Text { .. } | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
             | Node::Alert { message, .. }
             | Node::Button { message, .. }
             | Node::Switch { message, .. }
-            | Node::Textbox { message, .. } => Some(*message),
-            Node::Listbox { message, choices, .. } => {
-                if self.resolve_str(message).is_none() {
-                    missing.push(message);
-                }
-                for key in choices.iter().filter_map(crate::Choice::message_key) {
-                    if self.resolve_str(key).is_none() {
-                        missing.push(key);
-                    }
-                }
-                None
+            | Node::Textbox { message, .. } => check(message),
+            Node::Section { title_message, .. } => check(title_message),
+            Node::VirtualList { label_message, .. } => check(label_message),
+            Node::TextInput { label_message, placeholder_message, .. } => {
+                check(label_message);
+                check(placeholder_message);
             }
-        };
-        if let Some(key) = message.filter(|key| self.resolve_str(key).is_none()) {
-            missing.push(key);
+            Node::Badge { label, .. } => {
+                if let crate::ChoiceLabel::Message(message) = label {
+                    check(message);
+                }
+            }
+            Node::Listbox { message: label, choices, .. } | Node::Tabs { label_message: label, tabs: choices, .. } => {
+                check(label);
+                choices.iter().filter_map(crate::Choice::message_key).for_each(check);
+            }
         }
+        node.children().iter().for_each(|child| self.collect_missing(child, missing));
     }
 }
 
@@ -442,6 +692,8 @@ impl I18nCatalog {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeSet;
+
+    use codepuppy_contracts::primitives::CurrencyCode;
 
     use super::*;
 
@@ -470,7 +722,50 @@ mod tests {
                     !text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "zen"),
                     "{message:?} {locale:?}"
                 );
+                // Users are told about the settings file or capability configuration, never the
+                // controlled file names or data-root paths behind them.
+                for path in [".json", ".jsonc", ".db", "state/", "credentials/", "cache/"] {
+                    assert!(!text.contains(path), "{message:?} {locale:?} names {path}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn money_is_formatted_from_integer_minor_units() {
+        let zh = I18nCatalog::new(Locale::ZhCn);
+        let money = |amount, code| MoneyMinor::new(amount, CurrencyCode::parse(code).unwrap());
+        assert_eq!(zh.money(&money(1234, "CNY")), "¥12.34");
+        assert_eq!(zh.money(&money(5, "USD")), "$0.05");
+        assert_eq!(zh.money(&money(-100, "CNY")), "-¥1.00");
+        assert_eq!(zh.money(&money(0, "CNY")), "¥0.00");
+        assert_eq!(zh.money(&money(1999, "EUR")), "19.99 EUR");
+        assert_eq!(zh.money(&money(1500, "JPY")), "1500 JPY");
+        assert_eq!(zh.money(&money(i64::MIN, "USD")), "-$92233720368547758.08");
+        assert_eq!(I18nCatalog::new(Locale::EnUs).money(&money(250_000, "USD")), "$2500.00");
+    }
+
+    #[test]
+    fn risk_and_new_surface_messages_resolve_in_both_locales() {
+        let zh = I18nCatalog::new(Locale::ZhCn);
+        let en = I18nCatalog::new(Locale::EnUs);
+        assert_eq!(zh.text(Message::risk(RiskClassification::Low)), "低风险");
+        assert_eq!(zh.text(Message::risk(RiskClassification::Mid)), "中风险");
+        assert_eq!(zh.text(Message::risk(RiskClassification::High)), "高风险");
+        assert_eq!(en.text(Message::risk(RiskClassification::High)), "High risk");
+        assert_eq!(zh.text(Message::ToolProvenanceCloud), "Code Puppy 云能力");
+        assert_eq!(zh.text(Message::AccountEditionCn), "中国大陆");
+        assert_eq!(zh.text(Message::AccountEditionIntl), "国际版");
+        assert_eq!(zh.text(Message::AccountRouteRelay), "平台中继");
+        assert_eq!(zh.text(Message::AccountRouteDirect), "直连");
+        assert_eq!(zh.text(Message::CustomizationSkills), "技能");
+        assert_eq!(zh.text(Message::CustomizationAgents), "助手");
+        assert_eq!(zh.text(Message::CustomizationConnectors), "连接器");
+        assert_eq!(zh.text(Message::CustomizationPackages), "扩展包");
+        assert!(en.text(Message::AutomationReportNoRerun).contains("doesn’t run"));
+        // Every staged command is labelled.
+        for staged in crate::commands::StagedCommand::ALL {
+            assert!(!zh.text(staged.label()).is_empty(), "{staged:?}");
         }
     }
 

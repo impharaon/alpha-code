@@ -3,6 +3,7 @@
 //! font size. Values follow the desktop design tokens (`design-system/tokens.css`) one for one,
 //! so the native window and the existing desktop show the same colours.
 
+use codepuppy_contracts::entities::RiskClassification;
 use rune::{Color, Env};
 
 /// The colour scheme the user picked; `System` follows the operating system.
@@ -96,6 +97,15 @@ pub enum Tone {
 
 impl Tone {
     pub const ALL: [Tone; 5] = [Tone::Neutral, Tone::Info, Tone::Success, Tone::Warning, Tone::Danger];
+}
+
+/// The tone a risk badge (#1314) is drawn in: low is neutral, mid warns, high is dangerous.
+pub const fn risk_tone(risk: RiskClassification) -> Tone {
+    match risk {
+        RiskClassification::Low => Tone::Neutral,
+        RiskClassification::Mid => Tone::Warning,
+        RiskClassification::High => Tone::Danger,
+    }
 }
 
 /// Semantic colour tokens of one colour mode.

@@ -110,6 +110,106 @@ impl Command {
     }
 }
 
+/// A command whose id, label and default chord are fixed, but which the desktop shell does not run
+/// yet. Pages already name it in their view trees (a press arrives as `UiIntent::Command` with its
+/// id). It moves into [`Command`], and its chord into the [`CommandRegistry`], in the same change
+/// that gives the shell's exhaustive command dispatch its arm, so nothing is bound that runs
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StagedCommand {
+    SurfaceCustomization,
+    SurfaceAutomations,
+    SurfaceWorkspace,
+    SurfaceAccount,
+    ConversationStop,
+    ApprovalAllowOnce,
+    ApprovalAllowAlways,
+    ApprovalDeny,
+    ApprovalDismiss,
+    AutomationRunNow,
+    CustomizationRefresh,
+    AccountSignOut,
+}
+
+impl StagedCommand {
+    /// Every staged command.
+    pub const ALL: [StagedCommand; 12] = [
+        StagedCommand::SurfaceCustomization,
+        StagedCommand::SurfaceAutomations,
+        StagedCommand::SurfaceWorkspace,
+        StagedCommand::SurfaceAccount,
+        StagedCommand::ConversationStop,
+        StagedCommand::ApprovalAllowOnce,
+        StagedCommand::ApprovalAllowAlways,
+        StagedCommand::ApprovalDeny,
+        StagedCommand::ApprovalDismiss,
+        StagedCommand::AutomationRunNow,
+        StagedCommand::CustomizationRefresh,
+        StagedCommand::AccountSignOut,
+    ];
+
+    /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
+    pub const fn id_str(self) -> &'static str {
+        match self {
+            Self::SurfaceCustomization => "mode.extensions",
+            Self::SurfaceAutomations => "mode.automations",
+            Self::SurfaceWorkspace => "mode.workspace",
+            Self::SurfaceAccount => "account.open",
+            Self::ConversationStop => "conversation.stop",
+            Self::ApprovalAllowOnce => "approval.allow-once",
+            Self::ApprovalAllowAlways => "approval.allow-always",
+            Self::ApprovalDeny => "approval.deny",
+            Self::ApprovalDismiss => "approval.dismiss",
+            Self::AutomationRunNow => "automation.run-now",
+            Self::CustomizationRefresh => "customization.refresh",
+            Self::AccountSignOut => "account.sign-out",
+        }
+    }
+
+    /// The staged command whose wire id is `id`.
+    pub fn from_id_str(id: &str) -> Option<StagedCommand> {
+        Self::ALL.into_iter().find(|command| command.id_str() == id)
+    }
+
+    /// Default chord text it takes when it joins the registry; empty binds nothing. Stopping an
+    /// answer and answering an approval are buttons: Escape already returns focus or collapses
+    /// the approval bar, and an answer is never one stray keystroke away.
+    pub const fn default_keybind(self) -> &'static str {
+        match self {
+            Self::SurfaceCustomization => "mod+3",
+            Self::SurfaceAutomations => "mod+4",
+            Self::SurfaceWorkspace => "mod+5",
+            Self::SurfaceAccount
+            | Self::ConversationStop
+            | Self::ApprovalAllowOnce
+            | Self::ApprovalAllowAlways
+            | Self::ApprovalDeny
+            | Self::ApprovalDismiss
+            | Self::AutomationRunNow
+            | Self::CustomizationRefresh
+            | Self::AccountSignOut => "",
+        }
+    }
+
+    /// The message that names this command in menus, tooltips and the shortcut list.
+    pub const fn label(self) -> Message {
+        match self {
+            Self::SurfaceCustomization => Message::NavCustomization,
+            Self::SurfaceAutomations => Message::NavAutomations,
+            Self::SurfaceWorkspace => Message::NavWorkspace,
+            Self::SurfaceAccount => Message::NavAccount,
+            Self::ConversationStop => Message::ConversationStop,
+            Self::ApprovalAllowOnce => Message::ApprovalAllowOnce,
+            Self::ApprovalAllowAlways => Message::ApprovalAllowAlways,
+            Self::ApprovalDeny => Message::ApprovalDeny,
+            Self::ApprovalDismiss => Message::ApprovalDismiss,
+            Self::AutomationRunNow => Message::AutomationRunNow,
+            Self::CustomizationRefresh => Message::CustomizationRefresh,
+            Self::AccountSignOut => Message::AccountSignOut,
+        }
+    }
+}
+
 /// A user override in `keybinds` that does not parse; the default stays in effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKeybind {
@@ -240,6 +340,43 @@ mod tests {
         for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
             assert_eq!(registry.conflicts(platform), Vec::new());
         }
+    }
+
+    #[test]
+    fn staged_commands_have_unique_ids_and_chords_that_clash_with_nothing() {
+        let mut ids = std::collections::BTreeSet::new();
+        for command in Command::ALL {
+            assert!(ids.insert(command.id_str()));
+        }
+        for staged in StagedCommand::ALL {
+            assert!(CommandId::new(staged.id_str()).is_ok(), "{staged:?}");
+            assert!(ids.insert(staged.id_str()), "{staged:?} reuses an id");
+            assert_eq!(StagedCommand::from_id_str(staged.id_str()), Some(staged));
+            assert_eq!(Command::from_id_str(staged.id_str()), None, "{staged:?} is not run by the shell yet");
+        }
+        assert_eq!(StagedCommand::from_id_str("mode.chat"), None);
+        // Every default chord, current and staged, is distinct on every platform.
+        let chords: Vec<(String, Keybind)> = Command::ALL
+            .iter()
+            .map(|command| (format!("{command:?}"), command.default_keybind()))
+            .chain(StagedCommand::ALL.iter().map(|staged| (format!("{staged:?}"), staged.default_keybind())))
+            .map(|(name, spec)| (name, spec.parse::<Keybind>().unwrap()))
+            .collect();
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            for (index, (first, a)) in chords.iter().enumerate() {
+                for (second, b) in chords.iter().skip(index + 1) {
+                    let clash = a
+                        .chords_on(platform)
+                        .iter()
+                        .any(|chord| b.chords_on(platform).iter().any(|other| chord.same_keys(other, platform)));
+                    assert!(!clash, "{first} and {second} share a chord on {platform:?}");
+                }
+            }
+        }
+        // The surface chords are real chords, not blanks.
+        let three = press(Key::Command('3'), Mods::CMD);
+        let customization = StagedCommand::SurfaceCustomization.default_keybind().parse::<Keybind>().unwrap();
+        assert!(customization.matches_on(&three, KeyPlatform::Mac));
     }
 
     #[test]

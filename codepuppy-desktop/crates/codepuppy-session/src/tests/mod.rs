@@ -1,0 +1,89 @@
+//! Unit tests of the session domain on deterministic id ports and a scripted engine.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod prompt;
+mod recovery;
+mod service;
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId, WorkspaceId};
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptSubmissionSnapshot, SendFailure};
+
+use crate::{DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+
+pub(crate) fn dir() -> CanonicalDirectory {
+    CanonicalDirectory::new("/Users/a/project").unwrap()
+}
+
+pub(crate) fn session(value: &str) -> SessionId {
+    SessionId::new(value).unwrap()
+}
+
+pub(crate) fn key(window: u64, session_id: Option<&str>) -> DraftKey {
+    DraftKey {
+        window: WindowId::new(window),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: session_id.map(session),
+    }
+}
+
+pub(crate) fn definite(error: DefiniteSendError) -> PromptAdmission {
+    PromptAdmission::Rejected { failure: SendFailure::definite(error) }
+}
+
+pub(crate) fn ambiguous(cause: AmbiguousCause) -> PromptAdmission {
+    PromptAdmission::Rejected { failure: SendFailure::Ambiguous { correlation_id: String::from("corr"), cause } }
+}
+
+/// Scripted engine: answers submissions in order (then `Admitted`) and probes with a fixed
+/// outcome; records every call so tests can prove nothing is resent.
+pub(crate) struct ScriptedEngine {
+    answers: Mutex<VecDeque<PromptAdmission>>,
+    probe: Mutex<ReconcileOutcome>,
+    pub(crate) sent: Mutex<Vec<PromptSubmissionSnapshot>>,
+    pub(crate) probed: Mutex<Vec<(SessionId, MessageId)>>,
+}
+
+impl ScriptedEngine {
+    pub(crate) fn new(answers: impl IntoIterator<Item = PromptAdmission>, probe: ReconcileOutcome) -> Self {
+        Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            probe: Mutex::new(probe),
+            sent: Mutex::new(Vec::new()),
+            probed: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn answer_next(&self, admission: PromptAdmission) {
+        self.answers.lock().unwrap().push_back(admission);
+    }
+
+    pub(crate) fn set_probe(&self, outcome: ReconcileOutcome) {
+        *self.probe.lock().unwrap() = outcome;
+    }
+
+    pub(crate) fn sent_ids(&self) -> Vec<MessageId> {
+        self.sent.lock().unwrap().iter().map(|submission| submission.message_id.clone()).collect()
+    }
+
+    pub(crate) fn probe_count(&self) -> usize {
+        self.probed.lock().unwrap().len()
+    }
+}
+
+impl PromptTransportPort for ScriptedEngine {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.sent.lock().unwrap().push(submission.clone());
+        self.answers.lock().unwrap().pop_front().unwrap_or(PromptAdmission::Admitted)
+    }
+}
+
+impl PromptReconcilePort for ScriptedEngine {
+    fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        self.probed.lock().unwrap().push((session.clone(), message.clone()));
+        *self.probe.lock().unwrap()
+    }
+}

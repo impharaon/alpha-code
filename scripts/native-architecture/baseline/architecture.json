@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "status": "draft",
+  "workspace": "codepuppy-desktop",
+  "pins": {
+    "opencode": "adc701182843aa571988547015c31c3117d3b82f",
+    "rune": "cf16c6a1109477a8efe848cc8884134ba3d01334",
+    "rust": "1.99.1"
+  },
+  "layers": {
+    "application": ["codepuppy-desktop"],
+    "ui": ["codepuppy-ui"],
+    "feature": ["feature-models", "feature-conversation", "feature-account", "feature-workspace", "feature-customization", "feature-automation", "feature-settings"],
+    "domain": ["codepuppy-settings", "codepuppy-models", "codepuppy-account", "codepuppy-cloud", "codepuppy-session", "codepuppy-permissions", "codepuppy-extensions", "codepuppy-workspace", "codepuppy-preview", "codepuppy-automation"],
+    "adapter": ["codepuppy-engine", "codepuppy-platform", "codepuppy-storage"]
+  },
+  "allowed_layer_edges": {
+    "application": ["ui", "feature", "domain", "adapter"],
+    "ui": [],
+    "feature": ["ui"],
+    "domain": [],
+    "adapter": ["domain"]
+  },
+  "adapter_domains": {
+    "codepuppy-engine": ["account", "cloud", "models", "permissions", "session", "extensions", "workspace", "automation"],
+    "codepuppy-platform": ["account", "cloud", "extensions", "workspace", "preview", "permissions", "automation"],
+    "codepuppy-storage": ["settings", "account", "models", "session", "permissions", "extensions", "workspace", "preview", "automation", "cloud"]
+  },
+  "direct_external_candidates": {
+    "codepuppy-ui": ["rune", "rune-kit-core", "opencode-ui", "opencode-pickers", "session-view", "opencode-code-view", "terminal", "opencode-feature-composer-input"],
+    "codepuppy-engine": ["opencode-kit", "opencode-runtime", "opencode-servers"]
+  },
+  "engine_process_only": ["opencode-ai"],
+  "first_slice": ["codepuppy-desktop", "codepuppy-ui", "feature-models", "feature-settings", "codepuppy-settings", "codepuppy-models", "codepuppy-session", "codepuppy-engine", "codepuppy-storage"],
+  "writers": {
+    "windows": "codepuppy-desktop",
+    "settings-merge": "codepuppy-settings",
+    "capability-edits": "codepuppy-settings",
+    "engine-config-projection": "codepuppy-engine",
+    "project-trust": "codepuppy-permissions",
+    "tool-policy": "codepuppy-permissions",
+    "credential-use": "codepuppy-account",
+    "model-routing-policy": "codepuppy-models",
+    "package-admission": "codepuppy-extensions",
+    "memory-projection": "codepuppy-workspace",
+    "model-choice": "codepuppy-models",
+    "account-epoch": "codepuppy-account",
+    "cloud-reconciliation": "codepuppy-cloud",
+    "message-projection": "codepuppy-session",
+    "approval-receipt": "codepuppy-permissions",
+    "packages-ledger": "codepuppy-extensions",
+    "terminal-lease": "codepuppy-workspace",
+    "preview-identity": "codepuppy-preview",
+    "local-schedule": "codepuppy-automation",
+    "engine-subscription": "codepuppy-engine"
+  },
+  "configuration": {
+    "paths": "packages/ui-mac/src/main/user-data-layout.ts",
+    "document": "UserSettingsV1",
+    "example": "settings.example.json",
+    "sections": {
+      "v": {"mode": "schema-version", "requesters": []},
+      "ui": {"mode": "revision", "requesters": ["settings-action", "first-run"]},
+      "desktop": {"mode": "field-patch", "requesters": ["window", "server", "wsl"]},
+      "updater": {"mode": "field-patch", "requesters": ["updater"]},
+      "endpoints": {"mode": "manual-pin", "requesters": []}
+    },
+    "resources": {
+      "settings": {"mode": "preferences", "writer": "settings-merge"},
+      "config": {"mode": "user-jsonc", "writer": "capability-edits"},
+      "engineConfig": {
+        "mode": "derived",
+        "writer": "engine-config-projection",
+        "resolver": "packages/ui-mac/src/main/engine-config-inputs.ts",
+        "purposeType": "packages/schema/src/codepuppy-runtime-plugins.ts",
+        "purposes": ["interactive", "automation"]
+      },
+      "credentials": {"mode": "isolated"},
+      "packagesDb": {"mode": "transaction", "writer": "packages-ledger"},
+      "state": {"mode": "by-domain"},
+      "cache": {"mode": "rebuildable"},
+      "runtimes": {"mode": "rebuildable"}
+    }
+  },
+  "authority": {
+    "registry": "docs/architecture/codepuppy-authority-registry.json",
+    "codepuppyBindings": {
+      "engine-config-projection": ["engine-data-config-sovereignty"],
+      "project-trust": ["project-opencode-config-trust"],
+      "tool-policy": ["tool-policy-tier-default", "tool-policy-execution-gate", "tool-policy-settings-api"],
+      "approval-receipt": ["adr033-decision-receipt", "permission-session-grant"],
+      "credential-use": ["stored-credentials-in-memory", "l1r-platform-credential-header"],
+      "model-routing-policy": ["provider-allowlist", "upstream-model-sources-not-loaded"],
+      "package-admission": ["runtime-plugin-admission", "chat-install-main-owned", "plugin-local-mcp"]
+    },
+    "opencode": ["agent-turn", "model-protocol", "tool-execution", "mcp-runtime", "session-history", "engine-db-migration", "plugin-api"],
+    "platform": ["account-entitlement", "platform-pricing", "billing-settlement", "cloud-schedule"]
+  }
+}

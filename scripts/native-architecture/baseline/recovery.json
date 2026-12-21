@@ -1,0 +1,26 @@
+{
+  "SelectedVerdict": {
+    "needs-login": "show-account-state",
+    "needs-credit": "show-existing-billing-entry",
+    "provider-gone": "keep-selection-show-unavailable"
+  },
+  "PromptAdmission": {
+    "definite": {
+      "conflict": "keep-draft-show-conflict",
+      "invalid-request": "keep-draft-correct-input",
+      "session-not-found": "return-to-session-recovery",
+      "selection-failed": "keep-draft-check-selection"
+    },
+    "ambiguous": {
+      "transport": "reconcile-by-message-id",
+      "timeout": "reconcile-by-message-id",
+      "server-error": "reconcile-by-message-id"
+    }
+  },
+  "SettingsWriteResult": {
+    "invalid-input": "keep-current-correct-input",
+    "read-failed": "keep-current-report-read-error",
+    "revision-conflict": "reread-merge-unrelated-fields",
+    "write-failed": "verify-persisted-revision"
+  }
+}

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
 import { checkManifests, checkPolicy, checkRepoManifestLocations } from "../../../../scripts/native-architecture/rules"
+import { layoutPaths } from "./user-data-layout"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 
@@ -9,11 +10,16 @@ function declarations(extra = "") {
   return new Map([
     [
       "Cargo.toml",
-      '[workspace]\nmembers=["features/*","crates/*"]\n[workspace.dependencies]\n' +
+      '[workspace]\nmembers=["apps/*","features/*","crates/*"]\n[workspace.dependencies]\n' +
         'files = { package="codepuppy-storage", path="crates/codepuppy-storage" }\n' +
         'contracts = { package="codepuppy-contracts", path="crates/codepuppy-contracts" }\n' +
         `rune = { git="${architecture.pins.runeGit}", rev="${architecture.pins.rune}" }`,
     ],
+    [
+      "apps/desktop/Cargo.toml",
+      '[package]\nname="codepuppy-desktop"\n[dependencies]\ncontracts={ workspace=true }',
+    ],
+    ["apps/desktop/src/main.rs", "fn main() {}"],
     [
       "features/settings/Cargo.toml",
       '[package]\nname="feature-settings"\n[dependencies]\n' +
@@ -32,24 +38,34 @@ function declarations(extra = "") {
   ])
 }
 
-test("G1: features use UI and zero-IO contracts while all 68 layout paths stay in codepuppy-storage", () => {
+function cleanLockfile() {
+  return [
+    '[[package]]\nname = "codepuppy-desktop"\nversion = "0.1.0"\ndependencies = ["codepuppy-contracts 0.1.0"]',
+    '[[package]]\nname = "feature-settings"\nversion = "0.1.0"\ndependencies = ["codepuppy-ui 0.1.0", "codepuppy-contracts 0.1.0"]',
+    '[[package]]\nname = "codepuppy-contracts"\nversion = "0.1.0"\ndependencies = ["serde 1.0.0"]',
+    '[[package]]\nname = "codepuppy-ui"\nversion = "0.1.0"\ndependencies = ["rune 0.1.0"]',
+    '[[package]]\nname = "codepuppy-models"\nversion = "0.1.0"\ndependencies = ["codepuppy-contracts 0.1.0"]',
+    '[[package]]\nname = "codepuppy-platform"\nversion = "0.1.0"\ndependencies = ["codepuppy-contracts 0.1.0"]',
+    '[[package]]\nname = "codepuppy-storage"\nversion = "0.1.0"',
+    '[[package]]\nname = "serde"\nversion = "1.0.0"',
+    '[[package]]\nname = "rune"\nversion = "0.1.0"',
+  ].join("\n")
+}
+
+test("G1: all 68 live LAYER_LAYOUT paths and legacy/derived filenames are rejected outside codepuppy-storage", () => {
   const tree = declarations()
   expect(() => checkManifests(tree, rules)).not.toThrow()
-  for (const snippet of [
-    'fn open() { read("default.dat") }',
-    'fn open() { read("packages.db") }',
-    'fn open() { read("opencode.db") }',
-    'fn open() { read("state/ui/legacy.json") }',
-    'fn open() { read("credentials/auth.json") }',
-    '#[cfg(test)]\nmod tests { #[test] fn ok() {} }\npub fn after_test() { read("capability-rules.json") }',
-  ]) {
+
+  const allLivePaths = Object.values(layoutPaths("")).map(rel => rel.slice(1))
+  expect(allLivePaths.length).toBe(68)
+  for (const relPath of [...allLivePaths, "default.dat", "opencode.db", "user-last-good-automation.jsonc"]) {
     const candidate = declarations()
-    candidate.set("features/settings/src/lib.rs", snippet)
+    candidate.set("features/settings/src/lib.rs", `pub fn open() -> &'static str { "${relPath}" }`)
     expect(() => checkManifests(candidate, rules)).toThrow("G1")
   }
 })
 
-test("G2 & G3: authority overlap, view/contract writers, unowned contracts and brand leaks are rejected", () => {
+test("G2 & G3: authority overlap, view/contract writers, unowned contracts and all upstream brand literals fail closed", () => {
   const dupAuthority = structuredClone(architecture)
   dupAuthority.authority.opencode.push("tool-policy-execution-gate")
   expect(() => checkPolicy(dupAuthority, catalog.contracts)).toThrow("G2")
@@ -64,19 +80,42 @@ test("G2 & G3: authority overlap, view/contract writers, unowned contracts and b
 
   expect(() => checkPolicy(architecture, { ...catalog.contracts, Incomplete: { writer: "missing" } })).toThrow("G3")
 
-  const brandedUi = declarations()
-  brandedUi.set("crates/codepuppy-ui/src/lib.rs", 'pub const LINK: &str = "https://opencode.ai/zen";')
-  expect(() => checkManifests(brandedUi, rules)).toThrow("G2 E4")
+  for (const brand of ["OpenCode", "Zen", "opencode.ai", "https://opencode.ai/zen", "ChatGPT plan"]) {
+    const brandedUi = declarations()
+    brandedUi.set("crates/codepuppy-ui/src/lib.rs", `pub const COPY: &str = "${brand}";`)
+    expect(() => checkManifests(brandedUi, rules)).toThrow("G2 E4")
+  }
+
+  const ordinaryWord = declarations()
+  ordinaryWord.set("crates/codepuppy-ui/src/lib.rs", 'pub const STATE: &str = "frozen citizen dozen";')
+  expect(() => checkManifests(ordinaryWord, rules)).not.toThrow()
 })
 
-test("G3 R1 & E3: codepuppy-contracts rejects serde_json::Value holes and unredacted secret String fields in prod", () => {
-  const untyped = declarations()
-  untyped.set("crates/codepuppy-contracts/src/lib.rs", "pub struct Hole { pub payload: serde_json::Value }")
-  expect(() => checkManifests(untyped, rules)).toThrow("G3 R1")
+test("G3 R1 & E3: grouped Value imports and unredacted secrets in contract or domain crates are rejected", () => {
+  for (const snippet of [
+    "pub struct Hole { pub payload: serde_json::Value }",
+    "use serde_json::{Map, Value};\npub struct Hole { pub payload: Value }",
+    "use serde_json::*;\npub struct Hole { pub payload: Value }",
+  ]) {
+    const untyped = declarations()
+    untyped.set("crates/codepuppy-contracts/src/lib.rs", snippet)
+    expect(() => checkManifests(untyped, rules)).toThrow("G3 R1")
+  }
 
-  const rawSecret = declarations()
-  rawSecret.set("crates/codepuppy-contracts/src/lib.rs", "pub struct Leak { pub refresh_token: Option<String> }")
-  expect(() => checkManifests(rawSecret, rules)).toThrow("G3 E3")
+  const contractSecret = declarations()
+  contractSecret.set("crates/codepuppy-contracts/src/lib.rs", "pub struct Leak { pub refresh_token: Option<String> }")
+  expect(() => checkManifests(contractSecret, rules)).toThrow("G3 E3")
+
+  const domainSecret = declarations()
+  domainSecret.set("crates/codepuppy-models/src/lib.rs", "pub struct Cred { pub password: String }")
+  expect(() => checkManifests(domainSecret, rules)).toThrow("G3 E3")
+
+  const redactedDomainSecret = declarations()
+  redactedDomainSecret.set(
+    "crates/codepuppy-models/src/lib.rs",
+    "pub struct Redacted<T>(T);\npub struct Cred { pub password: Option<Redacted<String>>, pub has_password: bool }",
+  )
+  expect(() => checkManifests(redactedDomainSecret, rules)).not.toThrow()
 
   const goldenTestOnly = declarations()
   goldenTestOnly.set(
@@ -86,7 +125,7 @@ test("G3 R1 & E3: codepuppy-contracts rejects serde_json::Value holes and unreda
   expect(() => checkManifests(goldenTestOnly, rules)).not.toThrow()
 })
 
-test("G4 D1, D2 & E5: target, build, optional, renamed, lockfile closure and Rune git pins are enforced", () => {
+test("G4 D1, D2 & E5: UI prod allowlist, mandatory Rune git+rev pin, and version-aware Cargo.lock closures hold", () => {
   for (const edge of [
     "files = { workspace=true }",
     '[target.\'cfg(windows)\'.build-dependencies]\nfiles={package="codepuppy-storage",path="../../crates/codepuppy-storage"}',
@@ -95,6 +134,21 @@ test("G4 D1, D2 & E5: target, build, optional, renamed, lockfile closure and Run
     '[dev-dependencies]\nsdk={package="opencode-ai",version="*"}',
     'copy={package="codepuppy-ui", path="../../crates/codepuppy-storage"}',
   ]) expect(() => checkManifests(declarations(edge), rules)).toThrow("G4")
+
+  const unapprovedUiProdDep = declarations()
+  unapprovedUiProdDep.set("crates/codepuppy-ui/Cargo.toml", '[package]\nname="codepuppy-ui"\n[dependencies]\nserde="1"')
+  expect(() => checkManifests(unapprovedUiProdDep, rules)).toThrow("G4 D2")
+
+  const versionOnlyRune = declarations()
+  versionOnlyRune.set("crates/codepuppy-ui/Cargo.toml", '[package]\nname="codepuppy-ui"\n[dependencies]\nrune="0.13"')
+  expect(() => checkManifests(versionOnlyRune, rules)).toThrow("G4 E5")
+
+  const wrongRevRune = declarations()
+  wrongRevRune.set(
+    "crates/codepuppy-ui/Cargo.toml",
+    '[package]\nname="codepuppy-ui"\n[dependencies]\nrune={ git="https://github.com/anomalyco/rune", rev="0000000000000000000000000000000000000000" }',
+  )
+  expect(() => checkManifests(wrongRevRune, rules)).toThrow("G4 E5")
 
   expect(() => rules.checkEdge("codepuppy-engine", "codepuppy-session", "test")).not.toThrow()
   expect(() => rules.checkEdge("codepuppy-engine", "codepuppy-settings", "test")).not.toThrow()
@@ -106,56 +160,96 @@ test("G4 D1, D2 & E5: target, build, optional, renamed, lockfile closure and Run
   expect(() => rules.checkEdge("codepuppy-contracts", "tokio", "test")).toThrow("G4")
   expect(() => rules.checkEdge("codepuppy-contracts", "rusqlite", "test")).toThrow("G4")
 
-  const badRunePin = declarations()
-  badRunePin.set(
-    "crates/codepuppy-ui/Cargo.toml",
-    '[package]\nname="codepuppy-ui"\n[dependencies]\nrune={ git="https://github.com/anomalyco/rune", rev="0000000000000000000000000000000000000000" }',
+  // Multi-version lockfile disambiguation: bridge 1.0.0 (UI) is clean while bridge 2.0.0 (engine) pulls opencode-kit.
+  const multiVersionCleanUi = declarations()
+  multiVersionCleanUi.set("crates/codepuppy-engine/Cargo.toml", '[package]\nname="codepuppy-engine"')
+  multiVersionCleanUi.set(
+    "Cargo.lock",
+    cleanLockfile().replace(
+      'dependencies = ["rune 0.1.0"]',
+      'dependencies = ["rune 0.1.0", "bridge 1.0.0"]',
+    ) +
+      '\n[[package]]\nname = "codepuppy-engine"\nversion = "0.1.0"\ndependencies = ["bridge 2.0.0"]' +
+      '\n[[package]]\nname = "bridge"\nversion = "1.0.0"' +
+      '\n[[package]]\nname = "bridge"\nversion = "2.0.0"\ndependencies = ["opencode-kit 0.1.0"]' +
+      '\n[[package]]\nname = "opencode-kit"\nversion = "0.1.0"\n',
   )
-  expect(() => checkManifests(badRunePin, rules)).toThrow("G4 E5")
+  expect(() => checkManifests(multiVersionCleanUi, rules)).not.toThrow()
+
+  const missingLockMember = declarations()
+  missingLockMember.set("Cargo.lock", '[[package]]\nname = "serde"\nversion = "1.0.0"\n')
+  expect(() => checkManifests(missingLockMember, rules)).toThrow("G4 Cargo.lock missing declared workspace package")
 
   const poisonedUiLock = declarations()
   poisonedUiLock.set(
     "Cargo.lock",
-    '[[package]]\nname = "codepuppy-ui"\ndependencies = ["rune-bridge 0.1.0"]\n[[package]]\nname = "rune-bridge"\ndependencies = ["opencode-kit 0.1.0"]\n[[package]]\nname = "opencode-kit"\n',
+    cleanLockfile().replace(
+      '[[package]]\nname = "rune"\nversion = "0.1.0"',
+      '[[package]]\nname = "rune"\nversion = "0.1.0"\ndependencies = ["opencode-kit 0.1.0"]\n[[package]]\nname = "opencode-kit"\nversion = "0.1.0"',
+    ),
   )
   expect(() => checkManifests(poisonedUiLock, rules)).toThrow("G4 D2 Cargo.lock")
 
   const poisonedContractLock = declarations()
   poisonedContractLock.set(
     "Cargo.lock",
-    '[[package]]\nname = "codepuppy-contracts"\ndependencies = ["helper 0.1.0"]\n[[package]]\nname = "helper"\ndependencies = ["rusqlite 0.32.0"]\n[[package]]\nname = "rusqlite"\n',
+    cleanLockfile().replace(
+      '[[package]]\nname = "serde"\nversion = "1.0.0"',
+      '[[package]]\nname = "serde"\nversion = "1.0.0"\ndependencies = ["rusqlite 0.32.0"]\n[[package]]\nname = "rusqlite"\nversion = "0.32.0"',
+    ),
   )
   expect(() => checkManifests(poisonedContractLock, rules)).toThrow("G4 D1 Cargo.lock")
 })
 
-test("G4 R5, E5 & E6: direct IO, OS cfg outside platform, ambient clocks/env, unsafe and prod unwrap fail closed", () => {
-  const directIo = declarations()
-  directIo.set("crates/codepuppy-models/src/lib.rs", "pub fn load() { let _ = std::fs::read_to_string; }")
-  expect(() => checkManifests(directIo, rules)).toThrow("G4 R5")
+test("G4 R5, E5 & E6: lexer handles nested comments, field #[cfg(test)], grouped imports, nested cfg, app layer and unsafe{}", () => {
+  // Nested block comment containing unwrap() and std::fs must not false-positive.
+  const nestedComment = declarations()
+  nestedComment.set(
+    "crates/codepuppy-models/src/lib.rs",
+    "/* outer /* inner std::fs::read(\"a\").unwrap() */ still comment .unwrap() */\npub fn clean() -> u8 { 1 }",
+  )
+  expect(() => checkManifests(nestedComment, rules)).not.toThrow()
 
-  const osCfgOutsidePlatform = declarations()
-  osCfgOutsidePlatform.set("crates/codepuppy-models/src/lib.rs", '#[cfg(target_os = "macos")]\npub fn mac_only() {}')
-  expect(() => checkManifests(osCfgOutsidePlatform, rules)).toThrow("G4 E5")
+  // Struct field #[cfg(test)] must NOT swallow subsequent production unwrap().
+  const fieldCfgTest = declarations()
+  fieldCfgTest.set(
+    "crates/codepuppy-models/src/lib.rs",
+    "pub struct S { #[cfg(test)] pub probe: u8, pub live: u8 }\npub fn leak(x: Option<u8>) -> u8 { x.unwrap() }",
+  )
+  expect(() => checkManifests(fieldCfgTest, rules)).toThrow("G4 R5")
 
+  // Application layer (apps/desktop) direct IO and unwrap() must also be rejected.
+  const appIo = declarations()
+  appIo.set("apps/desktop/src/main.rs", 'fn main() { let _ = std::fs::read("a"); }')
+  expect(() => checkManifests(appIo, rules)).toThrow("G4 R5")
+
+  const appUnwrap = declarations()
+  appUnwrap.set("apps/desktop/src/main.rs", "fn main() { let _ = Some(1u8).unwrap(); }")
+  expect(() => checkManifests(appUnwrap, rules)).toThrow("G4 R5")
+
+  // Nested grouped use tree `use std::{collections::{BTreeMap}, fs}` must be rejected.
+  const nestedUseIo = declarations()
+  nestedUseIo.set("crates/codepuppy-models/src/lib.rs", "use std::{collections::{BTreeMap}, fs};")
+  expect(() => checkManifests(nestedUseIo, rules)).toThrow("G4 R5")
+
+  // Nested `#[cfg(all(not(foo), target_os = "macos"))]` outside codepuppy-platform must be rejected.
+  const nestedOsCfg = declarations()
+  nestedOsCfg.set("crates/codepuppy-models/src/lib.rs", '#[cfg(all(not(feature = "x"), target_os = "macos"))]\npub fn f() {}')
+  expect(() => checkManifests(nestedOsCfg, rules)).toThrow("G4 E5")
+
+  // Whitespace-free `unsafe{*p}` must be rejected.
+  const tightUnsafe = declarations()
+  tightUnsafe.set("crates/codepuppy-models/src/lib.rs", "pub fn bad(p: *const u8) -> u8 { unsafe{*p} }")
+  expect(() => checkManifests(tightUnsafe, rules)).toThrow("G4 R5")
+
+  // Ambient clock & grouped std::env import in domain crate must be rejected.
   const ambientClock = declarations()
   ambientClock.set("crates/codepuppy-models/src/lib.rs", "pub fn ts() { let _ = std::time::SystemTime::now(); }")
   expect(() => checkManifests(ambientClock, rules)).toThrow("G4 E6")
 
-  const ambientEnv = declarations()
-  ambientEnv.set("crates/codepuppy-models/src/lib.rs", 'pub fn home() { let _ = std::env::var("HOME"); }')
-  expect(() => checkManifests(ambientEnv, rules)).toThrow("G4 E6")
-
-  const unsafeBlock = declarations()
-  unsafeBlock.set("crates/codepuppy-models/src/lib.rs", "pub fn bad() { unsafe { core::hint::unreachable_unchecked() } }")
-  expect(() => checkManifests(unsafeBlock, rules)).toThrow("G4 R5")
-
-  const prodUnwrap = declarations()
-  prodUnwrap.set("crates/codepuppy-models/src/lib.rs", "pub fn bad(x: Option<u8>) -> u8 { x.unwrap() }")
-  expect(() => checkManifests(prodUnwrap, rules)).toThrow("G4 R5")
-
-  const unclosedCfgTest = declarations()
-  unclosedCfgTest.set("crates/codepuppy-models/src/lib.rs", "#[cfg(test)]\nmod tests {\npub fn hidden() { None::<u8>.unwrap(); }")
-  expect(() => checkManifests(unclosedCfgTest, rules)).toThrow("G4 unclosed")
+  const groupedEnv = declarations()
+  groupedEnv.set("crates/codepuppy-models/src/lib.rs", "use std::env::{consts, var};")
+  expect(() => checkManifests(groupedEnv, rules)).toThrow("G4 E6")
 })
 
 test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adapter cycles are rejected", () => {

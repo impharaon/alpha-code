@@ -30,6 +30,10 @@ if (existsSync(workspace)) {
     if (!file.startsWith("target/")) files.set(file, readFileSync(join(workspace, file), "utf8"))
   }
 }
-if (files.size) checkManifests(files, rules)
+if (files.size) {
+  assert(files.has("Cargo.toml") && files.has("Cargo.lock"),
+    "G4 expected both Cargo.toml and Cargo.lock in " + policy.workspace)
+  checkManifests(files, rules)
+}
 console.log("G1–G4 policy", commit, files.size ? "checked declarations in " + files.size + " Rust inputs"
   : "no native sources or manifests yet. Native acceptance is unverified.")

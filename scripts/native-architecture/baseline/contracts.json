@@ -294,7 +294,24 @@
       "writer": "packages-ledger", "tasks": ["T01", "T19"],
       "source": "packages/ui-mac/src/main/packages-store/schema.ts",
       "test": "packages/ui-mac/src/main/packages-store/store.scenario.test.ts",
-      "related": ["PACKAGES_MIGRATIONS", "PACKAGES_DB_VERSION"]
+      "related": ["PACKAGES_MIGRATIONS", "PACKAGES_DB_VERSION"],
+      "tables": [
+        "builtin_governance",
+        "channel_state",
+        "components",
+        "connections",
+        "grants",
+        "host_code_attempts",
+        "mcp_skill_consents",
+        "native_source_bindings",
+        "package_files",
+        "package_options",
+        "package_secrets",
+        "packages",
+        "preinstalled_tombstones",
+        "project_trust",
+        "tx_log"
+      ]
     },
     "ExtensionRuntimeSnapshotV1": {
       "writer": "packages-ledger", "tasks": ["T11", "T19"],

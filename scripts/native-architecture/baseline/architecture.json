@@ -130,7 +130,7 @@
     "webview2-com",
     "bollard"
   ],
-  "brand_banned_literals": ["OpenCode Zen", "opencode.ai/zen", "ChatGPT plan"],
+  "brand_banned_literals": ["OpenCode", "Zen", "opencode.ai", "OpenCode Zen", "opencode.ai/zen", "ChatGPT plan"],
   "engine_process_only": ["opencode-ai"],
   "first_slice": [
     "codepuppy-contracts",

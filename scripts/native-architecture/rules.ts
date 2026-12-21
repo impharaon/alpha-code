@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { posix } from "node:path"
+import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
 
 type Policy = typeof baseline
@@ -26,27 +27,67 @@ type Manifest = Group & {
   workspace?: { dependencies?: Dependencies; members?: string[] }
   target?: Record<string, Group>
 }
+type LockPackage = {
+  name?: string
+  version?: string
+  source?: string
+  dependencies?: string[]
+}
 type Lockfile = {
-  package?: Array<{ name?: string; dependencies?: string[] }>
+  package?: LockPackage[]
+}
+type RustToken = {
+  kind: "ident" | "string" | "punct"
+  text: string
+  value: string
 }
 
 const ALLOWED_EXTERNAL_RUST_ROOTS = ["packages/desktop/", "packages/process-daemon/"]
-const CONTROLLED_PATH_LITERAL =
-  /"(?:[^"\n]*[/\\])?(?:default\.dat|settings\.json|config\.jsonc|user-last-good(?:-automation)?\.jsonc|packages\.db|opencode\.db|runtime-snapshot\.json|governance-materialized\.json|capability-rules\.json|custom-providers\.json|chat-archive-cursor\.json|pending-runs\.json|write-locations\.json|workspaces\.json|sites\.json|passes\.jsonl|byok-keys\.json|auth\.json|pkce\.json|app\.json)"|"(?:credentials|state\/(?:engine|cloud|policy|fence|egress|automations|packages|ui))(?:[/\\][^"\n]*)?"/
-const DIRECT_IO_PATH =
-  /\b(?:std|tokio)\s*::\s*(?:fs|net|process)\b|\buse\s+(?:std|tokio)\s*::\s*\{[^}]*\b(?:fs|net|process)\b/
-const OS_CFG_GUARD =
-  /#\s*\[\s*cfg(?:_attr)?\s*\([^)]*\b(?:target_os|unix|windows|macos)\b|\bcfg!\s*\([^)]*\b(?:target_os|unix|windows|macos)\b|\bstd\s*::\s*os\s*::\s*(?:unix|windows|macos|fd)\b/
-const AMBIENT_CLOCK_OR_ENV =
-  /\b(?:SystemTime|Instant|Utc|Local)\s*::\s*now\s*\(|\bstd\s*::\s*env\s*::\s*(?:var|var_os|vars|current_dir|temp_dir|home_dir)\b|\bhome_dir\s*\(/
-const UNSAFE_CODE_GUARD =
-  /#\s*!?\s*\[\s*allow\s*\([^)]*\bunsafe_code\b|\bunsafe\s+(?:fn|impl|trait|mod|extern|\{)/
-const PANIC_OR_UNWRAP_GUARD =
-  /\.\s*(?:unwrap|unwrap_err|unwrap_unchecked|expect)\s*\(|\b(?:panic|todo|unimplemented)!\s*[\(\[\{]/
-const UNTYPED_JSON_VALUE =
-  /\bserde_json\s*::\s*Value\b|\bValue\s*::\s*(?:Null|Bool|Number|String|Array|Object)\b/
-const UNREDACTED_SECRET_FIELD =
-  /\b(?:pub(?:\([^)]*\))?\s+)?[a-z0-9_]*(?:password|secret|api_key|access_token|refresh_token|id_token|cookie|bearer_token|private_key)\s*:\s*(?:Option\s*<\s*)?(?:String|&(?:'[a-z_]+\s+)?str|Vec\s*<\s*u8\s*>)\b/i
+const LIVE_LAYOUT_ENTRIES = Object.entries(layoutPaths("")).map(([key, rel]) => [key, rel.slice(1)] as const)
+const LAYOUT_REL_PATHS = new Set<string>([
+  ...LIVE_LAYOUT_ENTRIES.map(([, rel]) => rel),
+  "state/cloud",
+  "state/cloud/pending-runs.json",
+  "state/cloud/chat-archive-cursor.json",
+])
+const CONTROLLED_FILE_BASENAMES = new Set<string>([
+  "default.dat",
+  "user-last-good-automation.jsonc",
+  "opencode.db",
+  "pending-runs.json",
+  ...LIVE_LAYOUT_ENTRIES.map(([, rel]) => posix.basename(rel)).filter(base => /\.[a-z0-9]+$/i.test(base)),
+])
+const OS_CFG_IDENTS = new Set(["target_os", "target_family", "unix", "windows", "macos", "linux", "ios"])
+const SECRET_FIELD_NAME =
+  /(?:^|_)(?:password|secret|api_key|apikey|access_token|refresh_token|id_token|cookie|bearer_token|private_key|client_secret)(?:$|_)/i
+const RAW_SECRET_CARRIERS = new Set(["String", "str", "Vec", "Box", "Cow", "OsString", "CString", "Bytes"])
+const ITEM_KEYWORDS = new Set([
+  "mod",
+  "use",
+  "fn",
+  "struct",
+  "enum",
+  "union",
+  "trait",
+  "impl",
+  "type",
+  "const",
+  "static",
+  "macro_rules",
+  "extern",
+])
+const ENV_FORBIDDEN_ITEMS = new Set([
+  "var",
+  "var_os",
+  "vars",
+  "vars_os",
+  "current_dir",
+  "temp_dir",
+  "home_dir",
+  "set_var",
+  "remove_var",
+])
+const CLOCK_TYPES = new Set(["SystemTime", "Instant", "Utc", "Local"])
 
 export function checkPolicy(policy: Policy, contracts: Record<string, { writer: string }>) {
   const layers = new Map<string, Layer>()
@@ -105,7 +146,11 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
   assert.equal(contracts.SettingsWriteResult.writer, resources.settings.writer, "G1 submission owner")
 
   const layoutOwners: Record<string, { kind: string; writer?: string }> = policy.configuration.layoutOwners
-  assert.equal(Object.keys(layoutOwners).length, 68, "G1 incomplete LAYER_LAYOUT ownership")
+  assert.deepEqual(
+    Object.keys(layoutOwners).sort(),
+    LIVE_LAYOUT_ENTRIES.map(([key]) => key).sort(),
+    "G1 LAYER_LAYOUT keys drifted from policy layoutOwners",
+  )
   assert.equal(layoutOwners.ui?.kind, "retired-in-native", "G1 state/ui bypass must stay retired")
   assert.equal(layoutOwners.chatArchiveCursor?.kind, "relocated-to-state-cloud", "G1 archive cursor must live in state/cloud")
   for (const [key, spec] of Object.entries(layoutOwners)) {
@@ -175,6 +220,10 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
       if (src === "ui" || src === "feature") {
         assert(!policy.forbidden_ui_closure.includes(to), "G4 D2 " + file + ": " + from + " -> " + to)
       }
+      if (src === "ui" && kind !== "dev-dependencies") {
+        assert(dependencies["codepuppy-ui"]?.includes(to),
+          "G4 D2 " + file + ": codepuppy-ui production dependencies are restricted to approved Rune crates (" + to + ")")
+      }
       if (policy.io_only_external_crates.includes(to)) {
         assert(src === "adapter", "G4 R5 " + file + ": IO library " + to + " restricted to adapter layer")
       }
@@ -228,12 +277,14 @@ export function checkManifests(files: Map<string, string>, rules: ReturnType<typ
     checkRunePin(to, spec, "Cargo.toml workspace.dependencies." + alias, rules.policy.pins)
   }
   const members = root.workspace.members?.map(pattern => new Bun.Glob(pattern.replace(/\/$/, "")))
+  const declaredPackages = new Set<string>()
   for (const [file, manifest] of manifests) {
     if (file === "Cargo.toml") continue
     const from = manifest.package?.name
     const path = posix.dirname(file)
     const layer = from && rules.layers.get(from)
     assert(from && layer, "G4 unregistered member " + file + " " + from)
+    declaredPackages.add(from)
     const expected = layer === "application" ? "apps/desktop"
       : layer === "feature" ? "features/" + from.replace(/^feature-/, "") : "crates/" + from
     assert(path === expected && members?.some(pattern => pattern.match(path)), "G4 invalid member location " + file)
@@ -260,7 +311,7 @@ export function checkManifests(files: Map<string, string>, rules: ReturnType<typ
     }
   }
 
-  checkLockfileClosures(files.get("Cargo.lock"), rules)
+  checkLockfileClosures(files.get("Cargo.lock"), declaredPackages, rules)
 
   for (const [file, raw] of files) {
     if (!file.endsWith(".rs")) continue
@@ -275,48 +326,87 @@ export function checkManifests(files: Map<string, string>, rules: ReturnType<typ
 }
 
 function checkRunePin(to: string, spec: DependencySpec, where: string, pins: Policy["pins"]) {
-  if (typeof spec !== "object") return
-  const touchesRune = /^rune(?:-|$)/.test(to) || Boolean(spec.git?.includes("anomalyco/rune"))
+  const touchesRune =
+    /^rune(?:-|$)/.test(to) || (typeof spec === "object" && Boolean(spec.git?.includes("anomalyco/rune")))
   if (!touchesRune) return
-  if (!spec.git && !spec.rev && !spec.branch && !spec.tag) return
   assert(
-    spec.git?.replace(/\.git$/, "") === pins.runeGit && spec.rev === pins.rune && !spec.branch && !spec.tag,
-    "G4 E5 " + where + ": Rune git dependency must pin " + pins.runeGit + " @ " + pins.rune,
+    typeof spec === "object" &&
+      spec.git?.replace(/\.git$/, "") === pins.runeGit &&
+      spec.rev === pins.rune &&
+      !spec.branch &&
+      !spec.tag,
+    "G4 E5 " + where + ": Rune dependency must pin exact git " + pins.runeGit + " @ " + pins.rune,
   )
 }
 
-function checkLockfileClosures(lockRaw: string | undefined, rules: ReturnType<typeof checkPolicy>) {
+function lockNodeId(pkg: LockPackage) {
+  return `${pkg.name ?? ""} ${pkg.version ?? ""}${pkg.source ? ` (${pkg.source})` : ""}`.trim()
+}
+
+function checkLockfileClosures(
+  lockRaw: string | undefined,
+  declaredPackages: Set<string>,
+  rules: ReturnType<typeof checkPolicy>,
+) {
   if (lockRaw === undefined) return
   const lock = Bun.TOML.parse(lockRaw) as Lockfile
   assert(Array.isArray(lock.package), "G4 invalid Cargo.lock format")
-  const graph = new Map<string, Set<string>>()
+  const byExact = new Map<string, string>()
+  const byNameVer = new Map<string, string[]>()
+  const byName = new Map<string, string[]>()
+  const pkgNames = new Map<string, string>()
   for (const pkg of lock.package) {
     assert(pkg.name, "G4 unnamed package in Cargo.lock")
-    const edges = graph.get(pkg.name) ?? new Set<string>()
-    for (const entry of pkg.dependencies ?? []) {
-      const target = entry.trim().split(/\s+/)[0]
-      if (target) edges.add(target)
+    const id = lockNodeId(pkg)
+    pkgNames.set(id, pkg.name)
+    byExact.set(id, id)
+    const nv = `${pkg.name} ${pkg.version ?? ""}`.trim()
+    byNameVer.set(nv, [...(byNameVer.get(nv) ?? []), id])
+    byName.set(pkg.name, [...(byName.get(pkg.name) ?? []), id])
+  }
+  for (const declared of declaredPackages) {
+    assert(byName.has(declared), "G4 Cargo.lock missing declared workspace package " + declared)
+  }
+  const graph = new Map<string, Set<string>>()
+  for (const pkg of lock.package) {
+    const id = lockNodeId(pkg)
+    const edges = graph.get(id) ?? new Set<string>()
+    for (const rawDep of pkg.dependencies ?? []) {
+      const parsed = /^(\S+)(?:\s+(\S+)(?:\s+\(([^)]+)\))?)?$/.exec(rawDep.trim())
+      assert(parsed, "G4 malformed Cargo.lock dependency " + rawDep)
+      const targets = parsed[3]
+        ? [byExact.get(`${parsed[1]} ${parsed[2]} (${parsed[3]})`)].filter((x): x is string => Boolean(x))
+        : parsed[2]
+          ? byNameVer.get(`${parsed[1]} ${parsed[2]}`) ?? []
+          : byName.get(parsed[1]!) ?? []
+      assert(targets.length > 0, "G4 unresolved Cargo.lock dependency " + rawDep)
+      for (const target of targets) edges.add(target)
     }
-    graph.set(pkg.name, edges)
+    graph.set(id, edges)
+  }
+
+  const forbiddenContract = new Set([...rules.policy.io_only_external_crates, ...rules.policy.engine_process_only])
+  for (const rootId of byName.get("codepuppy-contracts") ?? []) {
+    for (const reachedId of reachableNodes(graph, rootId)) {
+      const reachedName = pkgNames.get(reachedId) ?? reachedId
+      assert(!forbiddenContract.has(reachedName),
+        "G4 D1 Cargo.lock: codepuppy-contracts transitively depends on " + reachedName)
+    }
   }
   const forbiddenUi = new Set([...rules.policy.forbidden_ui_closure, ...rules.policy.engine_process_only])
   for (const [pkgName, layer] of rules.layers) {
-    if ((layer === "ui" || layer === "feature") && graph.has(pkgName)) {
-      for (const reached of reachablePackages(graph, pkgName)) {
-        assert(!forbiddenUi.has(reached), "G4 D2 Cargo.lock: " + pkgName + " transitively depends on " + reached)
+    if (layer !== "ui" && layer !== "feature") continue
+    for (const rootId of byName.get(pkgName) ?? []) {
+      for (const reachedId of reachableNodes(graph, rootId)) {
+        const reachedName = pkgNames.get(reachedId) ?? reachedId
+        assert(!forbiddenUi.has(reachedName),
+          "G4 D2 Cargo.lock: " + pkgName + " transitively depends on " + reachedName)
       }
-    }
-  }
-  const forbiddenContract = new Set([...rules.policy.io_only_external_crates, ...rules.policy.engine_process_only])
-  if (graph.has("codepuppy-contracts")) {
-    for (const reached of reachablePackages(graph, "codepuppy-contracts")) {
-      assert(!forbiddenContract.has(reached),
-        "G4 D1 Cargo.lock: codepuppy-contracts transitively depends on " + reached)
     }
   }
 }
 
-function reachablePackages(graph: Map<string, Set<string>>, start: string) {
+function reachableNodes(graph: Map<string, Set<string>>, start: string) {
   const seen = new Set<string>()
   const queue = [...(graph.get(start) ?? [])]
   for (const item of queue) {
@@ -329,80 +419,576 @@ function reachablePackages(graph: Map<string, Set<string>>, start: string) {
   return seen
 }
 
-function stripRustComments(source: string) {
-  return source.replace(
-    /(r(#*)"[\s\S]*?"\2|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\/\/[^\n]*|\/\*[\s\S]*?\*\/)/g,
-    match => (match.startsWith("/") ? " " : match),
-  )
-}
-
-function stripCfgTestItems(cleaned: string, file: string): string {
-  const match = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/.exec(cleaned)
-  if (!match) return cleaned
-  const end = findCfgItemEnd(cleaned, match.index + match[0].length, file)
-  return stripCfgTestItems(cleaned.slice(0, match.index) + " " + cleaned.slice(end), file)
-}
-
-function findCfgItemEnd(cleaned: string, start: number, file: string) {
-  const tokenRe = /(r(#*)"[\s\S]*?"\2|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|[{}]|;)/g
-  tokenRe.lastIndex = start
-  const state = { depth: 0, entered: false }
-  for (const token of matchTokens(tokenRe, cleaned)) {
-    if (token.text === ";" && !state.entered) return token.end
-    if (token.text === "{") {
-      state.depth += 1
-      state.entered = true
+function lexRust(source: string, file: string): RustToken[] {
+  const tokens: RustToken[] = []
+  const cur = { i: 0 }
+  while (cur.i < source.length) {
+    const ch = source[cur.i]!
+    if (/\s/.test(ch)) {
+      cur.i += 1
+      continue
     }
-    if (token.text === "}" && state.entered) {
-      state.depth -= 1
-      if (state.depth === 0) return token.end
+    if (source.startsWith("//", cur.i)) {
+      const nl = source.indexOf("\n", cur.i + 2)
+      cur.i = nl === -1 ? source.length : nl + 1
+      continue
+    }
+    if (source.startsWith("/*", cur.i)) {
+      const block = { depth: 1, pos: cur.i + 2 }
+      while (block.pos < source.length && block.depth > 0) {
+        if (source.startsWith("/*", block.pos)) {
+          block.depth += 1
+          block.pos += 2
+          continue
+        }
+        if (source.startsWith("*/", block.pos)) {
+          block.depth -= 1
+          block.pos += 2
+          continue
+        }
+        block.pos += 1
+      }
+      assert(block.depth === 0, "G4 unclosed block comment in " + file)
+      cur.i = block.pos
+      continue
+    }
+    const tail = source.slice(cur.i)
+    const rawStr = /^(?:b|c)?r(#*)"/.exec(tail)
+    if (rawStr) {
+      const closing = '"' + rawStr[1]
+      const startContent = cur.i + rawStr[0].length
+      const endContent = source.indexOf(closing, startContent)
+      assert(endContent !== -1, "G4 unclosed raw string in " + file)
+      const endFull = endContent + closing.length
+      tokens.push({ kind: "string", text: source.slice(cur.i, endFull), value: source.slice(startContent, endContent) })
+      cur.i = endFull
+      continue
+    }
+    const normalStr = /^(?:b|c)?"/.exec(tail)
+    if (normalStr) {
+      const scan = { pos: cur.i + normalStr[0].length, closed: false, chars: "" }
+      while (scan.pos < source.length) {
+        const sc = source[scan.pos]!
+        if (sc === "\\") {
+          const next = source[scan.pos + 1] ?? ""
+          scan.chars += next === "n" ? "\n" : next === "t" ? "\t" : next === "r" ? "\r" : next
+          scan.pos += 2
+          continue
+        }
+        if (sc === '"') {
+          scan.closed = true
+          scan.pos += 1
+          break
+        }
+        scan.chars += sc
+        scan.pos += 1
+      }
+      assert(scan.closed, "G4 unclosed string literal in " + file)
+      tokens.push({ kind: "string", text: source.slice(cur.i, scan.pos), value: scan.chars })
+      cur.i = scan.pos
+      continue
+    }
+    const charLit = /^b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'/.exec(tail)
+    if (charLit) {
+      cur.i += charLit[0].length
+      continue
+    }
+    const lifetime = /^'[A-Za-z_][A-Za-z0-9_]*/.exec(tail)
+    if (lifetime) {
+      cur.i += lifetime[0].length
+      continue
+    }
+    const ident = /^(?:r#)?[A-Za-z_][A-Za-z0-9_]*/.exec(tail)
+    if (ident) {
+      tokens.push({ kind: "ident", text: ident[0], value: ident[0].replace(/^r#/, "") })
+      cur.i += ident[0].length
+      continue
+    }
+    if (source.startsWith("::", cur.i)) {
+      tokens.push({ kind: "punct", text: "::", value: "::" })
+      cur.i += 2
+      continue
+    }
+    tokens.push({ kind: "punct", text: ch, value: ch })
+    cur.i += 1
+  }
+  verifyBalancedDelimiters(tokens, file)
+  return tokens
+}
+
+function verifyBalancedDelimiters(tokens: RustToken[], file: string) {
+  const stack: string[] = []
+  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" }
+  for (const tok of tokens) {
+    if (tok.kind !== "punct") continue
+    if (pairs[tok.value]) {
+      stack.push(pairs[tok.value]!)
+      continue
+    }
+    if (tok.value === ")" || tok.value === "]" || tok.value === "}") {
+      assert(stack.pop() === tok.value, "G4 unbalanced delimiter in " + file)
     }
   }
-  assert.fail("G4 unclosed #[cfg(test)] item in " + file)
+  assert(stack.length === 0, "G4 unclosed delimiter in " + file)
 }
 
-function matchTokens(regex: RegExp, text: string) {
-  const out: Array<{ text: string; end: number }> = []
-  for (const hit of text.slice(regex.lastIndex).matchAll(new RegExp(regex.source, "g"))) {
-    out.push({ text: hit[0], end: regex.lastIndex + (hit.index ?? 0) + hit[0].length })
+function findMatchingClose(tokens: RustToken[], openIdx: number, openCh: string, closeCh: string, file: string) {
+  const state = { depth: 0, idx: openIdx }
+  while (state.idx < tokens.length) {
+    const tok = tokens[state.idx]!
+    if (tok.kind === "punct" && tok.value === openCh) state.depth += 1
+    if (tok.kind === "punct" && tok.value === closeCh) {
+      state.depth -= 1
+      if (state.depth === 0) return state.idx
+    }
+    state.idx += 1
+  }
+  assert.fail("G4 unclosed " + openCh + " in " + file)
+}
+
+function isOuterCfgTestAttr(tokens: RustToken[], idx: number, file: string) {
+  if (tokens[idx]?.kind !== "punct" || tokens[idx]?.value !== "#") return undefined
+  if (tokens[idx + 1]?.kind !== "punct" || tokens[idx + 1]?.value !== "[") return undefined
+  const closeIdx = findMatchingClose(tokens, idx + 1, "[", "]", file)
+  const inner = tokens.slice(idx + 2, closeIdx)
+  const isCfgTest =
+    inner.length === 4 &&
+    inner[0]?.kind === "ident" &&
+    inner[0].value === "cfg" &&
+    inner[1]?.kind === "punct" &&
+    inner[1].value === "(" &&
+    inner[2]?.kind === "ident" &&
+    inner[2].value === "test" &&
+    inner[3]?.kind === "punct" &&
+    inner[3].value === ")"
+  return isCfgTest ? closeIdx : undefined
+}
+
+function skipStackedOuterAttrs(tokens: RustToken[], start: number, file: string) {
+  const cur = { idx: start }
+  while (tokens[cur.idx]?.kind === "punct" && tokens[cur.idx]?.value === "#" && tokens[cur.idx + 1]?.value === "[") {
+    cur.idx = findMatchingClose(tokens, cur.idx + 1, "[", "]", file) + 1
+  }
+  return cur.idx
+}
+
+function classifyAnnotatedTarget(tokens: RustToken[], start: number, file: string): "item" | "let" | "block" | "member" {
+  const cur = { idx: start }
+  if (tokens[cur.idx]?.kind === "ident" && tokens[cur.idx]?.value === "pub") {
+    cur.idx += 1
+    if (tokens[cur.idx]?.kind === "punct" && tokens[cur.idx]?.value === "(") {
+      cur.idx = findMatchingClose(tokens, cur.idx, "(", ")", file) + 1
+    }
+  }
+  while (
+    tokens[cur.idx]?.kind === "ident" &&
+    (tokens[cur.idx]?.value === "default" || tokens[cur.idx]?.value === "async" || tokens[cur.idx]?.value === "unsafe")
+  ) {
+    cur.idx += 1
+  }
+  const head = tokens[cur.idx]
+  if (!head) return "member"
+  if (head.kind === "punct" && head.value === "{") return "block"
+  if (head.kind === "ident" && head.value === "let") return "let"
+  if (head.kind === "ident" && ITEM_KEYWORDS.has(head.value)) return "item"
+  return "member"
+}
+
+function findAnnotatedSpanEnd(tokens: RustToken[], afterAttrIdx: number, file: string) {
+  const targetStart = skipStackedOuterAttrs(tokens, afterAttrIdx, file)
+  assert(targetStart < tokens.length, "G4 dangling #[cfg(test)] in " + file)
+  const kind = classifyAnnotatedTarget(tokens, targetStart, file)
+  if (kind === "block") return findMatchingClose(tokens, targetStart, "{", "}", file) + 1
+
+  const cur = { idx: targetStart, parens: 0, brackets: 0, braces: 0 }
+  while (cur.idx < tokens.length) {
+    const tok = tokens[cur.idx]!
+    if (tok.kind === "punct") {
+      if (tok.value === "(") {
+        cur.parens += 1
+        cur.idx += 1
+        continue
+      }
+      if (tok.value === ")") {
+        if (cur.parens === 0 && cur.brackets === 0 && cur.braces === 0 && kind === "member") return cur.idx
+        cur.parens -= 1
+        cur.idx += 1
+        continue
+      }
+      if (tok.value === "[") {
+        cur.brackets += 1
+        cur.idx += 1
+        continue
+      }
+      if (tok.value === "]") {
+        if (cur.parens === 0 && cur.brackets === 0 && cur.braces === 0 && kind === "member") return cur.idx
+        cur.brackets -= 1
+        cur.idx += 1
+        continue
+      }
+      if (tok.value === "{") {
+        const closeBrace = findMatchingClose(tokens, cur.idx, "{", "}", file)
+        if (cur.parens === 0 && cur.brackets === 0 && kind === "item") return closeBrace + 1
+        cur.idx = closeBrace + 1
+        continue
+      }
+      if (tok.value === "}") {
+        if (cur.parens === 0 && cur.brackets === 0 && cur.braces === 0 && kind === "member") return cur.idx
+      }
+      if (cur.parens === 0 && cur.brackets === 0 && cur.braces === 0) {
+        if (tok.value === ";") return cur.idx + 1
+        if (tok.value === "," && kind === "member") return cur.idx + 1
+      }
+    }
+    cur.idx += 1
+  }
+  return kind === "member" ? tokens.length : assert.fail("G4 unterminated #[cfg(test)] item in " + file)
+}
+
+function stripCfgTestTokens(tokens: RustToken[], file: string): RustToken[] {
+  const out: RustToken[] = []
+  const cur = { idx: 0 }
+  while (cur.idx < tokens.length) {
+    const attrClose = isOuterCfgTestAttr(tokens, cur.idx, file)
+    if (attrClose !== undefined) {
+      cur.idx = findAnnotatedSpanEnd(tokens, attrClose + 1, file)
+      continue
+    }
+    out.push(tokens[cur.idx]!)
+    cur.idx += 1
   }
   return out
 }
 
+function expandUsePaths(tokens: RustToken[], file: string): string[][] {
+  const paths: string[][] = []
+  const cur = { idx: 0 }
+  while (cur.idx < tokens.length) {
+    const tok = tokens[cur.idx]!
+    if (tok.kind === "ident" && tok.value === "use") {
+      const semi = findTopLevelSemicolon(tokens, cur.idx + 1, file)
+      for (const expanded of parseUseTree(tokens.slice(cur.idx + 1, semi), [], file)) {
+        paths.push(expanded)
+      }
+      cur.idx = semi + 1
+      continue
+    }
+    cur.idx += 1
+  }
+  return paths
+}
+
+function findTopLevelSemicolon(tokens: RustToken[], start: number, file: string) {
+  const cur = { idx: start, depth: 0 }
+  while (cur.idx < tokens.length) {
+    const tok = tokens[cur.idx]!
+    if (tok.kind === "punct") {
+      if (tok.value === "{" || tok.value === "(" || tok.value === "[") cur.depth += 1
+      if (tok.value === "}" || tok.value === ")" || tok.value === "]") cur.depth -= 1
+      if (tok.value === ";" && cur.depth === 0) return cur.idx
+    }
+    cur.idx += 1
+  }
+  assert.fail("G4 unterminated use statement in " + file)
+}
+
+function parseUseTree(slice: RustToken[], prefix: string[], file: string): string[][] {
+  const segments = [...prefix]
+  const cur = { idx: 0 }
+  if (slice[0]?.kind === "punct" && slice[0].value === "::") cur.idx = 1
+  while (cur.idx < slice.length) {
+    const tok = slice[cur.idx]!
+    if (tok.kind === "ident" && tok.value === "as") break
+    if (tok.kind === "punct" && tok.value === "*") return [[...segments, "*"]]
+    if (tok.kind === "ident") {
+      if (tok.value !== "self") segments.push(tok.value)
+      cur.idx += 1
+      if (slice[cur.idx]?.kind === "punct" && slice[cur.idx]?.value === "::") {
+        cur.idx += 1
+        continue
+      }
+      return [segments]
+    }
+    if (tok.kind === "punct" && tok.value === "{") {
+      const close = findMatchingClose(slice, cur.idx, "{", "}", file)
+      const children = splitCommaTopLevel(slice.slice(cur.idx + 1, close))
+      return children.flatMap(child => parseUseTree(child, segments, file))
+    }
+    cur.idx += 1
+  }
+  return segments.length ? [segments] : []
+}
+
+function splitCommaTopLevel(slice: RustToken[]): RustToken[][] {
+  const parts: RustToken[][] = []
+  const state = { current: [] as RustToken[], depth: 0 }
+  for (const tok of slice) {
+    if (tok.kind === "punct" && (tok.value === "{" || tok.value === "(" || tok.value === "[")) state.depth += 1
+    if (tok.kind === "punct" && (tok.value === "}" || tok.value === ")" || tok.value === "]")) state.depth -= 1
+    if (tok.kind === "punct" && tok.value === "," && state.depth === 0) {
+      if (state.current.length) parts.push(state.current)
+      state.current = []
+      continue
+    }
+    state.current.push(tok)
+  }
+  if (state.current.length) parts.push(state.current)
+  return parts
+}
+
+function collectQualifiedPaths(tokens: RustToken[]): string[][] {
+  const paths: string[][] = []
+  const cur = { idx: 0 }
+  while (cur.idx < tokens.length) {
+    if (tokens[cur.idx]?.kind === "ident" && tokens[cur.idx + 1]?.kind === "punct" && tokens[cur.idx + 1]?.value === "::") {
+      const chain = [tokens[cur.idx]!.value]
+      const walk = { pos: cur.idx + 1 }
+      while (tokens[walk.pos]?.kind === "punct" && tokens[walk.pos]?.value === "::" && tokens[walk.pos + 1]?.kind === "ident") {
+        chain.push(tokens[walk.pos + 1]!.value)
+        walk.pos += 2
+      }
+      paths.push(chain)
+      cur.idx = walk.pos
+      continue
+    }
+    cur.idx += 1
+  }
+  return paths
+}
+
+function matchesControlledLayoutLiteral(rawValue: string) {
+  const norm = rawValue.trim().replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").replace(/\/+$/, "")
+  if (!norm) return false
+  if (LAYOUT_REL_PATHS.has(norm)) return true
+  if (CONTROLLED_FILE_BASENAMES.has(posix.basename(norm))) return true
+  for (const rel of LAYOUT_REL_PATHS) {
+    if (!rel.includes("/")) continue
+    if (norm.startsWith(rel + "/") || norm.endsWith("/" + rel) || norm.includes("/" + rel + "/")) return true
+  }
+  return ["credentials", "Crashpad", "Partitions", "engine-scratch-cwd", "package-managers"].some(
+    dir => norm.startsWith(dir + "/") || norm.endsWith("/" + dir),
+  )
+}
+
+function checkAttributeAndMacroTrees(tokens: RustToken[], pkg: string, layer: Layer, file: string) {
+  const cur = { idx: 0 }
+  while (cur.idx < tokens.length) {
+    const tok = tokens[cur.idx]!
+    // Outer #[...] or inner #![...] attributes
+    const isOuterAttr = tok.kind === "punct" && tok.value === "#" && tokens[cur.idx + 1]?.value === "["
+    const isInnerAttr =
+      tok.kind === "punct" && tok.value === "#" && tokens[cur.idx + 1]?.value === "!" && tokens[cur.idx + 2]?.value === "["
+    if (isOuterAttr || isInnerAttr) {
+      const openBracket = isInnerAttr ? cur.idx + 2 : cur.idx + 1
+      const closeBracket = findMatchingClose(tokens, openBracket, "[", "]", file)
+      const body = tokens.slice(openBracket + 1, closeBracket)
+      const attrHead = body[0]?.kind === "ident" ? body[0].value : ""
+      if (layer !== "adapter" && attrHead === "allow" && body.some(t => t.kind === "ident" && t.value === "unsafe_code")) {
+        assert.fail("G4 R5 " + file + ": unsafe_code allowance is forbidden outside adapter crates")
+      }
+      if (pkg !== "codepuppy-platform" && (attrHead === "cfg" || attrHead === "cfg_attr")) {
+        assert(
+          !body.some(t => t.kind === "ident" && OS_CFG_IDENTS.has(t.value)),
+          "G4 E5 " + file + ": OS-conditional compilation belongs exclusively to codepuppy-platform",
+        )
+      }
+    }
+    // cfg!(...) macro anywhere outside codepuppy-platform
+    if (
+      pkg !== "codepuppy-platform" &&
+      tok.kind === "ident" &&
+      tok.value === "cfg" &&
+      tokens[cur.idx + 1]?.value === "!" &&
+      (tokens[cur.idx + 2]?.value === "(" || tokens[cur.idx + 2]?.value === "[" || tokens[cur.idx + 2]?.value === "{")
+    ) {
+      const openCh = tokens[cur.idx + 2]!.value
+      const closeCh = openCh === "(" ? ")" : openCh === "[" ? "]" : "}"
+      const closeIdx = findMatchingClose(tokens, cur.idx + 2, openCh, closeCh, file)
+      const body = tokens.slice(cur.idx + 3, closeIdx)
+      assert(
+        !body.some(t => t.kind === "ident" && OS_CFG_IDENTS.has(t.value)),
+        "G4 E5 " + file + ": cfg!(target_os/...) belongs exclusively to codepuppy-platform",
+      )
+    }
+    cur.idx += 1
+  }
+}
+
+function checkDirectIoAndPlatformPaths(allPaths: string[][], pkg: string, layer: Layer, file: string) {
+  for (const chain of allPaths) {
+    const rootIdx = chain.findIndex(seg => seg === "std" || seg === "tokio")
+    if (rootIdx !== -1) {
+      const root = chain[rootIdx]!
+      const sub = chain[rootIdx + 1]
+      if (layer !== "adapter" && (sub === "fs" || sub === "net" || sub === "process")) {
+        assert.fail("G4 R5 " + file + ": direct " + root + "::" + sub + " IO is restricted to adapter crates")
+      }
+      if (
+        pkg !== "codepuppy-platform" &&
+        root === "std" &&
+        sub === "os" &&
+        ["unix", "windows", "macos", "linux", "fd", "raw"].includes(chain[rootIdx + 2] ?? "")
+      ) {
+        assert.fail("G4 E5 " + file + ": std::os platform extensions belong exclusively to codepuppy-platform")
+      }
+    }
+  }
+}
+
+function checkAmbientClockAndEnv(tokens: RustToken[], allPaths: string[][], file: string) {
+  for (const chain of allPaths) {
+    const envIdx = chain.findIndex(seg => seg === "env")
+    if (envIdx !== -1 && (envIdx === 0 || chain[envIdx - 1] === "std")) {
+      const item = chain[envIdx + 1]
+      if (!item || item === "*" || ENV_FORBIDDEN_ITEMS.has(item)) {
+        assert.fail("G4 E6 " + file + ": inject DataRootLayout/config instead of std::env")
+      }
+    }
+    for (const seg of chain) {
+      if (seg === "home_dir") {
+        assert.fail("G4 E6 " + file + ": inject DataRootLayout instead of ambient home_dir")
+      }
+    }
+  }
+  for (const [idx, tok] of tokens.entries()) {
+    if (tok.kind === "ident" && tok.value === "home_dir" && tokens[idx + 1]?.value === "(") {
+      assert.fail("G4 E6 " + file + ": inject DataRootLayout instead of ambient home_dir()")
+    }
+    if (
+      tok.kind === "ident" &&
+      CLOCK_TYPES.has(tok.value) &&
+      tokens[idx + 1]?.value === "::" &&
+      tokens[idx + 2]?.kind === "ident" &&
+      tokens[idx + 2]?.value === "now" &&
+      tokens[idx + 3]?.value === "("
+    ) {
+      assert.fail("G4 E6 " + file + ": inject ClockPort instead of " + tok.value + "::now()")
+    }
+  }
+}
+
+function checkUnredactedSecrets(prod: RustToken[], file: string) {
+  const cur = { idx: 0 }
+  while (cur.idx < prod.length) {
+    const tok = prod[cur.idx]!
+    if (tok.kind === "ident" && SECRET_FIELD_NAME.test(tok.value) && prod[cur.idx + 1]?.value === ":") {
+      const typeTokens: RustToken[] = []
+      const walk = { pos: cur.idx + 2, angles: 0, parens: 0, brackets: 0 }
+      while (walk.pos < prod.length) {
+        const tt = prod[walk.pos]!
+        if (tt.kind === "punct") {
+          if (tt.value === "<") walk.angles += 1
+          if (tt.value === ">") {
+            if (walk.angles === 0) break
+            walk.angles -= 1
+          }
+          if (tt.value === "(") walk.parens += 1
+          if (tt.value === ")") {
+            if (walk.parens === 0) break
+            walk.parens -= 1
+          }
+          if (tt.value === "[") walk.brackets += 1
+          if (tt.value === "]") {
+            if (walk.brackets === 0) break
+            walk.brackets -= 1
+          }
+          if (
+            walk.angles === 0 &&
+            walk.parens === 0 &&
+            walk.brackets === 0 &&
+            (tt.value === "," || tt.value === "}" || tt.value === ";" || tt.value === "=" || tt.value === "{")
+          ) {
+            break
+          }
+        }
+        typeTokens.push(tt)
+        walk.pos += 1
+      }
+      const hasRawCarrier = typeTokens.some(t => t.kind === "ident" && RAW_SECRET_CARRIERS.has(t.value))
+      const hasRedactedWrapper = typeTokens.some(t => t.kind === "ident" && t.value === "Redacted")
+      assert(!hasRawCarrier || hasRedactedWrapper,
+        "G3 E3 " + file + ": secret field `" + tok.value + "` must wrap raw secret data in Redacted<T>")
+    }
+    cur.idx += 1
+  }
+}
+
+function checkBrandLiterals(prod: RustToken[], policy: Policy, file: string) {
+  for (const tok of prod) {
+    if (tok.kind !== "string") continue
+    for (const banned of policy.brand_banned_literals) {
+      const pattern = /^[A-Za-z]+$/.test(banned)
+        ? new RegExp(`\\b${banned}\\b`, "i")
+        : new RegExp(banned.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
+      assert(!pattern.test(tok.value),
+        "G2 E4 " + file + ": forbidden upstream brand or billing literal " + tok.text)
+    }
+  }
+}
+
 function checkRustSource(file: string, raw: string, pkg: string, layer: Layer, policy: Policy) {
-  const cleaned = stripRustComments(raw)
+  const allTokens = lexRust(raw, file)
   const dedicatedTest = /(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)
-  const prod = dedicatedTest ? "" : stripCfgTestItems(cleaned, file)
+  const prod = dedicatedTest ? [] : stripCfgTestTokens(allTokens, file)
+  const allPaths = [...expandUsePaths(allTokens, file), ...collectQualifiedPaths(allTokens)]
+  const prodPaths = dedicatedTest ? [] : [...expandUsePaths(prod, file), ...collectQualifiedPaths(prod)]
 
   if (pkg !== "codepuppy-storage") {
-    assert(!CONTROLLED_PATH_LITERAL.test(prod),
-      "G1 " + file + ": use codepuppy-storage layout instead of a hardcoded persistent path")
-  }
-  if (pkg !== "codepuppy-platform") {
-    assert(!OS_CFG_GUARD.test(cleaned),
-      "G4 E5 " + file + ": OS-conditional compilation belongs exclusively to codepuppy-platform")
-  }
-  if (layer === "contract" || layer === "ui" || layer === "feature" || layer === "domain") {
-    assert(!DIRECT_IO_PATH.test(cleaned),
-      "G4 R5 " + file + ": direct fs/net/process IO is restricted to adapter crates")
-    assert(!UNSAFE_CODE_GUARD.test(cleaned),
-      "G4 R5 " + file + ": unsafe code is forbidden in non-adapter crates")
-    assert(!PANIC_OR_UNWRAP_GUARD.test(prod),
-      "G4 R5 " + file + ": unwrap/expect/panic are forbidden in non-adapter production code")
-  }
-  if (layer === "contract" || layer === "domain") {
-    assert(!AMBIENT_CLOCK_OR_ENV.test(cleaned),
-      "G4 E6 " + file + ": inject ClockPort and DataRootLayout instead of ambient clock or host env")
-  }
-  if (pkg === "codepuppy-contracts") {
-    assert(!UNTYPED_JSON_VALUE.test(prod),
-      "G3 R1 " + file + ": codepuppy-contracts forbids untyped serde_json::Value payloads")
-    assert(!UNREDACTED_SECRET_FIELD.test(prod),
-      "G3 E3 " + file + ": secret fields in codepuppy-contracts must use Redacted<T>")
-  }
-  if (layer === "ui" || layer === "feature") {
-    for (const banned of policy.brand_banned_literals) {
-      assert(!prod.includes(banned), "G2 E4 " + file + ": forbidden upstream brand or billing literal " + banned)
+    for (const tok of prod) {
+      if (tok.kind === "string") {
+        assert(!matchesControlledLayoutLiteral(tok.value),
+          "G1 " + file + ": use codepuppy-storage layout instead of hardcoded path " + tok.text)
+      }
     }
+  }
+
+  checkAttributeAndMacroTrees(allTokens, pkg, layer, file)
+  checkDirectIoAndPlatformPaths(allPaths, pkg, layer, file)
+
+  if (layer !== "adapter") {
+    assert(!allTokens.some(t => t.kind === "ident" && t.value === "unsafe"),
+      "G4 R5 " + file + ": unsafe code is forbidden outside adapter crates")
+    for (const [idx, tok] of prod.entries()) {
+      if (
+        tok.kind === "punct" &&
+        tok.value === "." &&
+        prod[idx + 1]?.kind === "ident" &&
+        ["unwrap", "unwrap_err", "unwrap_unchecked", "expect"].includes(prod[idx + 1]!.value) &&
+        prod[idx + 2]?.value === "("
+      ) {
+        assert.fail("G4 R5 " + file + ": ." + prod[idx + 1]!.value + "() is forbidden in non-adapter production code")
+      }
+      if (
+        tok.kind === "ident" &&
+        ["panic", "todo", "unimplemented"].includes(tok.value) &&
+        prod[idx + 1]?.value === "!"
+      ) {
+        assert.fail("G4 R5 " + file + ": " + tok.value + "! is forbidden in non-adapter production code")
+      }
+    }
+  }
+
+  if (layer === "contract" || layer === "domain") {
+    checkAmbientClockAndEnv(allTokens, allPaths, file)
+    checkUnredactedSecrets(prod, file)
+  }
+
+  if (pkg === "codepuppy-contracts") {
+    for (const chain of prodPaths) {
+      const idx = chain.findIndex(seg => seg === "serde_json")
+      if (
+        idx !== -1 &&
+        ["Value", "*", "from_value", "to_value"].includes(chain[idx + 1] ?? "")
+      ) {
+        assert.fail("G3 R1 " + file + ": codepuppy-contracts forbids untyped serde_json::Value payloads")
+      }
+      if (idx !== -1 && chain[idx + 1] === "value" && ["Value", "*"].includes(chain[idx + 2] ?? "")) {
+        assert.fail("G3 R1 " + file + ": codepuppy-contracts forbids untyped serde_json::value::Value payloads")
+      }
+    }
+  }
+
+  if (layer === "ui" || layer === "feature") {
+    checkBrandLiterals(prod, policy, file)
   }
 }

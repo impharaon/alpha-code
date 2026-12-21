@@ -141,10 +141,30 @@ for (const [name, ref] of Object.entries(contracts)) {
 // 100% producer-schema parity: adding a wire schema in alpha-code without registering a Rust contract owner fails closed.
 assert.deepEqual([...indexedSchemas.keys()].sort(), [...expectedRoots.keys()].sort(), "unregistered producer wire contract")
 
-// Verify all 15 SQLite tables in PACKAGES_SCHEMA (state/packages.db).
-const packagesDdl = read(contracts.PACKAGES_SCHEMA.source)
-const sqliteTables = [...packagesDdl.matchAll(/CREATE TABLE (?:IF NOT EXISTS )?([a-z_]+)\s*\(/g)].map(m => m[1])
-assert.equal(new Set(sqliteTables).size, 15, "expected 15 SQLite tables in packages.db schema")
+// Verify exact 15-table set in PACKAGES_SCHEMA and across all SQL literals in state/packages.db schema.ts.
+function extractSqlCreateTables(sql) {
+  const withoutComments = sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, " ")
+  const matches = withoutComments.matchAll(
+    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/gi,
+  )
+  return [...matches].map(m => (m[1] ?? m[2] ?? m[3] ?? m[4]).toLowerCase())
+}
+const expectedTables = [...(contracts.PACKAGES_SCHEMA.tables ?? [])].sort()
+assert.equal(expectedTables.length, 15, "PACKAGES_SCHEMA.tables must list all 15 tables")
+const schemaInit = declarations(contracts.PACKAGES_SCHEMA.source).get("PACKAGES_SCHEMA")?.initializer
+assert(schemaInit && (ts.isNoSubstitutionTemplateLiteral(schemaInit) || ts.isStringLiteral(schemaInit)), "PACKAGES_SCHEMA literal")
+const terminalTables = extractSqlCreateTables(schemaInit.text)
+assert.equal(terminalTables.length, new Set(terminalTables).size, "duplicate CREATE TABLE in PACKAGES_SCHEMA")
+assert.deepEqual([...terminalTables].sort(), expectedTables, "PACKAGES_SCHEMA tables drifted from contracts.json")
+const allSqlTables = new Set()
+function collectSqlTables(node) {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    for (const table of extractSqlCreateTables(node.text)) allSqlTables.add(table)
+  }
+  ts.forEachChild(node, collectSqlTables)
+}
+collectSqlTables(parseSource(contracts.PACKAGES_SCHEMA.source))
+assert.deepEqual([...allSqlTables].sort(), expectedTables, "unregistered CREATE TABLE in packages-store/schema.ts")
 
 // Compare empty-root settings example & 100% 68-key LAYER_LAYOUT ownership coverage.
 function initializer(path, name, fn) {

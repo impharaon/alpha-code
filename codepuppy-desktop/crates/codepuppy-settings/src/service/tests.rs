@@ -276,7 +276,7 @@ fn reading_a_corrupt_document_has_no_side_effects() {
     let settings = service(Memory::with("{not json"));
     let error = settings.read_ui().unwrap_err();
     assert_eq!(error, SettingsReadError::AuthorityInvalid { revision: crate::sha256::revision_of(b"{not json") });
-    assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Corrupt, ui: None });
+    assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Corrupt, ui: None, endpoints: None });
     assert_eq!(settings.reload().unwrap().state, DocumentState::Corrupt);
     assert_eq!(settings.patch_updater(UpdaterPersistentStateV1::default()), Err(DomainError::DocumentCorrupt));
     assert_eq!(
@@ -558,6 +558,9 @@ fn an_endpoint_patch_validates_origins_and_keeps_every_other_section_byte_exact(
     };
     let snapshot = settings.handle(Command::PatchEndpoints(patch)).unwrap();
     assert_eq!(snapshot.state, DocumentState::UiInvalid);
+    let published = snapshot.endpoints.clone().unwrap();
+    assert_eq!(published.web.as_deref(), Some("https://pinned.test"), "the snapshot carries the committed pins");
+    assert_eq!(published.account, None);
     let text = settings.ports.text().unwrap();
     assert!(text.contains(INVALID_UI), "the invalid ui text must survive untouched:\n{text}");
     let stored = settings.ports.json();

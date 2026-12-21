@@ -38,7 +38,28 @@ pub struct SignInGrant {
     pub identity: AccountIdentity,
     pub edition: Option<Edition>,
     pub credentials: IssuedCredentials,
-    /// Endpoints announced by the token response; held for this session only.
+    /// Endpoints announced by the token response; `None` keeps the last accepted discovery.
+    pub discovery: Option<DiscoveredEndpoints>,
+}
+
+/// The signed-in identity read back from the auth slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAuth {
+    /// The epoch the record was written under.
+    pub epoch: AccountEpoch,
+    pub identity: AccountIdentity,
+    pub edition: Option<Edition>,
+    pub table: CredentialTable,
+}
+
+/// Everything read back from storage at a cold start. Absent or unreadable records are `None`
+/// or empty: a cold start never fails because a record is missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoredAccount {
+    pub auth: Option<StoredAuth>,
+    pub pending_sign_in: Option<PkceChallengeState>,
+    pub byok: ByokKeyTable,
+    pub env_secrets: AllowedEnvSecrets,
     pub discovery: Option<DiscoveredEndpoints>,
 }
 
@@ -154,12 +175,12 @@ struct State {
 }
 
 impl State {
-    /// Begins a new epoch: every token, discovery, status and open renewal of the previous
-    /// identity is dropped in the same step. BYOK keys and environment secrets are kept.
+    /// Begins a new epoch: every token, status and open renewal of the previous identity is
+    /// dropped in the same step. BYOK keys, environment secrets and the last login discovery are
+    /// kept (the desktop baseline keeps discovery until a later token response replaces it).
     fn next_epoch(&mut self) {
         self.epoch = self.epoch.next();
         self.credentials = CredentialTable::default();
-        self.discovery = None;
         self.status = None;
         self.renewals.clear();
     }
@@ -252,6 +273,47 @@ impl AccountService {
         state.snapshot(self.registry.other_edition())
     }
 
+    /// Restores what a previous run stored, once at a cold start. Only state this process has not
+    /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
+    /// A restored identity continues under the newer of its stored epoch and the current one.
+    pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
+        let RestoredAccount { auth, pending_sign_in, byok, env_secrets, discovery } = restored;
+        let mut state = self.state();
+        if let Some(stored) = auth
+            && state.identity.is_none()
+            && state.auth == AuthState::SignedOut
+        {
+            state.epoch = state.epoch.max(stored.epoch);
+            state.identity = Some(stored.identity);
+            state.edition = stored.edition;
+            state.credentials = stored.table;
+            state.generation = state.generation.next();
+            state.auth = AuthState::SignedIn;
+        }
+        if state.pkce.is_none() {
+            state.pkce = pending_sign_in;
+        }
+        if state.byok.configured_providers().is_empty() {
+            state.byok = byok;
+        }
+        if state.env_secrets.names().is_empty() {
+            state.env_secrets = env_secrets;
+        }
+        if state.discovery.is_none() {
+            state.discovery = discovery;
+        }
+        state.snapshot(self.registry.other_edition())
+    }
+
+    /// Accepts a newly announced discovery and keeps it for the next start (best effort).
+    fn accept_discovery(&self, state: &mut State, discovery: Option<DiscoveredEndpoints>) {
+        if let Some(discovery) = discovery {
+            // Persistence is best effort; the in-memory discovery is authoritative.
+            let _ = self.ports.store_discovery(&discovery);
+            state.discovery = Some(discovery);
+        }
+    }
+
     /// Starts a browser sign-in. The nonce and verifier come from the adapter's random source;
     /// the challenge replaces any earlier one and is persisted so a cold-start callback finds it.
     pub fn begin_pkce_sign_in(
@@ -302,13 +364,13 @@ impl AccountService {
         state.edition = grant.edition;
         state.credentials = table;
         state.generation = state.generation.next();
-        state.discovery = grant.discovery;
-        let persisted = self.ports.store(CredentialRecord::Auth { epoch: state.epoch, table: &state.credentials });
+        self.accept_discovery(&mut state, grant.discovery);
+        let persisted = self.store_auth(&state);
         Ok(self.applied(&state, persisted))
     }
 
-    /// Signs out: the epoch advances in the same step that drops the tokens, the identity and
-    /// the login discovery. BYOK keys, environment secrets and manual overrides are kept.
+    /// Signs out: the epoch advances in the same step that drops the tokens and the identity.
+    /// BYOK keys, environment secrets, manual overrides and the last login discovery are kept.
     pub fn sign_out(&self) -> Applied {
         let mut state = self.state();
         state.next_epoch();
@@ -317,6 +379,15 @@ impl AccountService {
         state.edition = None;
         let persisted = self.ports.clear(CredentialSlot::Auth);
         self.applied(&state, persisted)
+    }
+
+    fn store_auth(&self, state: &State) -> Persisted {
+        self.ports.store(CredentialRecord::Auth {
+            epoch: state.epoch,
+            identity: state.identity.as_ref(),
+            edition: state.edition,
+            table: &state.credentials,
+        })
     }
 
     /// The credential for exactly `purpose`, refused when absent or expired.
@@ -385,11 +456,8 @@ impl AccountService {
                 let table = CredentialTable::from_issued(credentials)?;
                 state.credentials = table;
                 state.generation = state.generation.next();
-                if discovery.is_some() {
-                    state.discovery = discovery;
-                }
-                let persisted =
-                    self.ports.store(CredentialRecord::Auth { epoch: state.epoch, table: &state.credentials });
+                self.accept_discovery(&mut state, discovery);
+                let persisted = self.store_auth(&state);
                 Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
             }
             RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {

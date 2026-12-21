@@ -218,6 +218,28 @@ impl CredentialTable {
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty() && self.refresh_token.is_none()
     }
+
+    /// Every held token with its purpose, for the adapter that seals the table to storage.
+    pub fn entries(&self) -> impl Iterator<Item = (TokenPurpose, &AccessToken)> {
+        self.tokens.iter().map(|(purpose, token)| (*purpose, token))
+    }
+
+    /// A table read back from storage. It was a validated bundle when it was written; here every
+    /// token and the refresh credential must still be non-empty, and nothing else is required
+    /// (an expired token is kept: the refresh credential renews it).
+    pub fn from_stored(
+        tokens: BTreeMap<TokenPurpose, AccessToken>,
+        refresh_token: Redacted<String>,
+    ) -> Result<Self, CredentialError> {
+        if refresh_token.expose_secret().trim().is_empty() {
+            return Err(CredentialError::EmptyRefreshToken);
+        }
+        let mut checked = BTreeMap::new();
+        for (purpose, token) in tokens {
+            checked.insert(purpose, AccessToken::new(token.access_token, token.expires_at)?);
+        }
+        Ok(Self { tokens: checked, refresh_token: Some(refresh_token) })
+    }
 }
 
 fn is_unreserved(byte: u8) -> bool {

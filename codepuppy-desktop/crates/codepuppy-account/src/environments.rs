@@ -584,8 +584,9 @@ impl ProcessEndpointOverrides {
     }
 }
 
-/// Endpoints announced by the login token response. Session-scoped: held by the account
-/// service only while signed in, and never written into `EndpointOverridesV1`.
+/// Endpoints announced by the login token response (`setDiscoveredEndpoints`). Like the desktop
+/// baseline, the last accepted discovery is kept across sign-out and restarts until a later token
+/// response announces another one; it is never written into `EndpointOverridesV1`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DiscoveredEndpoints {
     web: EndpointUrl,

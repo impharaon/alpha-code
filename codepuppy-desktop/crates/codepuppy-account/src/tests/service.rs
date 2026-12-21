@@ -14,8 +14,10 @@ use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
 use crate::service::{
-    PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, SignInGrant,
+    PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
+    SignInGrant, StoredAuth,
 };
 use crate::{AuthState, Command, CredentialSlot, CredentialWriter, DomainError};
 
@@ -205,7 +207,7 @@ fn a_renewal_from_before_an_account_switch_is_refused_and_never_touches_the_new_
 }
 
 #[test]
-fn sign_out_advances_the_epoch_clears_tokens_and_discovery_and_keeps_manual_overrides() {
+fn sign_out_advances_the_epoch_clears_tokens_and_keeps_discovery_and_manual_overrides() {
     let h = harness();
     h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
     let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
@@ -241,11 +243,121 @@ fn sign_out_advances_the_epoch_clears_tokens_and_discovery_and_keeps_manual_over
     assert_eq!(h.service.settle_renewal(ticket, epoch, renewed("a-late")), Err(DomainError::StaleEpoch));
     assert!(h.service.credential_for(CLOUD).is_err(), "a late renewal must not sign the old account back in");
 
+    // Like the desktop baseline (`codepuppy-endpoints.ts`), the last login discovery outlives
+    // the sign-out: only a later token response that announces endpoints replaces it.
     let after = h.service.resolve_endpoints(&process, &manual).unwrap();
-    assert_eq!(after.source, EndpointSource::Locked { edition: Edition::Intl });
-    assert_eq!(after.preferred.platform.as_str(), "https://staging-gateway.test");
+    assert_eq!(after.source, EndpointSource::Discovery);
+    assert_eq!(after.preferred.platform.as_str(), "https://found-gateway.test");
     assert_eq!(after.preferred.web.as_str(), "https://pinned-web.test");
     assert_eq!(manual, pristine);
+}
+
+fn found(platform: &str) -> DiscoveredEndpoints {
+    DiscoveredEndpoints::new(
+        "https://found-web.test",
+        platform,
+        "https://found-account.test",
+        "https://found-cloud.test",
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_sign_in_without_discovery_keeps_the_last_one_and_an_announced_one_replaces_and_is_kept() {
+    let h = harness();
+    let process = ProcessEndpointOverrides::default();
+    let manual = EndpointOverridesV1::default();
+    h.service.begin_pkce_sign_in(String::from("n1"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n1")).unwrap();
+    h.service.complete_sign_in(exchange.expected_epoch, grant("a", Some(found("https://first.test")))).unwrap();
+    assert!(h.store.events().contains(&StoreEvent::Discovery(String::from("https://first.test"))));
+    h.service.sign_out();
+    h.service.begin_pkce_sign_in(String::from("n2"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n2")).unwrap();
+    h.service.complete_sign_in(exchange.expected_epoch, grant("b", None)).unwrap();
+    let kept = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(kept.preferred.platform.as_str(), "https://first.test", "no announcement keeps the last one");
+    let discoveries = h.store.events().into_iter().filter(|event| matches!(event, StoreEvent::Discovery(_))).count();
+    assert_eq!(discoveries, 1, "nothing new was announced, so nothing new is written");
+    let epoch = h.service.snapshot().epoch;
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+    let renewed = RenewalOutcome::Renewed {
+        credentials: issued("b2", at(1_800_000), true),
+        discovery: Some(found("https://second.test")),
+    };
+    h.service.settle_renewal(ticket, epoch, renewed).unwrap();
+    let replaced = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(replaced.preferred.platform.as_str(), "https://second.test");
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::Stored {
+        slot: CredentialSlot::Auth,
+        epoch: Some(epoch),
+        refresh: Some(String::from("b2-refresh")),
+    }));
+    assert!(h.store.events().contains(&StoreEvent::Discovery(String::from("https://second.test"))));
+}
+
+#[test]
+fn a_failed_discovery_write_keeps_the_in_memory_discovery() {
+    let h = harness();
+    h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::StorageFull)));
+    let applied = h.service.complete_sign_in(exchange.expected_epoch, grant("a", Some(found("https://f.test"))));
+    assert!(applied.unwrap().persisted.is_err(), "the auth write failed too");
+    let route =
+        h.service.resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default()).unwrap();
+    assert_eq!(route.preferred.platform.as_str(), "https://f.test");
+}
+
+#[test]
+fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
+    let first = harness();
+    let epoch = first.sign_in("a", Some(Edition::Cn));
+    let auth = StoredAuth {
+        epoch,
+        identity: identity("a"),
+        edition: Some(Edition::Cn),
+        table: crate::CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
+    };
+    let mut byok = ByokKeyTable::default();
+    byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-restored")).unwrap();
+    let restored = RestoredAccount {
+        auth: Some(auth),
+        pending_sign_in: None,
+        byok,
+        env_secrets: AllowedEnvSecrets::default(),
+        discovery: Some(found("https://restored.test")),
+    };
+
+    let h = harness();
+    let snapshot = h.service.restore_signed_in(restored.clone());
+    assert_eq!(snapshot.auth_state, AuthState::SignedIn);
+    assert_eq!(snapshot.account, Some(identity("a").account_id));
+    assert_eq!(snapshot.epoch, epoch, "the restored identity continues its stored epoch");
+    assert_eq!(snapshot.edition, Some(Edition::Cn));
+    assert_eq!(snapshot.byok_providers, [ProviderId::new("deepseek").unwrap()]);
+    assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+    let route =
+        h.service.resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default()).unwrap();
+    assert_eq!(route.preferred.platform.as_str(), "https://restored.test");
+    assert!(h.store.events().is_empty(), "restoring writes nothing back");
+
+    // An expired restored token renews with the restored refresh credential.
+    h.clock.advance_millis(1_000_000);
+    assert_eq!(h.service.credential_for(CLOUD), Err(DomainError::Credential(CredentialError::Expired(CLOUD))));
+    match h.service.begin_or_join_renewal(epoch, CLOUD, snapshot.credential_generation).unwrap() {
+        RenewalAction::Initiate { refresh_token, .. } => assert_eq!(refresh_token.expose_secret(), "a-refresh"),
+        other => panic!("expected Initiate, got {other:?}"),
+    }
+
+    // A sign-in of this run is never replaced by what an earlier run stored.
+    let fresh = harness();
+    let own = fresh.sign_in("b", None);
+    let kept = fresh.service.restore_signed_in(restored);
+    assert_eq!(kept.account, Some(identity("b").account_id));
+    assert_eq!(kept.epoch, own);
 }
 
 #[test]

@@ -53,11 +53,14 @@ pub enum DocumentState {
 pub struct Snapshot {
     pub state: DocumentState,
     pub ui: Option<SettingsAuthority>,
+    /// The manual endpoint pins as last read; `None` while the document is unread or corrupt.
+    /// The account domain reads them for its endpoint precedence; it never writes them.
+    pub endpoints: Option<EndpointOverridesV1>,
 }
 
 impl Snapshot {
     pub const fn unread() -> Self {
-        Self { state: DocumentState::Unread, ui: None }
+        Self { state: DocumentState::Unread, ui: None, endpoints: None }
     }
 }
 

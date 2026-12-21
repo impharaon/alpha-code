@@ -18,7 +18,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use crate::claims::AccountIdentity;
 use crate::credentials::{AccessToken, IssuedCredentials, PlatformPurposeScope};
 use crate::environments::{
-    Edition, EndpointSpec, EnvironmentSpec, EnvironmentTier, EnvironmentsV1, RegionRoutingSpec, RegistryPolicy,
+    DiscoveredEndpoints, Edition, EndpointKey, EndpointSpec, EnvironmentSpec, EnvironmentTier, EnvironmentsV1, RegionRoutingSpec, RegistryPolicy,
     RelaySpec, RouteMode,
 };
 use crate::service::{AccountService, PkceCallback, SignInGrant};
@@ -111,6 +111,8 @@ pub(crate) fn test_registry() -> EnvironmentsV1 {
 pub(crate) enum StoreEvent {
     Stored { slot: CredentialSlot, epoch: Option<AccountEpoch>, refresh: Option<String> },
     Cleared(CredentialSlot),
+    /// The platform endpoint of a kept discovery.
+    Discovery(String),
 }
 
 #[derive(Default)]
@@ -139,7 +141,7 @@ impl FakeStore {
 impl Ports for Arc<FakeStore> {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted {
         let (epoch, refresh) = match record {
-            CredentialRecord::Auth { epoch, table } => {
+            CredentialRecord::Auth { epoch, table, .. } => {
                 (Some(epoch), table.refresh_token().map(|token| token.expose_secret().clone()))
             }
             CredentialRecord::Pkce(_) | CredentialRecord::ByokKeys(_) | CredentialRecord::EnvAllowlist(_) => {
@@ -156,6 +158,12 @@ impl Ports for Arc<FakeStore> {
     fn clear(&self, slot: CredentialSlot) -> Persisted {
         self.events.lock().unwrap().push(StoreEvent::Cleared(slot));
         Ok(())
+    }
+
+    fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted {
+        let platform = discovery.get(EndpointKey::Platform).map(|url| url.as_str().to_owned()).unwrap_or_default();
+        self.events.lock().unwrap().push(StoreEvent::Discovery(platform));
+        self.outcome()
     }
 }
 

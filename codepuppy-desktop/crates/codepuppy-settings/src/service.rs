@@ -62,13 +62,13 @@ impl Inner {
             }
             self.seen.push_back(authority.clone());
         }
-        let state = match document {
-            SettingsDocument::Missing { .. } => DocumentState::Missing,
-            SettingsDocument::Valid { .. } => DocumentState::Valid,
-            SettingsDocument::UiInvalid { .. } => DocumentState::UiInvalid,
-            SettingsDocument::Corrupt { .. } => DocumentState::Corrupt,
+        let (state, endpoints) = match document {
+            SettingsDocument::Missing { document, .. } => (DocumentState::Missing, Some(document.endpoints.clone())),
+            SettingsDocument::Valid { document, .. } => (DocumentState::Valid, Some(document.endpoints.clone())),
+            SettingsDocument::UiInvalid { endpoints, .. } => (DocumentState::UiInvalid, Some(endpoints.clone())),
+            SettingsDocument::Corrupt { .. } => (DocumentState::Corrupt, None),
         };
-        Snapshot { state, ui }
+        Snapshot { state, ui, endpoints }
     }
 
     fn seen_value(&self, revision: &RevisionToken) -> Option<CodePuppySettings> {

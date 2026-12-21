@@ -34,7 +34,7 @@ pub use environments::{
 };
 pub use service::{
     AccountService, Applied, CredentialLease, PkceCallback, PkceExchange, RefreshFailure, RenewalAction,
-    RenewalOutcome, RenewalSettlement, RenewalTicketId, SignInGrant,
+    RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
 };
 
 /// Authentication state of the current identity.
@@ -174,7 +174,13 @@ impl CredentialSlot {
 /// One durable credential write.
 #[derive(Clone, Copy, Debug)]
 pub enum CredentialRecord<'a> {
-    Auth { epoch: AccountEpoch, table: &'a CredentialTable },
+    /// The signed-in identity with its tokens, so a cold start restores the same account.
+    Auth {
+        epoch: AccountEpoch,
+        identity: Option<&'a AccountIdentity>,
+        edition: Option<Edition>,
+        table: &'a CredentialTable,
+    },
     Pkce(&'a PkceChallengeState),
     ByokKeys(&'a ByokKeyTable),
     EnvAllowlist(&'a AllowedEnvSecrets),
@@ -200,6 +206,9 @@ pub trait Ports: Send + Sync {
     fn store(&self, record: CredentialRecord<'_>) -> Persisted;
     /// Removes the slot; removing an absent slot succeeds.
     fn clear(&self, slot: CredentialSlot) -> Persisted;
+    /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
+    /// credential). Best effort: the in-memory discovery stays authoritative when this fails.
+    fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted;
 }
 
 #[cfg(test)]

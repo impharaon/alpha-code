@@ -12,7 +12,8 @@ use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
 use crate::{
-    ApprovalEscapeOutcome, Choice, ChoiceLabel, InvalidKey, Node, TabsIntent, handle_approval_escape, tabs_key,
+    ActionListButton, ApprovalEscapeOutcome, Choice, ChoiceLabel, InvalidKey, Node, TabsIntent, handle_approval_escape,
+    tabs_key,
 };
 
 const VIEWPORT: (f32, f32) = (960.0, 1600.0);
@@ -444,4 +445,38 @@ fn composites_follow_the_locale() {
     assert_eq!(a11y(&rt, &approval_part_key(BAR, "allow-always")).label(), Some("Always allow"));
     assert_eq!(a11y(&rt, "settings/general").label(), Some("General"));
     assert_eq!(a11y(&rt, TIMELINE).label(), Some("Conversation"));
+}
+
+#[test]
+fn each_action_list_entry_has_its_own_buttons_and_a_press_names_the_entry_and_the_button() {
+    let list = |enabled| Node::ActionList {
+        key: "settings/memory-candidates",
+        label_message: Message::SettingsMemoryCandidates.key(),
+        buttons: vec![
+            ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
+            ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+        ],
+        entries: vec![String::from("用两个空格缩进"), String::from("提交前先跑测试")],
+        enabled,
+    };
+    list(true).validate().unwrap();
+    assert!(I18nCatalog::new(Locale::EnUs).missing_keys(&list(true)).is_empty());
+    let mut rt = runtime(Page::new(list(true)));
+    assert_eq!(a11y(&rt, "settings/memory-candidates").role(), A11yRole::List);
+    let second = a11y(&rt, &list_item_key("settings/memory-candidates", 1));
+    assert_eq!(second.role(), A11yRole::ListItem);
+    assert_eq!(element(&rt, &list_item_key("settings/memory-candidates", 1)).label.as_deref(), Some("提交前先跑测试"));
+    press_at(&mut rt, &action_list_key("settings/memory-candidates", 1, "dismiss"));
+    press_at(&mut rt, &action_list_key("settings/memory-candidates", 0, "confirm"));
+    assert_eq!(
+        rt.state.intents,
+        [
+            UiIntent::Choose { listbox: "settings/memory-candidates", index: 3 },
+            UiIntent::Choose { listbox: "settings/memory-candidates", index: 0 },
+        ]
+    );
+    let mut disabled = runtime(Page::new(list(false)));
+    assert!(element(&disabled, &action_list_key("settings/memory-candidates", 0, "confirm")).disabled);
+    press_at(&mut disabled, &action_list_key("settings/memory-candidates", 0, "confirm"));
+    assert!(disabled.state.intents.is_empty(), "a disabled button sends nothing");
 }

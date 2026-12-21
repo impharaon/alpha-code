@@ -31,13 +31,14 @@ pub mod host {
 pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use render::{
-    RenderContext, UiIntent, approval_part_key, choice_text, list_item_key, option_key, render_node, section_title_key,
+    RenderContext, UiIntent, action_list_key, approval_part_key, choice_text, list_item_key, option_key, render_node,
+    section_title_key,
 };
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
-    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, status_badge, switch_control,
+    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, press_scope, status_badge, switch_control,
     text_preview_box,
 };
 
@@ -232,6 +233,25 @@ pub enum Node {
         viewport_start: usize,
         items: Vec<Node>,
     },
+    /// Entries of text, each with the same buttons of its own (`role="list"` of `listitem`s named
+    /// by their text). A press on button `button` of entry `entry` arrives as
+    /// [`UiIntent::Choose`] with this node's key and the index `entry * buttons.len() + button`.
+    ActionList {
+        key: &'static str,
+        label_message: &'static str,
+        buttons: Vec<ActionListButton>,
+        entries: Vec<String>,
+        /// Whether the buttons can be pressed now.
+        enabled: bool,
+    },
+}
+
+/// One button every entry of a [`Node::ActionList`] carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionListButton {
+    /// Last part of the button's key: `<list key>#<entry>:<part>`.
+    pub part: &'static str,
+    pub message: &'static str,
 }
 
 /// Which key of a node failed validation.
@@ -260,7 +280,8 @@ impl Node {
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
-            | Self::VirtualList { key, .. } => key,
+            | Self::VirtualList { key, .. }
+            | Self::ActionList { key, .. } => key,
         }
     }
 
@@ -279,7 +300,7 @@ impl Node {
             Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
-            Self::VirtualList { .. } => Role::List,
+            Self::VirtualList { .. } | Self::ActionList { .. } => Role::List,
         }
     }
 
@@ -372,6 +393,10 @@ impl Node {
                     return Err(InvalidKey { key, error: IdError::Malformed });
                 }
                 check_children(items, seen)
+            }
+            Self::ActionList { label_message, buttons, .. } => {
+                check_message(label_message)?;
+                buttons.iter().try_for_each(|button| check_message(button.message))
             }
         }
     }

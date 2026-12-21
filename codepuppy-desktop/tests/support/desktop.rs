@@ -8,16 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId, WorkspaceId,
-};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostPorts, WindowShell, Workspace};
+use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, WindowShell};
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
     ModelCatalog, RegistrationSource,
@@ -26,7 +24,8 @@ use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutco
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
 
-pub const VIEWPORT: (f32, f32) = (960.0, 1400.0);
+/// Tall enough that every settings section, with its full option lists, is drawn without scrolling.
+pub const VIEWPORT: (f32, f32) = (960.0, 4000.0);
 pub const GENERATION: EngineGeneration = EngineGeneration::new(1);
 pub const PLATFORM: &str = "codepuppy";
 pub const BYOK: &str = "deepseek-byok";
@@ -235,11 +234,9 @@ pub fn signed_in() -> AccountFacts {
     AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true }
 }
 
-pub fn workspace() -> Workspace {
-    Workspace {
-        id: WorkspaceId::new("ws_t05").unwrap(),
-        directory: CanonicalDirectory::new("/tmp/cp-t05-workspace").unwrap(),
-    }
+/// The directory every test window opens its chat in.
+pub fn workspace() -> CanonicalDirectory {
+    CanonicalDirectory::new("/tmp/cp-t05-workspace").unwrap()
 }
 
 pub fn config(locale: Locale) -> HostConfig {
@@ -250,22 +247,43 @@ pub fn clock() -> Arc<ManualClock> {
     Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)))
 }
 
-/// Ports over an in-memory settings store and a registration source.
-pub fn memory_ports(
+/// This build's environment with the test clock, deterministic ids and the test generation.
+/// Every store the host keeps is still its data root's; only what is named here stands in for
+/// the outside world.
+pub fn environment(prompts: Option<Arc<dyn codepuppy_session::Ports>>) -> HostEnvironment {
+    let mut environment = HostEnvironment::system(|_| None);
+    environment.clock = clock();
+    environment.ids = Arc::new(SequentialIdMint::default());
+    environment.engine_generation = GENERATION;
+    environment.prompts = prompts;
+    environment
+}
+
+/// [`environment`] with an in-memory settings document and replayed registration facts in place
+/// of the data root's settings and engine models files.
+pub fn memory_environment(
     settings: MemorySettings,
     registration: Box<dyn RegistrationSource>,
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
-) -> HostPorts {
-    ports_with_settings(Box::new(settings), registration, prompts)
+) -> HostEnvironment {
+    environment_with_settings(Box::new(settings), registration, prompts)
 }
 
-/// Ports over any settings store and a registration source.
-pub fn ports_with_settings(
+/// [`environment`] with any settings store and replayed registration facts.
+pub fn environment_with_settings(
     settings: Box<dyn codepuppy_settings::Ports>,
     registration: Box<dyn RegistrationSource>,
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
-) -> HostPorts {
-    HostPorts { settings, registration, prompts, clock: clock(), ids: Arc::new(SequentialIdMint::default()) }
+) -> HostEnvironment {
+    let mut environment = environment(prompts);
+    environment.settings = Some(settings);
+    environment.registration = Some(registration);
+    environment
+}
+
+/// The host of `root`, built the way the binary builds it.
+pub fn host_in(root: &TempRoot, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
+    root.compose().desktop_host(config, environment)
 }
 
 /// A gate a settings commit waits at, like an fsync that has not returned yet.
@@ -336,9 +354,13 @@ impl codepuppy_settings::Ports for GatedSettings {
     }
 }
 
-/// File-backed ports of `composition`.
-pub fn file_ports(composition: &Composition, prompts: Option<Arc<dyn codepuppy_session::Ports>>) -> HostPorts {
-    composition.host_ports(GENERATION, clock(), Arc::new(SequentialIdMint::default()), prompts)
+/// The host of `composition` over its own settings and engine models files.
+pub fn file_host(
+    composition: &Composition,
+    prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+    config: HostConfig,
+) -> DesktopHost {
+    composition.desktop_host(config, environment(prompts))
 }
 
 // ── headless Rune helpers ───────────────────────────────────────────────────────────────
@@ -349,8 +371,10 @@ pub fn runtime(shell: WindowShell, system_dark: bool) -> Runtime<WindowShell> {
     rt
 }
 
-/// Redraws `rt` after another window or a background requester changed the services.
+/// Redraws `rt` after another window or a background requester changed the services, once every
+/// queued settings write and memory job has landed.
 pub fn refresh(rt: &mut Runtime<WindowShell>) {
+    rt.state.flush_background();
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     rt.settle_all();
@@ -381,9 +405,9 @@ pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
     rt.frame(0.0);
 }
 
-/// Lets queued settings writes land and redraws, as the window's poll would.
+/// Lets queued settings writes and memory jobs land and redraws, as the window's poll would.
 pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
-    rt.state.flush_settings();
+    rt.state.flush_background();
     rt.invalidate();
     rt.frame(0.0);
 }

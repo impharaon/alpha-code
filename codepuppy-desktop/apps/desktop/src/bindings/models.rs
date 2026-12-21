@@ -35,11 +35,12 @@ pub fn draft_text<'a>(session: &'a SessionSnapshot, key: &DraftKey) -> &'a str {
 }
 
 /// Page props. `transient` is the window's notice for a send that never reached the session
-/// domain (blocked by preflight, or no engine); otherwise the session domain's notice shows.
+/// domain (blocked by preflight, or no engine); otherwise the session domain's notice shows. A
+/// window without a chat workspace (`key` absent) shows an empty draft.
 pub fn props(
     models: &ModelsSnapshot,
     session: &SessionSnapshot,
-    key: &DraftKey,
+    key: Option<&DraftKey>,
     followup: PromptDelivery,
     picker_open: bool,
     preedit: Option<String>,
@@ -60,10 +61,10 @@ pub fn props(
         selected_invalid: models.selected_invalid,
         preflight: models.preflight,
         picker_open,
-        draft: draft_text(session, key).to_owned(),
+        draft: key.map_or("", |key| draft_text(session, key)).to_owned(),
         preedit,
         followup,
-        notice: transient.or_else(|| submission_notice(session, key)),
+        notice: transient.or_else(|| key.and_then(|key| submission_notice(session, key))),
     }
 }
 

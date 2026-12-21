@@ -239,6 +239,8 @@ messages! {
     SettingsKeybindsReset = "settings.keybinds.reset" { zh: "恢复默认快捷键", en: "Restore default shortcuts" }
     SettingsFontReset = "settings.font.reset" { zh: "恢复默认字体", en: "Restore default fonts" }
     SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
+    SettingsOpenFilesWithApply = "settings.open-files-with.apply" { zh: "应用编辑器", en: "Apply editor" }
+    SettingsFontsApply = "settings.fonts.apply" { zh: "应用字体", en: "Apply fonts" }
     SettingsAutoApprove = "settings.auto-approve" { zh: "自动批准工具请求", en: "Approve tool requests automatically" }
     SettingsAutoApproveHint = "settings.auto-approve.hint" {
         zh: "开启后，工具请求不再逐次询问",
@@ -257,6 +259,9 @@ messages! {
     SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
     SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
     SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
+    SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
+    SettingsMemoryCandidateConfirm = "settings.memory.candidate.confirm" { zh: "确认", en: "Confirm" }
+    SettingsMemoryCandidateDismiss = "settings.memory.candidate.dismiss" { zh: "忽略并删除", en: "Dismiss and delete" }
     SettingsNotifyAgent = "settings.notify.agent" { zh: "回答完成时通知", en: "Notify when an answer finishes" }
     SettingsNotifyPermissions = "settings.notify.permissions" { zh: "需要批准时通知", en: "Notify when approval is needed" }
     SettingsNotifyErrors = "settings.notify.errors" { zh: "出错时通知", en: "Notify on errors" }
@@ -282,6 +287,7 @@ messages! {
     SettingsEndpointsManual = "settings.endpoints.manual" { zh: "正在使用手动服务地址", en: "Manual endpoints are in use" }
     SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
     SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
+    SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
@@ -675,6 +681,10 @@ impl I18nCatalog {
             | Node::Textbox { message, .. } => check(message),
             Node::Section { title_message, .. } => check(title_message),
             Node::VirtualList { label_message, .. } => check(label_message),
+            Node::ActionList { label_message, buttons, .. } => {
+                check(label_message);
+                buttons.iter().for_each(|button| check(button.message));
+            }
             Node::TextInput { label_message, placeholder_message, .. } => {
                 check(label_message);
                 check(placeholder_message);

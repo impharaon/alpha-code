@@ -11,7 +11,7 @@
 #[path = "../support/desktop.rs"]
 mod support;
 
-#[path = "wave1_fixtures.rs"]
+#[path = "../support/wave1.rs"]
 mod fixtures;
 
 use std::fs;
@@ -249,4 +249,56 @@ fn five_concurrent_401s_renew_once_and_an_account_switch_mid_renewal_discards_it
     let stored = composition.credentials.read_restored().restored.auth.unwrap();
     assert_eq!(stored.identity.account_id, AccountId::new(String::from("acct_b")).unwrap());
     assert_eq!(stored.table.refresh_token().map(|token| token.expose_secret().as_str()), Some("b-refresh"));
+}
+
+/// A window still drawn for an earlier account cannot sign out or switch the account that
+/// replaced it: its press carries the epoch it showed, and the account domain drops it.
+#[test]
+fn a_press_in_a_window_still_showing_an_earlier_account_changes_nothing() {
+    let root = TempRoot::new("w1-stale-window", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let gateway = Arc::new(ScriptedGateway::default());
+    let host = start(&composition, &gateway, Extras::none());
+    let mut current = runtime(host.open_window(Surface::Account), false);
+    let mut stale = runtime(host.open_window(Surface::Account), false);
+    let stale_id = stale.state.window();
+
+    gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut current, &gateway, "account/sign-in", "code-a");
+    refresh(&mut stale);
+    let shown = host_of(&stale).presented(stale_id).unwrap().account_epoch;
+    assert_eq!(shown, host_of(&current).account_snapshot().unwrap().epoch, "both windows show account a");
+
+    // The other window switches to account b; this one is not redrawn and still shows account a.
+    gateway.will_grant(grant("b", Edition::Cn, None));
+    browser_sign_in(&mut current, &gateway, "account/switch", "code-b");
+    let host = host_of(&current);
+    let switched = host.account_snapshot().unwrap();
+    assert!(switched.epoch > shown);
+    assert_eq!(host.presented(stale_id).unwrap().account_epoch, shown);
+
+    // Its presses belong to account a: a sign-out from its page or its keybind, or a switch, all
+    // carry the epoch it showed and change nothing.
+    let opened = gateway.authorized.lock().unwrap().len();
+    let sign_out = codepuppy_ui::UiIntent::Command(codepuppy_ui::Command::AccountSignOut.id_str());
+    host.account_intent(stale_id, sign_out).unwrap();
+    host.run_command(stale_id, codepuppy_ui::Command::AccountSignOut).unwrap();
+    host.account_intent(stale_id, codepuppy_ui::UiIntent::Command(feature_account::SWITCH_ACCOUNT_COMMAND)).unwrap();
+    // A click on its drawn sign-out button is drawn under account a's epoch: Rune re-runs the view
+    // before delivering it, and the press no longer reaches any control.
+    press_only(&mut stale, "account/sign-out");
+    let host = host_of(&current);
+    let after = host.account_snapshot().unwrap();
+    assert_eq!(
+        (after.auth_state, after.account.clone(), after.epoch),
+        (AuthState::SignedIn, switched.account, switched.epoch)
+    );
+    assert_eq!(token(host), "b-model.invoke");
+    assert!(composition.layout.path(LayoutKey::Auth).exists());
+    assert_eq!(gateway.authorized.lock().unwrap().len(), opened, "no authorize page for a stale switch");
+
+    // Once redrawn, the window shows account b and its sign-out works.
+    refresh(&mut stale);
+    press(&mut stale, "account/sign-out");
+    assert_eq!(host_of(&stale).account_snapshot().unwrap().auth_state, AuthState::SignedOut);
 }

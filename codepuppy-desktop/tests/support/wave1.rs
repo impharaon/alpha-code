@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,12 +14,12 @@ use codepuppy_account::{
 };
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::EngineStorageRoots;
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_desktop::bindings::account::code_challenge;
 use codepuppy_desktop::{
-    AccountEpochSink, AccountGateway, Composition, DesktopHost, GatewayError, HostConfig, LinkOutcome, Wave1Ports,
-    WindowShell, compose_with_sealer,
+    AccountEpochSink, AccountGateway, Composition, DesktopHost, GatewayError, HostConfig, LinkOutcome, WindowShell,
+    compose_with_sealer,
 };
 use codepuppy_models::AccountFacts;
 use codepuppy_platform::web_surface::{BackendFailure, PartitionSpec, SurfacePlacement};
@@ -32,7 +31,7 @@ use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
 
 use crate::support::{
-    GENERATION, PLATFORM, TempRoot, catalog, host_of, press, refresh, workspace, write_engine_models,
+    PLATFORM, TempRoot, catalog, environment, host_of, press, refresh, workspace, write_engine_models,
 };
 
 /// `support::clock()` starts here; issued tokens stay valid for an hour past it.
@@ -189,13 +188,12 @@ pub fn sealed_composition(root: &TempRoot) -> Composition {
     composition
 }
 
-/// What a test adds to the ports the composition root derives from the data root.
+/// The outside world a test stands in for: the browser and token endpoint, process pins, the
+/// web surfaces, the egress proxy and the clock. Every store is the data root's own.
 pub struct Extras {
     pub process: ProcessEndpointOverrides,
     pub web_surfaces: Option<Arc<ManagedWebSurfaceCarrier<NullWebViews>>>,
     pub egress: Option<Arc<EgressProxyHost>>,
-    /// The user-visible workspace whose `Memory/` directory holds the memory files.
-    pub user_workspace: Option<PathBuf>,
     pub clock: Arc<ManualClock>,
 }
 
@@ -205,23 +203,22 @@ impl Extras {
             process: ProcessEndpointOverrides::default(),
             web_surfaces: None,
             egress: None,
-            user_workspace: None,
             clock: crate::support::clock(),
         }
     }
 }
 
-/// A host assembled the way the binary assembles it, over `composition`'s data root.
+/// The host of `composition`'s data root, built through the same composition path as the binary:
+/// only the network, the randomness, the web surfaces, the egress proxy and the clock differ.
 pub fn start(composition: &Composition, gateway: &Arc<ScriptedGateway>, extras: Extras) -> DesktopHost {
-    let mut wave1: Wave1Ports = composition.wave1_ports(extras.user_workspace.as_deref(), |_| None);
-    wave1.gateway = Arc::clone(gateway) as Arc<dyn AccountGateway>;
-    wave1.secrets = Arc::new(CountingSecrets::default());
-    wave1.process_endpoints = extras.process;
-    wave1.web_surfaces = extras.web_surfaces.map(|carrier| carrier as Arc<dyn AccountEpochSink>);
-    wave1.egress = extras.egress;
-    wave1.engine_generation = GENERATION;
-    let ports = composition.host_ports(GENERATION, extras.clock, Arc::new(SequentialIdMint::default()), None);
-    DesktopHost::assemble(ports, signed_out_config(), wave1)
+    let mut environment = environment(None);
+    environment.gateway = Arc::clone(gateway) as Arc<dyn AccountGateway>;
+    environment.secrets = Arc::new(CountingSecrets::default());
+    environment.process_endpoints = extras.process;
+    environment.web_surfaces = extras.web_surfaces.map(|carrier| carrier as Arc<dyn AccountEpochSink>);
+    environment.egress = extras.egress;
+    environment.clock = extras.clock;
+    composition.desktop_host(signed_out_config(), environment)
 }
 
 /// Presses `button` on the account page, then hands the callback link with `code` to the host

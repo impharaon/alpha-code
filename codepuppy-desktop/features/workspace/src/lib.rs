@@ -1,43 +1,712 @@
-//! Workspace page: the open project directory and open/close intents.
+//! Workspace page: the open project directory, its file tree, the changed files with their unified
+//! diff, the terminal strip and the integrated preview pane.
+//!
+//! The page is pure. It never sees file bytes it has not been handed: the preview domain decides
+//! what may be shown, and this page only draws the state it reports. A preview that is refused or
+//! whose bytes do not match their record has no body to draw, so nothing of it can linger.
+//! Terminals are leases owned by the workspace; switching tabs or pages never asks to close one.
+//!
+//! [`view`] is the directory header the shell draws today. [`view_page`] is the full page; it uses
+//! copy the design-system catalog does not have yet (see [`pending`]), so it is wired into the
+//! shell once that copy lands.
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_ui::Node;
+use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
+use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
+/// Message keys this page draws that the design-system catalog does not translate yet. They are
+/// the only keys of [`view_page`] allowed to be missing; each one leaves this list when the
+/// catalog gains it.
+pub mod pending {
+    pub const PREVIEW_BACK: &str = "workspace.preview.back";
+    pub const PREVIEW_FORWARD: &str = "workspace.preview.forward";
+    pub const PREVIEW_NOT_AUTHORISED: &str = "workspace.preview.not-authorised";
+    pub const PREVIEW_UNSUPPORTED: &str = "workspace.preview.unsupported";
+    pub const PREVIEW_FAILED: &str = "workspace.preview.failed";
+    pub const PREVIEW_VERIFIED: &str = "workspace.preview.verified";
+    pub const PREVIEW_UNVERIFIED: &str = "workspace.preview.unverified";
+    pub const DIFF_OPEN: &str = "workspace.diff.open";
+    pub const DIFF_STAGE: &str = "workspace.diff.stage";
+    pub const DIFF_REVERT: &str = "workspace.diff.revert";
+    pub const TERMINAL_NEW: &str = "workspace.terminal.new";
+    pub const TERMINAL_CLOSE: &str = "workspace.terminal.close";
+    pub const FILE_DIRTY: &str = "workspace.file.dirty";
+    pub const FILE_PROTECTED: &str = "workspace.file.protected";
+    pub const AUTO_SAVE_OFF: &str = "workspace.auto-save.off";
+    pub const AUTO_SAVE_SAVING: &str = "workspace.auto-save.saving";
+    pub const AUTO_SAVE_SAVED: &str = "workspace.auto-save.saved";
+    pub const AUTO_SAVE_FAILED: &str = "workspace.auto-save.failed";
+
+    pub const ALL: &[&str] = &[
+        PREVIEW_BACK,
+        PREVIEW_FORWARD,
+        PREVIEW_NOT_AUTHORISED,
+        PREVIEW_UNSUPPORTED,
+        PREVIEW_FAILED,
+        PREVIEW_VERIFIED,
+        PREVIEW_UNVERIFIED,
+        DIFF_OPEN,
+        DIFF_STAGE,
+        DIFF_REVERT,
+        TERMINAL_NEW,
+        TERMINAL_CLOSE,
+        FILE_DIRTY,
+        FILE_PROTECTED,
+        AUTO_SAVE_OFF,
+        AUTO_SAVE_SAVING,
+        AUTO_SAVE_SAVED,
+        AUTO_SAVE_FAILED,
+    ];
+}
+
+/// Key of the tab list choosing the main pane.
+pub const TABS_KEY: &str = "workspace/tabs";
+/// Key of the file tree listbox.
+pub const FILES_KEY: &str = "workspace/files";
+/// Shared key of the file tree rows (each gets `#<row>` appended when there are several).
+pub const FILE_OPTION_KEY: &str = "workspace/file";
+/// Key of the changed files list.
+pub const CHANGES_KEY: &str = "workspace/changes";
+/// Key of the unified diff lines of the selected change.
+pub const HUNKS_KEY: &str = "workspace/hunks";
+/// Key of the terminal tab list.
+pub const TERMINALS_KEY: &str = "workspace/terminals";
+/// Shared key of the terminal tabs.
+pub const TERMINAL_OPTION_KEY: &str = "workspace/terminal";
+/// Key of the empty region the host draws images, Office pages or the native web view into.
+pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
+
+pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
+pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
+pub const NEW_TERMINAL_COMMAND: &str = "workspace.terminal.new";
+pub const CLOSE_TERMINAL_COMMAND: &str = "workspace.terminal.close";
+
+/// The buttons every changed file carries, in [`ChangeAction`] order.
+const CHANGE_BUTTONS: [ActionListButton; 3] = [
+    ActionListButton { part: "open", message: pending::DIFF_OPEN },
+    ActionListButton { part: "stage", message: pending::DIFF_STAGE },
+    ActionListButton { part: "revert", message: pending::DIFF_REVERT },
+];
+
+/// Props of the directory header the shell draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub directory: Option<CanonicalDirectory>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The pane beside the preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorkspaceTab {
+    #[default]
+    Files,
+    Changes,
+}
+
+impl WorkspaceTab {
+    pub const ALL: [WorkspaceTab; 2] = [WorkspaceTab::Files, WorkspaceTab::Changes];
+
+    pub const fn message(self) -> Message {
+        match self {
+            Self::Files => Message::WorkspaceFileTreeLabel,
+            Self::Changes => Message::WorkspaceDiffLabel,
+        }
+    }
+
+    const fn option_key(self) -> &'static str {
+        match self {
+            Self::Files => "workspace/tab-files",
+            Self::Changes => "workspace/tab-changes",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileNodeKind {
+    Folder { expanded: bool },
+    File,
+}
+
+/// One visible row of the file tree, in display order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTreeItemView {
+    /// Workspace-relative path.
+    pub path: String,
+    pub name: String,
+    /// Nesting depth from the workspace root.
+    pub depth: u16,
+    pub kind: FileNodeKind,
+    /// Edited and not yet saved.
+    pub dirty: bool,
+    /// Protected from edits by the workspace policy.
+    pub protected: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+impl ChangeKind {
+    /// The status letter version control shows.
+    const fn letter(self) -> char {
+        match self {
+            Self::Added => 'A',
+            Self::Modified => 'M',
+            Self::Deleted => 'D',
+            Self::Renamed => 'R',
+        }
+    }
+}
+
+/// One changed file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFileView {
+    pub path: String,
+    pub kind: ChangeKind,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLineView {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+/// One hunk of the selected change's unified diff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedDiffHunkView {
+    /// The `@@ -a,b +c,d @@` header line.
+    pub header: String,
+    pub lines: Vec<DiffLineView>,
+}
+
+/// One terminal of the strip, bound to the lease that keeps its process alive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalTabView {
+    pub lease: ResourceLease,
+    pub title: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutoSaveStatus {
+    #[default]
+    Off,
+    Saving,
+    Saved,
+    Failed,
+}
+
+impl AutoSaveStatus {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Off => pending::AUTO_SAVE_OFF,
+            Self::Saving => pending::AUTO_SAVE_SAVING,
+            Self::Saved => pending::AUTO_SAVE_SAVED,
+            Self::Failed => pending::AUTO_SAVE_FAILED,
+        }
+    }
+
+    const fn tone(self) -> Tone {
+        match self {
+            Self::Off => Tone::Neutral,
+            Self::Saving => Tone::Info,
+            Self::Saved => Tone::Success,
+            Self::Failed => Tone::Danger,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OfficeKindView {
+    Docx,
+    Xlsx,
+    Pptx,
+    Pdf,
+}
+
+/// The format badge of the preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreviewFormat {
+    Code,
+    Markdown,
+    Image,
+    Office(OfficeKindView),
+    /// Documents and rich blocks in the networkless HTML preview sandbox.
+    HtmlSandbox,
+    McpApp,
+}
+
+impl PreviewFormat {
+    /// Format identifier shown as is in every language.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Code => "</>",
+            Self::Markdown => "MD",
+            Self::Image => "IMG",
+            Self::Office(OfficeKindView::Docx) => "DOCX",
+            Self::Office(OfficeKindView::Xlsx) => "XLSX",
+            Self::Office(OfficeKindView::Pptx) => "PPTX",
+            Self::Office(OfficeKindView::Pdf) => "PDF",
+            Self::HtmlSandbox => "HTML",
+            Self::McpApp => "MCP",
+        }
+    }
+}
+
+/// Whether the shown content was proven against a recorded digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntegrityBadge {
+    Verified,
+    Unverified,
+}
+
+/// What a ready preview draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewBodyView {
+    Text {
+        text: String,
+    },
+    /// An image or Office pages the host draws into [`PREVIEW_SURFACE_KEY`].
+    Canvas,
+    /// The native web view the preview domain places over [`PREVIEW_SURFACE_KEY`].
+    NativeSurface,
+}
+
+/// The preview state as the preview domain reports it. Only `Ready` carries a body.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreviewPaneState {
+    #[default]
+    Empty,
+    Loading {
+        format: Option<PreviewFormat>,
+        percent: Option<u8>,
+    },
+    Ready {
+        format: PreviewFormat,
+        /// `None` for a live view that has no bytes to verify.
+        integrity: Option<IntegrityBadge>,
+        body: PreviewBodyView,
+    },
+    NotAuthorised,
+    IntegrityMismatch,
+    Unsupported,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewPaneView {
+    pub can_back: bool,
+    pub can_forward: bool,
+    pub state: PreviewPaneState,
+}
+
+/// Everything the full page draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePageProps {
+    pub directory: Option<CanonicalDirectory>,
+    pub tab: WorkspaceTab,
+    pub files: Vec<FileTreeItemView>,
+    pub selected_file: Option<String>,
+    pub changes: Vec<ChangedFileView>,
+    pub selected_change: Option<String>,
+    /// Hunks of `selected_change`.
+    pub hunks: Vec<UnifiedDiffHunkView>,
+    pub auto_save: AutoSaveStatus,
+    pub terminals: Vec<TerminalTabView>,
+    pub selected_terminal: Option<LeaseId>,
+    pub preview: PreviewPaneView,
+}
+
+impl WorkspacePageProps {
+    /// A page for `directory` with nothing listed yet.
+    pub fn for_directory(directory: Option<CanonicalDirectory>) -> Self {
+        Self {
+            directory,
+            tab: WorkspaceTab::default(),
+            files: Vec::new(),
+            selected_file: None,
+            changes: Vec::new(),
+            selected_change: None,
+            hunks: Vec::new(),
+            auto_save: AutoSaveStatus::default(),
+            terminals: Vec::new(),
+            selected_terminal: None,
+            preview: PreviewPaneView::default(),
+        }
+    }
+
+    fn selected_terminal(&self) -> Option<&TerminalTabView> {
+        let selected = self.selected_terminal?;
+        self.terminals.iter().find(|terminal| terminal.lease.lease_id == selected)
+    }
+}
+
+/// What a button of a changed file asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChangeAction {
+    Open,
+    Stage,
+    Revert,
+}
+
+impl ChangeAction {
+    const ALL: [ChangeAction; 3] = [ChangeAction::Open, ChangeAction::Stage, ChangeAction::Revert];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
     ChooseDirectory,
     CloseWorkspace,
+    SelectTab(WorkspaceTab),
+    ToggleFolder {
+        path: String,
+        expand: bool,
+    },
+    /// Open the file in the preview pane.
+    OpenFile {
+        path: String,
+    },
+    Change {
+        path: String,
+        action: ChangeAction,
+    },
+    NewTerminal,
+    SelectTerminal {
+        lease: LeaseId,
+    },
+    /// Release this terminal's lease; only ever asked for by its close button.
+    CloseTerminal {
+        lease: ResourceLease,
+    },
+    PreviewBack,
+    PreviewForward,
 }
 
-pub fn view(props: &ViewProps) -> Node {
-    let child = match &props.directory {
+fn header_target(directory: Option<&CanonicalDirectory>) -> Node {
+    match directory {
         Some(directory) => Node::Text { key: "workspace/directory", text: directory.as_str().to_owned() },
         None => Node::Button {
             key: "workspace/choose",
-            message: "workspace.choose",
-            command: "workspace.choose",
+            message: Message::WorkspaceChoose.key(),
+            command: Command::WorkspaceChoose.id_str(),
             enabled: true,
         },
+    }
+}
+
+/// The directory header the shell draws today.
+pub fn view(props: &ViewProps) -> Node {
+    Node::Column { key: "workspace/root", children: vec![header_target(props.directory.as_ref())] }
+}
+
+/// The full workspace page.
+pub fn view_page(props: &WorkspacePageProps) -> Node {
+    let mut header = vec![header_target(props.directory.as_ref())];
+    let mut children = Vec::new();
+    match &props.directory {
+        Some(_) => {
+            header.push(Node::Badge {
+                key: "workspace/auto-save",
+                tone: props.auto_save.tone(),
+                label: ChoiceLabel::Message(props.auto_save.message()),
+            });
+            children.push(Node::Row { key: "workspace/header", children: header });
+            // Stacked: the design system has no width-sharing split yet, and a row gives every
+            // full-width pane the whole width, which would push the preview off-screen.
+            children.push(Node::Column {
+                key: "workspace/split",
+                children: vec![main_pane(props), preview_pane(&props.preview)],
+            });
+            children.push(terminal_strip(props));
+        }
+        None => {
+            children.push(Node::Row { key: "workspace/header", children: header });
+            children.push(preview_pane(&props.preview));
+        }
+    }
+    Node::Column { key: "workspace/root", children }
+}
+
+fn main_pane(props: &WorkspacePageProps) -> Node {
+    let mut children = vec![Node::Tabs {
+        key: TABS_KEY,
+        label_message: Message::NavWorkspace.key(),
+        tabs: WorkspaceTab::ALL
+            .into_iter()
+            .map(|tab| Choice::message(tab.option_key(), tab.message().key(), tab == props.tab, true))
+            .collect(),
+    }];
+    match props.tab {
+        WorkspaceTab::Files => children.extend(file_tree(props)),
+        WorkspaceTab::Changes => children.extend(changes(props)),
+    }
+    Node::Column { key: "workspace/main", children }
+}
+
+fn file_label(item: &FileTreeItemView) -> String {
+    let indent = "  ".repeat(usize::from(item.depth));
+    let marker = match item.kind {
+        FileNodeKind::Folder { expanded: true } => "▾ ",
+        FileNodeKind::Folder { expanded: false } => "▸ ",
+        FileNodeKind::File => "",
     };
-    Node::Column { key: "workspace/root", children: vec![child] }
+    let dirty = if item.dirty { " ●" } else { "" };
+    format!("{indent}{marker}{}{dirty}", item.name)
+}
+
+fn file_tree(props: &WorkspacePageProps) -> Vec<Node> {
+    if props.files.is_empty() {
+        return Vec::new();
+    }
+    let choices = props
+        .files
+        .iter()
+        .map(|item| {
+            let selected = props.selected_file.as_deref() == Some(item.path.as_str());
+            Choice::text(FILE_OPTION_KEY, file_label(item), selected, true)
+        })
+        .collect();
+    let mut nodes = vec![Node::Listbox { key: FILES_KEY, message: Message::WorkspaceFileTreeLabel.key(), choices }];
+    let selected = props.selected_file.as_deref().and_then(|path| props.files.iter().find(|item| item.path == path));
+    if let Some(item) = selected.filter(|item| item.dirty || item.protected) {
+        let mut badges = Vec::new();
+        if item.dirty {
+            badges.push(Node::Badge {
+                key: "workspace/file-dirty",
+                tone: Tone::Warning,
+                label: ChoiceLabel::Message(pending::FILE_DIRTY),
+            });
+        }
+        if item.protected {
+            badges.push(Node::Badge {
+                key: "workspace/file-protected",
+                tone: Tone::Neutral,
+                label: ChoiceLabel::Message(pending::FILE_PROTECTED),
+            });
+        }
+        nodes.push(Node::Row { key: "workspace/file-detail", children: badges });
+    }
+    nodes
+}
+
+fn change_entry(change: &ChangedFileView) -> String {
+    format!("{} {}  +{} −{}", change.kind.letter(), change.path, change.additions, change.deletions)
+}
+
+fn diff_line(line: &DiffLineView) -> String {
+    let prefix = match line.kind {
+        DiffLineKind::Context => ' ',
+        DiffLineKind::Added => '+',
+        DiffLineKind::Removed => '-',
+    };
+    format!("{prefix}{}", line.text)
+}
+
+fn changes(props: &WorkspacePageProps) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if !props.changes.is_empty() {
+        nodes.push(Node::ActionList {
+            key: CHANGES_KEY,
+            label_message: Message::WorkspaceDiffLabel.key(),
+            buttons: CHANGE_BUTTONS.to_vec(),
+            entries: props.changes.iter().map(change_entry).collect(),
+            enabled: true,
+        });
+    }
+    let shows_selected =
+        props.selected_change.as_ref().is_some_and(|path| props.changes.iter().any(|change| &change.path == path));
+    if shows_selected && !props.hunks.is_empty() {
+        let entries = props
+            .hunks
+            .iter()
+            .flat_map(|hunk| std::iter::once(hunk.header.clone()).chain(hunk.lines.iter().map(diff_line)))
+            .collect();
+        nodes.push(Node::ActionList {
+            key: HUNKS_KEY,
+            label_message: Message::WorkspaceDiffLabel.key(),
+            buttons: Vec::new(),
+            entries,
+            enabled: false,
+        });
+    }
+    nodes
+}
+
+fn terminal_strip(props: &WorkspacePageProps) -> Node {
+    let mut children = Vec::new();
+    if !props.terminals.is_empty() {
+        children.push(Node::Tabs {
+            key: TERMINALS_KEY,
+            label_message: Message::WorkspaceTerminalTab.key(),
+            tabs: props
+                .terminals
+                .iter()
+                .map(|terminal| {
+                    let selected = props.selected_terminal == Some(terminal.lease.lease_id);
+                    Choice::text(TERMINAL_OPTION_KEY, terminal.title.clone(), selected, true)
+                })
+                .collect(),
+        });
+    }
+    children.push(Node::Row {
+        key: "workspace/terminal-actions",
+        children: vec![
+            Node::Button {
+                key: "workspace/terminal-new",
+                message: pending::TERMINAL_NEW,
+                command: NEW_TERMINAL_COMMAND,
+                enabled: true,
+            },
+            Node::Button {
+                key: "workspace/terminal-close",
+                message: pending::TERMINAL_CLOSE,
+                command: CLOSE_TERMINAL_COMMAND,
+                enabled: props.selected_terminal().is_some(),
+            },
+        ],
+    });
+    Node::Section { key: "workspace/terminal-strip", title_message: Message::WorkspaceTerminalTab.key(), children }
+}
+
+fn preview_bar(preview: &PreviewPaneView) -> Node {
+    let mut children = vec![
+        Node::Button {
+            key: "workspace/preview-back",
+            message: pending::PREVIEW_BACK,
+            command: PREVIEW_BACK_COMMAND,
+            enabled: preview.can_back,
+        },
+        Node::Button {
+            key: "workspace/preview-forward",
+            message: pending::PREVIEW_FORWARD,
+            command: PREVIEW_FORWARD_COMMAND,
+            enabled: preview.can_forward,
+        },
+    ];
+    let format = match &preview.state {
+        PreviewPaneState::Loading { format, .. } => *format,
+        PreviewPaneState::Ready { format, .. } => Some(*format),
+        _ => None,
+    };
+    if let Some(format) = format {
+        children.push(Node::Badge {
+            key: "workspace/preview-format",
+            tone: Tone::Info,
+            label: ChoiceLabel::Text(format.badge().to_owned()),
+        });
+    }
+    match &preview.state {
+        PreviewPaneState::Ready { integrity: Some(integrity), .. } => {
+            let (tone, message) = match integrity {
+                IntegrityBadge::Verified => (Tone::Success, pending::PREVIEW_VERIFIED),
+                IntegrityBadge::Unverified => (Tone::Neutral, pending::PREVIEW_UNVERIFIED),
+            };
+            children.push(Node::Badge {
+                key: "workspace/preview-integrity",
+                tone,
+                label: ChoiceLabel::Message(message),
+            });
+        }
+        PreviewPaneState::Loading { percent: Some(percent), .. } => children.push(Node::Badge {
+            key: "workspace/preview-progress",
+            tone: Tone::Info,
+            label: ChoiceLabel::Text(format!("{}%", (*percent).min(100))),
+        }),
+        _ => {}
+    }
+    Node::Row { key: "workspace/preview-bar", children }
+}
+
+fn preview_body(state: &PreviewPaneState) -> Node {
+    let surface = || Node::Column { key: PREVIEW_SURFACE_KEY, children: Vec::new() };
+    match state {
+        PreviewPaneState::Empty => {
+            Node::Notice { key: "workspace/preview-empty", message: Message::WorkspacePreviewEmpty.key() }
+        }
+        PreviewPaneState::Loading { .. } => {
+            Node::Notice { key: "workspace/preview-loading", message: Message::CommonLoading.key() }
+        }
+        PreviewPaneState::Ready { body: PreviewBodyView::Text { text }, .. } => Node::TextInput {
+            key: "workspace/preview-text",
+            label_message: Message::WorkspacePreviewLabel.key(),
+            value: text.clone(),
+            placeholder_message: Message::WorkspacePreviewEmpty.key(),
+            editable: false,
+        },
+        PreviewPaneState::Ready { body: PreviewBodyView::Canvas | PreviewBodyView::NativeSurface, .. } => surface(),
+        PreviewPaneState::NotAuthorised => {
+            Node::Alert { key: "workspace/preview-blocked", message: pending::PREVIEW_NOT_AUTHORISED }
+        }
+        PreviewPaneState::IntegrityMismatch => {
+            Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspaceIntegrityMismatch.key() }
+        }
+        PreviewPaneState::Unsupported => {
+            Node::Notice { key: "workspace/preview-unsupported", message: pending::PREVIEW_UNSUPPORTED }
+        }
+        PreviewPaneState::Failed => Node::Alert { key: "workspace/preview-failed", message: pending::PREVIEW_FAILED },
+    }
+}
+
+fn preview_pane(preview: &PreviewPaneView) -> Node {
+    Node::Section {
+        key: "workspace/preview",
+        title_message: Message::WorkspacePreviewLabel.key(),
+        children: vec![preview_bar(preview), preview_body(&preview.state)],
+    }
+}
+
+/// The page action a rendered control of [`view_page`] asks for, or `None` when the intent is not
+/// this page's or does not apply to the state shown.
+pub fn intent_action(props: &WorkspacePageProps, intent: UiIntent) -> Option<FeatureAction> {
+    let open = props.directory.is_some();
+    match intent {
+        UiIntent::Command(PREVIEW_BACK_COMMAND) => props.preview.can_back.then_some(FeatureAction::PreviewBack),
+        UiIntent::Command(PREVIEW_FORWARD_COMMAND) => {
+            props.preview.can_forward.then_some(FeatureAction::PreviewForward)
+        }
+        UiIntent::Command(NEW_TERMINAL_COMMAND) => open.then_some(FeatureAction::NewTerminal),
+        UiIntent::Command(CLOSE_TERMINAL_COMMAND) => props
+            .selected_terminal()
+            .filter(|_| open)
+            .map(|terminal| FeatureAction::CloseTerminal { lease: terminal.lease.clone() }),
+        UiIntent::Command(id) => (!open && Command::from_id_str(id) == Some(Command::WorkspaceChoose))
+            .then_some(FeatureAction::ChooseDirectory),
+        UiIntent::Choose { listbox: TABS_KEY, index } if open => {
+            WorkspaceTab::ALL.get(index).copied().map(FeatureAction::SelectTab)
+        }
+        UiIntent::Choose { listbox: FILES_KEY, index } if open && props.tab == WorkspaceTab::Files => {
+            props.files.get(index).map(|item| match item.kind {
+                FileNodeKind::Folder { expanded } => {
+                    FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded }
+                }
+                FileNodeKind::File => FeatureAction::OpenFile { path: item.path.clone() },
+            })
+        }
+        UiIntent::Choose { listbox: CHANGES_KEY, index } if open && props.tab == WorkspaceTab::Changes => {
+            let width = CHANGE_BUTTONS.len();
+            let change = props.changes.get(index / width)?;
+            let action = ChangeAction::ALL.get(index % width).copied()?;
+            Some(FeatureAction::Change { path: change.path.clone(), action })
+        }
+        UiIntent::Choose { listbox: TERMINALS_KEY, index } if open => {
+            props.terminals.get(index).map(|terminal| FeatureAction::SelectTerminal { lease: terminal.lease.lease_id })
+        }
+        UiIntent::Choose { .. } => None,
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn open_workspace_shows_its_directory() {
-        let directory = CanonicalDirectory::new("/Users/a/project").unwrap();
-        let tree = view(&ViewProps { directory: Some(directory) });
-        assert_eq!(tree.validate(), Ok(()));
-        assert!(tree.find("workspace/directory").is_some());
-    }
-}
+mod tests;

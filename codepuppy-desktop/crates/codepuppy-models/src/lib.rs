@@ -2,11 +2,25 @@
 //! `model-choice`, `model-routing-policy`, `custom-providers`). Design §4.1.
 //!
 //! The engine only reports registration facts through [`RegistrationSource`]; the
-//! selection, default and preflight predicates are decided here and nowhere else.
+//! selection, default and preflight predicates are decided here and nowhere else
+//! ([`resolve`]). [`ModelsService`] merges the inputs and publishes one [`Snapshot`].
 #![forbid(unsafe_code)]
 
+pub mod recovery;
+pub mod resolve;
+pub mod service;
+
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
-use codepuppy_contracts::models::{EngineModelFacts, ModelKey, PreflightBlockReason, SelectedInvalidReason};
+use codepuppy_contracts::models::{
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, SelectedInvalidReason,
+};
+
+pub use recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
+pub use resolve::{
+    ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
+    check_selected_model, is_byok_engine_id, preferred_model_ref, preflight_block_reason, resolve_default_model,
+};
+pub use service::{AccountFacts, CatalogFacts, ModelsService};
 
 /// Registration facts of one engine generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,8 +64,12 @@ pub struct Snapshot {
     pub account_epoch: AccountEpoch,
     pub engine: EngineModelsSnapshot,
     pub choices: Vec<ModelChoice>,
+    /// The user's explicit selection; kept even when it is not currently usable.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
+    /// Automatic default used when there is no explicit selection.
+    pub default: DefaultResolution,
+    /// Preflight of the explicit selection, or of the default when there is none.
     pub preflight: Option<PreflightBlockReason>,
 }
 
@@ -63,8 +81,19 @@ impl Snapshot {
             choices: Vec::new(),
             selected: None,
             selected_invalid: None,
+            default: DefaultResolution::Wait,
             preflight: Some(PreflightBlockReason::NotReady),
         }
+    }
+
+    /// Recovery offered for the current selection, if it is not usable.
+    pub fn selected_recovery(&self) -> Option<ModelRecoveryAction> {
+        self.selected_invalid.map(selected_recovery)
+    }
+
+    /// Recovery offered for the current send block, if any.
+    pub fn preflight_recovery(&self) -> Option<ModelRecoveryAction> {
+        self.preflight.map(preflight_recovery)
     }
 }
 
@@ -72,7 +101,12 @@ impl Snapshot {
 pub enum Command {
     Select(ModelKey),
     EngineFactsArrived(EngineModelsSnapshot),
+    /// A new account epoch: facts of earlier epochs are dropped.
     AccountChanged(AccountEpoch),
+    AccountFactsArrived(AccountFacts),
+    CatalogChanged(CatalogFacts),
+    /// The user's new-chat default model, parsed with [`preferred_model_ref`].
+    PreferenceChanged(Option<EngineModelRef>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -81,38 +115,9 @@ pub enum DomainError {
     Catalog(#[from] CatalogError),
     #[error("registration facts belong to an older engine generation")]
     StaleGeneration,
+    #[error("account facts belong to an older account epoch")]
+    StaleAccountEpoch,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    struct Replay(EngineModelsSnapshot);
-
-    impl RegistrationSource for Replay {
-        fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
-            Ok(self.0.clone())
-        }
-    }
-
-    fn facts_of(ports: &dyn Ports) -> EngineModelFacts {
-        ports.snapshot().unwrap().facts
-    }
-
-    #[test]
-    fn initial_snapshot_is_not_ready_rather_than_empty() {
-        let snapshot = Snapshot::initial(AccountEpoch::new(1));
-        assert_eq!(snapshot.engine.facts, EngineModelFacts::NotReady);
-        assert_eq!(snapshot.preflight, Some(PreflightBlockReason::NotReady));
-    }
-
-    #[test]
-    fn any_registration_source_serves_as_ports() {
-        let replay = Replay(EngineModelsSnapshot {
-            generation: EngineGeneration::new(3),
-            facts: EngineModelFacts::Ready(Vec::new()),
-        });
-        assert_eq!(facts_of(&replay), EngineModelFacts::Ready(Vec::new()));
-    }
-}
+mod tests;

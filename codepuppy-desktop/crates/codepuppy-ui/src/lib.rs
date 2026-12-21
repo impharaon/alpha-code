@@ -20,6 +20,13 @@ pub mod theme;
 pub mod timeline;
 pub mod widgets;
 
+/// Rune host surface for the composition root. The design system is the only crate that
+/// depends on Rune (D2); the application drives its windows and headless frames through these
+/// re-exports and never names Rune itself.
+pub mod host {
+    pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
+}
+
 pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict};
 pub use i18n::{I18nCatalog, Locale, Message};
 pub use render::{RenderContext, UiIntent, choice_text, option_key, render_node};

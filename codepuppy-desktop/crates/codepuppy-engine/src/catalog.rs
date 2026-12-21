@@ -50,6 +50,9 @@ impl LiveModelsFileAdapter {
     }
 }
 
+/// File-backed registration source the composition root swaps in for the replay source.
+pub type FileRegistrationSource = LiveModelsFileAdapter;
+
 impl RegistrationSource for LiveModelsFileAdapter {
     /// An absent file is "not ready" (no governed base has been materialised yet), never an
     /// empty registration; an unreadable file is unavailable; a malformed one is invalid.

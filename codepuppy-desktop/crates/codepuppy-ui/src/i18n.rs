@@ -92,6 +92,7 @@ messages! {
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
     NavModels = "nav.models" { zh: "模型", en: "Models" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
+    NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
     StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",

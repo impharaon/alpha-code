@@ -1,7 +1,8 @@
-//! Native desktop entry point. The window and event loop arrive with T02.
+//! Native desktop entry point. `--headless-smoke` renders one frame without a window.
 
-fn main() {
-    if let Err(error) = codepuppy_desktop::run() {
-        eprintln!("codepuppy-desktop: {error}");
-    }
+use codepuppy_desktop::{LaunchError, LaunchMode, launch};
+
+fn main() -> Result<(), LaunchError> {
+    let headless = std::env::args().skip(1).any(|argument| argument == "--headless-smoke");
+    launch(if headless { LaunchMode::HeadlessSmoke } else { LaunchMode::Window })
 }

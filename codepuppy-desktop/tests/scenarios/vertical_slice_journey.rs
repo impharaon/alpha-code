@@ -1,0 +1,220 @@
+//! Scenario (G2/G3, AC-05/07/08/20): the full models-and-settings journey in two headless Rune
+//! windows over one host, in Chinese and English and in light and dark: per-window drafts, a
+//! kept BYOK selection the engine has not registered, a preflight-blocked send that never
+//! reaches the transport, surface and theme switches that keep every draft, an ambiguous send
+//! that is checked read-only and never resent automatically, a manual retry that reuses the
+//! pre-minted message id, and a second read-only consumer of both projections.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/desktop.rs"]
+mod support;
+
+use std::sync::Arc;
+
+use codepuppy_contracts::models::{ModelSource, PreflightBlockReason};
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
+use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_desktop::{DesktopHost, Surface};
+use codepuppy_session::ReconcileOutcome;
+use codepuppy_ui::host::{Key, Mods};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice};
+use feature_models::DRAFT_KEY;
+use support::*;
+
+const WINDOW1_DRAFT: &str = "请帮我验证五层原生架构与唯一决定权边界";
+const WINDOW2_DRAFT: &str = "第二窗口独立草稿";
+
+fn has_key(node: &Node, key: &str) -> bool {
+    node.find(key).is_some()
+}
+
+fn alert_message(node: &Node, key: &str) -> Option<&'static str> {
+    match node.find(key)? {
+        Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        _ => None,
+    }
+}
+
+fn journey(locale: Locale, system_dark: bool) {
+    let catalog = I18nCatalog::new(locale);
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(
+        vec![ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted],
+        vec![ReconcileOutcome::StillUnknown],
+    );
+    let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
+    let settings = MemorySettings::default();
+    let host = DesktopHost::new(memory_ports(settings, Box::new(registration.clone()), Some(prompts)), config(locale));
+    let w1 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
+    let w2 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
+    let (id1, id2) = (w1.window(), w2.window());
+    let mut rt1 = runtime(w1, system_dark);
+    let mut rt2 = runtime(w2, system_dark);
+    assert_accessible(&rt1);
+
+    // Each window keeps its own draft for the same workspace.
+    press(&mut rt1, DRAFT_KEY);
+    assert_eq!(focused(&rt1).as_deref(), Some(DRAFT_KEY), "a press focuses the draft");
+    type_text(&mut rt1, WINDOW1_DRAFT);
+    press(&mut rt2, DRAFT_KEY);
+    type_text(&mut rt2, WINDOW2_DRAFT);
+    key(&mut rt2, Key::Text(String::from("!")), Mods::SHIFT);
+    key(&mut rt2, Key::Backspace, Mods::NONE);
+    assert_eq!(host.draft(id1), WINDOW1_DRAFT);
+    assert_eq!(host.draft(id2), WINDOW2_DRAFT);
+    assert_eq!(text_of(&rt1, "models/draft:text").as_deref(), Some(WINDOW1_DRAFT));
+    assert_ne!(host.draft_key(id1), host.draft_key(id2));
+
+    // The engine has not registered `deepseek-byok`; its local key keeps the selection (#595).
+    press(&mut rt1, "models/picker");
+    assert!(host.window(id1).unwrap().picker_open);
+    press(&mut rt1, "models/option-byok");
+    let byok = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+    let models = host.models_snapshot();
+    assert_eq!(models.selected.as_ref(), Some(&byok));
+    assert_eq!(models.selected_invalid, None);
+    assert_eq!(models.preflight, Some(PreflightBlockReason::ByokNotRegistered));
+    assert!(!host.window(id1).unwrap().picker_open);
+
+    // The status bar reads both projections as they are.
+    let status = host.status();
+    assert_eq!(status.models, Message::preflight(PreflightBlockReason::ByokNotRegistered));
+    assert_eq!(status.followup, PromptDelivery::Queue);
+
+    // mod+enter sends with the follow-up preference; the preflight stops it before the transport.
+    key(&mut rt1, Key::Enter, Mods::CMD);
+    assert!(transport.submitted().is_empty(), "a blocked send never reaches the transport");
+    let page = host.page(id1).unwrap();
+    assert_eq!(
+        alert_message(&page, "models/send-blocked"),
+        Some(Message::preflight(PreflightBlockReason::ByokNotRegistered).key())
+    );
+    let blocked = catalog.text(Message::preflight(PreflightBlockReason::ByokNotRegistered));
+    let drawn = rt1.elements().into_iter().any(|info| info.text.as_deref() == Some(blocked));
+    assert!(drawn, "the localized block reason is drawn");
+    assert_eq!(host.draft(id1), WINDOW1_DRAFT);
+    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&byok));
+
+    // Switching surfaces, the theme and the font keeps both drafts and the selection.
+    press(&mut rt1, Surface::Settings.tab_key());
+    assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
+    assert_accessible(&rt1);
+    let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
+    press(&mut rt1, dark_choice);
+    let toggled = host.window(id1).unwrap().theme;
+    assert_ne!(toggled, ThemeChoice::System);
+    press(&mut rt1, "settings/font-size-option#4");
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
+    key(&mut rt1, Key::Command('2'), Mods::CMD);
+    assert_eq!(host.window(id1).unwrap().surface, Surface::Models);
+    key(&mut rt1, Key::Command('L'), Mods::CMD | Mods::SHIFT);
+    assert_ne!(host.window(id1).unwrap().theme, toggled, "the theme shortcut toggles the window's theme");
+    assert_eq!(host.draft(id1), WINDOW1_DRAFT);
+    assert_eq!(host.draft(id2), WINDOW2_DRAFT);
+    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&byok));
+    let window2 = host.window(id2).unwrap();
+    assert_eq!((window2.surface, window2.theme), (Surface::Models, ThemeChoice::System));
+    refresh(&mut rt2);
+    assert_eq!(host.presented(id2).unwrap().font_size, 16, "the other window shows the committed font");
+    assert_eq!(text_of(&rt2, "models/draft:text").as_deref(), Some(WINDOW2_DRAFT));
+
+    // Keyboard users reach the composer controls with Tab.
+    tab_to(&mut rt1, Surface::Settings.tab_key());
+    let visited = tab_to(&mut rt1, "models/send");
+    let picker = visited.iter().position(|key| key == "models/picker");
+    let draft = visited.iter().position(|key| key == DRAFT_KEY);
+    assert!(picker.is_some() && picker < draft, "Tab follows the page order: {visited:?}");
+
+    // Once the engine registers the model the preflight clears and the blocked notice goes.
+    registration.set_ready(&[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    host.refresh_models().unwrap();
+    refresh(&mut rt1);
+    assert_eq!(host.models_snapshot().preflight, None);
+    assert!(!has_key(&host.page(id1).unwrap(), "models/send-blocked"));
+    assert!(element(&rt1, "models/send-blocked").is_none());
+    assert_eq!(host.status().models, Message::StatusReady);
+
+    // First send: unknown outcome. Sent once, checked read-only once, nothing resent.
+    press(&mut rt1, "models/send");
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, WINDOW1_DRAFT);
+    assert_eq!(sent[0].delivery, PromptDelivery::Queue);
+    assert_eq!(sent[0].model, Some(model_ref(BYOK, "deepseek-chat")));
+    assert_eq!(transport.probe_count(), 1);
+    let key1 = host.draft_key(id1);
+    let message_id = host.session_snapshot().latest.get(&key1).cloned().unwrap();
+    assert_eq!(sent[0].message_id, message_id);
+    assert_eq!(host.draft(id1), WINDOW1_DRAFT, "an unconfirmed send keeps the draft");
+    let page = host.page(id1).unwrap();
+    assert_eq!(
+        alert_message(&page, "models/send-unconfirmed"),
+        Some(Message::reconciling(AmbiguousCause::Timeout).key())
+    );
+    assert!(element(&rt1, "models/reconcile").is_some());
+
+    // The explicit check is read-only too.
+    press(&mut rt1, "models/reconcile");
+    assert_eq!(transport.submitted().len(), 1, "checking never resends");
+    assert_eq!(transport.probe_count(), 2);
+    assert_eq!(host.draft(id1), WINDOW1_DRAFT);
+
+    // A manual retry of the unchanged draft reuses the same message id; admission clears only
+    // this window's draft.
+    press(&mut rt1, "models/send");
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].message_id, message_id, "the retry reuses the pre-minted message id");
+    assert_eq!(sent[1].session_id, sent[0].session_id);
+    assert_eq!(host.draft(id1), "");
+    assert_eq!(host.draft(id2), WINDOW2_DRAFT);
+    let session = host.session_snapshot();
+    assert!(session.is_admitted(&message_id));
+    assert_eq!(session.admitted.values().flatten().filter(|id| **id == message_id).count(), 1);
+    assert!(element(&rt1, "models/send-unconfirmed").is_none());
+    refresh(&mut rt2);
+    assert_eq!(text_of(&rt2, "models/draft:text").as_deref(), Some(WINDOW2_DRAFT));
+
+    // Both windows render the same status tree from the same projections.
+    refresh(&mut rt1);
+    assert_eq!(host.presented(id1).unwrap().status, host.presented(id2).unwrap().status);
+    let timeline = host.timeline();
+    for milestone in [
+        StartupMilestone::ProcessEntry,
+        StartupMilestone::FirstFrame,
+        StartupMilestone::InputReady,
+        StartupMilestone::FirstMessageAdmitted,
+    ] {
+        assert!(timeline.elapsed_nanos(milestone).is_some(), "{milestone:?} recorded");
+    }
+}
+
+#[test]
+fn chinese_light_journey() {
+    journey(Locale::ZhCn, false);
+}
+
+#[test]
+fn english_dark_journey() {
+    journey(Locale::EnUs, true);
+}
+
+#[test]
+fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let host =
+        DesktopHost::new(memory_ports(MemorySettings::default(), Box::new(registration), None), config(Locale::ZhCn));
+    let shell = host.open_window(Surface::Models);
+    let id = shell.window();
+    let mut rt = runtime(shell, false);
+    press(&mut rt, DRAFT_KEY);
+    type_text(&mut rt, WINDOW1_DRAFT);
+    press(&mut rt, "models/send");
+    assert_eq!(
+        alert_message(&host.page(id).unwrap(), "models/send-blocked"),
+        Some(Message::ConversationEngineOffline.key())
+    );
+    assert_eq!(host.draft(id), WINDOW1_DRAFT);
+    assert!(host.session_snapshot().latest.is_empty(), "nothing reached the session domain");
+}

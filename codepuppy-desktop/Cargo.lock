@@ -61,6 +61,7 @@ dependencies = [
  "codepuppy-engine",
  "codepuppy-models",
  "codepuppy-platform",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-storage",
  "codepuppy-ui",

@@ -8,7 +8,7 @@ pub mod projection;
 pub mod registration;
 pub mod storage;
 
-pub use catalog::{LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
+pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
     ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,

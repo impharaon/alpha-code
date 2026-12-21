@@ -24,6 +24,7 @@ feature-settings = { path = "features/settings" }
 # Domain layer.
 codepuppy-settings = { path = "crates/codepuppy-settings" }
 codepuppy-models = { path = "crates/codepuppy-models" }
+codepuppy-session = { path = "crates/codepuppy-session" }
 # Adapter layer.
 codepuppy-engine = { path = "crates/codepuppy-engine" }
 codepuppy-platform = { path = "crates/codepuppy-platform" }

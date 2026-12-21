@@ -2,10 +2,12 @@
 //! It performs operating-system mechanics and never decides product rules or retries.
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod data_root;
 pub mod hardening;
 pub mod web_surface;
 
+pub use clock::SystemClock;
 pub use data_root::{PlatformError, default_data_root, xdg_environment};
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,

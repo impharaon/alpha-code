@@ -1,17 +1,51 @@
-//! Models binding: projects the models snapshot into picker props and forwards picker
-//! actions unchanged to the models domain. It recomputes nothing.
+//! Models binding: projects the models and session domains into the picker/composer page and
+//! forwards its actions. A send asks the models domain's preflight first; only a send it lets
+//! through reaches the session domain, which submits once and never resends on its own.
 
-use codepuppy_contracts::models::EngineModelFacts;
-use feature_models::{FeatureAction, ModelRow, Readiness, ViewProps};
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::models::{DefaultResolution, EngineModelFacts, EngineModelRef};
+use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_models::Snapshot as ModelsSnapshot;
+use codepuppy_session::{
+    Command as SessionCommand, DomainError, DraftKey, PromptOrigin, ReconcileOutcome, SessionService,
+    Snapshot as SessionSnapshot, SubmissionState, SubmitOutcome,
+};
+use feature_models::{ModelRow, Readiness, SendNotice, ViewProps};
 
-/// Read-only page data for the current snapshot.
-pub fn project(snapshot: &codepuppy_models::Snapshot, picker_open: bool) -> ViewProps {
+pub fn readiness(models: &ModelsSnapshot) -> Readiness {
+    match models.engine.facts {
+        EngineModelFacts::NotReady => Readiness::Loading,
+        EngineModelFacts::Ready(_) => Readiness::Ready,
+    }
+}
+
+/// The notice the session domain holds for `key`: a refused or unconfirmed last submission.
+pub fn submission_notice(session: &SessionSnapshot, key: &DraftKey) -> Option<SendNotice> {
+    session.latest_submission(key).map(|record| match record.state {
+        SubmissionState::Rejected { error } => SendNotice::Rejected(error),
+        SubmissionState::Unconfirmed { cause } => SendNotice::Unconfirmed(cause),
+    })
+}
+
+/// The draft of `key`, verbatim, or empty.
+pub fn draft_text<'a>(session: &'a SessionSnapshot, key: &DraftKey) -> &'a str {
+    session.drafts.get(key).map_or("", |draft| draft.text.as_str())
+}
+
+/// Page props. `transient` is the window's notice for a send that never reached the session
+/// domain (blocked by preflight, or no engine); otherwise the session domain's notice shows.
+pub fn props(
+    models: &ModelsSnapshot,
+    session: &SessionSnapshot,
+    key: &DraftKey,
+    followup: PromptDelivery,
+    picker_open: bool,
+    transient: Option<SendNotice>,
+) -> ViewProps {
     ViewProps {
-        readiness: match snapshot.engine.facts {
-            EngineModelFacts::NotReady => Readiness::Loading,
-            EngineModelFacts::Ready(_) => Readiness::Ready,
-        },
-        rows: snapshot
+        readiness: readiness(models),
+        rows: models
             .choices
             .iter()
             .map(|choice| ModelRow {
@@ -20,41 +54,94 @@ pub fn project(snapshot: &codepuppy_models::Snapshot, picker_open: bool) -> View
                 selectable: choice.selectable,
             })
             .collect(),
-        selected: snapshot.selected.clone(),
-        selected_invalid: snapshot.selected_invalid,
-        preflight: snapshot.preflight,
+        selected: models.selected.clone(),
+        selected_invalid: models.selected_invalid,
+        preflight: models.preflight,
         picker_open,
+        draft: draft_text(session, key).to_owned(),
+        followup,
+        notice: transient.or_else(|| submission_notice(session, key)),
     }
 }
 
-/// Domain command for a page action; `None` for page-private state (picker open/closed).
-pub fn dispatch(action: FeatureAction) -> Option<codepuppy_models::Command> {
-    match action {
-        FeatureAction::Select(key) => Some(codepuppy_models::Command::Select(key)),
-        FeatureAction::OpenPicker | FeatureAction::ClosePicker => None,
-    }
+/// The model a send uses: the explicit selection, or the domain's resolved default.
+pub fn send_model(models: &ModelsSnapshot) -> Option<EngineModelRef> {
+    models.selected.as_ref().map(|key| key.engine_ref()).or_else(|| match &models.default {
+        DefaultResolution::Model(model) => {
+            Some(EngineModelRef { provider_id: model.provider_id.clone(), model_id: model.model_id.clone() })
+        }
+        DefaultResolution::Wait | DefaultResolution::None => None,
+    })
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use codepuppy_contracts::entities::AccountEpoch;
-    use codepuppy_contracts::models::{ModelId, ModelKey, ModelSource, ProviderId};
+/// Where a send goes and how it is delivered.
+#[derive(Clone, Copy, Debug)]
+pub struct SendTarget<'a> {
+    pub key: &'a DraftKey,
+    pub directory: &'a CanonicalDirectory,
+    pub delivery: PromptDelivery,
+}
 
-    use super::*;
+/// What a send did, as the window shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendResult {
+    /// The draft is empty; nothing happened.
+    Nothing,
+    /// Stopped before the session domain; the draft and the selection are untouched.
+    Stopped(SendNotice),
+    /// The session domain handled it; its snapshot carries any refusal or open question.
+    Submitted { admitted: bool },
+}
 
-    #[test]
-    fn not_ready_facts_project_to_loading_and_selection_is_forwarded() {
-        let snapshot = codepuppy_models::Snapshot::initial(AccountEpoch::new(1));
-        let props = project(&snapshot, false);
-        assert_eq!(props.readiness, Readiness::Loading);
-        assert_eq!(feature_models::view(&props).validate(), Ok(()));
-        let key = ModelKey {
-            source: ModelSource::Custom,
-            provider_id: ProviderId::new("local").unwrap(),
-            model_id: ModelId::new("m").unwrap(),
-        };
-        assert_eq!(dispatch(FeatureAction::Select(key.clone())), Some(codepuppy_models::Command::Select(key)));
-        assert_eq!(dispatch(FeatureAction::OpenPicker), None);
+/// Sends the draft of `target.key`. The models domain's preflight decides first; a blocked send
+/// never reaches the transport. An allowed send is submitted once by the session domain.
+pub fn send(
+    models: &ModelsSnapshot,
+    session: &mut SessionService,
+    target: SendTarget<'_>,
+    prompts: Option<&dyn codepuppy_session::Ports>,
+    ids: &dyn IdMintPort,
+) -> Result<SendResult, DomainError> {
+    if draft_text(session.snapshot(), target.key).trim().is_empty() {
+        return Ok(SendResult::Nothing);
     }
+    if let Some(reason) = models.preflight {
+        return Ok(SendResult::Stopped(SendNotice::Blocked(reason)));
+    }
+    let Some(prompts) = prompts else { return Ok(SendResult::Stopped(SendNotice::EngineOffline)) };
+    session.apply(SessionCommand::SetDraftModel {
+        key: target.key.clone(),
+        model: send_model(models),
+        variant: None,
+    })?;
+    let origin = PromptOrigin::for_followup(target.delivery);
+    let outcome = session.submit_prompt(target.key, target.directory.clone(), origin, prompts, ids)?;
+    Ok(SendResult::Submitted { admitted: matches!(outcome, SubmitOutcome::Admitted { .. }) })
+}
+
+/// Read-only check of the last unconfirmed submission of `key`. Never resends.
+pub fn reconcile(
+    session: &mut SessionService,
+    key: &DraftKey,
+    prompts: Option<&dyn codepuppy_session::Ports>,
+) -> Result<Option<ReconcileOutcome>, DomainError> {
+    let Some(prompts) = prompts else { return Ok(None) };
+    let Some(message_id) = session.snapshot().latest.get(key).cloned() else { return Ok(None) };
+    let upcast: &dyn codepuppy_session::PromptReconcilePort = prompts;
+    session.reconcile(&message_id, upcast).map(Some)
+}
+
+/// Appends typed text to the draft of `key`.
+pub fn append_draft(session: &mut SessionService, key: &DraftKey, typed: &str) -> Result<(), DomainError> {
+    let text = format!("{}{typed}", draft_text(session.snapshot(), key));
+    session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
+}
+
+/// Removes the last character of the draft of `key`.
+pub fn delete_backward(session: &mut SessionService, key: &DraftKey) -> Result<(), DomainError> {
+    let mut text = draft_text(session.snapshot(), key).to_owned();
+    if text.pop().is_none() {
+        return Ok(());
+    }
+    session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
 }

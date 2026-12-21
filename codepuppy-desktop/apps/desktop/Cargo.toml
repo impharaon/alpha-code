@@ -14,6 +14,7 @@ feature-models = { workspace = true }
 feature-settings = { workspace = true }
 codepuppy-settings = { workspace = true }
 codepuppy-models = { workspace = true }
+codepuppy-session = { workspace = true }
 codepuppy-engine = { workspace = true }
 codepuppy-platform = { workspace = true }
 codepuppy-storage = { workspace = true }
@@ -37,6 +38,18 @@ path = "../../tests/integration/storage_durability.rs"
 [[test]]
 name = "channel_isolation"
 path = "../../tests/scenarios/channel_isolation.rs"
+
+[[test]]
+name = "port_swap"
+path = "../../tests/integration/port_swap.rs"
+
+[[test]]
+name = "multi_window_settings"
+path = "../../tests/scenarios/multi_window_settings.rs"
+
+[[test]]
+name = "vertical_slice_journey"
+path = "../../tests/scenarios/vertical_slice_journey.rs"
 
 [lints]
 workspace = true

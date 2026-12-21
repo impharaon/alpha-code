@@ -37,7 +37,11 @@ pub trait EngineConfigStore {
     /// Runs `critical` (read the user config, read the last-good document, write it) while no
     /// other projection of `purpose` through this store runs, so a stale read can never
     /// overwrite a newer projection of the same purpose.
-    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport;
+    fn with_purpose_lock(
+        &self,
+        purpose: EnginePurpose,
+        critical: &mut dyn FnMut() -> ProjectionReport,
+    ) -> ProjectionReport;
 }
 
 /// One projection lock per purpose, shared by every clone of a store.
@@ -396,7 +400,11 @@ impl EngineConfigStore for EngineConfigFiles {
         write_durable(self.last_good_path(purpose), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
-    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+    fn with_purpose_lock(
+        &self,
+        purpose: EnginePurpose,
+        critical: &mut dyn FnMut() -> ProjectionReport,
+    ) -> ProjectionReport {
         self.locks.run(purpose, critical)
     }
 }

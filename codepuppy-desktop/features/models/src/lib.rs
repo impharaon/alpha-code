@@ -2,7 +2,9 @@
 //! emits intents; it never computes defaults, entitlement, executability or delivery itself.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::models::{ModelKey, ModelSource, PreflightBlockReason, SelectedInvalidReason};
+use codepuppy_contracts::models::{
+    ModelKey, ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason,
+};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
@@ -35,8 +37,8 @@ pub struct ModelRow {
 /// Why the last send did not go out, or what became of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendNotice {
-    /// The send was stopped before the transport (preflight of the models domain).
-    Blocked(PreflightBlockReason),
+    /// The send was stopped before the transport: the models domain has no executable target.
+    Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
     EngineOffline,
     /// The engine definitely refused it; the draft is kept.
@@ -83,7 +85,7 @@ fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &Mode
 fn notice_node(notice: SendNotice) -> Node {
     match notice {
         SendNotice::Blocked(reason) => {
-            Node::Alert { key: "models/send-blocked", message: Message::preflight(reason).key() }
+            Node::Alert { key: "models/send-blocked", message: Message::send_block(reason).key() }
         }
         SendNotice::EngineOffline => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineOffline.key() }
@@ -226,7 +228,7 @@ mod tests {
             picker_open: true,
             draft: String::from("请帮我验证五层原生架构"),
             followup: PromptDelivery::Queue,
-            notice: Some(SendNotice::Blocked(PreflightBlockReason::ByokNotRegistered)),
+            notice: Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered))),
         }
     }
 

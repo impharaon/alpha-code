@@ -214,9 +214,11 @@ impl PipeFrame {
             return Err(PipeFrameError::ReservedChannel);
         }
         let len = self.payload_len().unwrap_or(usize::MAX);
-        let announced = u32::try_from(len).ok().filter(|len| *len <= MAX_PIPE_FRAME_BYTES).ok_or(
-            PipeFrameError::Oversized { announced: u64::try_from(len).unwrap_or(u64::MAX), max: MAX_PIPE_FRAME_BYTES },
-        )?;
+        let announced =
+            u32::try_from(len).ok().filter(|len| *len <= MAX_PIPE_FRAME_BYTES).ok_or(PipeFrameError::Oversized {
+                announced: u64::try_from(len).unwrap_or(u64::MAX),
+                max: MAX_PIPE_FRAME_BYTES,
+            })?;
         if let Self::ControlJson { payload } = self {
             ControlEnvelopeHeader::parse(payload)?;
         }
@@ -364,7 +366,8 @@ impl ControlEnvelopeHeader {
         let text = std::str::from_utf8(payload).map_err(|_| PipeFrameError::InvalidUtf8)?;
         // A JSON array would deserialize positionally into the header; only an object is an envelope.
         let significant = |byte: &&u8| !byte.is_ascii_whitespace();
-        let object = payload.iter().find(significant) == Some(&b'{') && payload.iter().rev().find(significant) == Some(&b'}');
+        let object =
+            payload.iter().find(significant) == Some(&b'{') && payload.iter().rev().find(significant) == Some(&b'}');
         if !object {
             return Err(PipeFrameError::MalformedPayload { kind: KIND_CONTROL_JSON, len: len as usize });
         }

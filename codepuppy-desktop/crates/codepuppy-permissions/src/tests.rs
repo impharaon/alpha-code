@@ -196,7 +196,11 @@ fn a_failed_save_never_releases_the_engine_and_a_retry_saves_again_first() {
         let (ports, clock) = (Recorder::with(fault), clock());
         let mut service = shown(&ports, &clock);
         assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::SaveFailed));
-        assert_eq!(engine_calls(&ports), [format!("persist:{:?}", project())], "{fault:?}: no reply after a failed save");
+        assert_eq!(
+            engine_calls(&ports),
+            [format!("persist:{:?}", project())],
+            "{fault:?}: no reply after a failed save"
+        );
         assert!(service.snapshot().receipts.is_empty());
         assert!(service.snapshot().pending.contains_key(&request("per_1")), "the request stays decidable");
         ports.heal();
@@ -275,8 +279,14 @@ fn an_unconfirmed_reply_quarantines_the_request_until_the_same_decision_settles(
     let calls = ports.calls().len();
     let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
     assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::DecisionPendingReconciliation));
-    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_2"), Err(DomainError::DecisionPendingReconciliation));
-    assert_eq!(decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1"), Err(DomainError::DecisionPendingReconciliation));
+    assert_eq!(
+        decide(&mut service, &ports, &clock, project(), "dec_2"),
+        Err(DomainError::DecisionPendingReconciliation)
+    );
+    assert_eq!(
+        decide(&mut service, &ports, &clock, ApprovalScope::Once, "dec_1"),
+        Err(DomainError::DecisionPendingReconciliation)
+    );
     let other_fingerprint = Command::Decide {
         request: request("per_1"),
         decision: decision("dec_1"),

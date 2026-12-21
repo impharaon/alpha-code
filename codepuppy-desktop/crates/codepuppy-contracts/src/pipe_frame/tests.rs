@@ -183,8 +183,8 @@ fn credit_window_ignores_stale_generations_and_closes_once() {
 fn a_json_array_is_never_a_control_envelope() {
     let array = br#"[1, 7, 42, "ready"]"#.to_vec();
     let malformed = PipeFrameError::MalformedPayload { kind: 0x01, len: array.len() };
-    assert_eq!(ControlEnvelopeHeader::parse(&array), Err(malformed.clone()));
-    assert_eq!(PipeFrame::control(array.clone()), Err(malformed.clone()));
+    assert_eq!(ControlEnvelopeHeader::parse(&array), Err(malformed));
+    assert_eq!(PipeFrame::control(array.clone()), Err(malformed));
     let mut wire = vec![0x01];
     wire.extend_from_slice(&u32::try_from(array.len()).unwrap().to_be_bytes());
     wire.extend_from_slice(&array);
@@ -203,7 +203,10 @@ fn oversized_payloads_are_refused_before_any_payload_copy() {
     let at_cap = PipeFrame::StreamData { generation: 1, channel_id: 2, bytes: vec![0; max - 8] };
     assert_eq!(at_cap.encode().unwrap().len(), max + PIPE_FRAME_HEADER_BYTES);
     let over = PipeFrame::StreamData { generation: 1, channel_id: 2, bytes: vec![0; max - 7] };
-    assert_eq!(over.encode(), Err(PipeFrameError::Oversized { announced: u64::from(MAX_PIPE_FRAME_BYTES) + 1, max: MAX_PIPE_FRAME_BYTES }));
+    assert_eq!(
+        over.encode(),
+        Err(PipeFrameError::Oversized { announced: u64::from(MAX_PIPE_FRAME_BYTES) + 1, max: MAX_PIPE_FRAME_BYTES })
+    );
     let mut control = br#"{"v":1,"generation":1,"requestId":1,"kind":"big","pad":""#.to_vec();
     control.resize(max + 1, b' ');
     assert!(matches!(ControlEnvelopeHeader::parse(&control), Err(PipeFrameError::Oversized { .. })));

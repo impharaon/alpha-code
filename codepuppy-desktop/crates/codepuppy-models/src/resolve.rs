@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, PreflightBlockReason,
-    ProviderId, ReasoningVariantId, ResolvedModel, SelectedInvalidReason, SelectedVerdict,
+    ProviderId, ReasoningVariantId, ResolvedModel, SelectedInvalidReason, SelectedVerdict, SendBlockReason,
 };
 
 use crate::ModelChoice;
@@ -262,6 +262,49 @@ pub fn preflight_block_reason(selected: Option<&EngineModelRef>, ctx: &Preflight
     }
 }
 
+/// The source a registered engine model belongs to: the platform provider, an injected BYOK
+/// direct node, or a custom endpoint. Same rule the picker rows use.
+pub fn model_source(provider_id: &ProviderId, platform: Option<&ProviderId>) -> ModelSource {
+    if is_platform(provider_id, platform) {
+        ModelSource::Platform
+    } else if is_byok_engine_id(provider_id.as_str()) {
+        ModelSource::Byok
+    } else {
+        ModelSource::Custom
+    }
+}
+
+/// The model a send runs on, or why there is none. This is the single executability verdict:
+/// an unusable kept selection blocks first (the selection itself stays visible), then the
+/// preflight; only then the explicit selection, else the automatic default. A default still
+/// waiting on facts is "not known yet", never a refusal.
+pub fn send_verdict(
+    selected: Option<&ModelKey>,
+    selected_invalid: Option<SelectedInvalidReason>,
+    preflight: Option<PreflightBlockReason>,
+    default: &DefaultResolution,
+    platform: Option<&ProviderId>,
+) -> Result<ModelKey, SendBlockReason> {
+    if let Some(reason) = selected_invalid {
+        return Err(SendBlockReason::Selected(reason));
+    }
+    if let Some(reason) = preflight {
+        return Err(SendBlockReason::Preflight(reason));
+    }
+    if let Some(key) = selected {
+        return Ok(key.clone());
+    }
+    match default {
+        DefaultResolution::Model(model) => Ok(ModelKey {
+            source: model_source(&model.provider_id, platform),
+            provider_id: model.provider_id.clone(),
+            model_id: model.model_id.clone(),
+        }),
+        DefaultResolution::Wait => Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady)),
+        DefaultResolution::None => Err(SendBlockReason::NoModel),
+    }
+}
+
 /// The models the picker offers, in display order: platform catalog models, then the models of
 /// local-keyed BYOK providers (kept even when the engine has not registered them, #595), then the
 /// other registered models (BYOK direct nodes, custom endpoints). `selectable` is the selection
@@ -301,9 +344,7 @@ pub fn model_choices(ctx: &ModelResolveCtx) -> Vec<ModelChoice> {
         if is_platform(&model.provider_id, platform) {
             continue;
         }
-        let source =
-            if is_byok_engine_id(model.provider_id.as_str()) { ModelSource::Byok } else { ModelSource::Custom };
-        push(source, model.clone(), model.model_id.as_str().to_owned());
+        push(model_source(&model.provider_id, platform), model.clone(), model.model_id.as_str().to_owned());
     }
     choices
 }

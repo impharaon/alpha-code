@@ -13,13 +13,14 @@ pub mod service;
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, SelectedInvalidReason,
+    SendBlockReason,
 };
 
 pub use recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
-    check_selected_model, is_byok_engine_id, model_choices, preferred_model_ref, preflight_block_reason,
-    resolve_default_model,
+    check_selected_model, is_byok_engine_id, model_choices, model_source, preferred_model_ref, preflight_block_reason,
+    resolve_default_model, send_verdict,
 };
 pub use service::{AccountFacts, CatalogFacts, ModelsService};
 
@@ -72,6 +73,11 @@ pub struct Snapshot {
     pub default: DefaultResolution,
     /// Preflight of the explicit selection, or of the default when there is none.
     pub preflight: Option<PreflightBlockReason>,
+    /// The model a send runs on. `None` exactly when [`Snapshot::send_block`] is set: whenever
+    /// the kept selection is unusable or the preflight blocks. Consumers submit only this.
+    pub executable_target: Option<ModelKey>,
+    /// Why a send cannot go out now, if it cannot.
+    pub send_block: Option<SendBlockReason>,
 }
 
 impl Snapshot {
@@ -84,6 +90,8 @@ impl Snapshot {
             selected_invalid: None,
             default: DefaultResolution::Wait,
             preflight: Some(PreflightBlockReason::NotReady),
+            executable_target: None,
+            send_block: Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)),
         }
     }
 

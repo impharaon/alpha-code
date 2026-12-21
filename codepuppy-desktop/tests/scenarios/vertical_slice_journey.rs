@@ -11,7 +11,7 @@ mod support;
 
 use std::sync::Arc;
 
-use codepuppy_contracts::models::{ModelSource, PreflightBlockReason};
+use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::telemetry::StartupMilestone;
@@ -217,4 +217,94 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
     );
     assert_eq!(host.draft(id), WINDOW1_DRAFT);
     assert!(host.session_snapshot().latest.is_empty(), "nothing reached the session domain");
+}
+
+/// One window over a host whose engine registered `models`, with an admitting transport.
+fn blocked_send_host(models: &[(&str, &str)]) -> (DesktopHost, SwitchableRegistration, Arc<ScriptedTransport>) {
+    let registration = SwitchableRegistration::ready(models);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
+    let ports = memory_ports(MemorySettings::default(), Box::new(registration.clone()), Some(prompts));
+    (DesktopHost::new(ports, config(Locale::ZhCn)), registration, transport)
+}
+
+#[test]
+fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_selection() {
+    let (host, registration, transport) = blocked_send_host(&[(PLATFORM, "fable"), ("lab", "qwen")]);
+    let shell = host.open_window(Surface::Models);
+    let id = shell.window();
+    let mut rt = runtime(shell, false);
+    press(&mut rt, "models/picker");
+    press(&mut rt, "models/option-custom");
+    let custom = model_key(ModelSource::Custom, "lab", "qwen");
+    assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&custom));
+
+    // The refreshed directory no longer has the endpoint. The preflight alone would let a send
+    // through; the domain's send verdict must not.
+    registration.set_ready(&[(PLATFORM, "fable")]);
+    host.refresh_models().unwrap();
+    let models = host.models_snapshot();
+    assert_eq!(models.preflight, None);
+    assert_eq!(models.executable_target, None);
+    assert_eq!(models.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+
+    press(&mut rt, DRAFT_KEY);
+    type_text(&mut rt, WINDOW1_DRAFT);
+    press(&mut rt, "models/send");
+    key(&mut rt, Key::Enter, Mods::CMD);
+    assert!(transport.submitted().is_empty(), "a send without an executable target never reaches the transport");
+    assert!(host.session_snapshot().latest.is_empty(), "nothing reached the session domain");
+    assert_eq!(
+        alert_message(&host.page(id).unwrap(), "models/send-blocked"),
+        Some(Message::selected_invalid(SelectedInvalidReason::ProviderGone).key())
+    );
+    assert_eq!(host.status().models, Message::selected_invalid(SelectedInvalidReason::ProviderGone));
+    // The selection stays, and stays on screen with its explanation.
+    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&custom));
+    assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("lab/qwen"));
+    assert!(element(&rt, "models/selected-invalid").is_some());
+    assert_eq!(host.draft(id), WINDOW1_DRAFT);
+}
+
+#[test]
+fn an_account_change_that_loses_credit_blocks_the_send_and_keeps_the_selection() {
+    let (host, _registration, transport) = blocked_send_host(&[(PLATFORM, "fable")]);
+    let shell = host.open_window(Surface::Models);
+    let id = shell.window();
+    let mut rt = runtime(shell, false);
+    press(&mut rt, "models/picker");
+    press(&mut rt, "models/option-platform");
+    let platform = model_key(ModelSource::Platform, PLATFORM, "fable");
+    assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&platform));
+
+    // The account domain reports that the membership and wallet ran out.
+    let broke = codepuppy_models::AccountFacts { account_usable: false, ..signed_in() };
+    let models = host.account_facts_arrived(broke).unwrap();
+    assert_eq!(models.preflight, None);
+    assert_eq!(models.executable_target, None);
+    assert_eq!(models.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::NeedsCredit)));
+
+    refresh(&mut rt);
+    press(&mut rt, DRAFT_KEY);
+    type_text(&mut rt, WINDOW1_DRAFT);
+    key(&mut rt, Key::Enter, Mods::CMD);
+    assert!(transport.submitted().is_empty(), "a send without an executable target never reaches the transport");
+    assert_eq!(
+        alert_message(&host.page(id).unwrap(), "models/send-blocked"),
+        Some(Message::selected_invalid(SelectedInvalidReason::NeedsCredit).key())
+    );
+    assert_eq!(host.models_snapshot().selected.as_ref(), Some(&platform));
+    assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("Fable"));
+    assert!(element(&rt, "models/selected-invalid").is_some());
+    assert_eq!(host.draft(id), WINDOW1_DRAFT);
+
+    // Credit is back: the notice goes and the send runs on exactly the published target.
+    host.account_facts_arrived(signed_in()).unwrap();
+    refresh(&mut rt);
+    assert!(element(&rt, "models/send-blocked").is_none());
+    press(&mut rt, "models/send");
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].model, Some(platform.engine_ref()));
+    assert_eq!(host.draft(id), "");
 }

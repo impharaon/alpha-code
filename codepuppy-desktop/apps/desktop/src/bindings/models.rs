@@ -1,9 +1,10 @@
 //! Models binding: projects the models and session domains into the picker/composer page and
-//! forwards its actions. A send asks the models domain's preflight first; only a send it lets
-//! through reaches the session domain, which submits once and never resends on its own.
+//! forwards its actions. A send runs only on the models domain's published executable target;
+//! without one it stops with the domain's block reason. Only a send with a target reaches the
+//! session domain, which submits once and never resends on its own.
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::models::{DefaultResolution, EngineModelFacts, EngineModelRef};
+use codepuppy_contracts::models::{EngineModelFacts, PreflightBlockReason, SendBlockReason};
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
@@ -64,16 +65,6 @@ pub fn props(
     }
 }
 
-/// The model a send uses: the explicit selection, or the domain's resolved default.
-pub fn send_model(models: &ModelsSnapshot) -> Option<EngineModelRef> {
-    models.selected.as_ref().map(|key| key.engine_ref()).or_else(|| match &models.default {
-        DefaultResolution::Model(model) => {
-            Some(EngineModelRef { provider_id: model.provider_id.clone(), model_id: model.model_id.clone() })
-        }
-        DefaultResolution::Wait | DefaultResolution::None => None,
-    })
-}
-
 /// Where a send goes and how it is delivered.
 #[derive(Clone, Copy, Debug)]
 pub struct SendTarget<'a> {
@@ -93,8 +84,9 @@ pub enum SendResult {
     Submitted { admitted: bool },
 }
 
-/// Sends the draft of `target.key`. The models domain's preflight decides first; a blocked send
-/// never reaches the transport. An allowed send is submitted once by the session domain.
+/// Sends the draft of `target.key`. The models domain's executable target decides first; without
+/// one the send never reaches the transport. A send with a target is submitted once by the session
+/// domain, on exactly that model.
 pub fn send(
     models: &ModelsSnapshot,
     session: &mut SessionService,
@@ -105,13 +97,15 @@ pub fn send(
     if draft_text(session.snapshot(), target.key).trim().is_empty() {
         return Ok(SendResult::Nothing);
     }
-    if let Some(reason) = models.preflight {
+    let Some(model) = models.executable_target.as_ref() else {
+        // The domain publishes a block with every missing target; a missing one is "not known yet".
+        let reason = models.send_block.unwrap_or(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
         return Ok(SendResult::Stopped(SendNotice::Blocked(reason)));
-    }
+    };
     let Some(prompts) = prompts else { return Ok(SendResult::Stopped(SendNotice::EngineOffline)) };
     session.apply(SessionCommand::SetDraftModel {
         key: target.key.clone(),
-        model: send_model(models),
+        model: Some(model.engine_ref()),
         variant: None,
     })?;
     let origin = PromptOrigin::for_followup(target.delivery);

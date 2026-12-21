@@ -201,8 +201,12 @@ impl PermissionsService {
         if let Some(receipt) = self.receipt_of(request, decision) {
             return Ok(receipt.clone());
         }
-        let candidate =
-            AwaitingReconciliation { decision_id: decision.clone(), scope: scope.clone(), fingerprint: *fingerprint, fence: fence.clone() };
+        let candidate = AwaitingReconciliation {
+            decision_id: decision.clone(),
+            scope: scope.clone(),
+            fingerprint: *fingerprint,
+            fence: fence.clone(),
+        };
         let replaying = match self.snapshot.awaiting.get(request) {
             Some(awaiting) if *awaiting == candidate => true,
             Some(_) => return Err(DomainError::DecisionPendingReconciliation),
@@ -223,7 +227,8 @@ impl PermissionsService {
                 return Err(DomainError::SaveFailed);
             }
             // Write-ahead: the decision is durable before the reply can reach the engine.
-            if ports.record_decision_state(request, &DecisionState::AwaitingReconciliation(candidate.clone())).is_err() {
+            if ports.record_decision_state(request, &DecisionState::AwaitingReconciliation(candidate.clone())).is_err()
+            {
                 return Err(DomainError::SaveFailed);
             }
         }

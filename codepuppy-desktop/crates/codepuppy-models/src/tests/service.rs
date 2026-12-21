@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, PreflightBlockReason,
-    SelectedInvalidReason,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, PreflightBlockReason, ResolvedModel,
+    SelectedInvalidReason, SendBlockReason,
 };
 
 use super::{PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid};
 use crate::recovery::ModelRecoveryAction;
+use crate::resolve::send_verdict;
 use crate::service::{AccountFacts, CatalogFacts, ModelsService};
 use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource, Snapshot};
 
@@ -296,4 +297,108 @@ fn choices_keep_a_local_keyed_byok_model_the_engine_has_not_registered() {
     source.set(Ok(facts(2, Vec::new())));
     let snapshot = models.refresh().unwrap();
     assert!(snapshot.choices.iter().any(|choice| choice.key == byok), "an empty registration keeps it listed");
+}
+
+/// The published target and block are two views of one verdict: exactly one of them is set.
+fn assert_one_verdict(snapshot: &Snapshot) {
+    assert_ne!(snapshot.executable_target.is_some(), snapshot.send_block.is_some(), "{snapshot:?}");
+}
+
+#[test]
+fn the_initial_snapshot_has_no_target_and_waits() {
+    let snapshot = Snapshot::initial(AccountEpoch::new(1));
+    assert_eq!(snapshot.executable_target, None);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+}
+
+#[test]
+fn a_directory_refresh_that_removes_the_provider_blocks_the_kept_selection() {
+    let (mut models, source) = service(Ok(facts(1, engine_with_ds())));
+    models.refresh().unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&["deepseek"], &[]))).unwrap();
+    let custom = key(ModelSource::Custom, "deepseek", "deepseek-chat");
+    let snapshot = models.apply(Command::Select(custom.clone())).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!(snapshot.executable_target, Some(custom.clone()));
+    source.set(Ok(facts(2, engine_with_proxy())));
+    let snapshot = models.refresh().unwrap();
+    assert_one_verdict(snapshot);
+    // The preflight alone would let it through; the kept selection must still block.
+    assert_eq!(snapshot.preflight, None);
+    assert_eq!(snapshot.selected, Some(custom));
+    assert_eq!(snapshot.executable_target, None);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+}
+
+#[test]
+fn an_account_change_that_loses_credit_blocks_the_kept_platform_selection() {
+    let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let platform = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
+    let snapshot = models.apply(Command::Select(platform.clone())).unwrap();
+    assert_eq!(snapshot.executable_target, Some(platform.clone()));
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, true))).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!(snapshot.preflight, None);
+    assert_eq!(snapshot.selected, Some(platform));
+    assert_eq!(snapshot.executable_target, None);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::NeedsCredit)));
+}
+
+#[test]
+fn without_a_selection_the_target_is_the_default_with_its_source() {
+    let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!(snapshot.executable_target, Some(key(ModelSource::Platform, PLATFORM, "deepseek-v4-flash")));
+    // Logged out with no keys: the preflight blocks and there is no target.
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    assert_one_verdict(snapshot);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NothingUsable)));
+}
+
+#[test]
+fn a_default_still_waiting_is_not_a_refusal_and_no_default_is_no_model() {
+    let resolved = |provider: &str| {
+        DefaultResolution::Model(ResolvedModel {
+            provider_id: super::pid(provider),
+            model_id: super::mid("m"),
+            name: "m".to_owned(),
+            variants: Vec::new(),
+        })
+    };
+    let platform = super::pid(PLATFORM);
+    assert_eq!(
+        send_verdict(None, None, None, &DefaultResolution::Wait, Some(&platform)),
+        Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
+    );
+    assert_eq!(
+        send_verdict(None, None, None, &DefaultResolution::None, Some(&platform)),
+        Err(SendBlockReason::NoModel)
+    );
+    assert_eq!(
+        send_verdict(None, None, None, &resolved("deepseek-byok"), Some(&platform)).map(|key| key.source),
+        Ok(ModelSource::Byok)
+    );
+    assert_eq!(
+        send_verdict(None, None, None, &resolved("my-endpoint"), Some(&platform)).map(|key| key.source),
+        Ok(ModelSource::Custom)
+    );
+    // Both an unusable selection and a preflight block: the selection explains first.
+    let kept = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
+    assert_eq!(
+        send_verdict(
+            Some(&kept),
+            Some(SelectedInvalidReason::NeedsLogin),
+            Some(PreflightBlockReason::PlatformNeedsLogin),
+            &DefaultResolution::None,
+            Some(&platform),
+        ),
+        Err(SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin))
+    );
 }

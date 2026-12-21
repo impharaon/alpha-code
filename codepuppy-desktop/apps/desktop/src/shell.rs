@@ -15,7 +15,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority, SettingsWriteError};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::{
-    Command as ModelsCommand, DomainError as ModelsError, ModelsService, RegistrationSource,
+    AccountFacts, Command as ModelsCommand, DomainError as ModelsError, ModelsService, RegistrationSource,
     Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_session::{
@@ -171,7 +171,7 @@ impl HostCore {
         let models = self.models.snapshot();
         // A blocked-send notice is shown only while the models domain still blocks for it.
         let transient = state.transient.filter(|notice| match notice {
-            SendNotice::Blocked(reason) => models.preflight == Some(*reason),
+            SendNotice::Blocked(reason) => models.send_block == Some(*reason),
             _ => true,
         });
         models_binding::props(
@@ -336,6 +336,14 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
         core.models.refresh().cloned()
+    }
+
+    /// Account facts published by the account domain (sign-in, sign-out, credit change). Facts
+    /// of an older epoch are refused by the models domain.
+    pub fn account_facts_arrived(&self, facts: AccountFacts) -> Result<ModelsSnapshot, ModelsError> {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.models.apply(ModelsCommand::AccountFactsArrived(facts)).cloned()
     }
 
     /// Swaps the registration source (replay or file) and reads it.

@@ -422,7 +422,11 @@ impl EngineConfigStore for Paused {
         self.files.write_last_good(purpose, bytes)
     }
 
-    fn with_purpose_lock(&self, purpose: EnginePurpose, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
+    fn with_purpose_lock(
+        &self,
+        purpose: EnginePurpose,
+        critical: &mut dyn FnMut() -> ProjectionReport,
+    ) -> ProjectionReport {
         self.files.with_purpose_lock(purpose, critical)
     }
 }

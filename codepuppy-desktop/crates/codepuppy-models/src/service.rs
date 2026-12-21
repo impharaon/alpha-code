@@ -13,7 +13,7 @@ use codepuppy_contracts::models::{
 
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, check_selected_model, model_choices, preflight_block_reason,
-    resolve_default_model,
+    resolve_default_model, send_verdict,
 };
 use crate::{Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
 
@@ -179,9 +179,14 @@ impl ModelsService {
                 (default, preflight)
             }
         };
+        let verdict = send_verdict(self.snapshot.selected.as_ref(), selected_invalid, preflight, &default, platform);
         self.snapshot.choices = model_choices(&ctx);
         self.snapshot.default = default;
         self.snapshot.selected_invalid = selected_invalid;
         self.snapshot.preflight = preflight;
+        (self.snapshot.executable_target, self.snapshot.send_block) = match verdict {
+            Ok(target) => (Some(target), None),
+            Err(block) => (None, Some(block)),
+        };
     }
 }

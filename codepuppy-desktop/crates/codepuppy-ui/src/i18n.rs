@@ -4,7 +4,7 @@
 //! The typed helpers map domain reason codes to their messages in one place.
 
 use codepuppy_contracts::entities::I18nKey;
-use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason};
+use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::SettingsWriteError;
@@ -134,6 +134,10 @@ messages! {
         zh: "对应节点或模型已不可用，已暂停",
         en: "Its endpoint or model is unavailable and paused"
     }
+    ModelsSendNoModel = "models.send.no-model" {
+        zh: "暂无可发送的模型，请先选择一个模型",
+        en: "There is no model to send with. Choose a model first."
+    }
     ModelsSourcePlatform = "models.source.platform" { zh: "Code Puppy 模型", en: "Code Puppy models" }
     ModelsSourceByok = "models.source.byok" { zh: "国内直连 · 自带密钥", en: "Direct providers · your own key" }
     ModelsSourceCustom = "models.source.custom" { zh: "自定义节点", en: "Custom endpoint" }
@@ -257,6 +261,16 @@ impl Message {
             SelectedInvalidReason::NeedsLogin => Self::ModelsSelectedNeedsLogin,
             SelectedInvalidReason::NeedsCredit => Self::ModelsSelectedNeedsCredit,
             SelectedInvalidReason::ProviderGone => Self::ModelsSelectedProviderGone,
+        }
+    }
+
+    /// The message for why a send cannot go out: the kept selection's reason, the preflight's,
+    /// or that there is no model at all.
+    pub const fn send_block(reason: SendBlockReason) -> Message {
+        match reason {
+            SendBlockReason::Selected(reason) => Self::selected_invalid(reason),
+            SendBlockReason::Preflight(reason) => Self::preflight(reason),
+            SendBlockReason::NoModel => Self::ModelsSendNoModel,
         }
     }
 

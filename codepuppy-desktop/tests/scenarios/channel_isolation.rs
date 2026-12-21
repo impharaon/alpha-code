@@ -20,16 +20,11 @@ fn layout(channel: BuildChannel, root: &str) -> DataRootLayout {
 
 #[test]
 fn channels_resolve_disjoint_roots_and_engine_storage() {
-    let dev = codepuppy_desktop::compose(
-        &layout(BuildChannel::Dev, "dev"),
-        &EngineStorageRoots::IsolatedUnderDataRoot,
-    )
-    .unwrap();
-    let beta = codepuppy_desktop::compose(
-        &layout(BuildChannel::Beta, "beta"),
-        &EngineStorageRoots::IsolatedUnderDataRoot,
-    )
-    .unwrap();
+    let dev = codepuppy_desktop::compose(&layout(BuildChannel::Dev, "dev"), &EngineStorageRoots::IsolatedUnderDataRoot)
+        .unwrap();
+    let beta =
+        codepuppy_desktop::compose(&layout(BuildChannel::Beta, "beta"), &EngineStorageRoots::IsolatedUnderDataRoot)
+            .unwrap();
     for key in LayoutKey::ALL {
         assert_ne!(dev.layout.path(key), beta.layout.path(key), "{key:?}");
     }

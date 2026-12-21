@@ -25,7 +25,7 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
         .ui
         .as_ref()
         .map_or_else(|| CodePuppySettings::default().general.followup, |ui| ui.value.general.followup);
-    let models = models.preflight.map_or(Message::StatusReady, Message::preflight);
+    let models = models.send_block.map_or(Message::StatusReady, Message::send_block);
     StatusSummary { followup, models }
 }
 

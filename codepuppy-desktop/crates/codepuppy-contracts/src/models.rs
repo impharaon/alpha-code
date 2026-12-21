@@ -139,6 +139,17 @@ pub enum PreflightBlockReason {
     ByokNotRegistered,
 }
 
+/// Why a send cannot go out now: the one verdict the composer consumes. A kept selection that is
+/// not usable comes first, then the preflight; `NoModel` means there is neither a selection nor an
+/// automatic default to run on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "reason", rename_all = "kebab-case")]
+pub enum SendBlockReason {
+    Selected(SelectedInvalidReason),
+    Preflight(PreflightBlockReason),
+    NoModel,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

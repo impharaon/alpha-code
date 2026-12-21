@@ -32,10 +32,12 @@ codepuppy-storage = { path = "crates/codepuppy-storage" }
 
 # External crates. Every anomalyco/rune crate shares one git URL and rev (E5); only the two
 # crates the design system renders with are declared (`rune-kit-core` carries an upstream look).
+# Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
+# and input methods, selection, the accessibility tree and platform accessibility, embedded fonts.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list"] }
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 
 [workspace.lints.rust]

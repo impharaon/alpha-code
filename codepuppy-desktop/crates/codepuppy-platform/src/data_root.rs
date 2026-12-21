@@ -13,11 +13,16 @@ pub enum PlatformError {
     Layout(#[from] LayoutError),
 }
 
-const fn bundle_identity(channel: BuildChannel) -> &'static str {
+/// Directory names of the live Electron client (`packages/ui-mac/src/main/index.ts` `APP_IDS`).
+/// The native candidate runs beside it and must never open these roots (AC-16, BR-16).
+pub const ELECTRON_DATA_DIRS: [&str; 3] = ["com.tide.codepuppy", "com.tide.codepuppy.beta", "com.tide.codepuppy.dev"];
+
+/// Directory name of the native candidate's data root while it coexists with Electron.
+pub const fn native_data_dir(channel: BuildChannel) -> &'static str {
     match channel {
-        BuildChannel::Prod => "com.tide.codepuppy",
-        BuildChannel::Beta => "com.tide.codepuppy.beta",
-        BuildChannel::Dev => "com.tide.codepuppy.dev",
+        BuildChannel::Prod => "com.tide.codepuppy.native",
+        BuildChannel::Beta => "com.tide.codepuppy.native.beta",
+        BuildChannel::Dev => "com.tide.codepuppy.native.dev",
     }
 }
 
@@ -38,7 +43,7 @@ pub fn default_data_root(channel: BuildChannel) -> Result<DataRootLayout, Platfo
     } else {
         absolute_var("XDG_CONFIG_HOME").map_or_else(|| home().map(|home| home.join(".config")), Ok)?
     };
-    let root = DataRoot::new(base.join(bundle_identity(channel)))?;
+    let root = DataRoot::new(base.join(native_data_dir(channel)))?;
     Ok(DataRootLayout { channel, root })
 }
 
@@ -58,9 +63,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channels_use_distinct_bundle_identities() {
+    fn channels_use_distinct_native_roots() {
         let names: std::collections::BTreeSet<&str> =
-            BuildChannel::ALL.iter().map(|channel| bundle_identity(*channel)).collect();
+            BuildChannel::ALL.iter().map(|channel| native_data_dir(*channel)).collect();
         assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn native_default_roots_never_collide_with_the_live_electron_roots() {
+        for channel in BuildChannel::ALL {
+            let native = native_data_dir(channel);
+            assert!(!ELECTRON_DATA_DIRS.contains(&native), "{channel:?} reuses an Electron root");
+            let root = default_data_root(channel).unwrap();
+            let name = root.root.as_path().file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(name, native);
+            for electron in ELECTRON_DATA_DIRS {
+                let electron_root = root.root.as_path().with_file_name(electron);
+                assert!(!root.root.as_path().starts_with(&electron_root), "{channel:?} is inside {electron}");
+                assert!(!electron_root.starts_with(root.root.as_path()), "{electron} is inside {channel:?}");
+            }
+        }
     }
 }

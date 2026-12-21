@@ -13,10 +13,11 @@ pub mod bindings {
     pub mod status;
 }
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, IdError, WorkspaceId};
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::SystemClock;
@@ -51,11 +52,66 @@ pub enum LaunchError {
     Workspace(#[from] IdError),
     #[error("the headless frame drew no element")]
     EmptyFrame,
+    #[error("{0}")]
+    Arguments(#[from] ArgumentError),
+}
+
+/// A command line the desktop does not accept.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ArgumentError {
+    #[error("--data-root needs an absolute directory")]
+    DataRootNotAbsolute,
+    #[error("--data-root needs a value")]
+    DataRootMissing,
+    #[error("unknown argument")]
+    Unknown,
+}
+
+/// What the command line asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub mode: LaunchMode,
+    /// An explicit data root replacing this build's default (`--data-root <absolute path>`).
+    pub data_root: Option<PathBuf>,
+}
+
+/// Parses the arguments after the program name: `--headless-smoke` and `--data-root <path>`
+/// (or `--data-root=<path>`). Anything else is refused rather than guessed.
+pub fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<LaunchOptions, ArgumentError> {
+    let mut options = LaunchOptions { mode: LaunchMode::Window, data_root: None };
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let value = match argument.as_str() {
+            "--headless-smoke" => {
+                options.mode = LaunchMode::HeadlessSmoke;
+                continue;
+            }
+            "--data-root" => arguments.next().ok_or(ArgumentError::DataRootMissing)?,
+            other => match other.strip_prefix("--data-root=") {
+                Some(value) => value.to_owned(),
+                None => return Err(ArgumentError::Unknown),
+            },
+        };
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err(ArgumentError::DataRootNotAbsolute);
+        }
+        options.data_root = Some(path);
+    }
+    Ok(options)
 }
 
 /// Resolves the data root of this build and composes the adapters. Nothing is written.
 pub fn run() -> Result<Composition, CompositionError> {
-    let layout = codepuppy_platform::default_data_root(BUILD_CHANNEL)?;
+    run_at(None)
+}
+
+/// Composes this build's channel at `data_root`, or at the platform default when absent.
+pub fn run_at(data_root: Option<&Path>) -> Result<Composition, CompositionError> {
+    let layout = match data_root {
+        Some(root) => DataRootLayout { channel: BUILD_CHANNEL, root: DataRoot::new(root.to_path_buf())? },
+        None => codepuppy_platform::default_data_root(BUILD_CHANNEL)?,
+    };
     compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot)
 }
 
@@ -83,11 +139,11 @@ pub fn desktop_host(composition: &Composition) -> Result<DesktopHost, LaunchErro
 }
 
 /// Runs the desktop: a real window, or one headless frame for `--headless-smoke`.
-pub fn launch(mode: LaunchMode) -> Result<(), LaunchError> {
-    let composition = run()?;
+pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
+    let composition = run_at(options.data_root.as_deref())?;
     let host = desktop_host(&composition)?;
     let window = host.open_window(Surface::Models);
-    match mode {
+    match options.mode {
         LaunchMode::Window => {
             window.app(WINDOW_TITLE).run();
             Ok(())
@@ -100,5 +156,29 @@ pub fn launch(mode: LaunchMode) -> Result<(), LaunchError> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<LaunchOptions, ArgumentError> {
+        parse_arguments(arguments.iter().map(|argument| (*argument).to_owned()))
+    }
+
+    #[test]
+    fn the_command_line_selects_the_mode_and_an_absolute_data_root() {
+        let root = std::env::temp_dir().join("cp-args-root");
+        let text = root.to_string_lossy().into_owned();
+        assert_eq!(parse(&[]), Ok(LaunchOptions { mode: LaunchMode::Window, data_root: None }));
+        let options = parse(&["--headless-smoke", "--data-root", &text]).unwrap();
+        assert_eq!(options, LaunchOptions { mode: LaunchMode::HeadlessSmoke, data_root: Some(root.clone()) });
+        let joined = format!("--data-root={text}");
+        assert_eq!(parse(&[&joined]).unwrap().data_root, Some(root));
+        assert_eq!(parse(&["--data-root", "relative/dir"]), Err(ArgumentError::DataRootNotAbsolute));
+        assert_eq!(parse(&["--data-root"]), Err(ArgumentError::DataRootMissing));
+        assert_eq!(parse(&["--surprise"]), Err(ArgumentError::Unknown));
     }
 }

@@ -1,0 +1,444 @@
+//! Coordinator of structured edits to the user capability document (writer `capability-edits`,
+//! design §4.7). The document is JSONC written by the user; an edit changes only the top-level
+//! capability members it names and leaves every other byte, comments included, untouched.
+//!
+//! Every edit holds one queue for its whole read–compare–write–verify cycle and is guarded by a
+//! revision over the exact stored bytes, so an edit made against a document the user has since
+//! changed by hand is refused instead of overwriting it.
+#![allow(
+    clippy::result_large_err,
+    reason = "a refusal carries the authoritative view so the caller can re-render without another read"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
+use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use serde_json::Value;
+
+use crate::jsonc::{EditError, JsoncError, parse_object, remove_member, set_member};
+use crate::sha256::revision_of;
+
+/// The top-level capability members an edit may touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CapabilityKey {
+    Mcp,
+    Instructions,
+    Plugin,
+    Agent,
+    Permission,
+}
+
+impl CapabilityKey {
+    pub const ALL: [CapabilityKey; 5] = [Self::Mcp, Self::Instructions, Self::Plugin, Self::Agent, Self::Permission];
+
+    /// The member name in the document.
+    pub const fn member(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Instructions => "instructions",
+            Self::Plugin => "plugin",
+            Self::Agent => "agent",
+            Self::Permission => "permission",
+        }
+    }
+
+    /// Shape every value of this member must have.
+    fn accepts(self, value: &Value) -> bool {
+        let named_objects = |value: &Value| value.as_object().is_some_and(|map| map.values().all(Value::is_object));
+        let strings = |value: &Value| {
+            value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|text| !text.is_empty())))
+        };
+        match self {
+            Self::Mcp | Self::Agent => named_objects(value),
+            Self::Instructions | Self::Plugin => strings(value),
+            Self::Permission => value.is_object() || value.is_string(),
+        }
+    }
+}
+
+/// One structured change to a capability member.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CapabilityEdit {
+    Set { key: CapabilityKey, value: Value },
+    Remove { key: CapabilityKey },
+}
+
+impl CapabilityEdit {
+    const fn key(&self) -> CapabilityKey {
+        match self {
+            Self::Set { key, .. } | Self::Remove { key } => *key,
+        }
+    }
+}
+
+/// The capability members of the stored document and the revision of its exact bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapabilityConfigView {
+    pub revision: RevisionToken,
+    /// `false` when no document is stored yet; an edit then creates it.
+    pub exists: bool,
+    pub values: BTreeMap<CapabilityKey, Value>,
+}
+
+/// A committed (or unnecessary) edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapabilityEditSuccess {
+    pub view: CapabilityConfigView,
+    pub changed: bool,
+}
+
+/// Why an edit or read was refused. No variant carries document contents.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum CapabilityEditError {
+    #[error("the value for `{}` does not have the required shape", key.member())]
+    InvalidValue { key: CapabilityKey },
+    #[error("the capability document could not be read")]
+    ReadFailed,
+    #[error("the capability document is not valid JSONC")]
+    Malformed { revision: RevisionToken },
+    #[error("the capability document's root is not an object")]
+    NotAnObject { revision: RevisionToken },
+    #[error("the capability document names `{}` more than once", key.member())]
+    AmbiguousKey { key: CapabilityKey, revision: RevisionToken },
+    #[error("the capability document changed since it was read")]
+    RevisionConflict { current: Box<CapabilityConfigView> },
+    #[error("the capability document could not be written")]
+    WriteFailed { persisted: Option<RevisionToken> },
+}
+
+impl CapabilityEditError {
+    /// The closed settings code this refusal maps to.
+    pub const fn code(&self) -> SettingsWriteError {
+        match self {
+            Self::InvalidValue { .. } => SettingsWriteError::InvalidInput,
+            Self::ReadFailed | Self::Malformed { .. } | Self::NotAnObject { .. } | Self::AmbiguousKey { .. } => {
+                SettingsWriteError::ReadFailed
+            }
+            Self::RevisionConflict { .. } => SettingsWriteError::RevisionConflict,
+            Self::WriteFailed { .. } => SettingsWriteError::WriteFailed,
+        }
+    }
+}
+
+/// Storage the coordinator needs: a side-effect-free read and an atomic durable commit.
+pub trait CapabilityConfigPorts: Send + Sync {
+    fn read_config(&self) -> Result<RawReadOutcome, StorageFailure>;
+    fn commit_config(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+}
+
+/// The stored document as text, with its revision.
+struct Loaded {
+    raw: RawReadOutcome,
+    text: String,
+    revision: RevisionToken,
+}
+
+fn load_raw(raw: RawReadOutcome) -> Result<Loaded, CapabilityEditError> {
+    match &raw {
+        // An absent document is edited as an empty object.
+        RawReadOutcome::Missing => Ok(Loaded { text: String::from("{}\n"), revision: revision_of(b""), raw }),
+        RawReadOutcome::Bytes(bytes) => {
+            let revision = revision_of(bytes);
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| CapabilityEditError::Malformed { revision: revision.clone() })?;
+            Ok(Loaded { raw, text, revision })
+        }
+    }
+}
+
+fn view_of(loaded: &Loaded) -> Result<CapabilityConfigView, CapabilityEditError> {
+    let members = parse_object(&loaded.text).map_err(|error| match error {
+        JsoncError::Malformed => CapabilityEditError::Malformed { revision: loaded.revision.clone() },
+        JsoncError::NotAnObject => CapabilityEditError::NotAnObject { revision: loaded.revision.clone() },
+    })?;
+    let values = CapabilityKey::ALL
+        .into_iter()
+        .filter_map(|key| members.get(key.member()).map(|value| (key, value.clone())))
+        .collect();
+    Ok(CapabilityConfigView {
+        revision: loaded.revision.clone(),
+        exists: loaded.raw != RawReadOutcome::Missing,
+        values,
+    })
+}
+
+/// Serial coordinator of the user capability document.
+pub struct CapabilityEditService<P> {
+    ports: P,
+    queue: Mutex<()>,
+}
+
+impl<P> std::fmt::Debug for CapabilityEditService<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapabilityEditService").finish_non_exhaustive()
+    }
+}
+
+impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
+    pub fn new(ports: P) -> Self {
+        Self { ports, queue: Mutex::new(()) }
+    }
+
+    fn load(&self) -> Result<Loaded, CapabilityEditError> {
+        self.ports.read_config().map_err(|_| CapabilityEditError::ReadFailed).and_then(load_raw)
+    }
+
+    /// The current capability members. Never writes, renames or repairs.
+    pub fn read(&self) -> Result<CapabilityConfigView, CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        view_of(&self.load()?)
+    }
+
+    /// Applies `edits` against `expected`, the revision the caller read. Values are checked
+    /// before anything is read; a stale revision is refused with the current view.
+    pub fn apply(
+        &self,
+        expected: &RevisionToken,
+        edits: &[CapabilityEdit],
+    ) -> Result<CapabilityEditSuccess, CapabilityEditError> {
+        for edit in edits {
+            if let CapabilityEdit::Set { key, value } = edit
+                && !key.accepts(value)
+            {
+                return Err(CapabilityEditError::InvalidValue { key: *key });
+            }
+        }
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.load()?;
+        let current = view_of(&loaded)?;
+        if loaded.revision != *expected {
+            return Err(CapabilityEditError::RevisionConflict { current: Box::new(current) });
+        }
+        let mut text = loaded.text.clone();
+        for edit in edits {
+            let key = edit.key();
+            let next = match edit {
+                CapabilityEdit::Set { value, .. } => set_member(&text, key.member(), value),
+                CapabilityEdit::Remove { .. } => remove_member(&text, key.member()),
+            };
+            text = next.map_err(|error| match error {
+                EditError::Duplicate(_) => CapabilityEditError::AmbiguousKey { key, revision: loaded.revision.clone() },
+                EditError::Document(_) => CapabilityEditError::Malformed { revision: loaded.revision.clone() },
+            })?;
+        }
+        let unchanged_values =
+            view_of(&Loaded { raw: loaded.raw.clone(), text: text.clone(), revision: loaded.revision.clone() })
+                .is_ok_and(|next| next.values == current.values);
+        if text == loaded.text || unchanged_values {
+            return Ok(CapabilityEditSuccess { view: current, changed: false });
+        }
+        let bytes = text.into_bytes();
+        let committed = self.ports.commit_config(&bytes);
+        let persisted = self.load().map_err(|_| CapabilityEditError::WriteFailed { persisted: None })?;
+        if committed.is_err() || persisted.raw != RawReadOutcome::Bytes(bytes) {
+            return Err(CapabilityEditError::WriteFailed { persisted: Some(persisted.revision) });
+        }
+        Ok(CapabilityEditSuccess { view: view_of(&persisted)?, changed: true })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Memory {
+        file: Mutex<Option<Vec<u8>>>,
+        commits: Mutex<usize>,
+        fault: Mutex<Option<&'static str>>,
+    }
+
+    impl Memory {
+        fn with(text: &str) -> Self {
+            let memory = Self::default();
+            *memory.file.lock().unwrap() = Some(text.as_bytes().to_vec());
+            memory
+        }
+
+        fn text(&self) -> Option<String> {
+            self.file.lock().unwrap().clone().map(|bytes| String::from_utf8(bytes).unwrap())
+        }
+
+        fn commits(&self) -> usize {
+            *self.commits.lock().unwrap()
+        }
+    }
+
+    impl CapabilityConfigPorts for Memory {
+        fn read_config(&self) -> Result<RawReadOutcome, StorageFailure> {
+            if *self.fault.lock().unwrap() == Some("read") {
+                return Err(StorageFailure::PermissionDenied);
+            }
+            Ok(self.file.lock().unwrap().clone().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
+        }
+
+        fn commit_config(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            *self.commits.lock().unwrap() += 1;
+            match *self.fault.lock().unwrap() {
+                Some("definite") => Err(MutationFailure::definite(StorageFailure::StorageFull)),
+                Some("ambiguous") => {
+                    *self.file.lock().unwrap() = Some(bytes.to_vec());
+                    Err(MutationFailure::Ambiguous {
+                        correlation_id: String::from("config"),
+                        cause: AmbiguousCause::DurabilityUnconfirmed,
+                    })
+                }
+                _ => {
+                    *self.file.lock().unwrap() = Some(bytes.to_vec());
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    const USER_DOC: &str = "{\n  // my own settings\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"docs\": { \"type\": \"remote\" }, // pinned\n  },\n  \"share\": \"manual\",\n}\n";
+
+    #[test]
+    fn an_edit_changes_only_its_member_and_keeps_user_keys_and_comments() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let view = service.read().unwrap();
+        assert!(view.exists);
+        assert_eq!(view.values[&CapabilityKey::Mcp]["docs"]["type"], "remote");
+        let edits = [
+            CapabilityEdit::Set { key: CapabilityKey::Plugin, value: json!(["notify@1.2.0"]) },
+            CapabilityEdit::Set { key: CapabilityKey::Mcp, value: json!({ "docs": { "type": "local" } }) },
+        ];
+        let saved = service.apply(&view.revision, &edits).unwrap();
+        assert!(saved.changed);
+        let text = service.ports.text().unwrap();
+        assert!(text.contains("// my own settings"), "{text}");
+        assert!(text.contains("\"theme\": \"dark\""), "{text}");
+        assert!(text.contains("\"share\": \"manual\""), "{text}");
+        assert_eq!(saved.view.values[&CapabilityKey::Plugin], json!(["notify@1.2.0"]));
+        assert_eq!(saved.view.values[&CapabilityKey::Mcp]["docs"]["type"], "local");
+        assert_eq!(saved.view.revision, revision_of(text.as_bytes()));
+        let members = parse_object(&text).unwrap();
+        assert_eq!(members.keys().collect::<Vec<_>>(), ["mcp", "plugin", "share", "theme"]);
+    }
+
+    #[test]
+    fn a_stale_revision_is_refused_with_the_current_view_and_nothing_is_written() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let seen = service.read().unwrap();
+        // The user edits the file by hand.
+        let edited = USER_DOC.replace("\"manual\"", "\"auto\"");
+        *service.ports.file.lock().unwrap() = Some(edited.clone().into_bytes());
+        let edit = [CapabilityEdit::Remove { key: CapabilityKey::Mcp }];
+        let CapabilityEditError::RevisionConflict { current } = service.apply(&seen.revision, &edit).unwrap_err()
+        else {
+            panic!("expected a revision conflict")
+        };
+        assert_eq!(current.revision, revision_of(edited.as_bytes()));
+        assert_eq!(service.ports.text().as_deref(), Some(edited.as_str()));
+        assert_eq!(service.ports.commits(), 0);
+        assert!(service.apply(&current.revision, &edit).unwrap().changed);
+        assert!(!service.read().unwrap().values.contains_key(&CapabilityKey::Mcp));
+    }
+
+    #[test]
+    fn malformed_and_non_object_documents_are_refused_without_a_write() {
+        for (text, object) in [("{ \"mcp\": ", true), ("[1, 2]", false), ("\"plain\"", false), ("\u{0}{", true)] {
+            let service = CapabilityEditService::new(Memory::with(text));
+            let error = service.read().unwrap_err();
+            let revision = revision_of(text.as_bytes());
+            let expected = if object {
+                CapabilityEditError::Malformed { revision: revision.clone() }
+            } else {
+                CapabilityEditError::NotAnObject { revision: revision.clone() }
+            };
+            assert_eq!(error, expected, "{text:?}");
+            let edit = [CapabilityEdit::Set { key: CapabilityKey::Agent, value: json!({}) }];
+            assert_eq!(service.apply(&revision, &edit).unwrap_err(), expected);
+            assert_eq!(service.ports.text().as_deref(), Some(text));
+            assert_eq!(service.ports.commits(), 0);
+            assert_eq!(expected.code(), SettingsWriteError::ReadFailed);
+        }
+        let not_utf8 = Memory::default();
+        *not_utf8.file.lock().unwrap() = Some(vec![0xff, 0xfe]);
+        let service = CapabilityEditService::new(not_utf8);
+        assert!(matches!(service.read(), Err(CapabilityEditError::Malformed { .. })));
+    }
+
+    #[test]
+    fn values_with_the_wrong_shape_are_refused_before_any_read() {
+        let memory = Memory::with(USER_DOC);
+        *memory.fault.lock().unwrap() = Some("read");
+        let service = CapabilityEditService::new(memory);
+        let revision = revision_of(USER_DOC.as_bytes());
+        let cases = [
+            (CapabilityKey::Mcp, json!(["docs"])),
+            (CapabilityKey::Mcp, json!({ "docs": "remote" })),
+            (CapabilityKey::Agent, json!(true)),
+            (CapabilityKey::Instructions, json!(["", "AGENTS.md"])),
+            (CapabilityKey::Plugin, json!("notify")),
+            (CapabilityKey::Permission, json!(3)),
+        ];
+        for (key, value) in cases {
+            let error = service.apply(&revision, &[CapabilityEdit::Set { key, value }]).unwrap_err();
+            assert_eq!(error, CapabilityEditError::InvalidValue { key });
+            assert_eq!(error.code(), SettingsWriteError::InvalidInput);
+        }
+        assert_eq!(service.read(), Err(CapabilityEditError::ReadFailed));
+    }
+
+    #[test]
+    fn a_missing_document_is_created_by_the_first_edit() {
+        let service = CapabilityEditService::new(Memory::default());
+        let view = service.read().unwrap();
+        assert!(!view.exists && view.values.is_empty());
+        let edit = [CapabilityEdit::Set { key: CapabilityKey::Permission, value: json!("ask") }];
+        let saved = service.apply(&view.revision, &edit).unwrap();
+        assert!(saved.view.exists);
+        assert_eq!(service.ports.text().as_deref(), Some("{\n  \"permission\": \"ask\"\n}\n"));
+    }
+
+    #[test]
+    fn duplicate_members_make_their_edit_ambiguous() {
+        let text = "{\"agent\": {}, \"agent\": {\"x\": {}}}";
+        let service = CapabilityEditService::new(Memory::with(text));
+        let revision = service.read().unwrap().revision;
+        let edit = [CapabilityEdit::Set { key: CapabilityKey::Agent, value: json!({}) }];
+        assert_eq!(
+            service.apply(&revision, &edit).unwrap_err(),
+            CapabilityEditError::AmbiguousKey { key: CapabilityKey::Agent, revision }
+        );
+        assert_eq!(service.ports.commits(), 0);
+    }
+
+    #[test]
+    fn an_edit_that_changes_no_value_commits_nothing() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let view = service.read().unwrap();
+        let same = view.values[&CapabilityKey::Mcp].clone();
+        let edits = [
+            CapabilityEdit::Set { key: CapabilityKey::Mcp, value: same },
+            CapabilityEdit::Remove { key: CapabilityKey::Instructions },
+        ];
+        assert!(!service.apply(&view.revision, &edits).unwrap().changed);
+        assert_eq!(service.ports.text().as_deref(), Some(USER_DOC));
+        assert_eq!(service.ports.commits(), 0);
+    }
+
+    #[test]
+    fn unconfirmed_durability_is_never_success() {
+        for fault in ["definite", "ambiguous"] {
+            let memory = Memory::with("{}");
+            *memory.fault.lock().unwrap() = Some(fault);
+            let service = CapabilityEditService::new(memory);
+            let revision = service.read().unwrap().revision;
+            let edit = [CapabilityEdit::Set { key: CapabilityKey::Plugin, value: json!(["a"]) }];
+            let error = service.apply(&revision, &edit).unwrap_err();
+            assert!(matches!(error, CapabilityEditError::WriteFailed { persisted: Some(_) }), "{fault}: {error:?}");
+            assert_eq!(error.code(), SettingsWriteError::WriteFailed);
+        }
+    }
+}

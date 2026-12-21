@@ -1,9 +1,12 @@
 //! Default channel data root and XDG bases from the user's environment (ADR-053).
 //! This is the only place that reads the home directory and XDG variables.
 
+use std::io;
 use std::path::PathBuf;
 
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutError, XdgEnvironment};
+
+use crate::hardening::{owner_only_effective, restrict_directory_to_owner};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PlatformError {
@@ -47,6 +50,37 @@ pub fn default_data_root(channel: BuildChannel) -> Result<DataRootLayout, Platfo
     Ok(DataRootLayout { channel, root })
 }
 
+/// Failure to prepare a channel data root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RootPreparationError {
+    #[error("the data root lies inside the live Electron client's root {0}")]
+    ElectronRoot(&'static str),
+    #[error("the data root could not be created or restricted ({0:?})")]
+    Io(io::ErrorKind),
+    #[error("the data root remains accessible to other users")]
+    NotOwnerOnly,
+}
+
+/// Creates the channel data root and restricts it to the current user. A root inside a live
+/// Electron client root is refused before anything is created (AC-16, BR-16); the names are
+/// compared case-insensitively because the default macOS volume is case-insensitive.
+pub fn prepare_channel_root(layout: &DataRootLayout) -> Result<(), RootPreparationError> {
+    let root = layout.root.as_path();
+    for component in root.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if let Some(electron) = ELECTRON_DATA_DIRS.iter().find(|electron| name.eq_ignore_ascii_case(electron)) {
+            return Err(RootPreparationError::ElectronRoot(electron));
+        }
+    }
+    std::fs::create_dir_all(root).map_err(|error| RootPreparationError::Io(error.kind()))?;
+    restrict_directory_to_owner(root).map_err(|error| RootPreparationError::Io(error.kind()))?;
+    match owner_only_effective(root) {
+        Ok(Some(false)) => Err(RootPreparationError::NotOwnerOnly),
+        Ok(_) => Ok(()),
+        Err(error) => Err(RootPreparationError::Io(error.kind())),
+    }
+}
+
 /// The user's XDG base directory variables, as reported; fallbacks belong to the storage layout.
 pub fn xdg_environment() -> Result<XdgEnvironment, PlatformError> {
     Ok(XdgEnvironment {
@@ -83,5 +117,73 @@ mod tests {
                 assert!(!electron_root.starts_with(root.root.as_path()), "{electron} is inside {channel:?}");
             }
         }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let base = std::env::temp_dir().join(format!("cp-root-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        Scratch(base)
+    }
+
+    #[test]
+    fn every_channel_gets_its_own_owner_only_root_beside_the_electron_roots() {
+        let base = scratch("channels");
+        let mut roots = Vec::new();
+        for channel in BuildChannel::ALL {
+            let layout =
+                DataRootLayout { channel, root: DataRoot::new(base.0.join(native_data_dir(channel))).unwrap() };
+            prepare_channel_root(&layout).unwrap();
+            prepare_channel_root(&layout).unwrap();
+            let root = layout.root.as_path().to_path_buf();
+            assert!(root.is_dir());
+            assert!(owner_only_effective(&root).unwrap().unwrap_or(true), "{channel:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700, "{channel:?}");
+                let secret = root.join("probe.secret");
+                std::fs::write(&secret, "x").unwrap();
+                crate::hardening::restrict_file_to_owner(&secret).unwrap();
+                assert_eq!(std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            roots.push(root);
+        }
+        for (index, root) in roots.iter().enumerate() {
+            for other in roots.iter().skip(index + 1) {
+                assert!(!root.starts_with(other) && !other.starts_with(root), "{root:?} and {other:?} overlap");
+            }
+            for electron in ELECTRON_DATA_DIRS {
+                let electron_root = base.0.join(electron);
+                assert!(!root.starts_with(&electron_root) && !electron_root.starts_with(root));
+            }
+        }
+        for electron in ELECTRON_DATA_DIRS {
+            assert!(!base.0.join(electron).exists(), "preparing the native roots touched {electron}");
+        }
+    }
+
+    #[test]
+    fn roots_inside_an_electron_root_are_refused_before_anything_is_created() {
+        let base = scratch("electron");
+        let refused = [
+            (base.0.join("com.tide.codepuppy"), "com.tide.codepuppy"),
+            (base.0.join("com.tide.codepuppy.beta").join("nested"), "com.tide.codepuppy.beta"),
+            (base.0.join("COM.TIDE.CODEPUPPY.DEV"), "com.tide.codepuppy.dev"),
+        ];
+        for (path, electron) in refused {
+            let layout = DataRootLayout { channel: BuildChannel::Prod, root: DataRoot::new(path.clone()).unwrap() };
+            assert_eq!(prepare_channel_root(&layout), Err(RootPreparationError::ElectronRoot(electron)), "{path:?}");
+            assert!(!path.exists());
+        }
+        assert!(std::fs::read_dir(&base.0).unwrap().next().is_none(), "nothing was created");
     }
 }

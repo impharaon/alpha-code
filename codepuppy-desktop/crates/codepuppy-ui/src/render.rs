@@ -4,13 +4,32 @@
 
 use std::rc::Rc;
 
-use rune::{El, col, row, text};
+use codepuppy_contracts::entities::RiskClassification;
+use rune::{El, FocusGroupAxis, col, el, row, text};
 
 use crate::commands::Command;
-use crate::i18n::I18nCatalog;
-use crate::theme::{DesktopTheme, Tone};
-use crate::widgets::{BannerRole, action_button, composer_box, info_banner, switch_control};
+use crate::i18n::{I18nCatalog, Message};
+use crate::theme::{DesktopTheme, Tone, risk_tone};
+use crate::widgets::{
+    BannerRole, action_button, composer_box, info_banner, status_badge, switch_control, text_preview_box,
+};
 use crate::{Choice, ChoiceLabel, Node, Role};
+
+/// Key of the heading inside a [`Node::Section`] keyed `key`.
+pub fn section_title_key(key: &str) -> String {
+    format!("{key}:title")
+}
+
+/// Key of a part of the [`Node::ApprovalBanner`] keyed `key`: `risk`, `title`, `detail`,
+/// `actions`, `allow-once`, `allow-always` or `deny`.
+pub fn approval_part_key(key: &str, part: &str) -> String {
+    format!("{key}:{part}")
+}
+
+/// Key of the row at absolute `position` (0-based) of the [`Node::VirtualList`] keyed `key`.
+pub fn list_item_key(key: &str, position: usize) -> String {
+    format!("{key}#{position}")
+}
 
 /// What a press on a rendered node asks the application to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +134,199 @@ where
         Node::Textbox { key, message, value, preedit } => {
             composer_box(key, say(message), value, preedit.as_deref(), "", theme)
         }
+        Node::Row { key, children } => row()
+            .key(*key)
+            .w_full()
+            .items_center()
+            .gap(theme.space(2))
+            .children(children.iter().map(|child| render_with(child, context, dispatch))),
+        Node::Section { key, title_message, children } => col()
+            .key(*key)
+            .role(Role::Group.aria())
+            .label(say(title_message))
+            .w_full()
+            .gap(theme.space(2))
+            .child(
+                text(say(title_message))
+                    .key(section_title_key(key))
+                    .role(Role::Heading.aria())
+                    .level(2)
+                    .font(type_scale.strong(type_scale.body))
+                    .color(palette.text_primary.color()),
+            )
+            .children(children.iter().map(|child| render_with(child, context, dispatch))),
+        Node::Tabs { key, label_message, tabs } => {
+            let list = row()
+                .key(*key)
+                .role(Role::TabList.aria())
+                .label(say(label_message))
+                .focus_group()
+                .focus_group_axis(FocusGroupAxis::Horizontal)
+                .focus_group_wrap(true)
+                .gap(theme.space(1));
+            let list = match tabs.iter().position(|tab| tab.selected && tab.enabled) {
+                Some(index) => list.focus_group_active(option_key(tabs, index)),
+                None => list,
+            };
+            list.children(tabs.iter().enumerate().map(|(index, tab)| {
+                let label = choice_text(tab, context.catalog);
+                tab_item(key, &option_key(tabs, index), index, tab, label, theme, dispatch)
+            }))
+        }
+        Node::Badge { key, tone, label } => {
+            let shown = match label {
+                ChoiceLabel::Message(message) => say(message).to_owned(),
+                ChoiceLabel::Text(text) => text.clone(),
+            };
+            status_badge(key, &shown, *tone, theme)
+        }
+        Node::TextInput { key, label_message, value, placeholder_message, editable } => {
+            if *editable {
+                composer_box(key, say(label_message), value, None, say(placeholder_message), theme)
+            } else {
+                text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
+            }
+        }
+        Node::ApprovalBanner { key, title, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
+            approval_banner(
+                key,
+                ApprovalFacts { title, scope_detail, risk: *risk },
+                ApprovalCommands { allow_once: allow_once_cmd, allow_always: *allow_always_cmd, deny: deny_cmd },
+                context,
+                dispatch,
+            )
+        }
+        Node::VirtualList { key, label_message, total_count, viewport_start, items } => {
+            col().key(*key).role(Role::List.aria()).label(say(label_message)).w_full().gap(theme.space(1)).children(
+                items.iter().enumerate().map(|(offset, item)| {
+                    let position = viewport_start.saturating_add(offset);
+                    col()
+                        .key(list_item_key(key, position))
+                        .role(Role::ListItem.aria())
+                        .position_in_set(position.saturating_add(1), *total_count)
+                        .w_full()
+                        .child(render_with(item, context, dispatch))
+                }),
+            )
+        }
+    }
+}
+
+/// What an approval request says.
+struct ApprovalFacts<'a> {
+    title: &'a str,
+    scope_detail: &'a str,
+    risk: RiskClassification,
+}
+
+/// The commands an approval bar's buttons run.
+struct ApprovalCommands {
+    allow_once: &'static str,
+    allow_always: Option<&'static str>,
+    deny: &'static str,
+}
+
+/// The approval bar: no backdrop, no focus trap and nothing made inert, so everything around it
+/// stays usable. It reads as a group named for the request, with its risk badge, the request,
+/// what it reaches and the answer buttons.
+fn approval_banner<S, F>(
+    key: &'static str,
+    facts: ApprovalFacts<'_>,
+    commands: ApprovalCommands,
+    context: &RenderContext<'_>,
+    dispatch: &Rc<F>,
+) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    let theme = context.theme;
+    let type_scale = &theme.typography;
+    let say = |message: Message| context.catalog.text(message);
+    let tone = risk_tone(facts.risk);
+    let colors = theme.palette.tone(tone);
+    let button = |part: &str, message: Message, command: &'static str| {
+        let dispatch = Rc::clone(dispatch);
+        action_button(&approval_part_key(key, part), say(message), true, false, theme, move |state: &mut S| {
+            dispatch(state, UiIntent::Command(command));
+        })
+    };
+    let mut actions = row().key(approval_part_key(key, "actions")).gap(theme.space(2)).child(button(
+        "allow-once",
+        Message::ApprovalAllowOnce,
+        commands.allow_once,
+    ));
+    if let Some(always) = commands.allow_always {
+        actions = actions.child(button("allow-always", Message::ApprovalAllowAlways, always));
+    }
+    actions = actions.child(button("deny", Message::ApprovalDeny, commands.deny));
+    let mut banner = col()
+        .key(key)
+        .role(Role::Group.aria())
+        .label(say(Message::ApprovalBarLabel))
+        .w_full()
+        .gap(theme.space(2))
+        .padding(theme.space(3))
+        .radius(theme.radius())
+        .fill(theme.palette.panel_background.color())
+        .border(1.0, colors.foreground.color())
+        .child(status_badge(&approval_part_key(key, "risk"), say(Message::risk(facts.risk)), tone, theme))
+        .child(
+            text(facts.title.to_owned())
+                .key(approval_part_key(key, "title"))
+                .font(type_scale.strong(type_scale.body))
+                .color(theme.palette.text_primary.color())
+                .wrap(),
+        );
+    if !facts.scope_detail.is_empty() {
+        banner = banner.child(
+            text(facts.scope_detail.to_owned())
+                .key(approval_part_key(key, "detail"))
+                .font(type_scale.regular(type_scale.label))
+                .color(theme.palette.text_secondary.color())
+                .wrap(),
+        );
+    }
+    banner.child(actions)
+}
+
+#[allow(clippy::too_many_arguments, reason = "one rendered tab is these facts together")]
+fn tab_item<S, F>(
+    tablist: &'static str,
+    key: &str,
+    index: usize,
+    tab: &Choice,
+    label: String,
+    theme: &DesktopTheme,
+    dispatch: &Rc<F>,
+) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    let palette = &theme.palette;
+    let type_scale = &theme.typography;
+    let (fill, ink, style) = match (tab.enabled, tab.selected) {
+        (false, _) => (palette.window_background, palette.text_disabled, type_scale.regular(type_scale.label)),
+        (true, true) => (palette.canvas, palette.text_primary, type_scale.strong(type_scale.label)),
+        (true, false) => (palette.window_background, palette.text_secondary, type_scale.regular(type_scale.label)),
+    };
+    let item = el()
+        .key(key)
+        .role(Role::Tab.aria())
+        .label(label.clone())
+        .focusable(true)
+        .a11y_selected(tab.selected)
+        .disabled(!tab.enabled)
+        .padding(theme.space(2))
+        .radius(theme.radius())
+        .fill(fill.color())
+        .child(text(label).font(style).color(ink.color()).a11y_hidden());
+    if tab.enabled {
+        let dispatch = Rc::clone(dispatch);
+        item.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox: tablist, index }))
+    } else {
+        item
     }
 }
 
@@ -158,3 +370,6 @@ where
         option
     }
 }
+
+#[cfg(test)]
+mod tests;

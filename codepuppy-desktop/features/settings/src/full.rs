@@ -1,0 +1,1089 @@
+//! The full settings page: nine sections behind one tab list, covering every field of the eight
+//! preference groups, the manual service endpoints and the memory projection. It shows committed
+//! values and emits typed field actions; [`FullSettingsAction::edit_ui`] and
+//! [`FullSettingsAction::edit_endpoints`] build the candidate the settings domain validates and
+//! commits, each touching only the field it names.
+
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::settings::{
+    CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SettingsWriteError, SoundSettings,
+    TitlebarPosition,
+};
+use codepuppy_ui::{Choice, Command, Message, Node, ShortcutReport, ThemeChoice, UiIntent};
+
+use crate::{DocumentHealth, FONT_SIZES, ModelOption};
+
+/// The memory projection's item limit the document accepts.
+pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
+/// Limits the page offers; a committed limit outside the list is shown too.
+pub const MEMORY_LIMITS: [u32; 8] = [1, 3, 5, 10, 15, 20, 30, 40];
+
+const TABS_KEY: &str = "settings/tabs";
+const FOLLOWUP_KEY: &str = "settings/followup";
+const TITLEBAR_KEY: &str = "settings/titlebar";
+const FONT_SIZE_KEY: &str = "settings/font-size";
+const THEME_KEY: &str = "settings/theme";
+const NEW_CHAT_KEY: &str = "settings/new-chat";
+const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
+const KEYBINDS_RESET: &str = "settings.keybinds.reset";
+const FONTS_RESET: &str = "settings.fonts.reset";
+const OPEN_FILES_WITH_RESET: &str = "settings.open-files-with.reset";
+const AUTO_APPROVE_COMMAND: &str = "settings.auto-approve";
+const MEMORY_INJECT_COMMAND: &str = "settings.memory.inject";
+const MEMORY_SAVE: &str = "settings.memory.save";
+const MEMORY_RELOAD: &str = "settings.memory.reload";
+const ENDPOINTS_RESET: &str = "settings.endpoints.reset";
+const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
+const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
+
+/// One section of the page, in tab order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsSectionTab {
+    #[default]
+    General,
+    Appearance,
+    Keybinds,
+    Permissions,
+    Memory,
+    Models,
+    Notifications,
+    Sounds,
+    Endpoints,
+}
+
+impl SettingsSectionTab {
+    pub const ALL: [SettingsSectionTab; 9] = [
+        SettingsSectionTab::General,
+        SettingsSectionTab::Appearance,
+        SettingsSectionTab::Keybinds,
+        SettingsSectionTab::Permissions,
+        SettingsSectionTab::Memory,
+        SettingsSectionTab::Models,
+        SettingsSectionTab::Notifications,
+        SettingsSectionTab::Sounds,
+        SettingsSectionTab::Endpoints,
+    ];
+
+    /// The tab's name.
+    pub const fn message(self) -> Message {
+        match self {
+            Self::General => Message::SettingsTabGeneral,
+            Self::Appearance => Message::SettingsTabAppearance,
+            Self::Keybinds => Message::SettingsTabKeybinds,
+            Self::Permissions => Message::SettingsTabPermissions,
+            Self::Memory => Message::SettingsTabMemory,
+            Self::Models => Message::SettingsTabModels,
+            Self::Notifications => Message::SettingsTabNotifications,
+            Self::Sounds => Message::SettingsTabSounds,
+            Self::Endpoints => Message::SettingsTabEndpoints,
+        }
+    }
+
+    /// Key of the tab in the tab list.
+    pub const fn tab_key(self) -> &'static str {
+        match self {
+            Self::General => "settings/tab-general",
+            Self::Appearance => "settings/tab-appearance",
+            Self::Keybinds => "settings/tab-keybinds",
+            Self::Permissions => "settings/tab-permissions",
+            Self::Memory => "settings/tab-memory",
+            Self::Models => "settings/tab-models",
+            Self::Notifications => "settings/tab-notifications",
+            Self::Sounds => "settings/tab-sounds",
+            Self::Endpoints => "settings/tab-endpoints",
+        }
+    }
+
+    /// Key of the section's content.
+    pub const fn section_key(self) -> &'static str {
+        match self {
+            Self::General => "settings/section-general",
+            Self::Appearance => "settings/section-appearance",
+            Self::Keybinds => "settings/section-keybinds",
+            Self::Permissions => "settings/section-permissions",
+            Self::Memory => "settings/section-memory",
+            Self::Models => "settings/section-models",
+            Self::Notifications => "settings/section-notifications",
+            Self::Sounds => "settings/section-sounds",
+            Self::Endpoints => "settings/section-endpoints",
+        }
+    }
+}
+
+/// An on/off field of the general group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GeneralToggle {
+    AutoSave,
+    ReleaseNotes,
+    ShowFileTree,
+    ShowNavigation,
+    ShowSearch,
+    ShowStatus,
+    ShowTerminal,
+    ShowReasoningSummaries,
+    ShellToolPartsExpanded,
+    EditToolPartsExpanded,
+    ShowSessionProgressBar,
+    ShowCustomAgents,
+    ShouldDisplayTabsToast,
+}
+
+impl GeneralToggle {
+    pub const ALL: [GeneralToggle; 13] = [
+        GeneralToggle::AutoSave,
+        GeneralToggle::ReleaseNotes,
+        GeneralToggle::ShowFileTree,
+        GeneralToggle::ShowNavigation,
+        GeneralToggle::ShowSearch,
+        GeneralToggle::ShowStatus,
+        GeneralToggle::ShowTerminal,
+        GeneralToggle::ShowReasoningSummaries,
+        GeneralToggle::ShellToolPartsExpanded,
+        GeneralToggle::EditToolPartsExpanded,
+        GeneralToggle::ShowSessionProgressBar,
+        GeneralToggle::ShowCustomAgents,
+        GeneralToggle::ShouldDisplayTabsToast,
+    ];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::AutoSave => "settings/auto-save",
+            Self::ReleaseNotes => "settings/release-notes",
+            Self::ShowFileTree => "settings/show-file-tree",
+            Self::ShowNavigation => "settings/show-navigation",
+            Self::ShowSearch => "settings/show-search",
+            Self::ShowStatus => "settings/show-status",
+            Self::ShowTerminal => "settings/show-terminal",
+            Self::ShowReasoningSummaries => "settings/show-reasoning-summaries",
+            Self::ShellToolPartsExpanded => "settings/shell-tool-expanded",
+            Self::EditToolPartsExpanded => "settings/edit-tool-expanded",
+            Self::ShowSessionProgressBar => "settings/show-session-progress",
+            Self::ShowCustomAgents => "settings/show-custom-agents",
+            Self::ShouldDisplayTabsToast => "settings/tabs-toast",
+        }
+    }
+
+    /// Command id of the field's switch.
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::AutoSave => crate::AUTO_SAVE_COMMAND,
+            Self::ReleaseNotes => "settings.release-notes",
+            Self::ShowFileTree => "settings.show-file-tree",
+            Self::ShowNavigation => "settings.show-navigation",
+            Self::ShowSearch => "settings.show-search",
+            Self::ShowStatus => "settings.show-status",
+            Self::ShowTerminal => "settings.show-terminal",
+            Self::ShowReasoningSummaries => "settings.show-reasoning-summaries",
+            Self::ShellToolPartsExpanded => "settings.shell-tool-expanded",
+            Self::EditToolPartsExpanded => "settings.edit-tool-expanded",
+            Self::ShowSessionProgressBar => "settings.show-session-progress",
+            Self::ShowCustomAgents => "settings.show-custom-agents",
+            Self::ShouldDisplayTabsToast => "settings.tabs-toast",
+        }
+    }
+
+    const fn message(self) -> Message {
+        match self {
+            Self::AutoSave => Message::SettingsAutoSaveLabel,
+            Self::ReleaseNotes => Message::SettingsReleaseNotes,
+            Self::ShowFileTree => Message::SettingsShowFileTree,
+            Self::ShowNavigation => Message::SettingsShowNavigation,
+            Self::ShowSearch => Message::SettingsShowSearch,
+            Self::ShowStatus => Message::SettingsShowStatus,
+            Self::ShowTerminal => Message::SettingsShowTerminal,
+            Self::ShowReasoningSummaries => Message::SettingsShowReasoningSummaries,
+            Self::ShellToolPartsExpanded => Message::SettingsShellToolExpanded,
+            Self::EditToolPartsExpanded => Message::SettingsEditToolExpanded,
+            Self::ShowSessionProgressBar => Message::SettingsShowSessionProgress,
+            Self::ShowCustomAgents => Message::SettingsShowCustomAgents,
+            Self::ShouldDisplayTabsToast => Message::SettingsTabsToast,
+        }
+    }
+
+    /// The field's committed value.
+    pub const fn get(self, general: &GeneralSettings) -> bool {
+        match self {
+            Self::AutoSave => general.auto_save,
+            Self::ReleaseNotes => general.release_notes,
+            Self::ShowFileTree => general.show_file_tree,
+            Self::ShowNavigation => general.show_navigation,
+            Self::ShowSearch => general.show_search,
+            Self::ShowStatus => general.show_status,
+            Self::ShowTerminal => general.show_terminal,
+            Self::ShowReasoningSummaries => general.show_reasoning_summaries,
+            Self::ShellToolPartsExpanded => general.shell_tool_parts_expanded,
+            Self::EditToolPartsExpanded => general.edit_tool_parts_expanded,
+            Self::ShowSessionProgressBar => general.show_session_progress_bar,
+            Self::ShowCustomAgents => general.show_custom_agents,
+            Self::ShouldDisplayTabsToast => general.should_display_tabs_toast,
+        }
+    }
+
+    fn slot(self, general: &mut GeneralSettings) -> &mut bool {
+        match self {
+            Self::AutoSave => &mut general.auto_save,
+            Self::ReleaseNotes => &mut general.release_notes,
+            Self::ShowFileTree => &mut general.show_file_tree,
+            Self::ShowNavigation => &mut general.show_navigation,
+            Self::ShowSearch => &mut general.show_search,
+            Self::ShowStatus => &mut general.show_status,
+            Self::ShowTerminal => &mut general.show_terminal,
+            Self::ShowReasoningSummaries => &mut general.show_reasoning_summaries,
+            Self::ShellToolPartsExpanded => &mut general.shell_tool_parts_expanded,
+            Self::EditToolPartsExpanded => &mut general.edit_tool_parts_expanded,
+            Self::ShowSessionProgressBar => &mut general.show_session_progress_bar,
+            Self::ShowCustomAgents => &mut general.show_custom_agents,
+            Self::ShouldDisplayTabsToast => &mut general.should_display_tabs_toast,
+        }
+    }
+}
+
+/// A font family field of the appearance group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontSlot {
+    Sans,
+    Mono,
+    Terminal,
+}
+
+impl FontSlot {
+    pub const ALL: [FontSlot; 3] = [FontSlot::Sans, FontSlot::Mono, FontSlot::Terminal];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Sans => "settings/font-sans",
+            Self::Mono => "settings/font-mono",
+            Self::Terminal => "settings/font-terminal",
+        }
+    }
+
+    const fn message(self) -> Message {
+        match self {
+            Self::Sans => Message::SettingsFontSans,
+            Self::Mono => Message::SettingsFontMono,
+            Self::Terminal => Message::SettingsFontTerminal,
+        }
+    }
+
+    fn slot(self, ui: &mut CodePuppySettings) -> &mut String {
+        match self {
+            Self::Sans => &mut ui.appearance.sans,
+            Self::Mono => &mut ui.appearance.mono,
+            Self::Terminal => &mut ui.appearance.terminal,
+        }
+    }
+
+    fn value(self, ui: &CodePuppySettings) -> &str {
+        match self {
+            Self::Sans => &ui.appearance.sans,
+            Self::Mono => &ui.appearance.mono,
+            Self::Terminal => &ui.appearance.terminal,
+        }
+    }
+}
+
+/// An event the user can be told about, by notification and by sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AlertKind {
+    /// An answer finished.
+    Agent,
+    /// A tool request needs approval.
+    Permissions,
+    Errors,
+}
+
+impl AlertKind {
+    pub const ALL: [AlertKind; 3] = [AlertKind::Agent, AlertKind::Permissions, AlertKind::Errors];
+
+    const fn notify_key(self) -> &'static str {
+        match self {
+            Self::Agent => "settings/notify-agent",
+            Self::Permissions => "settings/notify-permissions",
+            Self::Errors => "settings/notify-errors",
+        }
+    }
+
+    /// Command id of the notification switch.
+    pub const fn notify_command(self) -> &'static str {
+        match self {
+            Self::Agent => "settings.notify.agent",
+            Self::Permissions => "settings.notify.permissions",
+            Self::Errors => "settings.notify.errors",
+        }
+    }
+
+    const fn notify_message(self) -> Message {
+        match self {
+            Self::Agent => Message::SettingsNotifyAgent,
+            Self::Permissions => Message::SettingsNotifyPermissions,
+            Self::Errors => Message::SettingsNotifyErrors,
+        }
+    }
+
+    const fn sound_switch_key(self) -> &'static str {
+        match self {
+            Self::Agent => "settings/sound-agent-enabled",
+            Self::Permissions => "settings/sound-permissions-enabled",
+            Self::Errors => "settings/sound-errors-enabled",
+        }
+    }
+
+    /// Command id of the sound switch.
+    pub const fn sound_command(self) -> &'static str {
+        match self {
+            Self::Agent => "settings.sound.agent-enabled",
+            Self::Permissions => "settings.sound.permissions-enabled",
+            Self::Errors => "settings.sound.errors-enabled",
+        }
+    }
+
+    const fn sound_switch_message(self) -> Message {
+        match self {
+            Self::Agent => Message::SettingsSoundAgentEnabled,
+            Self::Permissions => Message::SettingsSoundPermissionsEnabled,
+            Self::Errors => Message::SettingsSoundErrorsEnabled,
+        }
+    }
+
+    const fn sound_list_key(self) -> &'static str {
+        match self {
+            Self::Agent => "settings/sound-agent",
+            Self::Permissions => "settings/sound-permissions",
+            Self::Errors => "settings/sound-errors",
+        }
+    }
+
+    const fn sound_list_message(self) -> Message {
+        match self {
+            Self::Agent => Message::SettingsSoundAgent,
+            Self::Permissions => Message::SettingsSoundPermissions,
+            Self::Errors => Message::SettingsSoundErrors,
+        }
+    }
+
+    const fn notified(self, notifications: &NotificationSettings) -> bool {
+        match self {
+            Self::Agent => notifications.agent,
+            Self::Permissions => notifications.permissions,
+            Self::Errors => notifications.errors,
+        }
+    }
+
+    const fn sound_enabled(self, sounds: &SoundSettings) -> bool {
+        match self {
+            Self::Agent => sounds.agent_enabled,
+            Self::Permissions => sounds.permissions_enabled,
+            Self::Errors => sounds.errors_enabled,
+        }
+    }
+
+    fn sound(self, sounds: &SoundSettings) -> &str {
+        match self {
+            Self::Agent => &sounds.agent,
+            Self::Permissions => &sounds.permissions,
+            Self::Errors => &sounds.errors,
+        }
+    }
+}
+
+/// A manually overridable service endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EndpointKind {
+    Web,
+    Platform,
+    Account,
+    Cloud,
+    Mcp,
+}
+
+impl EndpointKind {
+    pub const ALL: [EndpointKind; 5] =
+        [EndpointKind::Web, EndpointKind::Platform, EndpointKind::Account, EndpointKind::Cloud, EndpointKind::Mcp];
+
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Web => "settings/endpoint-web",
+            Self::Platform => "settings/endpoint-platform",
+            Self::Account => "settings/endpoint-account",
+            Self::Cloud => "settings/endpoint-cloud",
+            Self::Mcp => "settings/endpoint-mcp",
+        }
+    }
+
+    const fn message(self) -> Message {
+        match self {
+            Self::Web => Message::SettingsEndpointWeb,
+            Self::Platform => Message::SettingsEndpointPlatform,
+            Self::Account => Message::SettingsEndpointAccount,
+            Self::Cloud => Message::SettingsEndpointCloud,
+            Self::Mcp => Message::SettingsEndpointMcp,
+        }
+    }
+
+    /// The override in effect for this endpoint, if any.
+    pub const fn get(self, endpoints: &EndpointOverridesV1) -> Option<&String> {
+        match self {
+            Self::Web => endpoints.web.as_ref(),
+            Self::Platform => endpoints.platform.as_ref(),
+            Self::Account => endpoints.account.as_ref(),
+            Self::Cloud => endpoints.cloud.as_ref(),
+            Self::Mcp => endpoints.mcp.as_ref(),
+        }
+    }
+
+    fn slot(self, endpoints: &mut EndpointOverridesV1) -> &mut Option<String> {
+        match self {
+            Self::Web => &mut endpoints.web,
+            Self::Platform => &mut endpoints.platform,
+            Self::Account => &mut endpoints.account,
+            Self::Cloud => &mut endpoints.cloud,
+            Self::Mcp => &mut endpoints.mcp,
+        }
+    }
+}
+
+/// Whether the memory projection shown matches what conversations receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryProjectionStatus {
+    Synced,
+    /// An edit is being written.
+    Pending,
+    /// The memory changed elsewhere since it was shown; saving would overwrite that change.
+    Conflict,
+    /// It cannot be read.
+    Unavailable,
+}
+
+/// The memory projection as the memory domain publishes it, with the window's draft of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryProjectionView {
+    pub status: MemoryProjectionStatus,
+    /// The text shown and edited (the window's draft once the user types).
+    pub text: String,
+}
+
+impl MemoryProjectionView {
+    const fn message(&self) -> Message {
+        match self.status {
+            MemoryProjectionStatus::Synced => Message::SettingsMemorySynced,
+            MemoryProjectionStatus::Pending => Message::SettingsMemoryPending,
+            MemoryProjectionStatus::Conflict => Message::SettingsMemoryConflict,
+            MemoryProjectionStatus::Unavailable => Message::SettingsMemoryUnavailable,
+        }
+    }
+
+    const fn can_save(&self) -> bool {
+        matches!(self.status, MemoryProjectionStatus::Synced)
+    }
+}
+
+/// Everything the full page shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FullSettingsProps {
+    pub section: SettingsSectionTab,
+    pub health: DocumentHealth,
+    /// The committed preferences; `None` while no valid UI authority is readable.
+    pub settings: Option<CodePuppySettings>,
+    /// The manual endpoints; `None` while the document cannot be read.
+    pub endpoints: Option<EndpointOverridesV1>,
+    pub memory: MemoryProjectionView,
+    /// The window's own theme choice.
+    pub theme: ThemeChoice,
+    pub revision: Option<String>,
+    pub last_error: Option<SettingsWriteError>,
+    pub new_chat_options: Vec<ModelOption>,
+    /// Sound ids the page offers; a committed sound outside the list is shown too.
+    pub sound_options: Vec<String>,
+    /// The shortcut list of the platform the window runs on, built from `settings.keybinds`.
+    pub shortcuts: ShortcutReport,
+}
+
+/// What a press on the full page asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullSettingsAction {
+    SelectSection(SettingsSectionTab),
+    SetGeneral(GeneralToggle, bool),
+    SetFollowup(PromptDelivery),
+    SetTitlebar(TitlebarPosition),
+    /// Editor bundle id; empty means the system default.
+    SetOpenFilesWith(String),
+    SetFontSize(u32),
+    /// Font family; empty means the default.
+    SetFont(FontSlot, String),
+    /// Every font family back to the default.
+    ResetFonts,
+    /// The window's own theme; nothing is written.
+    SetTheme(ThemeChoice),
+    /// Drops the overrides of every listed command; overrides of other surfaces are kept.
+    ResetKeybinds,
+    SetAutoApprove(bool),
+    SetMemoryInject(bool),
+    SetMemoryMaxItems(u32),
+    /// Write the shown memory text.
+    SaveMemory(String),
+    /// Throw away the draft and show the memory as it is now.
+    ReloadMemory,
+    /// `provider/model`, or empty for automatic.
+    SetNewChatModel(String),
+    SetNotification(AlertKind, bool),
+    SetSoundEnabled(AlertKind, bool),
+    SetSound(AlertKind, String),
+    /// `None` returns the endpoint to its default.
+    SetEndpoint(EndpointKind, Option<String>),
+    ResetEndpoints,
+    /// Explicit repair: back up the unusable document, then rebuild it.
+    Repair,
+}
+
+impl FullSettingsAction {
+    /// Applies this action to the `ui` candidate, touching only the field it names. Returns false
+    /// (and leaves `ui` untouched) when the action does not edit the `ui` section or its value is
+    /// out of range.
+    pub fn edit_ui(&self, ui: &mut CodePuppySettings) -> bool {
+        match self {
+            Self::SetGeneral(toggle, on) => *toggle.slot(&mut ui.general) = *on,
+            Self::SetFollowup(delivery) => ui.general.followup = *delivery,
+            Self::SetTitlebar(position) => ui.general.mobile_titlebar_position = *position,
+            Self::SetOpenFilesWith(bundle) => ui.general.open_files_with.clone_from(bundle),
+            Self::SetFontSize(size) => ui.appearance.font_size = *size,
+            Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
+            Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
+            Self::ResetKeybinds => ui.keybinds.retain(|id, _| Command::from_id_str(id).is_none()),
+            Self::SetAutoApprove(on) => ui.permissions.auto_approve = *on,
+            Self::SetMemoryInject(on) => ui.memory.inject = *on,
+            Self::SetMemoryMaxItems(limit) if MEMORY_MAX_ITEMS.contains(limit) => ui.memory.max_items = *limit,
+            Self::SetNewChatModel(reference) => ui.models.new_chat.clone_from(reference),
+            Self::SetNotification(kind, on) => match kind {
+                AlertKind::Agent => ui.notifications.agent = *on,
+                AlertKind::Permissions => ui.notifications.permissions = *on,
+                AlertKind::Errors => ui.notifications.errors = *on,
+            },
+            Self::SetSoundEnabled(kind, on) => match kind {
+                AlertKind::Agent => ui.sounds.agent_enabled = *on,
+                AlertKind::Permissions => ui.sounds.permissions_enabled = *on,
+                AlertKind::Errors => ui.sounds.errors_enabled = *on,
+            },
+            Self::SetSound(kind, sound) => match kind {
+                AlertKind::Agent => ui.sounds.agent.clone_from(sound),
+                AlertKind::Permissions => ui.sounds.permissions.clone_from(sound),
+                AlertKind::Errors => ui.sounds.errors.clone_from(sound),
+            },
+            Self::SelectSection(_)
+            | Self::SetTheme(_)
+            | Self::SetMemoryMaxItems(_)
+            | Self::SaveMemory(_)
+            | Self::ReloadMemory
+            | Self::SetEndpoint(..)
+            | Self::ResetEndpoints
+            | Self::Repair => return false,
+        }
+        true
+    }
+
+    /// Applies this action to the manual endpoints, touching only the endpoint it names. Returns
+    /// false when the action does not edit endpoints. A blank override means the default.
+    pub fn edit_endpoints(&self, endpoints: &mut EndpointOverridesV1) -> bool {
+        match self {
+            Self::SetEndpoint(kind, url) => {
+                *kind.slot(endpoints) = url.as_deref().map(str::trim).filter(|url| !url.is_empty()).map(str::to_owned);
+            }
+            Self::ResetEndpoints => EndpointKind::ALL.into_iter().for_each(|kind| *kind.slot(endpoints) = None),
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn listbox(key: &'static str, message: Message, choices: Vec<Choice>) -> Node {
+    Node::Listbox { key, message: message.key(), choices }
+}
+
+/// `options` followed by `committed` when it is not among them, both as is.
+fn with_committed(options: &[String], committed: &str) -> Vec<String> {
+    let mut values = options.to_vec();
+    if !committed.is_empty() && !values.iter().any(|value| value == committed) {
+        values.push(committed.to_owned());
+    }
+    values
+}
+
+fn numbers_with(offered: &[u32], committed: Option<u32>) -> Vec<u32> {
+    let mut numbers = offered.to_vec();
+    if let Some(value) = committed.filter(|value| !numbers.contains(value)) {
+        numbers.push(value);
+        numbers.sort_unstable();
+    }
+    numbers
+}
+
+fn memory_limits(committed: Option<u32>) -> Vec<u32> {
+    numbers_with(&MEMORY_LIMITS, committed)
+}
+
+fn general(ui: &CodePuppySettings) -> Vec<Node> {
+    let mut nodes: Vec<Node> = GeneralToggle::ALL
+        .into_iter()
+        .map(|toggle| Node::Switch {
+            key: toggle.key(),
+            message: toggle.message().key(),
+            on: toggle.get(&ui.general),
+            command: toggle.command(),
+        })
+        .collect();
+    nodes.push(listbox(
+        FOLLOWUP_KEY,
+        Message::SettingsFollowupLabel,
+        FOLLOWUPS
+            .into_iter()
+            .map(|delivery| {
+                let key = if delivery == PromptDelivery::Queue {
+                    "settings/followup-queue"
+                } else {
+                    "settings/followup-steer"
+                };
+                Choice::message(key, Message::followup(delivery).key(), ui.general.followup == delivery, true)
+            })
+            .collect(),
+    ));
+    nodes.push(listbox(
+        TITLEBAR_KEY,
+        Message::SettingsTitlebarLabel,
+        TITLEBARS
+            .into_iter()
+            .map(|position| {
+                let (key, message) = match position {
+                    TitlebarPosition::Top => ("settings/titlebar-top", Message::SettingsTitlebarTop),
+                    TitlebarPosition::Bottom => ("settings/titlebar-bottom", Message::SettingsTitlebarBottom),
+                };
+                Choice::message(key, message.key(), ui.general.mobile_titlebar_position == position, true)
+            })
+            .collect(),
+    ));
+    nodes.push(Node::TextInput {
+        key: "settings/open-files-with",
+        label_message: Message::SettingsOpenFilesWith.key(),
+        value: ui.general.open_files_with.clone(),
+        placeholder_message: Message::SettingsOpenFilesWithDefault.key(),
+        editable: true,
+    });
+    nodes.push(Node::Button {
+        key: "settings/open-files-with-reset",
+        message: Message::SettingsOpenFilesWithReset.key(),
+        command: OPEN_FILES_WITH_RESET,
+        enabled: !ui.general.open_files_with.is_empty(),
+    });
+    nodes
+}
+
+fn theme_control(theme: ThemeChoice) -> Node {
+    listbox(
+        THEME_KEY,
+        Message::SettingsThemeLabel,
+        ThemeChoice::ALL
+            .into_iter()
+            .map(|choice| {
+                Choice::message("settings/theme-option", Message::theme_choice(choice).key(), choice == theme, true)
+            })
+            .collect(),
+    )
+}
+
+fn appearance(ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if let Some(ui) = ui {
+        let size = ui.appearance.font_size;
+        nodes.push(listbox(
+            FONT_SIZE_KEY,
+            Message::SettingsFontSizeLabel,
+            numbers_with(&FONT_SIZES, Some(size))
+                .into_iter()
+                .map(|value| Choice::text("settings/font-size-option", value.to_string(), value == size, true))
+                .collect(),
+        ));
+        for slot in FontSlot::ALL {
+            nodes.push(Node::TextInput {
+                key: slot.key(),
+                label_message: slot.message().key(),
+                value: slot.value(ui).to_owned(),
+                placeholder_message: Message::SettingsFontDefault.key(),
+                editable: true,
+            });
+        }
+        nodes.push(Node::Button {
+            key: "settings/fonts-reset",
+            message: Message::SettingsFontReset.key(),
+            command: FONTS_RESET,
+            enabled: FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()),
+        });
+    }
+    // The window theme works even when the document cannot be read.
+    nodes.push(theme_control(theme));
+    nodes
+}
+
+/// Key of the row showing `command`'s shortcut.
+const fn shortcut_row_key(command: Command) -> &'static str {
+    match command {
+        Command::SurfaceConversation => "settings/keybind-mode-chat",
+        Command::SurfaceModels => "settings/keybind-mode-models",
+        Command::SurfaceSettings => "settings/keybind-settings-open",
+        Command::ModelPickerToggle => "settings/keybind-models-picker",
+        Command::ConversationSend => "settings/keybind-send",
+        Command::ConversationSendQueue => "settings/keybind-send-queue",
+        Command::ConversationSendSteer => "settings/keybind-send-steer",
+        Command::ConversationReconcile => "settings/keybind-reconcile",
+        Command::ThemeToggle => "settings/keybind-theme",
+        Command::SettingsRepair => "settings/keybind-repair",
+        Command::WorkspaceChoose => "settings/keybind-workspace",
+        Command::AccountSignIn => "settings/keybind-sign-in",
+    }
+}
+
+fn keybinds(shortcuts: &ShortcutReport) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if !shortcuts.invalid.is_empty() {
+        nodes.push(Node::Alert { key: "settings/keybinds-invalid", message: Message::SettingsKeybindsInvalid.key() });
+    }
+    if !shortcuts.conflicts.is_empty() {
+        nodes.push(Node::Alert { key: "settings/keybinds-conflict", message: Message::SettingsKeybindsConflict.key() });
+    }
+    if shortcuts.invalid.is_empty() && shortcuts.conflicts.is_empty() {
+        nodes.push(Node::Notice { key: "settings/keybinds-valid", message: Message::SettingsKeybindsValid.key() });
+    }
+    // Each row is a read-only field named by the command, showing its chord.
+    let rows: Vec<Node> = shortcuts
+        .rows
+        .iter()
+        .map(|row| Node::TextInput {
+            key: shortcut_row_key(row.command),
+            label_message: row.command.label().key(),
+            value: row.chord.clone(),
+            placeholder_message: Message::SettingsKeybindUnbound.key(),
+            editable: false,
+        })
+        .collect();
+    nodes.push(Node::VirtualList {
+        key: "settings/keybinds",
+        label_message: Message::SettingsKeybindsLabel.key(),
+        total_count: rows.len(),
+        viewport_start: 0,
+        items: rows,
+    });
+    nodes.push(Node::Button {
+        key: "settings/keybinds-reset",
+        message: Message::SettingsKeybindsReset.key(),
+        command: KEYBINDS_RESET,
+        enabled: shortcuts.has_overrides(),
+    });
+    nodes
+}
+
+fn permissions(ui: &CodePuppySettings) -> Vec<Node> {
+    vec![
+        Node::Switch {
+            key: "settings/auto-approve",
+            message: Message::SettingsAutoApprove.key(),
+            on: ui.permissions.auto_approve,
+            command: AUTO_APPROVE_COMMAND,
+        },
+        Node::Notice { key: "settings/auto-approve-hint", message: Message::SettingsAutoApproveHint.key() },
+    ]
+}
+
+fn memory(ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    if let Some(ui) = ui {
+        nodes.push(Node::Switch {
+            key: "settings/memory-inject",
+            message: Message::SettingsMemoryInject.key(),
+            on: ui.memory.inject,
+            command: MEMORY_INJECT_COMMAND,
+        });
+        let committed = ui.memory.max_items;
+        nodes.push(listbox(
+            MEMORY_LIMIT_KEY,
+            Message::SettingsMemoryMaxItems,
+            memory_limits(Some(committed))
+                .into_iter()
+                .map(|limit| {
+                    Choice::text(
+                        "settings/memory-max-items-option",
+                        limit.to_string(),
+                        limit == committed,
+                        MEMORY_MAX_ITEMS.contains(&limit),
+                    )
+                })
+                .collect(),
+        ));
+    }
+    let status = projection.message().key();
+    nodes.push(match projection.status {
+        MemoryProjectionStatus::Synced | MemoryProjectionStatus::Pending => {
+            Node::Notice { key: "settings/memory-status", message: status }
+        }
+        MemoryProjectionStatus::Conflict | MemoryProjectionStatus::Unavailable => {
+            Node::Alert { key: "settings/memory-status", message: status }
+        }
+    });
+    nodes.push(Node::TextInput {
+        key: "settings/memory-text",
+        label_message: Message::SettingsMemoryText.key(),
+        value: projection.text.clone(),
+        placeholder_message: Message::SettingsMemoryTextPlaceholder.key(),
+        editable: projection.status != MemoryProjectionStatus::Unavailable,
+    });
+    nodes.push(Node::Row {
+        key: "settings/memory-actions",
+        children: vec![
+            Node::Button {
+                key: "settings/memory-save",
+                message: Message::SettingsMemorySave.key(),
+                command: MEMORY_SAVE,
+                enabled: projection.can_save(),
+            },
+            Node::Button {
+                key: "settings/memory-reload",
+                message: Message::SettingsMemoryReload.key(),
+                command: MEMORY_RELOAD,
+                enabled: projection.status != MemoryProjectionStatus::Pending,
+            },
+        ],
+    });
+    nodes
+}
+
+/// `provider/model` references of the new-chat list after "automatic", in order. A committed
+/// reference the models domain no longer lists is kept visible (and chosen) as is.
+fn new_chat_references(options: &[ModelOption], committed: &str) -> Vec<String> {
+    let listed: Vec<String> = options.iter().map(|option| option.reference.clone()).collect();
+    with_committed(&listed, committed)
+}
+
+fn models(ui: &CodePuppySettings, options: &[ModelOption]) -> Vec<Node> {
+    let committed = ui.models.new_chat.as_str();
+    let mut choices = vec![Choice::message(
+        "settings/new-chat-automatic",
+        Message::SettingsNewChatModelAutomatic.key(),
+        committed.is_empty(),
+        true,
+    )];
+    for reference in new_chat_references(options, committed) {
+        let listed = options.iter().find(|option| option.reference == reference);
+        let name = listed.map_or_else(|| reference.clone(), |option| option.name.clone());
+        choices.push(Choice::text("settings/new-chat-option", name, committed == reference, listed.is_some()));
+    }
+    vec![listbox(NEW_CHAT_KEY, Message::SettingsNewChatModelLabel, choices)]
+}
+
+fn notifications(ui: &CodePuppySettings) -> Vec<Node> {
+    AlertKind::ALL
+        .into_iter()
+        .map(|kind| Node::Switch {
+            key: kind.notify_key(),
+            message: kind.notify_message().key(),
+            on: kind.notified(&ui.notifications),
+            command: kind.notify_command(),
+        })
+        .collect()
+}
+
+fn sounds(ui: &CodePuppySettings, options: &[String]) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    for kind in AlertKind::ALL {
+        let enabled = kind.sound_enabled(&ui.sounds);
+        nodes.push(Node::Switch {
+            key: kind.sound_switch_key(),
+            message: kind.sound_switch_message().key(),
+            on: enabled,
+            command: kind.sound_command(),
+        });
+        let committed = kind.sound(&ui.sounds);
+        nodes.push(listbox(
+            kind.sound_list_key(),
+            kind.sound_list_message(),
+            with_committed(options, committed)
+                .into_iter()
+                .map(|sound| {
+                    let selected = sound == committed;
+                    let offered = options.contains(&sound);
+                    Choice::text("settings/sound-option", sound, selected, enabled && offered)
+                })
+                .collect(),
+        ));
+    }
+    nodes
+}
+
+fn endpoints(overrides: &EndpointOverridesV1) -> Vec<Node> {
+    let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
+    let mut nodes =
+        vec![Node::Notice { key: "settings/endpoints-intro", message: Message::SettingsEndpointsIntro.key() }];
+    nodes.push(if manual {
+        Node::Alert { key: "settings/endpoints-status", message: Message::SettingsEndpointsManual.key() }
+    } else {
+        Node::Notice { key: "settings/endpoints-status", message: Message::SettingsEndpointsDefault.key() }
+    });
+    for kind in EndpointKind::ALL {
+        nodes.push(Node::TextInput {
+            key: kind.key(),
+            label_message: kind.message().key(),
+            value: kind.get(overrides).cloned().unwrap_or_default(),
+            placeholder_message: Message::SettingsEndpointDefault.key(),
+            editable: true,
+        });
+    }
+    nodes.push(Node::Button {
+        key: "settings/endpoints-reset",
+        message: Message::SettingsEndpointsReset.key(),
+        command: ENDPOINTS_RESET,
+        enabled: manual,
+    });
+    nodes
+}
+
+fn section_body(props: &FullSettingsProps) -> Vec<Node> {
+    let ui = props.settings.as_ref();
+    match props.section {
+        SettingsSectionTab::General => ui.map(general).unwrap_or_default(),
+        SettingsSectionTab::Appearance => appearance(ui, props.theme),
+        SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
+        SettingsSectionTab::Permissions => ui.map(permissions).unwrap_or_default(),
+        SettingsSectionTab::Memory => memory(ui, &props.memory),
+        SettingsSectionTab::Models => ui.map(|ui| models(ui, &props.new_chat_options)).unwrap_or_default(),
+        SettingsSectionTab::Notifications => ui.map(notifications).unwrap_or_default(),
+        SettingsSectionTab::Sounds => ui.map(|ui| sounds(ui, &props.sound_options)).unwrap_or_default(),
+        SettingsSectionTab::Endpoints => props.endpoints.as_ref().map(endpoints).unwrap_or_default(),
+    }
+}
+
+/// The full settings page.
+pub fn view_full(props: &FullSettingsProps) -> Node {
+    let mut children = vec![
+        Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
+        Node::Tabs {
+            key: TABS_KEY,
+            label_message: Message::SettingsSectionsLabel.key(),
+            tabs: SettingsSectionTab::ALL
+                .into_iter()
+                .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == props.section, true))
+                .collect(),
+        },
+    ];
+    children.extend(crate::health_notice(props.health));
+    children.push(Node::Section {
+        key: props.section.section_key(),
+        title_message: props.section.message().key(),
+        children: section_body(props),
+    });
+    if let Some(revision) = &props.revision {
+        children.push(Node::Text { key: "settings/revision", text: revision.clone() });
+    }
+    if let Some(error) = props.last_error {
+        children.push(Node::Alert { key: "settings/error", message: Message::settings_error(error).key() });
+    }
+    children.push(Node::Button {
+        key: "settings/repair",
+        message: Message::SettingsRepair.key(),
+        command: Command::SettingsRepair.id_str(),
+        enabled: repairable(props.health),
+    });
+    Node::Column { key: "settings/root", children }
+}
+
+/// Repair rebuilds an unusable document; it is offered only then.
+const fn repairable(health: DocumentHealth) -> bool {
+    matches!(health, DocumentHealth::UiInvalid | DocumentHealth::Corrupt)
+}
+
+fn command_action(props: &FullSettingsProps, id: &str) -> Option<FullSettingsAction> {
+    if Command::from_id_str(id) == Some(Command::SettingsRepair) {
+        return repairable(props.health).then_some(FullSettingsAction::Repair);
+    }
+    match id {
+        MEMORY_SAVE => {
+            return props.memory.can_save().then(|| FullSettingsAction::SaveMemory(props.memory.text.clone()));
+        }
+        MEMORY_RELOAD => {
+            return (props.memory.status != MemoryProjectionStatus::Pending)
+                .then_some(FullSettingsAction::ReloadMemory);
+        }
+        ENDPOINTS_RESET => {
+            let overrides = props.endpoints.as_ref()?;
+            let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
+            return manual.then_some(FullSettingsAction::ResetEndpoints);
+        }
+        _ => {}
+    }
+    let ui = props.settings.as_ref()?;
+    if let Some(toggle) = GeneralToggle::ALL.into_iter().find(|toggle| toggle.command() == id) {
+        return Some(FullSettingsAction::SetGeneral(toggle, !toggle.get(&ui.general)));
+    }
+    if let Some(kind) = AlertKind::ALL.into_iter().find(|kind| kind.notify_command() == id) {
+        return Some(FullSettingsAction::SetNotification(kind, !kind.notified(&ui.notifications)));
+    }
+    if let Some(kind) = AlertKind::ALL.into_iter().find(|kind| kind.sound_command() == id) {
+        return Some(FullSettingsAction::SetSoundEnabled(kind, !kind.sound_enabled(&ui.sounds)));
+    }
+    match id {
+        AUTO_APPROVE_COMMAND => Some(FullSettingsAction::SetAutoApprove(!ui.permissions.auto_approve)),
+        MEMORY_INJECT_COMMAND => Some(FullSettingsAction::SetMemoryInject(!ui.memory.inject)),
+        KEYBINDS_RESET => props.shortcuts.has_overrides().then_some(FullSettingsAction::ResetKeybinds),
+        FONTS_RESET => {
+            FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()).then_some(FullSettingsAction::ResetFonts)
+        }
+        OPEN_FILES_WITH_RESET => {
+            (!ui.general.open_files_with.is_empty()).then(|| FullSettingsAction::SetOpenFilesWith(String::new()))
+        }
+        _ => None,
+    }
+}
+
+fn choose_action(props: &FullSettingsProps, listbox: &str, index: usize) -> Option<FullSettingsAction> {
+    match listbox {
+        TABS_KEY => return SettingsSectionTab::ALL.get(index).copied().map(FullSettingsAction::SelectSection),
+        THEME_KEY => return ThemeChoice::ALL.get(index).copied().map(FullSettingsAction::SetTheme),
+        _ => {}
+    }
+    let ui = props.settings.as_ref()?;
+    match listbox {
+        FOLLOWUP_KEY => FOLLOWUPS.get(index).copied().map(FullSettingsAction::SetFollowup),
+        TITLEBAR_KEY => TITLEBARS.get(index).copied().map(FullSettingsAction::SetTitlebar),
+        FONT_SIZE_KEY => numbers_with(&FONT_SIZES, Some(ui.appearance.font_size))
+            .get(index)
+            .copied()
+            .map(FullSettingsAction::SetFontSize),
+        MEMORY_LIMIT_KEY => memory_limits(Some(ui.memory.max_items))
+            .get(index)
+            .copied()
+            .filter(|limit| MEMORY_MAX_ITEMS.contains(limit))
+            .map(FullSettingsAction::SetMemoryMaxItems),
+        NEW_CHAT_KEY if index == 0 => Some(FullSettingsAction::SetNewChatModel(String::new())),
+        NEW_CHAT_KEY => {
+            let reference =
+                new_chat_references(&props.new_chat_options, &ui.models.new_chat).get(index.checked_sub(1)?)?.clone();
+            props
+                .new_chat_options
+                .iter()
+                .any(|option| option.reference == reference)
+                .then_some(FullSettingsAction::SetNewChatModel(reference))
+        }
+        _ => {
+            let kind = AlertKind::ALL.into_iter().find(|kind| kind.sound_list_key() == listbox)?;
+            let sound = with_committed(&props.sound_options, kind.sound(&ui.sounds)).get(index)?.clone();
+            (kind.sound_enabled(&ui.sounds) && props.sound_options.contains(&sound))
+                .then_some(FullSettingsAction::SetSound(kind, sound))
+        }
+    }
+}
+
+/// The action a rendered control of the full page asks for, or `None` when the intent is not
+/// this page's or the control is disabled.
+pub fn full_intent_action(props: &FullSettingsProps, intent: UiIntent) -> Option<FullSettingsAction> {
+    match intent {
+        UiIntent::Command(id) => command_action(props, id),
+        UiIntent::Choose { listbox, index } => choose_action(props, listbox, index),
+    }
+}
+
+#[cfg(test)]
+mod tests;

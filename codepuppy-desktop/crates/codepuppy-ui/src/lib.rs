@@ -28,17 +28,24 @@ pub mod host {
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
 }
 
-pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict};
-pub use i18n::{I18nCatalog, Locale, Message};
-pub use render::{RenderContext, UiIntent, choice_text, option_key, render_node};
+pub use commands::{
+    Command, CommandRegistry, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow, StagedCommand,
+};
+pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use render::{
+    RenderContext, UiIntent, approval_part_key, choice_text, list_item_key, option_key, render_node, section_title_key,
+};
+pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
-    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, switch_control, text_preview_box,
+    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, status_badge, switch_control,
+    text_preview_box,
 };
 
-use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError};
+use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError, RiskClassification};
 use rune_headless::list_nav::{NavAction, NavPolicy};
+use rune_headless::{RovingFocus, RovingOutcome};
 
 /// WAI-ARIA role of an interactive or structural node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +64,8 @@ pub enum Role {
     Tab,
     TabList,
     TabPanel,
+    List,
+    ListItem,
 }
 
 impl Role {
@@ -77,6 +86,8 @@ impl Role {
             Self::Tab => "tab",
             Self::TabList => "tablist",
             Self::TabPanel => "tabpanel",
+            Self::List => "list",
+            Self::ListItem => "listitem",
         }
     }
 }
@@ -168,6 +179,61 @@ pub enum Node {
         value: String,
         preedit: Option<String>,
     },
+    /// Children laid out side by side.
+    Row {
+        key: &'static str,
+        children: Vec<Node>,
+    },
+    /// A titled group (`role="group"` named by its heading).
+    Section {
+        key: &'static str,
+        title_message: &'static str,
+        children: Vec<Node>,
+    },
+    /// A tab list (`role="tablist"`) of `tabs`; Left/Right move between enabled tabs and pick
+    /// them. A pick arrives as [`UiIntent::Choose`] with this node's key and the tab's index.
+    Tabs {
+        key: &'static str,
+        label_message: &'static str,
+        tabs: Vec<Choice>,
+    },
+    /// A short status label in a tone (`role="status"`), such as a risk or provenance badge.
+    Badge {
+        key: &'static str,
+        tone: theme::Tone,
+        label: ChoiceLabel,
+    },
+    /// A single text field (`role="textbox"`). Read-only unless `editable`; the application owns
+    /// the edits of an editable one. An empty `value` shows the placeholder.
+    TextInput {
+        key: &'static str,
+        label_message: &'static str,
+        value: String,
+        placeholder_message: &'static str,
+        editable: bool,
+    },
+    /// The non-modal approval bar anchored under the conversation (#1478). It never traps focus
+    /// or makes the page inert, so the timeline, files and tabs stay usable while it is shown.
+    /// It carries the request's risk badge (#1314) and the answer buttons; a press arrives as the
+    /// named command. Escape is decided by [`handle_approval_escape`].
+    ApprovalBanner {
+        key: &'static str,
+        title: String,
+        scope_detail: String,
+        risk: RiskClassification,
+        allow_once_cmd: &'static str,
+        allow_always_cmd: Option<&'static str>,
+        deny_cmd: &'static str,
+    },
+    /// The mounted window of a long list (`role="list"`). `items` are the rows from
+    /// `viewport_start` on; each row announces its place among `total_count`.
+    VirtualList {
+        key: &'static str,
+        label_message: &'static str,
+        total_count: usize,
+        viewport_start: usize,
+        items: Vec<Node>,
+    },
 }
 
 /// Which key of a node failed validation.
@@ -189,7 +255,14 @@ impl Node {
             | Self::Button { key, .. }
             | Self::Switch { key, .. }
             | Self::Listbox { key, .. }
-            | Self::Textbox { key, .. } => key,
+            | Self::Textbox { key, .. }
+            | Self::Row { key, .. }
+            | Self::Section { key, .. }
+            | Self::Tabs { key, .. }
+            | Self::Badge { key, .. }
+            | Self::TextInput { key, .. }
+            | Self::ApprovalBanner { key, .. }
+            | Self::VirtualList { key, .. } => key,
         }
     }
 
@@ -204,7 +277,20 @@ impl Node {
             Self::Button { .. } => Role::Button,
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
-            Self::Textbox { .. } => Role::Textbox,
+            Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
+            Self::Row { .. } | Self::Section { .. } | Self::ApprovalBanner { .. } => Role::Group,
+            Self::Tabs { .. } => Role::TabList,
+            Self::Badge { .. } => Role::Status,
+            Self::VirtualList { .. } => Role::List,
+        }
+    }
+
+    /// The nodes this node contains, in order.
+    pub fn children(&self) -> &[Node] {
+        match self {
+            Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
+            Self::VirtualList { items, .. } => items,
+            _ => &[],
         }
     }
 
@@ -213,10 +299,7 @@ impl Node {
         if self.key() == key {
             return Some(self);
         }
-        match self {
-            Self::Column { children, .. } => children.iter().find_map(|child| child.find(key)),
-            _ => None,
-        }
+        self.children().iter().find_map(|child| child.find(key))
     }
 
     /// Checks every accessibility key, message key and command id in the tree, and that
@@ -238,8 +321,21 @@ impl Node {
         let check_command = |command: &'static str| {
             CommandId::new(command).map(|_| ()).map_err(|error| InvalidKey { key: command, error })
         };
+        let check_choices = |choices: &[Choice]| {
+            choices.iter().try_for_each(|choice| {
+                A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
+                choice.message_key().map_or(Ok(()), check_message)
+            })
+        };
+        let check_children = |children: &[Node], seen: &mut std::collections::BTreeSet<&'static str>| {
+            children.iter().try_for_each(|child| child.validate_into(seen))
+        };
         match self {
-            Self::Column { children, .. } => children.iter().try_for_each(|child| child.validate_into(seen)),
+            Self::Column { children, .. } | Self::Row { children, .. } => check_children(children, seen),
+            Self::Section { title_message, children, .. } => {
+                check_message(title_message)?;
+                check_children(children, seen)
+            }
             Self::Heading { message, .. }
             | Self::Notice { message, .. }
             | Self::Alert { message, .. }
@@ -251,10 +347,33 @@ impl Node {
             }
             Self::Listbox { message, choices, .. } => {
                 check_message(message)?;
-                choices.iter().try_for_each(|choice| {
-                    A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
-                    choice.message_key().map_or(Ok(()), check_message)
-                })
+                check_choices(choices)
+            }
+            Self::Tabs { label_message, tabs, .. } => {
+                check_message(label_message)?;
+                check_choices(tabs)
+            }
+            Self::Badge { label, .. } => match label {
+                ChoiceLabel::Message(message) => check_message(message),
+                ChoiceLabel::Text(_) => Ok(()),
+            },
+            Self::TextInput { label_message, placeholder_message, .. } => {
+                check_message(label_message)?;
+                check_message(placeholder_message)
+            }
+            Self::ApprovalBanner { allow_once_cmd, allow_always_cmd, deny_cmd, .. } => {
+                check_command(allow_once_cmd)?;
+                allow_always_cmd.map_or(Ok(()), check_command)?;
+                check_command(deny_cmd)
+            }
+            Self::VirtualList { label_message, total_count, viewport_start, items, .. } => {
+                check_message(label_message)?;
+                // The mounted window must lie inside the list it claims to be part of.
+                let end = viewport_start.checked_add(items.len());
+                if end.is_none_or(|end| end > *total_count) {
+                    return Err(InvalidKey { key, error: IdError::Malformed });
+                }
+                check_children(items, seen)
             }
         }
     }
@@ -278,6 +397,51 @@ pub fn listbox_key(event: &rune::KeyEvent, current: Option<usize>, len: usize, p
         NavAction::Escape => Some(ListboxIntent::Dismiss),
         NavAction::SelectAll => None,
     }
+}
+
+/// What a key press asks a focused tab list to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabsIntent {
+    /// Move to and pick the enabled tab at this index.
+    Move(usize),
+    /// Activate the tab at this index (Enter).
+    Activate(usize),
+    Dismiss,
+}
+
+/// Decodes a key press in a horizontal tab list with Rune's roving-focus policy: Left/Right
+/// step between enabled tabs and wrap, Home/End jump to the first and last enabled tab, Enter
+/// activates and Escape dismisses. Disabled tabs are skipped.
+pub fn tabs_key(event: &rune::KeyEvent, current: Option<usize>, tabs: &[Choice]) -> Option<TabsIntent> {
+    let outcome = RovingFocus::horizontal().wrap(true).type_ahead_enabled(false).active(current).handle_key(
+        event,
+        rune::Direction::Ltr,
+        0.0,
+        tabs.len(),
+        |_| "",
+        |index| tabs.get(index).is_none_or(|tab| !tab.enabled),
+    );
+    match outcome {
+        RovingOutcome::Moved(index) => Some(TabsIntent::Move(index)),
+        RovingOutcome::Activate(index) => Some(TabsIntent::Activate(index)),
+        RovingOutcome::Escape => Some(TabsIntent::Dismiss),
+        RovingOutcome::Ignored => None,
+    }
+}
+
+/// What Escape does while the approval bar is shown (#1478).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalEscapeOutcome {
+    /// Focus was elsewhere (the bar, the timeline, a file): move it back to the composer. The
+    /// request stays unanswered and the bar stays shown.
+    ReturnFocusToComposer,
+    /// Focus was already in the composer: collapse the bar. The request stays unanswered.
+    Dismiss,
+}
+
+/// Decides Escape while the approval bar is shown. Escape never answers a request.
+pub const fn handle_approval_escape(focused_in_composer: bool) -> ApprovalEscapeOutcome {
+    if focused_in_composer { ApprovalEscapeOutcome::Dismiss } else { ApprovalEscapeOutcome::ReturnFocusToComposer }
 }
 
 /// CodePuppy brand design tokens shared by every page.

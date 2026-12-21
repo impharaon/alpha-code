@@ -241,6 +241,26 @@ pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone:
     }
 }
 
+/// A short status label in a tone (`role="status"`), drawn as a pill: risk, provenance or state.
+pub fn status_badge(key: &str, label: &str, tone: Tone, theme: &DesktopTheme) -> El {
+    let colors = theme.palette.tone(tone);
+    let type_scale = &theme.typography;
+    el().key(key)
+        .role(Role::Status.aria())
+        .label(label)
+        .px(theme.space(2))
+        .py(theme.space(1) / 2.0)
+        .radius(999.0)
+        .fill(paint(colors.surface))
+        .border(1.0, paint(colors.foreground))
+        .child(
+            text(label.to_owned())
+                .font(type_scale.strong(type_scale.label))
+                .color(paint(colors.on_surface))
+                .a11y_hidden(),
+        )
+}
+
 /// Key of the text element inside a [`text_preview_box`] or [`composer_box`] keyed `key`.
 pub fn preview_text_key(key: &str) -> String {
     format!("{key}:text")

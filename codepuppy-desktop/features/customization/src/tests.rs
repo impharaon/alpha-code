@@ -178,7 +178,9 @@ fn the_installed_list_selects_an_entry_and_the_catalog_installs_one() {
     assert_eq!(press(&mut rt, "customization/installed-item#1"), Some(FeatureAction::Select(item("pkg.docs"))));
 
     let catalog = a11y(&rt, "customization/catalog");
-    assert_eq!((catalog.role(), catalog.label()), (A11yRole::List, Some("安装")));
+    assert_eq!((catalog.role(), catalog.label()), (A11yRole::List, Some("可安装的扩展")));
+    let catalog_section = a11y(&rt, "customization/catalog-section");
+    assert_eq!((catalog_section.role(), catalog_section.label()), (A11yRole::Group, Some("可安装的扩展")));
     let entry = a11y(&rt, "customization/catalog#0");
     assert_eq!((entry.role(), entry.label()), (A11yRole::ListItem, Some("幻灯片")));
     let install = action_list_key("customization/catalog", 0, "install");
@@ -206,6 +208,8 @@ fn the_selected_entry_switches_and_uninstalls_in_its_own_scope() {
     let switch = a11y(&rt, "customization/detail-enabled");
     assert_eq!((switch.role(), switch.label()), (A11yRole::Switch, Some("启用")));
     assert_eq!(format!("{:?}", switch.toggled()), "Some(True)");
+    assert_eq!(a11y(&rt, "customization/detail-status").label(), Some("已启用"));
+    assert_eq!(a11y(&rt, "customization/detail-scope").label(), Some("当前项目"));
     assert_eq!(
         press(&mut rt, "customization/detail-enabled"),
         Some(FeatureAction::ToggleEnabled { item: project_item("pkg.review"), enabled: false })
@@ -224,6 +228,8 @@ fn the_selected_entry_switches_and_uninstalls_in_its_own_scope() {
     };
     let mut rt = runtime(off, Locale::ZhCn);
     assert_eq!(format!("{:?}", a11y(&rt, "customization/detail-enabled").toggled()), "Some(False)");
+    assert_eq!(a11y(&rt, "customization/detail-status").label(), Some("已停用"));
+    assert_eq!(a11y(&rt, "customization/detail-scope").label(), Some("全局"));
     assert_eq!(
         press(&mut rt, "customization/detail-enabled"),
         Some(FeatureAction::ToggleEnabled { item: item("pkg.docs"), enabled: true })
@@ -247,6 +253,9 @@ fn connector_rows_show_transport_and_authorization() {
         press(&mut rt, "customization/detail-authorize"),
         Some(FeatureAction::AuthorizeConnector(item("pkg.notion")))
     );
+    let test = a11y(&rt, "customization/detail-test");
+    assert_eq!((test.role(), test.label()), (A11yRole::Button, Some("连接测试")));
+    assert_eq!(press(&mut rt, "customization/detail-test"), Some(FeatureAction::TestConnection(item("pkg.notion"))));
     assert_eq!(press(&mut rt, "customization/installed-item#3"), Some(FeatureAction::Select(item("pkg.pg"))));
 
     let props = connectors();

@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::I18nKey;
 use codepuppy_contracts::models::{ModelId, PreflightBlockReason};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
@@ -74,12 +73,7 @@ fn missing(tree: &Node) -> BTreeSet<&'static str> {
 }
 
 #[test]
-fn every_state_validates_and_only_the_pending_keys_are_unresolved() {
-    let pending: BTreeSet<&str> = PENDING_MESSAGES.into_iter().collect();
-    assert_eq!(pending.len(), PENDING_MESSAGES.len(), "pending keys are unique");
-    for message in PENDING_MESSAGES {
-        assert!(I18nKey::new(message).is_ok(), "{message}");
-    }
+fn every_state_validates_and_every_key_resolves_in_both_locales() {
     let blocked = PickerProps {
         send_block: Some(SendBlockReason::Preflight(PreflightBlockReason::PlatformNeedsLogin)),
         recovery: Some(RecoveryLink::SignIn),
@@ -97,11 +91,8 @@ fn every_state_validates_and_only_the_pending_keys_are_unresolved() {
     for state in &states {
         let tree = view_picker(state);
         assert_eq!(tree.validate(), Ok(()), "{state:?}");
-        assert!(missing(&tree).is_subset(&pending), "{state:?}: {:?}", missing(&tree));
+        assert_eq!(missing(&tree), BTreeSet::new(), "{state:?}");
     }
-    // With every control shown, the unresolved keys are exactly the pending list: a key the
-    // catalog gains must leave it, and nothing else may go untranslated.
-    assert_eq!(missing(&view_picker(&blocked)), pending);
 }
 
 #[test]

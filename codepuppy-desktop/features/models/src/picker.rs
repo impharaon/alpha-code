@@ -19,23 +19,8 @@ use crate::Readiness;
 /// turns each edit into [`PickerAction::SetSearchQuery`] with [`edit_search`].
 pub const SEARCH_KEY: &str = "models/search";
 
-/// Command id of the "add custom endpoint" button.
-pub const ADD_CUSTOM_PROVIDER_COMMAND: &str = "models.custom.add";
-
-/// Message keys this view uses that the design-system catalog does not define yet. Until they are
-/// added there they render as their key; nothing else is missing.
-pub const PENDING_MESSAGES: [&str; 10] = [
-    "models.search.label",
-    "models.search.placeholder",
-    "models.variant.label",
-    "models.variant.default",
-    "models.badge.image",
-    "models.badge.reasoning",
-    "models.custom.enabled",
-    "models.custom.disabled",
-    "models.custom.remove",
-    "models.custom.add",
-];
+/// Command id of the "add custom endpoint" button: the closed [`Command::ModelsCustomAdd`].
+pub const ADD_CUSTOM_PROVIDER_COMMAND: &str = Command::ModelsCustomAdd.id_str();
 
 const ROOT_KEY: &str = "models/picker-root";
 const SELECTED_KEY: &str = "models/picker-selected";
@@ -204,11 +189,11 @@ fn selected_node(props: &PickerProps, selected: &ModelKey) -> Node {
             children.push(Node::Badge { key: "models/badge-unavailable", tone: Tone::Warning, label });
         }
         if row.image_input {
-            let label = ChoiceLabel::Message("models.badge.image");
+            let label = ChoiceLabel::Message(Message::ModelsBadgeImage.key());
             children.push(Node::Badge { key: "models/badge-image", tone: Tone::Info, label });
         }
         if row.reasoning {
-            let label = ChoiceLabel::Message("models.badge.reasoning");
+            let label = ChoiceLabel::Message(Message::ModelsBadgeReasoning.key());
             children.push(Node::Badge { key: "models/badge-reasoning", tone: Tone::Info, label });
         }
     }
@@ -216,11 +201,12 @@ fn selected_node(props: &PickerProps, selected: &ModelKey) -> Node {
 }
 
 fn variant_node(props: &PickerProps) -> Node {
-    let mut tabs = vec![Choice::message(VARIANT_OPTION_KEY, "models.variant.default", props.variant.is_none(), true)];
+    let mut tabs =
+        vec![Choice::message(VARIANT_OPTION_KEY, Message::ModelsVariantDefault.key(), props.variant.is_none(), true)];
     tabs.extend(props.variant_choices.iter().map(|variant| {
         Choice::text(VARIANT_OPTION_KEY, variant.as_str(), props.variant.as_ref() == Some(variant), true)
     }));
-    Node::Tabs { key: VARIANT_KEY, label_message: "models.variant.label", tabs }
+    Node::Tabs { key: VARIANT_KEY, label_message: Message::ModelsVariantLabel.key(), tabs }
 }
 
 fn recovery_node(link: RecoveryLink) -> Node {
@@ -231,13 +217,13 @@ fn recovery_node(link: RecoveryLink) -> Node {
     Node::Button { key: RECOVERY_KEY, message: command.label().key(), command: command.id_str(), enabled: true }
 }
 
-fn custom_list(key: &'static str, label: &'static str, toggle: Message, rows: Vec<String>) -> Node {
+fn custom_list(key: &'static str, label: Message, toggle: Message, rows: Vec<String>) -> Node {
     Node::ActionList {
         key,
-        label_message: label,
+        label_message: label.key(),
         buttons: vec![
             ActionListButton { part: TOGGLE_PART, message: toggle.key() },
-            ActionListButton { part: REMOVE_PART, message: "models.custom.remove" },
+            ActionListButton { part: REMOVE_PART, message: Message::ModelsCustomRemove.key() },
         ],
         entries: rows,
         enabled: true,
@@ -248,20 +234,25 @@ fn custom_section(props: &PickerProps) -> Node {
     let mut children = Vec::new();
     let enabled: Vec<String> = custom_rows(props, true).map(|row| row.display_name.clone()).collect();
     if !enabled.is_empty() {
-        children.push(custom_list(CUSTOM_ENABLED_KEY, "models.custom.enabled", Message::CustomizationDisable, enabled));
+        children.push(custom_list(
+            CUSTOM_ENABLED_KEY,
+            Message::ModelsCustomEnabled,
+            Message::CustomizationDisable,
+            enabled,
+        ));
     }
     let disabled: Vec<String> = custom_rows(props, false).map(|row| row.display_name.clone()).collect();
     if !disabled.is_empty() {
         children.push(custom_list(
             CUSTOM_DISABLED_KEY,
-            "models.custom.disabled",
+            Message::ModelsCustomDisabled,
             Message::CustomizationEnable,
             disabled,
         ));
     }
     children.push(Node::Button {
         key: CUSTOM_ADD_KEY,
-        message: "models.custom.add",
+        message: Message::ModelsCustomAdd.key(),
         command: ADD_CUSTOM_PROVIDER_COMMAND,
         enabled: true,
     });
@@ -272,9 +263,9 @@ fn custom_section(props: &PickerProps) -> Node {
 pub fn view_picker(props: &PickerProps) -> Node {
     let mut children = vec![Node::TextInput {
         key: SEARCH_KEY,
-        label_message: "models.search.label",
+        label_message: Message::ModelsSearchLabel.key(),
         value: props.query.clone(),
-        placeholder_message: "models.search.placeholder",
+        placeholder_message: Message::ModelsSearchPlaceholder.key(),
         editable: true,
     }];
     match props.readiness {

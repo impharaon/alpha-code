@@ -154,7 +154,7 @@ fn the_detail_shows_the_schedule_switch_and_last_run() {
         Some("每天 09:00（UTC+8）")
     );
     let switch = element(&rt, "automation/enabled");
-    assert_eq!((switch.role, switch.label.as_deref()), ("switch", Some("启用")));
+    assert_eq!((switch.role, switch.label.as_deref()), ("switch", Some("启用任务")));
     assert!(matches!(view(&props).find("automation/enabled"), Some(Node::Switch { on: true, .. })));
     let last = element(&rt, "automation/last-run");
     assert_eq!((last.role, last.label.as_deref()), ("status", Some("已完成")));
@@ -178,7 +178,7 @@ fn the_last_run_badge_follows_every_state() {
         (RunBadge::Running, "运行中", Tone::Info),
         (RunBadge::Succeeded, "已完成", Tone::Success),
         (RunBadge::Cancelled, "已取消", Tone::Neutral),
-        (RunBadge::BlockedByModeration, "失败", Tone::Warning),
+        (RunBadge::BlockedByModeration, "未通过审核", Tone::Warning),
         (RunBadge::Failed, "失败", Tone::Danger),
     ] {
         let props = props(Some(run("run_last", badge)));
@@ -252,7 +252,7 @@ fn the_history_shows_every_run_state() {
         ("12-20 09:00", "运行中", Tone::Info),
         ("12-19 09:00", "已完成", Tone::Success),
         ("12-18 09:00", "已取消", Tone::Neutral),
-        ("12-17 09:00", "失败", Tone::Warning),
+        ("12-17 09:00", "未通过审核", Tone::Warning),
         ("12-16 09:00", "失败", Tone::Danger),
     ]
     .into_iter()

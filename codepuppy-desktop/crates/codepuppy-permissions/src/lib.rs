@@ -15,7 +15,7 @@ pub mod egress_cua;
 pub mod fingerprint;
 pub mod rules;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::{
     ApprovalReceipt, ApprovalRequestId, ApprovalScope, DecisionId, PermissionFingerprint,
@@ -33,6 +33,21 @@ pub struct Snapshot {
     /// Decisions whose `once` reply may or may not have reached the engine. Until the same
     /// decision is replayed and settles, no other decision on the request is accepted.
     pub awaiting: BTreeMap<ApprovalRequestId, AwaitingReconciliation>,
+    /// Pending requests asked as directory writes. Only
+    /// [`PermissionsService::decide_directory_write`] decides them, because only it re-stats the
+    /// target's real path and `(device, inode)` before anything is released.
+    pub directory_writes: BTreeSet<ApprovalRequestId>,
+}
+
+/// What an asked request lets the engine do once approved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RequestKind {
+    /// Decided through [`PermissionsService::decide`].
+    #[default]
+    Generic,
+    /// A write into a directory the fence does not yet allow; decided only through
+    /// [`PermissionsService::decide_directory_write`].
+    DirectoryWrite,
 }
 
 /// A decision whose reply outcome is unknown.
@@ -63,6 +78,8 @@ pub enum Command {
         request: ApprovalRequestId,
         fingerprint: PermissionFingerprint,
         fence: EpochFence,
+        /// Fixed when the card is shown; it decides which decision path may settle the request.
+        kind: RequestKind,
     },
     Decide {
         request: ApprovalRequestId,
@@ -100,6 +117,8 @@ pub enum DomainError {
     DecisionReused,
     #[error("the request does not target a directory")]
     NotADirectoryTarget,
+    #[error("a directory write is decided only after its target is checked again")]
+    DirectoryWriteNeedsIdentityCheck,
     #[error("the target is a protected location")]
     ProtectedTarget,
     #[error("the target directory can no longer be identified")]
@@ -184,10 +203,14 @@ impl PermissionsService {
         clock: &dyn ClockPort,
     ) -> Result<Option<ApprovalReceipt>, DomainError> {
         match command {
-            Command::Asked { request, fingerprint, fence } => {
+            Command::Asked { request, fingerprint, fence, kind } => {
                 if !fence.admits(&self.fence) {
                     return Err(DomainError::StaleFence);
                 }
+                match kind {
+                    RequestKind::Generic => self.snapshot.directory_writes.remove(&request),
+                    RequestKind::DirectoryWrite => self.snapshot.directory_writes.insert(request.clone()),
+                };
                 self.snapshot.pending.insert(request, fingerprint);
                 Ok(None)
             }
@@ -203,6 +226,7 @@ impl PermissionsService {
                     // Requests shown under the previous identity can no longer be decided, and
                     // the engine generation that might have received an unconfirmed reply is gone.
                     self.snapshot.pending.clear();
+                    self.snapshot.directory_writes.clear();
                     for request in std::mem::take(&mut self.snapshot.awaiting).into_keys() {
                         // A record left at "awaiting" only keeps refusing a decision that can no
                         // longer be made; it never releases anything.
@@ -303,6 +327,7 @@ impl PermissionsService {
         };
         self.snapshot.awaiting.remove(request);
         self.snapshot.pending.remove(request);
+        self.snapshot.directory_writes.remove(request);
         self.snapshot.receipts.push(receipt.clone());
         // The reply is confirmed. If this record fails, the durable state stays at "awaiting" and
         // a restart settles it by replaying this same decision.
@@ -324,7 +349,12 @@ impl PermissionsService {
         ports: &dyn Ports,
         clock: &dyn ClockPort,
     ) -> Result<ApprovalReceipt, DomainError> {
-        match self.admit(request, decision, fingerprint, scope, fence)? {
+        let admission = self.admit(request, decision, fingerprint, scope, fence)?;
+        if !matches!(admission, Admission::Settled(_)) && self.snapshot.directory_writes.contains(request) {
+            // The shown fingerprint alone would skip the real-path and `(device, inode)` re-stat.
+            return Err(DomainError::DirectoryWriteNeedsIdentityCheck);
+        }
+        match admission {
             Admission::Settled(receipt) => Ok(receipt),
             Admission::Reconciling(candidate) => self.reply_and_settle(request, candidate, true, ports, clock),
             Admission::Fresh(candidate) => {
@@ -355,6 +385,7 @@ impl PermissionsService {
         }
         ports.reply_reject(request, fence).map_err(reply_error)?;
         self.snapshot.pending.remove(request);
+        self.snapshot.directory_writes.remove(request);
         Ok(())
     }
 }

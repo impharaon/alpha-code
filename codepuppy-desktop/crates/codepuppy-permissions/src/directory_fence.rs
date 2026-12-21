@@ -154,6 +154,10 @@ impl PermissionsService {
         let Some(shown) = decision.facts.target_identity.as_ref() else {
             return Err(DomainError::NotADirectoryTarget);
         };
+        if !self.snapshot.directory_writes.contains(decision.request) {
+            // Asked as a generic request: the card never showed a directory to re-check.
+            return Err(DomainError::NotADirectoryTarget);
+        }
         if protected.protects(shown) {
             return Err(DomainError::ProtectedTarget);
         }

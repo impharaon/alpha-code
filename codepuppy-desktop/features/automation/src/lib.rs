@@ -47,15 +47,15 @@ impl RunBadge {
         RunBadge::Failed,
     ];
 
-    /// The label. A moderation block reads as a failure in a warning tone until the catalog has
-    /// its own wording.
+    /// The label. A moderation block has its own wording, so it never reads as a failure.
     pub const fn message(self) -> Message {
         match self {
             Self::Pending => Message::AutomationRunPending,
             Self::Running => Message::AutomationRunRunning,
             Self::Succeeded => Message::AutomationRunSucceeded,
             Self::Cancelled => Message::AutomationRunCancelled,
-            Self::BlockedByModeration | Self::Failed => Message::AutomationRunFailed,
+            Self::BlockedByModeration => Message::AutomationRunBlocked,
+            Self::Failed => Message::AutomationRunFailed,
         }
     }
 
@@ -206,7 +206,7 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
     }
     status.push(Node::Switch {
         key: "automation/enabled",
-        message: Message::CustomizationEnable.key(),
+        message: Message::AutomationEnabledLabel.key(),
         on: row.enabled,
         command: ENABLED_COMMAND,
     });

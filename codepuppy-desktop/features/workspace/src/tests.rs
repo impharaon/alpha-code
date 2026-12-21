@@ -167,47 +167,31 @@ fn the_shell_header_resolves_in_both_locales() {
 }
 
 #[test]
-fn every_page_state_validates_and_misses_only_the_declared_pending_copy() {
-    let mut seen_missing = std::collections::BTreeSet::new();
+fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
     for tab in WorkspaceTab::ALL {
         for state in preview_states() {
             for directory in [None, Some(directory())] {
-                let props = WorkspacePageProps {
-                    tab,
-                    directory: directory.clone(),
-                    preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
-                    ..page()
-                };
-                let tree = view_page(&props);
-                assert_eq!(tree.validate(), Ok(()), "{tab:?} {state:?}");
-                for locale in Locale::ALL {
-                    for key in I18nCatalog::new(locale).missing_keys(&tree) {
-                        assert!(pending::ALL.contains(&key), "{key} is missing but not declared pending");
-                        seen_missing.insert(key);
+                for auto_save in
+                    [AutoSaveStatus::Off, AutoSaveStatus::Saving, AutoSaveStatus::Saved, AutoSaveStatus::Failed]
+                {
+                    let props = WorkspacePageProps {
+                        tab,
+                        directory: directory.clone(),
+                        auto_save,
+                        preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
+                        ..page()
+                    };
+                    let tree = view_page(&props);
+                    assert_eq!(tree.validate(), Ok(()), "{tab:?} {state:?}");
+                    for locale in Locale::ALL {
+                        assert_eq!(
+                            I18nCatalog::new(locale).missing_keys(&tree),
+                            Vec::<&str>::new(),
+                            "{tab:?} {state:?} {auto_save:?} {locale:?}"
+                        );
                     }
                 }
             }
-        }
-    }
-    let declared: std::collections::BTreeSet<&str> = pending::ALL.iter().copied().collect();
-    let unused: Vec<&&str> = declared.iter().filter(|key| !seen_missing.contains(**key)).collect();
-    // Every pending key except auto-save states other than the page's own is drawn by some state.
-    assert!(
-        unused.iter().all(|key| key.starts_with("workspace.auto-save.")),
-        "declared pending copy no state draws: {unused:?}"
-    );
-}
-
-#[test]
-fn pending_copy_is_not_in_the_catalog_yet() {
-    // Ratchet: once the design-system catalog translates a key, it leaves `pending::ALL`.
-    for key in pending::ALL {
-        for locale in Locale::ALL {
-            assert_eq!(
-                I18nCatalog::new(locale).resolve_str(key),
-                None,
-                "{key} is translated now; drop it from pending"
-            );
         }
     }
 }

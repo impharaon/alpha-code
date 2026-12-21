@@ -934,7 +934,8 @@ impl DesktopHost {
             | Command::ApprovalDeny
             | Command::ApprovalDismiss
             | Command::AutomationRunNow
-            | Command::CustomizationRefresh => return Err(HostError::NotConnected(command)),
+            | Command::CustomizationRefresh
+            | Command::ModelsCustomAdd => return Err(HostError::NotConnected(command)),
         }
         Ok(())
     }

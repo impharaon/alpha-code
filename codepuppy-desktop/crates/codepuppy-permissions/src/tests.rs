@@ -136,7 +136,12 @@ fn shown(ports: &Recorder, clock: &ManualClock) -> PermissionsService {
     let mut service = PermissionsService::new(fence(1));
     service
         .handle(
-            Command::Asked { request: request("per_1"), fingerprint: fingerprint(1), fence: fence(1) },
+            Command::Asked {
+                request: request("per_1"),
+                fingerprint: fingerprint(1),
+                fence: fence(1),
+                kind: RequestKind::Generic,
+            },
             ports,
             clock,
         )
@@ -342,7 +347,12 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
     assert_eq!(engine_calls(&ports_b), ["reject:per_1"]);
 
     // An older decision id replayed on a new request approves nothing.
-    let asked = Command::Asked { request: request("per_2"), fingerprint: fingerprint(1), fence: fence(1) };
+    let asked = Command::Asked {
+        request: request("per_2"),
+        fingerprint: fingerprint(1),
+        fence: fence(1),
+        kind: RequestKind::Generic,
+    };
     service.handle(asked, &ports, &clock).unwrap();
     let replayed = Command::Decide {
         request: request("per_2"),
@@ -372,7 +382,12 @@ fn conflicting_windows_take_only_the_first_decision_and_a_decision_never_crosses
         decide(&mut pending, &ports_c, &clock_c, ApprovalScope::Once, "dec_a"),
         Err(DomainError::ReplyUnconfirmed)
     );
-    let asked = Command::Asked { request: request("per_2"), fingerprint: fingerprint(1), fence: fence(1) };
+    let asked = Command::Asked {
+        request: request("per_2"),
+        fingerprint: fingerprint(1),
+        fence: fence(1),
+        kind: RequestKind::Generic,
+    };
     pending.handle(asked, &ports_c, &clock_c).unwrap();
     let crossing = Command::Decide {
         request: request("per_2"),

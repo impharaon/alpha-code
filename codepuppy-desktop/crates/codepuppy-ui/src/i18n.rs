@@ -146,6 +146,16 @@ messages! {
     ModelsSourcePlatform = "models.source.platform" { zh: "Code Puppy 模型", en: "Code Puppy models" }
     ModelsSourceByok = "models.source.byok" { zh: "国内直连 · 自带密钥", en: "Direct providers · your own key" }
     ModelsSourceCustom = "models.source.custom" { zh: "自定义节点", en: "Custom endpoint" }
+    ModelsSearchLabel = "models.search.label" { zh: "搜索模型", en: "Search models" }
+    ModelsSearchPlaceholder = "models.search.placeholder" { zh: "输入模型名称或服务商", en: "Model or provider name" }
+    ModelsVariantLabel = "models.variant.label" { zh: "推理档位", en: "Reasoning level" }
+    ModelsVariantDefault = "models.variant.default" { zh: "默认档位", en: "Default level" }
+    ModelsBadgeImage = "models.badge.image" { zh: "可看图", en: "Reads images" }
+    ModelsBadgeReasoning = "models.badge.reasoning" { zh: "支持推理", en: "Reasoning" }
+    ModelsCustomEnabled = "models.custom.enabled" { zh: "已启用的自定义节点", en: "Enabled custom endpoints" }
+    ModelsCustomDisabled = "models.custom.disabled" { zh: "已停用的自定义节点", en: "Disabled custom endpoints" }
+    ModelsCustomRemove = "models.custom.remove" { zh: "删除", en: "Remove" }
+    ModelsCustomAdd = "models.custom.add" { zh: "添加自定义节点", en: "Add custom endpoint" }
 
     // ── settings ────────────────────────────────────────────────────────────────────────
     SettingsTitle = "settings.title" { zh: "设置", en: "Settings" }
@@ -305,6 +315,30 @@ messages! {
         en: "Code Puppy needs your permission to open this folder."
     }
     WorkspaceAuthorize = "workspace.authorize" { zh: "授权访问", en: "Grant access" }
+    WorkspacePreviewBack = "workspace.preview.back" { zh: "后退", en: "Back" }
+    WorkspacePreviewForward = "workspace.preview.forward" { zh: "前进", en: "Forward" }
+    WorkspacePreviewNotAuthorised = "workspace.preview.not-authorised" {
+        zh: "没有访问这个文件的权限，未显示预览",
+        en: "You don’t have access to this file, so no preview is shown."
+    }
+    WorkspacePreviewUnsupported = "workspace.preview.unsupported" {
+        zh: "暂不支持预览这种文件",
+        en: "This kind of file can’t be previewed yet."
+    }
+    WorkspacePreviewFailed = "workspace.preview.failed" { zh: "预览没有载入，请重试", en: "The preview didn’t load. Try again." }
+    WorkspacePreviewVerified = "workspace.preview.verified" { zh: "内容已核验", en: "Verified" }
+    WorkspacePreviewUnverified = "workspace.preview.unverified" { zh: "内容未核验", en: "Not verified" }
+    WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
+    WorkspaceDiffStage = "workspace.diff.stage" { zh: "暂存", en: "Stage" }
+    WorkspaceDiffRevert = "workspace.diff.revert" { zh: "撤销改动", en: "Revert" }
+    WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
+    WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
+    WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
+    WorkspaceFileProtected = "workspace.file.protected" { zh: "受保护", en: "Protected" }
+    WorkspaceAutoSaveOff = "workspace.auto-save.off" { zh: "自动保存已关闭", en: "Auto-save is off" }
+    WorkspaceAutoSaveSaving = "workspace.auto-save.saving" { zh: "正在保存…", en: "Saving…" }
+    WorkspaceAutoSaveSaved = "workspace.auto-save.saved" { zh: "已保存", en: "Saved" }
+    WorkspaceAutoSaveFailed = "workspace.auto-save.failed" { zh: "没有保存下来", en: "Couldn’t save" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
     AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
     AccountSignedOutPrompt = "account.signed-out.prompt" {
@@ -366,6 +400,13 @@ messages! {
     }
     CustomizationQuarantineReset = "customization.quarantine.reset" { zh: "重新启用", en: "Turn it back on" }
     CustomizationRefresh = "customization.refresh" { zh: "刷新", en: "Refresh" }
+    CustomizationScopeGlobal = "customization.scope.global" { zh: "全局", en: "Global" }
+    CustomizationScopeProject = "customization.scope.project" { zh: "当前项目", en: "This project" }
+    CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
+    CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
+    CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
+    CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
 
     // ── automation ──────────────────────────────────────────────────────────────────────
     AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
@@ -379,6 +420,8 @@ messages! {
     AutomationRunSucceeded = "automation.run.succeeded" { zh: "已完成", en: "Succeeded" }
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
     AutomationRunCancelled = "automation.run.cancelled" { zh: "已取消", en: "Cancelled" }
+    AutomationRunBlocked = "automation.run.blocked" { zh: "未通过审核", en: "Did not pass content review" }
+    AutomationEnabledLabel = "automation.enabled.label" { zh: "启用任务", en: "Enable task" }
     AutomationViewReport = "automation.view-report" { zh: "查看报告", en: "View report" }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
@@ -446,6 +489,15 @@ messages! {
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
     ConversationTranscriptReady = "conversation.transcript.ready" { zh: "文字稿已就绪", en: "Transcript ready" }
+    ConversationTranscriptFailed = "conversation.transcript.failed" {
+        zh: "文字稿没有生成，将直接发送原文件",
+        en: "Couldn’t make a transcript. The file is sent as it is."
+    }
+    ConversationToolRunning = "conversation.tool.running" { zh: "运行中", en: "Running" }
+    ConversationToolDone = "conversation.tool.done" { zh: "已完成", en: "Done" }
+    ConversationToolError = "conversation.tool.error" { zh: "出错", en: "Error" }
+    ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
+    ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
     ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
     ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
     ToolProvenanceConnector = "tool.provenance.connector" { zh: "连接器", en: "Connector" }
@@ -803,6 +855,32 @@ mod tests {
         assert_eq!(zh.new_chat_default("deepseek/chat"), "deepseek/chat");
         assert_eq!(zh.text_or_key("nowhere.key"), "nowhere.key");
         assert_eq!(en.resolve(&I18nKey::new("conversation.send").unwrap()), Some("Send"));
+    }
+
+    #[test]
+    fn wave_two_surface_keys_resolve_in_both_locales() {
+        let zh = I18nCatalog::new(Locale::ZhCn);
+        let en = I18nCatalog::new(Locale::EnUs);
+        for (message, key, chinese) in [
+            (Message::ModelsCustomAdd, "models.custom.add", "添加自定义节点"),
+            (Message::CustomizationScopeGlobal, "customization.scope.global", "全局"),
+            (Message::CustomizationScopeProject, "customization.scope.project", "当前项目"),
+            (Message::CustomizationStatusEnabled, "customization.status.enabled", "已启用"),
+            (Message::CustomizationStatusDisabled, "customization.status.disabled", "已停用"),
+            (Message::CustomizationStatusPendingReload, "customization.status.pending-reload", "待生效"),
+            (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
+            (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
+            (Message::AutomationEnabledLabel, "automation.enabled.label", "启用任务"),
+            (Message::ConversationToolRunning, "conversation.tool.running", "运行中"),
+            (Message::ConversationQueuedCancel, "conversation.queued.cancel", "取消排队"),
+        ] {
+            assert_eq!((message.key(), zh.text(message)), (key, chinese));
+            assert!(!en.text(message).is_empty(), "{key}");
+        }
+        assert_eq!(en.text(Message::AutomationRunBlocked), "Did not pass content review");
+        assert_eq!(en.text(Message::AutomationEnabledLabel), "Enable task");
+        // Moderation is its own outcome, never the generic failure wording.
+        assert_ne!(zh.text(Message::AutomationRunBlocked), zh.text(Message::AutomationRunFailed));
     }
 
     #[test]

@@ -37,11 +37,12 @@ pub enum Command {
     AutomationRunNow,
     CustomizationRefresh,
     AccountSignOut,
+    ModelsCustomAdd,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 24] = [
+    pub const ALL: [Command; 25] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -66,6 +67,7 @@ impl Command {
         Command::AutomationRunNow,
         Command::CustomizationRefresh,
         Command::AccountSignOut,
+        Command::ModelsCustomAdd,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -95,6 +97,7 @@ impl Command {
             Self::AutomationRunNow => "automation.run-now",
             Self::CustomizationRefresh => "customization.refresh",
             Self::AccountSignOut => "account.sign-out",
+            Self::ModelsCustomAdd => "models.custom.add",
         }
     }
 
@@ -137,7 +140,8 @@ impl Command {
             | Self::ApprovalDismiss
             | Self::AutomationRunNow
             | Self::CustomizationRefresh
-            | Self::AccountSignOut => "",
+            | Self::AccountSignOut
+            | Self::ModelsCustomAdd => "",
         }
     }
 
@@ -168,6 +172,7 @@ impl Command {
             Self::AutomationRunNow => Message::AutomationRunNow,
             Self::CustomizationRefresh => Message::CustomizationRefresh,
             Self::AccountSignOut => Message::AccountSignOut,
+            Self::ModelsCustomAdd => Message::ModelsCustomAdd,
         }
     }
 }
@@ -351,7 +356,7 @@ mod tests {
         for command in Command::ALL {
             assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
         }
-        assert_eq!(ids.len(), 24);
+        assert_eq!(ids.len(), 25);
         for (id, command) in [
             ("mode.extensions", Command::SurfaceCustomization),
             ("account.open", Command::SurfaceAccount),

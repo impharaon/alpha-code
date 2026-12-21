@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use codepuppy_contracts::primitives::AmbiguousCause;
 
 use super::*;
-use crate::Command;
 use crate::tests::support::{dir, target, write_facts};
 use crate::tests::{Fault, Recorder, clock, decision, fence, project, request};
+use crate::{Command, RequestKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DirFault {
@@ -102,6 +102,7 @@ fn asked(facts: &ApprovalFacts, world: &World) -> PermissionsService {
         request: request("per_1"),
         fingerprint: canonical_permission_fingerprint(facts),
         fence: fence(1),
+        kind: RequestKind::DirectoryWrite,
     };
     service.handle(command, &world.engine, &clock()).unwrap();
     service
@@ -260,4 +261,68 @@ fn a_request_without_a_directory_target_is_not_decided_here() {
     let mut service = asked(&facts, &world);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::NotADirectoryTarget));
     assert!(world.calls().is_empty());
+}
+
+#[test]
+fn a_directory_write_cannot_be_decided_through_the_generic_path() {
+    let facts = write_facts(shown_target());
+    let world = World::new(&shown_target());
+    let mut service = asked(&facts, &world);
+    assert!(service.snapshot().directory_writes.contains(&request("per_1")));
+    // The shown fingerprint is all the generic path needs; it must not skip the re-stat.
+    for scope in [ApprovalScope::Once, project()] {
+        let bypass = Command::Decide {
+            request: request("per_1"),
+            decision: decision("dec_bypass"),
+            fingerprint: canonical_permission_fingerprint(&facts),
+            scope,
+            fence: fence(1),
+        };
+        assert_eq!(service.handle(bypass, &world.engine, &clock()), Err(DomainError::DirectoryWriteNeedsIdentityCheck));
+    }
+    assert!(world.calls().is_empty(), "no persist, record or reply: {:?}", world.calls());
+    assert!(service.snapshot().pending.contains_key(&request("per_1")));
+    // A swapped target is still caught on the only path that decides it.
+    *world.stat.lock().unwrap() = DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 };
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::FingerprintMismatch));
+    *world.stat.lock().unwrap() =
+        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 16_777_220, inode_id: 4_200 };
+    let receipt = decide(&mut service, &world, &facts, &project(), "dec_1").unwrap();
+    assert!(service.snapshot().directory_writes.is_empty(), "settled requests drop their tag");
+    // Replaying the settled decision through either path returns the receipt and sends nothing.
+    let replay = Command::Decide {
+        request: request("per_1"),
+        decision: decision("dec_1"),
+        fingerprint: canonical_permission_fingerprint(&facts),
+        scope: project(),
+        fence: fence(1),
+    };
+    let before = world.calls().len();
+    assert_eq!(service.handle(replay, &world.engine, &clock()), Ok(Some(receipt)));
+    assert_eq!(world.calls().len(), before);
+}
+
+#[test]
+fn a_generic_request_is_not_decided_as_a_directory_write_and_rejects_drop_the_tag() {
+    // Asked as an ordinary request: carrying directory facts afterwards does not turn it into one.
+    let facts = write_facts(shown_target());
+    let world = World::new(&shown_target());
+    let mut service = PermissionsService::new(fence(1));
+    let generic = Command::Asked {
+        request: request("per_1"),
+        fingerprint: canonical_permission_fingerprint(&facts),
+        fence: fence(1),
+        kind: RequestKind::Generic,
+    };
+    service.handle(generic, &world.engine, &clock()).unwrap();
+    assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::NotADirectoryTarget));
+    assert!(world.calls().is_empty());
+
+    // A rejected or fenced-out directory write leaves no tag behind.
+    let mut service = asked(&facts, &world);
+    service.handle(Command::Reject { request: request("per_1"), fence: fence(1) }, &world.engine, &clock()).unwrap();
+    assert!(service.snapshot().directory_writes.is_empty());
+    let mut service = asked(&facts, &world);
+    service.handle(Command::FenceAdvanced(fence(2)), &world.engine, &clock()).unwrap();
+    assert!(service.snapshot().directory_writes.is_empty() && service.snapshot().pending.is_empty());
 }

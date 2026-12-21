@@ -24,6 +24,7 @@ fn downgraded_card() -> ToolCardView {
         summary: None,
         provenance: ProvenanceView::ThirdParty,
         risk: RiskClassification::Mid,
+        status: ToolStatusView::Error,
     }
 }
 
@@ -40,6 +41,7 @@ fn timeline() -> Vec<TimelineItemView> {
             summary: Some(String::from("共 120 行")),
             provenance: ProvenanceView::Builtin,
             risk: RiskClassification::Low,
+            status: ToolStatusView::Done,
         }),
         TimelineItemView::ToolCard(downgraded_card()),
         TimelineItemView::AssistantText { text: String::from("会议有三个结论。") },
@@ -225,6 +227,11 @@ fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
     assert_eq!(intent_action(&props, steer), Some(FeatureAction::SteerQueued(InboxItemId::new("in_1").unwrap())));
     let steered = press(&mut rt, &action_list_key("conversation/queue", 1, "steer")).unwrap();
     assert_eq!(intent_action(&props, steered), None);
+    // Any queued follow-up can be withdrawn, steering or not.
+    for (entry, id) in [(0, "in_1"), (1, "in_2")] {
+        let cancel = press(&mut rt, &action_list_key("conversation/queue", entry, "cancel")).unwrap();
+        assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelQueued(InboxItemId::new(id).unwrap())));
+    }
     // The composer shows the open composition apart from the draft.
     assert!(matches!(
         view(&props).find("conversation/composer"),
@@ -242,6 +249,52 @@ fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
     let tree = view(&idle);
     assert!(tree.find("conversation/stop").is_none() && tree.find("conversation/send-steer").is_none());
     assert_eq!(intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index: 0 }), None);
+    assert_eq!(
+        intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index: 1 }),
+        Some(FeatureAction::CancelQueued(InboxItemId::new("in_1").unwrap())),
+        "an idle session can still withdraw what it queued"
+    );
+}
+
+#[test]
+fn tool_cards_transcripts_and_turn_errors_name_their_state() {
+    let props = ViewProps { timeline: timeline(), ..ViewProps::new(None) };
+    let tree = view(&props);
+    let badge = |key: &str| match tree.find(key) {
+        Some(Node::Badge { tone, label: ChoiceLabel::Message(message), .. }) => (*tone, *message),
+        other => panic!("{key}: {other:?}"),
+    };
+    // Reasoning summaries are hidden by default, so the cards mount one row earlier.
+    // The read tool finished, the downgraded third-party call failed.
+    assert_eq!(badge("conversation/item-02:status"), (Tone::Success, "conversation.tool.done"));
+    assert_eq!(badge("conversation/item-03:status"), (Tone::Danger, "conversation.tool.error"));
+    // A failed turn says so in the catalog's words before the engine's detail.
+    assert_eq!(badge("conversation/item-06:header"), (Tone::Danger, "conversation.turn-error"));
+    assert!(
+        matches!(tree.find("conversation/item-06:detail"), Some(Node::Text { text, .. }) if text == "工具服务暂时不可用")
+    );
+    let running = ViewProps {
+        timeline: vec![TimelineItemView::ToolCard(ToolCardView {
+            status: ToolStatusView::Running,
+            ..downgraded_card()
+        })],
+        attachments: vec![AttachmentChipView {
+            name: String::from("录音.m4a"), status: ChipStatus::TranscriptFailed
+        }],
+        ..ViewProps::new(None)
+    };
+    let tree = view(&running);
+    assert!(matches!(
+        tree.find("conversation/item-00:status"),
+        Some(Node::Badge { tone: Tone::Info, label: ChoiceLabel::Message("conversation.tool.running"), .. })
+    ));
+    assert!(matches!(
+        tree.find("conversation/chip-0:status"),
+        Some(Node::Badge { tone: Tone::Warning, label: ChoiceLabel::Message("conversation.transcript.failed"), .. })
+    ));
+    for locale in Locale::ALL {
+        assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
+    }
 }
 
 #[test]

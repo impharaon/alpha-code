@@ -74,13 +74,15 @@ pub enum RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    /// The status badge, when the state needs one. Enabled and disabled read from the switch.
-    const fn badge(self) -> Option<(Message, Tone)> {
+    /// The status badge every state shows, so a screen reader hears the state without the switch.
+    const fn badge(self) -> (Message, Tone) {
         match self {
-            Self::NeedsAuth => Some((Message::CustomizationNeedsAuth, Tone::Warning)),
-            Self::NeedsProjectTrust => Some((Message::CustomizationProjectTrust, Tone::Warning)),
-            Self::Quarantined => Some((Message::CustomizationQuarantined, Tone::Danger)),
-            Self::Enabled | Self::Disabled | Self::PendingReload => None,
+            Self::Enabled => (Message::CustomizationStatusEnabled, Tone::Success),
+            Self::Disabled => (Message::CustomizationStatusDisabled, Tone::Neutral),
+            Self::PendingReload => (Message::CustomizationStatusPendingReload, Tone::Info),
+            Self::NeedsAuth => (Message::CustomizationNeedsAuth, Tone::Warning),
+            Self::NeedsProjectTrust => (Message::CustomizationProjectTrust, Tone::Warning),
+            Self::Quarantined => (Message::CustomizationQuarantined, Tone::Danger),
         }
     }
 
@@ -293,14 +295,19 @@ fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
     if !entry.description.trim().is_empty() {
         children.push(Node::Text { key: "customization/detail-description", text: entry.description.to_owned() });
     }
-    let mut badges = Vec::new();
-    if let Some((message, tone)) = entry.status.badge() {
-        badges.push(Node::Badge {
-            key: "customization/detail-status",
-            tone,
-            label: ChoiceLabel::Message(message.key()),
-        });
-    }
+    let (status, tone) = entry.status.badge();
+    let scope = match entry.item.scope {
+        InstallScope::Global => Message::CustomizationScopeGlobal,
+        InstallScope::Project { .. } => Message::CustomizationScopeProject,
+    };
+    let mut badges = vec![
+        Node::Badge { key: "customization/detail-status", tone, label: ChoiceLabel::Message(status.key()) },
+        Node::Badge {
+            key: "customization/detail-scope",
+            tone: Tone::Neutral,
+            label: ChoiceLabel::Message(scope.key()),
+        },
+    ];
     if let Some(transport) = entry.transport {
         badges.push(Node::Badge {
             key: "customization/detail-transport",
@@ -308,9 +315,7 @@ fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
             label: ChoiceLabel::Text(transport.identifier().to_owned()),
         });
     }
-    if !badges.is_empty() {
-        children.push(Node::Row { key: "customization/detail-badges", children: badges });
-    }
+    children.push(Node::Row { key: "customization/detail-badges", children: badges });
     let mut actions = Vec::new();
     if entry.status == RuntimeStatus::Quarantined {
         actions.push(button(
@@ -329,18 +334,29 @@ fn detail(channel: CustomizationChannel, entry: &InstalledEntry<'_>) -> Node {
     if entry.status == RuntimeStatus::NeedsAuth {
         actions.push(button("customization/detail-authorize", Message::CustomizationAuthorize, AUTHORIZE_COMMAND));
     }
+    if entry.transport.is_some() {
+        actions.push(button(
+            "customization/detail-test",
+            Message::CustomizationTestConnection,
+            TEST_CONNECTION_COMMAND,
+        ));
+    }
     actions.push(button("customization/detail-uninstall", Message::CustomizationUninstall, UNINSTALL_COMMAND));
     children.push(Node::Row { key: "customization/detail-actions", children: actions });
     Node::Section { key: "customization/detail", title_message: channel.message().key(), children }
 }
 
 fn catalog(cards: &[CatalogItemCard]) -> Option<Node> {
-    (!cards.is_empty()).then(|| Node::ActionList {
-        key: CATALOG_KEY,
-        label_message: Message::CustomizationInstall.key(),
-        buttons: INSTALL_BUTTONS.to_vec(),
-        entries: cards.iter().map(|card| card.name.clone()).collect(),
-        enabled: true,
+    (!cards.is_empty()).then(|| Node::Section {
+        key: "customization/catalog-section",
+        title_message: Message::CustomizationCatalogLabel.key(),
+        children: vec![Node::ActionList {
+            key: CATALOG_KEY,
+            label_message: Message::CustomizationCatalogLabel.key(),
+            buttons: INSTALL_BUTTONS.to_vec(),
+            entries: cards.iter().map(|card| card.name.clone()).collect(),
+            enabled: true,
+        }],
     })
 }
 

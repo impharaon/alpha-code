@@ -6,59 +6,13 @@
 //! whose bytes do not match their record has no body to draw, so nothing of it can linger.
 //! Terminals are leases owned by the workspace; switching tabs or pages never asks to close one.
 //!
-//! [`view`] is the directory header the shell draws today. [`view_page`] is the full page; it uses
-//! copy the design-system catalog does not have yet (see [`pending`]), so it is wired into the
-//! shell once that copy lands.
+//! [`view`] is the directory header alone. [`view_page`] is the full page the shell draws; every
+//! string it shows is a typed catalog [`Message`].
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
-
-/// Message keys this page draws that the design-system catalog does not translate yet. They are
-/// the only keys of [`view_page`] allowed to be missing; each one leaves this list when the
-/// catalog gains it.
-pub mod pending {
-    pub const PREVIEW_BACK: &str = "workspace.preview.back";
-    pub const PREVIEW_FORWARD: &str = "workspace.preview.forward";
-    pub const PREVIEW_NOT_AUTHORISED: &str = "workspace.preview.not-authorised";
-    pub const PREVIEW_UNSUPPORTED: &str = "workspace.preview.unsupported";
-    pub const PREVIEW_FAILED: &str = "workspace.preview.failed";
-    pub const PREVIEW_VERIFIED: &str = "workspace.preview.verified";
-    pub const PREVIEW_UNVERIFIED: &str = "workspace.preview.unverified";
-    pub const DIFF_OPEN: &str = "workspace.diff.open";
-    pub const DIFF_STAGE: &str = "workspace.diff.stage";
-    pub const DIFF_REVERT: &str = "workspace.diff.revert";
-    pub const TERMINAL_NEW: &str = "workspace.terminal.new";
-    pub const TERMINAL_CLOSE: &str = "workspace.terminal.close";
-    pub const FILE_DIRTY: &str = "workspace.file.dirty";
-    pub const FILE_PROTECTED: &str = "workspace.file.protected";
-    pub const AUTO_SAVE_OFF: &str = "workspace.auto-save.off";
-    pub const AUTO_SAVE_SAVING: &str = "workspace.auto-save.saving";
-    pub const AUTO_SAVE_SAVED: &str = "workspace.auto-save.saved";
-    pub const AUTO_SAVE_FAILED: &str = "workspace.auto-save.failed";
-
-    pub const ALL: &[&str] = &[
-        PREVIEW_BACK,
-        PREVIEW_FORWARD,
-        PREVIEW_NOT_AUTHORISED,
-        PREVIEW_UNSUPPORTED,
-        PREVIEW_FAILED,
-        PREVIEW_VERIFIED,
-        PREVIEW_UNVERIFIED,
-        DIFF_OPEN,
-        DIFF_STAGE,
-        DIFF_REVERT,
-        TERMINAL_NEW,
-        TERMINAL_CLOSE,
-        FILE_DIRTY,
-        FILE_PROTECTED,
-        AUTO_SAVE_OFF,
-        AUTO_SAVE_SAVING,
-        AUTO_SAVE_SAVED,
-        AUTO_SAVE_FAILED,
-    ];
-}
 
 /// Key of the tab list choosing the main pane.
 pub const TABS_KEY: &str = "workspace/tabs";
@@ -84,9 +38,9 @@ pub const CLOSE_TERMINAL_COMMAND: &str = "workspace.terminal.close";
 
 /// The buttons every changed file carries, in [`ChangeAction`] order.
 const CHANGE_BUTTONS: [ActionListButton; 3] = [
-    ActionListButton { part: "open", message: pending::DIFF_OPEN },
-    ActionListButton { part: "stage", message: pending::DIFF_STAGE },
-    ActionListButton { part: "revert", message: pending::DIFF_REVERT },
+    ActionListButton { part: "open", message: Message::WorkspaceDiffOpen.key() },
+    ActionListButton { part: "stage", message: Message::WorkspaceDiffStage.key() },
+    ActionListButton { part: "revert", message: Message::WorkspaceDiffRevert.key() },
 ];
 
 /// Props of the directory header the shell draws.
@@ -212,10 +166,10 @@ pub enum AutoSaveStatus {
 impl AutoSaveStatus {
     const fn message(self) -> &'static str {
         match self {
-            Self::Off => pending::AUTO_SAVE_OFF,
-            Self::Saving => pending::AUTO_SAVE_SAVING,
-            Self::Saved => pending::AUTO_SAVE_SAVED,
-            Self::Failed => pending::AUTO_SAVE_FAILED,
+            Self::Off => Message::WorkspaceAutoSaveOff.key(),
+            Self::Saving => Message::WorkspaceAutoSaveSaving.key(),
+            Self::Saved => Message::WorkspaceAutoSaveSaved.key(),
+            Self::Failed => Message::WorkspaceAutoSaveFailed.key(),
         }
     }
 
@@ -487,14 +441,14 @@ fn file_tree(props: &WorkspacePageProps) -> Vec<Node> {
             badges.push(Node::Badge {
                 key: "workspace/file-dirty",
                 tone: Tone::Warning,
-                label: ChoiceLabel::Message(pending::FILE_DIRTY),
+                label: ChoiceLabel::Message(Message::WorkspaceFileDirty.key()),
             });
         }
         if item.protected {
             badges.push(Node::Badge {
                 key: "workspace/file-protected",
                 tone: Tone::Neutral,
-                label: ChoiceLabel::Message(pending::FILE_PROTECTED),
+                label: ChoiceLabel::Message(Message::WorkspaceFileProtected.key()),
             });
         }
         nodes.push(Node::Row { key: "workspace/file-detail", children: badges });
@@ -566,13 +520,13 @@ fn terminal_strip(props: &WorkspacePageProps) -> Node {
         children: vec![
             Node::Button {
                 key: "workspace/terminal-new",
-                message: pending::TERMINAL_NEW,
+                message: Message::WorkspaceTerminalNew.key(),
                 command: NEW_TERMINAL_COMMAND,
                 enabled: true,
             },
             Node::Button {
                 key: "workspace/terminal-close",
-                message: pending::TERMINAL_CLOSE,
+                message: Message::WorkspaceTerminalClose.key(),
                 command: CLOSE_TERMINAL_COMMAND,
                 enabled: props.selected_terminal().is_some(),
             },
@@ -585,13 +539,13 @@ fn preview_bar(preview: &PreviewPaneView) -> Node {
     let mut children = vec![
         Node::Button {
             key: "workspace/preview-back",
-            message: pending::PREVIEW_BACK,
+            message: Message::WorkspacePreviewBack.key(),
             command: PREVIEW_BACK_COMMAND,
             enabled: preview.can_back,
         },
         Node::Button {
             key: "workspace/preview-forward",
-            message: pending::PREVIEW_FORWARD,
+            message: Message::WorkspacePreviewForward.key(),
             command: PREVIEW_FORWARD_COMMAND,
             enabled: preview.can_forward,
         },
@@ -611,8 +565,8 @@ fn preview_bar(preview: &PreviewPaneView) -> Node {
     match &preview.state {
         PreviewPaneState::Ready { integrity: Some(integrity), .. } => {
             let (tone, message) = match integrity {
-                IntegrityBadge::Verified => (Tone::Success, pending::PREVIEW_VERIFIED),
-                IntegrityBadge::Unverified => (Tone::Neutral, pending::PREVIEW_UNVERIFIED),
+                IntegrityBadge::Verified => (Tone::Success, Message::WorkspacePreviewVerified.key()),
+                IntegrityBadge::Unverified => (Tone::Neutral, Message::WorkspacePreviewUnverified.key()),
             };
             children.push(Node::Badge {
                 key: "workspace/preview-integrity",
@@ -648,15 +602,17 @@ fn preview_body(state: &PreviewPaneState) -> Node {
         },
         PreviewPaneState::Ready { body: PreviewBodyView::Canvas | PreviewBodyView::NativeSurface, .. } => surface(),
         PreviewPaneState::NotAuthorised => {
-            Node::Alert { key: "workspace/preview-blocked", message: pending::PREVIEW_NOT_AUTHORISED }
+            Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspacePreviewNotAuthorised.key() }
         }
         PreviewPaneState::IntegrityMismatch => {
             Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspaceIntegrityMismatch.key() }
         }
         PreviewPaneState::Unsupported => {
-            Node::Notice { key: "workspace/preview-unsupported", message: pending::PREVIEW_UNSUPPORTED }
+            Node::Notice { key: "workspace/preview-unsupported", message: Message::WorkspacePreviewUnsupported.key() }
         }
-        PreviewPaneState::Failed => Node::Alert { key: "workspace/preview-failed", message: pending::PREVIEW_FAILED },
+        PreviewPaneState::Failed => {
+            Node::Alert { key: "workspace/preview-failed", message: Message::WorkspacePreviewFailed.key() }
+        }
     }
 }
 

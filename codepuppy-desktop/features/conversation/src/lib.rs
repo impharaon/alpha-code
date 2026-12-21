@@ -76,6 +76,33 @@ impl ProvenanceView {
     }
 }
 
+/// Where a tool call stands, as the session projection reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatusView {
+    /// Not finished yet (waiting to start or running).
+    Running,
+    Done,
+    Error,
+}
+
+impl ToolStatusView {
+    const fn message(self) -> Message {
+        match self {
+            Self::Running => Message::ConversationToolRunning,
+            Self::Done => Message::ConversationToolDone,
+            Self::Error => Message::ConversationToolError,
+        }
+    }
+
+    const fn tone(self) -> Tone {
+        match self {
+            Self::Running => Tone::Info,
+            Self::Done => Tone::Success,
+            Self::Error => Tone::Danger,
+        }
+    }
+}
+
 /// One tool call card. `summary` is `None` for a metadata-only card (third party or unverified).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -83,6 +110,7 @@ pub struct ToolCardView {
     pub summary: Option<String>,
     pub provenance: ProvenanceView,
     pub risk: RiskClassification,
+    pub status: ToolStatusView,
 }
 
 /// What an attachment chip says about its file.
@@ -220,6 +248,8 @@ pub enum FeatureAction {
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
     SteerQueued(InboxItemId),
+    /// Withdraw a queued follow-up before it is delivered.
+    CancelQueued(InboxItemId),
     OpenPreview(PreviewResourceRef),
     AnswerApproval(ApprovalAnswer),
 }
@@ -230,6 +260,7 @@ struct SlotKeys {
     header: &'static str,
     provenance: &'static str,
     risk: &'static str,
+    status: &'static str,
     body: &'static str,
     detail: &'static str,
     actions: &'static str,
@@ -242,6 +273,7 @@ macro_rules! slot_keys {
             header: concat!("conversation/item-", $slot, ":header"),
             provenance: concat!("conversation/item-", $slot, ":provenance"),
             risk: concat!("conversation/item-", $slot, ":risk"),
+            status: concat!("conversation/item-", $slot, ":status"),
             body: concat!("conversation/item-", $slot, ":body"),
             detail: concat!("conversation/item-", $slot, ":detail"),
             actions: concat!("conversation/item-", $slot, ":actions"),
@@ -275,6 +307,10 @@ const PREVIEW_BUTTON: ActionListButton =
     ActionListButton { part: "open", message: Message::WorkspacePreviewLabel.key() };
 const STEER_BUTTON: ActionListButton =
     ActionListButton { part: "steer", message: Message::ConversationSendSteer.key() };
+const CANCEL_BUTTON: ActionListButton =
+    ActionListButton { part: "cancel", message: Message::ConversationQueuedCancel.key() };
+/// The buttons each queued follow-up carries, in this order.
+const QUEUE_BUTTONS: [ActionListButton; 2] = [STEER_BUTTON, CANCEL_BUTTON];
 
 /// The rows the timeline shows, in order: reasoning is left out unless summaries are shown.
 fn visible(props: &ViewProps) -> Vec<(usize, &TimelineItemView)> {
@@ -317,7 +353,8 @@ fn message_badge(key: &'static str, tone: Tone, message: Message) -> Node {
 /// The status badge of a chip, if its status has one.
 fn chip_status(key: &'static str, status: ChipStatus) -> Option<Node> {
     match status {
-        ChipStatus::Plain | ChipStatus::TranscriptFailed => None,
+        ChipStatus::Plain => None,
+        ChipStatus::TranscriptFailed => Some(message_badge(key, Tone::Warning, Message::ConversationTranscriptFailed)),
         ChipStatus::Reading => Some(message_badge(key, Tone::Info, Message::ConversationAttachmentLoading)),
         ChipStatus::Transcribing => Some(message_badge(key, Tone::Info, Message::ConversationTranscriptLoading)),
         ChipStatus::TranscriptReady => Some(message_badge(key, Tone::Success, Message::ConversationTranscriptReady)),
@@ -346,6 +383,7 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
                 children: vec![
                     message_badge(keys.provenance, card.provenance.tone(), card.provenance.message()),
                     message_badge(keys.risk, risk_tone(card.risk), Message::risk(card.risk)),
+                    message_badge(keys.status, card.status.tone(), card.status.message()),
                     text(&card.title),
                 ],
             };
@@ -367,7 +405,10 @@ fn row_node(keys: &'static SlotKeys, item: &TimelineItemView) -> Node {
             entries: vec![label.clone()],
             enabled: true,
         }],
-        TimelineItemView::TurnError { message } => vec![text_badge(keys.body, Tone::Danger, message)],
+        TimelineItemView::TurnError { message } => vec![
+            message_badge(keys.header, Tone::Danger, Message::ConversationTurnError),
+            Node::Text { key: keys.detail, text: message.clone() },
+        ],
     };
     Node::Column { key: keys.row, children }
 }
@@ -435,9 +476,9 @@ pub fn view(props: &ViewProps) -> Node {
         children.push(Node::ActionList {
             key: QUEUE,
             label_message: Message::ConversationQueued.key(),
-            buttons: vec![STEER_BUTTON],
+            buttons: QUEUE_BUTTONS.to_vec(),
             entries: props.queued.iter().map(|queued| queued.text.clone()).collect(),
-            enabled: props.running(),
+            enabled: true,
         });
     }
     if let Some(approval) = &props.approval {
@@ -495,11 +536,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox, index } if listbox == QUEUE => props
-            .queued
-            .get(index)
-            .filter(|queued| props.running() && queued.delivery == PromptDelivery::Queue)
-            .map(|queued| FeatureAction::SteerQueued(queued.id.clone())),
+        UiIntent::Choose { listbox, index } if listbox == QUEUE => {
+            let queued = props.queued.get(index / QUEUE_BUTTONS.len())?;
+            if index % QUEUE_BUTTONS.len() == 0 {
+                (props.running() && queued.delivery == PromptDelivery::Queue)
+                    .then(|| FeatureAction::SteerQueued(queued.id.clone()))
+            } else {
+                Some(FeatureAction::CancelQueued(queued.id.clone()))
+            }
+        }
         UiIntent::Choose { listbox, index: 0 } => {
             let rows = visible(props);
             let (start, mounted) = window(props, &rows);

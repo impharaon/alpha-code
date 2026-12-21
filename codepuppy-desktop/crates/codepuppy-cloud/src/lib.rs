@@ -1,62 +1,151 @@
 //! Cloud domain: direct HTTP cloud requests, reconciliation, video recovery and chat
 //! archive moderation (writers `cloud-reconciliation`, `video-cloud-recovery`,
 //! `chat-archive-moderation`). It owns the cloud state directory alone. Design §4.5.
+//!
+//! - [`limits`]: the locked `LIMITS` table, its L1–L4 invariants and the payload pre-flight.
+//! - [`tools`]: the ten first-party cloud tools and [`DirectCloudHttpRequest`], the only
+//!   shape a first-party cloud call leaves the domain in. There is no MCP path (ADR-004).
+//! - [`jobs`]: the pending-runs ledger and read-only reconciliation of ambiguous submissions,
+//!   so a billable request is charged at most once (AC-13).
+//! - [`video_archive`]: video job recovery, the chat archive cursor, moderation keywords and
+//!   the wallet session ticket.
+//!
+//! The domain performs no I/O: the transport, the cloud state files, the clock, identifiers
+//! and the current account epoch are ports the composition root supplies. URLs and file paths
+//! belong to the adapters; the domain names routes and files by closed enums only.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
-use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
+pub mod jobs;
+pub mod limits;
+pub mod tools;
+pub mod video_archive;
 
-/// A job accepted by the cloud and not yet settled locally.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingJob {
-    pub job: CloudJobId,
-    pub request: RequestId,
-    pub epoch: AccountEpoch,
-    pub accepted_at: UtcTimestamp,
-}
+pub use jobs::{
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
+    PendingState, ReconcileFinding, RecoveryReport, SettledRun,
+};
+pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
+pub use tools::{
+    CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
+    IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
+};
+pub use video_archive::{
+    ArchiveResponseClass, ChatArchiveCoordinator, ChatArchiveCursor, ContentBlockSource, KeywordHit, LedgerAmount,
+    LedgerCursor, LedgerPage, LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot,
+    ModerationVerdict, SourceRange, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, WalletSessionGrant,
+    WalletTicketExchange,
+};
+
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
+use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub pending: Vec<PendingJob>,
+    /// Every run the ledger still tracks, frozen runs of earlier accounts included.
+    pub pending: Vec<PendingRun>,
+    /// True when the last ledger change is not yet known to be on disk.
+    pub unsaved: bool,
 }
 
+/// State changes the composition root applies to the cloud domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    JobAccepted(PendingJob),
-    Reconcile { job: CloudJobId },
+    /// The account changed; runs of every other epoch are frozen and never resumed.
     AccountChanged(AccountEpoch),
+    /// A job reached a terminal state; its run leaves the ledger.
+    JobSettled { job: CloudJobId },
+    /// The user discarded runs of earlier accounts.
+    DiscardFrozen,
 }
 
+/// Why the cloud domain refused or could not finish an operation.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DomainError {
     #[error("the cloud request was refused")]
-    Refused,
+    Refused(CloudFailure),
     #[error("the account changed while the cloud request was in flight")]
     StaleEpoch,
+    #[error("the locked limits are inconsistent: {0}")]
+    Limits(LimitsViolation),
+    #[error("the request exceeds a locked limit")]
+    Payload(PayloadRejection),
+    #[error("uploading this local file needs the user's consent first")]
+    UploadConsentMissing,
+    #[error("route {route:?} needs credential {required:?}, not {given:?}")]
+    AuthModeMismatch { route: CloudRoute, required: CloudAuthMode, given: CloudAuthMode },
+    #[error("the cloud state could not be stored")]
+    Storage(StorageFailure),
+    #[error("the cloud state may not have been stored")]
+    StorageUnconfirmed,
+    #[error("the cloud state file is unreadable; it was left untouched")]
+    CorruptState,
+    #[error("the cloud answer does not match its contract")]
+    ContractIncompatible,
+    #[error("the cloud request is not in the ledger")]
+    UnknownRequest,
+    #[error("the cloud job is not in the ledger")]
+    UnknownJob,
+    #[error("the run is in a state that does not allow this")]
+    InvalidState,
+    #[error("the call does not carry what its tool requires")]
+    InvalidCall,
+    #[error("an identifier was malformed")]
+    InvalidIdentifier(IdError),
+    #[error("the wallet session ticket has expired")]
+    TicketExpired,
 }
 
-/// Server-side state of a cloud job as last observed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JobState {
-    Running,
-    Succeeded,
-    Failed,
-    Cancelled,
+impl From<LimitsViolation> for DomainError {
+    fn from(value: LimitsViolation) -> Self {
+        Self::Limits(value)
+    }
 }
 
-/// Cloud transport and cloud state storage.
-pub trait Ports: Send + Sync {
-    fn job_state(&self, job: &CloudJobId) -> Result<JobState, MutationFailure<DomainError>>;
+impl From<PayloadRejection> for DomainError {
+    fn from(value: PayloadRejection) -> Self {
+        Self::Payload(value)
+    }
+}
+
+impl From<IdError> for DomainError {
+    fn from(value: IdError) -> Self {
+        Self::InvalidIdentifier(value)
+    }
+}
+
+impl From<MutationFailure<StorageFailure>> for DomainError {
+    fn from(value: MutationFailure<StorageFailure>) -> Self {
+        match value {
+            MutationFailure::Definite { error } => Self::Storage(error),
+            MutationFailure::Ambiguous { .. } => Self::StorageUnconfirmed,
+        }
+    }
+}
+
+/// Reads and writes the cloud state files. The storage adapter resolves each file to its
+/// path under the data root; the domain owns the document format.
+pub trait CloudStoragePorts: Send + Sync {
+    /// Side-effect-free read of `file`.
+    fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure>;
+    /// Durable, atomic replacement of `file` with `bytes`.
+    fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
+}
+
+/// The current account epoch as the account domain owns it (writer `account-epoch`).
+pub trait AccountEpochPort: Send + Sync {
+    fn current_epoch(&self) -> AccountEpoch;
+}
+
+/// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
+pub trait CloudTransportPort: Send + Sync {
+    /// Sends `request` once. The adapter never retries a mutating request with another key.
+    fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// Read-only lookup of what the cloud recorded for `request` under `epoch`'s credential.
+    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding;
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_starts_without_pending_jobs() {
-        assert!(Snapshot::default().pending.is_empty());
-    }
-}
+mod tests;

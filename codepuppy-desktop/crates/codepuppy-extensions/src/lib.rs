@@ -1,7 +1,18 @@
 //! Extensions domain: package admission, the packages ledger, MCP governance and the
 //! host-code supervisor (writers `package-admission`, `packages-ledger`,
 //! `mcp-governance`, `host-code-supervisor`). Design §4.5.
+//!
+//! * [`package_validator`]: `PluginPackageV2` admission (T08).
+//! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
+//! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
+//! * [`governance`]: the one projection of each package's runtime state (AC-14).
 #![forbid(unsafe_code)]
+
+pub mod catalog_trust;
+pub mod governance;
+pub mod package_validator;
+mod sha256;
+pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
 use codepuppy_contracts::primitives::MutationFailure;

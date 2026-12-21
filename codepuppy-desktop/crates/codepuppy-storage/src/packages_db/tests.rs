@@ -1,0 +1,549 @@
+//! The ledger against a real SQLite WAL database on disk, including interrupted changes across reopen.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{EngineGeneration, HostCodeAttemptId};
+
+use super::*;
+use crate::test_support::{Counting, Root, root};
+
+const AT: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_766_275_200_000);
+
+fn digest(byte: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([byte; 32])
+}
+
+fn project() -> LedgerScope {
+    LedgerScope::Project {
+        project: ProjectId::new("project-7f").unwrap(),
+        path: CanonicalDirectory::new("/Users/a/project").unwrap(),
+    }
+}
+
+fn component(kind: LedgerComponentKind, name: &str, byte: u8) -> ComponentRecord {
+    ComponentRecord {
+        kind,
+        name: name.to_owned(),
+        entry_id: format!("{name}-entry"),
+        component_digest: digest(byte),
+        enabled: true,
+        policy_resources_json: None,
+        runtime: None,
+    }
+}
+
+fn install(id: &str, scope: LedgerScope, manifest: u8) -> PackageInstall {
+    PackageInstall {
+        package_id: PackageId::new(id).unwrap(),
+        scope,
+        manifest_json: format!(r#"{{"id":"{id}","entries":[]}}"#),
+        manifest_digest: digest(manifest),
+        materialization: Materialization::Copy { content: ContentDigest::new(digest(manifest.wrapping_add(100))) },
+        desired_state: DesiredState::Enabled,
+        source_key: None,
+        install_metadata_json: None,
+        preinstalled: false,
+        components: vec![
+            component(LedgerComponentKind::Skill, &format!("{id}-skill"), 1),
+            component(LedgerComponentKind::Mcp, &format!("{id}-mcp"), 2),
+        ],
+        grants: vec![GrantRecord { capability: String::from("network"), source_key: None }],
+    }
+}
+
+fn key(id: &str, scope: &LedgerScope) -> PackageKey {
+    PackageKey { id: PackageId::new(id).unwrap(), scope: scope.install_scope() }
+}
+
+fn open(name: &str) -> (Root, ResolvedDataLayout, Arc<Counting>, PackagesDb) {
+    let (root, layout, hardening) = root(name);
+    let db = PackagesDb::open(&layout, hardening.clone()).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    (root, layout, hardening, db)
+}
+
+fn reopen(layout: &ResolvedDataLayout, hardening: &Arc<Counting>) -> PackagesDb {
+    PackagesDb::open(layout, hardening.clone()).unwrap()
+}
+
+fn tx_state(db: &PackagesDb, tx: &TxId) -> String {
+    db.with_connection(|connection| {
+        connection
+            .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![tx.as_str()], |row| row.get(0))
+            .unwrap()
+    })
+}
+
+fn count(db: &PackagesDb, table: &str) -> i64 {
+    db.with_connection(|connection| {
+        connection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
+    })
+}
+
+fn installed(db: &PackagesDb, id: &str, scope: &LedgerScope) -> PreparedTx {
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let committed = db.install_package_tx(&prepared, &install(id, scope.clone(), 10), AT).unwrap();
+    db.finish(committed, AT).unwrap();
+    prepared
+}
+
+/// The `PACKAGES_SCHEMA` text of the published store, read from its source.
+fn published_schema() -> String {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/src/main/packages-store/schema.ts"),
+    )
+    .unwrap();
+    let start = source.find("export const PACKAGES_SCHEMA = `\n").unwrap() + "export const PACKAGES_SCHEMA = `\n".len();
+    let end = start + source[start..].find('`').unwrap();
+    source[start..end].to_owned()
+}
+
+#[test]
+fn the_schema_is_the_published_store_schema_verbatim() {
+    assert_eq!(schema::PACKAGES_SCHEMA.trim_start_matches('\n'), published_schema());
+    let names: BTreeSet<String> = published_schema()
+        .lines()
+        .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, PACKAGES_TABLES.iter().map(|name| (*name).to_owned()).collect());
+    assert_eq!(names.len(), 15);
+}
+
+#[test]
+fn a_new_ledger_has_exactly_the_fifteen_tables_in_wal_with_enforced_keys() {
+    let (root, _layout, hardening, db) = open("db-bootstrap");
+    let tables: BTreeSet<String> = db.with_connection(|connection| {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+            .unwrap();
+        statement.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    });
+    assert_eq!(tables, PACKAGES_TABLES.iter().map(|name| (*name).to_owned()).collect());
+    let pragma = |name: &str| -> String {
+        db.with_connection(|connection| {
+            connection
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, rusqlite::types::Value>(0))
+                .map(|value| match value {
+                    rusqlite::types::Value::Integer(number) => number.to_string(),
+                    rusqlite::types::Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                })
+                .unwrap()
+        })
+    };
+    assert_eq!(pragma("journal_mode"), "wal");
+    assert_eq!(pragma("foreign_keys"), "1");
+    assert_eq!(pragma("synchronous"), "2", "FULL");
+    assert_eq!(pragma("busy_timeout"), "5000");
+    assert_eq!(pragma("user_version"), "2");
+    assert!(root.0.join("state").join("packages.db").is_file());
+    assert!(hardening.restricted() >= 1, "the database file is restricted to the owner");
+    db.quick_check().unwrap();
+}
+
+#[test]
+fn changes_are_refused_until_recovery_has_run() {
+    let (_root, layout, hardening) = root("db-not-recovered");
+    let db = PackagesDb::open(&layout, hardening).unwrap();
+    assert_eq!(db.begin(TxOp::Install, AT), Err(PackagesDbError::NotRecovered));
+    let package = key("pkg.alpha", &LedgerScope::Global);
+    assert_eq!(db.set_package_enabled_tx(&package, false, AT), Err(PackagesDbError::NotRecovered));
+    db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(db.set_package_enabled_tx(&package, false, AT), Err(PackagesDbError::NotInstalled));
+}
+
+#[test]
+fn an_install_commits_its_rows_with_the_journal_and_finishes_after_publication() {
+    let (_root, _layout, _hardening, db) = open("db-install");
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    assert!(prepared.staging_dir().is_dir());
+    assert_eq!(tx_state(&db, prepared.tx_id()), "prepared");
+    assert!(db.installed_packages().unwrap().is_empty(), "a prepared install is invisible");
+    let committed = db.install_package_tx(&prepared, &install("pkg.alpha", LedgerScope::Global, 10), AT).unwrap();
+    assert_eq!(tx_state(&db, committed.tx_id()), "committed");
+    assert_eq!(committed.after_commit(), AfterCommit { runtime_snapshot: true, collect_garbage: true });
+    let packages = db.installed_packages().unwrap();
+    assert_eq!(packages.len(), 1);
+    let package = &packages[0];
+    assert_eq!(package.key, key("pkg.alpha", &LedgerScope::Global));
+    assert!(package.enabled && !package.preinstalled);
+    assert_eq!((package.generation, package.previous_digest), (1, None));
+    assert_eq!(package.content, Some(ContentDigest::new(digest(110))));
+    assert_eq!(package.components.len(), 2);
+    assert_eq!(count(&db, "grants"), 1);
+    // A second commit of the same prepared transaction is refused.
+    assert_eq!(
+        db.install_package_tx(&prepared, &install("pkg.beta", LedgerScope::Global, 11), AT),
+        Err(PackagesDbError::TransactionState)
+    );
+    let staging = prepared.staging_dir().to_path_buf();
+    let tx = committed.tx_id().clone();
+    db.finish(committed, AT).unwrap();
+    assert_eq!(tx_state(&db, &tx), "done");
+    assert!(!staging.exists(), "finishing removes the staging directory");
+}
+
+#[test]
+fn an_update_is_the_next_generation_and_replaces_components() {
+    let (_root, _layout, _hardening, db) = open("db-update");
+    installed(&db, "pkg.alpha", &project());
+    let prepared = db.begin(TxOp::Update, AT).unwrap();
+    let mut next = install("pkg.alpha", project(), 20);
+    next.components = vec![component(LedgerComponentKind::Agent, "reviewer", 9)];
+    db.finish(db.install_package_tx(&prepared, &next, AT).unwrap(), AT).unwrap();
+    let packages = db.installed_packages().unwrap();
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0].generation, 2);
+    assert_eq!(packages[0].previous_digest, Some(digest(10)));
+    assert_eq!(packages[0].project_path.as_ref().map(CanonicalDirectory::as_str), Some("/Users/a/project"));
+    assert_eq!(
+        packages[0].components,
+        vec![LedgerComponent {
+            kind: LedgerComponentKind::Agent,
+            name: String::from("reviewer"),
+            entry_id: String::from("reviewer-entry"),
+            enabled: true,
+        }]
+    );
+}
+
+#[test]
+fn enabling_and_disabling_owes_a_runtime_snapshot() {
+    let (_root, _layout, _hardening, db) = open("db-enable");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let committed = db.set_package_enabled_tx(&key("pkg.alpha", &LedgerScope::Global), false, AT).unwrap();
+    assert_eq!(committed.after_commit(), AfterCommit { runtime_snapshot: true, collect_garbage: false });
+    assert!(!db.installed_packages().unwrap()[0].enabled);
+    db.finish(committed, AT).unwrap();
+    db.finish(db.set_package_enabled_tx(&key("pkg.alpha", &LedgerScope::Global), true, AT).unwrap(), AT).unwrap();
+    assert!(db.installed_packages().unwrap()[0].enabled);
+    assert_eq!(
+        db.set_package_enabled_tx(&key("pkg.alpha", &project()), true, AT),
+        Err(PackagesDbError::NotInstalled),
+        "the same id in another scope is another row"
+    );
+}
+
+#[test]
+fn a_removed_preinstalled_package_stays_removed_across_reopen() {
+    let (_root, layout, hardening, db) = open("db-tombstone");
+    let mut seed = install("pkg.seed", LedgerScope::Global, 30);
+    seed.preinstalled = true;
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    db.finish(db.install_package_tx(&prepared, &seed, AT).unwrap(), AT).unwrap();
+    assert!(db.installed_packages().unwrap()[0].preinstalled);
+    db.finish(db.uninstall_package_tx(&key("pkg.seed", &LedgerScope::Global), AT).unwrap(), AT).unwrap();
+    assert!(db.installed_packages().unwrap().is_empty());
+    assert_eq!(count(&db, "components"), 0, "components go with their package");
+    assert_eq!(count(&db, "grants"), 0);
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    db.recover_incomplete_transactions(AT).unwrap();
+    assert!(db.is_tombstoned(&PackageId::new("pkg.seed").unwrap()).unwrap());
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    assert_eq!(db.install_package_tx(&prepared, &seed, AT), Err(PackagesDbError::Tombstoned));
+    db.abort(&prepared, AT).unwrap();
+    assert!(db.installed_packages().unwrap().is_empty(), "an upgrade seed does not resurrect it");
+    // A package the user installed is not tombstoned when removed.
+    installed(&db, "pkg.user", &LedgerScope::Global);
+    db.finish(db.uninstall_package_tx(&key("pkg.user", &LedgerScope::Global), AT).unwrap(), AT).unwrap();
+    assert!(!db.is_tombstoned(&PackageId::new("pkg.user").unwrap()).unwrap());
+    assert_eq!(db.uninstall_package_tx(&key("pkg.user", &LedgerScope::Global), AT), Err(PackagesDbError::NotInstalled));
+}
+
+#[test]
+fn an_install_interrupted_before_commit_is_rolled_back_on_recovery() {
+    let (_root, layout, hardening, db) = open("db-crash-prepared");
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    std::fs::write(prepared.staging_dir().join("manifest.json"), b"{}").unwrap();
+    // Content already moved into the content-addressed store before the crash.
+    let content = layout.path(LayoutKey::Packages).join(digest(110).to_hex());
+    std::fs::create_dir_all(&content).unwrap();
+    std::fs::write(content.join("SKILL.md"), b"# skill").unwrap();
+    let staging = prepared.staging_dir().to_path_buf();
+    let tx = prepared.tx_id().clone();
+    drop(db); // the process dies here
+
+    let db = reopen(&layout, &hardening);
+    assert!(db.installed_packages().unwrap().is_empty(), "never visible, even before recovery");
+    assert_eq!(db.begin(TxOp::Install, AT), Err(PackagesDbError::NotRecovered));
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(report.aborted, vec![tx.clone()]);
+    assert!(report.pending.is_empty());
+    assert_eq!(tx_state(&db, &tx), "aborted");
+    assert!(!staging.exists(), "staged files are removed");
+    assert!(!content.exists(), "content no committed row references is removed");
+    assert!(report.cleanup.deferred.is_empty());
+    assert!(db.installed_packages().unwrap().is_empty());
+}
+
+#[test]
+fn a_commit_that_fails_midway_rolls_back_every_row_and_stays_prepared() {
+    let (_root, layout, hardening, db) = open("db-crash-commit");
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let mut broken = install("pkg.alpha", LedgerScope::Global, 10);
+    // The package row is written first; this component then fails the schema check.
+    broken.components.push(component(LedgerComponentKind::HostPlugin, "plugin", 3));
+    assert_eq!(db.install_package_tx(&prepared, &broken, AT), Err(PackagesDbError::Constraint));
+    assert_eq!(count(&db, "packages"), 0, "the package row written before the failure is rolled back");
+    assert_eq!(count(&db, "components"), 0);
+    assert_eq!(tx_state(&db, prepared.tx_id()), "prepared");
+    let tx = prepared.tx_id().clone();
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    assert_eq!(db.recover_incomplete_transactions(AT).unwrap().aborted, vec![tx]);
+    assert!(db.installed_packages().unwrap().is_empty());
+}
+
+#[test]
+fn two_packages_cannot_own_one_component_name_with_different_content() {
+    let (_root, _layout, _hardening, db) = open("db-conflict");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let mut rival = install("pkg.beta", LedgerScope::Global, 11);
+    rival.components = vec![component(LedgerComponentKind::Skill, "pkg.alpha-skill", 77)];
+    assert_eq!(db.install_package_tx(&prepared, &rival, AT), Err(PackagesDbError::ComponentConflict));
+    assert_eq!(db.installed_packages().unwrap().len(), 1);
+    // The same name in a project scope is not a conflict.
+    let mut scoped = install("pkg.beta", project(), 11);
+    scoped.components = vec![component(LedgerComponentKind::Skill, "pkg.alpha-skill", 77)];
+    db.finish(db.install_package_tx(&prepared, &scoped, AT).unwrap(), AT).unwrap();
+    assert_eq!(db.installed_packages().unwrap().len(), 2);
+}
+
+#[test]
+fn a_committed_change_whose_snapshot_was_not_published_is_replayed() {
+    let (_root, layout, hardening, db) = open("db-replay");
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let committed = db.install_package_tx(&prepared, &install("pkg.alpha", LedgerScope::Global, 10), AT).unwrap();
+    let tx = committed.tx_id().clone();
+    drop(committed);
+    drop(db); // died before publishing the runtime snapshot
+    let db = reopen(&layout, &hardening);
+    let report = db.recover_incomplete_transactions(AT).unwrap();
+    assert!(report.aborted.is_empty());
+    assert_eq!(report.pending.len(), 1);
+    assert_eq!(report.pending[0].tx_id(), &tx);
+    assert!(report.pending[0].after_commit().runtime_snapshot);
+    assert_eq!(db.installed_packages().unwrap().len(), 1, "committed rows are kept");
+    assert!(prepared.staging_dir().exists(), "a committed transaction keeps its staging until done");
+    for pending in report.pending {
+        db.finish(pending, AT).unwrap();
+    }
+    assert_eq!(tx_state(&db, &tx), "done");
+    assert!(!prepared.staging_dir().exists());
+}
+
+#[test]
+fn trust_consents_connections_and_attempts_round_trip() {
+    let (_root, _layout, _hardening, db) = open("db-rows");
+    let ProjectScope { project, path } = project_scope();
+    let trust = ProjectTrustRecord {
+        project: project.clone(),
+        path: path.clone(),
+        decision: TrustDecision::Trusted,
+        prompt_version: 2,
+        decided_at: AT,
+    };
+    let committed = db.record_project_trust_tx(&trust).unwrap();
+    assert!(committed.after_commit().runtime_snapshot);
+    db.finish(committed, AT).unwrap();
+    assert_eq!(db.project_trust(&project).unwrap(), Some(trust.clone()));
+    let denied = ProjectTrustRecord { decision: TrustDecision::Denied, prompt_version: 3, ..trust };
+    db.finish(db.record_project_trust_tx(&denied).unwrap(), AT).unwrap();
+    assert_eq!(db.project_trust(&project).unwrap(), Some(denied));
+
+    let consent = SkillConsentKey {
+        scope: ConsentScope::Project(project.clone()),
+        server_key: String::from("docs"),
+        skill_id: String::from("skill://docs/search"),
+    };
+    assert_eq!(db.mcp_skill_consent(&consent).unwrap(), None);
+    db.record_mcp_skill_consent_tx(&consent, &digest(0xab), AT).unwrap();
+    db.record_mcp_skill_consent_tx(&consent, &digest(0xcd), AT).unwrap();
+    assert_eq!(db.mcp_skill_consent(&consent).unwrap(), Some(digest(0xcd)));
+    let global = SkillConsentKey { scope: ConsentScope::Global, ..consent };
+    assert_eq!(db.mcp_skill_consent(&global).unwrap(), None, "a project consent is not global");
+
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let local_app = ConnectionRecord {
+        connection_id: String::from("conn-local"),
+        package: Some(key("pkg.alpha", &LedgerScope::Global)),
+        record_json: String::from(r#"{"kind":"local-app","bundle":"/Applications/Tool.app","endpoint":"stdio"}"#),
+    };
+    let docker = ConnectionRecord {
+        connection_id: String::from("conn-docker"),
+        package: None,
+        record_json: String::from(r#"{"kind":"container","image":"ghcr.io/acme/mcp:1"}"#),
+    };
+    db.upsert_connection_tx(&local_app, AT).unwrap();
+    db.upsert_connection_tx(&docker, AT).unwrap();
+    assert_eq!(db.connections().unwrap(), vec![docker.clone(), local_app.clone()]);
+    let bad = ConnectionRecord { record_json: String::from("{not json"), ..docker.clone() };
+    assert_eq!(db.upsert_connection_tx(&bad, AT), Err(PackagesDbError::InvalidInput));
+    // A connection outlives the package bound to it.
+    db.finish(db.uninstall_package_tx(&key("pkg.alpha", &LedgerScope::Global), AT).unwrap(), AT).unwrap();
+    let unbound = ConnectionRecord { package: None, ..local_app };
+    assert_eq!(db.connections().unwrap(), vec![docker, unbound]);
+
+    installed(&db, "pkg.host", &LedgerScope::Global);
+    let mut attempt = HostCodeAttemptRecord {
+        attempt: HostCodeAttemptId::new("attempt-1").unwrap(),
+        package: key("pkg.host", &LedgerScope::Global),
+        entry_id: String::from("plugin-entry"),
+        directory: path,
+        generation: EngineGeneration::new(4),
+        runtime: ContentDigest::new(digest(5)),
+        started_at: AT,
+        phase: HostCodePhase::Importing,
+    };
+    db.record_host_code_attempt_tx(&attempt).unwrap();
+    attempt.phase = HostCodePhase::Failed;
+    db.record_host_code_attempt_tx(&attempt).unwrap();
+    let phase: String = db.with_connection(|connection| {
+        connection.query_row("SELECT phase FROM host_code_attempts", [], |row| row.get(0)).unwrap()
+    });
+    assert_eq!(phase, "failed");
+    let row_only: i64 = db.with_connection(|connection| {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM tx_log WHERE op IN ('save-config', 'host-code-attempt') AND state <> 'done'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    });
+    assert_eq!(row_only, 0, "row-only changes owe no projection and are journaled done");
+}
+
+struct ProjectScope {
+    project: ProjectId,
+    path: CanonicalDirectory,
+}
+
+fn project_scope() -> ProjectScope {
+    match project() {
+        LedgerScope::Project { project, path } => ProjectScope { project, path },
+        LedgerScope::Global => unreachable!(),
+    }
+}
+
+#[test]
+fn channel_marks_only_move_forward() {
+    let (_root, _layout, _hardening, db) = open("db-channel");
+    let mark = |sequence: u64, sha: u8| ChannelStateRecord {
+        document: String::from("channel:stable"),
+        sequence,
+        sha256: digest(sha),
+        expires: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 86_400_000),
+        verified_at: AT,
+        target: Some(ChannelTarget { catalog_version: String::from("2026.12.1"), sha256: digest(0x44) }),
+    };
+    assert_eq!(db.update_channel_state_tx(&mark(5, 1)), Ok(ChannelUpdate::Advanced));
+    let later =
+        ChannelStateRecord { verified_at: UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 1), ..mark(5, 1) };
+    assert_eq!(db.update_channel_state_tx(&later), Ok(ChannelUpdate::Unchanged));
+    assert_eq!(db.channel_state("channel:stable").unwrap(), Some(mark(5, 1)), "the first receipt is kept");
+    assert_eq!(db.update_channel_state_tx(&mark(4, 1)), Err(PackagesDbError::ChannelRollback));
+    assert_eq!(db.update_channel_state_tx(&mark(5, 2)), Err(PackagesDbError::ChannelRollback));
+    assert_eq!(db.update_channel_state_tx(&mark(6, 2)), Ok(ChannelUpdate::Advanced));
+    assert_eq!(db.channel_state("channel:stable").unwrap().map(|record| record.sequence), Some(6));
+    let untargeted = ChannelStateRecord { target: None, ..mark(7, 3) };
+    assert_eq!(db.update_channel_state_tx(&untargeted), Err(PackagesDbError::InvalidInput));
+    let root = ChannelStateRecord { document: String::from("root"), target: None, ..mark(1, 3) };
+    assert_eq!(db.update_channel_state_tx(&root), Ok(ChannelUpdate::Advanced));
+    assert_eq!(db.channel_state("root").unwrap(), Some(root));
+}
+
+#[test]
+fn an_online_backup_restores_the_ledger_it_copied() {
+    let (_root, layout, hardening, db) = open("db-backup");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let restricted_before = hardening.restricted();
+    let backup = db.backup(AT).unwrap();
+    assert!(backup.starts_with(layout.path(LayoutKey::Backups)));
+    assert!(hardening.restricted() > restricted_before, "the copy is owner-only");
+    let second = db.backup(AT).unwrap();
+    assert_ne!(backup, second, "a backup never overwrites another");
+    installed(&db, "pkg.beta", &LedgerScope::Global);
+    assert_eq!(db.installed_packages().unwrap().len(), 2);
+
+    db.restore_from_backup(&backup).unwrap();
+    assert_eq!(db.begin(TxOp::Install, AT), Err(PackagesDbError::NotRecovered), "recovery runs again");
+    db.recover_incomplete_transactions(AT).unwrap();
+    let ids: Vec<String> =
+        db.installed_packages().unwrap().into_iter().map(|package| package.key.id.as_str().to_owned()).collect();
+    assert_eq!(ids, ["pkg.alpha"]);
+    db.quick_check().unwrap();
+
+    let outside = layout.root().join("elsewhere.sqlite");
+    std::fs::copy(&backup, &outside).unwrap();
+    assert_eq!(db.restore_from_backup(&outside), Err(PackagesDbError::Storage(StorageFailure::OutsideDataRoot)));
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    assert_eq!(db.restore_from_backup(&backup), Err(PackagesDbError::Busy), "never during a transaction");
+    db.abort(&prepared, AT).unwrap();
+}
+
+#[test]
+fn an_unsupported_or_corrupt_database_is_refused_unchanged() {
+    let (root, layout, hardening) = root("db-refused");
+    let path = layout.path(LayoutKey::PackagesDb).to_path_buf();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(PackagesDb::open(&layout, hardening.clone()).map(|_| ()), Err(PackagesDbError::UnsupportedVersion));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+    assert_eq!(PackagesDb::open(&layout, hardening).map(|_| ()), Err(PackagesDbError::Integrity));
+    assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 4096]);
+    drop(root);
+}
+
+#[test]
+fn a_version_one_ledger_is_brought_to_the_terminal_schema() {
+    let (_root, layout, hardening) = root("db-v1");
+    let path = layout.path(LayoutKey::PackagesDb).to_path_buf();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    {
+        let connection = Connection::open(&path).unwrap();
+        let v1 = schema::PACKAGES_SCHEMA
+            .replace(",\n  preinstalled INTEGER NOT NULL DEFAULT 0 CHECK (preinstalled IN (0, 1))", "")
+            .split("CREATE TABLE preinstalled_tombstones")
+            .next()
+            .unwrap()
+            .to_owned()
+            + "PRAGMA user_version = 1;";
+        connection.execute_batch(&v1).unwrap();
+    }
+    let db = PackagesDb::open(&layout, hardening).unwrap();
+    db.recover_incomplete_transactions(AT).unwrap();
+    assert_eq!(count(&db, "preinstalled_tombstones"), 0);
+    assert_eq!(count(&db, "mcp_skill_consents"), 0);
+    let version: i64 = db.with_connection(|connection| user_version(connection).unwrap());
+    assert_eq!(version, 2);
+    let mut seed = install("pkg.seed", LedgerScope::Global, 30);
+    seed.preinstalled = true;
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    db.finish(db.install_package_tx(&prepared, &seed, AT).unwrap(), AT).unwrap();
+    assert!(db.installed_packages().unwrap()[0].preinstalled);
+}
+
+#[test]
+fn timestamps_use_the_published_store_text_form() {
+    assert_eq!(iso_utc(UtcTimestamp::UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+    assert_eq!(iso_utc(AT), "2025-12-21T00:00:00.000Z");
+    assert_eq!(iso_utc(UtcTimestamp::from_epoch_millis(951_782_400_123)), "2000-02-29T00:00:00.123Z");
+    assert_eq!(iso_utc(UtcTimestamp::from_epoch_millis(-1)), "1969-12-31T23:59:59.999Z");
+    for millis in [0, 1, -1, 951_782_400_123, 1_766_275_200_000, 4_102_444_799_999] {
+        let at = UtcTimestamp::from_epoch_millis(millis);
+        assert_eq!(parse_iso_utc(&iso_utc(at)), Some(at), "{millis}");
+    }
+    for bad in ["", "2025-12-21", "2025-13-01T00:00:00.000Z", "2025-02-30T00:00:00.000Z", "2025-12-21T00:00:00Z"] {
+        assert_eq!(parse_iso_utc(bad), None, "{bad}");
+    }
+}

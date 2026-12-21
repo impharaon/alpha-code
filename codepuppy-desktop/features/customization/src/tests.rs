@@ -1,0 +1,321 @@
+//! The Customization Center rendered headlessly: accessibility roles and names from the published
+//! accessibility tree, and the page actions real presses produce.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
+use codepuppy_ui::{
+    DesktopTheme, I18nCatalog, Locale, RenderContext, ThemeChoice, action_list_key, render_node, section_title_key,
+};
+
+use super::*;
+
+fn item(id: &str) -> ItemRef {
+    ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Global }
+}
+
+fn project_item(id: &str) -> ItemRef {
+    ItemRef { id: PackageId::new(id).unwrap(), scope: InstallScope::Project { project_id: project() } }
+}
+
+fn project() -> ProjectId {
+    ProjectId::new("project-7f").unwrap()
+}
+
+fn card(id: &str, name: &str, status: RuntimeStatus) -> CatalogItemCard {
+    CatalogItemCard { item: item(id), name: name.to_owned(), description: format!("{name} 的说明"), status }
+}
+
+fn connector(id: &str, name: &str, transport: ConnectorTransport, status: RuntimeStatus) -> ConnectorRowView {
+    ConnectorRowView { item: item(id), name: name.to_owned(), description: String::new(), transport, status }
+}
+
+fn skills() -> ViewProps {
+    ViewProps {
+        channel: CustomizationChannel::Skills,
+        installed: vec![
+            card("pkg.review", "代码审查", RuntimeStatus::Enabled),
+            card("pkg.docs", "文档写作", RuntimeStatus::Disabled),
+        ],
+        catalog: vec![card("pkg.slides", "幻灯片", RuntimeStatus::Disabled)],
+        ..ViewProps::default()
+    }
+}
+
+fn connectors() -> ViewProps {
+    ViewProps {
+        channel: CustomizationChannel::Connectors,
+        connectors: vec![
+            connector("pkg.files", "本地文件", ConnectorTransport::Stdio, RuntimeStatus::Enabled),
+            connector("pkg.notion", "Notion", ConnectorTransport::Http, RuntimeStatus::NeedsAuth),
+            connector("pkg.figma", "Figma", ConnectorTransport::LocalAppBundle, RuntimeStatus::PendingReload),
+            connector("pkg.pg", "Postgres", ConnectorTransport::DockerContainer, RuntimeStatus::Quarantined),
+        ],
+        selected: Some(item("pkg.notion")),
+        quarantine: QuarantineBannerView {
+            entries: vec![QuarantinedEntry { item: item("pkg.pg"), name: String::from("Postgres") }],
+        },
+        project_trust: Some(project()),
+        ..ViewProps::default()
+    }
+}
+
+struct Window {
+    props: ViewProps,
+    locale: Locale,
+    intents: Vec<UiIntent>,
+}
+
+fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let catalog = I18nCatalog::new(window.locale);
+    render_node(&view(&window.props), RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
+        w.intents.push(intent);
+    })
+}
+
+fn runtime(props: ViewProps, locale: Locale) -> Runtime<Window> {
+    let mut rt =
+        Runtime::new(Window { props, locale, intents: Vec::new() }, window_view, (900.0, 1600.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn a11y(rt: &Runtime<Window>, key: &str) -> A11yNode {
+    rt.accessibility_tree()
+        .nodes
+        .into_iter()
+        .map(|(_, node)| node)
+        .find(|node| node.author_id() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is not in the accessibility tree"))
+}
+
+fn absent(rt: &Runtime<Window>, key: &str) -> bool {
+    rt.accessibility_tree().nodes.into_iter().all(|(_, node)| node.author_id() != Some(key))
+}
+
+/// Presses `key` and returns the page action of the intent it dispatched.
+fn press(rt: &mut Runtime<Window>, key: &str) -> Option<FeatureAction> {
+    let before = rt.state.intents.len();
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.intents.len(), before + 1, "{key} dispatched one intent");
+    let intent = *rt.state.intents.last().unwrap();
+    intent_action(&rt.state.props, intent)
+}
+
+#[test]
+fn every_state_validates_and_resolves_in_both_locales() {
+    let mut cases = vec![ViewProps::default(), skills(), connectors()];
+    for channel in CustomizationChannel::ALL {
+        cases.push(ViewProps { channel, selected: Some(item("pkg.review")), ..skills() });
+    }
+    for status in [
+        RuntimeStatus::Enabled,
+        RuntimeStatus::Disabled,
+        RuntimeStatus::PendingReload,
+        RuntimeStatus::NeedsAuth,
+        RuntimeStatus::NeedsProjectTrust,
+        RuntimeStatus::Quarantined,
+    ] {
+        cases.push(ViewProps {
+            installed: vec![card("pkg.review", "代码审查", status)],
+            selected: Some(item("pkg.review")),
+            ..skills()
+        });
+    }
+    for props in cases {
+        let tree = view(&props);
+        assert_eq!(tree.validate(), Ok(()), "{props:?}");
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{props:?} {locale:?}");
+        }
+    }
+}
+
+#[test]
+fn the_four_channel_tabs_are_a_tab_list_and_pick_their_channel() {
+    let mut rt = runtime(skills(), Locale::ZhCn);
+    let list = a11y(&rt, "customization/channels");
+    assert_eq!((list.role(), list.label()), (A11yRole::TabList, Some("扩展类型")));
+    for (key, label, selected) in [
+        ("customization/tab-skills", "技能", true),
+        ("customization/tab-agents", "助手", false),
+        ("customization/tab-connectors", "连接器", false),
+        ("customization/tab-packages", "扩展包", false),
+    ] {
+        let tab = a11y(&rt, key);
+        assert_eq!((tab.role(), tab.label(), tab.is_selected()), (A11yRole::Tab, Some(label), Some(selected)), "{key}");
+    }
+    assert_eq!(
+        press(&mut rt, "customization/tab-connectors"),
+        Some(FeatureAction::SelectChannel(CustomizationChannel::Connectors))
+    );
+    assert_eq!(
+        press(&mut rt, "customization/tab-packages"),
+        Some(FeatureAction::SelectChannel(CustomizationChannel::Packages))
+    );
+    let english = runtime(skills(), Locale::EnUs);
+    assert_eq!(a11y(&english, "customization/tab-agents").label(), Some("Agents"));
+    assert_eq!(a11y(&english, "customization/channels").label(), Some("Extension types"));
+}
+
+#[test]
+fn the_installed_list_selects_an_entry_and_the_catalog_installs_one() {
+    let mut rt = runtime(skills(), Locale::ZhCn);
+    let section = a11y(&rt, "customization/installed");
+    assert_eq!((section.role(), section.label()), (A11yRole::Group, Some("已安装的扩展")));
+    assert_eq!(a11y(&rt, &section_title_key("customization/installed")).role(), A11yRole::Heading);
+    let list = a11y(&rt, "customization/installed-list");
+    assert_eq!(list.role(), A11yRole::ListBox);
+    let first = a11y(&rt, "customization/installed-item#0");
+    assert_eq!(
+        (first.role(), first.label(), first.is_selected()),
+        (A11yRole::ListBoxOption, Some("代码审查"), Some(false))
+    );
+    assert!(absent(&rt, "customization/detail"), "nothing is selected yet");
+    assert_eq!(press(&mut rt, "customization/installed-item#1"), Some(FeatureAction::Select(item("pkg.docs"))));
+
+    let catalog = a11y(&rt, "customization/catalog");
+    assert_eq!((catalog.role(), catalog.label()), (A11yRole::List, Some("安装")));
+    let entry = a11y(&rt, "customization/catalog#0");
+    assert_eq!((entry.role(), entry.label()), (A11yRole::ListItem, Some("幻灯片")));
+    let install = action_list_key("customization/catalog", 0, "install");
+    assert_eq!((a11y(&rt, &install).role(), a11y(&rt, &install).label()), (A11yRole::Button, Some("安装")));
+    assert_eq!(press(&mut rt, &install), Some(FeatureAction::Install(item("pkg.slides"))));
+    assert_eq!(press(&mut rt, "customization/refresh"), Some(FeatureAction::RefreshCatalog));
+}
+
+#[test]
+fn the_selected_entry_switches_and_uninstalls_in_its_own_scope() {
+    let selected = ViewProps {
+        installed: vec![CatalogItemCard {
+            item: project_item("pkg.review"),
+            name: String::from("代码审查"),
+            description: String::from("审查当前改动"),
+            status: RuntimeStatus::Enabled,
+        }],
+        selected: Some(project_item("pkg.review")),
+        ..skills()
+    };
+    let mut rt = runtime(selected, Locale::ZhCn);
+    let detail = a11y(&rt, "customization/detail");
+    assert_eq!((detail.role(), detail.label()), (A11yRole::Group, Some("技能")));
+    assert!(a11y(&rt, "customization/installed-item").is_selected() == Some(true));
+    let switch = a11y(&rt, "customization/detail-enabled");
+    assert_eq!((switch.role(), switch.label()), (A11yRole::Switch, Some("启用")));
+    assert_eq!(format!("{:?}", switch.toggled()), "Some(True)");
+    assert_eq!(
+        press(&mut rt, "customization/detail-enabled"),
+        Some(FeatureAction::ToggleEnabled { item: project_item("pkg.review"), enabled: false })
+    );
+    assert_eq!(
+        press(&mut rt, "customization/detail-uninstall"),
+        Some(FeatureAction::Uninstall(project_item("pkg.review")))
+    );
+    assert!(absent(&rt, "customization/detail-authorize"));
+    assert!(absent(&rt, "customization/detail-transport"), "only connectors carry a transport");
+
+    let off = ViewProps {
+        installed: vec![card("pkg.docs", "文档写作", RuntimeStatus::Disabled)],
+        selected: Some(item("pkg.docs")),
+        ..skills()
+    };
+    let mut rt = runtime(off, Locale::ZhCn);
+    assert_eq!(format!("{:?}", a11y(&rt, "customization/detail-enabled").toggled()), "Some(False)");
+    assert_eq!(
+        press(&mut rt, "customization/detail-enabled"),
+        Some(FeatureAction::ToggleEnabled { item: item("pkg.docs"), enabled: true })
+    );
+}
+
+#[test]
+fn connector_rows_show_transport_and_authorization() {
+    let mut rt = runtime(connectors(), Locale::ZhCn);
+    for (index, name) in ["本地文件", "Notion", "Figma", "Postgres"].into_iter().enumerate() {
+        assert_eq!(a11y(&rt, &format!("customization/installed-item#{index}")).label(), Some(name));
+    }
+    assert_eq!(a11y(&rt, "customization/installed-item#1").is_selected(), Some(true));
+    let status = a11y(&rt, "customization/detail-status");
+    assert_eq!((status.role(), status.label()), (A11yRole::Status, Some("需要授权后才能使用")));
+    let transport = a11y(&rt, "customization/detail-transport");
+    assert_eq!((transport.role(), transport.label()), (A11yRole::Status, Some("HTTP")));
+    let authorize = a11y(&rt, "customization/detail-authorize");
+    assert_eq!((authorize.role(), authorize.label()), (A11yRole::Button, Some("去授权")));
+    assert_eq!(
+        press(&mut rt, "customization/detail-authorize"),
+        Some(FeatureAction::AuthorizeConnector(item("pkg.notion")))
+    );
+    assert_eq!(press(&mut rt, "customization/installed-item#3"), Some(FeatureAction::Select(item("pkg.pg"))));
+
+    let props = connectors();
+    assert_eq!(
+        intent_action(&props, UiIntent::Command(TEST_CONNECTION_COMMAND)),
+        Some(FeatureAction::TestConnection(item("pkg.notion")))
+    );
+    for (id, expected) in [("pkg.files", "stdio"), ("pkg.figma", "App"), ("pkg.pg", "Docker")] {
+        let rt = runtime(ViewProps { selected: Some(item(id)), ..connectors() }, Locale::EnUs);
+        assert_eq!(a11y(&rt, "customization/detail-transport").label(), Some(expected), "{id}");
+    }
+    let skills_props = ViewProps { selected: Some(item("pkg.review")), ..skills() };
+    assert_eq!(intent_action(&skills_props, UiIntent::Command(TEST_CONNECTION_COMMAND)), None, "skills are not tested");
+}
+
+#[test]
+fn the_quarantine_banner_announces_and_resets_each_entry() {
+    let mut rt = runtime(connectors(), Locale::ZhCn);
+    let alert = a11y(&rt, "customization/quarantined");
+    assert_eq!((alert.role(), alert.label()), (A11yRole::Alert, Some("有扩展多次崩溃，已暂时停用")));
+    let list = a11y(&rt, "customization/quarantine");
+    assert_eq!(list.role(), A11yRole::List);
+    assert_eq!(a11y(&rt, "customization/quarantine#0").label(), Some("Postgres"));
+    let reset = action_list_key("customization/quarantine", 0, "reset");
+    assert_eq!((a11y(&rt, &reset).role(), a11y(&rt, &reset).label()), (A11yRole::Button, Some("重新启用")));
+    assert_eq!(press(&mut rt, &reset), Some(FeatureAction::ResetQuarantine(item("pkg.pg"))));
+
+    // A selected quarantined entry offers re-enabling instead of the switch.
+    let mut rt = runtime(ViewProps { selected: Some(item("pkg.pg")), ..connectors() }, Locale::ZhCn);
+    assert!(absent(&rt, "customization/detail-enabled"));
+    assert_eq!(a11y(&rt, "customization/detail-status").label(), Some("有扩展多次崩溃，已暂时停用"));
+    assert_eq!(press(&mut rt, "customization/detail-reset"), Some(FeatureAction::ResetQuarantine(item("pkg.pg"))));
+    let quiet = runtime(ViewProps { quarantine: QuarantineBannerView::default(), ..connectors() }, Locale::ZhCn);
+    assert!(absent(&quiet, "customization/quarantined") && absent(&quiet, "customization/quarantine"));
+}
+
+#[test]
+fn the_project_trust_prompt_grants_trust_for_the_open_project() {
+    let mut rt = runtime(connectors(), Locale::ZhCn);
+    let notice = a11y(&rt, "customization/project-trust");
+    assert_eq!((notice.role(), notice.label()), (A11yRole::Status, Some("这个项目自带扩展，你允许后才会加载")));
+    assert_eq!(press(&mut rt, "customization/project-trust-allow"), Some(FeatureAction::GrantProjectTrust(project())));
+    let trusted = runtime(ViewProps { project_trust: None, ..connectors() }, Locale::ZhCn);
+    assert!(absent(&trusted, "customization/project-trust-allow"));
+    let props = ViewProps { project_trust: None, ..connectors() };
+    assert_eq!(intent_action(&props, UiIntent::Command(GRANT_PROJECT_TRUST_COMMAND)), None);
+}
+
+#[test]
+fn an_empty_channel_says_so_and_intents_only_apply_to_what_is_shown() {
+    let rt = runtime(ViewProps::default(), Locale::ZhCn);
+    let empty = a11y(&rt, "customization/empty");
+    assert_eq!((empty.role(), empty.label()), (A11yRole::Status, Some("还没有安装扩展")));
+    assert!(absent(&rt, "customization/catalog"));
+
+    let props = skills();
+    assert_eq!(intent_action(&props, UiIntent::Command(TOGGLE_COMMAND)), None, "nothing selected");
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "customization/channels", index: 4 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "customization/catalog", index: 1 }), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "settings/followup", index: 0 }), None);
+    let enabled = ViewProps { selected: Some(item("pkg.review")), ..skills() };
+    assert_eq!(intent_action(&enabled, UiIntent::Command(AUTHORIZE_COMMAND)), None, "it needs no authorization");
+    assert_eq!(intent_action(&enabled, UiIntent::Command(RESET_QUARANTINE_COMMAND)), None, "it is not quarantined");
+    assert_eq!(intent_action(&enabled, UiIntent::Command("settings.repair")), None);
+    let gone = ViewProps { selected: Some(item("pkg.removed")), ..skills() };
+    assert!(view(&gone).find("customization/detail").is_none(), "a stale selection shows no detail");
+    assert_eq!(intent_action(&gone, UiIntent::Command(UNINSTALL_COMMAND)), None);
+    // The connectors channel reads connectors, not the other channels' installed entries.
+    let mixed = ViewProps { connectors: Vec::new(), selected: None, ..connectors() };
+    let mixed = ViewProps { installed: skills().installed, ..mixed };
+    assert!(view(&mixed).find("customization/empty").is_some());
+}

@@ -478,7 +478,15 @@ messages! {
         zh: "消息可能已保存但未确认，正在只读核实",
         en: "The message may be saved but isn’t confirmed yet. Checking without resending it."
     }
+    ConversationRejected = "conversation.rejected" {
+        zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
+        en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
+    }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
+    ConversationHistoryLabel = "conversation.history.label" { zh: "浏览对话记录", en: "Browse the conversation" }
+    ConversationHistoryOlder = "conversation.history.older" { zh: "查看更早的消息", en: "Show earlier messages" }
+    ConversationHistoryNewer = "conversation.history.newer" { zh: "查看更新的消息", en: "Show later messages" }
+    ConversationHistoryLatest = "conversation.history.latest" { zh: "回到最新消息", en: "Jump to the latest message" }
     ConversationStreaming = "conversation.streaming" { zh: "正在回答…", en: "Answering…" }
     ConversationQueued = "conversation.queued" {
         zh: "已排队，当前回答结束后发送",

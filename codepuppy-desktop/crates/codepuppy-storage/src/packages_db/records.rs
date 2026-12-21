@@ -207,7 +207,7 @@ pub enum TrustDecision {
 }
 
 impl TrustDecision {
-    pub(super) const fn column(self) -> &'static str {
+    pub(crate) const fn column(self) -> &'static str {
         match self {
             Self::Trusted => "trusted",
             Self::Denied => "denied",
@@ -329,4 +329,62 @@ pub enum ChannelUpdate {
     Advanced,
     /// The same signed bytes were verified again; the first durable receipt is kept.
     Unchanged,
+}
+
+/// `components.trip_reason`: why a package's host code was quarantined (the schema's closed set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostCodeTripReason {
+    LoadFailed,
+    EngineExit,
+    StartupStall,
+    HeartbeatLost,
+    IncompleteStart,
+    ReservedId,
+}
+
+impl HostCodeTripReason {
+    pub const ALL: [HostCodeTripReason; 6] = [
+        Self::LoadFailed,
+        Self::EngineExit,
+        Self::StartupStall,
+        Self::HeartbeatLost,
+        Self::IncompleteStart,
+        Self::ReservedId,
+    ];
+
+    pub(super) const fn column(self) -> &'static str {
+        match self {
+            Self::LoadFailed => "load-failed",
+            Self::EngineExit => "engine-exit",
+            Self::StartupStall => "startup-stall",
+            Self::HeartbeatLost => "heartbeat-lost",
+            Self::IncompleteStart => "incomplete-start",
+            Self::ReservedId => "reserved-id",
+        }
+    }
+
+    pub(super) fn from_column(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.column() == text)
+    }
+}
+
+/// Quarantines the host code of one installed package: its host plugin components are tripped and
+/// disabled, and the named attempts that were still live are marked failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCodeQuarantine {
+    pub package: PackageKey,
+    pub reason: HostCodeTripReason,
+    /// Attempts of this package the failure ends; other packages' attempts are never touched.
+    pub attempts: Vec<HostCodeAttemptId>,
+    pub at: UtcTimestamp,
+}
+
+/// A package whose host code is quarantined, as read back after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarantinedPackage {
+    pub package: PackageKey,
+    pub reason: HostCodeTripReason,
+    pub tripped_at: UtcTimestamp,
+    /// Crashes counted on its host plugin components so far.
+    pub crash_count: u32,
 }

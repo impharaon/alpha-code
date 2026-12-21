@@ -1,7 +1,8 @@
 //! Owner-only, atomically replaced documents of the remaining controlled paths: the engine's runtime
 //! snapshot, custom providers, policy documents, automation definitions and runs, and cloud state.
 //! Reads never create, rename or repair anything; each commit is one [`write_durable`]. The stores own
-//! paths and durability only; the domains own every document's encoding.
+//! paths and durability; a document's encoding is the domain's, except the published wire documents this
+//! crate checks for the engine and the published reader (the runtime snapshot, custom providers).
 
 use std::fs;
 use std::io::ErrorKind;
@@ -13,9 +14,11 @@ use codepuppy_contracts::layout::{CloudStateFile, LayoutKey, ResolvedDataLayout}
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 
+use crate::custom_providers_document::{CustomProvidersDocumentV1, CustomProvidersInvalid};
 use crate::io::{WriteHardening, classify, read_raw, write_durable};
 use crate::layout::cloud_state_path;
 use crate::packages_db::LedgerCommit;
+use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
 
 /// One owner-only document at a fixed path.
 #[derive(Clone)]
@@ -65,10 +68,23 @@ impl ExtensionRuntimeSnapshotStore {
         self.file.read()
     }
 
-    /// Atomically replaces the snapshot with `snapshot`, encoded by the extensions domain from the
-    /// ledger state `committed` proves durable.
+    /// Atomically replaces the snapshot with pre-encoded `snapshot` bytes from the ledger state
+    /// `committed` proves durable. Prefer [`publish_typed`](Self::publish_typed): these bytes are not
+    /// checked against the published contract.
     pub fn publish(&self, _committed: &LedgerCommit, snapshot: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         self.file.commit(snapshot)
+    }
+
+    /// Atomically replaces the snapshot with `snapshot`, derived by
+    /// [`PackagesDb::runtime_snapshot`](crate::PackagesDb::runtime_snapshot) from the ledger state
+    /// `committed` proves durable, in the published contract's encoding.
+    pub fn publish_typed(
+        &self,
+        _committed: &LedgerCommit,
+        snapshot: &ExtensionRuntimeSnapshotV1,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let bytes = snapshot.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.file.commit(&bytes)
     }
 }
 
@@ -94,6 +110,45 @@ impl CustomProvidersFileStore {
     pub fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         self.file.commit(bytes)
     }
+
+    /// The stored document, checked as the published reader checks it; `None` when the user never added
+    /// an endpoint. A document that fails a check is reported, never treated as empty.
+    pub fn read_document(&self) -> Result<Option<CustomProvidersDocumentV1>, CustomProvidersDocumentError> {
+        match self.file.read().map_err(CustomProvidersDocumentError::Storage)? {
+            RawReadOutcome::Missing => Ok(None),
+            RawReadOutcome::Bytes(bytes) => {
+                CustomProvidersDocumentV1::decode(&bytes).map(Some).map_err(CustomProvidersDocumentError::Invalid)
+            }
+        }
+    }
+
+    /// Replaces the document with `document` in the published writer's bytes. An invalid list is refused
+    /// before anything is written.
+    pub fn write_document(
+        &self,
+        document: &CustomProvidersDocumentV1,
+    ) -> Result<(), MutationFailure<CustomProvidersDocumentError>> {
+        let bytes = document
+            .encode()
+            .map_err(|invalid| MutationFailure::definite(CustomProvidersDocumentError::Invalid(invalid)))?;
+        self.file.commit(&bytes).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => {
+                MutationFailure::definite(CustomProvidersDocumentError::Storage(error))
+            }
+            MutationFailure::Ambiguous { correlation_id, cause } => {
+                MutationFailure::Ambiguous { correlation_id, cause }
+            }
+        })
+    }
+}
+
+/// Why the custom providers document could not be read or written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CustomProvidersDocumentError {
+    #[error(transparent)]
+    Storage(StorageFailure),
+    #[error(transparent)]
+    Invalid(CustomProvidersInvalid),
 }
 
 /// The policy documents with a controlled path.
@@ -453,6 +508,70 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temporary file remains");
         assert_eq!(hardening.restricted(), 2 + PolicyDocument::ALL.len());
+    }
+
+    #[test]
+    fn the_typed_custom_providers_document_is_the_published_readers_and_writers() {
+        use crate::custom_providers_document::{CustomProviderCompat, CustomProviderRecordV1};
+        let (_root, layout, hardening) = root("stores-custom-providers");
+        let store = CustomProvidersFileStore::new(&layout, hardening);
+        assert_eq!(store.read_document(), Ok(None), "no endpoint added yet");
+        let document = CustomProvidersDocumentV1 {
+            providers: vec![
+                CustomProviderRecordV1 {
+                    id: String::from("local"),
+                    name: String::from("本机 Ollama"),
+                    compat: CustomProviderCompat::Openai,
+                    base_url: String::from("http://localhost:11434/v1"),
+                    models: vec![String::from("qwen3"), String::from("llava")],
+                    image_input: vec![String::from("llava")],
+                },
+                CustomProviderRecordV1 {
+                    id: String::from("relay"),
+                    name: String::from("Relay"),
+                    compat: CustomProviderCompat::Anthropic,
+                    base_url: String::from("https://relay.example.com/v1"),
+                    models: vec![String::from("claude-opus-5-5")],
+                    image_input: Vec::new(),
+                },
+            ],
+        };
+        store.write_document(&document).unwrap();
+        assert_eq!(store.read_document(), Ok(Some(document.clone())));
+
+        // The published reader accepts the file as is, and the published writer produces the same bytes.
+        let script = r#"
+import { readFileSync } from "node:fs"
+import { readCustomProviderTruth } from "./src/main/custom-provider-truth.ts"
+import { writeCustomProviderTruth } from "./src/main/custom-provider-truth-write.ts"
+const logs = []
+const read = readCustomProviderTruth(process.env.TRUTH, { readFileSync, log: line => logs.push(line) })
+let written = null
+if (read.ok) writeCustomProviderTruth("unused", read.providers, (_path, text) => { written = String(text) })
+console.log(JSON.stringify({ read, logs, written }))
+"#;
+        let published = crate::test_support::published_script(script, &[("TRUTH", store.path())]);
+        assert_eq!(published["logs"], serde_json::json!([]), "{published}");
+        assert_eq!(published["read"]["ok"], true, "{published}");
+        assert_eq!(published["read"]["providers"][0]["imageInput"], serde_json::json!(["llava"]));
+        assert_eq!(
+            published["written"].as_str().map(str::as_bytes),
+            Some(fs::read(store.path()).unwrap().as_slice()),
+            "byte-identical to the published writer"
+        );
+
+        // A document that fails a check is reported, never read as empty and never written.
+        let duplicate = CustomProvidersDocumentV1 { providers: vec![document.providers[0].clone(); 2] };
+        assert_eq!(
+            store.write_document(&duplicate),
+            Err(MutationFailure::definite(CustomProvidersDocumentError::Invalid(CustomProvidersInvalid::DuplicateId)))
+        );
+        assert_eq!(store.read_document(), Ok(Some(document)), "the refused write changed nothing");
+        store.commit(br#"{"v":1,"providers":[{"id":"x","name":"X","compat":"openai","baseURL":"https://x.example","models":["m"],"apiKey":"k"}]}"#).unwrap();
+        assert_eq!(
+            store.read_document(),
+            Err(CustomProvidersDocumentError::Invalid(CustomProvidersInvalid::UnexpectedRecordKey))
+        );
     }
 
     #[test]

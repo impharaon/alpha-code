@@ -3,21 +3,28 @@
 //!
 //! The timeline is a virtual list: only a window of [`VIEWPORT_ROWS`] rows is mounted, starting at
 //! the scroll anchor. Mounted rows recycle a fixed set of slot keys (the row's position modulo the
-//! window size), so a row keeps its keys while it stays in view. Approval requests show in a bar
-//! under the timeline that never traps focus (#1478): the timeline, tabs and composer stay usable.
+//! window size), so a row keeps its keys while it stays in view. When the conversation is longer than
+//! the window, or the window has left the newest rows, history controls move it ([`scroll_intent`],
+//! [`ViewProps::scrolled`]). Approval requests show in a bar under the timeline that never traps
+//! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::{InboxItemId, PreviewResourceRef, RiskClassification, SessionId};
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::{ActionListButton, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
+use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
 /// Rows of the timeline mounted at once.
 pub const VIEWPORT_ROWS: usize = 24;
+/// Rows one press of the history controls moves the window by: half a window, so the rows at the edge
+/// stay in view.
+pub const SCROLL_STEP: usize = VIEWPORT_ROWS / 2;
 /// Composer attachment chips shown one by one; more are counted.
 pub const MAX_CHIPS: usize = 8;
 
 const ROOT: &str = "conversation/root";
 const TIMELINE: &str = "conversation/timeline";
+/// The history controls; choice `index` is the [`TimelineScroll`] at that index of [`TimelineScroll::ALL`].
+const HISTORY: &str = "conversation/history";
 const QUEUE: &str = "conversation/queue";
 const APPROVAL: &str = "conversation/approval";
 const ATTACHMENTS: &str = "conversation/attachments";
@@ -31,8 +38,11 @@ const DOCK: &str = "conversation/dock";
 pub enum SubmissionState {
     Idle,
     Sending,
-    /// The outcome is unknown and is being reconciled read-only.
+    /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
+    /// waits; the draft stays editable.
     Reconciling,
+    /// The engine definitely refused the last send and nothing was sent. The page says so and the
+    /// user may edit the draft or send it again.
     Refused,
 }
 
@@ -222,12 +232,89 @@ impl ViewProps {
         }
     }
 
+    /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
-        self.submission == SubmissionState::Idle && !self.draft.trim().is_empty()
+        matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused) && !self.draft.trim().is_empty()
+    }
+
+    /// Index of the first row in view among the rows the timeline shows.
+    pub fn viewport_start(&self) -> usize {
+        window(self, &visible(self)).0
+    }
+
+    /// Whether the timeline keeps the newest rows in view as they arrive.
+    pub const fn following_tail(&self) -> bool {
+        matches!(self.anchor, TimelineAnchor::FollowTail)
+    }
+
+    /// The anchor after `scroll`. Moving newer onto the newest rows follows the tail again.
+    pub fn scrolled(&self, scroll: TimelineScroll) -> TimelineAnchor {
+        let rows = visible(self);
+        let last_full = rows.len().saturating_sub(VIEWPORT_ROWS);
+        let (start, _) = window(self, &rows);
+        let target = match scroll {
+            TimelineScroll::Older => start.saturating_sub(SCROLL_STEP),
+            TimelineScroll::Newer => start.saturating_add(SCROLL_STEP),
+            TimelineScroll::Latest => return TimelineAnchor::FollowTail,
+        };
+        match rows.get(target) {
+            Some((item, _)) if target < last_full => TimelineAnchor::Pinned { item: *item },
+            _ => TimelineAnchor::FollowTail,
+        }
+    }
+
+    /// Whether `scroll` would move the window now.
+    fn can_scroll(&self, scroll: TimelineScroll) -> bool {
+        let rows = visible(self);
+        let (start, _) = window(self, &rows);
+        match scroll {
+            TimelineScroll::Older => start > 0,
+            TimelineScroll::Newer => start < rows.len().saturating_sub(VIEWPORT_ROWS),
+            TimelineScroll::Latest => !self.following_tail(),
+        }
+    }
+
+    /// Whether the history controls are shown: there is more than one window of rows, or the window
+    /// has left the tail.
+    fn shows_history(&self) -> bool {
+        visible(self).len() > VIEWPORT_ROWS || !self.following_tail()
     }
 
     const fn running(&self) -> bool {
         matches!(self.execution, ExecutionView::Running)
+    }
+}
+
+/// A move of the timeline window the history controls ask for. The window is the host's to keep:
+/// it stores [`ViewProps::scrolled`] as the next [`ViewProps::anchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimelineScroll {
+    /// Half a window towards the first message.
+    Older,
+    /// Half a window towards the newest message.
+    Newer,
+    /// Back to the newest message, following new ones again.
+    Latest,
+}
+
+impl TimelineScroll {
+    /// In the order the history controls show them.
+    pub const ALL: [TimelineScroll; 3] = [Self::Older, Self::Newer, Self::Latest];
+
+    const fn choice_key(self) -> &'static str {
+        match self {
+            Self::Older => "conversation/history-older",
+            Self::Newer => "conversation/history-newer",
+            Self::Latest => "conversation/history-latest",
+        }
+    }
+
+    const fn message(self) -> Message {
+        match self {
+            Self::Older => Message::ConversationHistoryOlder,
+            Self::Newer => Message::ConversationHistoryNewer,
+            Self::Latest => Message::ConversationHistoryLatest,
+        }
     }
 }
 
@@ -427,6 +514,19 @@ fn timeline_node(props: &ViewProps) -> Node {
     }
 }
 
+fn history_node(props: &ViewProps) -> Option<Node> {
+    props.shows_history().then(|| Node::Listbox {
+        key: HISTORY,
+        message: Message::ConversationHistoryLabel.key(),
+        choices: TimelineScroll::ALL
+            .iter()
+            .map(|scroll| {
+                Choice::message(scroll.choice_key(), scroll.message().key(), false, props.can_scroll(*scroll))
+            })
+            .collect(),
+    })
+}
+
 fn attachments_node(props: &ViewProps) -> Option<Node> {
     if props.attachments.is_empty() {
         return None;
@@ -463,6 +563,7 @@ fn dock_node(props: &ViewProps) -> Node {
 
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![timeline_node(props)];
+    children.extend(history_node(props));
     match props.execution {
         ExecutionView::Running => {
             children
@@ -493,9 +594,13 @@ pub fn view(props: &ViewProps) -> Node {
             deny_cmd: Command::ApprovalDeny.id_str(),
         });
     }
-    if props.submission == SubmissionState::Reconciling {
-        children
-            .push(Node::Notice { key: "conversation/reconciling", message: Message::ConversationReconciling.key() });
+    match props.submission {
+        SubmissionState::Reconciling => children
+            .push(Node::Notice { key: "conversation/reconciling", message: Message::ConversationReconciling.key() }),
+        SubmissionState::Refused => {
+            children.push(Node::Alert { key: "conversation/rejected", message: Message::ConversationRejected.key() });
+        }
+        SubmissionState::Idle | SubmissionState::Sending => {}
     }
     children.extend(attachments_node(props));
     children.push(Node::Textbox {
@@ -546,6 +651,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 Some(FeatureAction::CancelQueued(queued.id.clone()))
             }
         }
+        // History controls move the window, which is not a page action (see `scroll_intent`).
+        UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
         UiIntent::Choose { listbox, index: 0 } => {
             let rows = visible(props);
             let (start, mounted) = window(props, &rows);
@@ -557,6 +664,17 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             })
         }
         UiIntent::Choose { .. } => None,
+    }
+}
+
+/// The window move a press on the history controls asks for, judged against the props it was drawn
+/// from: a control the page does not show or has disabled asks for nothing.
+pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScroll> {
+    match intent {
+        UiIntent::Choose { listbox, index } if listbox == HISTORY && props.shows_history() => {
+            TimelineScroll::ALL.get(index).copied().filter(|scroll| props.can_scroll(*scroll))
+        }
+        UiIntent::Choose { .. } | UiIntent::Command(_) => None,
     }
 }
 

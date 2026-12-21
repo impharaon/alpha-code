@@ -10,6 +10,7 @@
 
 mod records;
 mod schema;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -31,10 +32,12 @@ use rusqlite::{
 
 pub use records::{
     ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
-    GrantRecord, HostCodeAttemptRecord, HostCodePhase, LedgerComponent, LedgerComponentKind, LedgerPackage,
-    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, SkillConsentKey, TrustDecision,
+    GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
+    LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord,
+    QuarantinedPackage, SkillConsentKey, TrustDecision,
 };
 pub use schema::PACKAGES_TABLES;
+pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
 
 use crate::io::{WriteHardening, classify};
 use records::scope_columns;
@@ -284,6 +287,10 @@ pub struct PackagesDb {
     packages: PathBuf,
     runtime: PathBuf,
     backups: PathBuf,
+    /// Where live skills are projected for the engine (named in the runtime snapshot).
+    engine_skills: PathBuf,
+    /// Credentials of package secrets; a reference under it is preferred in the runtime snapshot.
+    package_secrets: PathBuf,
     hardening: Arc<dyn WriteHardening>,
     recovered: AtomicBool,
 }
@@ -498,6 +505,8 @@ impl PackagesDb {
             packages: layout.path(LayoutKey::Packages).to_path_buf(),
             runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
             backups: layout.path(LayoutKey::Backups).to_path_buf(),
+            engine_skills: layout.path(LayoutKey::EngineSkills).to_path_buf(),
+            package_secrets: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
             hardening,
             recovered: AtomicBool::new(false),
         };
@@ -911,6 +920,105 @@ impl PackagesDb {
             )?;
             Ok(())
         })
+    }
+
+    /// Quarantines a package's host code durably, mirroring the published supervisor: its host plugin
+    /// components are tripped (reason, time, one more counted crash) and disabled, and the named attempts
+    /// still live are marked `failed`. A component already tripped keeps its first trip. The runtime
+    /// snapshot must then be republished, so the engine stops loading it; after a restart
+    /// [`load_quarantined_packages`](Self::load_quarantined_packages) reads the same set back.
+    pub fn record_host_code_quarantine_tx(
+        &self,
+        quarantine: &HostCodeQuarantine,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        self.commit_with_projection(
+            TxOp::HostCodeQuarantine,
+            AfterCommit::SNAPSHOT_ONLY,
+            quarantine.at,
+            |transaction| {
+                let pkg = require_package(transaction, &quarantine.package)?;
+                let has_host_code: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM components WHERE pkg = ?1 AND kind = ?2)",
+                    params![pkg, host_plugin],
+                    |row| row.get(0),
+                )?;
+                if !has_host_code {
+                    return Err(PackagesDbError::InvalidInput);
+                }
+                transaction.execute(
+                "UPDATE components SET enabled = 0, tripped_at = ?3, trip_reason = ?4, crash_count = crash_count + 1
+                 WHERE pkg = ?1 AND kind = ?2 AND tripped_at IS NULL",
+                params![pkg, host_plugin, iso_utc(quarantine.at), quarantine.reason.column()],
+            )?;
+                for attempt in &quarantine.attempts {
+                    transaction.execute(
+                        "UPDATE host_code_attempts SET phase = 'failed'
+                     WHERE attempt_id = ?1 AND pkg = ?2 AND phase IN ('importing','active','healthy')",
+                        params![attempt.as_str(), pkg],
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Lets a quarantined package's host code load again (the published retry): its host plugin
+    /// components are untripped and enabled, and the package is enabled. The crash count is kept.
+    pub fn clear_host_code_quarantine_tx(
+        &self,
+        package: &PackageKey,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        self.commit_with_projection(TxOp::HostCodeRetry, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let pkg = require_package(transaction, package)?;
+            transaction.execute(
+                "UPDATE components SET tripped_at = NULL, trip_reason = NULL, enabled = 1 WHERE pkg = ?1 AND kind = ?2",
+                params![pkg, host_plugin],
+            )?;
+            transaction.execute(
+                "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1",
+                params![pkg, DesiredState::Enabled.column(), iso_utc(at)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every package whose host code is quarantined, in install order: the set a restarted supervisor
+    /// starts from. A package is quarantined while any of its host plugin components is tripped; its
+    /// earliest trip is reported.
+    pub fn load_quarantined_packages(&self) -> Result<Vec<QuarantinedPackage>, PackagesDbError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT p.package_id, p.scope, p.scope_key, c.trip_reason, c.tripped_at, c.crash_count
+             FROM packages p JOIN components c ON c.pkg = p.pkg
+             WHERE c.kind = ?1 AND c.tripped_at IS NOT NULL
+             ORDER BY p.pkg, c.tripped_at, c.entry_id",
+        )?;
+        type Row = (String, String, String, String, String, i64);
+        let rows: Vec<Row> = statement
+            .query_map(params![LedgerComponentKind::HostPlugin.column()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut quarantined: Vec<QuarantinedPackage> = Vec::new();
+        for (id, scope, scope_key, reason, tripped_at, crash_count) in rows {
+            let package = PackageKey {
+                id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                scope: install_scope(&scope, scope_key)?,
+            };
+            if quarantined.iter().any(|known| known.package == package) {
+                continue;
+            }
+            quarantined.push(QuarantinedPackage {
+                package,
+                reason: HostCodeTripReason::from_column(&reason).ok_or(PackagesDbError::Integrity)?,
+                tripped_at: parse_iso_utc(&tripped_at).ok_or(PackagesDbError::Integrity)?,
+                crash_count: u32::try_from(crash_count).map_err(|_| PackagesDbError::Integrity)?,
+            });
+        }
+        Ok(quarantined)
     }
 
     /// Records the durable high-water mark of a verified catalog trust document. A lower sequence, or the

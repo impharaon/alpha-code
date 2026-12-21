@@ -1,0 +1,715 @@
+//! Full settings page: every section validates, resolves and renders in a headless Rune runtime,
+//! and every control dispatches a typed action whose edit changes exactly its own field.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsWriteError, TitlebarPosition};
+use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
+use codepuppy_ui::{
+    ChoiceLabel, DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ShortcutReport, ThemeChoice, UiIntent,
+    render_node,
+};
+
+use super::*;
+use crate::{DocumentHealth, ModelOption};
+
+fn settings() -> CodePuppySettings {
+    let mut ui = CodePuppySettings::default();
+    ui.appearance.mono = String::from("JetBrains Mono");
+    ui.general.open_files_with = String::from("com.example.editor");
+    ui.models.new_chat = String::from("gone-byok/old");
+    ui.keybinds = BTreeMap::from([
+        (String::from("theme.toggle"), String::from("mod+shift+t")),
+        (String::from("session.new"), String::from("mod+n")),
+    ]);
+    ui
+}
+
+/// [`settings`] with every field changed: each bool flipped, each text and number different. An
+/// edit that writes a sibling field shows up against one of the two.
+fn inverted() -> CodePuppySettings {
+    let mut ui = settings();
+    for toggle in GeneralToggle::ALL {
+        let on = toggle.get(&ui.general);
+        assert!(FullSettingsAction::SetGeneral(toggle, !on).edit_ui(&mut ui));
+    }
+    ui.general.followup = PromptDelivery::Steer;
+    ui.general.mobile_titlebar_position = TitlebarPosition::Bottom;
+    ui.general.open_files_with = String::from("org.other.editor");
+    ui.appearance.font_size = 20;
+    ui.appearance.mono = String::new();
+    ui.appearance.sans = String::from("Inter");
+    ui.appearance.terminal = String::from("Menlo");
+    ui.keybinds = BTreeMap::from([(String::from("mode.chat"), String::from("mod+shift+1"))]);
+    ui.permissions.auto_approve = !ui.permissions.auto_approve;
+    ui.memory.inject = !ui.memory.inject;
+    ui.memory.max_items = 30;
+    ui.models.new_chat = String::new();
+    ui.notifications.agent = !ui.notifications.agent;
+    ui.notifications.permissions = !ui.notifications.permissions;
+    ui.notifications.errors = !ui.notifications.errors;
+    ui.sounds.agent_enabled = !ui.sounds.agent_enabled;
+    ui.sounds.permissions_enabled = !ui.sounds.permissions_enabled;
+    ui.sounds.errors_enabled = !ui.sounds.errors_enabled;
+    ui.sounds.agent = String::from("a");
+    ui.sounds.permissions = String::from("b");
+    ui.sounds.errors = String::from("c");
+    ui
+}
+
+fn props(section: SettingsSectionTab) -> FullSettingsProps {
+    let ui = settings();
+    let shortcuts = ShortcutReport::new(&ui.keybinds, KeyPlatform::Mac);
+    FullSettingsProps {
+        section,
+        health: DocumentHealth::Healthy,
+        settings: Some(ui),
+        endpoints: Some(EndpointOverridesV1 {
+            platform: Some(String::from("https://relay.example.test")),
+            ..Default::default()
+        }),
+        memory: MemoryProjectionView {
+            status: MemoryProjectionStatus::Synced,
+            text: String::from("偏好简洁的中文回答"),
+            candidates: Vec::new(),
+        },
+        theme: ThemeChoice::Dark,
+        revision: Some(String::from("rev 1a2b3c4d")),
+        last_error: None,
+        new_chat_options: vec![ModelOption {
+            reference: String::from("deepseek-byok/deepseek-chat"),
+            name: String::from("deepseek-chat"),
+        }],
+        sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
+        shortcuts,
+        text_drafts: BTreeMap::new(),
+        composing: None,
+    }
+}
+
+/// Every field of the `ui` section whose value differs between `a` and `b`.
+fn changed_fields(a: &CodePuppySettings, b: &CodePuppySettings) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    macro_rules! diff {
+        ($($group:ident . $field:ident),+ $(,)?) => {$(
+            if a.$group.$field != b.$group.$field {
+                changed.push(concat!(stringify!($group), ".", stringify!($field)));
+            }
+        )+};
+    }
+    diff!(
+        general.auto_save,
+        general.release_notes,
+        general.followup,
+        general.show_file_tree,
+        general.show_navigation,
+        general.show_search,
+        general.show_status,
+        general.show_terminal,
+        general.show_reasoning_summaries,
+        general.shell_tool_parts_expanded,
+        general.edit_tool_parts_expanded,
+        general.show_session_progress_bar,
+        general.show_custom_agents,
+        general.open_files_with,
+        general.mobile_titlebar_position,
+        general.should_display_tabs_toast,
+        appearance.font_size,
+        appearance.mono,
+        appearance.sans,
+        appearance.terminal,
+        permissions.auto_approve,
+        memory.inject,
+        memory.max_items,
+        models.new_chat,
+        notifications.agent,
+        notifications.permissions,
+        notifications.errors,
+        sounds.agent_enabled,
+        sounds.agent,
+        sounds.permissions_enabled,
+        sounds.permissions,
+        sounds.errors_enabled,
+        sounds.errors,
+    );
+    if a.keybinds != b.keybinds {
+        changed.push("keybinds");
+    }
+    changed
+}
+
+/// The fields a document action may change (one, except the font reset that clears the font
+/// group), or `None` for an action that does not edit the `ui` section.
+fn expected_field(action: &FullSettingsAction) -> Option<Vec<&'static str>> {
+    use FullSettingsAction as A;
+    let field = match action {
+        A::SetGeneral(toggle, _) => match toggle {
+            GeneralToggle::AutoSave => "general.auto_save",
+            GeneralToggle::ReleaseNotes => "general.release_notes",
+            GeneralToggle::ShowFileTree => "general.show_file_tree",
+            GeneralToggle::ShowNavigation => "general.show_navigation",
+            GeneralToggle::ShowSearch => "general.show_search",
+            GeneralToggle::ShowStatus => "general.show_status",
+            GeneralToggle::ShowTerminal => "general.show_terminal",
+            GeneralToggle::ShowReasoningSummaries => "general.show_reasoning_summaries",
+            GeneralToggle::ShellToolPartsExpanded => "general.shell_tool_parts_expanded",
+            GeneralToggle::EditToolPartsExpanded => "general.edit_tool_parts_expanded",
+            GeneralToggle::ShowSessionProgressBar => "general.show_session_progress_bar",
+            GeneralToggle::ShowCustomAgents => "general.show_custom_agents",
+            GeneralToggle::ShouldDisplayTabsToast => "general.should_display_tabs_toast",
+        },
+        A::SetFollowup(_) => "general.followup",
+        A::SetTitlebar(_) => "general.mobile_titlebar_position",
+        A::SetOpenFilesWith(_) => "general.open_files_with",
+        A::SetFontSize(_) => "appearance.font_size",
+        A::SetFont(FontSlot::Sans, _) => "appearance.sans",
+        A::SetFont(FontSlot::Mono, _) => "appearance.mono",
+        A::ResetFonts => return Some(vec!["appearance.mono", "appearance.sans", "appearance.terminal"]),
+        A::SetFont(FontSlot::Terminal, _) => "appearance.terminal",
+        A::ResetKeybinds => "keybinds",
+        A::SetAutoApprove(_) => "permissions.auto_approve",
+        A::SetMemoryInject(_) => "memory.inject",
+        A::SetMemoryMaxItems(_) => "memory.max_items",
+        A::SetNewChatModel(_) => "models.new_chat",
+        A::SetNotification(AlertKind::Agent, _) => "notifications.agent",
+        A::SetNotification(AlertKind::Permissions, _) => "notifications.permissions",
+        A::SetNotification(AlertKind::Errors, _) => "notifications.errors",
+        A::SetSoundEnabled(AlertKind::Agent, _) => "sounds.agent_enabled",
+        A::SetSoundEnabled(AlertKind::Permissions, _) => "sounds.permissions_enabled",
+        A::SetSoundEnabled(AlertKind::Errors, _) => "sounds.errors_enabled",
+        A::SetSound(AlertKind::Agent, _) => "sounds.agent",
+        A::SetSound(AlertKind::Permissions, _) => "sounds.permissions",
+        A::SetSound(AlertKind::Errors, _) => "sounds.errors",
+        A::ApplyText(fields) => {
+            let mut changed: Vec<&'static str> = fields
+                .iter()
+                .filter_map(|(field, _)| match field {
+                    SettingsTextField::OpenFilesWith => Some("general.open_files_with"),
+                    SettingsTextField::Font(FontSlot::Sans) => Some("appearance.sans"),
+                    SettingsTextField::Font(FontSlot::Mono) => Some("appearance.mono"),
+                    SettingsTextField::Font(FontSlot::Terminal) => Some("appearance.terminal"),
+                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory => None,
+                })
+                .collect();
+            changed.sort_unstable();
+            return (!changed.is_empty()).then_some(changed);
+        }
+        A::SelectSection(_)
+        | A::SetTheme(_)
+        | A::SaveMemory(_)
+        | A::ReloadMemory
+        | A::ConfirmMemoryCandidate(_)
+        | A::DismissMemoryCandidate(_)
+        | A::SetEndpoint(..)
+        | A::ResetEndpoints
+        | A::Repair => return None,
+    };
+    Some(vec![field])
+}
+
+/// Every intent a rendered control of `node` can raise, with whether the control is enabled.
+fn intents(node: &Node, out: &mut Vec<(UiIntent, bool)>) {
+    match node {
+        Node::Switch { command, .. } => out.push((UiIntent::Command(command), true)),
+        Node::Button { command, enabled, .. } => out.push((UiIntent::Command(command), *enabled)),
+        Node::Listbox { key, choices, .. } | Node::Tabs { key, tabs: choices, .. } => {
+            for (index, choice) in choices.iter().enumerate() {
+                out.push((UiIntent::Choose { listbox: key, index }, choice.enabled));
+            }
+        }
+        Node::ActionList { key, buttons, entries, enabled, .. } => {
+            for index in 0..buttons.len() * entries.len() {
+                out.push((UiIntent::Choose { listbox: key, index }, *enabled));
+            }
+        }
+        _ => {}
+    }
+    node.children().iter().for_each(|child| intents(child, out));
+}
+
+struct Window {
+    node: Node,
+    locale: Locale,
+    intents: Vec<UiIntent>,
+}
+
+fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let catalog = I18nCatalog::new(window.locale);
+    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
+        w.intents.push(intent);
+    })
+}
+
+fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
+    let mut rt =
+        Runtime::new(Window { node, locale, intents: Vec::new() }, window_view, (960.0, 2400.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|info| info.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("no element {key}"))
+}
+
+const INTERACTIVE: [&str; 6] = ["button", "switch", "tab", "option", "textbox", "radio"];
+
+#[test]
+fn every_section_validates_resolves_and_renders_accessibly() {
+    for tab in SettingsSectionTab::ALL {
+        let tree = view_full(&props(tab));
+        assert_eq!(tree.validate(), Ok(()), "{tab:?}");
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{tab:?} {locale:?}");
+        }
+        let section = tree.find(tab.section_key()).unwrap_or_else(|| panic!("{tab:?} has no section"));
+        assert!(!section.children().is_empty(), "{tab:?} shows nothing");
+        let rt = runtime(tree, Locale::ZhCn);
+        let rendered = element(&rt, tab.section_key());
+        assert_eq!(
+            (rendered.role, rendered.label.as_deref()),
+            ("group", Some(I18nCatalog::new(Locale::ZhCn).text(tab.message())))
+        );
+        let selected = element(&rt, tab.tab_key());
+        assert_eq!(selected.role, "tab");
+        let mut controls = 0;
+        let mut keys = std::collections::BTreeSet::new();
+        for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
+            let key = info.key.clone().unwrap_or_else(|| panic!("{tab:?}: unkeyed {} {:?}", info.role, info.label));
+            assert!(codepuppy_contracts::entities::A11yNodeKey::new(key.as_str()).is_ok(), "{key}");
+            assert!(keys.insert(key.clone()), "{tab:?}: two controls share the key {key}");
+            assert!(info.label.as_deref().is_some_and(|label| !label.trim().is_empty()), "{tab:?}: {key} unlabelled");
+            assert!(info.focusable || info.disabled, "{tab:?}: {key} not focusable");
+            controls += 1;
+        }
+        assert!(controls > SettingsSectionTab::ALL.len(), "{tab:?} renders only the tabs");
+    }
+}
+
+#[test]
+fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
+    let mut seen_groups = std::collections::BTreeSet::new();
+    for tab in SettingsSectionTab::ALL {
+        let props = props(tab);
+        let tree = view_full(&props);
+        let mut raised = Vec::new();
+        intents(&tree, &mut raised);
+        for (intent, enabled) in raised {
+            let action = full_intent_action(&props, intent);
+            if !enabled {
+                assert_eq!(action, None, "{tab:?}: disabled {intent:?} still acts");
+                continue;
+            }
+            let action = action.unwrap_or_else(|| panic!("{tab:?}: {intent:?} does nothing"));
+            assert_eq!(changed_fields(&settings(), &inverted()).len(), 34, "the inverted fixture differs everywhere");
+            for before in [props.settings.clone().unwrap(), inverted()] {
+                let mut after = before.clone();
+                let edited = action.edit_ui(&mut after);
+                match expected_field(&action) {
+                    Some(fields) => {
+                        assert!(edited, "{action:?} edits nothing");
+                        let changed = changed_fields(&before, &after);
+                        // Writing the value a field already has changes nothing; anything else
+                        // changes only the named fields.
+                        assert!(changed.iter().all(|field| fields.contains(field)), "{action:?} changed {changed:?}");
+                        if let Some(field) = fields.first() {
+                            seen_groups.insert(field.split('.').next().unwrap_or(field).to_owned());
+                        }
+                    }
+                    None => {
+                        assert!(!edited, "{action:?} must not edit the ui section");
+                        assert_eq!(after, before);
+                    }
+                }
+            }
+        }
+    }
+    let groups: Vec<&str> = seen_groups.iter().map(String::as_str).collect();
+    assert_eq!(
+        groups,
+        ["appearance", "general", "keybinds", "memory", "models", "notifications", "permissions", "sounds"],
+        "every preference group has a control"
+    );
+}
+
+#[test]
+fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
+    let props = props(SettingsSectionTab::General);
+    for toggle in GeneralToggle::ALL {
+        let current = toggle.get(&props.settings.as_ref().unwrap().general);
+        assert_eq!(
+            full_intent_action(&props, UiIntent::Command(toggle.command())),
+            Some(FullSettingsAction::SetGeneral(toggle, !current)),
+            "{toggle:?}"
+        );
+    }
+    let choose =
+        |props: &FullSettingsProps, listbox, index| full_intent_action(props, UiIntent::Choose { listbox, index });
+    assert_eq!(choose(&props, "settings/followup", 1), Some(FullSettingsAction::SetFollowup(PromptDelivery::Steer)));
+    assert_eq!(choose(&props, "settings/titlebar", 1), Some(FullSettingsAction::SetTitlebar(TitlebarPosition::Bottom)));
+    assert_eq!(
+        full_intent_action(&props, UiIntent::Command("settings.open-files-with.reset")),
+        Some(FullSettingsAction::SetOpenFilesWith(String::new()))
+    );
+    let appearance = props_for(SettingsSectionTab::Appearance);
+    assert_eq!(choose(&appearance, "settings/font-size", 2), Some(FullSettingsAction::SetFontSize(14)));
+    assert_eq!(choose(&appearance, "settings/theme", 2), Some(FullSettingsAction::SetTheme(ThemeChoice::Dark)));
+    assert_eq!(
+        full_intent_action(&appearance, UiIntent::Command("settings.fonts.reset")),
+        Some(FullSettingsAction::ResetFonts)
+    );
+    let models = props_for(SettingsSectionTab::Models);
+    assert_eq!(choose(&models, "settings/new-chat", 0), Some(FullSettingsAction::SetNewChatModel(String::new())));
+    assert_eq!(
+        choose(&models, "settings/new-chat", 1),
+        Some(FullSettingsAction::SetNewChatModel(String::from("deepseek-byok/deepseek-chat")))
+    );
+    assert_eq!(choose(&models, "settings/new-chat", 2), None, "an unlisted committed model cannot be chosen again");
+    let sounds = props_for(SettingsSectionTab::Sounds);
+    assert_eq!(
+        choose(&sounds, "settings/sound-errors", 1),
+        Some(FullSettingsAction::SetSound(AlertKind::Errors, String::from("staplebops-02")))
+    );
+    assert_eq!(
+        full_intent_action(&sounds, UiIntent::Command("settings.sound.errors-enabled")),
+        Some(FullSettingsAction::SetSoundEnabled(AlertKind::Errors, false))
+    );
+    let notifications = props_for(SettingsSectionTab::Notifications);
+    assert_eq!(
+        full_intent_action(&notifications, UiIntent::Command("settings.notify.errors")),
+        Some(FullSettingsAction::SetNotification(AlertKind::Errors, true))
+    );
+    assert_eq!(
+        choose(&props, "settings/tabs", 8),
+        Some(FullSettingsAction::SelectSection(SettingsSectionTab::Endpoints))
+    );
+    assert_eq!(choose(&props, "settings/tabs", 9), None);
+    assert_eq!(choose(&props, "models/list-byok", 0), None);
+    assert_eq!(
+        full_intent_action(&props, UiIntent::Command("settings.repair")),
+        None,
+        "a healthy document is not repaired"
+    );
+    assert_eq!(full_intent_action(&props, UiIntent::Command("conversation.send")), None);
+}
+
+fn props_for(section: SettingsSectionTab) -> FullSettingsProps {
+    props(section)
+}
+
+#[test]
+fn a_silenced_sound_cannot_be_rechosen_until_its_switch_is_on() {
+    let mut props = props(SettingsSectionTab::Sounds);
+    props.settings.as_mut().unwrap().sounds.agent_enabled = false;
+    props.settings.as_mut().unwrap().sounds.agent = String::from("retired-sound");
+    let tree = view_full(&props);
+    let Some(Node::Listbox { choices, .. }) = tree.find("settings/sound-agent") else { panic!("no agent sound list") };
+    assert_eq!(choices.len(), 4, "a committed sound outside the offer stays visible");
+    assert!(choices.iter().all(|choice| !choice.enabled));
+    assert!(choices[3].selected && choices[3].label == ChoiceLabel::Text(String::from("retired-sound")));
+    assert_eq!(full_intent_action(&props, UiIntent::Choose { listbox: "settings/sound-agent", index: 0 }), None);
+}
+
+#[test]
+fn every_memory_limit_from_one_to_forty_can_be_chosen() {
+    let mut props = props(SettingsSectionTab::Memory);
+    props.settings.as_mut().unwrap().memory.max_items = 0;
+    let tree = view_full(&props);
+    let Some(Node::Listbox { choices, .. }) = tree.find("settings/memory-max-items") else { panic!("no limit list") };
+    assert_eq!(choices.len(), 41, "all forty limits and the out-of-range committed one");
+    assert!(choices[0].selected && !choices[0].enabled, "an out-of-range committed limit is shown but not offered");
+    let choose = |index| full_intent_action(&props, UiIntent::Choose { listbox: "settings/memory-max-items", index });
+    assert_eq!(choose(0), None);
+    for limit in 1..=40u32 {
+        let index = usize::try_from(limit).unwrap();
+        assert_eq!(choose(index), Some(FullSettingsAction::SetMemoryMaxItems(limit)), "limit {limit}");
+        assert_eq!(choices[index].label, ChoiceLabel::Text(limit.to_string()));
+    }
+    props.settings.as_mut().unwrap().memory.max_items = 7;
+    let Some(Node::Listbox { choices, .. }) = view_full(&props).find("settings/memory-max-items").cloned() else {
+        panic!("no limit list")
+    };
+    assert_eq!(choices.len(), 40);
+    assert!(choices[6].selected && choices[6].enabled, "a committed 7 is one of the offered limits");
+    let mut ui = CodePuppySettings::default();
+    assert!(!FullSettingsAction::SetMemoryMaxItems(41).edit_ui(&mut ui));
+    assert!(!FullSettingsAction::SetMemoryMaxItems(0).edit_ui(&mut ui));
+    assert_eq!(ui, CodePuppySettings::default());
+    assert!(FullSettingsAction::SetMemoryMaxItems(40).edit_ui(&mut ui));
+    assert_eq!(ui.memory.max_items, 40);
+}
+
+#[test]
+fn memory_projection_states_gate_save_and_reload() {
+    let mut props = props(SettingsSectionTab::Memory);
+    let save = |props: &FullSettingsProps| full_intent_action(props, UiIntent::Command("settings.memory.save"));
+    let reload = |props: &FullSettingsProps| full_intent_action(props, UiIntent::Command("settings.memory.reload"));
+    assert_eq!(save(&props), Some(FullSettingsAction::SaveMemory(String::from("偏好简洁的中文回答"))));
+    assert_eq!(reload(&props), Some(FullSettingsAction::ReloadMemory));
+    assert!(matches!(
+        view_full(&props).find("settings/memory-status"),
+        Some(Node::Notice { message: "settings.memory.synced", .. })
+    ));
+    props.memory.status = MemoryProjectionStatus::Conflict;
+    let tree = view_full(&props);
+    assert!(matches!(
+        tree.find("settings/memory-status"),
+        Some(Node::Alert { message: "settings.memory.conflict", .. })
+    ));
+    assert!(matches!(tree.find("settings/memory-save"), Some(Node::Button { enabled: false, .. })));
+    assert_eq!(save(&props), None, "saving over a change made elsewhere is refused");
+    assert_eq!(reload(&props), Some(FullSettingsAction::ReloadMemory));
+    props.memory.status = MemoryProjectionStatus::Pending;
+    assert_eq!((save(&props), reload(&props)), (None, None));
+    props.memory.status = MemoryProjectionStatus::Unavailable;
+    let tree = view_full(&props);
+    assert!(matches!(tree.find("settings/memory-text"), Some(Node::TextInput { editable: false, .. })));
+    assert!(matches!(
+        tree.find("settings/memory-status"),
+        Some(Node::Alert { message: "settings.memory.unavailable", .. })
+    ));
+    let rt = runtime(tree, Locale::EnUs);
+    assert_eq!(element(&rt, "settings/memory-text").label.as_deref(), Some("Memory"));
+}
+
+#[test]
+fn shortcuts_show_every_chord_with_diagnostics_and_reset_only_this_pages_overrides() {
+    let mut props = props(SettingsSectionTab::Keybinds);
+    let tree = view_full(&props);
+    let Some(Node::VirtualList { items, total_count, .. }) = tree.find("settings/keybinds") else { panic!("no list") };
+    assert_eq!((items.len(), *total_count), (codepuppy_ui::Command::ALL.len(), codepuppy_ui::Command::ALL.len()));
+    assert!(matches!(
+        tree.find("settings/keybind-repair"),
+        Some(Node::TextInput { value, editable: false, placeholder_message: "settings.keybinds.unbound", .. }) if value.is_empty()
+    ));
+    assert!(matches!(tree.find("settings/keybinds-valid"), Some(Node::Notice { .. })));
+    assert!(matches!(tree.find("settings/keybinds-reset"), Some(Node::Button { enabled: true, .. })));
+    let rt = runtime(tree, Locale::ZhCn);
+    let theme_row = element(&rt, "settings/keybind-theme");
+    assert_eq!((theme_row.role, theme_row.label.as_deref()), ("textbox", Some("切换浅色与深色")));
+    let action = full_intent_action(&props, UiIntent::Command("settings.keybinds.reset")).unwrap();
+    let mut ui = props.settings.clone().unwrap();
+    assert!(action.edit_ui(&mut ui));
+    assert_eq!(
+        ui.keybinds,
+        BTreeMap::from([(String::from("session.new"), String::from("mod+n"))]),
+        "overrides of other surfaces are kept"
+    );
+    // Broken and clashing overrides are both reported.
+    let keybinds = BTreeMap::from([
+        (String::from("theme.toggle"), String::from("mod+shift+")),
+        (String::from("account.sign-in"), String::from("mod+1")),
+    ]);
+    props.shortcuts = ShortcutReport::new(&keybinds, KeyPlatform::Mac);
+    let tree = view_full(&props);
+    assert!(matches!(tree.find("settings/keybinds-invalid"), Some(Node::Alert { .. })));
+    assert!(matches!(tree.find("settings/keybinds-conflict"), Some(Node::Alert { .. })));
+    assert!(tree.find("settings/keybinds-valid").is_none());
+    props.shortcuts = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
+    assert!(matches!(view_full(&props).find("settings/keybinds-reset"), Some(Node::Button { enabled: false, .. })));
+    assert_eq!(full_intent_action(&props, UiIntent::Command("settings.keybinds.reset")), None);
+}
+
+#[test]
+fn endpoints_show_manual_overrides_and_edit_only_the_named_one() {
+    let mut props = props(SettingsSectionTab::Endpoints);
+    let tree = view_full(&props);
+    assert!(matches!(
+        tree.find("settings/endpoints-status"),
+        Some(Node::Alert { message: "settings.endpoints.manual", .. })
+    ));
+    assert!(matches!(
+        tree.find("settings/endpoint-platform"),
+        Some(Node::TextInput { value, .. }) if value == "https://relay.example.test"
+    ));
+    assert!(matches!(tree.find("settings/endpoint-web"), Some(Node::TextInput { value, .. }) if value.is_empty()));
+    assert_eq!(
+        full_intent_action(&props, UiIntent::Command("settings.endpoints.reset")),
+        Some(FullSettingsAction::ResetEndpoints)
+    );
+    let base = props.endpoints.clone().unwrap();
+    let mut edited = base.clone();
+    assert!(
+        FullSettingsAction::SetEndpoint(EndpointKind::Cloud, Some(String::from(" https://cloud.example.test ")))
+            .edit_endpoints(&mut edited)
+    );
+    assert_eq!(edited, EndpointOverridesV1 { cloud: Some(String::from("https://cloud.example.test")), ..base.clone() });
+    assert!(
+        FullSettingsAction::SetEndpoint(EndpointKind::Platform, Some(String::from("   "))).edit_endpoints(&mut edited)
+    );
+    assert_eq!(edited.platform, None, "a blank override means the default");
+    assert!(FullSettingsAction::ResetEndpoints.edit_endpoints(&mut edited));
+    assert_eq!(edited, EndpointOverridesV1::default());
+    assert!(!FullSettingsAction::SetAutoApprove(true).edit_endpoints(&mut edited));
+    assert!(!FullSettingsAction::ResetEndpoints.edit_ui(&mut CodePuppySettings::default()));
+    props.endpoints = Some(EndpointOverridesV1::default());
+    let tree = view_full(&props);
+    assert!(matches!(
+        tree.find("settings/endpoints-status"),
+        Some(Node::Notice { message: "settings.endpoints.default", .. })
+    ));
+    assert_eq!(full_intent_action(&props, UiIntent::Command("settings.endpoints.reset")), None);
+}
+
+#[test]
+fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
+    for health in [DocumentHealth::UiInvalid, DocumentHealth::Corrupt] {
+        let mut props = props(SettingsSectionTab::General);
+        props.health = health;
+        props.settings = None;
+        props.endpoints = None;
+        props.last_error = Some(SettingsWriteError::WriteFailed);
+        let tree = view_full(&props);
+        assert_eq!(tree.validate(), Ok(()));
+        assert!(tree.find("settings/auto-save").is_none());
+        assert!(matches!(tree.find("settings/health"), Some(Node::Alert { .. })));
+        assert!(matches!(tree.find("settings/repair"), Some(Node::Button { enabled: true, .. })));
+        assert_eq!(full_intent_action(&props, UiIntent::Command("settings.repair")), Some(FullSettingsAction::Repair));
+        assert!(matches!(
+            tree.find("settings/error"),
+            Some(Node::Alert { message: "settings.error.write-failed", .. })
+        ));
+        for id in ["settings.auto-save", "settings.auto-approve", "settings.keybinds.reset", "settings.endpoints.reset"]
+        {
+            assert_eq!(full_intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
+        }
+        props.section = SettingsSectionTab::Appearance;
+        let tree = view_full(&props);
+        assert!(tree.find("settings/theme").is_some(), "the window theme stays available");
+        assert!(tree.find("settings/font-size").is_none());
+        props.section = SettingsSectionTab::Memory;
+        assert!(view_full(&props).find("settings/memory-text").is_some(), "memory has its own source");
+        assert_eq!(
+            full_intent_action(&props, UiIntent::Choose { listbox: "settings/tabs", index: 3 }),
+            Some(FullSettingsAction::SelectSection(SettingsSectionTab::Permissions))
+        );
+    }
+}
+
+#[test]
+fn arrow_keys_on_the_section_tabs_raise_select_section() {
+    let props = props(SettingsSectionTab::General);
+    let mut rt = runtime(view_full(&props), Locale::ZhCn);
+    for _ in 0..64 {
+        if rt.elements().into_iter().any(|info| info.focused && info.key.as_deref() == Some("settings/tab-general")) {
+            break;
+        }
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+    }
+    rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
+    rt.frame(1.0 / 60.0);
+    let intent = *rt.state.intents.last().expect("the arrow raised an intent");
+    assert_eq!(
+        full_intent_action(&props, intent),
+        Some(FullSettingsAction::SelectSection(SettingsSectionTab::Appearance))
+    );
+}
+
+#[test]
+fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
+    let mut props = props(SettingsSectionTab::Memory);
+    props.memory.candidates = vec![
+        MemoryCandidateView { id: String::from("mem_a"), text: String::from("用两个空格缩进") },
+        MemoryCandidateView { id: String::from("mem_b"), text: String::from("提交前先跑测试") },
+    ];
+    let tree = view_full(&props);
+    tree.validate().unwrap();
+    let Some(Node::ActionList { entries, enabled: true, .. }) = tree.find("settings/memory-candidates") else {
+        panic!("no candidate list")
+    };
+    assert_eq!(entries, &["用两个空格缩进", "提交前先跑测试"]);
+    let Some(Node::TextInput { value, .. }) = tree.find("settings/memory-text") else { panic!("no memory text") };
+    assert_eq!(value, "偏好简洁的中文回答", "candidates are never part of the editable text");
+    let choose = |props: &FullSettingsProps, index| {
+        full_intent_action(props, UiIntent::Choose { listbox: "settings/memory-candidates", index })
+    };
+    assert_eq!(choose(&props, 0), Some(FullSettingsAction::ConfirmMemoryCandidate(String::from("mem_a"))));
+    assert_eq!(choose(&props, 1), Some(FullSettingsAction::DismissMemoryCandidate(String::from("mem_a"))));
+    assert_eq!(choose(&props, 2), Some(FullSettingsAction::ConfirmMemoryCandidate(String::from("mem_b"))));
+    assert_eq!(choose(&props, 3), Some(FullSettingsAction::DismissMemoryCandidate(String::from("mem_b"))));
+    assert_eq!(choose(&props, 4), None);
+    let mut rt = runtime(tree, Locale::ZhCn);
+    let dismiss = codepuppy_ui::action_list_key("settings/memory-candidates", 1, "dismiss");
+    let (x, y) = rt.find(&dismiss).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.intents, [UiIntent::Choose { listbox: "settings/memory-candidates", index: 3 }]);
+    props.memory.status = MemoryProjectionStatus::Conflict;
+    assert!(matches!(
+        view_full(&props).find("settings/memory-candidates"),
+        Some(Node::ActionList { enabled: false, .. })
+    ));
+    assert_eq!(choose(&props, 0), None, "a candidate is not changed over a memory that changed elsewhere");
+    props.memory.candidates.clear();
+    assert!(view_full(&props).find("settings/memory-candidates").is_none());
+}
+
+#[test]
+fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
+    let mut props = props(SettingsSectionTab::Appearance);
+    assert!(matches!(view_full(&props).find("settings/fonts-apply"), Some(Node::Button { enabled: false, .. })));
+    assert_eq!(full_intent_action(&props, UiIntent::Command("settings.fonts.apply")), None);
+    props.text_drafts.insert(SettingsTextField::Font(FontSlot::Sans), String::from("Inter"));
+    // A draft equal to the committed value is nothing to apply.
+    props.text_drafts.insert(SettingsTextField::Font(FontSlot::Mono), String::from("JetBrains Mono"));
+    let tree = view_full(&props);
+    assert!(
+        matches!(tree.find("settings/font-sans"), Some(Node::TextInput { value, editable: true, .. }) if value == "Inter")
+    );
+    assert!(matches!(tree.find("settings/fonts-apply"), Some(Node::Button { enabled: true, .. })));
+    let action = full_intent_action(&props, UiIntent::Command("settings.fonts.apply")).unwrap();
+    assert_eq!(
+        action,
+        FullSettingsAction::ApplyText(vec![(SettingsTextField::Font(FontSlot::Sans), String::from("Inter"))])
+    );
+    let mut ui = props.settings.clone().unwrap();
+    assert!(action.edit_ui(&mut ui));
+    assert_eq!(changed_fields(props.settings.as_ref().unwrap(), &ui), ["appearance.sans"]);
+    assert!(!action.edit_endpoints(&mut EndpointOverridesV1::default()));
+
+    // The input method's open composition shows in the focused field and is not part of it.
+    props.composing = Some((SettingsTextField::Font(FontSlot::Sans), String::from("zi ti")));
+    let tree = view_full(&props);
+    assert!(matches!(
+        tree.find("settings/font-sans"),
+        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == "Inter" && preedit == "zi ti"
+    ));
+    assert_eq!(
+        full_intent_action(&props, UiIntent::Command("settings.fonts.apply")),
+        Some(action),
+        "the composition is not applied"
+    );
+
+    let mut props = props_for(SettingsSectionTab::Endpoints);
+    props.text_drafts.insert(SettingsTextField::Endpoint(EndpointKind::Cloud), String::from(" https://c.test "));
+    props
+        .text_drafts
+        .insert(SettingsTextField::Endpoint(EndpointKind::Platform), String::from("https://relay.example.test "));
+    let apply = full_intent_action(&props, UiIntent::Command("settings.endpoints.apply")).unwrap();
+    assert_eq!(
+        apply,
+        FullSettingsAction::ApplyText(vec![(
+            SettingsTextField::Endpoint(EndpointKind::Cloud),
+            String::from(" https://c.test ")
+        )]),
+        "a draft that trims to the committed endpoint is nothing to apply"
+    );
+    let mut endpoints = props.endpoints.clone().unwrap();
+    assert!(apply.edit_endpoints(&mut endpoints));
+    assert_eq!(endpoints.cloud.as_deref(), Some("https://c.test"));
+    assert_eq!(endpoints.platform.as_deref(), Some("https://relay.example.test"));
+    assert!(!apply.edit_ui(&mut CodePuppySettings::default()));
+    assert_eq!(
+        SettingsTextField::from_key("settings/endpoint-cloud"),
+        Some(SettingsTextField::Endpoint(EndpointKind::Cloud))
+    );
+    assert_eq!(SettingsTextField::from_key("settings/keybind-theme"), None, "a shortcut row is read-only");
+    assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}

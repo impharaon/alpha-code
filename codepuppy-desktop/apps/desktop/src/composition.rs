@@ -1,24 +1,35 @@
-//! Adapter construction for one channel data root, and the ports a [`crate::DesktopHost`] is
-//! built from. Swapping a port (replay or file registration, in-memory or file settings) is a
-//! composition-root decision only: no domain, feature or binding changes with it.
+//! Adapter construction for one channel data root, and the one place a [`DesktopHost`] is built.
+//! Swapping a port (replay or file registration, in-memory or file settings) is a composition-root
+//! decision only: no domain, feature or binding changes with it.
 
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, WorkspaceId};
-use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, ResolvedDataLayout};
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose};
+use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
-    EngineConfigFiles, EngineConfigPathError, EngineStorageSet, FileRegistrationSource, ProjectionReport,
-    project_user_engine_config, resolve_engine_storage,
+    EngineConfigFiles, EngineConfigPathError, EngineStorageSet, FileRegistrationSource, PerceptionFiles,
+    ProjectionReport, project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::PlatformError;
-use codepuppy_storage::{EngineStorageError, SettingsFileStore, WriteHardening, resolve_data_layout};
+use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
+use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_settings::CapabilityEditService;
+use codepuppy_storage::{
+    AppStateFileStore, CapabilityConfigFileStore, CredentialFileStore, CredentialSealer, DataRootWiper,
+    EngineInputFiles, EngineStorageError, MemoryFileStore, SettingsFileStore, UnavailableSealer, WriteHardening,
+    data_root_memory_dir, resolve_data_layout,
+};
 use codepuppy_ui::Locale;
+use codepuppy_workspace::MemoryPorts;
+
+use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
+use crate::shell::DesktopHost;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,65 +65,213 @@ pub struct Composition {
     pub engine_storage: EngineStorageSet,
     /// The user capability config and the last-good input of each engine purpose.
     pub engine_config: EngineConfigFiles,
+    /// The account's credential files; login credentials are sealed by the key store.
+    pub credentials: CredentialFileStore,
+    /// The app-shell state file.
+    pub app_state: AppStateFileStore,
+    /// The user capability config, for the settings domain's capability editor.
+    pub capability_config: CapabilityConfigFileStore,
+    /// The identity and behavior files the engine reads.
+    pub perception: PerceptionFiles,
+    /// The endpoint route word and the imported instructions directory the engine reads.
+    pub engine_inputs: EngineInputFiles,
+    /// The user's memory files, inside the data root so a data clear takes them.
+    pub memory: MemoryFileStore,
+    /// The one-click data clear of this data root.
+    pub wiper: DataRootWiper,
 }
 
-/// Composes the adapters of `layout`. Pure construction: nothing is read or written.
+/// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
+/// has no operating-system key store, so a sign-in is kept in memory only for the run.
 pub fn compose(layout: &DataRootLayout, engine_roots: &EngineStorageRoots) -> Result<Composition, CompositionError> {
+    compose_with_sealer(layout, engine_roots, Arc::new(UnavailableSealer))
+}
+
+/// [`compose`] with the key store that seals login credentials.
+pub fn compose_with_sealer(
+    layout: &DataRootLayout,
+    engine_roots: &EngineStorageRoots,
+    sealer: Arc<dyn CredentialSealer>,
+) -> Result<Composition, CompositionError> {
     let resolved = resolve_data_layout(layout)?;
     let hardening = Arc::new(PlatformWriteHardening);
     let settings = SettingsFileStore::new(&resolved, hardening.clone());
     let engine_storage = resolve_engine_storage(&resolved, engine_roots, None)?;
-    let engine_config = EngineConfigFiles::new(&resolved, hardening)?;
-    Ok(Composition { layout: resolved, settings, engine_storage, engine_config })
+    let engine_config = EngineConfigFiles::new(&resolved, hardening.clone())?;
+    let credentials = CredentialFileStore::new(&resolved, hardening.clone(), sealer);
+    let app_state = AppStateFileStore::new(&resolved, hardening.clone());
+    let capability_config = CapabilityConfigFileStore::new(&resolved, hardening.clone());
+    let perception = PerceptionFiles::new(&resolved, hardening.clone())?;
+    let engine_inputs = EngineInputFiles::new(&resolved, hardening.clone());
+    let memory = MemoryFileStore::new(data_root_memory_dir(&resolved), hardening.clone());
+    let wiper = DataRootWiper::new(&resolved, hardening);
+    Ok(Composition {
+        layout: resolved,
+        settings,
+        engine_storage,
+        engine_config,
+        credentials,
+        app_state,
+        capability_config,
+        perception,
+        engine_inputs,
+        memory,
+        wiper,
+    })
 }
 
 impl Composition {
-    /// File-backed ports of this data root: the settings document and the engine models file.
-    pub fn host_ports(
-        &self,
-        generation: EngineGeneration,
-        clock: Arc<dyn ClockPort>,
-        ids: Arc<dyn IdMintPort>,
-        prompts: Option<Arc<dyn codepuppy_session::Ports>>,
-    ) -> HostPorts {
-        HostPorts {
-            settings: Box::new(self.settings.clone()),
-            registration: Box::new(FileRegistrationSource::new(&self.layout, generation)),
-            prompts,
-            clock,
-            ids,
-        }
-    }
-
     /// Projects the user capability config into `purpose`'s last-good engine input. Each
     /// purpose keeps its own last-good document; a broken config never borrows the other's.
     pub fn project_engine_config(&self, purpose: EnginePurpose) -> ProjectionReport {
         project_user_engine_config(&self.engine_config, purpose, None)
     }
+
+    /// The capability editor over this data root's config file.
+    pub fn capability_service(&self) -> CapabilityEditService<CapabilityConfigFileStore> {
+        CapabilityEditService::new(self.capability_config.clone())
+    }
+
+    /// Builds the desktop host of this data root. Every store the host keeps (settings,
+    /// credentials, discovery, app state, memory) and the data-clear wipe are this data root's;
+    /// `environment` supplies only what lies outside it. The credential files are read once here,
+    /// without changing them, and a stored sign-in is restored before the first frame. The binary
+    /// and every test build their host here: there is no second way to assemble one.
+    pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
+        let report = self.credentials.read_restored();
+        let HostEnvironment {
+            clock,
+            ids,
+            engine_generation,
+            prompts,
+            gateway,
+            secrets,
+            process_endpoints,
+            tier,
+            web_surfaces,
+            egress,
+            registration,
+            settings,
+        } = environment;
+        let parts = HostParts {
+            settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
+            registration: registration
+                .unwrap_or_else(|| Box::new(FileRegistrationSource::new(&self.layout, engine_generation))),
+            prompts,
+            clock,
+            ids,
+            credentials: Box::new(self.credentials.clone()),
+            restored: report.restored,
+            unreadable_credentials: report.unreadable,
+            tier,
+            process_endpoints,
+            gateway,
+            secrets,
+            memory: Box::new(self.memory.clone()),
+            app_state: self.app_state.clone(),
+            wiper: self.wiper.clone(),
+            web_surfaces,
+            egress,
+            engine_generation,
+        };
+        DesktopHost::assemble(parts, config)
+    }
 }
 
-/// The ports a desktop host is composed from.
-pub struct HostPorts {
+/// Something that must forget the previous account when the account epoch advances.
+pub trait AccountEpochSink: Send + Sync {
+    /// Closes or wipes whatever belongs to an earlier epoch.
+    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport;
+}
+
+impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
+    fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
+        self.on_account_epoch_changed(epoch)
+    }
+}
+
+/// What a desktop host takes from outside its data root: time, identities, the engine and the
+/// network. Everything a host stores comes from its [`Composition`].
+pub struct HostEnvironment {
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdMintPort>,
+    pub engine_generation: EngineGeneration,
+    /// The engine prompt transport; `None` until an engine is connected, so sends report that
+    /// nothing was sent instead of pretending.
+    pub prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+    /// The browser and token endpoint of the sign-in. Without the network connection a sign-in
+    /// is refused by name, while a stored sign-in, the discovery and every local store still work.
+    pub gateway: Arc<dyn AccountGateway>,
+    pub secrets: Arc<dyn SecretSource>,
+    pub process_endpoints: ProcessEndpointOverrides,
+    pub tier: EnvironmentTier,
+    /// The web surface carrier whose wallet sessions belong to one account epoch.
+    pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    /// The engine's egress proxy, fenced by account epoch and engine generation.
+    pub egress: Option<Arc<EgressProxyHost>>,
+    /// Registration facts standing in for this data root's engine models file (an engine replay);
+    /// `None` reads the file.
+    pub registration: Option<Box<dyn RegistrationSource>>,
+    /// A settings store standing in for this data root's settings file (an in-memory document or
+    /// an injected storage fault); `None` uses the file.
+    pub settings: Option<Box<dyn codepuppy_settings::Ports>>,
+}
+
+impl HostEnvironment {
+    /// The environment of this build: the system clock and random source, no engine and no
+    /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
+    pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
+        HostEnvironment {
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SequentialIdMint::default()),
+            engine_generation: EngineGeneration::new(1),
+            prompts: None,
+            gateway: Arc::new(UnavailableAccountGateway),
+            secrets: Arc::new(OsSecretSource),
+            process_endpoints: process_endpoints(read_variable),
+            tier: EnvironmentTier::Prod,
+            web_surfaces: None,
+            egress: None,
+            registration: None,
+            settings: None,
+        }
+    }
+
+    /// The locked endpoint registry of this build.
+    pub fn registry() -> Option<EnvironmentsV1> {
+        EnvironmentsV1::locked().ok()
+    }
+}
+
+/// Everything one host is assembled from; only [`Composition::desktop_host`] fills it.
+pub(crate) struct HostParts {
     pub settings: Box<dyn codepuppy_settings::Ports>,
     pub registration: Box<dyn RegistrationSource>,
-    /// The engine prompt transport; `None` until an engine is connected, so sends report
-    /// that nothing was sent instead of pretending.
     pub prompts: Option<Arc<dyn codepuppy_session::Ports>>,
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdMintPort>,
+    pub credentials: Box<dyn codepuppy_account::Ports>,
+    /// What the credential files held at start.
+    pub restored: RestoredAccount,
+    /// Credential files that exist but could not be read; kept as they are.
+    pub unreadable_credentials: Vec<LayoutKey>,
+    pub tier: EnvironmentTier,
+    pub process_endpoints: ProcessEndpointOverrides,
+    pub gateway: Arc<dyn AccountGateway>,
+    pub secrets: Arc<dyn SecretSource>,
+    pub memory: Box<dyn MemoryPorts>,
+    pub app_state: AppStateFileStore,
+    pub wiper: DataRootWiper,
+    pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    pub egress: Option<Arc<EgressProxyHost>>,
+    pub engine_generation: EngineGeneration,
 }
 
-/// The workspace windows compose drafts for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Workspace {
-    pub id: WorkspaceId,
-    pub directory: CanonicalDirectory,
-}
-
-/// Facts the host starts with that no T05 domain publishes yet.
+/// Facts the host starts with that no domain publishes yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostConfig {
-    pub workspace: Workspace,
+    /// The directory every new window opens its chat in until a link opens another.
+    pub workspace: CanonicalDirectory,
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,

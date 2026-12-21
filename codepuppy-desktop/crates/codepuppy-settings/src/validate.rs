@@ -63,10 +63,15 @@ fn js_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
-/// `^[^/\s]+\/\S+$`: a provider without slashes, a slash, then a model id; no white space.
+/// `^[^/\s]+\/\S+$`: a provider without slashes, a slash, then a model id; no white space,
+/// no control character and no trailing slash.
 fn model_ref_shape(text: &str) -> bool {
-    text.split_once('/')
-        .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty() && !text.chars().any(js_space))
+    text.split_once('/').is_some_and(|(provider, model)| {
+        !provider.is_empty()
+            && !model.is_empty()
+            && !model.ends_with('/')
+            && !text.chars().any(|c| js_space(c) || c.is_control())
+    })
 }
 
 fn sound_id_shape(text: &str) -> bool {
@@ -85,7 +90,14 @@ fn bundle_id_shape(text: &str) -> bool {
 }
 
 fn keybind_key_ok(key: &str) -> bool {
-    !UNSAFE_KEYS.contains(&key) && units(key) <= MAX_KEYBIND_UNITS
+    !key.is_empty()
+        && !key.chars().any(char::is_control)
+        && !UNSAFE_KEYS.contains(&key)
+        && units(key) <= MAX_KEYBIND_UNITS
+}
+
+fn keybind_binding_ok(binding: &str) -> bool {
+    !binding.chars().any(char::is_control) && units(binding) <= MAX_KEYBIND_UNITS
 }
 
 /// Value rules every committed `ui` section satisfies.
@@ -108,7 +120,7 @@ pub fn validate_ui(settings: &CodePuppySettings) -> Result<(), InvalidSetting> {
         }
     }
     if settings.keybinds.len() > MAX_KEYBINDS
-        || !settings.keybinds.iter().all(|(key, binding)| keybind_key_ok(key) && units(binding) <= MAX_KEYBIND_UNITS)
+        || !settings.keybinds.iter().all(|(key, binding)| keybind_key_ok(key) && keybind_binding_ok(binding))
     {
         return Err(invalid("keybinds"));
     }
@@ -411,7 +423,9 @@ mod tests {
             assert_eq!(field_of(settings), None, "{model}");
         }
         let too_long = format!("p/{}", "m".repeat(299));
-        for model in ["claude", "/claude", "codepuppy/", "code puppy/x", "a/b\u{3000}c", too_long.as_str()] {
+        for model in
+            ["claude", "/claude", "codepuppy/", "code puppy/x", "a/b\u{3000}c", "a/b/", "a/b\u{1}c", too_long.as_str()]
+        {
             let mut settings = valid();
             settings.models.new_chat = model.into();
             assert_eq!(field_of(settings), Some("models.newChat"), "{model}");
@@ -441,6 +455,32 @@ mod tests {
         let mut too_many = valid();
         too_many.keybinds = (0..1_001).map(|index| (format!("k{index}"), "x".into())).collect();
         assert_eq!(field_of(too_many), Some("keybinds"));
+        for (key, binding) in [("", "cmd+k"), ("pal\u{0}ette", "cmd+k"), ("palette", "cmd+\nk")] {
+            let mut settings = valid();
+            settings.keybinds.insert(key.into(), binding.into());
+            assert_eq!(field_of(settings), Some("keybinds"), "{key:?} {binding:?}");
+        }
+        let mut unbound = valid();
+        unbound.keybinds.insert("palette".into(), String::new());
+        assert_eq!(field_of(unbound), None, "an empty binding means unbound");
+    }
+
+    #[test]
+    fn every_group_of_a_stored_ui_is_checked() {
+        let cases = [
+            (json!({ "general": { "autoSave": 1 } }), "general.autoSave"),
+            (json!({ "appearance": { "fontSize": 7 } }), "appearance.fontSize"),
+            (json!({ "keybinds": { "": "cmd+k" } }), "keybinds"),
+            (json!({ "permissions": { "autoApprove": "yes" } }), "permissions.autoApprove"),
+            (json!({ "memory": { "maxItems": 0 } }), "memory.maxItems"),
+            (json!({ "memory": { "inject": "on" } }), "memory.inject"),
+            (json!({ "models": { "newChat": "a/b/" } }), "models.newChat"),
+            (json!({ "notifications": { "agent": null } }), "notifications.agent"),
+            (json!({ "sounds": { "errors": "nope\t03" } }), "sounds.errors"),
+        ];
+        for (value, field) in cases {
+            assert_eq!(decode_ui(&value).err().map(|error| error.field), Some(field), "{value}");
+        }
     }
 
     #[test]

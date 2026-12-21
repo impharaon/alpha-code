@@ -19,7 +19,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
-use codepuppy_desktop::{DesktopHost, Surface};
+use codepuppy_desktop::Surface;
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
 use codepuppy_ui::{Locale, Node};
@@ -60,12 +60,14 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let transport = ScriptedTransport::new(vec![PromptAdmission::Admitted], Vec::new());
     let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
 
-    let host = DesktopHost::new(file_ports(&composition, Some(prompts)), config(Locale::ZhCn));
+    let host = file_host(&composition, Some(prompts), config(Locale::ZhCn));
     let w1 = host.open_window(Surface::Settings);
     let w2 = host.open_window(Surface::Settings);
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
+    // The full page shows one section at a time: window 2 edits the font on its appearance tab.
+    press(&mut rt2, "settings/tab-appearance");
     let base = host.presented(id1).unwrap().settings.unwrap();
     assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
     assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
@@ -88,6 +90,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     press(&mut rt2, "settings/font-size-option#4");
     background.join().unwrap();
     host.reload_settings().unwrap();
+    press_only(&mut rt2, "settings/tab-general");
 
     for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
         assert!(host.is_stale(id) || host.presented(id).unwrap().font_size == 16);
@@ -123,7 +126,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
 
     // Cold restart on the same root.
     let restarted = prod.compose();
-    let host = DesktopHost::new(file_ports(&restarted, None), config(Locale::ZhCn));
+    let host = file_host(&restarted, None, config(Locale::ZhCn));
     let snapshot = host.settings_snapshot();
     assert_eq!(snapshot.state, DocumentState::Valid);
     let ui = snapshot.ui.unwrap().value;
@@ -142,7 +145,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     // Another channel on the same machine sees none of it.
     let beta = TempRoot::new("beta", BuildChannel::Beta);
     let beta_composition = beta.compose();
-    let beta_host = DesktopHost::new(file_ports(&beta_composition, None), config(Locale::ZhCn));
+    let beta_host = file_host(&beta_composition, None, config(Locale::ZhCn));
     let beta_snapshot = beta_host.settings_snapshot();
     assert_eq!(beta_snapshot.state, DocumentState::Missing);
     let beta_ui = beta_snapshot.ui.unwrap().value;
@@ -181,7 +184,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     );
     write(&settings_path, text.as_bytes());
 
-    let host = DesktopHost::new(file_ports(&composition, None), config(Locale::ZhCn));
+    let host = file_host(&composition, None, config(Locale::ZhCn));
     assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
     let window = host.open_window(Surface::Settings);
     let id = window.window();
@@ -276,8 +279,12 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     let gate = Arc::new(CommitGate::default());
     let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
     let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
-    let host =
-        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let root = TempRoot::new("stalled", BuildChannel::Dev);
+    let host = host_in(
+        &root,
+        config(Locale::ZhCn),
+        environment_with_settings(Box::new(settings), Box::new(registration), None),
+    );
     let editor = host.open_window(Surface::Settings);
     let typist = host.open_window(Surface::Models);
     let typist_id = typist.window();
@@ -285,6 +292,7 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     let mut rt2 = runtime(typist, false);
     let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
     assert_ne!(before, 16);
+    press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     press_only(&mut rt1, "settings/font-size-option#4");
@@ -317,15 +325,21 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let gate = Arc::new(CommitGate::default());
     let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
     let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
-    let host =
-        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let root = TempRoot::new("queued", BuildChannel::Dev);
+    let host = host_in(
+        &root,
+        config(Locale::ZhCn),
+        environment_with_settings(Box::new(settings), Box::new(registration), None),
+    );
     let editor = host.open_window(Surface::Settings);
     let id = editor.window();
     let mut rt = runtime(editor, false);
+    press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
     press_only(&mut rt, "settings/font-size-option#4");
     gate.wait_entered();
     press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/followup-steer");
     assert!(!gate.rescued(), "a press waited for the commit");
     assert_eq!(host.pending_settings_writes(), 3);

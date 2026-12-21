@@ -25,11 +25,23 @@ pub enum Command {
     SettingsRepair,
     WorkspaceChoose,
     AccountSignIn,
+    SurfaceCustomization,
+    SurfaceAutomations,
+    SurfaceWorkspace,
+    SurfaceAccount,
+    ConversationStop,
+    ApprovalAllowOnce,
+    ApprovalAllowAlways,
+    ApprovalDeny,
+    ApprovalDismiss,
+    AutomationRunNow,
+    CustomizationRefresh,
+    AccountSignOut,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 12] = [
+    pub const ALL: [Command; 24] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -42,6 +54,18 @@ impl Command {
         Command::SettingsRepair,
         Command::WorkspaceChoose,
         Command::AccountSignIn,
+        Command::SurfaceCustomization,
+        Command::SurfaceAutomations,
+        Command::SurfaceWorkspace,
+        Command::SurfaceAccount,
+        Command::ConversationStop,
+        Command::ApprovalAllowOnce,
+        Command::ApprovalAllowAlways,
+        Command::ApprovalDeny,
+        Command::ApprovalDismiss,
+        Command::AutomationRunNow,
+        Command::CustomizationRefresh,
+        Command::AccountSignOut,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -59,6 +83,18 @@ impl Command {
             Self::SettingsRepair => "settings.repair",
             Self::WorkspaceChoose => "workspace.choose",
             Self::AccountSignIn => "account.sign-in",
+            Self::SurfaceCustomization => "mode.extensions",
+            Self::SurfaceAutomations => "mode.automations",
+            Self::SurfaceWorkspace => "mode.workspace",
+            Self::SurfaceAccount => "account.open",
+            Self::ConversationStop => "conversation.stop",
+            Self::ApprovalAllowOnce => "approval.allow-once",
+            Self::ApprovalAllowAlways => "approval.allow-always",
+            Self::ApprovalDeny => "approval.deny",
+            Self::ApprovalDismiss => "approval.dismiss",
+            Self::AutomationRunNow => "automation.run-now",
+            Self::CustomizationRefresh => "customization.refresh",
+            Self::AccountSignOut => "account.sign-out",
         }
     }
 
@@ -73,7 +109,9 @@ impl Command {
     }
 
     /// Default chord text; empty binds nothing. Repairing settings rewrites the document, so it
-    /// is never one keystroke away unless the user binds it.
+    /// is never one keystroke away unless the user binds it. Stopping an answer and answering an
+    /// approval are buttons: Escape already returns focus or collapses the approval bar, and an
+    /// answer is never one stray keystroke away.
     pub const fn default_keybind(self) -> &'static str {
         match self {
             Self::SurfaceConversation => "mod+1",
@@ -87,7 +125,19 @@ impl Command {
             Self::ThemeToggle => "mod+shift+l",
             Self::SettingsRepair => "",
             Self::WorkspaceChoose => "mod+o",
-            Self::AccountSignIn => "",
+            Self::SurfaceCustomization => "mod+3",
+            Self::SurfaceAutomations => "mod+4",
+            Self::SurfaceWorkspace => "mod+5",
+            Self::AccountSignIn
+            | Self::SurfaceAccount
+            | Self::ConversationStop
+            | Self::ApprovalAllowOnce
+            | Self::ApprovalAllowAlways
+            | Self::ApprovalDeny
+            | Self::ApprovalDismiss
+            | Self::AutomationRunNow
+            | Self::CustomizationRefresh
+            | Self::AccountSignOut => "",
         }
     }
 
@@ -106,6 +156,18 @@ impl Command {
             Self::SettingsRepair => Message::SettingsRepair,
             Self::WorkspaceChoose => Message::WorkspaceChoose,
             Self::AccountSignIn => Message::AccountSignIn,
+            Self::SurfaceCustomization => Message::NavCustomization,
+            Self::SurfaceAutomations => Message::NavAutomations,
+            Self::SurfaceWorkspace => Message::NavWorkspace,
+            Self::SurfaceAccount => Message::NavAccount,
+            Self::ConversationStop => Message::ConversationStop,
+            Self::ApprovalAllowOnce => Message::ApprovalAllowOnce,
+            Self::ApprovalAllowAlways => Message::ApprovalAllowAlways,
+            Self::ApprovalDeny => Message::ApprovalDeny,
+            Self::ApprovalDismiss => Message::ApprovalDismiss,
+            Self::AutomationRunNow => Message::AutomationRunNow,
+            Self::CustomizationRefresh => Message::CustomizationRefresh,
+            Self::AccountSignOut => Message::AccountSignOut,
         }
     }
 }
@@ -122,6 +184,47 @@ pub struct InvalidKeybind {
 pub struct KeybindConflict {
     pub winner: Command,
     pub shadowed: Command,
+}
+
+/// One command's effective shortcut as the shortcut list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutRow {
+    pub command: Command,
+    /// Platform-styled chord label; empty when unbound.
+    pub chord: String,
+    /// The user's `keybinds` names this command (a valid override or an unparsable one).
+    pub overridden: bool,
+}
+
+/// The shortcut list of one platform: every command's effective chord, the overrides that do not
+/// parse and the chords two commands share. The composition root builds it for the platform it
+/// runs on; pages only show it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutReport {
+    pub rows: Vec<ShortcutRow>,
+    pub invalid: Vec<InvalidKeybind>,
+    pub conflicts: Vec<KeybindConflict>,
+}
+
+impl ShortcutReport {
+    /// The report for `keybinds` (command id → chord text) on `platform`.
+    pub fn new(keybinds: &BTreeMap<String, String>, platform: KeyPlatform) -> ShortcutReport {
+        let registry = CommandRegistry::from_overrides(keybinds);
+        let rows = Command::ALL
+            .into_iter()
+            .map(|command| ShortcutRow {
+                command,
+                chord: registry.shortcut_label(command, platform),
+                overridden: keybinds.get(command.id_str()).is_some_and(|spec| !spec.trim().is_empty()),
+            })
+            .collect();
+        ShortcutReport { rows, invalid: registry.invalid().to_vec(), conflicts: registry.conflicts(platform) }
+    }
+
+    /// Whether any shown command carries a user override.
+    pub fn has_overrides(&self) -> bool {
+        self.rows.iter().any(|row| row.overridden)
+    }
 }
 
 /// Effective shortcuts: defaults merged with the user's overrides.
@@ -240,6 +343,80 @@ mod tests {
         for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
             assert_eq!(registry.conflicts(platform), Vec::new());
         }
+    }
+
+    #[test]
+    fn every_command_has_a_unique_id_and_default_chords_clash_with_nothing() {
+        let mut ids = std::collections::BTreeSet::new();
+        for command in Command::ALL {
+            assert!(ids.insert(command.id_str()), "{command:?} reuses an id");
+        }
+        assert_eq!(ids.len(), 24);
+        for (id, command) in [
+            ("mode.extensions", Command::SurfaceCustomization),
+            ("account.open", Command::SurfaceAccount),
+            ("conversation.stop", Command::ConversationStop),
+            ("approval.allow-once", Command::ApprovalAllowOnce),
+            ("account.sign-out", Command::AccountSignOut),
+        ] {
+            assert_eq!(Command::from_id_str(id), Some(command));
+        }
+        let chords: Vec<(Command, Keybind)> = Command::ALL
+            .iter()
+            .map(|command| (*command, command.default_keybind().parse::<Keybind>().unwrap()))
+            .collect();
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            for (index, (first, a)) in chords.iter().enumerate() {
+                for (second, b) in chords.iter().skip(index + 1) {
+                    let clash = a
+                        .chords_on(platform)
+                        .iter()
+                        .any(|chord| b.chords_on(platform).iter().any(|other| chord.same_keys(other, platform)));
+                    assert!(!clash, "{first:?} and {second:?} share a chord on {platform:?}");
+                }
+            }
+        }
+        // The surface chords are real chords that the registry runs.
+        let three = press(Key::Command('3'), Mods::CMD);
+        assert_eq!(CommandRegistry::default().lookup(&three, KeyPlatform::Mac), Some(Command::SurfaceCustomization));
+        let five = press(Key::Command('5'), Mods::CMD);
+        assert_eq!(CommandRegistry::default().lookup(&five, KeyPlatform::Linux), Some(Command::SurfaceWorkspace));
+        // Answers and sign-out stay buttons.
+        for command in [Command::ApprovalAllowAlways, Command::ConversationStop, Command::AccountSignOut] {
+            assert_eq!(command.default_keybind(), "", "{command:?}");
+        }
+    }
+
+    #[test]
+    fn shortcut_report_lists_every_command_with_its_diagnostics() {
+        let report = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
+        assert_eq!(report.rows.len(), Command::ALL.len());
+        assert!(report.invalid.is_empty() && report.conflicts.is_empty() && !report.has_overrides());
+        let settings = report.rows.iter().find(|row| row.command == Command::SurfaceSettings).unwrap();
+        assert_eq!(
+            settings.chord,
+            CommandRegistry::default().shortcut_label(Command::SurfaceSettings, KeyPlatform::Mac)
+        );
+        let repair = report.rows.iter().find(|row| row.command == Command::SettingsRepair).unwrap();
+        assert_eq!(repair.chord, "", "repair is unbound by default");
+        let keybinds = BTreeMap::from([
+            (String::from("account.sign-in"), String::from("mod+1")),
+            (String::from("theme.toggle"), String::from("mod+shift+")),
+            (String::from("mode.models"), String::from("  ")),
+            (String::from("session.new"), String::from("mod+n")),
+        ]);
+        let report = ShortcutReport::new(&keybinds, KeyPlatform::Windows);
+        assert!(report.has_overrides());
+        let overridden: Vec<Command> = report.rows.iter().filter(|row| row.overridden).map(|row| row.command).collect();
+        assert_eq!(overridden, [Command::ThemeToggle, Command::AccountSignIn]);
+        assert_eq!(
+            report.invalid,
+            [InvalidKeybind { command: Command::ThemeToggle, spec: String::from("mod+shift+") }]
+        );
+        assert_eq!(
+            report.conflicts,
+            [KeybindConflict { winner: Command::SurfaceConversation, shadowed: Command::AccountSignIn }]
+        );
     }
 
     #[test]

@@ -1,0 +1,226 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+
+use super::*;
+use crate::resolve_data_layout;
+
+#[derive(Default)]
+struct Hardening {
+    restricted: AtomicUsize,
+    synced: AtomicUsize,
+}
+
+impl WriteHardening for Hardening {
+    fn restrict_to_owner(&self, _path: &Path) -> io::Result<()> {
+        self.restricted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn sync_directory(&self, _directory: &Path) -> io::Result<()> {
+        self.synced.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A reversible stand-in for the operating-system key store: every byte is flipped.
+struct FlipSealer;
+
+impl CredentialSealer for FlipSealer {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        Ok(plaintext.iter().map(|byte| !byte).collect())
+    }
+
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        Ok(sealed.iter().map(|byte| !byte).collect())
+    }
+}
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn store(name: &str, sealer: Arc<dyn CredentialSealer>) -> (CredentialFileStore, Arc<Hardening>, Root) {
+    let root = std::env::temp_dir().join(format!("cp-credentials-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let layout =
+        resolve_data_layout(&DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() })
+            .unwrap();
+    let hardening = Arc::new(Hardening::default());
+    (CredentialFileStore::new(&layout, hardening.clone(), sealer), hardening, Root(root))
+}
+
+const ACCESS: &str = "access-token-secret-value";
+const REFRESH: &str = "refresh-token-secret-value";
+const VERIFIER: &str = "verifier-0123456789abcdefghijklmnopqrstuvwxyz-._~";
+
+fn table() -> CredentialTable {
+    let mut tokens = BTreeMap::new();
+    for scope in PlatformPurposeScope::ROUTE_BUNDLE {
+        let token = AccessToken::new(
+            Redacted::new(format!("{ACCESS}-{}", scope.wire())),
+            UtcTimestamp::from_epoch_millis(9_000),
+        )
+        .unwrap();
+        tokens.insert(TokenPurpose::platform(scope), token);
+    }
+    tokens.insert(
+        TokenPurpose::ArchiveAccess,
+        AccessToken::new(Redacted::new(String::from("archive-secret")), UtcTimestamp::from_epoch_millis(9_000))
+            .unwrap(),
+    );
+    CredentialTable::from_stored(tokens, Redacted::new(String::from(REFRESH))).unwrap()
+}
+
+fn identity() -> AccountIdentity {
+    AccountIdentity {
+        account_id: AccountId::new("acct-1").unwrap(),
+        display_name: String::from("Ada"),
+        masked_phone_or_email: String::from("a***@example.com"),
+    }
+}
+
+#[test]
+fn a_sealed_sign_in_round_trips_and_never_holds_a_plaintext_secret() {
+    let (store, hardening, root) = store("sealed", Arc::new(FlipSealer));
+    let table = table();
+    let identity = identity();
+    store
+        .store(CredentialRecord::Auth {
+            epoch: AccountEpoch::new(7),
+            identity: Some(&identity),
+            edition: Some(Edition::Intl),
+            table: &table,
+        })
+        .unwrap();
+    let bytes = fs::read(root.0.join("credentials").join("auth.json")).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.starts_with("{\"enc\":") || text.contains("\"v\":1"), "{text}");
+    for secret in [ACCESS, REFRESH, "archive-secret", "Ada"] {
+        assert!(!text.contains(secret), "plaintext {secret} on disk");
+    }
+    assert_eq!(hardening.restricted.load(Ordering::SeqCst), 1, "owner-only before the first byte");
+    assert!(hardening.synced.load(Ordering::SeqCst) >= 1, "directory synced");
+
+    let report = store.read_restored();
+    assert_eq!(report.unreadable, Vec::<LayoutKey>::new());
+    let stored = report.restored.auth.unwrap();
+    assert_eq!(stored.epoch, AccountEpoch::new(7));
+    assert_eq!(stored.identity, identity);
+    assert_eq!(stored.edition, Some(Edition::Intl));
+    assert_eq!(stored.table, table);
+}
+
+#[test]
+fn without_a_key_store_no_login_credential_is_written_and_nothing_is_restored() {
+    let (store, _, root) = store("unsealed", Arc::new(UnavailableSealer));
+    let table = table();
+    let identity = identity();
+    let refused = store.store(CredentialRecord::Auth {
+        epoch: AccountEpoch::new(1),
+        identity: Some(&identity),
+        edition: None,
+        table: &table,
+    });
+    assert_eq!(refused, Err(MutationFailure::definite(StorageFailure::Other)));
+    let mut keys = ByokKeyTable::default();
+    keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+    assert!(store.store(CredentialRecord::ByokKeys(&keys)).is_err(), "BYOK keys are never written in plaintext");
+    assert!(!root.0.join("credentials").join("auth.json").exists());
+    assert!(!root.0.join("credentials").join("byok-keys.json").exists());
+    assert_eq!(store.read_restored(), CredentialReadReport::default());
+}
+
+#[test]
+fn byok_keys_pkce_env_and_discovery_round_trip() {
+    let (store, _, root) = store("round-trip", Arc::new(FlipSealer));
+    let mut keys = ByokKeyTable::default();
+    keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+    store.store(CredentialRecord::ByokKeys(&keys)).unwrap();
+    let pending = PkceChallengeState::new(
+        String::from("nonce-1"),
+        Redacted::new(String::from(VERIFIER)),
+        UtcTimestamp::from_epoch_millis(1_000),
+        Some(600_000),
+    )
+    .unwrap();
+    store.store(CredentialRecord::Pkce(&pending)).unwrap();
+    let mut secrets = AllowedEnvSecrets::default();
+    secrets.set(EnvSecretName::parse("EXA_API_KEY").unwrap(), Redacted::new(String::from("exa_123")));
+    secrets.set(EnvSecretName::parse("PADDED").unwrap(), Redacted::new(String::from(" spaced ")));
+    store.store(CredentialRecord::EnvAllowlist(&secrets)).unwrap();
+    let discovery =
+        DiscoveredEndpoints::new("https://w.test", "https://p.test", "https://a.test", "https://c.test", None).unwrap();
+    store.store_discovery(&discovery).unwrap();
+
+    let env = fs::read_to_string(root.0.join("credentials").join("codepuppy.env")).unwrap();
+    assert_eq!(env, "EXA_API_KEY=exa_123\nPADDED=\" spaced \"\n");
+    let cached: Value =
+        serde_json::from_slice(&fs::read(root.0.join("cache").join("endpoints-discovered.json")).unwrap()).unwrap();
+    assert_eq!(cached["schema_version"], 1);
+    assert_eq!(cached["platform"], "https://p.test");
+
+    let restored = store.read_restored().restored;
+    assert_eq!(restored.byok, keys);
+    assert_eq!(restored.pending_sign_in, Some(pending));
+    assert_eq!(restored.env_secrets, secrets);
+    assert_eq!(restored.discovery, Some(discovery));
+}
+
+#[test]
+fn the_env_file_is_read_like_the_desktop_baseline() {
+    let secrets = decode_env("# comment\n\nexport A_KEY = 'quoted'\nNODE_OPTIONS=--require x\nB_KEY=plain\nbroken\n");
+    assert_eq!(secrets.names().iter().map(EnvSecretName::as_str).collect::<Vec<_>>(), ["A_KEY", "B_KEY"]);
+    assert_eq!(secrets.value(&EnvSecretName::parse("A_KEY").unwrap()).unwrap().expose_secret(), "quoted");
+}
+
+#[test]
+fn clearing_removes_the_slot_and_an_absent_slot_clears_fine() {
+    let (store, hardening, root) = store("clear", Arc::new(FlipSealer));
+    let pending = PkceChallengeState::new(
+        String::from("n"),
+        Redacted::new(String::from(VERIFIER)),
+        UtcTimestamp::UNIX_EPOCH,
+        None,
+    )
+    .unwrap();
+    store.store(CredentialRecord::Pkce(&pending)).unwrap();
+    let synced = hardening.synced.load(Ordering::SeqCst);
+    store.clear(CredentialSlot::Pkce).unwrap();
+    assert!(!root.0.join("credentials").join("pkce.json").exists());
+    assert_eq!(hardening.synced.load(Ordering::SeqCst), synced + 1, "the removal is made durable");
+    store.clear(CredentialSlot::Pkce).unwrap();
+}
+
+#[test]
+fn unreadable_files_are_reported_and_left_exactly_as_they_are() {
+    let (store, _, root) = store("unreadable", Arc::new(FlipSealer));
+    let credentials = root.0.join("credentials");
+    fs::create_dir_all(&credentials).unwrap();
+    fs::create_dir_all(root.0.join("cache")).unwrap();
+    fs::write(credentials.join("auth.json"), b"{\"v\":1,\"enc\":\"!!\"}").unwrap();
+    fs::write(credentials.join("pkce.json"), b"not json").unwrap();
+    fs::write(root.0.join("cache").join("endpoints-discovered.json"), b"{\"schema_version\":2}").unwrap();
+    let report = store.read_restored();
+    assert_eq!(report.restored, RestoredAccount::default());
+    assert_eq!(report.unreadable, [LayoutKey::Auth, LayoutKey::Pkce, LayoutKey::DiscoveredEndpoints]);
+    assert_eq!(fs::read(credentials.join("pkce.json")).unwrap(), b"not json");
+    assert_eq!(fs::read(root.0.join("cache").join("endpoints-discovered.json")).unwrap(), b"{\"schema_version\":2}");
+}
+
+#[test]
+fn base64_round_trips_every_length() {
+    for length in 0..40u8 {
+        let bytes: Vec<u8> = (0..length).map(|value| value.wrapping_mul(37)).collect();
+        assert_eq!(decode_base64(&encode_base64(&bytes)), Some(bytes));
+    }
+    assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
+    assert_eq!(decode_base64("Zg="), None);
+}

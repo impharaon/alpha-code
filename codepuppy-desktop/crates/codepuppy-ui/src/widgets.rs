@@ -56,6 +56,14 @@ fn paint(swatch: Swatch) -> rune::Color {
     swatch.color()
 }
 
+/// `body` inside a container keyed `scope`. Rune delivers a press to the control at the path of
+/// keys the press was drawn under, after re-running the view, so a press on a frame drawn under
+/// another scope (an account that has since been replaced) reaches nothing in a frame drawn under
+/// this one instead of the control that took its place.
+pub fn press_scope(scope: String, body: El) -> El {
+    col().key(scope).w_full().grow(1.0).child(body)
+}
+
 /// The window frame: a navigation tab list, the content panel and an optional status strip.
 /// Pressing a tab calls `on_select` with the tab's key.
 pub fn app_frame<S, F>(
@@ -239,6 +247,26 @@ pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone:
             text(detail.to_owned()).font(type_scale.regular(type_scale.label)).color(paint(colors.on_surface)).wrap(),
         )
     }
+}
+
+/// A short status label in a tone (`role="status"`), drawn as a pill: risk, provenance or state.
+pub fn status_badge(key: &str, label: &str, tone: Tone, theme: &DesktopTheme) -> El {
+    let colors = theme.palette.tone(tone);
+    let type_scale = &theme.typography;
+    el().key(key)
+        .role(Role::Status.aria())
+        .label(label)
+        .px(theme.space(2))
+        .py(theme.space(1) / 2.0)
+        .radius(999.0)
+        .fill(paint(colors.surface))
+        .border(1.0, paint(colors.foreground))
+        .child(
+            text(label.to_owned())
+                .font(type_scale.strong(type_scale.label))
+                .color(paint(colors.on_surface))
+                .a11y_hidden(),
+        )
 }
 
 /// Key of the text element inside a [`text_preview_box`] or [`composer_box`] keyed `key`.

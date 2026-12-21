@@ -1,0 +1,636 @@
+//! The account state machine: PKCE sign-in, the account-epoch fence and single-flight renewal
+//! (AC-13), plus credential storage semantics.
+
+use std::sync::{Arc, Barrier};
+
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::settings::EndpointOverridesV1;
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
+
+use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
+use crate::claims::{AccountStatusV1, MembershipState};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
+use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
+use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
+use crate::service::{
+    PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount,
+    SignInGrant, StoredAuth,
+};
+use crate::{AuthState, Command, CredentialSlot, CredentialWriter, DomainError};
+
+const CLOUD: TokenPurpose = TokenPurpose::PlatformAccess { scope: PlatformPurposeScope::CloudDispatch };
+
+fn callback(nonce: &str) -> PkceCallback {
+    PkceCallback { state_nonce: String::from(nonce), code: secret("auth-code-raw") }
+}
+
+fn grant(tag: &str, discovery: Option<DiscoveredEndpoints>) -> SignInGrant {
+    SignInGrant { identity: identity(tag), edition: None, credentials: issued(tag, at(900_000), true), discovery }
+}
+
+fn renewed(tag: &str) -> RenewalOutcome {
+    RenewalOutcome::Renewed { credentials: issued(tag, at(1_800_000), true), discovery: None }
+}
+
+fn initiated(action: RenewalAction) -> RenewalTicketId {
+    match action {
+        RenewalAction::Initiate { ticket_id, .. } => ticket_id,
+        other => panic!("expected Initiate, got {other:?}"),
+    }
+}
+
+fn token_of(h: &super::Harness, purpose: TokenPurpose) -> String {
+    h.service.credential_for(purpose).unwrap().token.access_token.expose_secret().clone()
+}
+
+#[test]
+fn pkce_sign_in_exchanges_the_code_once_bumps_the_epoch_and_commits_the_credentials() {
+    let h = harness();
+    let begun = h.service.begin_pkce_sign_in(String::from("nonce-1"), secret(VERIFIER), Some(600_000)).unwrap();
+    assert!(begun.persisted.is_ok() && begun.snapshot.sign_in_pending);
+    assert_eq!(h.store.events(), [StoreEvent::Stored { slot: CredentialSlot::Pkce, epoch: None, refresh: None }]);
+
+    let exchange = h.service.accept_pkce_callback(callback("nonce-1")).unwrap();
+    assert_eq!(exchange.expected_epoch, AccountEpoch::new(0));
+    assert_eq!(exchange.code_verifier.expose_secret(), VERIFIER);
+    assert_eq!(exchange.code.expose_secret(), "auth-code-raw");
+    // The challenge is single use: a replayed callback finds nothing to exchange.
+    assert_eq!(h.service.accept_pkce_callback(callback("nonce-1")), Err(DomainError::PkceMissing));
+    assert!(h.store.events().contains(&StoreEvent::Cleared(CredentialSlot::Pkce)));
+    assert!(!h.service.snapshot().sign_in_pending);
+
+    let applied = h.service.complete_sign_in(exchange.expected_epoch, grant("a", None)).unwrap();
+    assert!(applied.persisted.is_ok());
+    let snapshot = applied.snapshot;
+    assert_eq!(snapshot.epoch, AccountEpoch::new(1));
+    assert_eq!(snapshot.auth_state, AuthState::SignedIn);
+    assert_eq!(snapshot.auth_mode, CloudAuthMode::PlatformAccess);
+    assert_eq!(snapshot.account, Some(identity("a").account_id));
+    assert_eq!(snapshot.credential_generation, CredentialGeneration::new(1));
+    assert!(snapshot.configured_purposes.contains(&TokenPurpose::ArchiveAccess));
+    assert_eq!(snapshot.summary.unwrap().status, MembershipState::Unverified);
+    assert_eq!(
+        h.store.events().last(),
+        Some(&StoreEvent::Stored {
+            slot: CredentialSlot::Auth,
+            epoch: Some(AccountEpoch::new(1)),
+            refresh: Some(String::from("a-refresh"))
+        })
+    );
+    assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+    // The exchange belonged to epoch 0; replaying it after the commit is stale.
+    assert_eq!(h.service.complete_sign_in(exchange.expected_epoch, grant("a", None)), Err(DomainError::StaleEpoch));
+}
+
+#[test]
+fn a_mismatched_callback_keeps_the_pending_sign_in_and_an_expired_one_is_discarded() {
+    let h = harness();
+    assert_eq!(h.service.accept_pkce_callback(callback("nonce")), Err(DomainError::PkceMissing));
+    h.service.begin_pkce_sign_in(String::from("nonce"), secret(VERIFIER), Some(60_000)).unwrap();
+    assert_eq!(h.service.accept_pkce_callback(callback("forged")), Err(DomainError::PkceStateMismatch));
+    assert!(h.service.snapshot().sign_in_pending);
+    h.clock.advance_millis(60_000);
+    assert_eq!(h.service.accept_pkce_callback(callback("nonce")), Err(DomainError::PkceExpired));
+    assert!(!h.service.snapshot().sign_in_pending);
+    assert_eq!(h.service.accept_pkce_callback(callback("nonce")), Err(DomainError::PkceMissing));
+    assert_eq!(h.service.snapshot().epoch, AccountEpoch::new(0));
+}
+
+#[test]
+fn a_pending_sign_in_restored_after_a_cold_start_accepts_its_callback() {
+    let h = harness();
+    let pending = crate::PkceChallengeState::new(String::from("nonce-cold"), secret(VERIFIER), at(0), None).unwrap();
+    assert!(h.service.restore_pending_sign_in(pending).sign_in_pending);
+    let exchange = h.service.accept_pkce_callback(callback("nonce-cold")).unwrap();
+    assert_eq!(exchange.code_verifier.expose_secret(), VERIFIER);
+}
+
+#[test]
+fn five_callers_for_one_epoch_and_purpose_start_exactly_one_renewal() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    let actions: Vec<RenewalAction> =
+        (0..5).map(|_| h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap()).collect();
+    let initiators: Vec<&RenewalAction> =
+        actions.iter().filter(|action| matches!(action, RenewalAction::Initiate { .. })).collect();
+    assert_eq!(initiators.len(), 1, "{actions:?}");
+    let RenewalAction::Initiate { ticket_id, refresh_token } = initiators[0] else { panic!() };
+    assert_eq!(refresh_token.expose_secret(), "a-refresh");
+    let joined: Vec<RenewalTicketId> = actions
+        .iter()
+        .filter_map(|action| match action {
+            RenewalAction::JoinExisting { ticket_id } => Some(*ticket_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joined, [*ticket_id; 4]);
+
+    // The archive purpose is coalesced separately: it gets its own ticket.
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, generation).unwrap());
+    assert_ne!(archive, *ticket_id);
+    let other_scope = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+    let model = initiated(h.service.begin_or_join_renewal(epoch, other_scope, generation).unwrap());
+    assert!(model != archive && model != *ticket_id);
+}
+
+#[test]
+fn concurrent_threads_still_produce_one_initiator() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    let service = Arc::new(h.service);
+    let barrier = Arc::new(Barrier::new(5));
+    let actions: Vec<RenewalAction> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..5)
+            .map(|_| {
+                let service = Arc::clone(&service);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    assert_eq!(actions.iter().filter(|action| matches!(action, RenewalAction::Initiate { .. })).count(), 1);
+    assert_eq!(actions.iter().filter(|action| matches!(action, RenewalAction::JoinExisting { .. })).count(), 4);
+}
+
+#[test]
+fn settling_commits_once_releases_the_slot_and_later_reports_of_the_old_token_do_not_renew_again() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let stale = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, stale).unwrap());
+    let settled = h.service.settle_renewal(ticket, epoch, renewed("b")).unwrap();
+    assert_eq!(settled, RenewalSettlement::Committed { generation: CredentialGeneration::new(2), persisted: Ok(()) });
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+    assert_eq!(token_of(&h, TokenPurpose::ArchiveAccess), "b-archive");
+    assert_eq!(h.service.snapshot().epoch, epoch);
+    assert_eq!(h.service.settle_renewal(ticket, epoch, renewed("c")), Err(DomainError::UnknownRenewalTicket));
+    // A caller still holding the replaced token learns the renewal already happened.
+    assert_eq!(
+        h.service.begin_or_join_renewal(epoch, CLOUD, stale),
+        Ok(RenewalAction::AlreadyRenewed { generation: CredentialGeneration::new(2) })
+    );
+    // With the current generation the slot is free again.
+    let lease = h.service.credential_for(CLOUD).unwrap();
+    let next = initiated(h.service.begin_or_join_renewal(lease.epoch, CLOUD, lease.generation).unwrap());
+    assert_ne!(next, ticket);
+}
+
+#[test]
+fn a_401_on_a_newer_generation_never_joins_a_renewal_opened_for_an_older_one() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let g1 = h.service.snapshot().credential_generation;
+    // Two purposes start renewing generation 1; the archive purpose commits first.
+    let stale_cloud = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g1).unwrap());
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, g1).unwrap());
+    let committed = h.service.settle_renewal(archive, epoch, renewed("b")).unwrap();
+    let g2 = CredentialGeneration::new(2);
+    assert_eq!(committed, RenewalSettlement::Committed { generation: g2, persisted: Ok(()) });
+
+    // A cloud call on generation 2 now sees a 401 while the generation-1 cloud ticket is open:
+    // it must start a fresh renewal, not join one that can only end superseded.
+    let lease = h.service.credential_for(CLOUD).unwrap();
+    assert_eq!(lease.generation, g2);
+    let fresh = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g2).unwrap());
+    assert_ne!(fresh, stale_cloud);
+    assert_eq!(
+        h.service.begin_or_join_renewal(epoch, CLOUD, g2),
+        Ok(RenewalAction::JoinExisting { ticket_id: fresh }),
+        "later reports on generation 2 coalesce onto the fresh ticket"
+    );
+
+    // The displaced generation-1 ticket still settles, harmlessly, and changes nothing.
+    let stores_before = h.store.events();
+    assert_eq!(
+        h.service.settle_renewal(stale_cloud, epoch, renewed("a-late")),
+        Ok(RenewalSettlement::Superseded { generation: g2 })
+    );
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+    assert_eq!(h.store.events(), stores_before, "a superseded ticket writes nothing");
+    assert_eq!(h.service.settle_renewal(stale_cloud, epoch, renewed("a-late")), Err(DomainError::UnknownRenewalTicket));
+
+    let settled = h.service.settle_renewal(fresh, epoch, renewed("c")).unwrap();
+    assert_eq!(settled, RenewalSettlement::Committed { generation: CredentialGeneration::new(3), persisted: Ok(()) });
+    assert_eq!(token_of(&h, CLOUD), "c-cloud.dispatch");
+}
+
+#[test]
+fn a_displaced_ticket_is_dropped_with_its_epoch() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let g1 = h.service.snapshot().credential_generation;
+    let stale = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g1).unwrap());
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, g1).unwrap());
+    h.service.settle_renewal(archive, epoch, renewed("b")).unwrap();
+    let g2 = h.service.snapshot().credential_generation;
+    initiated(h.service.begin_or_join_renewal(epoch, CLOUD, g2).unwrap());
+    let next = h.sign_in("b", None);
+    assert_eq!(h.service.settle_renewal(stale, next, renewed("a-late")), Err(DomainError::UnknownRenewalTicket));
+}
+
+#[test]
+fn a_renewal_from_before_an_account_switch_is_refused_and_never_touches_the_new_account() {
+    let h = harness();
+    let epoch_a = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch_a, CLOUD, generation).unwrap());
+
+    // Switch A -> B while A's renewal is in flight.
+    let epoch_b = h.sign_in("b", None);
+    assert_eq!(epoch_b, epoch_a.next());
+    let stores_before = h.store.events();
+
+    assert_eq!(h.service.settle_renewal(ticket, epoch_a, renewed("a-late")), Err(DomainError::StaleEpoch));
+    // Even claiming the current epoch, the old ticket was dropped with its epoch.
+    assert_eq!(h.service.settle_renewal(ticket, epoch_b, renewed("a-late")), Err(DomainError::UnknownRenewalTicket));
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+    assert_eq!(h.service.snapshot().account, Some(identity("b").account_id));
+    assert_eq!(h.store.events(), stores_before, "a stale receipt must not write anything");
+    // New renewals under the old epoch are refused too.
+    assert_eq!(h.service.begin_or_join_renewal(epoch_a, CLOUD, generation), Err(DomainError::StaleEpoch));
+}
+
+#[test]
+fn sign_out_advances_the_epoch_clears_tokens_and_keeps_discovery_and_manual_overrides() {
+    let h = harness();
+    h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
+    let found = DiscoveredEndpoints::new(
+        "https://found-web.test",
+        "https://found-gateway.test",
+        "https://found-account.test",
+        "https://found-cloud.test",
+        None,
+    )
+    .unwrap();
+    let epoch = h.service.complete_sign_in(exchange.expected_epoch, grant("a", Some(found))).unwrap().snapshot.epoch;
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+
+    let process = ProcessEndpointOverrides::default();
+    let manual =
+        EndpointOverridesV1 { web: Some(String::from("https://pinned-web.test")), ..EndpointOverridesV1::default() };
+    let pristine = manual.clone();
+    let signed_in = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(signed_in.source, EndpointSource::Discovery);
+    assert_eq!(signed_in.preferred.platform.as_str(), "https://found-gateway.test");
+    assert_eq!(signed_in.preferred.web.as_str(), "https://pinned-web.test", "manual outranks discovery");
+    assert_eq!(manual, pristine, "discovery never backfills the manual overrides");
+
+    let signed_out = h.service.sign_out();
+    assert_eq!(signed_out.snapshot.epoch, epoch.next());
+    assert_eq!(signed_out.snapshot.auth_state, AuthState::SignedOut);
+    assert_eq!(signed_out.snapshot.auth_mode, CloudAuthMode::None);
+    assert!(signed_out.snapshot.account.is_none() && signed_out.snapshot.configured_purposes.is_empty());
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+    assert_eq!(h.service.credential_for(CLOUD), Err(DomainError::Credential(CredentialError::NotHeld(CLOUD))));
+    assert_eq!(h.service.settle_renewal(ticket, epoch, renewed("a-late")), Err(DomainError::StaleEpoch));
+    assert!(h.service.credential_for(CLOUD).is_err(), "a late renewal must not sign the old account back in");
+
+    // Like the desktop baseline (`codepuppy-endpoints.ts`), the last login discovery outlives
+    // the sign-out: only a later token response that announces endpoints replaces it.
+    let after = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(after.source, EndpointSource::Discovery);
+    assert_eq!(after.preferred.platform.as_str(), "https://found-gateway.test");
+    assert_eq!(after.preferred.web.as_str(), "https://pinned-web.test");
+    assert_eq!(manual, pristine);
+}
+
+fn found(platform: &str) -> DiscoveredEndpoints {
+    DiscoveredEndpoints::new(
+        "https://found-web.test",
+        platform,
+        "https://found-account.test",
+        "https://found-cloud.test",
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_sign_in_without_discovery_keeps_the_last_one_and_an_announced_one_replaces_and_is_kept() {
+    let h = harness();
+    let process = ProcessEndpointOverrides::default();
+    let manual = EndpointOverridesV1::default();
+    h.service.begin_pkce_sign_in(String::from("n1"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n1")).unwrap();
+    h.service.complete_sign_in(exchange.expected_epoch, grant("a", Some(found("https://first.test")))).unwrap();
+    assert!(h.store.events().contains(&StoreEvent::Discovery(String::from("https://first.test"))));
+    h.service.sign_out();
+    h.service.begin_pkce_sign_in(String::from("n2"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n2")).unwrap();
+    h.service.complete_sign_in(exchange.expected_epoch, grant("b", None)).unwrap();
+    let kept = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(kept.preferred.platform.as_str(), "https://first.test", "no announcement keeps the last one");
+    let discoveries = h.store.events().into_iter().filter(|event| matches!(event, StoreEvent::Discovery(_))).count();
+    assert_eq!(discoveries, 1, "nothing new was announced, so nothing new is written");
+    let epoch = h.service.snapshot().epoch;
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+    let renewed = RenewalOutcome::Renewed {
+        credentials: issued("b2", at(1_800_000), true),
+        discovery: Some(found("https://second.test")),
+    };
+    h.service.settle_renewal(ticket, epoch, renewed).unwrap();
+    let replaced = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(replaced.preferred.platform.as_str(), "https://second.test");
+    assert_eq!(
+        h.store.events().last(),
+        Some(&StoreEvent::Stored {
+            slot: CredentialSlot::Auth,
+            epoch: Some(epoch),
+            refresh: Some(String::from("b2-refresh")),
+        })
+    );
+    assert!(h.store.events().contains(&StoreEvent::Discovery(String::from("https://second.test"))));
+}
+
+#[test]
+fn a_failed_discovery_write_keeps_the_in_memory_discovery() {
+    let h = harness();
+    h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::StorageFull)));
+    let applied = h.service.complete_sign_in(exchange.expected_epoch, grant("a", Some(found("https://f.test"))));
+    assert!(applied.unwrap().persisted.is_err(), "the auth write failed too");
+    let route =
+        h.service.resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default()).unwrap();
+    assert_eq!(route.preferred.platform.as_str(), "https://f.test");
+}
+
+#[test]
+fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
+    let first = harness();
+    let epoch = first.sign_in("a", Some(Edition::Cn));
+    let auth = StoredAuth {
+        epoch,
+        identity: identity("a"),
+        edition: Some(Edition::Cn),
+        table: crate::CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
+    };
+    let mut byok = ByokKeyTable::default();
+    byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-restored")).unwrap();
+    let restored = RestoredAccount {
+        auth: Some(auth),
+        pending_sign_in: None,
+        byok,
+        env_secrets: AllowedEnvSecrets::default(),
+        discovery: Some(found("https://restored.test")),
+    };
+
+    let h = harness();
+    let snapshot = h.service.restore_signed_in(restored.clone());
+    assert_eq!(snapshot.auth_state, AuthState::SignedIn);
+    assert_eq!(snapshot.account, Some(identity("a").account_id));
+    assert_eq!(snapshot.epoch, epoch, "the restored identity continues its stored epoch");
+    assert_eq!(snapshot.edition, Some(Edition::Cn));
+    assert_eq!(snapshot.byok_providers, [ProviderId::new("deepseek").unwrap()]);
+    assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+    let route =
+        h.service.resolve_endpoints(&ProcessEndpointOverrides::default(), &EndpointOverridesV1::default()).unwrap();
+    assert_eq!(route.preferred.platform.as_str(), "https://restored.test");
+    assert!(h.store.events().is_empty(), "restoring writes nothing back");
+
+    // An expired restored token renews with the restored refresh credential.
+    h.clock.advance_millis(1_000_000);
+    assert_eq!(h.service.credential_for(CLOUD), Err(DomainError::Credential(CredentialError::Expired(CLOUD))));
+    match h.service.begin_or_join_renewal(epoch, CLOUD, snapshot.credential_generation).unwrap() {
+        RenewalAction::Initiate { refresh_token, .. } => assert_eq!(refresh_token.expose_secret(), "a-refresh"),
+        other => panic!("expected Initiate, got {other:?}"),
+    }
+
+    // A sign-in of this run is never replaced by what an earlier run stored.
+    let fresh = harness();
+    let own = fresh.sign_in("b", None);
+    let kept = fresh.service.restore_signed_in(restored);
+    assert_eq!(kept.account, Some(identity("b").account_id));
+    assert_eq!(kept.epoch, own);
+}
+
+#[test]
+fn the_account_edition_selects_the_route_until_sign_out() {
+    let h = harness();
+    h.sign_in("cn-user", Some(Edition::Cn));
+    let process = ProcessEndpointOverrides::default();
+    let manual = EndpointOverridesV1::default();
+    let selection = h.service.resolve_endpoints(&process, &manual).unwrap();
+    assert_eq!(selection.route_mode, RouteMode::Relay);
+    assert_eq!(selection.model_route().base_url.as_str(), "https://staging-gateway-relay.test/v1");
+    assert_eq!(h.service.snapshot().summary.unwrap().edition, Edition::Cn);
+    h.service.sign_out();
+    assert_eq!(h.service.resolve_endpoints(&process, &manual).unwrap().route_mode, RouteMode::Direct);
+}
+
+#[test]
+fn a_definite_refusal_requires_reauthentication_without_touching_byok_keys() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let provider = ProviderId::new("openai").unwrap();
+    h.service.apply(Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-byok-raw") }).unwrap();
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+    let refused = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    let settled = h.service.settle_renewal(ticket, epoch, refused).unwrap();
+    assert_eq!(settled, RenewalSettlement::ReauthRequired { epoch: epoch.next(), persisted: Ok(()) });
+
+    let snapshot = h.service.snapshot();
+    assert_eq!(snapshot.auth_state, AuthState::ReauthRequired);
+    assert_eq!(snapshot.auth_mode, CloudAuthMode::None);
+    assert_eq!(snapshot.account, Some(identity("a").account_id), "the identity stays for re-sign-in");
+    assert!(snapshot.configured_purposes.is_empty());
+    assert_eq!(snapshot.byok_providers, std::slice::from_ref(&provider));
+    assert_eq!(h.service.byok_key(&provider).unwrap().expose_secret(), "sk-byok-raw");
+    assert_eq!(h.store.events().last(), Some(&StoreEvent::Cleared(CredentialSlot::Auth)));
+    assert_eq!(h.service.begin_or_join_renewal(epoch.next(), CLOUD, generation), Err(DomainError::NotSignedIn));
+}
+
+#[test]
+fn ambiguous_and_unusable_outcomes_release_the_slot_and_keep_the_session() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    for failure in [
+        MutationFailure::Ambiguous { correlation_id: String::from("req_1"), cause: AmbiguousCause::Timeout },
+        MutationFailure::definite(RefreshFailure::UnusableResponse),
+    ] {
+        let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+        assert_eq!(
+            h.service.settle_renewal(ticket, epoch, RenewalOutcome::Failed(failure)),
+            Ok(RenewalSettlement::Retained)
+        );
+        assert_eq!(h.service.snapshot().auth_state, AuthState::SignedIn);
+        assert_eq!(h.service.snapshot().epoch, epoch);
+        assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+    }
+}
+
+#[test]
+fn a_refusal_for_a_refresh_credential_another_renewal_already_rotated_does_not_sign_out() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    let cloud = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+    let archive = initiated(h.service.begin_or_join_renewal(epoch, TokenPurpose::ArchiveAccess, generation).unwrap());
+    h.service.settle_renewal(cloud, epoch, renewed("b")).unwrap();
+    let late_refusal = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    assert_eq!(
+        h.service.settle_renewal(archive, epoch, late_refusal),
+        Ok(RenewalSettlement::Superseded { generation: CredentialGeneration::new(2) })
+    );
+    assert_eq!(h.service.snapshot().auth_state, AuthState::SignedIn);
+    assert_eq!(token_of(&h, TokenPurpose::ArchiveAccess), "b-archive");
+}
+
+#[test]
+fn an_invalid_renewed_bundle_keeps_the_last_validated_tokens() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let generation = h.service.snapshot().credential_generation;
+    let ticket = initiated(h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap());
+    let mut incomplete = issued("b", at(1_800_000), true);
+    incomplete.platform.remove(&PlatformPurposeScope::AccountRead);
+    let outcome = RenewalOutcome::Renewed { credentials: incomplete, discovery: None };
+    assert_eq!(
+        h.service.settle_renewal(ticket, epoch, outcome),
+        Err(DomainError::Credential(CredentialError::MissingPurpose(PlatformPurposeScope::AccountRead)))
+    );
+    assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+    assert_eq!(h.service.snapshot().credential_generation, generation);
+    let again = h.service.begin_or_join_renewal(epoch, CLOUD, generation).unwrap();
+    assert!(matches!(again, RenewalAction::Initiate { .. }), "the slot was released");
+}
+
+#[test]
+fn renewal_requires_a_signed_in_account() {
+    let h = harness();
+    assert_eq!(
+        h.service.begin_or_join_renewal(AccountEpoch::new(0), CLOUD, CredentialGeneration::default()),
+        Err(DomainError::NotSignedIn)
+    );
+}
+
+#[test]
+fn an_unpersisted_sign_in_still_commits_in_memory_and_reports_the_failure() {
+    let h = harness();
+    h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::PermissionDenied)));
+    let applied = h.service.complete_sign_in(exchange.expected_epoch, grant("a", None)).unwrap();
+    assert_eq!(applied.persisted, Err(MutationFailure::definite(StorageFailure::PermissionDenied)));
+    assert_eq!(applied.snapshot.auth_state, AuthState::SignedIn);
+    assert_eq!(token_of(&h, CLOUD), "a-cloud.dispatch");
+}
+
+#[test]
+fn key_and_secret_edits_commit_only_after_they_are_stored() {
+    let h = harness();
+    let provider = ProviderId::new("openai").unwrap();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::StorageFull)));
+    assert_eq!(
+        h.service.apply(Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-raw") }),
+        Err(DomainError::CredentialStore(MutationFailure::definite(StorageFailure::StorageFull)))
+    );
+    assert!(h.service.byok_key(&provider).is_none());
+    h.store.fail_with(None);
+    assert_eq!(
+        h.service.apply(Command::SetByokKey { provider: provider.clone(), api_key: secret("   ") }),
+        Err(DomainError::Credential(CredentialError::EmptyProviderKey))
+    );
+    let applied =
+        h.service.apply(Command::SetByokKey { provider: provider.clone(), api_key: secret("sk-raw") }).unwrap();
+    assert_eq!(applied.snapshot.byok_providers, std::slice::from_ref(&provider));
+    assert_eq!(
+        h.store.events().last(),
+        Some(&StoreEvent::Stored { slot: CredentialSlot::ByokKeys, epoch: None, refresh: None })
+    );
+    h.service.apply(Command::RemoveByokKey { provider: provider.clone() }).unwrap();
+    assert!(h.service.byok_key(&provider).is_none());
+
+    let name = EnvSecretName::parse("EXA_API_KEY").unwrap();
+    let applied = h.service.apply(Command::SetEnvSecret { name: name.clone(), value: secret("exa-raw") }).unwrap();
+    assert_eq!(applied.snapshot.env_variable_names, std::slice::from_ref(&name));
+    assert_eq!(h.service.env_secret(&name).unwrap().expose_secret(), "exa-raw");
+    assert_eq!(
+        h.store.events().last(),
+        Some(&StoreEvent::Stored { slot: CredentialSlot::EnvAllowlist, epoch: None, refresh: None })
+    );
+    h.service.apply(Command::RemoveEnvSecret { name: name.clone() }).unwrap();
+    assert!(h.service.env_secret(&name).is_none());
+}
+
+#[test]
+fn account_status_is_fenced_by_the_epoch_it_was_fetched_under() {
+    let h = harness();
+    let status = AccountStatusV1::decode(
+        br#"{"schema_version":1,"account":{"suspended":true,"plan":{"status":"active","tier":"member"},"wallet":{"balance_fen":1,"available_fen":1},"admission":{"ok":false}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        h.service.apply(Command::RecordAccountStatus { expected_epoch: AccountEpoch::new(0), status: status.clone() }),
+        Err(DomainError::NotSignedIn)
+    );
+    let epoch = h.sign_in("a", None);
+    assert_eq!(
+        h.service.apply(Command::RecordAccountStatus { expected_epoch: AccountEpoch::new(0), status: status.clone() }),
+        Err(DomainError::StaleEpoch)
+    );
+    let applied = h.service.apply(Command::RecordAccountStatus { expected_epoch: epoch, status }).unwrap();
+    assert_eq!(applied.snapshot.summary.unwrap().status, MembershipState::Suspended);
+    h.sign_in("b", None);
+    assert_eq!(
+        h.service.snapshot().summary.unwrap().status,
+        MembershipState::Unverified,
+        "status does not cross accounts"
+    );
+}
+
+#[test]
+fn credential_slots_name_layout_keys_and_owners_instead_of_files() {
+    let mapped: Vec<(LayoutKey, CredentialWriter)> =
+        CredentialSlot::ALL.into_iter().map(|slot| (slot.layout_key(), slot.writer())).collect();
+    assert_eq!(
+        mapped,
+        [
+            (LayoutKey::Auth, CredentialWriter::AccountEpoch),
+            (LayoutKey::Pkce, CredentialWriter::AccountEpoch),
+            (LayoutKey::ByokKeys, CredentialWriter::CredentialUse),
+            (LayoutKey::EnvFile, CredentialWriter::CredentialUse),
+        ]
+    );
+    assert!(CredentialSlot::ALL.into_iter().all(|slot| slot.confidentiality() == Confidentiality::OwnerOnly));
+}
+
+#[test]
+fn debug_output_of_commands_actions_exchanges_and_errors_is_redacted() {
+    let h = harness();
+    h.service.begin_pkce_sign_in(String::from("n"), secret(VERIFIER), None).unwrap();
+    let exchange = h.service.accept_pkce_callback(callback("n")).unwrap();
+    let applied = h.service.complete_sign_in(exchange.expected_epoch, grant("leak", None)).unwrap();
+    let epoch = applied.snapshot.epoch;
+    let action = h.service.begin_or_join_renewal(epoch, CLOUD, applied.snapshot.credential_generation).unwrap();
+    let lease = h.service.credential_for(CLOUD).unwrap();
+    let command = Command::SetByokKey { provider: ProviderId::new("openai").unwrap(), api_key: secret("leak-byok") };
+    let env = Command::SetEnvSecret { name: EnvSecretName::parse("EXA_API_KEY").unwrap(), value: secret("leak-env") };
+    let outcome = renewed("leak");
+    let grant = grant("leak", None);
+    let error = DomainError::CredentialStore(MutationFailure::definite(StorageFailure::Other));
+    let shown = format!(
+        "{exchange:?} {applied:?} {action:?} {lease:?} {command:?} {env:?} {outcome:?} {grant:?} {error:?} {:?}",
+        h.service.snapshot()
+    );
+    for raw in
+        [VERIFIER, "auth-code-raw", "leak-refresh", "leak-cloud.dispatch", "leak-archive", "leak-byok", "leak-env"]
+    {
+        assert!(!shown.contains(raw), "{raw} leaked: {shown}");
+    }
+    assert!(shown.contains("[REDACTED]"));
+}

@@ -1,14 +1,72 @@
-//! Settings binding: projects the settings domain's published snapshot into the settings page
-//! and forwards page actions to the domain's serial queue. It merges, validates and commits
-//! nothing itself; the theme is the window's own choice and is handed back to the shell.
+//! Settings binding: projects the settings domain's published snapshot into the full settings
+//! page and forwards page actions to the domain's serial queue. It merges, validates and commits
+//! nothing itself; the theme and the section are the window's own choices and the memory text
+//! belongs to the memory domain.
 
-use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority, SettingsWriteError};
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
 use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
-use codepuppy_settings::{DocumentState, SettingsService, Snapshot as SettingsSnapshot};
-use codepuppy_ui::ThemeChoice;
-use feature_settings::{DocumentHealth, FeatureAction, ModelOption, Values, ViewProps};
+use codepuppy_settings::{DocumentState, DomainError, SettingsService, Snapshot as SettingsSnapshot};
+use codepuppy_ui::host::KeyPlatform;
+use codepuppy_ui::{ShortcutReport, ThemeChoice};
+use feature_settings::{
+    DocumentHealth, EndpointKind, FullSettingsAction, FullSettingsProps, MemoryProjectionView, ModelOption,
+    SettingsSectionTab, SettingsTextField,
+};
 
 use crate::composition::{SettingsPortsBox, short_revision};
+
+/// The notification sounds that ship with the desktop, in the order the page offers them. The
+/// same ids and order as the current desktop's `SOUND_OPTIONS`
+/// (`packages/app/src/shell/notifications/sound.ts`), so a stored choice keeps its meaning.
+pub const BUILT_IN_SOUNDS: [&str; 45] = [
+    "alert-01",
+    "alert-02",
+    "alert-03",
+    "alert-04",
+    "alert-05",
+    "alert-06",
+    "alert-07",
+    "alert-08",
+    "alert-09",
+    "alert-10",
+    "bip-bop-01",
+    "bip-bop-02",
+    "bip-bop-03",
+    "bip-bop-04",
+    "bip-bop-05",
+    "bip-bop-06",
+    "bip-bop-07",
+    "bip-bop-08",
+    "bip-bop-09",
+    "bip-bop-10",
+    "staplebops-01",
+    "staplebops-02",
+    "staplebops-03",
+    "staplebops-04",
+    "staplebops-05",
+    "staplebops-06",
+    "staplebops-07",
+    "nope-01",
+    "nope-02",
+    "nope-03",
+    "nope-04",
+    "nope-05",
+    "nope-06",
+    "nope-07",
+    "nope-08",
+    "nope-09",
+    "nope-10",
+    "nope-11",
+    "nope-12",
+    "yup-01",
+    "yup-02",
+    "yup-03",
+    "yup-04",
+    "yup-05",
+    "yup-06",
+];
 
 /// The settings serial queue of one channel data root.
 pub type DesktopSettings = SettingsService<SettingsPortsBox>;
@@ -33,73 +91,111 @@ pub const fn health(state: DocumentState) -> DocumentHealth {
     }
 }
 
-fn values(ui: &CodePuppySettings) -> Values {
-    Values {
-        followup: ui.general.followup,
-        font_size: ui.appearance.font_size,
-        auto_save: ui.general.auto_save,
-        new_chat: ui.models.new_chat.clone(),
-    }
+fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
+    models
+        .choices
+        .iter()
+        .map(|choice| ModelOption {
+            reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
+            name: choice.name.clone(),
+        })
+        .collect()
 }
 
-/// Page props from the two published snapshots and the window's own state.
-pub fn props(
-    settings: &SettingsSnapshot,
-    models: &ModelsSnapshot,
-    theme: ThemeChoice,
-    last_error: Option<SettingsWriteError>,
-) -> ViewProps {
-    ViewProps {
+/// What one window shows of the settings page besides the published snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSettings {
+    pub section: SettingsSectionTab,
+    pub theme: ThemeChoice,
+    pub last_error: Option<SettingsWriteError>,
+    pub memory: MemoryProjectionView,
+    /// What the window typed into text fields and has not applied.
+    pub text_drafts: BTreeMap<SettingsTextField, String>,
+    /// The input method's open composition and the field it is in.
+    pub composing: Option<(SettingsTextField, String)>,
+}
+
+/// Full page props from the published snapshots and the window's own state.
+pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> FullSettingsProps {
+    let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
+    let shortcuts = ShortcutReport::new(
+        ui.as_ref().map(|ui| &ui.keybinds).unwrap_or(&CodePuppySettings::default().keybinds),
+        KeyPlatform::current(),
+    );
+    FullSettingsProps {
+        section: window.section,
         health: health(settings.state),
-        values: settings.ui.as_ref().map(|authority| values(&authority.value)),
-        theme,
+        settings: ui,
+        endpoints: settings.endpoints.clone(),
+        memory: window.memory,
+        theme: window.theme,
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
-        last_error,
-        new_chat_options: models
-            .choices
-            .iter()
-            .map(|choice| ModelOption {
-                reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
-                name: choice.name.clone(),
-            })
-            .collect(),
+        last_error: window.last_error,
+        new_chat_options: new_chat_options(models),
+        sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
+        shortcuts,
+        text_drafts: window.text_drafts,
+        composing: window.composing,
     }
 }
 
-/// Forwards `action` to the serial queue. `base` is the authority the window showed: it is the
-/// expected revision and, when another window committed meanwhile, the rebase base.
-pub fn apply(service: &DesktopSettings, base: Option<&SettingsAuthority>, action: FeatureAction) -> SettingsEffect {
-    apply_with(service, base, action).0
+/// The endpoint patch that turns `current` into the result of `action`: changed endpoints only,
+/// a cleared pin as a blank value. `None` when the action does not edit endpoints.
+fn endpoint_patch(current: &EndpointOverridesV1, action: &FullSettingsAction) -> Option<EndpointOverridesV1> {
+    let mut next = current.clone();
+    if !action.edit_endpoints(&mut next) {
+        return None;
+    }
+    let mut patch = EndpointOverridesV1::default();
+    for kind in EndpointKind::ALL {
+        let (before, after) = (kind.get(current), kind.get(&next));
+        if before != after {
+            let value = Some(after.cloned().unwrap_or_default());
+            match kind {
+                EndpointKind::Web => patch.web = value,
+                EndpointKind::Platform => patch.platform = value,
+                EndpointKind::Account => patch.account = value,
+                EndpointKind::Cloud => patch.cloud = value,
+                EndpointKind::Mcp => patch.mcp = value,
+            }
+        }
+    }
+    Some(patch)
 }
 
-/// [`apply`], also returning the authority the queue now holds after an accepted request.
-pub fn apply_with(
+/// Forwards a written settings action to the serial queue. `base` is the authority the window
+/// showed: the expected revision and, when another window committed meanwhile, the rebase base.
+/// Returns the effect and the authority the queue holds after an accepted request.
+pub fn apply(
     service: &DesktopSettings,
     base: Option<&SettingsAuthority>,
-    action: FeatureAction,
+    action: &FullSettingsAction,
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
-    let edit: fn(&mut CodePuppySettings, &FeatureAction) = |ui, action| match action {
-        FeatureAction::SetFollowup(delivery) => ui.general.followup = *delivery,
-        FeatureAction::SetFontSize(size) => ui.appearance.font_size = *size,
-        FeatureAction::SetAutoSave(on) => ui.general.auto_save = *on,
-        FeatureAction::SetNewChatModel(reference) => ui.models.new_chat.clone_from(reference),
-        FeatureAction::SetTheme(_) | FeatureAction::Repair => {}
-    };
-    match &action {
-        FeatureAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
-        FeatureAction::Repair => return committed(service.repair(None)),
+    match action {
+        FullSettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
+        FullSettingsAction::Repair => return committed(service.repair(None)),
         // The persisted new-chat model is read back with the models domain's parser; a value it
         // cannot parse is refused before the queue.
-        FeatureAction::SetNewChatModel(reference)
+        FullSettingsAction::SetNewChatModel(reference)
             if !reference.is_empty() && preferred_model_ref(reference).is_none() =>
         {
             return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
         }
         _ => {}
     }
+    let published = service.shared_snapshot();
+    if let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) {
+        return match service.patch_endpoints(&patch) {
+            Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
+            Err(DomainError::Write(code)) => (SettingsEffect::Refused(code), None),
+            Err(DomainError::DocumentCorrupt) => (SettingsEffect::Refused(SettingsWriteError::ReadFailed), None),
+        };
+    }
     let Some(base) = base else { return (SettingsEffect::Refused(SettingsWriteError::ReadFailed), None) };
     let mut candidate = base.value.clone();
-    edit(&mut candidate, &action);
+    if !action.edit_ui(&mut candidate) {
+        return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
+    }
     committed(service.submit_ui(Some(&base.value), &base.revision, candidate))
 }
 
@@ -109,5 +205,24 @@ fn committed(
     match result {
         Ok(success) => (SettingsEffect::Committed { changed: success.changed }, Some(success.authority)),
         Err(rejection) => (SettingsEffect::Refused(rejection.code), None),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endpoint_patch_names_only_what_changed_and_clears_with_a_blank() {
+        let current = EndpointOverridesV1 { platform: Some(String::from("https://p.test")), ..Default::default() };
+        let set = FullSettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
+        assert_eq!(
+            endpoint_patch(&current, &set),
+            Some(EndpointOverridesV1 { account: Some(String::from("https://a.test")), ..Default::default() })
+        );
+        let reset = endpoint_patch(&current, &FullSettingsAction::ResetEndpoints).unwrap();
+        assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
+        assert_eq!(endpoint_patch(&current, &FullSettingsAction::SetFontSize(14)), None);
     }
 }

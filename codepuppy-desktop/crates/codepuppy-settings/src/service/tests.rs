@@ -276,7 +276,7 @@ fn reading_a_corrupt_document_has_no_side_effects() {
     let settings = service(Memory::with("{not json"));
     let error = settings.read_ui().unwrap_err();
     assert_eq!(error, SettingsReadError::AuthorityInvalid { revision: crate::sha256::revision_of(b"{not json") });
-    assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Corrupt, ui: None });
+    assert_eq!(settings.snapshot(), Snapshot { state: DocumentState::Corrupt, ui: None, endpoints: None });
     assert_eq!(settings.reload().unwrap().state, DocumentState::Corrupt);
     assert_eq!(settings.patch_updater(UpdaterPersistentStateV1::default()), Err(DomainError::DocumentCorrupt));
     assert_eq!(
@@ -538,4 +538,101 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
     let committed = writer.join().unwrap().unwrap();
     assert!(committed.changed);
     assert_eq!(settings.shared_snapshot().ui.as_ref().unwrap().value.appearance.font_size, 18);
+}
+
+/// A document with every kind of section, an invalid `ui` and an unknown member.
+fn full_ui_invalid_document() -> String {
+    format!(
+        r#"{{"v":1,"ui":{INVALID_UI},"desktop":{{"defaultServerUrl":"http://127.0.0.1:4096","pinchZoomEnabled":true,"wslServers":[{{"id":"w","distro":"Ubuntu"}}]}},"updater":{{"ready":{{"version":"0.9.0"}}}},"endpoints":{{"web":"https://web.test","account":"https://account.test"}},"later":{{"keep":[1,2]}}}}"#
+    )
+}
+
+#[test]
+fn an_endpoint_patch_validates_origins_and_keeps_every_other_section_byte_exact() {
+    let settings = service(Memory::with(&full_ui_invalid_document()));
+    let patch = EndpointOverridesV1 {
+        web: Some(String::from("  https://pinned.test/  ")),
+        account: Some(String::new()),
+        platform: Some(String::from("http://127.0.0.1:8787/api/")),
+        ..EndpointOverridesV1::default()
+    };
+    let snapshot = settings.handle(Command::PatchEndpoints(patch)).unwrap();
+    assert_eq!(snapshot.state, DocumentState::UiInvalid);
+    let published = snapshot.endpoints.clone().unwrap();
+    assert_eq!(published.web.as_deref(), Some("https://pinned.test"), "the snapshot carries the committed pins");
+    assert_eq!(published.account, None);
+    let text = settings.ports.text().unwrap();
+    assert!(text.contains(INVALID_UI), "the invalid ui text must survive untouched:\n{text}");
+    let stored = settings.ports.json();
+    assert_eq!(stored["endpoints"]["web"], "https://pinned.test");
+    assert_eq!(stored["endpoints"]["platform"], "http://127.0.0.1:8787/api");
+    assert!(stored["endpoints"].get("account").is_none(), "a blank override clears its pin");
+    assert_eq!(stored["desktop"]["defaultServerUrl"], "http://127.0.0.1:4096");
+    assert_eq!(stored["desktop"]["wslServers"][0]["distro"], "Ubuntu");
+    assert_eq!(stored["updater"]["ready"]["version"], "0.9.0");
+    assert_eq!(stored["later"]["keep"], serde_json::json!([1, 2]));
+    assert_eq!(settings.ports.commits(), 1);
+}
+
+#[test]
+fn an_invalid_endpoint_is_refused_before_anything_is_read_or_written() {
+    let memory = Memory::with(EXAMPLE);
+    *memory.fault.lock().unwrap() = Fault::ReadFails;
+    let settings = service(memory);
+    for raw in [
+        "ftp://files.test",
+        "https://user:pw@example.test",
+        "https://exa mple.test",
+        "https://x.test/\u{1b}",
+        // Plain http is routable only on loopback (`codepuppy-account` `EndpointUrl::parse_override`).
+        "http://example.test",
+        "http://192.168.1.10:4096",
+        "http://localhost.example.test",
+    ] {
+        let patch = EndpointOverridesV1 { cloud: Some(String::from(raw)), ..EndpointOverridesV1::default() };
+        assert_eq!(
+            settings.handle(Command::PatchEndpoints(patch)),
+            Err(DomainError::Write(SettingsWriteError::InvalidInput)),
+            "{raw}"
+        );
+    }
+    assert_eq!(settings.snapshot(), Snapshot::unread(), "nothing was read");
+    assert_eq!(settings.ports.commits(), 0);
+}
+
+#[test]
+fn an_endpoint_patch_never_rebuilds_a_corrupt_document() {
+    let settings = service(Memory::with("{not json"));
+    let patch = EndpointOverridesV1 { web: Some(String::from("https://web.test")), ..EndpointOverridesV1::default() };
+    assert_eq!(settings.patch_endpoints(&patch), Err(DomainError::DocumentCorrupt));
+    assert_eq!(settings.ports.text().as_deref(), Some("{not json"));
+    assert_eq!(settings.ports.commits(), 0);
+}
+
+#[test]
+fn a_desktop_field_patch_changes_one_field_and_never_its_siblings() {
+    let settings = service(Memory::with(&full_ui_invalid_document()));
+    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::DefaultServerUrl(None))).unwrap();
+    let stored = settings.ports.json();
+    assert!(stored["desktop"].get("defaultServerUrl").is_none(), "the field itself can be cleared");
+    assert_eq!(stored["desktop"]["pinchZoomEnabled"], true);
+    assert_eq!(stored["desktop"]["wslServers"][0]["id"], "w");
+
+    let debian = WslServerConfigV1 { id: String::from("d"), distro: String::from("Debian") };
+    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::WslServers(vec![debian]))).unwrap();
+    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::PinchZoomEnabled(Some(false)))).unwrap();
+    let stored = settings.ports.json();
+    assert_eq!(stored["desktop"]["wslServers"], serde_json::json!([{ "id": "d", "distro": "Debian" }]));
+    assert_eq!(stored["desktop"]["pinchZoomEnabled"], false);
+    assert_eq!(stored["endpoints"]["account"], "https://account.test");
+    assert!(settings.ports.text().unwrap().contains(INVALID_UI));
+
+    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::WslServers(Vec::new()))).unwrap();
+    let stored = settings.ports.json();
+    assert!(stored["desktop"].get("wslServers").is_none(), "an empty list clears the field");
+    assert_eq!(stored["desktop"]["pinchZoomEnabled"], false);
+    // An unchanged field commits nothing.
+    let commits = settings.ports.commits();
+    settings.handle(Command::PatchDesktopField(DesktopFieldPatch::PinchZoomEnabled(Some(false)))).unwrap();
+    assert_eq!(settings.ports.commits(), commits);
 }

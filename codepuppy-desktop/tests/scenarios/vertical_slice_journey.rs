@@ -11,6 +11,7 @@ mod support;
 
 use std::sync::Arc;
 
+use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
@@ -45,7 +46,9 @@ fn journey(locale: Locale, system_dark: bool) {
     );
     let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
     let settings = MemorySettings::default();
-    let host = DesktopHost::new(memory_ports(settings, Box::new(registration.clone()), Some(prompts)), config(locale));
+    let root = TempRoot::new("journey", BuildChannel::Dev);
+    let host =
+        host_in(&root, config(locale), memory_environment(settings, Box::new(registration.clone()), Some(prompts)));
     let w1 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
     let w2 = host.open_window_with(Surface::Models, locale, ThemeChoice::System);
     let (id1, id2) = (w1.window(), w2.window());
@@ -116,6 +119,7 @@ fn journey(locale: Locale, system_dark: bool) {
     press(&mut rt1, Surface::Settings.tab_key());
     assert_eq!(host.window(id1).unwrap().surface, Surface::Settings);
     assert_accessible(&rt1);
+    press(&mut rt1, "settings/tab-appearance");
     let dark_choice = if system_dark { "settings/theme-option#1" } else { "settings/theme-option#2" };
     press(&mut rt1, dark_choice);
     let toggled = host.window(id1).unwrap().theme;
@@ -159,7 +163,7 @@ fn journey(locale: Locale, system_dark: bool) {
     assert_eq!(sent[0].delivery, PromptDelivery::Queue);
     assert_eq!(sent[0].model, Some(model_ref(BYOK, "deepseek-chat")));
     assert_eq!(transport.probe_count(), 1);
-    let key1 = host.draft_key(id1);
+    let key1 = host.draft_key(id1).unwrap();
     let message_id = host.session_snapshot().latest.get(&key1).cloned().unwrap();
     assert_eq!(sent[0].message_id, message_id);
     assert_eq!(host.draft(id1), WINDOW1_DRAFT, "an unconfirmed send keeps the draft");
@@ -219,8 +223,12 @@ fn english_dark_journey() {
 #[test]
 fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
     let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
-    let host =
-        DesktopHost::new(memory_ports(MemorySettings::default(), Box::new(registration), None), config(Locale::ZhCn));
+    let root = TempRoot::new("offline", BuildChannel::Dev);
+    let host = host_in(
+        &root,
+        config(Locale::ZhCn),
+        memory_environment(MemorySettings::default(), Box::new(registration), None),
+    );
     let shell = host.open_window(Surface::Models);
     let id = shell.window();
     let mut rt = runtime(shell, false);
@@ -236,17 +244,21 @@ fn without_an_engine_a_send_says_nothing_was_sent_and_keeps_the_draft() {
 }
 
 /// One window over a host whose engine registered `models`, with an admitting transport.
-fn blocked_send_host(models: &[(&str, &str)]) -> (DesktopHost, SwitchableRegistration, Arc<ScriptedTransport>) {
+/// The data root it lives in is returned too: it must outlive the host.
+fn blocked_send_host(
+    models: &[(&str, &str)],
+) -> (DesktopHost, SwitchableRegistration, Arc<ScriptedTransport>, TempRoot) {
     let registration = SwitchableRegistration::ready(models);
     let transport = ScriptedTransport::new(Vec::new(), Vec::new());
     let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
-    let ports = memory_ports(MemorySettings::default(), Box::new(registration.clone()), Some(prompts));
-    (DesktopHost::new(ports, config(Locale::ZhCn)), registration, transport)
+    let environment = memory_environment(MemorySettings::default(), Box::new(registration.clone()), Some(prompts));
+    let root = TempRoot::new("blocked", BuildChannel::Dev);
+    (host_in(&root, config(Locale::ZhCn), environment), registration, transport, root)
 }
 
 #[test]
 fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_selection() {
-    let (host, registration, transport) = blocked_send_host(&[(PLATFORM, "fable"), ("lab", "qwen")]);
+    let (host, registration, transport, _root) = blocked_send_host(&[(PLATFORM, "fable"), ("lab", "qwen")]);
     let shell = host.open_window(Surface::Models);
     let id = shell.window();
     let mut rt = runtime(shell, false);
@@ -284,7 +296,7 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_s
 
 #[test]
 fn an_account_change_that_loses_credit_blocks_the_send_and_keeps_the_selection() {
-    let (host, _registration, transport) = blocked_send_host(&[(PLATFORM, "fable")]);
+    let (host, _registration, transport, _root) = blocked_send_host(&[(PLATFORM, "fable")]);
     let shell = host.open_window(Surface::Models);
     let id = shell.window();
     let mut rt = runtime(shell, false);

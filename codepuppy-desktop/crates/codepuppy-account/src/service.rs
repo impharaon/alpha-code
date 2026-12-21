@@ -1,0 +1,612 @@
+//! The account state machine (writer `account-epoch`; AC-13).
+//!
+//! All state sits behind one lock, so a check and its commit are a single step: an epoch bump,
+//! the removal of the previous identity's tokens, discovery and open renewals happen together.
+//! Network work is two-phase. The service hands out what the adapter needs (a PKCE exchange, a
+//! renewal ticket) and commits the adapter's result only while the epoch it was issued under is
+//! still current. A result from an earlier epoch is refused with [`DomainError::StaleEpoch`]
+//! and never touches the new identity's credentials.
+//!
+//! Renewal is single-flight per `(AccountEpoch, TokenPurpose)`: the first caller to report an
+//! expiry or 401 receives [`RenewalAction::Initiate`] and is the only one to call the issuer;
+//! everyone else joins its ticket. A caller still holding a credential generation older than the
+//! committed one is told the renewal already happened.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{MutationFailure, Redacted};
+use codepuppy_contracts::settings::EndpointOverridesV1;
+
+use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
+use crate::credentials::{
+    AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialGeneration, CredentialTable, EnvSecretName,
+    IssuedCredentials, PkceChallengeState, TokenPurpose,
+};
+use crate::environments::{
+    DiscoveredEndpoints, Edition, EndpointInputs, EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides,
+    RouteSelection,
+};
+use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
+
+/// What a completed code exchange delivers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInGrant {
+    pub identity: AccountIdentity,
+    pub edition: Option<Edition>,
+    pub credentials: IssuedCredentials,
+    /// Endpoints announced by the token response; `None` keeps the last accepted discovery.
+    pub discovery: Option<DiscoveredEndpoints>,
+}
+
+/// The signed-in identity read back from the auth slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAuth {
+    /// The epoch the record was written under.
+    pub epoch: AccountEpoch,
+    pub identity: AccountIdentity,
+    pub edition: Option<Edition>,
+    pub table: CredentialTable,
+}
+
+/// Everything read back from storage at a cold start. Absent or unreadable records are `None`
+/// or empty: a cold start never fails because a record is missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoredAccount {
+    pub auth: Option<StoredAuth>,
+    pub pending_sign_in: Option<PkceChallengeState>,
+    pub byok: ByokKeyTable,
+    pub env_secrets: AllowedEnvSecrets,
+    pub discovery: Option<DiscoveredEndpoints>,
+}
+
+/// The browser callback of a pending sign-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkceCallback {
+    pub state_nonce: String,
+    pub code: Redacted<String>,
+}
+
+/// Single-use material for the code exchange; the pending sign-in is consumed when it is issued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkceExchange {
+    pub expected_epoch: AccountEpoch,
+    pub code: Redacted<String>,
+    pub code_verifier: Redacted<String>,
+}
+
+/// A committed change and the outcome of its durable write. The in-memory state is committed
+/// even when the write failed (tokens the issuer already rotated must not be dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub snapshot: Snapshot,
+    pub persisted: Persisted,
+}
+
+/// A credential handed to an adapter, with the identity and generation it belongs to. A 401 on
+/// this token is reported with exactly this epoch and generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialLease {
+    pub epoch: AccountEpoch,
+    pub generation: CredentialGeneration,
+    pub purpose: TokenPurpose,
+    pub token: AccessToken,
+}
+
+/// Identifier of one open renewal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RenewalTicketId(u64);
+
+impl RenewalTicketId {
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+/// What a caller that hit an expiry or 401 must do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenewalAction {
+    /// Call the issuer once with this refresh credential, then settle the ticket.
+    Initiate { ticket_id: RenewalTicketId, refresh_token: Redacted<String> },
+    /// Another caller is already renewing; wait for its ticket to settle.
+    JoinExisting { ticket_id: RenewalTicketId },
+    /// The credential the caller used has already been replaced; read the current one.
+    AlreadyRenewed { generation: CredentialGeneration },
+}
+
+/// Why the issuer did not renew.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefreshFailure {
+    /// The refresh credential is dead (revoked, or rotated elsewhere): re-authentication needed.
+    InvalidGrant,
+    /// The issuer answered but the bundle was unusable; the current tokens are kept.
+    UnusableResponse,
+}
+
+/// The adapter's result for an initiated renewal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenewalOutcome {
+    Renewed { credentials: IssuedCredentials, discovery: Option<DiscoveredEndpoints> },
+    Failed(MutationFailure<RefreshFailure>),
+}
+
+/// How a settled ticket changed the state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenewalSettlement {
+    Committed {
+        generation: CredentialGeneration,
+        persisted: Persisted,
+    },
+    /// Nothing changed; the current credentials stay (ambiguous or unusable outcome).
+    Retained,
+    /// A definite refusal: a new epoch began, the tokens were dropped, the identity is kept.
+    ReauthRequired {
+        epoch: AccountEpoch,
+        persisted: Persisted,
+    },
+    /// Another renewal committed while this one was open; its result was discarded.
+    Superseded {
+        generation: CredentialGeneration,
+    },
+}
+
+/// An open renewal of one `(epoch, purpose)`.
+struct RenewalSlot {
+    ticket: RenewalTicketId,
+    /// The credential generation this renewal replaces; only a failure on exactly this
+    /// generation may join it.
+    target_generation: CredentialGeneration,
+}
+
+struct State {
+    epoch: AccountEpoch,
+    identity: Option<AccountIdentity>,
+    auth: AuthState,
+    edition: Option<Edition>,
+    credentials: CredentialTable,
+    generation: CredentialGeneration,
+    discovery: Option<DiscoveredEndpoints>,
+    pkce: Option<PkceChallengeState>,
+    byok: ByokKeyTable,
+    env_secrets: AllowedEnvSecrets,
+    status: Option<AccountStatusV1>,
+    renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
+    /// Tickets displaced from their slot by a failure on a newer generation, with their epoch.
+    /// Their adapter call is still in flight; settling one only ever reports `Superseded`.
+    retired: BTreeMap<RenewalTicketId, AccountEpoch>,
+    next_ticket: u64,
+}
+
+impl State {
+    /// Begins a new epoch: every token, status and open renewal of the previous identity is
+    /// dropped in the same step. BYOK keys, environment secrets and the last login discovery are
+    /// kept (the desktop baseline keeps discovery until a later token response replaces it).
+    fn next_epoch(&mut self) {
+        self.epoch = self.epoch.next();
+        self.credentials = CredentialTable::default();
+        self.status = None;
+        self.renewals.clear();
+        self.retired.clear();
+    }
+
+    fn snapshot(&self, other_edition: Edition) -> Snapshot {
+        let auth_mode = if self.auth == AuthState::SignedIn && self.credentials.holds_platform_access() {
+            CloudAuthMode::PlatformAccess
+        } else {
+            CloudAuthMode::None
+        };
+        let edition = self.edition.unwrap_or(other_edition);
+        Snapshot {
+            account: self.identity.as_ref().map(|identity| identity.account_id.clone()),
+            epoch: self.epoch,
+            auth_mode,
+            auth_state: self.auth,
+            edition: self.edition,
+            credential_generation: self.generation,
+            configured_purposes: self.credentials.purposes(),
+            byok_providers: self.byok.configured_providers(),
+            env_variable_names: self.env_secrets.names(),
+            summary: self
+                .identity
+                .as_ref()
+                .map(|identity| AccountSummaryV1::project(identity, edition, self.status.as_ref())),
+            sign_in_pending: self.pkce.is_some(),
+        }
+    }
+}
+
+/// Owns the account state of one application instance.
+pub struct AccountService {
+    ports: Box<dyn Ports>,
+    clock: Box<dyn ClockPort>,
+    registry: EnvironmentsV1,
+    tier: EnvironmentTier,
+    state: Mutex<State>,
+}
+
+impl AccountService {
+    pub fn new(
+        ports: Box<dyn Ports>,
+        clock: Box<dyn ClockPort>,
+        registry: EnvironmentsV1,
+        tier: EnvironmentTier,
+        epoch: AccountEpoch,
+    ) -> Self {
+        Self {
+            ports,
+            clock,
+            registry,
+            tier,
+            state: Mutex::new(State {
+                epoch,
+                identity: None,
+                auth: AuthState::SignedOut,
+                edition: None,
+                credentials: CredentialTable::default(),
+                generation: CredentialGeneration::default(),
+                discovery: None,
+                pkce: None,
+                byok: ByokKeyTable::default(),
+                env_secrets: AllowedEnvSecrets::default(),
+                status: None,
+                renewals: BTreeMap::new(),
+                retired: BTreeMap::new(),
+                next_ticket: 0,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn applied(&self, state: &State, persisted: Persisted) -> Applied {
+        Applied { snapshot: state.snapshot(self.registry.other_edition()), persisted }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.state().snapshot(self.registry.other_edition())
+    }
+
+    /// Restores a pending sign-in read back from storage after a cold start. A sign-in begun in
+    /// this process takes precedence.
+    pub fn restore_pending_sign_in(&self, pending: PkceChallengeState) -> Snapshot {
+        let mut state = self.state();
+        if state.pkce.is_none() {
+            state.pkce = Some(pending);
+        }
+        state.snapshot(self.registry.other_edition())
+    }
+
+    /// Restores what a previous run stored, once at a cold start. Only state this process has not
+    /// produced itself is taken: a sign-in, key or discovery of this run is never overwritten.
+    /// A restored identity continues under the newer of its stored epoch and the current one.
+    pub fn restore_signed_in(&self, restored: RestoredAccount) -> Snapshot {
+        let RestoredAccount { auth, pending_sign_in, byok, env_secrets, discovery } = restored;
+        let mut state = self.state();
+        if let Some(stored) = auth
+            && state.identity.is_none()
+            && state.auth == AuthState::SignedOut
+        {
+            state.epoch = state.epoch.max(stored.epoch);
+            state.identity = Some(stored.identity);
+            state.edition = stored.edition;
+            state.credentials = stored.table;
+            state.generation = state.generation.next();
+            state.auth = AuthState::SignedIn;
+        }
+        if state.pkce.is_none() {
+            state.pkce = pending_sign_in;
+        }
+        if state.byok.configured_providers().is_empty() {
+            state.byok = byok;
+        }
+        if state.env_secrets.names().is_empty() {
+            state.env_secrets = env_secrets;
+        }
+        if state.discovery.is_none() {
+            state.discovery = discovery;
+        }
+        state.snapshot(self.registry.other_edition())
+    }
+
+    /// Accepts a newly announced discovery and keeps it for the next start (best effort).
+    fn accept_discovery(&self, state: &mut State, discovery: Option<DiscoveredEndpoints>) {
+        if let Some(discovery) = discovery {
+            // Persistence is best effort; the in-memory discovery is authoritative.
+            let _ = self.ports.store_discovery(&discovery);
+            state.discovery = Some(discovery);
+        }
+    }
+
+    /// Starts a browser sign-in. The nonce and verifier come from the adapter's random source;
+    /// the challenge replaces any earlier one and is persisted so a cold-start callback finds it.
+    pub fn begin_pkce_sign_in(
+        &self,
+        state_nonce: String,
+        code_verifier: Redacted<String>,
+        lifetime_ms: Option<u32>,
+    ) -> Result<Applied, DomainError> {
+        let pending = PkceChallengeState::new(state_nonce, code_verifier, self.clock.now_utc(), lifetime_ms)?;
+        let mut state = self.state();
+        let persisted = self.ports.store(CredentialRecord::Pkce(&pending));
+        state.pkce = Some(pending);
+        Ok(self.applied(&state, persisted))
+    }
+
+    /// Abandons the pending browser sign-in: a callback that arrives later finds nothing to match.
+    pub fn cancel_pkce_sign_in(&self) -> Applied {
+        let mut state = self.state();
+        state.pkce = None;
+        let persisted = self.ports.clear(CredentialSlot::Pkce);
+        self.applied(&state, persisted)
+    }
+
+    /// A credentials clear: a new epoch begins without an identity, and every credential this
+    /// domain holds (tokens, pending sign-in, BYOK keys, environment secrets) is dropped in memory
+    /// and its slot removed. The login discovery is not a credential and stays. The outcome
+    /// reports the first slot that could not be removed.
+    pub fn forget_all_credentials(&self) -> Applied {
+        let mut state = self.state();
+        state.next_epoch();
+        state.identity = None;
+        state.auth = AuthState::SignedOut;
+        state.edition = None;
+        state.pkce = None;
+        state.byok = ByokKeyTable::default();
+        state.env_secrets = AllowedEnvSecrets::default();
+        let mut persisted = Ok(());
+        for slot in CredentialSlot::ALL {
+            let cleared = self.ports.clear(slot);
+            if persisted.is_ok() {
+                persisted = cleared;
+            }
+        }
+        self.applied(&state, persisted)
+    }
+
+    /// Checks a callback against the pending sign-in and, when it matches and has not expired,
+    /// consumes it: the code can be exchanged once. A mismatched callback leaves the pending
+    /// sign-in in place; an expired one is discarded.
+    pub fn accept_pkce_callback(&self, callback: PkceCallback) -> Result<PkceExchange, DomainError> {
+        let now = self.clock.now_utc();
+        let mut state = self.state();
+        let pending = state.pkce.as_ref().ok_or(DomainError::PkceMissing)?;
+        if pending.state_nonce != callback.state_nonce {
+            return Err(DomainError::PkceStateMismatch);
+        }
+        let expired = pending.is_expired_at(now);
+        let consumed = state.pkce.take().ok_or(DomainError::PkceMissing)?;
+        // Removing the persisted copy is best effort: the in-memory challenge is already gone,
+        // and a stale file can never match a fresh nonce.
+        let _ = self.ports.clear(CredentialSlot::Pkce);
+        if expired {
+            return Err(DomainError::PkceExpired);
+        }
+        Ok(PkceExchange { expected_epoch: state.epoch, code: callback.code, code_verifier: consumed.code_verifier })
+    }
+
+    /// Commits a sign-in (or an account switch) whose exchange was issued under `expected_epoch`.
+    /// A new epoch begins and the previous identity's tokens, discovery and renewals go with it.
+    pub fn complete_sign_in(&self, expected_epoch: AccountEpoch, grant: SignInGrant) -> Result<Applied, DomainError> {
+        let table = CredentialTable::from_issued(grant.credentials)?;
+        let mut state = self.state();
+        if state.epoch != expected_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        state.next_epoch();
+        state.identity = Some(grant.identity);
+        state.auth = AuthState::SignedIn;
+        state.edition = grant.edition;
+        state.credentials = table;
+        state.generation = state.generation.next();
+        self.accept_discovery(&mut state, grant.discovery);
+        let persisted = self.store_auth(&state);
+        Ok(self.applied(&state, persisted))
+    }
+
+    /// Signs out: the epoch advances in the same step that drops the tokens and the identity.
+    /// BYOK keys, environment secrets, manual overrides and the last login discovery are kept.
+    pub fn sign_out(&self) -> Applied {
+        let mut state = self.state();
+        state.next_epoch();
+        state.identity = None;
+        state.auth = AuthState::SignedOut;
+        state.edition = None;
+        let persisted = self.ports.clear(CredentialSlot::Auth);
+        self.applied(&state, persisted)
+    }
+
+    fn store_auth(&self, state: &State) -> Persisted {
+        self.ports.store(CredentialRecord::Auth {
+            epoch: state.epoch,
+            identity: state.identity.as_ref(),
+            edition: state.edition,
+            table: &state.credentials,
+        })
+    }
+
+    /// The credential for exactly `purpose`, refused when absent or expired.
+    pub fn credential_for(&self, purpose: TokenPurpose) -> Result<CredentialLease, DomainError> {
+        let now = self.clock.now_utc();
+        let state = self.state();
+        let token = state.credentials.token_for(purpose, now)?.clone();
+        Ok(CredentialLease { epoch: state.epoch, generation: state.generation, purpose, token })
+    }
+
+    /// Reports an expiry or 401 seen on a credential of `observed` generation under `epoch`.
+    ///
+    /// Only a failure on the current generation renews, and it joins an open renewal only when
+    /// that renewal targets the same generation. A renewal still open for an older generation
+    /// (another purpose committed meanwhile) is retired: its ticket settles as `Superseded`, and
+    /// the current failure starts a fresh renewal.
+    pub fn begin_or_join_renewal(
+        &self,
+        epoch: AccountEpoch,
+        purpose: TokenPurpose,
+        observed: CredentialGeneration,
+    ) -> Result<RenewalAction, DomainError> {
+        let mut state = self.state();
+        if state.epoch != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        if state.auth != AuthState::SignedIn {
+            return Err(DomainError::NotSignedIn);
+        }
+        let refresh_token = state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?;
+        // A generation other than the current one was replaced already (or was never issued):
+        // the caller reads the current credential.
+        if observed != state.generation {
+            return Ok(RenewalAction::AlreadyRenewed { generation: state.generation });
+        }
+        let current = state.generation;
+        match state.renewals.get(&(epoch, purpose)) {
+            Some(open) if open.target_generation == current => {
+                return Ok(RenewalAction::JoinExisting { ticket_id: open.ticket });
+            }
+            Some(_) => {
+                if let Some(displaced) = state.renewals.remove(&(epoch, purpose)) {
+                    state.retired.insert(displaced.ticket, epoch);
+                }
+            }
+            None => {}
+        }
+        state.next_ticket = state.next_ticket.saturating_add(1);
+        let ticket_id = RenewalTicketId(state.next_ticket);
+        state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, target_generation: current });
+        Ok(RenewalAction::Initiate { ticket_id, refresh_token })
+    }
+
+    /// Settles an initiated renewal. The outcome commits only when `expected_epoch` is current
+    /// and no other renewal committed meanwhile; the ticket's slot is released either way.
+    pub fn settle_renewal(
+        &self,
+        ticket_id: RenewalTicketId,
+        expected_epoch: AccountEpoch,
+        outcome: RenewalOutcome,
+    ) -> Result<RenewalSettlement, DomainError> {
+        let mut state = self.state();
+        if state.epoch != expected_epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        if let Some(epoch) = state.retired.remove(&ticket_id) {
+            if epoch != state.epoch {
+                return Err(DomainError::StaleEpoch);
+            }
+            return Ok(RenewalSettlement::Superseded { generation: state.generation });
+        }
+        let key = state
+            .renewals
+            .iter()
+            .find(|(_, slot)| slot.ticket == ticket_id)
+            .map(|(key, _)| *key)
+            .ok_or(DomainError::UnknownRenewalTicket)?;
+        let slot = state.renewals.remove(&key).ok_or(DomainError::UnknownRenewalTicket)?;
+        if key.0 != state.epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        if slot.target_generation != state.generation {
+            return Ok(RenewalSettlement::Superseded { generation: state.generation });
+        }
+        match outcome {
+            RenewalOutcome::Renewed { credentials, discovery } => {
+                let table = CredentialTable::from_issued(credentials)?;
+                state.credentials = table;
+                state.generation = state.generation.next();
+                self.accept_discovery(&mut state, discovery);
+                let persisted = self.store_auth(&state);
+                Ok(RenewalSettlement::Committed { generation: state.generation, persisted })
+            }
+            RenewalOutcome::Failed(MutationFailure::Definite { error: RefreshFailure::InvalidGrant }) => {
+                state.next_epoch();
+                state.auth = AuthState::ReauthRequired;
+                let persisted = self.ports.clear(CredentialSlot::Auth);
+                Ok(RenewalSettlement::ReauthRequired { epoch: state.epoch, persisted })
+            }
+            RenewalOutcome::Failed(
+                MutationFailure::Definite { error: RefreshFailure::UnusableResponse }
+                | MutationFailure::Ambiguous { .. },
+            ) => Ok(RenewalSettlement::Retained),
+        }
+    }
+
+    /// Applies a synchronous request. Key and secret edits are persisted first and committed
+    /// only when the write succeeded.
+    pub fn apply(&self, command: Command) -> Result<Applied, DomainError> {
+        match command {
+            Command::SignOut => Ok(self.sign_out()),
+            Command::SetByokKey { provider, api_key } => self.edit_byok(|keys| keys.set(provider, api_key)),
+            Command::RemoveByokKey { provider } => self.edit_byok(|keys| {
+                keys.remove(&provider);
+                Ok(())
+            }),
+            Command::SetEnvSecret { name, value } => self.edit_env(|secrets| secrets.set(name, value)),
+            Command::RemoveEnvSecret { name } => self.edit_env(|secrets| {
+                secrets.remove(&name);
+            }),
+            Command::RecordAccountStatus { expected_epoch, status } => {
+                let mut state = self.state();
+                if state.epoch != expected_epoch {
+                    return Err(DomainError::StaleEpoch);
+                }
+                if state.identity.is_none() {
+                    return Err(DomainError::NotSignedIn);
+                }
+                state.status = Some(status);
+                Ok(self.applied(&state, Ok(())))
+            }
+        }
+    }
+
+    fn edit_byok(
+        &self,
+        edit: impl FnOnce(&mut ByokKeyTable) -> Result<(), crate::CredentialError>,
+    ) -> Result<Applied, DomainError> {
+        let mut state = self.state();
+        let mut next = state.byok.clone();
+        edit(&mut next)?;
+        self.ports.store(CredentialRecord::ByokKeys(&next)).map_err(DomainError::CredentialStore)?;
+        state.byok = next;
+        Ok(self.applied(&state, Ok(())))
+    }
+
+    fn edit_env(&self, edit: impl FnOnce(&mut AllowedEnvSecrets)) -> Result<Applied, DomainError> {
+        let mut state = self.state();
+        let mut next = state.env_secrets.clone();
+        edit(&mut next);
+        self.ports.store(CredentialRecord::EnvAllowlist(&next)).map_err(DomainError::CredentialStore)?;
+        state.env_secrets = next;
+        Ok(self.applied(&state, Ok(())))
+    }
+
+    /// The configured key of a BYOK provider, for the adapter that sends it.
+    pub fn byok_key(&self, provider: &ProviderId) -> Option<Redacted<String>> {
+        self.state().byok.key(provider).cloned()
+    }
+
+    /// The value of an allowlisted environment secret, for the adapter that injects it.
+    pub fn env_secret(&self, name: &EnvSecretName) -> Option<Redacted<String>> {
+        self.state().env_secrets.value(name).cloned()
+    }
+
+    /// Resolves endpoints for this build's tier with the current account edition and the
+    /// session's login discovery. `manual` is only read: discovery never backfills it.
+    pub fn resolve_endpoints(
+        &self,
+        process: &ProcessEndpointOverrides,
+        manual: &EndpointOverridesV1,
+    ) -> Result<RouteSelection, DomainError> {
+        let state = self.state();
+        let inputs = EndpointInputs {
+            tier: self.tier,
+            edition: state.edition,
+            process,
+            manual,
+            discovery: state.discovery.as_ref(),
+        };
+        Ok(self.registry.resolve(&inputs)?)
+    }
+}

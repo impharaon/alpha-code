@@ -1,0 +1,816 @@
+//! Execution fence (`execution-fence` writer): compiles the macOS Seatbelt profile that wraps
+//! every fenced child process, and builds the Windows Job Object, restricted environment and
+//! owner-only ACL specification. Both builders are pure and compiled on every host so their
+//! output is tested everywhere; only [`SeatbeltCommand`] spawning needs macOS.
+//!
+//! Which locations are writable or protected is the fence policy owner's decision
+//! (`codepuppy-permissions`). This module renders that decision faithfully and refuses any
+//! input it cannot render without ambiguity.
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::Sha256Digest;
+
+use crate::crypto::sha256;
+use crate::hardening::windows_owner_only_acl_args;
+
+/// A location named by a fence rule: a whole subtree or one directory entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FenceTarget {
+    /// The directory and everything below it (`subpath`).
+    Subtree(String),
+    /// Exactly this path (`literal`).
+    Entry(String),
+}
+
+impl FenceTarget {
+    fn path(&self) -> &str {
+        match self {
+            Self::Subtree(path) | Self::Entry(path) => path,
+        }
+    }
+}
+
+/// Write carve-outs inside a writable workspace. Every flag is the policy owner's choice;
+/// the default protects nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceCarveOuts {
+    /// `.git/hooks`: scripts git runs outside the fence.
+    pub git_hooks: bool,
+    /// `.git/config`: may name hooks paths, filters and credential helpers.
+    pub git_config: bool,
+    /// Untrusted project engine configuration (`.opencode`, `.codepuppy`).
+    pub untrusted_config: bool,
+}
+
+impl WorkspaceCarveOuts {
+    /// The write-denied targets this selection names inside `root`.
+    pub fn targets(&self, root: &CanonicalDirectory) -> Vec<FenceTarget> {
+        let base = root.as_str().trim_end_matches('/');
+        let mut targets = Vec::new();
+        if self.git_hooks {
+            targets.push(FenceTarget::Subtree(format!("{base}/.git/hooks")));
+        }
+        if self.git_config {
+            targets.push(FenceTarget::Entry(format!("{base}/.git/config")));
+        }
+        if self.untrusted_config {
+            targets.push(FenceTarget::Subtree(format!("{base}/.opencode")));
+            targets.push(FenceTarget::Subtree(format!("{base}/.codepuppy")));
+        }
+        targets
+    }
+}
+
+/// Everything the Seatbelt profile of one fence revision is rendered from. Paths are real
+/// (symlink-resolved) absolute paths: Seatbelt matches resolved paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FencePolicySpec {
+    /// Granted project and folder roots.
+    pub writable_roots: Vec<CanonicalDirectory>,
+    /// Engine storage directories (data, cache, state) the fenced process writes.
+    pub engine_storage: Vec<CanonicalDirectory>,
+    /// The designated temporary scratch directory.
+    pub scratch: CanonicalDirectory,
+    /// Write-denied locations that win over every allowance, including inside writable roots.
+    pub protected: Vec<FenceTarget>,
+    /// The desktop's own data root: write-denied except the engine storage and scratch inside it.
+    pub desktop_data_root: Option<CanonicalDirectory>,
+    /// Read- and write-denied credential stores; rendered as the last file rules.
+    pub credential_stores: Vec<FenceTarget>,
+    /// Loopback port of the egress proxy: the only TCP/UDP destination. `None` denies all
+    /// outbound IP traffic.
+    pub loopback_egress_proxy_port: Option<u16>,
+    /// Unix-domain sockets fenced processes may connect to.
+    pub unix_sockets: Vec<String>,
+}
+
+/// Which input a compile error refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FenceField {
+    WritableRoot,
+    EngineStorage,
+    Scratch,
+    Protected,
+    DesktopDataRoot,
+    CredentialStore,
+    UnixSocket,
+    EgressProxyPort,
+    OwnerOnlyPath,
+    EnvironmentOverride,
+    ActiveProcessLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FenceCompileError {
+    #[error("{field:?}[{index}] is not an absolute POSIX path")]
+    NotPosixAbsolute { field: FenceField, index: usize },
+    #[error("{field:?}[{index}] has an empty, `.` or `..` segment or a trailing separator")]
+    NotNormalized { field: FenceField, index: usize },
+    #[error("{field:?}[{index}] contains a quote, backslash or control character a Seatbelt literal cannot carry")]
+    UnsafeCharacter { field: FenceField, index: usize },
+    #[error("{field:?}[{index}] would make the whole file system writable")]
+    FileSystemRoot { field: FenceField, index: usize },
+    #[error("{field:?} must be a positive value")]
+    NotPositive { field: FenceField },
+    #[error("{field:?}[{index}] is not an absolute Windows path")]
+    NotWindowsAbsolute { field: FenceField, index: usize },
+    #[error("{field:?}[{index}] is not a valid environment variable")]
+    InvalidEnvironment { field: FenceField, index: usize },
+}
+
+/// A compiled Seatbelt profile. `revision` and `profile_digest` depend on the text only, so an
+/// unchanged policy keeps its revision across compiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledSeatbeltProfile {
+    pub text: String,
+    pub revision: u64,
+    pub profile_digest: Sha256Digest,
+}
+
+fn unsafe_character(character: char) -> bool {
+    character == '"' || character == '\\' || character.is_control()
+}
+
+/// Validates an absolute, normalised POSIX path that a Seatbelt string literal can carry
+/// verbatim. Seatbelt literals have no escape this compiler relies on: unsafe input is refused.
+fn seatbelt_path(path: &str, field: FenceField, index: usize) -> Result<&str, FenceCompileError> {
+    if path.chars().any(unsafe_character) {
+        return Err(FenceCompileError::UnsafeCharacter { field, index });
+    }
+    let Some(body) = path.strip_prefix('/') else {
+        return Err(FenceCompileError::NotPosixAbsolute { field, index });
+    };
+    if !body.is_empty() && body.split('/').any(|segment| segment.is_empty() || segment == "." || segment == "..") {
+        return Err(FenceCompileError::NotNormalized { field, index });
+    }
+    Ok(path)
+}
+
+fn rooted_seatbelt_path(path: &str, field: FenceField, index: usize) -> Result<&str, FenceCompileError> {
+    let path = seatbelt_path(path, field, index)?;
+    if path == "/" {
+        return Err(FenceCompileError::FileSystemRoot { field, index });
+    }
+    Ok(path)
+}
+
+fn directories<'a>(
+    values: impl IntoIterator<Item = &'a CanonicalDirectory>,
+    field: FenceField,
+) -> Result<BTreeSet<&'a str>, FenceCompileError> {
+    values.into_iter().enumerate().map(|(index, value)| rooted_seatbelt_path(value.as_str(), field, index)).collect()
+}
+
+fn targets(values: &[FenceTarget], field: FenceField) -> Result<BTreeSet<&FenceTarget>, FenceCompileError> {
+    for (index, target) in values.iter().enumerate() {
+        rooted_seatbelt_path(target.path(), field, index)?;
+    }
+    Ok(values.iter().collect())
+}
+
+fn target_rule(target: &FenceTarget) -> String {
+    match target {
+        FenceTarget::Subtree(path) => format!("(subpath \"{path}\")"),
+        FenceTarget::Entry(path) => format!("(literal \"{path}\")"),
+    }
+}
+
+/// Every ancestor directory of `path`, from its parent up to (excluding) `/`.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    let mut current = path;
+    std::iter::from_fn(move || {
+        let parent = current.rfind('/').map(|at| &current[..at]).filter(|parent| !parent.is_empty())?;
+        current = parent;
+        Some(parent)
+    })
+}
+
+/// Freezes the directory nodes above protected locations so a parent cannot be renamed away
+/// with the protected content inside it. Creating entries in those directories is unaffected.
+fn ancestor_block(paths: &BTreeSet<&str>) -> Option<String> {
+    let nodes: BTreeSet<&str> = paths.iter().flat_map(|path| ancestors(path)).collect();
+    if nodes.is_empty() {
+        return None;
+    }
+    let rules: Vec<String> = nodes.iter().map(|node| format!("(literal \"{node}\")")).collect();
+    Some(format!("(deny file-write* {})", rules.join(" ")))
+}
+
+/// Compiles `spec` into the Seatbelt profile every fenced child is started under.
+///
+/// Rule order carries the semantics (later rules win): the global write deny, the allow block,
+/// the network clause, then the protected write-deny block, the frozen ancestor nodes and the
+/// credential read/write deny. No allowance follows a deny block.
+pub fn compile_seatbelt_profile(spec: &FencePolicySpec) -> Result<CompiledSeatbeltProfile, FenceCompileError> {
+    let roots = directories(&spec.writable_roots, FenceField::WritableRoot)?;
+    let storage = directories(&spec.engine_storage, FenceField::EngineStorage)?;
+    let scratch = rooted_seatbelt_path(spec.scratch.as_str(), FenceField::Scratch, 0)?;
+    let protected = targets(&spec.protected, FenceField::Protected)?;
+    let credentials = targets(&spec.credential_stores, FenceField::CredentialStore)?;
+    let data_root = spec
+        .desktop_data_root
+        .as_ref()
+        .map(|root| rooted_seatbelt_path(root.as_str(), FenceField::DesktopDataRoot, 0))
+        .transpose()?;
+    let sockets: BTreeSet<&str> = spec
+        .unix_sockets
+        .iter()
+        .enumerate()
+        .map(|(index, socket)| rooted_seatbelt_path(socket, FenceField::UnixSocket, index))
+        .collect::<Result<_, _>>()?;
+    if spec.loopback_egress_proxy_port == Some(0) {
+        return Err(FenceCompileError::NotPositive { field: FenceField::EgressProxyPort });
+    }
+
+    let mut lines: Vec<String> = vec![
+        String::from("(version 1)"),
+        String::from("(allow default)"),
+        String::from("(deny file-write*)"),
+        String::from("(allow file-write*"),
+    ];
+    lines.extend(roots.iter().map(|root| format!("  (subpath \"{root}\")")));
+    lines.extend(storage.iter().map(|directory| format!("  (subpath \"{directory}\")")));
+    lines.push(format!("  (subpath \"{scratch}\")"));
+    lines.push(String::from("  (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\")"));
+    lines.push(String::from("  (literal \"/dev/tty\") (regex #\"^/dev/fd/\")"));
+    lines.push(String::from("  (literal \"/dev/ptmx\") (regex #\"^/dev/ttys\"))"));
+
+    // Network: everything denied (including DNS through its unix socket); the process may serve
+    // on loopback, and reaches the outside only through the egress proxy.
+    lines.push(String::from("(deny network*)"));
+    lines.push(String::from("(allow network-bind (local ip \"localhost:*\"))"));
+    lines.push(String::from("(allow network-inbound (local ip \"localhost:*\"))"));
+    if let Some(port) = spec.loopback_egress_proxy_port {
+        lines.push(format!("(allow network-outbound (remote ip \"localhost:{port}\"))"));
+    }
+    lines.extend(
+        sockets
+            .iter()
+            .map(|socket| format!("(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))")),
+    );
+
+    let mut denied_rules: Vec<String> = Vec::new();
+    if let Some(root) = data_root {
+        let mut rule = format!("(require-all (subpath \"{root}\")");
+        for exempt in storage.iter().chain(std::iter::once(&scratch)) {
+            rule.push_str(&format!(" (require-not (subpath \"{exempt}\"))"));
+        }
+        rule.push(')');
+        denied_rules.push(rule);
+    }
+    denied_rules.extend(protected.iter().map(|target| target_rule(target)));
+    if !denied_rules.is_empty() {
+        lines.push(format!("(deny file-write*\n  {})", denied_rules.join("\n  ")));
+    }
+    let frozen: BTreeSet<&str> = protected.iter().map(|target| target.path()).chain(data_root).collect();
+    lines.extend(ancestor_block(&frozen));
+
+    if !credentials.is_empty() {
+        let rules: Vec<String> = credentials.iter().map(|target| target_rule(target)).collect();
+        lines.push(format!("(deny file-read* file-write*\n  {})", rules.join("\n  ")));
+        let stores: BTreeSet<&str> = credentials.iter().map(|target| target.path()).collect();
+        lines.extend(ancestor_block(&stores));
+    }
+
+    let mut text = lines.join("\n");
+    text.push('\n');
+    let profile_digest = sha256(text.as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&profile_digest.as_bytes()[..8]);
+    Ok(CompiledSeatbeltProfile { text, revision: u64::from_be_bytes(head), profile_digest })
+}
+
+/// Location of the Seatbelt launcher on macOS.
+pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// A child invocation wrapped in a compiled profile. The profile travels as an argument, never
+/// through a writable file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatbeltCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl SeatbeltCommand {
+    pub fn new(profile: &CompiledSeatbeltProfile, program: &Path, args: &[OsString]) -> Self {
+        let mut wrapped = vec![OsString::from("-p"), OsString::from(&profile.text), program.as_os_str().to_os_string()];
+        wrapped.extend(args.iter().cloned());
+        Self { program: PathBuf::from(SANDBOX_EXEC), args: wrapped }
+    }
+
+    /// A `std::process::Command` for this invocation (environment and stdio are the caller's).
+    pub fn to_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+}
+
+/// Windows Job Object basic limit flags (`JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags`).
+pub mod job_limit {
+    pub const ACTIVE_PROCESS: u32 = 0x0000_0008;
+    pub const BREAKAWAY_OK: u32 = 0x0000_0800;
+    pub const SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
+    pub const KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+}
+
+/// Windows Job Object UI restriction classes (`JOBOBJECT_BASIC_UI_RESTRICTIONS.UIRestrictionsClass`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UiRestrictions(u32);
+
+impl UiRestrictions {
+    pub const NONE: Self = Self(0);
+    pub const HANDLES: Self = Self(0x0001);
+    pub const READ_CLIPBOARD: Self = Self(0x0002);
+    pub const WRITE_CLIPBOARD: Self = Self(0x0004);
+    pub const SYSTEM_PARAMETERS: Self = Self(0x0008);
+    pub const DISPLAY_SETTINGS: Self = Self(0x0010);
+    pub const GLOBAL_ATOMS: Self = Self(0x0020);
+    pub const DESKTOP: Self = Self(0x0040);
+    pub const EXIT_WINDOWS: Self = Self(0x0080);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// Inputs of the Windows fence. Which restrictions apply is the policy owner's choice.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsFenceInput {
+    /// Maximum simultaneously active processes in the job; `None` leaves it unlimited.
+    pub active_process_limit: Option<u32>,
+    pub ui_restrictions: UiRestrictions,
+    /// The environment the child would otherwise inherit.
+    pub inherited_environment: Vec<(OsString, OsString)>,
+    /// Variable names (case-insensitive) the child may inherit.
+    pub environment_allowlist: Vec<String>,
+    /// Variables set for the child after filtering (for example the proxy variables).
+    pub environment_overrides: Vec<(OsString, OsString)>,
+    /// Files and directories restricted to the owner before the child starts.
+    pub owner_only_paths: Vec<PathBuf>,
+}
+
+/// The Windows counterpart of a compiled Seatbelt profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsFenceSpec {
+    /// Job limit flags: always kill-on-close, never breakaway.
+    pub job_limit_flags: u32,
+    /// Active process limit; meaningful only when `job_limit_flags` carries `ACTIVE_PROCESS`.
+    pub active_process_limit: u32,
+    pub ui_restrictions: UiRestrictions,
+    /// The child's whole environment, sorted by upper-cased name.
+    pub environment: Vec<(OsString, OsString)>,
+    /// One `icacls` argument list per owner-only path.
+    pub owner_only_acl_commands: Vec<Vec<OsString>>,
+}
+
+fn windows_absolute(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    match bytes {
+        [drive, b':', separator, ..] => drive.is_ascii_alphabetic() && (*separator == b'\\' || *separator == b'/'),
+        [b'\\', b'\\', rest @ ..] => !rest.is_empty(),
+        _ => false,
+    }
+}
+
+fn environment_name(name: &OsString) -> Option<String> {
+    let text = name.to_str()?;
+    let valid = !text.is_empty() && !text.contains('=') && !text.chars().any(char::is_control);
+    valid.then(|| text.to_ascii_uppercase())
+}
+
+/// Builds the Windows fence specification: a kill-on-close job without breakaway, the
+/// allowlisted environment plus overrides, and owner-only ACL commands.
+pub fn build_windows_fence(input: &WindowsFenceInput) -> Result<WindowsFenceSpec, FenceCompileError> {
+    let mut job_limit_flags = job_limit::KILL_ON_JOB_CLOSE;
+    let mut active_process_limit = 0;
+    if let Some(limit) = input.active_process_limit {
+        if limit == 0 {
+            return Err(FenceCompileError::NotPositive { field: FenceField::ActiveProcessLimit });
+        }
+        job_limit_flags |= job_limit::ACTIVE_PROCESS;
+        active_process_limit = limit;
+    }
+
+    let allowed: BTreeSet<String> = input.environment_allowlist.iter().map(|name| name.to_ascii_uppercase()).collect();
+    let mut environment: std::collections::BTreeMap<String, (OsString, OsString)> = std::collections::BTreeMap::new();
+    for (name, value) in &input.inherited_environment {
+        if let Some(key) = environment_name(name).filter(|key| allowed.contains(key)) {
+            environment.insert(key, (name.clone(), value.clone()));
+        }
+    }
+    for (index, (name, value)) in input.environment_overrides.iter().enumerate() {
+        let key = environment_name(name)
+            .filter(|_| !value.to_string_lossy().contains('\0'))
+            .ok_or(FenceCompileError::InvalidEnvironment { field: FenceField::EnvironmentOverride, index })?;
+        environment.insert(key, (name.clone(), value.clone()));
+    }
+
+    let owner_only_acl_commands = input
+        .owner_only_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            if windows_absolute(path) {
+                Ok(windows_owner_only_acl_args(path))
+            } else {
+                Err(FenceCompileError::NotWindowsAbsolute { field: FenceField::OwnerOnlyPath, index })
+            }
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(WindowsFenceSpec {
+        job_limit_flags,
+        active_process_limit,
+        ui_restrictions: input.ui_restrictions,
+        environment: environment.into_values().collect(),
+        owner_only_acl_commands,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn dir(path: &str) -> CanonicalDirectory {
+        CanonicalDirectory::new(path).unwrap()
+    }
+
+    fn spec() -> FencePolicySpec {
+        FencePolicySpec {
+            writable_roots: vec![dir("/Users/a/work/repo")],
+            engine_storage: vec![dir("/Users/a/Library/Application Support/U/engine-data")],
+            scratch: dir("/private/tmp/cp-scratch"),
+            protected: WorkspaceCarveOuts { git_hooks: true, git_config: true, untrusted_config: true }
+                .targets(&dir("/Users/a/work/repo")),
+            desktop_data_root: Some(dir("/Users/a/Library/Application Support/U")),
+            credential_stores: vec![FenceTarget::Subtree(String::from("/Users/a/Library/Application Support/U/creds"))],
+            loopback_egress_proxy_port: Some(47011),
+            unix_sockets: vec![],
+        }
+    }
+
+    fn position(text: &str, needle: &str) -> usize {
+        text.find(needle).unwrap_or_else(|| panic!("missing {needle:?} in\n{text}"))
+    }
+
+    #[test]
+    fn injection_attempts_in_any_path_are_refused() {
+        for bad in ["/Users/a/re\"po", "/Users/a/re\\po", "/Users/a/re\") (allow default) (literal \"x"] {
+            let mut input = spec();
+            input.writable_roots = vec![dir(bad)];
+            assert_eq!(
+                compile_seatbelt_profile(&input),
+                Err(FenceCompileError::UnsafeCharacter { field: FenceField::WritableRoot, index: 0 }),
+                "{bad:?}"
+            );
+        }
+        // Control characters cannot even form a CanonicalDirectory; the free-form targets check them.
+        for bad in ["/a/re\u{0}po", "/a/re\u{7f}po", "/a/re\u{85}po", "/a/re\rpo"] {
+            let mut input = spec();
+            input.credential_stores = vec![FenceTarget::Entry(String::from(bad))];
+            assert_eq!(
+                compile_seatbelt_profile(&input),
+                Err(FenceCompileError::UnsafeCharacter { field: FenceField::CredentialStore, index: 0 }),
+                "{bad:?}"
+            );
+        }
+        let mut input = spec();
+        input.unix_sockets = vec![String::from("/tmp/a\")) (allow file-write* (subpath \"/")];
+        assert_eq!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::UnsafeCharacter { field: FenceField::UnixSocket, index: 0 })
+        );
+        let mut input = spec();
+        input.protected.push(FenceTarget::Entry(String::from("/a/b\n(allow default)")));
+        assert!(matches!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::UnsafeCharacter { field: FenceField::Protected, .. })
+        ));
+        let mut input = spec();
+        input.credential_stores = vec![FenceTarget::Subtree(String::from("relative/creds"))];
+        assert_eq!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::NotPosixAbsolute { field: FenceField::CredentialStore, index: 0 })
+        );
+        let mut input = spec();
+        input.protected = vec![FenceTarget::Subtree(String::from("/a/../etc"))];
+        assert_eq!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::NotNormalized { field: FenceField::Protected, index: 0 })
+        );
+    }
+
+    #[test]
+    fn the_file_system_root_and_windows_paths_are_never_writable_roots() {
+        let mut input = spec();
+        input.writable_roots = vec![dir("/Users/a"), dir("/")];
+        let error = compile_seatbelt_profile(&input).unwrap_err();
+        assert!(matches!(error, FenceCompileError::FileSystemRoot { field: FenceField::WritableRoot, .. }));
+        input.writable_roots = vec![dir("C:/work/repo")];
+        assert!(matches!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::NotPosixAbsolute { field: FenceField::WritableRoot, .. })
+        ));
+    }
+
+    #[test]
+    fn carve_outs_inside_a_writable_root_are_denied_after_every_allowance() {
+        let profile = compile_seatbelt_profile(&spec()).unwrap();
+        let text = &profile.text;
+        let allow = position(text, "(subpath \"/Users/a/work/repo\")");
+        let deny = position(text, "(deny file-write*\n");
+        let hooks = position(text, "(subpath \"/Users/a/work/repo/.git/hooks\")");
+        assert!(allow < deny && deny < hooks, "{text}");
+        position(text, "(literal \"/Users/a/work/repo/.git/config\")");
+        position(text, "(subpath \"/Users/a/work/repo/.opencode\")");
+        position(text, "(subpath \"/Users/a/work/repo/.codepuppy\")");
+        // The data root is denied except the engine storage and scratch inside it.
+        position(
+            text,
+            "(require-all (subpath \"/Users/a/Library/Application Support/U\") \
+             (require-not (subpath \"/Users/a/Library/Application Support/U/engine-data\")) \
+             (require-not (subpath \"/private/tmp/cp-scratch\")))",
+        );
+        // Ancestors of protected locations are frozen; credentials come last, read and write.
+        position(text, "(literal \"/Users/a/work/repo/.git\")");
+        let credentials = position(
+            text,
+            "(deny file-read* file-write*\n  (subpath \"/Users/a/Library/Application Support/U/creds\"))",
+        );
+        assert!(hooks < credentials);
+        let last_allow = text.rfind("(allow ").unwrap();
+        assert!(last_allow < deny, "no allowance may follow a deny block");
+        // The default carve-outs protect nothing.
+        assert!(WorkspaceCarveOuts::default().targets(&dir("/r")).is_empty());
+    }
+
+    #[test]
+    fn the_network_clause_admits_only_the_loopback_proxy_and_policy_sockets() {
+        let profile = compile_seatbelt_profile(&spec()).unwrap();
+        let outbound: Vec<&str> = profile.text.lines().filter(|line| line.contains("network-outbound")).collect();
+        assert_eq!(outbound, ["(allow network-outbound (remote ip \"localhost:47011\"))"]);
+        assert!(profile.text.contains("(deny network*)"));
+
+        let mut input = spec();
+        input.loopback_egress_proxy_port = None;
+        input.unix_sockets = vec![String::from("/private/var/run/mDNSResponder")];
+        let closed = compile_seatbelt_profile(&input).unwrap();
+        let outbound: Vec<&str> = closed.text.lines().filter(|line| line.contains("network-outbound")).collect();
+        assert_eq!(
+            outbound,
+            ["(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))"]
+        );
+
+        input.loopback_egress_proxy_port = Some(0);
+        assert_eq!(
+            compile_seatbelt_profile(&input),
+            Err(FenceCompileError::NotPositive { field: FenceField::EgressProxyPort })
+        );
+    }
+
+    #[test]
+    fn the_digest_and_revision_are_deterministic_and_track_the_text() {
+        let first = compile_seatbelt_profile(&spec()).unwrap();
+        let mut reordered = spec();
+        reordered.writable_roots = vec![dir("/Users/a/other"), dir("/Users/a/work/repo")];
+        reordered.protected.reverse();
+        let mut same = spec();
+        same.writable_roots = vec![dir("/Users/a/work/repo"), dir("/Users/a/other"), dir("/Users/a/work/repo")];
+        let second = compile_seatbelt_profile(&reordered).unwrap();
+        let third = compile_seatbelt_profile(&same).unwrap();
+        assert_eq!(second, third, "order and duplicates do not change the profile");
+        assert_ne!(first.profile_digest, second.profile_digest);
+        assert_eq!(first.profile_digest, sha256(first.text.as_bytes()));
+        assert_eq!(first, compile_seatbelt_profile(&spec()).unwrap());
+        let mut head = [0u8; 8];
+        head.copy_from_slice(&first.profile_digest.as_bytes()[..8]);
+        assert_eq!(first.revision, u64::from_be_bytes(head));
+    }
+
+    #[test]
+    fn the_seatbelt_command_passes_the_profile_as_an_argument() {
+        let profile = compile_seatbelt_profile(&spec()).unwrap();
+        let command =
+            SeatbeltCommand::new(&profile, Path::new("/bin/sh"), &[OsString::from("-c"), OsString::from("true")]);
+        assert_eq!(command.program, PathBuf::from(SANDBOX_EXEC));
+        assert_eq!(command.args[0], OsString::from("-p"));
+        assert_eq!(command.args[1], OsString::from(&profile.text));
+        assert_eq!(&command.args[2..], [OsString::from("/bin/sh"), OsString::from("-c"), OsString::from("true")]);
+    }
+
+    #[test]
+    fn the_windows_job_kills_on_close_never_breaks_away_and_limits_processes_on_request() {
+        let spec = build_windows_fence(&WindowsFenceInput::default()).unwrap();
+        assert_eq!(spec.job_limit_flags, job_limit::KILL_ON_JOB_CLOSE);
+        assert_eq!(spec.ui_restrictions, UiRestrictions::NONE);
+        let input = WindowsFenceInput {
+            active_process_limit: Some(64),
+            ui_restrictions: UiRestrictions::DESKTOP.union(UiRestrictions::EXIT_WINDOWS),
+            ..WindowsFenceInput::default()
+        };
+        let spec = build_windows_fence(&input).unwrap();
+        assert_eq!(spec.job_limit_flags, job_limit::KILL_ON_JOB_CLOSE | job_limit::ACTIVE_PROCESS);
+        assert_eq!(spec.job_limit_flags & (job_limit::BREAKAWAY_OK | job_limit::SILENT_BREAKAWAY_OK), 0);
+        assert_eq!(spec.active_process_limit, 64);
+        assert!(spec.ui_restrictions.contains(UiRestrictions::DESKTOP));
+        assert_eq!(spec.ui_restrictions.bits(), 0x00c0);
+        let zero = WindowsFenceInput { active_process_limit: Some(0), ..WindowsFenceInput::default() };
+        assert_eq!(
+            build_windows_fence(&zero),
+            Err(FenceCompileError::NotPositive { field: FenceField::ActiveProcessLimit })
+        );
+    }
+
+    #[test]
+    fn the_windows_environment_keeps_only_allowlisted_names_and_applies_overrides() {
+        let pair = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        let input = WindowsFenceInput {
+            inherited_environment: vec![
+                pair("Path", "C:\\Windows"),
+                pair("SystemRoot", "C:\\Windows"),
+                pair("AWS_SECRET_ACCESS_KEY", "leak"),
+                pair("=C:", "C:\\"),
+                pair("https_proxy", "http://elsewhere"),
+            ],
+            environment_allowlist: vec![String::from("PATH"), String::from("systemroot"), String::from("HTTPS_PROXY")],
+            environment_overrides: vec![pair("HTTPS_PROXY", "http://127.0.0.1:47011")],
+            ..WindowsFenceInput::default()
+        };
+        let spec = build_windows_fence(&input).unwrap();
+        assert_eq!(
+            spec.environment,
+            vec![
+                pair("HTTPS_PROXY", "http://127.0.0.1:47011"),
+                pair("Path", "C:\\Windows"),
+                pair("SystemRoot", "C:\\Windows"),
+            ]
+        );
+        let bad = WindowsFenceInput { environment_overrides: vec![pair("A=B", "x")], ..WindowsFenceInput::default() };
+        assert_eq!(
+            build_windows_fence(&bad),
+            Err(FenceCompileError::InvalidEnvironment { field: FenceField::EnvironmentOverride, index: 0 })
+        );
+    }
+
+    #[test]
+    fn owner_only_acl_commands_cover_every_path_and_refuse_relative_ones() {
+        let input = WindowsFenceInput {
+            owner_only_paths: vec![
+                PathBuf::from("C:\\Users\\a\\AppData\\Roaming\\U\\creds"),
+                PathBuf::from("\\\\srv\\share\\x"),
+            ],
+            ..WindowsFenceInput::default()
+        };
+        let spec = build_windows_fence(&input).unwrap();
+        assert_eq!(spec.owner_only_acl_commands.len(), 2);
+        assert_eq!(
+            spec.owner_only_acl_commands[0],
+            windows_owner_only_acl_args(Path::new("C:\\Users\\a\\AppData\\Roaming\\U\\creds"))
+        );
+        let relative =
+            WindowsFenceInput { owner_only_paths: vec![PathBuf::from("creds")], ..WindowsFenceInput::default() };
+        assert_eq!(
+            build_windows_fence(&relative),
+            Err(FenceCompileError::NotWindowsAbsolute { field: FenceField::OwnerOnlyPath, index: 0 })
+        );
+    }
+}
+
+/// Runs compiled profiles under the real Seatbelt on macOS (I-tier).
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod seatbelt_integration {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let base = std::env::temp_dir().join(format!("cp-fence-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        Scratch(std::fs::canonicalize(&base).unwrap())
+    }
+
+    fn canonical(path: &Path) -> CanonicalDirectory {
+        CanonicalDirectory::new(path.to_string_lossy().into_owned()).unwrap()
+    }
+
+    fn sandbox_exec_available() -> bool {
+        Command::new(SANDBOX_EXEC)
+            .args(["-p", "(version 1)\n(allow default)\n", "/usr/bin/true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    fn run(profile: &CompiledSeatbeltProfile, script: &str) -> bool {
+        SeatbeltCommand::new(profile, Path::new("/bin/sh"), &[OsString::from("-c"), OsString::from(script)])
+            .to_command()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials() {
+        if !sandbox_exec_available() {
+            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+            return;
+        }
+        let base = scratch("files");
+        let repo = base.0.join("repo");
+        let data_root = base.0.join("U");
+        let engine = data_root.join("engine-data");
+        let creds = data_root.join("creds");
+        let tmp = base.0.join("tmp");
+        let outside = base.0.join("outside");
+        for directory in [&repo.join(".git").join("hooks"), &engine, &creds, &tmp, &outside] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(creds.join("token"), "secret").unwrap();
+        let spec = FencePolicySpec {
+            writable_roots: vec![canonical(&repo)],
+            engine_storage: vec![canonical(&engine)],
+            scratch: canonical(&tmp),
+            protected: WorkspaceCarveOuts { git_hooks: true, ..WorkspaceCarveOuts::default() }
+                .targets(&canonical(&repo)),
+            desktop_data_root: Some(canonical(&data_root)),
+            credential_stores: vec![FenceTarget::Subtree(creds.to_string_lossy().into_owned())],
+            loopback_egress_proxy_port: Some(1),
+            unix_sockets: vec![],
+        };
+        let profile = compile_seatbelt_profile(&spec).unwrap();
+        let touch = |path: &Path| format!("echo x > '{}'", path.display());
+        assert!(run(&profile, &touch(&repo.join("a.txt"))), "workspace write");
+        assert!(run(&profile, &touch(&engine.join("db"))), "engine storage inside the data root");
+        assert!(run(&profile, &touch(&tmp.join("t"))), "scratch");
+        assert!(
+            !run(&profile, &touch(&repo.join(".git").join("hooks").join("pre-commit"))),
+            "carve-out inside the root"
+        );
+        assert!(!run(&profile, &touch(&data_root.join("settings-copy"))), "data root outside engine storage");
+        assert!(!run(&profile, &touch(&outside.join("o"))), "outside every allowance");
+        assert!(!run(&profile, &format!("cat '{}'", creds.join("token").display())), "credential read");
+        assert!(
+            !run(&profile, &format!("mv '{}' '{}'", repo.join(".git").display(), repo.join("moved").display())),
+            "frozen ancestor"
+        );
+        assert!(!repo.join(".git").join("hooks").join("pre-commit").exists());
+        assert!(!outside.join("o").exists());
+    }
+
+    #[test]
+    fn the_kernel_admits_only_the_loopback_egress_proxy_port() {
+        if !sandbox_exec_available() {
+            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+            return;
+        }
+        let base = scratch("net");
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy.local_addr().unwrap().port();
+        let other_port = other.local_addr().unwrap().port();
+        let spec = FencePolicySpec {
+            writable_roots: vec![],
+            engine_storage: vec![],
+            scratch: canonical(&base.0),
+            protected: vec![],
+            desktop_data_root: None,
+            credential_stores: vec![],
+            loopback_egress_proxy_port: Some(proxy_port),
+            unix_sockets: vec![],
+        };
+        let profile = compile_seatbelt_profile(&spec).unwrap();
+        let probe = |port: u16| format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");
+        assert!(run(&profile, &probe(proxy_port)), "the proxy port is reachable");
+        assert!(!run(&profile, &probe(other_port)), "any other loopback port is refused");
+        drop((proxy, other));
+    }
+}

@@ -1,10 +1,51 @@
 //! Account domain: identity, account epoch, endpoint routing and credential use (writers
 //! `account-epoch`, `credential-use`, `endpoint-routing`). Design §4.5.
+//!
+//! [`environments`] holds the locked `EnvironmentsV1` registry and the four-tier endpoint
+//! resolver; [`claims`] the typed account models; [`credentials`] the purpose-keyed, redacted
+//! credential tables; [`service`] the [`AccountService`] state machine with the account-epoch
+//! fence and the single-flight renewal coalescer. The domain performs no I/O: time comes from a
+//! `ClockPort` and every durable write goes through [`Ports`].
 #![forbid(unsafe_code)]
 
+pub mod claims;
+pub mod credentials;
+pub mod environments;
+pub mod service;
+
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode};
+use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{MutationFailure, Redacted};
-use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
+
+pub use claims::{
+    AccountIdentity, AccountStatusV1, AccountSummaryV1, ClaimScope, ClaimsError, MembershipState, PlanStatus, PlanTier,
+    TokenClaimsV1,
+};
+pub use credentials::{
+    AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialError, CredentialGeneration, CredentialTable,
+    EnvSecretName, IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
+};
+pub use environments::{
+    DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
+    EnvironmentTier, EnvironmentsError, EnvironmentsV1, ModelRoute, ProcessEndpointOverrides, RegistryPolicy,
+    RouteMode, RouteSelection,
+};
+pub use service::{
+    AccountService, Applied, CredentialLease, PkceCallback, PkceExchange, RefreshFailure, RenewalAction,
+    RenewalOutcome, RenewalSettlement, RenewalTicketId, RestoredAccount, SignInGrant, StoredAuth,
+};
+
+/// Authentication state of the current identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuthState {
+    SignedOut,
+    SignedIn,
+    /// The issuer refused the refresh credential: the identity is still shown, its tokens are
+    /// gone, and only a new sign-in restores platform access. BYOK keys are untouched.
+    ReauthRequired,
+}
 
 /// Immutable view published to windows; it never contains credential material.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,26 +53,59 @@ pub struct Snapshot {
     pub account: Option<AccountId>,
     pub epoch: AccountEpoch,
     pub auth_mode: CloudAuthMode,
+    pub auth_state: AuthState,
+    /// The account's edition when known; endpoint resolution falls back to the registry's.
+    pub edition: Option<Edition>,
+    pub credential_generation: CredentialGeneration,
+    pub configured_purposes: Vec<TokenPurpose>,
+    pub byok_providers: Vec<ProviderId>,
+    pub env_variable_names: Vec<EnvSecretName>,
+    pub summary: Option<AccountSummaryV1>,
+    pub sign_in_pending: bool,
 }
 
 impl Snapshot {
     pub const fn signed_out(epoch: AccountEpoch) -> Self {
-        Self { account: None, epoch, auth_mode: CloudAuthMode::None }
+        Self {
+            account: None,
+            epoch,
+            auth_mode: CloudAuthMode::None,
+            auth_state: AuthState::SignedOut,
+            edition: None,
+            credential_generation: CredentialGeneration::new(0),
+            configured_purposes: Vec::new(),
+            byok_providers: Vec::new(),
+            env_variable_names: Vec::new(),
+            summary: None,
+            sign_in_pending: false,
+        }
     }
 }
 
-/// Credentials issued at sign-in. Raw tokens only ever exist inside `Redacted`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IssuedCredentials {
-    pub access_token: Redacted<String>,
-    pub refresh_token: Redacted<String>,
-}
-
+/// Synchronous requests applied by [`AccountService::apply`]. Sign-in and renewal are
+/// two-phase (they wait on the network) and have their own methods.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    SignedIn { account: AccountId, credentials: IssuedCredentials },
-    Renewed { expected_epoch: AccountEpoch, credentials: IssuedCredentials },
     SignOut,
+    SetByokKey {
+        provider: ProviderId,
+        api_key: Redacted<String>,
+    },
+    RemoveByokKey {
+        provider: ProviderId,
+    },
+    SetEnvSecret {
+        name: EnvSecretName,
+        value: Redacted<String>,
+    },
+    RemoveEnvSecret {
+        name: EnvSecretName,
+    },
+    /// Account status fetched under `expected_epoch`; a stale epoch is dropped.
+    RecordAccountStatus {
+        expected_epoch: AccountEpoch,
+        status: AccountStatusV1,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -39,36 +113,103 @@ pub enum DomainError {
     #[error("the account changed while the request was in flight")]
     StaleEpoch,
     #[error("credentials could not be stored")]
-    CredentialStore(StorageFailure),
+    CredentialStore(MutationFailure<StorageFailure>),
+    #[error("no signed-in account holds a refresh credential")]
+    NotSignedIn,
+    #[error("no sign-in is pending")]
+    PkceMissing,
+    #[error("the sign-in callback does not belong to the pending sign-in")]
+    PkceStateMismatch,
+    #[error("the pending sign-in expired")]
+    PkceExpired,
+    #[error("the renewal ticket is not open")]
+    UnknownRenewalTicket,
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
+    #[error(transparent)]
+    Endpoints(#[from] EnvironmentsError),
 }
+
+/// The four credential files this domain owns. Paths are resolved by `codepuppy-storage` from
+/// [`CredentialSlot::layout_key`]; this crate never names a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CredentialSlot {
+    Auth,
+    Pkce,
+    ByokKeys,
+    EnvAllowlist,
+}
+
+/// The authority that commits a slot (`layoutOwners` in the architecture baseline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CredentialWriter {
+    AccountEpoch,
+    CredentialUse,
+}
+
+impl CredentialSlot {
+    pub const ALL: [Self; 4] = [Self::Auth, Self::Pkce, Self::ByokKeys, Self::EnvAllowlist];
+
+    pub const fn layout_key(self) -> LayoutKey {
+        match self {
+            Self::Auth => LayoutKey::Auth,
+            Self::Pkce => LayoutKey::Pkce,
+            Self::ByokKeys => LayoutKey::ByokKeys,
+            Self::EnvAllowlist => LayoutKey::EnvFile,
+        }
+    }
+
+    pub const fn writer(self) -> CredentialWriter {
+        match self {
+            Self::Auth | Self::Pkce => CredentialWriter::AccountEpoch,
+            Self::ByokKeys | Self::EnvAllowlist => CredentialWriter::CredentialUse,
+        }
+    }
+
+    pub const fn confidentiality(self) -> Confidentiality {
+        Confidentiality::OwnerOnly
+    }
+}
+
+/// One durable credential write.
+#[derive(Clone, Copy, Debug)]
+pub enum CredentialRecord<'a> {
+    /// The signed-in identity with its tokens, so a cold start restores the same account.
+    Auth {
+        epoch: AccountEpoch,
+        identity: Option<&'a AccountIdentity>,
+        edition: Option<Edition>,
+        table: &'a CredentialTable,
+    },
+    Pkce(&'a PkceChallengeState),
+    ByokKeys(&'a ByokKeyTable),
+    EnvAllowlist(&'a AllowedEnvSecrets),
+}
+
+impl CredentialRecord<'_> {
+    pub const fn slot(&self) -> CredentialSlot {
+        match self {
+            Self::Auth { .. } => CredentialSlot::Auth,
+            Self::Pkce(_) => CredentialSlot::Pkce,
+            Self::ByokKeys(_) => CredentialSlot::ByokKeys,
+            Self::EnvAllowlist(_) => CredentialSlot::EnvAllowlist,
+        }
+    }
+}
+
+/// Outcome of a durable credential write.
+pub type Persisted = Result<(), MutationFailure<StorageFailure>>;
 
 /// Credential storage the account domain owns.
 pub trait Ports: Send + Sync {
-    fn store_credentials(
-        &self,
-        epoch: AccountEpoch,
-        credentials: &IssuedCredentials,
-    ) -> Result<(), MutationFailure<StorageFailure>>;
-    fn clear_credentials(&self, epoch: AccountEpoch) -> Result<(), MutationFailure<StorageFailure>>;
+    /// Atomically replaces the record's slot.
+    fn store(&self, record: CredentialRecord<'_>) -> Persisted;
+    /// Removes the slot; removing an absent slot succeeds.
+    fn clear(&self, slot: CredentialSlot) -> Persisted;
+    /// Keeps the last accepted login discovery for the next start (a rebuildable cache, not a
+    /// credential). Best effort: the in-memory discovery stays authoritative when this fails.
+    fn store_discovery(&self, discovery: &DiscoveredEndpoints) -> Persisted;
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn credentials_never_print_their_tokens() {
-        let credentials = IssuedCredentials {
-            access_token: Redacted::new(String::from("access-123")),
-            refresh_token: Redacted::new(String::from("refresh-456")),
-        };
-        let shown = format!("{:?}", Command::Renewed { expected_epoch: AccountEpoch::new(1), credentials });
-        assert!(!shown.contains("access-123") && !shown.contains("refresh-456"), "{shown}");
-    }
-
-    #[test]
-    fn signed_out_snapshot_has_no_identity() {
-        assert_eq!(Snapshot::signed_out(AccountEpoch::new(4)).account, None);
-    }
-}
+mod tests;

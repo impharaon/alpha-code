@@ -1,0 +1,623 @@
+//! Long-term memory projection (writer `memory-projection`; ADR-025, ADR-031, ADR-045).
+//!
+//! Each scope (the user's private memory, or one project) is one user-readable markdown file:
+//! one entry per line, confirmed entries checked, candidates unchecked, each line ending with a
+//! marker that carries its identity and last edit time. The user may edit that file by hand at
+//! any time; a read always rebuilds the entries from whatever is stored, and every write is
+//! guarded by the revision of the exact bytes it was based on, so a hand edit is never silently
+//! overwritten.
+//!
+//! The editable projection is the confirmed range only: one line per confirmed entry. Editing a
+//! line updates that entry in place (same identity); candidates proposed by the agent are listed
+//! separately and enter conversations only after the user confirms them.
+
+use std::sync::{Mutex, PoisonError};
+
+use codepuppy_contracts::entities::ProjectId;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{MutationFailure, RevisionToken, UtcTimestamp};
+use codepuppy_contracts::settings::MemorySettings;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+
+use crate::sha256::{revision_of, sha256};
+
+/// Bounds of one projection edit, so a pathological input cannot exhaust the diff.
+pub const MAX_MEMORY_ENTRIES: usize = 1_000;
+pub const MAX_MEMORY_ENTRY_BYTES: usize = 4 * 1024;
+pub const MAX_MEMORY_TEXT_BYTES: usize = 256 * 1024;
+/// Largest total of entry text one conversation receives (`MEMORY_CONTEXT_MAX_BYTES`).
+pub const MEMORY_INJECTION_MAX_BYTES: usize = 24 * 1024;
+const MAX_INJECTED_ITEMS: u32 = 40;
+const MAX_ID_BYTES: usize = 128;
+
+const MARKER_OPEN: &str = "<!-- mem:";
+const MARKER_TIME: &str = " t:";
+const MARKER_CLOSE: &str = " -->";
+
+/// Stable identity of one memory entry, independent of its text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MemoryEntryId(String);
+
+impl MemoryEntryId {
+    /// Letters, digits, `_` and `-`, at most 128 bytes.
+    pub fn new(value: impl Into<String>) -> Option<Self> {
+        let value = value.into();
+        let usable = !value.is_empty()
+            && value.len() <= MAX_ID_BYTES
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        usable.then_some(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One remembered fact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryEntry {
+    pub id: MemoryEntryId,
+    /// One line of user text, never empty.
+    pub text: String,
+    /// Confirmed entries enter conversations; candidates wait for the user.
+    pub confirmed: bool,
+    pub updated_at: UtcTimestamp,
+}
+
+/// Whose memory a document holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryScope {
+    /// Carried into every project's conversations.
+    UserPrivate,
+    Project(ProjectId),
+}
+
+/// The entries of one scope, in stored order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryDocument {
+    pub entries: Vec<MemoryEntry>,
+}
+
+impl MemoryDocument {
+    fn confirmed(&self) -> impl Iterator<Item = &MemoryEntry> {
+        self.entries.iter().filter(|entry| entry.confirmed)
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = &MemoryEntry> {
+        self.entries.iter().filter(|entry| !entry.confirmed)
+    }
+}
+
+/// One line of text: line breaks become spaces, surrounding white space goes.
+fn one_line(text: &str) -> String {
+    text.split(['\r', '\n']).map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn derived_id(text: &str, ordinal: usize) -> MemoryEntryId {
+    let hex = sha256(format!("{ordinal}\u{0}{text}").as_bytes()).to_hex();
+    // A 24-hex prefix of a SHA-256 digest is always a valid id.
+    MemoryEntryId(format!("mem_{}", hex.get(..24).unwrap_or(&hex)))
+}
+
+/// Splits ` <!-- mem:<id> t:<millis> -->` off the end of a stored line.
+fn split_marker(line: &str) -> (&str, Option<(MemoryEntryId, UtcTimestamp)>) {
+    let Some(open) = line.rfind(MARKER_OPEN) else { return (line, None) };
+    let parsed = line
+        .get(open + MARKER_OPEN.len()..)
+        .and_then(|rest| rest.strip_suffix(MARKER_CLOSE))
+        .and_then(|inner| inner.split_once(MARKER_TIME))
+        .and_then(|(id, millis)| {
+            Some((MemoryEntryId::new(id)?, UtcTimestamp::from_epoch_millis(millis.parse().ok()?)))
+        });
+    match parsed {
+        Some(marker) => (line.get(..open).unwrap_or_default(), Some(marker)),
+        None => (line, None),
+    }
+}
+
+fn strip_bullet(line: &str) -> &str {
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = line.strip_prefix(bullet) {
+            return rest;
+        }
+    }
+    if matches!(line, "-" | "*" | "+") { "" } else { line }
+}
+
+/// Decoded entries and the revision of the exact stored bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedMemory {
+    Usable {
+        document: MemoryDocument,
+        revision: RevisionToken,
+    },
+    /// The stored bytes are not UTF-8; nothing is rewritten until the user repairs them.
+    Unreadable {
+        revision: RevisionToken,
+    },
+}
+
+/// Rebuilds the entries from stored bytes; any hand-edited markdown is accepted. A line without
+/// a marker becomes a confirmed entry with an identity derived from its text.
+pub fn decode_memory(raw: &RawReadOutcome) -> DecodedMemory {
+    let bytes = match raw {
+        RawReadOutcome::Missing => {
+            return DecodedMemory::Usable { document: MemoryDocument::default(), revision: revision_of(b"") };
+        }
+        RawReadOutcome::Bytes(bytes) => bytes,
+    };
+    let revision = revision_of(bytes);
+    let Ok(text) = std::str::from_utf8(bytes) else { return DecodedMemory::Unreadable { revision } };
+    let mut entries: Vec<MemoryEntry> = Vec::new();
+    for line in text.lines() {
+        let (body, marker) = split_marker(line.trim());
+        let body = strip_bullet(body.trim());
+        let (confirmed, body) = match body.get(..4) {
+            Some("[ ] ") => (false, body.get(4..).unwrap_or_default()),
+            Some("[x] " | "[X] ") => (true, body.get(4..).unwrap_or_default()),
+            _ if matches!(body, "[ ]" | "[x]" | "[X]") => (true, ""),
+            _ => (true, body),
+        };
+        let text = one_line(body);
+        if text.is_empty() {
+            continue;
+        }
+        let (mut id, updated_at) = marker.unwrap_or_else(|| (derived_id(&text, 0), UtcTimestamp::UNIX_EPOCH));
+        let mut ordinal = 0;
+        while entries.iter().any(|entry| entry.id == id) {
+            ordinal += 1;
+            id = derived_id(&text, ordinal);
+        }
+        entries.push(MemoryEntry { id, text, confirmed, updated_at });
+    }
+    DecodedMemory::Usable { document: MemoryDocument { entries }, revision }
+}
+
+/// The stored form; an empty document is an empty file.
+pub fn encode_memory(document: &MemoryDocument) -> Vec<u8> {
+    let mut out = String::new();
+    for entry in &document.entries {
+        let check = if entry.confirmed { "x" } else { " " };
+        out.push_str(&format!(
+            "- [{check}] {} {MARKER_OPEN}{}{MARKER_TIME}{}{MARKER_CLOSE}\n",
+            entry.text,
+            entry.id.as_str(),
+            entry.updated_at.epoch_millis()
+        ));
+    }
+    out.into_bytes()
+}
+
+/// What a window shows and edits for one scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryProjection {
+    pub scope: MemoryScope,
+    pub revision: RevisionToken,
+    /// The editable confirmed range: `- <text>` per confirmed entry; empty with none.
+    pub text: String,
+    pub confirmed: Vec<MemoryEntry>,
+    /// Entries waiting for the user's confirmation; never part of `text`.
+    pub candidates: Vec<MemoryEntry>,
+}
+
+fn projection_of(scope: &MemoryScope, document: &MemoryDocument, revision: RevisionToken) -> MemoryProjection {
+    let confirmed: Vec<MemoryEntry> = document.confirmed().cloned().collect();
+    let text = confirmed.iter().map(|entry| format!("- {}\n", entry.text)).collect();
+    MemoryProjection {
+        scope: scope.clone(),
+        revision,
+        text,
+        confirmed,
+        candidates: document.candidates().cloned().collect(),
+    }
+}
+
+/// Why a memory operation was refused. No variant carries memory text.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryError {
+    #[error("the memory edit is invalid or too large")]
+    InvalidInput,
+    #[error("the memory file could not be read")]
+    ReadFailed,
+    #[error("the memory file is not UTF-8 and needs repair")]
+    Unreadable { revision: RevisionToken },
+    #[error("the memory file changed since it was read")]
+    RevisionConflict { current: Box<MemoryProjection> },
+    #[error("no memory with that identity")]
+    NotFound,
+    #[error("the memory is not waiting for confirmation")]
+    NotACandidate,
+    #[error("the memory file could not be written")]
+    WriteFailed,
+}
+
+/// Parses the editable projection into entry texts, in order.
+fn projection_lines(text: &str) -> Result<Vec<String>, MemoryError> {
+    if text.len() > MAX_MEMORY_TEXT_BYTES {
+        return Err(MemoryError::InvalidInput);
+    }
+    let lines: Vec<String> =
+        text.lines().map(|line| one_line(strip_bullet(line.trim()))).filter(|line| !line.is_empty()).collect();
+    if lines.len() > MAX_MEMORY_ENTRIES || lines.iter().any(|line| line.len() > MAX_MEMORY_ENTRY_BYTES) {
+        return Err(MemoryError::InvalidInput);
+    }
+    Ok(lines)
+}
+
+/// One step of a line alignment between the old and new confirmed texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Keep(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+/// Longest-common-subsequence alignment of two line lists.
+fn align(old: &[&str], new: &[String]) -> Vec<Step> {
+    let (rows, cols) = (old.len(), new.len());
+    let mut table = vec![vec![0u32; cols + 1]; rows + 1];
+    for i in (0..rows).rev() {
+        for j in (0..cols).rev() {
+            table[i][j] = if old[i] == new[j] { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut steps) = (0, 0, Vec::with_capacity(rows + cols));
+    while i < rows || j < cols {
+        if i < rows && j < cols && old[i] == new[j] {
+            steps.push(Step::Keep(i, j));
+            i += 1;
+            j += 1;
+        } else if j < cols && (i == rows || table[i][j + 1] >= table[i + 1][j]) {
+            steps.push(Step::Insert(j));
+            j += 1;
+        } else {
+            steps.push(Step::Delete(i));
+            i += 1;
+        }
+    }
+    steps
+}
+
+/// Mints a fresh identity for `text`; the predicate says which identities are taken.
+type Mint<'a> = dyn FnMut(&str, &dyn Fn(&MemoryEntryId) -> bool) -> MemoryEntryId + 'a;
+
+/// Applies an edited projection: unchanged lines keep their entry, a changed line updates its
+/// entry in place, extra lines add confirmed entries and missing lines delete entries.
+/// Candidates are carried over untouched.
+fn apply_projection(
+    document: &MemoryDocument,
+    lines: &[String],
+    now: UtcTimestamp,
+    mint: &mut Mint<'_>,
+) -> MemoryDocument {
+    let old: Vec<&MemoryEntry> = document.confirmed().collect();
+    let old_text: Vec<&str> = old.iter().map(|entry| entry.text.as_str()).collect();
+    let mut next: Vec<MemoryEntry> = Vec::with_capacity(lines.len());
+    let mut deleted: Vec<usize> = Vec::new();
+    let mut inserted: Vec<usize> = Vec::new();
+    let mut flush = |deleted: &mut Vec<usize>, inserted: &mut Vec<usize>, next: &mut Vec<MemoryEntry>| {
+        // A run of removed lines followed by added lines: pair them up as in-place edits.
+        for (position, &line) in inserted.iter().enumerate() {
+            let text = lines[line].clone();
+            let entry = match deleted.get(position) {
+                Some(&was) => MemoryEntry { text, updated_at: now, ..old[was].clone() },
+                None => {
+                    let taken = |id: &MemoryEntryId| next.iter().chain(&document.entries).any(|entry| entry.id == *id);
+                    MemoryEntry { id: mint(&text, &taken), text, confirmed: true, updated_at: now }
+                }
+            };
+            next.push(entry);
+        }
+        deleted.clear();
+        inserted.clear();
+    };
+    for step in align(&old_text, lines) {
+        match step {
+            Step::Keep(was, _) => {
+                flush(&mut deleted, &mut inserted, &mut next);
+                next.push(old[was].clone());
+            }
+            Step::Delete(was) => deleted.push(was),
+            Step::Insert(line) => inserted.push(line),
+        }
+    }
+    flush(&mut deleted, &mut inserted, &mut next);
+    next.extend(document.candidates().cloned());
+    MemoryDocument { entries: next }
+}
+
+/// A memory carried into one conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InjectedMemory {
+    pub scope: MemoryScope,
+    pub id: MemoryEntryId,
+    pub text: String,
+}
+
+/// The memories one conversation receives, in the order they are given to the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryInjection {
+    pub items: Vec<InjectedMemory>,
+    /// Scopes that could not be read and were skipped. A conversation never waits on memory;
+    /// the window says it was not carried instead.
+    pub unavailable: Vec<MemoryScope>,
+}
+
+impl MemoryInjection {
+    /// `- <text>` per item; empty when nothing is carried.
+    pub fn render(&self) -> String {
+        self.items.iter().map(|item| format!("- {}\n", item.text)).collect()
+    }
+}
+
+fn newest_first(document: &MemoryDocument) -> Vec<&MemoryEntry> {
+    let mut confirmed: Vec<&MemoryEntry> = document.confirmed().collect();
+    confirmed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    confirmed
+}
+
+/// Chooses what a conversation carries: nothing when injection is off; otherwise confirmed
+/// entries only, this project's first and then the private ones, each newest first, at most
+/// `max_items` (bounded to 1..=40) and at most [`MEMORY_INJECTION_MAX_BYTES`] of text.
+pub fn build_injection(
+    project: Option<(&ProjectId, &MemoryDocument)>,
+    private: &MemoryDocument,
+    settings: &MemorySettings,
+) -> MemoryInjection {
+    if !settings.inject {
+        return MemoryInjection::default();
+    }
+    let limit = usize::try_from(settings.max_items.clamp(1, MAX_INJECTED_ITEMS)).unwrap_or(1);
+    let ordered = project
+        .into_iter()
+        .flat_map(|(id, document)| {
+            newest_first(document).into_iter().map(move |entry| (MemoryScope::Project(id.clone()), entry))
+        })
+        .chain(newest_first(private).into_iter().map(|entry| (MemoryScope::UserPrivate, entry)));
+    let mut items = Vec::new();
+    let mut bytes = 0usize;
+    for (scope, entry) in ordered {
+        if items.len() == limit || bytes + entry.text.len() > MEMORY_INJECTION_MAX_BYTES {
+            break;
+        }
+        bytes += entry.text.len();
+        items.push(InjectedMemory { scope, id: entry.id.clone(), text: entry.text.clone() });
+    }
+    MemoryInjection { items, unavailable: Vec::new() }
+}
+
+/// The revision of stored memory bytes, as [`decode_memory`] gives it: a missing file is the
+/// revision of an empty one.
+pub fn memory_revision(raw: &RawReadOutcome) -> RevisionToken {
+    match raw {
+        RawReadOutcome::Missing => revision_of(b""),
+        RawReadOutcome::Bytes(bytes) => revision_of(bytes),
+    }
+}
+
+/// Why a memory commit did not replace the stored bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum MemoryCommitError {
+    /// What is stored now is no longer the revision the commit was based on: something else
+    /// (the user's editor) changed the file. Nothing was written.
+    #[error("the memory file changed since it was read")]
+    RevisionConflict,
+    #[error("the memory file could not be written: {0:?}")]
+    Storage(StorageFailure),
+}
+
+/// Storage of the per-scope memory files: a side-effect-free read and an atomic commit.
+pub trait MemoryPorts: Send + Sync {
+    fn read_memory(&self, scope: &MemoryScope) -> Result<RawReadOutcome, StorageFailure>;
+    /// Replaces the scope's bytes, but only while what is stored is still `expected` (see
+    /// [`memory_revision`]); the check and the write are one step, so a change made between the
+    /// caller's read and this commit is reported as a conflict instead of being overwritten.
+    /// `None` writes whatever is stored.
+    fn commit_memory(
+        &self,
+        scope: &MemoryScope,
+        expected: Option<&RevisionToken>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<MemoryCommitError>>;
+}
+
+/// Result of an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryEditOutcome {
+    pub projection: MemoryProjection,
+    pub changed: bool,
+}
+
+/// Serial writer of the memory files.
+pub struct MemoryService<P, C> {
+    ports: P,
+    clock: C,
+    queue: Mutex<()>,
+}
+
+impl<P, C> std::fmt::Debug for MemoryService<P, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryService").finish_non_exhaustive()
+    }
+}
+
+struct Current {
+    document: MemoryDocument,
+    revision: RevisionToken,
+}
+
+impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
+    pub fn new(ports: P, clock: C) -> Self {
+        Self { ports, clock, queue: Mutex::new(()) }
+    }
+
+    fn load(&self, scope: &MemoryScope) -> Result<Current, MemoryError> {
+        let raw = self.ports.read_memory(scope).map_err(|_| MemoryError::ReadFailed)?;
+        match decode_memory(&raw) {
+            DecodedMemory::Usable { document, revision } => Ok(Current { document, revision }),
+            DecodedMemory::Unreadable { revision } => Err(MemoryError::Unreadable { revision }),
+        }
+    }
+
+    /// Loads the scope and refuses when it is no longer the revision the caller edited.
+    fn load_expected(&self, scope: &MemoryScope, expected: &RevisionToken) -> Result<Current, MemoryError> {
+        let current = self.load(scope)?;
+        if current.revision != *expected {
+            let projection = projection_of(scope, &current.document, current.revision);
+            return Err(MemoryError::RevisionConflict { current: Box::new(projection) });
+        }
+        Ok(current)
+    }
+
+    /// Commits `next` unless it equals `current`, then reads the stored bytes back.
+    fn commit(
+        &self,
+        scope: &MemoryScope,
+        current: Current,
+        next: MemoryDocument,
+    ) -> Result<MemoryEditOutcome, MemoryError> {
+        if next == current.document {
+            return Ok(MemoryEditOutcome {
+                projection: projection_of(scope, &current.document, current.revision),
+                changed: false,
+            });
+        }
+        let bytes = encode_memory(&next);
+        let committed = self.ports.commit_memory(scope, Some(&current.revision), &bytes);
+        if let Err(MutationFailure::Definite { error: MemoryCommitError::RevisionConflict }) = committed {
+            // The file changed after it was read; what is there now is what the caller sees.
+            let now = self.load(scope)?;
+            let projection = projection_of(scope, &now.document, now.revision);
+            return Err(MemoryError::RevisionConflict { current: Box::new(projection) });
+        }
+        let stored = self.ports.read_memory(scope).map_err(|_| MemoryError::WriteFailed)?;
+        if committed.is_err() || stored != RawReadOutcome::Bytes(bytes) {
+            return Err(MemoryError::WriteFailed);
+        }
+        let DecodedMemory::Usable { document, revision } = decode_memory(&stored) else {
+            return Err(MemoryError::WriteFailed);
+        };
+        Ok(MemoryEditOutcome { projection: projection_of(scope, &document, revision), changed: true })
+    }
+
+    fn mint(now: UtcTimestamp) -> impl FnMut(&str, &dyn Fn(&MemoryEntryId) -> bool) -> MemoryEntryId {
+        move |text, taken| {
+            let seed = format!("{}\u{0}{text}", now.epoch_millis());
+            let mut ordinal = 0usize;
+            loop {
+                let id = derived_id(&seed, ordinal);
+                if !taken(&id) {
+                    return id;
+                }
+                ordinal += 1;
+            }
+        }
+    }
+
+    /// The scope's projection, rebuilt from the stored file. Never writes.
+    pub fn read(&self, scope: &MemoryScope) -> Result<MemoryProjection, MemoryError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load(scope)?;
+        Ok(projection_of(scope, &current.document, current.revision))
+    }
+
+    /// Applies the user's edited projection text against the revision it was read at.
+    pub fn edit(
+        &self,
+        scope: &MemoryScope,
+        expected: &RevisionToken,
+        text: &str,
+    ) -> Result<MemoryEditOutcome, MemoryError> {
+        let lines = projection_lines(text)?;
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load_expected(scope, expected)?;
+        let now = self.clock.now_utc();
+        let next = apply_projection(&current.document, &lines, now, &mut Self::mint(now));
+        self.commit(scope, current, next)
+    }
+
+    /// Records an agent-proposed candidate. It enters conversations only once confirmed.
+    pub fn propose(&self, scope: &MemoryScope, text: &str) -> Result<MemoryEditOutcome, MemoryError> {
+        let text = one_line(text);
+        if text.is_empty() || text.len() > MAX_MEMORY_ENTRY_BYTES {
+            return Err(MemoryError::InvalidInput);
+        }
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load(scope)?;
+        if current.document.entries.len() >= MAX_MEMORY_ENTRIES {
+            return Err(MemoryError::InvalidInput);
+        }
+        let now = self.clock.now_utc();
+        let id = Self::mint(now)(&text, &|id| current.document.entries.iter().any(|entry| entry.id == *id));
+        let mut next = current.document.clone();
+        next.entries.push(MemoryEntry { id, text, confirmed: false, updated_at: now });
+        self.commit(scope, current, next)
+    }
+
+    /// The user confirms a candidate.
+    pub fn confirm(
+        &self,
+        scope: &MemoryScope,
+        expected: &RevisionToken,
+        id: &MemoryEntryId,
+    ) -> Result<MemoryEditOutcome, MemoryError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load_expected(scope, expected)?;
+        let mut next = current.document.clone();
+        let entry = next.entries.iter_mut().find(|entry| entry.id == *id).ok_or(MemoryError::NotFound)?;
+        if entry.confirmed {
+            return Err(MemoryError::NotACandidate);
+        }
+        entry.confirmed = true;
+        entry.updated_at = self.clock.now_utc();
+        self.commit(scope, current, next)
+    }
+
+    /// Deletes the named entries, only on the user's explicit request (ADR-031 §6). Deleting the
+    /// last entry leaves an empty file, not a stale one.
+    pub fn delete(
+        &self,
+        scope: &MemoryScope,
+        expected: &RevisionToken,
+        ids: &[MemoryEntryId],
+    ) -> Result<MemoryEditOutcome, MemoryError> {
+        if ids.is_empty() {
+            return Err(MemoryError::InvalidInput);
+        }
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = self.load_expected(scope, expected)?;
+        if !ids.iter().all(|id| current.document.entries.iter().any(|entry| entry.id == *id)) {
+            return Err(MemoryError::NotFound);
+        }
+        let next = MemoryDocument {
+            entries: current.document.entries.iter().filter(|entry| !ids.contains(&entry.id)).cloned().collect(),
+        };
+        self.commit(scope, current, next)
+    }
+
+    /// What the next conversation in `project` carries, from the files as stored now. An
+    /// unreadable scope is skipped and named in `unavailable`; it never blocks the conversation.
+    pub fn injection(&self, project: Option<&ProjectId>, settings: &MemorySettings) -> MemoryInjection {
+        if !settings.inject {
+            return MemoryInjection::default();
+        }
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut unavailable = Vec::new();
+        let mut document_of = |scope: MemoryScope| match self.load(&scope) {
+            Ok(current) => current.document,
+            Err(_) => {
+                unavailable.push(scope);
+                MemoryDocument::default()
+            }
+        };
+        let private = document_of(MemoryScope::UserPrivate);
+        let project_document = project.map(|id| (id, document_of(MemoryScope::Project(id.clone()))));
+        let mut injection =
+            build_injection(project_document.as_ref().map(|(id, document)| (*id, document)), &private, settings);
+        injection.unavailable = unavailable;
+        injection
+    }
+}
+
+#[cfg(test)]
+mod tests;

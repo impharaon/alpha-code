@@ -1,0 +1,119 @@
+//! AC-14: one projection decides every package's runtime state; uncommitted and quarantined
+//! packages never reach the engine.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use codepuppy_contracts::entities::{PackageId, ProjectId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+
+use super::*;
+use crate::sha256::sha256;
+
+fn installed(name: &str, scope: InstallScope, enabled: bool) -> InstalledPackage {
+    InstalledPackage {
+        id: PackageId::new(format!("opencode:{name}")).unwrap(),
+        scope,
+        content: ContentDigest::new(sha256(name.as_bytes())),
+        enabled,
+    }
+}
+
+fn ready(package: InstalledPackage) -> PackageRuntimeInputs {
+    PackageRuntimeInputs {
+        loaded: Some(package.content),
+        package,
+        commit: LedgerCommit::Committed,
+        trust: ProjectTrustState::NotRequired,
+        consent: McpSkillConsentState::NotRequired,
+        quarantine: QuarantineState::Clear,
+        connector: ConnectorHealth::NotApplicable,
+    }
+}
+
+fn project() -> InstallScope {
+    InstallScope::Project { project_id: ProjectId::new("prj_1").unwrap() }
+}
+
+#[test]
+fn uncommitted_and_quarantined_packages_are_excluded_from_the_runtime() {
+    let active = ready(installed("active", InstallScope::Global, true));
+    let mut uncommitted = ready(installed("prepared", InstallScope::Global, true));
+    uncommitted.commit = LedgerCommit::Uncommitted;
+    let mut tripped = ready(installed("tripped", InstallScope::Global, true));
+    tripped.quarantine = QuarantineState::Tripped {
+        reason: TripReason::RepeatedCrashThreshold,
+        tripped_at: UtcTimestamp::from_epoch_millis(1),
+        attempts: 2,
+    };
+    let projection = project_runtime(&[tripped.clone(), uncommitted.clone(), active.clone()]);
+    assert_eq!(projection.runtime_packages(), vec![&active.package]);
+    assert_eq!(projection.state_of(&uncommitted.package), None, "an uncommitted row does not exist for readers");
+    assert_eq!(
+        projection.state_of(&tripped.package),
+        Some(PackageRuntimeState::Quarantined(TripReason::RepeatedCrashThreshold))
+    );
+}
+
+#[test]
+fn each_gate_maps_to_one_state_in_a_fixed_precedence() {
+    let base = ready(installed("p", project(), true));
+    let mut cases: Vec<(PackageRuntimeInputs, PackageRuntimeState)> = Vec::new();
+
+    let mut disabled = base.clone();
+    disabled.package.enabled = false;
+    disabled.quarantine = QuarantineState::Tripped {
+        reason: TripReason::ImportCrash,
+        tripped_at: UtcTimestamp::from_epoch_millis(1),
+        attempts: 1,
+    };
+    cases.push((disabled, PackageRuntimeState::Disabled));
+
+    let mut untrusted = base.clone();
+    untrusted.trust = ProjectTrustState::Undecided;
+    untrusted.connector = ConnectorHealth::NeedsAuth;
+    cases.push((untrusted, PackageRuntimeState::NeedsConsent));
+
+    let mut denied = base.clone();
+    denied.trust = ProjectTrustState::Trusted;
+    denied.consent = McpSkillConsentState::Denied;
+    cases.push((denied, PackageRuntimeState::NeedsConsent));
+
+    let mut auth = base.clone();
+    auth.trust = ProjectTrustState::Trusted;
+    auth.connector = ConnectorHealth::NeedsAuth;
+    cases.push((auth, PackageRuntimeState::NeedsAuth));
+
+    let mut reload = base.clone();
+    reload.trust = ProjectTrustState::Trusted;
+    reload.loaded = Some(ContentDigest::new(sha256(b"older")));
+    cases.push((reload, PackageRuntimeState::PendingReload));
+
+    let mut active = base.clone();
+    active.trust = ProjectTrustState::Trusted;
+    active.consent = McpSkillConsentState::Granted;
+    active.connector = ConnectorHealth::Connected;
+    cases.push((active, PackageRuntimeState::Active));
+
+    for (inputs, expected) in cases {
+        assert_eq!(project_package_state(&inputs), Some(expected), "{inputs:?}");
+    }
+
+    let global_ignores_project_trust =
+        PackageRuntimeInputs { trust: ProjectTrustState::Denied, ..ready(installed("g", InstallScope::Global, true)) };
+    assert_eq!(project_package_state(&global_ignores_project_trust), Some(PackageRuntimeState::Active));
+}
+
+#[test]
+fn a_pending_reload_is_handed_to_the_next_generation_and_the_order_is_stable() {
+    let mut pending = ready(installed("b", InstallScope::Global, true));
+    pending.loaded = None;
+    let project_row = ready(installed("a", project(), true));
+    let mut trusted_project = project_row.clone();
+    trusted_project.trust = ProjectTrustState::Trusted;
+    let global_a = ready(installed("a", InstallScope::Global, true));
+    let projection = project_runtime(&[pending.clone(), trusted_project.clone(), global_a.clone()]);
+    let ids: Vec<&InstalledPackage> = projection.packages.iter().map(|row| &row.package).collect();
+    assert_eq!(ids, vec![&global_a.package, &trusted_project.package, &pending.package]);
+    assert_eq!(projection.runtime_packages().len(), 3);
+    assert_eq!(projection.state_of(&pending.package), Some(PackageRuntimeState::PendingReload));
+}

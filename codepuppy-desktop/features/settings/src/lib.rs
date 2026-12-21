@@ -1,11 +1,23 @@
 //! Settings page. It shows the committed preferences and the document's health and emits field
 //! intents; the settings domain alone merges, validates, commits and repairs them. The theme is
 //! a per-window choice the shell owns; it is shown here but never written to the document.
+//!
+//! [`view`] is the compact page over [`ViewProps`]; [`view_full`] is the full page over
+//! [`FullSettingsProps`]: nine sections covering every preference group, the manual service
+//! endpoints and the memory projection.
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_ui::{Choice, Command, Message, Node, ThemeChoice, UiIntent};
+
+mod full;
+
+pub use full::{
+    AlertKind, EndpointKind, FontSlot, FullSettingsAction, FullSettingsProps, GeneralToggle, MEMORY_MAX_ITEMS,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab, SettingsTextField,
+    full_intent_action, view_full,
+};
 
 /// Font sizes offered by the page; a committed size outside the list is shown too.
 pub const FONT_SIZES: [u32; 8] = [12, 13, 14, 15, 16, 18, 20, 24];

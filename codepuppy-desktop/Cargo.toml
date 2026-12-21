@@ -13,18 +13,30 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-# Local packages consumed through the workspace table (added with their first consumer).
+# Local packages consumed through the workspace table.
 # Contract layer (zero I/O leaf).
 codepuppy-contracts = { path = "crates/codepuppy-contracts" }
 # UI layer.
 codepuppy-ui = { path = "crates/codepuppy-ui" }
 # Feature layer.
 feature-models = { path = "features/models" }
+feature-conversation = { path = "features/conversation" }
+feature-account = { path = "features/account" }
+feature-workspace = { path = "features/workspace" }
+feature-customization = { path = "features/customization" }
+feature-automation = { path = "features/automation" }
 feature-settings = { path = "features/settings" }
 # Domain layer.
 codepuppy-settings = { path = "crates/codepuppy-settings" }
 codepuppy-models = { path = "crates/codepuppy-models" }
+codepuppy-account = { path = "crates/codepuppy-account" }
+codepuppy-cloud = { path = "crates/codepuppy-cloud" }
 codepuppy-session = { path = "crates/codepuppy-session" }
+codepuppy-permissions = { path = "crates/codepuppy-permissions" }
+codepuppy-extensions = { path = "crates/codepuppy-extensions" }
+codepuppy-workspace = { path = "crates/codepuppy-workspace" }
+codepuppy-preview = { path = "crates/codepuppy-preview" }
+codepuppy-automation = { path = "crates/codepuppy-automation" }
 # Adapter layer.
 codepuppy-engine = { path = "crates/codepuppy-engine" }
 codepuppy-platform = { path = "crates/codepuppy-platform" }

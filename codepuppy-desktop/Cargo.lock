@@ -25,6 +25,8 @@ name = "codepuppy-account"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -33,6 +35,8 @@ name = "codepuppy-automation"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -41,6 +45,8 @@ name = "codepuppy-cloud"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -57,16 +63,29 @@ dependencies = [
 name = "codepuppy-desktop"
 version = "0.1.0"
 dependencies = [
+ "codepuppy-account",
+ "codepuppy-automation",
+ "codepuppy-cloud",
  "codepuppy-contracts",
  "codepuppy-engine",
+ "codepuppy-extensions",
  "codepuppy-models",
+ "codepuppy-permissions",
  "codepuppy-platform",
+ "codepuppy-preview",
  "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-storage",
  "codepuppy-ui",
+ "codepuppy-workspace",
+ "feature-account",
+ "feature-automation",
+ "feature-conversation",
+ "feature-customization",
  "feature-models",
  "feature-settings",
+ "feature-workspace",
+ "serde",
  "serde_json",
  "thiserror",
 ]
@@ -75,9 +94,17 @@ dependencies = [
 name = "codepuppy-engine"
 version = "0.1.0"
 dependencies = [
+ "codepuppy-account",
  "codepuppy-contracts",
+ "codepuppy-extensions",
  "codepuppy-models",
+ "codepuppy-permissions",
+ "codepuppy-platform",
+ "codepuppy-session",
+ "codepuppy-settings",
  "codepuppy-storage",
+ "codepuppy-workspace",
+ "serde",
  "serde_json",
  "thiserror",
 ]
@@ -87,6 +114,8 @@ name = "codepuppy-extensions"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -95,6 +124,8 @@ name = "codepuppy-models"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -103,6 +134,8 @@ name = "codepuppy-permissions"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -111,6 +144,8 @@ name = "codepuppy-platform"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -119,6 +154,8 @@ name = "codepuppy-preview"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -127,6 +164,8 @@ name = "codepuppy-session"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -144,8 +183,19 @@ dependencies = [
 name = "codepuppy-storage"
 version = "0.1.0"
 dependencies = [
+ "codepuppy-account",
+ "codepuppy-automation",
+ "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
+ "codepuppy-models",
+ "codepuppy-permissions",
+ "codepuppy-preview",
+ "codepuppy-session",
  "codepuppy-settings",
+ "codepuppy-workspace",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -163,6 +213,8 @@ name = "codepuppy-workspace"
 version = "0.1.0"
 dependencies = [
  "codepuppy-contracts",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

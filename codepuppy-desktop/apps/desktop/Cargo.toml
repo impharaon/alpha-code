@@ -11,13 +11,27 @@ publish.workspace = true
 codepuppy-contracts = { workspace = true }
 codepuppy-ui = { workspace = true }
 feature-models = { workspace = true }
+feature-conversation = { workspace = true }
+feature-account = { workspace = true }
+feature-workspace = { workspace = true }
+feature-customization = { workspace = true }
+feature-automation = { workspace = true }
 feature-settings = { workspace = true }
 codepuppy-settings = { workspace = true }
 codepuppy-models = { workspace = true }
+codepuppy-account = { workspace = true }
+codepuppy-cloud = { workspace = true }
 codepuppy-session = { workspace = true }
+codepuppy-permissions = { workspace = true }
+codepuppy-extensions = { workspace = true }
+codepuppy-workspace = { workspace = true }
+codepuppy-preview = { workspace = true }
+codepuppy-automation = { workspace = true }
 codepuppy-engine = { workspace = true }
 codepuppy-platform = { workspace = true }
 codepuppy-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

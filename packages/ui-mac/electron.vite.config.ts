@@ -1,5 +1,6 @@
 import { sentryVitePlugin } from "@sentry/vite-plugin"
 import { defineConfig } from "electron-vite"
+import { APP_ENTRYPOINTS } from "./scripts/app-entrypoints"
 import { createMainBuildContext, mainBuildForVite } from "./scripts/main-build-contract"
 import { rendererPlugins } from "./scripts/renderer-vite"
 
@@ -23,18 +24,15 @@ const sentry =
 export default defineConfig({
   main: mainBuildForVite({
     context: createMainBuildContext(),
-    entrypoints: {
-      index: "src/main/index.ts",
-      sidecar: "src/main/sidecar.ts",
-    },
-    nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" },
+    entrypoints: APP_ENTRYPOINTS.main,
+    nodeEntrypoints: APP_ENTRYPOINTS.mainNode,
     outDirectory: "out/main",
     engine: { kind: "built-engine" },
   }),
   preload: {
     build: {
       rollupOptions: {
-        input: { index: "src/preload/index.ts", recovery: "src/preload/recovery.ts", "mcp-app-shell": "src/preload/mcp-app-shell.ts" },
+        input: APP_ENTRYPOINTS.preload,
         output: {
           format: "cjs",
           entryFileNames: "[name].js",
@@ -44,14 +42,11 @@ export default defineConfig({
   },
   renderer: {
     plugins: [...rendererPlugins(), sentry],
-    root: "src/renderer",
+    root: APP_ENTRYPOINTS.rendererRoot,
     build: {
       sourcemap: true,
       rollupOptions: {
-        input: {
-          main: "src/renderer/index.html",
-          recovery: "src/renderer/recovery.html",
-        },
+        input: APP_ENTRYPOINTS.renderer,
       },
     },
   },

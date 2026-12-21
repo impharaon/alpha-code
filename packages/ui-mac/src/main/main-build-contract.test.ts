@@ -107,6 +107,23 @@ test("all four build entries consume the main contract without copied definition
   }
 })
 
+// `#2042`: the shared test selector reads a quoted path in a module as a read of that file (resolved against the
+// module's directory). electron.vite.config.ts is a declared input of the packaging gate (.gate-tests `reads`), so a
+// quoted app source path in it made every module an entrypoint imports select the packaging gate. The entry table
+// lives in scripts/app-entrypoints.ts, where package-root paths name no file.
+test("electron.vite.config.ts quotes no path that names an app source file (entries come from scripts/app-entrypoints.ts)", () => {
+  const source = readFileSync(join(packageDir, "electron.vite.config.ts"), "utf8").replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "")
+  const quoted = [...source.matchAll(/["'`]([^"'`\r\n]*)["'`]/g)].map((m) => m[1])
+  expect(quoted.length, "no quoted strings parsed: the check would pass vacuously").toBeGreaterThan(0)
+  const src = join(packageDir, "src")
+  const named = quoted.filter((q) => {
+    const path = resolve(packageDir, q)
+    return (path === src || path.startsWith(`${src}/`)) && existsSync(path)
+  })
+  expect(named, "these quoted paths name app source files; move them to scripts/app-entrypoints.ts").toEqual([])
+  expect(source).toContain("./scripts/app-entrypoints")
+})
+
 test("pure Node ESM loads production and document-quality configs in an isolated copy", () => {
   const root = mkdtempSync(join(tmpdir(), "main-build-node-"))
   try {

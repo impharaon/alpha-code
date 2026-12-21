@@ -31,7 +31,7 @@ pub mod host {
 pub use commands::{
     Command, CommandRegistry, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow, StagedCommand,
 };
-pub use i18n::{I18nCatalog, Locale, Message};
+pub use i18n::{I18nCatalog, Locale, Message, format_money};
 pub use render::{
     RenderContext, UiIntent, approval_part_key, choice_text, list_item_key, option_key, render_node, section_title_key,
 };

@@ -313,6 +313,7 @@ messages! {
         en: "Finish signing in in your browser. You’ll come back here automatically."
     }
     AccountPkceCancel = "account.pkce.cancel" { zh: "取消登录", en: "Cancel sign-in" }
+    AccountPkceHint = "account.pkce.hint" { zh: "浏览器页面上应显示的代码", en: "Code your browser should show" }
     AccountIdentityLabel = "account.identity.label" { zh: "当前账户", en: "Signed in as" }
     AccountRouteLabel = "account.route.label" { zh: "连接方式", en: "Connection" }
     AccountRouteRelay = "account.route.relay" { zh: "平台中继", en: "Platform relay" }
@@ -571,6 +572,30 @@ impl Message {
     }
 }
 
+/// A money amount as shown to the user, from integer minor units (never through a float):
+/// `¥12.34`, `$0.05`, `-¥1.00`; currencies without a symbol here read `12.34 EUR`. The same in
+/// every locale.
+pub fn format_money(money: &MoneyMinor) -> String {
+    let code = money.currency.as_str();
+    let decimals: u32 = match code {
+        "JPY" | "KRW" => 0,
+        _ => 2,
+    };
+    let magnitude = money.amount_minor.unsigned_abs();
+    let sign = if money.amount_minor < 0 { "-" } else { "" };
+    let number = if decimals == 0 {
+        magnitude.to_string()
+    } else {
+        let scale = 10u64.pow(decimals);
+        format!("{}.{:0width$}", magnitude / scale, magnitude % scale, width = decimals as usize)
+    };
+    match code {
+        "CNY" => format!("{sign}¥{number}"),
+        "USD" => format!("{sign}${number}"),
+        _ => format!("{sign}{number} {code}"),
+    }
+}
+
 /// The catalog of one locale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct I18nCatalog {
@@ -624,29 +649,6 @@ impl I18nCatalog {
             self.text(Message::SettingsNewChatModelAutomatic).to_owned()
         } else {
             configured.to_owned()
-        }
-    }
-
-    /// A money amount as shown to the user, from integer minor units (never through a float):
-    /// `¥12.34`, `$0.05`, `-¥1.00`; currencies without a symbol here read `12.34 EUR`.
-    pub fn money(&self, money: &MoneyMinor) -> String {
-        let code = money.currency.as_str();
-        let decimals: u32 = match code {
-            "JPY" | "KRW" => 0,
-            _ => 2,
-        };
-        let magnitude = money.amount_minor.unsigned_abs();
-        let sign = if money.amount_minor < 0 { "-" } else { "" };
-        let number = if decimals == 0 {
-            magnitude.to_string()
-        } else {
-            let scale = 10u64.pow(decimals);
-            format!("{}.{:0width$}", magnitude / scale, magnitude % scale, width = decimals as usize)
-        };
-        match code {
-            "CNY" => format!("{sign}¥{number}"),
-            "USD" => format!("{sign}${number}"),
-            _ => format!("{sign}{number} {code}"),
         }
     }
 
@@ -736,16 +738,15 @@ mod tests {
 
     #[test]
     fn money_is_formatted_from_integer_minor_units() {
-        let zh = I18nCatalog::new(Locale::ZhCn);
         let money = |amount, code| MoneyMinor::new(amount, CurrencyCode::parse(code).unwrap());
-        assert_eq!(zh.money(&money(1234, "CNY")), "¥12.34");
-        assert_eq!(zh.money(&money(5, "USD")), "$0.05");
-        assert_eq!(zh.money(&money(-100, "CNY")), "-¥1.00");
-        assert_eq!(zh.money(&money(0, "CNY")), "¥0.00");
-        assert_eq!(zh.money(&money(1999, "EUR")), "19.99 EUR");
-        assert_eq!(zh.money(&money(1500, "JPY")), "1500 JPY");
-        assert_eq!(zh.money(&money(i64::MIN, "USD")), "-$92233720368547758.08");
-        assert_eq!(I18nCatalog::new(Locale::EnUs).money(&money(250_000, "USD")), "$2500.00");
+        assert_eq!(format_money(&money(1234, "CNY")), "¥12.34");
+        assert_eq!(format_money(&money(5, "USD")), "$0.05");
+        assert_eq!(format_money(&money(-100, "CNY")), "-¥1.00");
+        assert_eq!(format_money(&money(0, "CNY")), "¥0.00");
+        assert_eq!(format_money(&money(1999, "EUR")), "19.99 EUR");
+        assert_eq!(format_money(&money(1500, "JPY")), "1500 JPY");
+        assert_eq!(format_money(&money(i64::MIN, "USD")), "-$92233720368547758.08");
+        assert_eq!(format_money(&money(250_000, "USD")), "$2500.00");
     }
 
     #[test]

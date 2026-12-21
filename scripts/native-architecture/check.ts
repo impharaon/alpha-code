@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { checkManifests, checkPolicy, checkRepoManifestLocations } from "./rules"
+import { checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 
 const root = resolve(import.meta.dir, "../..")
@@ -24,16 +24,13 @@ const repoManifests = manifests
   .map(file => ({ file, raw: readFileSync(join(root, file), "utf8") }))
 checkRepoManifestLocations(repoManifests, policy.workspace, rules.layers)
 
-const files = new Map<string, string>()
-if (existsSync(workspace)) {
-  for (const file of new Bun.Glob("**/{Cargo.toml,Cargo.lock,*.rs}").scanSync({ cwd: workspace, dot: true })) {
-    if (!file.startsWith("target/")) files.set(file, readFileSync(join(workspace, file), "utf8"))
-  }
-}
+const files = readWorkspaceSources(workspace)
 if (files.size) {
   assert(files.has("Cargo.toml") && files.has("Cargo.lock"),
     "G4 expected both Cargo.toml and Cargo.lock in " + policy.workspace)
-  checkManifests(files, rules)
+  // Once the native tree exists, every registered crate must be present; a partial workspace fails closed.
+  checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
-console.log("G1–G4 policy", commit, files.size ? "checked declarations in " + files.size + " Rust inputs"
+console.log("G1–G4 policy", commit, files.size
+  ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
   : "no native sources or manifests yet. Native acceptance is unverified.")

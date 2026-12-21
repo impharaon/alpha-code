@@ -1,0 +1,361 @@
+//! Drafts per window, single send, read-only reconciliation (AC-08, AC-19, G3).
+
+use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptDelivery};
+
+use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use crate::prompt::PromptOrigin;
+use crate::recovery::PromptRecoveryAction;
+use crate::service::{SessionService, SubmitOutcome};
+use crate::{AttachmentRef, Command, DomainError, Draft, DraftKey, ReconcileOutcome, SubmissionState};
+
+const TEXT: &str = "请把附件里的表格整理成周报 📊";
+
+fn attachment() -> AttachmentRef {
+    AttachmentRef {
+        mime: String::from("text/csv"),
+        url: String::from("file:///Users/a/project/数据.csv"),
+        filename: Some(String::from("数据.csv")),
+    }
+}
+
+/// A draft with text, one attachment and a model selection.
+fn write_draft(sessions: &mut SessionService, draft_key: &DraftKey, text: &str) {
+    sessions.apply(Command::EditDraft { key: draft_key.clone(), text: text.to_owned() }).unwrap();
+    sessions.apply(Command::SetDraftAttachments { key: draft_key.clone(), attachments: vec![attachment()] }).unwrap();
+    sessions
+        .apply(Command::SetDraftModel {
+            key: draft_key.clone(),
+            model: Some(EngineModelRef {
+                provider_id: ProviderId::new("deepseek-byok").unwrap(),
+                model_id: ModelId::new("deepseek-v4-flash").unwrap(),
+            }),
+            variant: Some(ReasoningVariantId::new("高").unwrap()),
+        })
+        .unwrap();
+}
+
+fn submit(
+    sessions: &mut SessionService,
+    draft_key: &DraftKey,
+    engine: &ScriptedEngine,
+    ids: &SequentialIdMint,
+) -> SubmitOutcome {
+    sessions.submit_prompt(draft_key, dir(), PromptOrigin::Composer, engine, ids).unwrap()
+}
+
+fn message_of(outcome: &SubmitOutcome) -> MessageId {
+    match outcome {
+        SubmitOutcome::Admitted { message_id, .. }
+        | SubmitOutcome::Rejected { message_id, .. }
+        | SubmitOutcome::Unconfirmed { message_id, .. } => message_id.clone(),
+    }
+}
+
+#[test]
+fn drafts_are_isolated_per_window_workspace_and_session() {
+    let mut sessions = SessionService::new();
+    let a = key(1, Some("ses_1"));
+    let b = key(2, Some("ses_1"));
+    let a_new = key(1, None);
+    write_draft(&mut sessions, &a, "窗口 A 的草稿");
+    write_draft(&mut sessions, &b, "窗口 B 的草稿");
+    sessions.apply(Command::EditDraft { key: a_new.clone(), text: String::from("新会话") }).unwrap();
+    let drafts = &sessions.snapshot().drafts;
+    assert_eq!(drafts[&a].text, "窗口 A 的草稿");
+    assert_eq!(drafts[&b].text, "窗口 B 的草稿");
+    assert_eq!(drafts[&a_new].text, "新会话");
+    // Window B edits and discards never touch window A.
+    sessions.apply(Command::EditDraft { key: b.clone(), text: String::from("改写") }).unwrap();
+    sessions.apply(Command::DiscardDraft { key: b.clone() }).unwrap();
+    assert_eq!(sessions.snapshot().drafts[&a].text, "窗口 A 的草稿");
+    assert!(!sessions.snapshot().drafts.contains_key(&b));
+}
+
+#[test]
+fn emptied_draft_is_removed_and_cannot_be_submitted() {
+    let mut sessions = SessionService::new();
+    let a = key(1, Some("ses_1"));
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("x") }).unwrap();
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::new() }).unwrap();
+    assert!(sessions.snapshot().drafts.is_empty());
+    let engine = ScriptedEngine::new([], ReconcileOutcome::Absent);
+    let result = sessions.submit_prompt(&a, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default());
+    assert_eq!(result, Err(DomainError::NoDraft));
+    assert!(engine.sent_ids().is_empty());
+}
+
+#[test]
+fn admitted_clears_only_the_submitting_window_and_records_the_message_once() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    let b = key(2, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    write_draft(&mut sessions, &b, TEXT); // identical content in another window
+    let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
+    let outcome = submit(&mut sessions, &a, &engine, &ids);
+    let message = message_of(&outcome);
+    assert_eq!(
+        outcome,
+        SubmitOutcome::Admitted {
+            session_id: Some(session("ses_1")),
+            message_id: message.clone(),
+            draft_cleared: true
+        }
+    );
+    let snapshot = sessions.snapshot();
+    assert!(!snapshot.drafts.contains_key(&a));
+    assert_eq!(snapshot.drafts[&b].text, TEXT, "window B keeps its draft");
+    assert_eq!(snapshot.admitted[&session("ses_1")], vec![message]);
+    assert!(snapshot.submissions.is_empty() && snapshot.latest.is_empty());
+    // The submission carried the whole draft and queued.
+    let sent = engine.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, TEXT);
+    assert_eq!(sent[0].parts, Draft { attachments: vec![attachment()], ..Draft::default() }.parts());
+    assert_eq!(sent[0].delivery, PromptDelivery::Queue);
+    assert_eq!(engine.probe_count(), 0);
+}
+
+#[test]
+fn dock_insert_is_sent_as_steer() {
+    let mut sessions = SessionService::new();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([], ReconcileOutcome::Absent);
+    sessions
+        .submit_prompt(&a, dir(), PromptOrigin::DockImmediateInsert, &engine, &SequentialIdMint::default())
+        .unwrap();
+    assert_eq!(engine.sent.lock().unwrap()[0].delivery, PromptDelivery::Steer);
+}
+
+#[test]
+fn definite_refusals_keep_the_draft_and_map_to_the_table() {
+    let cases = [
+        (DefiniteSendError::Conflict, PromptRecoveryAction::KeepDraftShowConflict),
+        (DefiniteSendError::InvalidRequest, PromptRecoveryAction::KeepDraftCorrectInput),
+        (DefiniteSendError::SessionNotFound, PromptRecoveryAction::ReturnToSessionRecovery),
+        (DefiniteSendError::SelectionFailed, PromptRecoveryAction::KeepDraftCheckSelection),
+    ];
+    for (error, recovery) in cases {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let a = key(1, Some("ses_1"));
+        write_draft(&mut sessions, &a, TEXT);
+        let engine = ScriptedEngine::new([definite(error)], ReconcileOutcome::Accepted);
+        let outcome = submit(&mut sessions, &a, &engine, &ids);
+        let message = message_of(&outcome);
+        assert_eq!(outcome, SubmitOutcome::Rejected { message_id: message.clone(), error, recovery });
+        let snapshot = sessions.snapshot();
+        assert_eq!(snapshot.drafts[&a].text, TEXT, "{error:?}");
+        assert_eq!(snapshot.submissions[&message].state, SubmissionState::Rejected { error });
+        assert_eq!(snapshot.submissions[&message].recovery(), recovery);
+        assert!(snapshot.admitted.is_empty());
+        assert_eq!(engine.probe_count(), 0, "a definite refusal needs no reconciliation");
+    }
+}
+
+#[test]
+fn ambiguous_outcome_confirmed_by_read_only_probe_is_admitted_without_resend() {
+    for cause in [AmbiguousCause::Transport, AmbiguousCause::Timeout, AmbiguousCause::ServerError] {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let a = key(1, Some("ses_1"));
+        write_draft(&mut sessions, &a, TEXT);
+        let engine = ScriptedEngine::new([ambiguous(cause)], ReconcileOutcome::Accepted);
+        let outcome = submit(&mut sessions, &a, &engine, &ids);
+        let message = message_of(&outcome);
+        assert!(matches!(outcome, SubmitOutcome::Admitted { draft_cleared: true, .. }), "{cause:?}");
+        assert_eq!(engine.sent_ids(), vec![message.clone()], "sent exactly once");
+        assert_eq!(engine.probed.lock().unwrap().as_slice(), [(session("ses_1"), message.clone())]);
+        assert!(!sessions.snapshot().drafts.contains_key(&a));
+        assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![message]);
+    }
+}
+
+#[test]
+fn ambiguous_unconfirmed_keeps_draft_and_message_id_and_never_resends() {
+    for probe in [ReconcileOutcome::Absent, ReconcileOutcome::StillUnknown] {
+        let mut sessions = SessionService::new();
+        let ids = SequentialIdMint::default();
+        let a = key(1, Some("ses_1"));
+        write_draft(&mut sessions, &a, TEXT);
+        let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], probe);
+        let outcome = submit(&mut sessions, &a, &engine, &ids);
+        let message = message_of(&outcome);
+        assert_eq!(
+            outcome,
+            SubmitOutcome::Unconfirmed {
+                message_id: message.clone(),
+                cause: AmbiguousCause::Timeout,
+                recovery: PromptRecoveryAction::ReconcileByMessageId,
+            }
+        );
+        assert_eq!(engine.sent_ids().len(), 1, "never resent automatically");
+        let snapshot = sessions.snapshot();
+        assert_eq!(snapshot.drafts[&a].text, TEXT);
+        assert_eq!(snapshot.latest[&a], message);
+        assert_eq!(
+            snapshot.unsettled().map(|record| record.submission.message_id.clone()).collect::<Vec<_>>(),
+            [message]
+        );
+        assert!(snapshot.admitted.is_empty());
+    }
+}
+
+#[test]
+fn user_retry_after_unconfirmed_reuses_the_message_id_and_appears_once() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
+    let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    // The user presses send again on the unchanged draft: same message id, engine dedupes.
+    engine.answer_next(PromptAdmission::Admitted);
+    let retry = submit(&mut sessions, &a, &engine, &ids);
+    assert_eq!(message_of(&retry), first);
+    assert_eq!(engine.sent_ids(), vec![first.clone(), first.clone()]);
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![first]);
+    assert!(sessions.snapshot().submissions.is_empty());
+    assert!(!sessions.snapshot().drafts.contains_key(&a));
+}
+
+#[test]
+fn ac08_late_admission_keeps_the_new_unadmitted_draft() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::StillUnknown);
+    let message = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    // While the stream is down the user keeps typing a new draft.
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("下一条：再加一张图表") }).unwrap();
+    // The stream recovers and reports the admission, twice (replay).
+    let settled = Command::AdmissionSettled { message_id: message.clone(), admission: PromptAdmission::Admitted };
+    sessions.apply(settled.clone()).unwrap();
+    sessions.apply(settled).unwrap();
+    let snapshot = sessions.snapshot();
+    assert_eq!(snapshot.admitted[&session("ses_1")], vec![message], "the same input appears once");
+    assert_eq!(snapshot.drafts[&a].text, "下一条：再加一张图表", "the new draft is kept");
+    assert!(snapshot.submissions.is_empty());
+    assert_eq!(engine.sent_ids().len(), 1);
+}
+
+#[test]
+fn reconcile_probes_read_only_by_message_id() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::ServerError)], ReconcileOutcome::StillUnknown);
+    let message = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    assert_eq!(sessions.reconcile(&message, &engine), Ok(ReconcileOutcome::StillUnknown));
+    assert_eq!(sessions.snapshot().drafts[&a].text, TEXT);
+    engine.set_probe(ReconcileOutcome::Accepted);
+    assert_eq!(sessions.reconcile(&message, &engine), Ok(ReconcileOutcome::Accepted));
+    assert!(!sessions.snapshot().drafts.contains_key(&a));
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![message.clone()]);
+    // Reconciling an admitted message again is idempotent and does not probe.
+    let probes = engine.probe_count();
+    assert_eq!(sessions.reconcile(&message, &engine), Ok(ReconcileOutcome::Accepted));
+    assert_eq!(engine.probe_count(), probes);
+    assert_eq!(engine.sent_ids().len(), 1, "reconciliation never sends");
+    let unknown = MessageId::new("msg_unknown").unwrap();
+    assert_eq!(sessions.reconcile(&unknown, &engine), Err(DomainError::UnknownSubmission));
+}
+
+#[test]
+fn new_content_after_unconfirmed_mints_a_new_id_and_keeps_the_old_one_reconcilable() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let old = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("换一个问题") }).unwrap();
+    engine.answer_next(PromptAdmission::Admitted);
+    let new = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    assert_ne!(new, old);
+    assert_eq!(sessions.snapshot().unsettled().count(), 1, "the old unconfirmed send is still tracked");
+    sessions
+        .apply(Command::AdmissionSettled { message_id: old.clone(), admission: PromptAdmission::Admitted })
+        .unwrap();
+    assert_eq!(sessions.snapshot().admitted[&session("ses_1")], vec![new, old]);
+}
+
+#[test]
+fn superseded_refusal_is_dropped_and_retry_after_refusal_reuses_the_id() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new(
+        [definite(DefiniteSendError::SelectionFailed), definite(DefiniteSendError::Conflict)],
+        ReconcileOutcome::Absent,
+    );
+    let first = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    let again = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    assert_eq!(again, first, "unchanged content keeps its id after a definite refusal");
+    assert_eq!(
+        sessions.snapshot().submissions[&first].state,
+        SubmissionState::Rejected { error: DefiniteSendError::Conflict }
+    );
+    sessions.apply(Command::EditDraft { key: a.clone(), text: String::from("改正后的输入") }).unwrap();
+    let corrected = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    assert_ne!(corrected, first);
+    assert!(!sessions.snapshot().submissions.contains_key(&first), "nothing left to reconcile for a refusal");
+}
+
+#[test]
+fn new_session_draft_records_the_admitted_message_under_the_minted_session() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, None);
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Transport)], ReconcileOutcome::Accepted);
+    let SubmitOutcome::Admitted { session_id: Some(minted), message_id, .. } = submit(&mut sessions, &a, &engine, &ids)
+    else {
+        panic!("expected admission");
+    };
+    assert_eq!(engine.sent.lock().unwrap()[0].session_id, Some(minted.clone()));
+    assert_eq!(engine.probed.lock().unwrap().as_slice(), [(minted.clone(), message_id.clone())]);
+    assert_eq!(sessions.snapshot().admitted[&minted], vec![message_id]);
+}
+
+#[test]
+fn settlement_events_follow_the_outcome_and_unknown_ids_are_refused() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let a = key(1, Some("ses_1"));
+    write_draft(&mut sessions, &a, TEXT);
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+    let message = message_of(&submit(&mut sessions, &a, &engine, &ids));
+    sessions
+        .apply(Command::AdmissionSettled { message_id: message.clone(), admission: ambiguous(AmbiguousCause::Timeout) })
+        .unwrap();
+    assert_eq!(
+        sessions.snapshot().submissions[&message].state,
+        SubmissionState::Unconfirmed { cause: AmbiguousCause::Timeout }
+    );
+    sessions
+        .apply(Command::AdmissionSettled {
+            message_id: message.clone(),
+            admission: definite(DefiniteSendError::Conflict),
+        })
+        .unwrap();
+    assert_eq!(
+        sessions.snapshot().submissions[&message].state,
+        SubmissionState::Rejected { error: DefiniteSendError::Conflict }
+    );
+    assert_eq!(sessions.snapshot().drafts[&a].text, TEXT);
+    let unknown = MessageId::new("msg_unknown").unwrap();
+    assert_eq!(
+        sessions.apply(Command::AdmissionSettled { message_id: unknown, admission: PromptAdmission::Admitted }),
+        Err(DomainError::UnknownSubmission)
+    );
+}

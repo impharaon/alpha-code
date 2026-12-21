@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { posix } from "node:path"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { join, posix } from "node:path"
 import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
 
@@ -264,13 +265,56 @@ export function checkRepoManifestLocations(
   }
 }
 
-export function checkManifests(files: Map<string, string>, rules: ReturnType<typeof checkPolicy>) {
+// The gate and its tests read the same inputs: every Cargo manifest, lockfile and Rust source outside target/.
+// Top-level entries are enumerated first so the build output under target/ (thousands of generated files) is
+// never walked; every other entry, hidden ones included, is scanned exactly as a whole-tree glob would.
+const WORKSPACE_SOURCE_FILE = new Bun.Glob("{Cargo.toml,Cargo.lock,*.rs}")
+
+export function readWorkspaceSources(workspace: string) {
+  const files = new Map<string, string>()
+  if (!existsSync(workspace)) return files
+  for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+    if (entry.name === "target") continue
+    if (entry.isDirectory()) {
+      const pattern = entry.name + "/**/{Cargo.toml,Cargo.lock,*.rs}"
+      for (const file of new Bun.Glob(pattern).scanSync({ cwd: workspace, dot: true })) {
+        files.set(file, readFileSync(join(workspace, file), "utf8"))
+      }
+    } else if (WORKSPACE_SOURCE_FILE.match(entry.name)) {
+      files.set(entry.name, readFileSync(join(workspace, entry.name), "utf8"))
+    }
+  }
+  return files
+}
+
+export function checkManifests(
+  files: Map<string, string>,
+  rules: ReturnType<typeof checkPolicy>,
+  options?: { requireCompleteWorkspace?: boolean },
+) {
   const manifests = new Map<string, Manifest>()
   for (const [file, raw] of files) {
     if (file === "Cargo.toml" || file.endsWith("/Cargo.toml")) manifests.set(file, Bun.TOML.parse(raw) as Manifest)
   }
   const root = manifests.get("Cargo.toml")
   assert(root?.workspace && !root.package, "G4 expected a virtual workspace in codepuppy-desktop/Cargo.toml")
+  if (options?.requireCompleteWorkspace) {
+    // Checked before edges so a partial tree names every absent crate instead of the first dangling path.
+    const named = new Set([...manifests.values()].map(manifest => manifest.package?.name))
+    const missing = [...rules.layers.keys()].filter(name => !named.has(name))
+    assert(missing.length === 0, "G4 incomplete workspace: missing " + missing.join(", "))
+    // A manifest alone is not a crate: every member must carry its entry source, non-empty.
+    for (const [file, manifest] of manifests) {
+      const name = manifest.package?.name
+      if (file === "Cargo.toml" || !name || !rules.layers.has(name)) continue
+      const dir = posix.dirname(file)
+      const entries = rules.layers.get(name) === "application"
+        ? [dir + "/src/main.rs", dir + "/src/lib.rs"]
+        : [dir + "/src/lib.rs"]
+      assert(entries.some(entry => (files.get(entry) ?? "").trim().length > 0),
+        "G4 missing crate entry source " + entries.join(" or "))
+    }
+  }
   for (const [alias, spec] of Object.entries(root.workspace.dependencies ?? {})) {
     const to = typeof spec === "string" ? alias : spec.package ?? alias
     assert(!rules.policy.engine_process_only.includes(to), "G4 Cargo.toml workspace.dependencies." + alias)
@@ -366,6 +410,13 @@ function checkLockfileClosures(
   }
   for (const declared of declaredPackages) {
     assert(byName.has(declared), "G4 Cargo.lock missing declared workspace package " + declared)
+  }
+  // What the lockfile resolved is what builds: every Rune package must come from the pinned git rev.
+  for (const pkg of lock.package) {
+    if (!/^rune(?:-|$)/.test(pkg.name ?? "")) continue
+    const source = pkg.source ?? ""
+    assert(source.includes(rules.policy.pins.runeGit) && source.includes(rules.policy.pins.rune),
+      "G4 E5 Cargo.lock: Rune package " + pkg.name + " drifted from pinned git/rev")
   }
   const graph = new Map<string, Set<string>>()
   for (const pkg of lock.package) {
@@ -660,22 +711,59 @@ function stripCfgTestTokens(tokens: RustToken[], file: string): RustToken[] {
   return out
 }
 
-function expandUsePaths(tokens: RustToken[], file: string): string[][] {
-  const paths: string[][] = []
+type UseBinding = { path: string[]; alias?: string }
+
+function expandUseBindings(tokens: RustToken[], file: string): UseBinding[] {
+  const bindings: UseBinding[] = []
   const cur = { idx: 0 }
   while (cur.idx < tokens.length) {
     const tok = tokens[cur.idx]!
     if (tok.kind === "ident" && tok.value === "use") {
       const semi = findTopLevelSemicolon(tokens, cur.idx + 1, file)
-      for (const expanded of parseUseTree(tokens.slice(cur.idx + 1, semi), [], file)) {
-        paths.push(expanded)
-      }
+      bindings.push(...parseUseTree(tokens.slice(cur.idx + 1, semi), [], file))
       cur.idx = semi + 1
+      continue
+    }
+    // `extern crate serde_json as sj;` binds a crate name the same way `use serde_json as sj;` does.
+    if (
+      tok.kind === "ident" &&
+      tok.value === "extern" &&
+      tokens[cur.idx + 1]?.value === "crate" &&
+      tokens[cur.idx + 2]?.kind === "ident" &&
+      tokens[cur.idx + 3]?.value === "as" &&
+      tokens[cur.idx + 4]?.kind === "ident"
+    ) {
+      bindings.push({ path: [tokens[cur.idx + 2]!.value], alias: tokens[cur.idx + 4]!.value })
+      cur.idx += 5
       continue
     }
     cur.idx += 1
   }
-  return paths
+  return bindings
+}
+
+function expandUsePaths(tokens: RustToken[], file: string): string[][] {
+  return expandUseBindings(tokens, file).map(binding => binding.path)
+}
+
+/** `use std as system;` binds `system` to `["std"]`; `use std::{fs as f};` binds `f` to `["std", "fs"]`. */
+function collectUseAliases(tokens: RustToken[], file: string): Map<string, string[]> {
+  const aliases = new Map<string, string[]>()
+  for (const binding of expandUseBindings(tokens, file)) {
+    if (binding.alias && binding.alias !== "_") aliases.set(binding.alias, binding.path)
+  }
+  return aliases
+}
+
+/** Rewrites a leading alias to the path it names, following aliases of aliases. */
+function resolveAliases(chain: string[], aliases: Map<string, string[]>): string[] {
+  const resolved = [...chain]
+  const seen = new Set<string>()
+  while (resolved.length && aliases.has(resolved[0]!) && !seen.has(resolved[0]!)) {
+    seen.add(resolved[0]!)
+    resolved.splice(0, 1, ...aliases.get(resolved[0]!)!)
+  }
+  return resolved
 }
 
 function findTopLevelSemicolon(tokens: RustToken[], start: number, file: string) {
@@ -692,14 +780,17 @@ function findTopLevelSemicolon(tokens: RustToken[], start: number, file: string)
   assert.fail("G4 unterminated use statement in " + file)
 }
 
-function parseUseTree(slice: RustToken[], prefix: string[], file: string): string[][] {
+function parseUseTree(slice: RustToken[], prefix: string[], file: string): UseBinding[] {
   const segments = [...prefix]
   const cur = { idx: 0 }
   if (slice[0]?.kind === "punct" && slice[0].value === "::") cur.idx = 1
   while (cur.idx < slice.length) {
     const tok = slice[cur.idx]!
-    if (tok.kind === "ident" && tok.value === "as") break
-    if (tok.kind === "punct" && tok.value === "*") return [[...segments, "*"]]
+    if (tok.kind === "ident" && tok.value === "as") {
+      const alias = slice[cur.idx + 1]
+      return [{ path: segments, alias: alias?.kind === "ident" ? alias.value : undefined }]
+    }
+    if (tok.kind === "punct" && tok.value === "*") return [{ path: [...segments, "*"] }]
     if (tok.kind === "ident") {
       if (tok.value !== "self") segments.push(tok.value)
       cur.idx += 1
@@ -707,7 +798,8 @@ function parseUseTree(slice: RustToken[], prefix: string[], file: string): strin
         cur.idx += 1
         continue
       }
-      return [segments]
+      if (slice[cur.idx]?.kind === "ident" && slice[cur.idx]?.value === "as") continue
+      return [{ path: segments }]
     }
     if (tok.kind === "punct" && tok.value === "{") {
       const close = findMatchingClose(slice, cur.idx, "{", "}", file)
@@ -716,7 +808,7 @@ function parseUseTree(slice: RustToken[], prefix: string[], file: string): strin
     }
     cur.idx += 1
   }
-  return segments.length ? [segments] : []
+  return segments.length ? [{ path: segments }] : []
 }
 
 function splitCommaTopLevel(slice: RustToken[]): RustToken[][] {
@@ -849,6 +941,11 @@ function checkAmbientClockAndEnv(tokens: RustToken[], allPaths: string[][], file
         assert.fail("G4 E6 " + file + ": inject DataRootLayout instead of ambient home_dir")
       }
     }
+    // Catches `SystemTime::now` reached through an alias, which the token scan below cannot see.
+    const clockIdx = chain.findIndex(seg => CLOCK_TYPES.has(seg))
+    if (clockIdx !== -1 && chain[clockIdx + 1] === "now") {
+      assert.fail("G4 E6 " + file + ": inject ClockPort instead of " + chain[clockIdx] + "::now()")
+    }
   }
   for (const [idx, tok] of tokens.entries()) {
     if (tok.kind === "ident" && tok.value === "home_dir" && tokens[idx + 1]?.value === "(") {
@@ -930,8 +1027,11 @@ function checkRustSource(file: string, raw: string, pkg: string, layer: Layer, p
   const allTokens = lexRust(raw, file)
   const dedicatedTest = /(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)
   const prod = dedicatedTest ? [] : stripCfgTestTokens(allTokens, file)
-  const allPaths = [...expandUsePaths(allTokens, file), ...collectQualifiedPaths(allTokens)]
-  const prodPaths = dedicatedTest ? [] : [...expandUsePaths(prod, file), ...collectQualifiedPaths(prod)]
+  // Paths through a `use ... as alias` binding are judged by the path the alias names.
+  const aliases = collectUseAliases(allTokens, file)
+  const resolve = (paths: string[][]) => paths.map(chain => resolveAliases(chain, aliases))
+  const allPaths = resolve([...expandUsePaths(allTokens, file), ...collectQualifiedPaths(allTokens)])
+  const prodPaths = dedicatedTest ? [] : resolve([...expandUsePaths(prod, file), ...collectQualifiedPaths(prod)])
 
   if (pkg !== "codepuppy-storage") {
     for (const tok of prod) {

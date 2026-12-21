@@ -1,0 +1,477 @@
+//! Shared fixtures of the T05 desktop tests: temporary data roots, in-memory and scripted
+//! ports, catalog facts and headless Rune helpers. Each test binary uses part of it.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId, WorkspaceId,
+};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
+use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
+use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostPorts, WindowShell, Workspace};
+use codepuppy_models::{
+    AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
+    ModelCatalog, RegistrationSource,
+};
+use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_ui::Locale;
+use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
+
+pub const VIEWPORT: (f32, f32) = (960.0, 1400.0);
+pub const GENERATION: EngineGeneration = EngineGeneration::new(1);
+pub const PLATFORM: &str = "codepuppy";
+pub const BYOK: &str = "deepseek-byok";
+
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh data root under the system temporary directory, removed on drop.
+pub struct TempRoot {
+    pub path: PathBuf,
+    pub channel: BuildChannel,
+}
+
+impl TempRoot {
+    pub fn new(name: &str, channel: BuildChannel) -> TempRoot {
+        let unique = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("cp-t05-{}-{unique}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        TempRoot { path, channel }
+    }
+
+    pub fn layout(&self) -> DataRootLayout {
+        DataRootLayout { channel: self.channel, root: DataRoot::new(self.path.clone()).unwrap() }
+    }
+
+    pub fn compose(&self) -> Composition {
+        codepuppy_desktop::compose(
+            &self.layout(),
+            &codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot,
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn write(path: &Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+/// Writes the engine models file of `composition` (`{provider: {models: {model: {}}}}`).
+pub fn write_engine_models(composition: &Composition, models: &[(&str, &str)]) {
+    let mut providers: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
+    for (provider, model) in models {
+        providers.entry(provider).or_default().insert((*model).to_owned(), serde_json::json!({}));
+    }
+    let document: serde_json::Map<String, serde_json::Value> = providers
+        .into_iter()
+        .map(|(provider, models)| (provider.to_owned(), serde_json::json!({ "models": models })))
+        .collect();
+    write(composition.layout.path(LayoutKey::EngineModels), &serde_json::to_vec_pretty(&document).unwrap());
+}
+
+/// Settings storage held in memory, with the same contract as the settings file store.
+#[derive(Default)]
+pub struct MemoryDocument {
+    pub document: Mutex<Option<Vec<u8>>>,
+    pub quarantined: Mutex<Vec<Vec<u8>>>,
+}
+
+/// A shared handle to one in-memory settings document.
+#[derive(Clone, Default)]
+pub struct MemorySettings(pub Arc<MemoryDocument>);
+
+impl MemorySettings {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        self.0.document.lock().unwrap().clone()
+    }
+
+    pub fn quarantined(&self) -> Vec<Vec<u8>> {
+        self.0.quarantined.lock().unwrap().clone()
+    }
+
+    pub fn seed(bytes: &[u8]) -> MemorySettings {
+        let settings = MemorySettings::default();
+        *settings.0.document.lock().unwrap() = Some(bytes.to_vec());
+        settings
+    }
+}
+
+impl codepuppy_settings::Ports for MemorySettings {
+    fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+        Ok(match self.0.document.lock().unwrap().clone() {
+            Some(bytes) => RawReadOutcome::Bytes(bytes),
+            None => RawReadOutcome::Missing,
+        })
+    }
+
+    fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        *self.0.document.lock().unwrap() = Some(bytes.to_vec());
+        Ok(())
+    }
+
+    fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
+        self.0.quarantined.lock().unwrap().push(raw.to_vec());
+        Ok(())
+    }
+}
+
+/// Registration facts the test can change between refreshes.
+#[derive(Clone)]
+pub struct SwitchableRegistration(pub Arc<Mutex<Result<EngineModelsSnapshot, CatalogError>>>);
+
+impl SwitchableRegistration {
+    pub fn ready(models: &[(&str, &str)]) -> SwitchableRegistration {
+        SwitchableRegistration(Arc::new(Mutex::new(Ok(ready(models)))))
+    }
+
+    pub fn set_ready(&self, models: &[(&str, &str)]) {
+        *self.0.lock().unwrap() = Ok(ready(models));
+    }
+}
+
+impl RegistrationSource for SwitchableRegistration {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+pub fn model_ref(provider: &str, model: &str) -> EngineModelRef {
+    EngineModelRef { provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
+}
+
+pub fn model_key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
+    ModelKey { source, provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
+}
+
+pub fn ready(models: &[(&str, &str)]) -> EngineModelsSnapshot {
+    EngineModelsSnapshot {
+        generation: GENERATION,
+        facts: EngineModelFacts::Ready(models.iter().map(|(provider, model)| model_ref(provider, model)).collect()),
+    }
+}
+
+/// Engine transport whose admissions and read-only probe answers are scripted in order.
+#[derive(Default)]
+pub struct ScriptedTransport {
+    pub admissions: Mutex<VecDeque<PromptAdmission>>,
+    pub probes: Mutex<VecDeque<ReconcileOutcome>>,
+    pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
+    pub probed: Mutex<Vec<(SessionId, MessageId)>>,
+}
+
+impl ScriptedTransport {
+    pub fn new(admissions: Vec<PromptAdmission>, probes: Vec<ReconcileOutcome>) -> Arc<ScriptedTransport> {
+        Arc::new(ScriptedTransport {
+            admissions: Mutex::new(admissions.into()),
+            probes: Mutex::new(probes.into()),
+            ..ScriptedTransport::default()
+        })
+    }
+
+    pub fn submitted(&self) -> Vec<PromptSubmissionSnapshot> {
+        self.submitted.lock().unwrap().clone()
+    }
+
+    pub fn probe_count(&self) -> usize {
+        self.probed.lock().unwrap().len()
+    }
+}
+
+pub fn ambiguous(cause: AmbiguousCause) -> PromptAdmission {
+    PromptAdmission::Rejected { failure: SendFailure::Ambiguous { correlation_id: String::from("corr-t05"), cause } }
+}
+
+impl PromptTransportPort for ScriptedTransport {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.submitted.lock().unwrap().push(submission.clone());
+        self.admissions.lock().unwrap().pop_front().unwrap_or(PromptAdmission::Admitted)
+    }
+}
+
+impl PromptReconcilePort for ScriptedTransport {
+    fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        self.probed.lock().unwrap().push((session.clone(), message.clone()));
+        self.probes.lock().unwrap().pop_front().unwrap_or(ReconcileOutcome::StillUnknown)
+    }
+}
+
+/// Platform catalog with one model, the local BYOK catalog provider `deepseek` and its local
+/// key (#595): the BYOK model is offered whether or not the engine registered it.
+pub fn catalog() -> CatalogFacts {
+    let mut model_meta = BTreeMap::new();
+    model_meta.insert(ModelId::new("deepseek-chat").unwrap(), ByokModelMeta::default());
+    CatalogFacts {
+        platform_provider_id: Some(ProviderId::new(PLATFORM).unwrap()),
+        catalog: Some(ModelCatalog {
+            default_platform_model: Some(ModelId::new("fable").unwrap()),
+            platform_models: vec![CatalogModel {
+                id: ModelId::new("fable").unwrap(),
+                name: String::from("Fable"),
+                variants: Vec::new(),
+            }],
+            byok_providers: vec![ByokCatalogProvider { id: ProviderId::new("deepseek").unwrap(), model_meta }],
+        }),
+        configured_providers: Vec::new(),
+        local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+    }
+}
+
+pub fn signed_in() -> AccountFacts {
+    AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true }
+}
+
+pub fn workspace() -> Workspace {
+    Workspace {
+        id: WorkspaceId::new("ws_t05").unwrap(),
+        directory: CanonicalDirectory::new("/tmp/cp-t05-workspace").unwrap(),
+    }
+}
+
+pub fn config(locale: Locale) -> HostConfig {
+    HostConfig { workspace: workspace(), account: signed_in(), catalog: catalog(), locale }
+}
+
+pub fn clock() -> Arc<ManualClock> {
+    Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)))
+}
+
+/// Ports over an in-memory settings store and a registration source.
+pub fn memory_ports(
+    settings: MemorySettings,
+    registration: Box<dyn RegistrationSource>,
+    prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+) -> HostPorts {
+    ports_with_settings(Box::new(settings), registration, prompts)
+}
+
+/// Ports over any settings store and a registration source.
+pub fn ports_with_settings(
+    settings: Box<dyn codepuppy_settings::Ports>,
+    registration: Box<dyn RegistrationSource>,
+    prompts: Option<Arc<dyn codepuppy_session::Ports>>,
+) -> HostPorts {
+    HostPorts { settings, registration, prompts, clock: clock(), ids: Arc::new(SequentialIdMint::default()) }
+}
+
+/// A gate a settings commit waits at, like an fsync that has not returned yet.
+#[derive(Default)]
+pub struct CommitGate {
+    state: Mutex<(bool, usize)>,
+    changed: std::sync::Condvar,
+    rescued: std::sync::atomic::AtomicBool,
+}
+
+impl CommitGate {
+    /// Opens the gate after `after` from a separate thread, so a test whose own thread is stuck
+    /// behind the commit fails instead of hanging. [`CommitGate::rescued`] reports it.
+    pub fn watchdog(gate: &Arc<CommitGate>, after: std::time::Duration) {
+        let gate = Arc::clone(gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            if !gate.state.lock().unwrap().0 {
+                gate.rescued.store(true, Ordering::SeqCst);
+                gate.open();
+            }
+        });
+    }
+
+    /// Whether the watchdog had to open the gate.
+    pub fn rescued(&self) -> bool {
+        self.rescued.load(Ordering::SeqCst)
+    }
+
+    /// Lets every waiting and later commit through.
+    pub fn open(&self) {
+        self.state.lock().unwrap().0 = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until a commit has reached the gate.
+    pub fn wait_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.1 == 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        self.changed.notify_all();
+        while !state.0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
+/// In-memory settings whose commits wait at a [`CommitGate`].
+pub struct GatedSettings {
+    pub inner: MemorySettings,
+    pub gate: Arc<CommitGate>,
+}
+
+impl codepuppy_settings::Ports for GatedSettings {
+    fn read_document(&self) -> Result<RawReadOutcome, StorageFailure> {
+        codepuppy_settings::Ports::read_document(&self.inner)
+    }
+
+    fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.gate.pass();
+        codepuppy_settings::Ports::commit_document(&self.inner, bytes)
+    }
+}
+
+/// File-backed ports of `composition`.
+pub fn file_ports(composition: &Composition, prompts: Option<Arc<dyn codepuppy_session::Ports>>) -> HostPorts {
+    composition.host_ports(GENERATION, clock(), Arc::new(SequentialIdMint::default()), prompts)
+}
+
+// ── headless Rune helpers ───────────────────────────────────────────────────────────────
+
+pub fn runtime(shell: WindowShell, system_dark: bool) -> Runtime<WindowShell> {
+    let mut rt = shell.headless(VIEWPORT, Env::new(system_dark, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+/// Redraws `rt` after another window or a background requester changed the services.
+pub fn refresh(rt: &mut Runtime<WindowShell>) {
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+pub fn element(rt: &Runtime<WindowShell>, key: &str) -> Option<ElementInfo> {
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting)
+}
+
+/// The text a keyed text element shows.
+pub fn text_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    element(rt, key).and_then(|info| info.text)
+}
+
+/// Accessible name of a keyed element.
+pub fn label_of(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    element(rt, key).and_then(|info| info.label.or(info.accessible_name))
+}
+
+/// Presses `key` and draws the next frames, without waiting for queued settings writes.
+pub fn press_only(rt: &mut Runtime<WindowShell>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+/// Lets queued settings writes land and redraws, as the window's poll would.
+pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
+    rt.state.flush_settings();
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
+    press_only(rt, key);
+    settle_writes(rt);
+}
+
+pub fn key(rt: &mut Runtime<WindowShell>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    settle_writes(rt);
+}
+
+/// Delivers an input method event through Rune's dispatch, as the platform input method would.
+pub fn ime(rt: &mut Runtime<WindowShell>, event: Ime) {
+    rt.ime(event);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    settle_writes(rt);
+}
+
+/// The accessibility tree node Rune publishes for the element keyed `key`.
+pub fn a11y_node(rt: &Runtime<WindowShell>, key: &str) -> Option<A11yNode> {
+    rt.accessibility_tree().nodes.into_iter().map(|(_, node)| node).find(|node| node.author_id() == Some(key))
+}
+
+pub fn focused(rt: &Runtime<WindowShell>) -> Option<String> {
+    rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key)
+}
+
+/// Moves keyboard focus to `target` with Tab, as a keyboard user would.
+pub fn tab_to(rt: &mut Runtime<WindowShell>, target: &str) -> Vec<String> {
+    let mut visited = Vec::new();
+    for _ in 0..64 {
+        if focused(rt).as_deref() == Some(target) {
+            return visited;
+        }
+        key(rt, Key::Tab, Mods::NONE);
+        if let Some(now) = focused(rt) {
+            visited.push(now);
+        }
+    }
+    panic!("{target} is not reachable with Tab; visited {visited:?}")
+}
+
+/// Types `text` into the focused control.
+pub fn type_text(rt: &mut Runtime<WindowShell>, text: &str) {
+    key(rt, Key::Text(text.to_owned()), Mods::NONE);
+}
+
+/// Every interactive element has an accessible name.
+pub fn assert_accessible(rt: &Runtime<WindowShell>) {
+    const INTERACTIVE: [&str; 6] = ["button", "switch", "option", "textbox", "tab", "radio"];
+    for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
+        let name = info.label.clone().or(info.accessible_name.clone()).unwrap_or_default();
+        assert!(!name.trim().is_empty(), "{:?} ({}) has no accessible name", info.key, info.role);
+    }
+}
+
+/// One drawn element as the tests compare it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drawn {
+    pub key: Option<String>,
+    pub role: &'static str,
+    pub label: Option<String>,
+    pub text: Option<String>,
+    pub disabled: bool,
+}
+
+/// Keys, roles, names, texts and disabled flags of every drawn element: the rendered tree.
+pub fn rendered(rt: &Runtime<WindowShell>) -> Vec<Drawn> {
+    rt.elements()
+        .into_iter()
+        .map(|info| Drawn {
+            key: info.key,
+            role: info.role,
+            label: info.label,
+            text: info.text,
+            disabled: info.disabled,
+        })
+        .collect()
+}
+
+pub fn host_of(rt: &Runtime<WindowShell>) -> &DesktopHost {
+    rt.state.host()
+}

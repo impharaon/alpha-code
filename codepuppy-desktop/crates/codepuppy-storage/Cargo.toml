@@ -1,0 +1,16 @@
+[package]
+name = "codepuppy-storage"
+description = "Controlled layout paths, side-effect-free reads and atomic durable writes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+codepuppy-settings = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "feature-account"
+description = "CodePuppy account page: ViewProps, FeatureAction and a pure view()."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+codepuppy-ui = { workspace = true }
+
+[lints]
+workspace = true

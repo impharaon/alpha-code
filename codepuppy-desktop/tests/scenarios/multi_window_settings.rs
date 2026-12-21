@@ -1,0 +1,339 @@
+//! Scenario (G1, AC-06/AC-16): on a real production data root, two windows edit different
+//! preferences against the same revision while background requesters patch their own
+//! sections; every edit survives in one settings document, both windows and the send binding
+//! see the result, and a cold restart reads it back. An invalid `ui` survives background
+//! patches until an explicit repair keeps its bytes in the backups. Channels never share a
+//! document or engine storage, and the two engine purposes never borrow each other's
+//! last-good configuration.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/desktop.rs"]
+mod support;
+
+use std::fs;
+use std::sync::Arc;
+use std::thread;
+
+use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
+use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
+use codepuppy_desktop::{DesktopHost, Surface};
+use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
+use codepuppy_settings::{Command as SettingsCommand, DocumentState};
+use codepuppy_ui::{Locale, Node};
+use feature_models::DRAFT_KEY;
+use support::*;
+
+const PLATFORM_PIN: &str = "https://platform.pinned.test";
+
+fn seeded_document() -> Vec<u8> {
+    let document = serde_json::json!({
+        "v": 1,
+        "ui": {},
+        "desktop": {},
+        "updater": {},
+        "endpoints": { "platform": PLATFORM_PIN },
+    });
+    serde_json::to_vec_pretty(&document).unwrap()
+}
+
+fn selected_choice(page: &Node, listbox: &str) -> Option<usize> {
+    match page.find(listbox)? {
+        Node::Listbox { choices, .. } => choices.iter().position(|choice| choice.selected),
+        _ => None,
+    }
+}
+
+fn read_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn two_windows_and_background_requesters_commit_into_one_document_that_survives_a_cold_restart() {
+    let prod = TempRoot::new("prod", BuildChannel::Prod);
+    let composition = prod.compose();
+    let settings_path = composition.layout.path(LayoutKey::Settings).to_path_buf();
+    write(&settings_path, &seeded_document());
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let transport = ScriptedTransport::new(vec![PromptAdmission::Admitted], Vec::new());
+    let prompts: Arc<dyn codepuppy_session::Ports> = transport.clone();
+
+    let host = DesktopHost::new(file_ports(&composition, Some(prompts)), config(Locale::ZhCn));
+    let w1 = host.open_window(Surface::Settings);
+    let w2 = host.open_window(Surface::Settings);
+    let (id1, id2) = (w1.window(), w2.window());
+    let mut rt1 = runtime(w1, false);
+    let mut rt2 = runtime(w2, false);
+    let base = host.presented(id1).unwrap().settings.unwrap();
+    assert_eq!(host.presented(id2).unwrap().settings.unwrap().revision, base.revision);
+    assert_eq!((base.value.general.followup, base.value.appearance.font_size), (PromptDelivery::Queue, 14));
+
+    // Background requesters patch their own sections on another thread meanwhile.
+    let queue = host.settings_service();
+    let background = thread::spawn(move || {
+        for round in 0..8u32 {
+            let ready = UpdaterReadyRecord { version: format!("0.3.{round}") };
+            queue.patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
+            let desktop = DesktopSettingsSection {
+                pinch_zoom_enabled: Some(round % 2 == 0),
+                ..DesktopSettingsSection::default()
+            };
+            queue.handle(SettingsCommand::PatchDesktop(desktop)).unwrap();
+        }
+    });
+    // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
+    press(&mut rt1, "settings/followup-steer");
+    press(&mut rt2, "settings/font-size-option#4");
+    background.join().unwrap();
+    host.reload_settings().unwrap();
+
+    for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
+        assert!(host.is_stale(id) || host.presented(id).unwrap().font_size == 16);
+        refresh(rt);
+        let presented = host.presented(id).unwrap();
+        assert_eq!((presented.followup, presented.font_size), (PromptDelivery::Steer, 16), "window {id:?}");
+        assert_eq!(selected_choice(&presented.page, "settings/followup"), Some(1));
+        assert!(!host.is_stale(id));
+    }
+    assert_eq!(host.status().followup, PromptDelivery::Steer);
+
+    // Window 1's send binding uses the committed follow-up delivery.
+    host.set_surface(id1, Surface::Models);
+    refresh(&mut rt1);
+    press(&mut rt1, "models/picker");
+    press(&mut rt1, "models/option-byok");
+    assert_eq!(host.models_snapshot().selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")));
+    press(&mut rt1, DRAFT_KEY);
+    type_text(&mut rt1, "按跟进设置发送");
+    press(&mut rt1, "models/send");
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].delivery, PromptDelivery::Steer);
+
+    // One document holds every requester's section; the pinned endpoint is untouched.
+    let document = read_json(&settings_path);
+    assert_eq!(document["ui"]["general"]["followup"], "steer");
+    assert_eq!(document["ui"]["appearance"]["fontSize"], 16);
+    assert_eq!(document["updater"]["ready"]["version"], "0.3.7");
+    assert_eq!(document["desktop"]["pinchZoomEnabled"], false);
+    assert_eq!(document["endpoints"]["platform"], PLATFORM_PIN);
+    drop((rt1, rt2, host));
+
+    // Cold restart on the same root.
+    let restarted = prod.compose();
+    let host = DesktopHost::new(file_ports(&restarted, None), config(Locale::ZhCn));
+    let snapshot = host.settings_snapshot();
+    assert_eq!(snapshot.state, DocumentState::Valid);
+    let ui = snapshot.ui.unwrap().value;
+    assert_eq!((ui.general.followup, ui.appearance.font_size), (PromptDelivery::Steer, 16));
+    let window = host.open_window(Surface::Settings);
+    let id = window.window();
+    let _rt = runtime(window, false);
+    assert_eq!(host.presented(id).unwrap().font_size, 16);
+    let document = read_json(&settings_path);
+    assert_eq!(document["updater"]["ready"]["version"], "0.3.7");
+    assert_eq!(document["endpoints"]["platform"], PLATFORM_PIN);
+    assert!(!prod.path.join("default.dat").exists(), "no legacy preference store is written");
+    assert!(!prod.path.join("state/ui").exists(), "no second preference store is written");
+    assert!(!restarted.layout.path(LayoutKey::Ui).exists());
+
+    // Another channel on the same machine sees none of it.
+    let beta = TempRoot::new("beta", BuildChannel::Beta);
+    let beta_composition = beta.compose();
+    let beta_host = DesktopHost::new(file_ports(&beta_composition, None), config(Locale::ZhCn));
+    let beta_snapshot = beta_host.settings_snapshot();
+    assert_eq!(beta_snapshot.state, DocumentState::Missing);
+    let beta_ui = beta_snapshot.ui.unwrap().value;
+    assert_eq!((beta_ui.general.followup, beta_ui.appearance.font_size), (PromptDelivery::Queue, 14));
+    assert!(!beta_composition.layout.path(LayoutKey::Settings).exists());
+    for purpose in EnginePurpose::ALL {
+        let (a, b) =
+            (restarted.engine_storage.for_purpose(purpose), beta_composition.engine_storage.for_purpose(purpose));
+        assert_ne!(a.database, b.database);
+        assert!(a.database.starts_with(&prod.path) && b.database.starts_with(&beta.path));
+    }
+    let xdg = EngineStorageRoots::Xdg {
+        data_home_base: prod.path.join("xdg/data"),
+        cache_home_base: prod.path.join("xdg/cache"),
+        state_home_base: prod.path.join("xdg/state"),
+    };
+    let prod_xdg = codepuppy_desktop::compose(&prod.layout(), &xdg).unwrap();
+    let beta_xdg = codepuppy_desktop::compose(&beta.layout(), &xdg).unwrap();
+    for purpose in EnginePurpose::ALL {
+        assert_ne!(
+            prod_xdg.engine_storage.for_purpose(purpose).database,
+            beta_xdg.engine_storage.for_purpose(purpose).database
+        );
+    }
+    assert_ne!(prod_xdg.engine_storage.interactive.database, prod_xdg.engine_storage.automation.database);
+}
+
+#[test]
+fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes() {
+    let root = TempRoot::new("repair", BuildChannel::Prod);
+    let composition = root.compose();
+    let settings_path = composition.layout.path(LayoutKey::Settings).to_path_buf();
+    let invalid_ui = r#"{ "appearance": { "fontSize": 99 } }"#;
+    let text = format!(
+        r#"{{"v":1,"ui":{invalid_ui},"desktop":{{}},"updater":{{}},"endpoints":{{"web":"https://pinned.test"}}}}"#
+    );
+    write(&settings_path, text.as_bytes());
+
+    let host = DesktopHost::new(file_ports(&composition, None), config(Locale::ZhCn));
+    assert_eq!(host.settings_snapshot().state, DocumentState::UiInvalid);
+    let window = host.open_window(Surface::Settings);
+    let id = window.window();
+    let mut rt = runtime(window, false);
+    let page = host.presented(id).unwrap().page;
+    assert!(matches!(page.find("settings/health"), Some(Node::Alert { .. })));
+    assert!(page.find("settings/followup").is_none(), "no editable values without a valid ui");
+    assert!(!element(&rt, "settings/repair").unwrap().disabled);
+
+    // A background requester keeps the invalid ui byte-exact.
+    let ready = UpdaterReadyRecord { version: String::from("0.3.3") };
+    host.settings_service().patch_updater(UpdaterPersistentStateV1 { ready: Some(ready) }).unwrap();
+    let patched = fs::read(&settings_path).unwrap();
+    let patched_text = String::from_utf8(patched.clone()).unwrap();
+    assert!(patched_text.contains(invalid_ui), "the invalid ui is kept verbatim: {patched_text}");
+    assert_eq!(read_json(&settings_path)["updater"]["ready"]["version"], "0.3.3");
+    assert_eq!(host.reload_settings().unwrap().state, DocumentState::UiInvalid);
+    refresh(&mut rt);
+
+    // The explicit repair backs the exact bytes up, then rebuilds a valid document.
+    press(&mut rt, "settings/repair");
+    let backups = composition.layout.path(LayoutKey::Backups);
+    let kept: Vec<_> = fs::read_dir(backups).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].file_name().unwrap().to_string_lossy().ends_with(".corrupt-1.bak"));
+    assert_eq!(fs::read(&kept[0]).unwrap(), patched);
+    let repaired = host.settings_snapshot();
+    assert_eq!(repaired.state, DocumentState::Valid);
+    assert_eq!(repaired.ui.unwrap().value.appearance.font_size, 14);
+    let document = read_json(&settings_path);
+    assert_eq!(document["updater"]["ready"]["version"], "0.3.3");
+    assert_eq!(document["endpoints"]["web"], "https://pinned.test");
+    assert!(element(&rt, "settings/repair").unwrap().disabled);
+    assert!(element(&rt, "settings/followup").is_some());
+}
+
+#[test]
+fn each_engine_purpose_keeps_its_own_last_good_config_and_never_rewrites_the_user_config() {
+    let root = TempRoot::new("purposes", BuildChannel::Prod);
+    let composition = root.compose();
+    let config_path = composition.layout.path(LayoutKey::Config).to_path_buf();
+    let last_good = |purpose| composition.engine_config.last_good_path(purpose).to_path_buf();
+    let kept = |outcome: &ProjectionOutcome, state| matches!(outcome, ProjectionOutcome::KeptLastGood { cause: KeepCause::UserError(_), last_good } if *last_good == state);
+
+    // Initially invalid: neither purpose gets a projection.
+    write(&config_path, b"{ \"model\": ");
+    for purpose in EnginePurpose::ALL {
+        let report = composition.project_engine_config(purpose);
+        assert!(kept(&report.outcome, LastGoodState::Absent), "{purpose:?}: {:?}", report.outcome);
+        assert!(!last_good(purpose).exists());
+    }
+
+    // Valid A: only the interactive purpose projects it.
+    write(&config_path, br#"{ "model": "a/interactive" }"#);
+    assert_eq!(composition.project_engine_config(EnginePurpose::Interactive).outcome, ProjectionOutcome::Written);
+    let interactive = fs::read(last_good(EnginePurpose::Interactive)).unwrap();
+    assert!(String::from_utf8_lossy(&interactive).contains("a/interactive"));
+
+    // Invalid again: automation does not borrow interactive's document; interactive keeps its own.
+    write(&config_path, b"[");
+    let automation = composition.project_engine_config(EnginePurpose::Automation);
+    assert!(kept(&automation.outcome, LastGoodState::Absent), "{:?}", automation.outcome);
+    assert!(!last_good(EnginePurpose::Automation).exists());
+    let interactive_kept = composition.project_engine_config(EnginePurpose::Interactive);
+    assert!(kept(&interactive_kept.outcome, LastGoodState::Present));
+    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
+
+    // Valid B: automation projects it; interactive is not touched.
+    write(&config_path, br#"{ "model": "b/automation" }"#);
+    assert_eq!(composition.project_engine_config(EnginePurpose::Automation).outcome, ProjectionOutcome::Written);
+    let automation_doc = fs::read(last_good(EnginePurpose::Automation)).unwrap();
+    assert!(String::from_utf8_lossy(&automation_doc).contains("b/automation"));
+    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
+
+    // Invalid: both keep their own; the user's file is never rewritten by a projection.
+    write(&config_path, b"{ broken");
+    for purpose in EnginePurpose::ALL {
+        assert!(kept(&composition.project_engine_config(purpose).outcome, LastGoodState::Present));
+    }
+    assert_eq!(fs::read(last_good(EnginePurpose::Interactive)).unwrap(), interactive);
+    assert_eq!(fs::read(last_good(EnginePurpose::Automation)).unwrap(), automation_doc);
+    assert_eq!(fs::read(&config_path).unwrap(), b"{ broken");
+    assert_ne!(last_good(EnginePurpose::Interactive), last_good(EnginePurpose::Automation));
+}
+
+/// A settings commit stuck in storage (a slow fsync) never holds up a frame, typing in another
+/// window, or a read of the published settings; the commit lands once storage returns.
+#[test]
+fn a_stalled_settings_commit_never_blocks_a_frame() {
+    use codepuppy_ui::host::{Key, KeyEvent, Mods};
+
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let host =
+        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let editor = host.open_window(Surface::Settings);
+    let typist = host.open_window(Surface::Models);
+    let typist_id = typist.window();
+    let mut rt1 = runtime(editor, false);
+    let mut rt2 = runtime(typist, false);
+    let before = host.settings_snapshot().ui.unwrap().value.appearance.font_size;
+    assert_ne!(before, 16);
+
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
+    press_only(&mut rt1, "settings/font-size-option#4");
+    gate.wait_entered();
+    // The commit is parked inside storage. Frames, input and reads all go on.
+    assert!(!gate.rescued(), "the press waited for the commit");
+    assert_eq!(host.pending_settings_writes(), 1);
+    rt1.invalidate();
+    rt1.frame(0.0);
+    press_only(&mut rt2, DRAFT_KEY);
+    rt2.key(KeyEvent { key: Key::Text(String::from("仍可输入")), mods: Mods::NONE });
+    rt2.frame(0.0);
+    assert_eq!(host.draft(typist_id), "仍可输入");
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, before);
+    assert!(!host.poll_settings(), "nothing has landed yet");
+    assert!(!gate.rescued(), "a frame or a read waited for the commit");
+
+    gate.open();
+    settle_writes(&mut rt1);
+    assert_eq!(host.pending_settings_writes(), 0);
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
+    refresh(&mut rt2);
+    assert_eq!(host.presented(typist_id).unwrap().font_size, 16, "the other window shows the commit");
+}
+
+/// Several edits queued from one window before it saw the first land each build on the one
+/// before, instead of colliding with the window's own earlier commit.
+#[test]
+fn edits_queued_before_the_first_lands_all_commit() {
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let host =
+        DesktopHost::new(ports_with_settings(Box::new(settings), Box::new(registration), None), config(Locale::ZhCn));
+    let editor = host.open_window(Surface::Settings);
+    let id = editor.window();
+    let mut rt = runtime(editor, false);
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
+    press_only(&mut rt, "settings/font-size-option#4");
+    gate.wait_entered();
+    press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/followup-steer");
+    assert!(!gate.rescued(), "a press waited for the commit");
+    assert_eq!(host.pending_settings_writes(), 3);
+    gate.open();
+    settle_writes(&mut rt);
+    let ui = host.settings_snapshot().ui.unwrap().value;
+    assert_eq!(ui.appearance.font_size, 18, "the second font edit applied on top of the first");
+    assert_eq!(ui.general.followup, PromptDelivery::Steer);
+    let page = host.page(id).unwrap();
+    assert!(page.find("settings/error").is_none(), "no queued edit was refused");
+}

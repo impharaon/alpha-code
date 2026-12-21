@@ -2,8 +2,9 @@
 //! keywords (writer `chat-archive-moderation`), and the wallet session ticket with its ledger
 //! pages (#233).
 //!
-//! - [`video`]: resumes in-flight video understanding jobs after a restart and caches finished
-//!   transcripts by source content digest, so the same footage is not paid for twice.
+//! - [`video`]: resumes in-flight video understanding jobs after a restart, looks up unconfirmed
+//!   requests by request id instead of sending new ones, and caches finished transcripts per
+//!   account epoch by source content digest, so the same footage is not paid for twice.
 //! - [`archive`]: the per-account, per-session monotonic upload cursor and the archive upload,
 //!   which uses the archive credential and never the platform one.
 //! - [`moderation`]: the synced keyword list, matched exactly as the server matches it, and the

@@ -96,6 +96,14 @@ pub enum DomainError {
     InvalidIdentifier(IdError),
     #[error("the wallet session ticket has expired")]
     TicketExpired,
+    /// The identifier source kept returning request ids the ledger already holds for other
+    /// calls; nothing was ledgered or sent.
+    #[error("request id {0:?} already belongs to another ledgered call")]
+    DuplicateRequestId(RequestId),
+    /// An answer for a request bound to a job named another job, or none; the ledger kept the
+    /// bound job and was not written over.
+    #[error("request {request_id:?} is bound to job {bound:?}, but the cloud answered {reported:?}")]
+    JobConflict { request_id: RequestId, bound: CloudJobId, reported: Option<CloudJobId> },
 }
 
 impl From<LimitsViolation> for DomainError {

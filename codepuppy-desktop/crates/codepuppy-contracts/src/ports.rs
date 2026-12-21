@@ -107,6 +107,64 @@ impl IdMintPort for SequentialIdMint {
     }
 }
 
+/// Identifier source whose string ids stay unique across process restarts:
+/// `<prefix>_<boot millis, hex>_<boot nonce, hex>_<counter>`.
+///
+/// The composition root supplies the wall-clock instant the process started and a random nonce
+/// read once at start; this type reads neither. A restart with a later boot instant or another
+/// nonce therefore mints from a namespace disjoint from every earlier run, so a persisted request,
+/// session, message or part id is never minted again. Every field is fixed width, so ids sort by
+/// boot and then by counter. Window and lease ids live only inside one process and keep the plain
+/// counter. [`SequentialIdMint`] stays the deterministic source for golden tests.
+#[derive(Debug)]
+pub struct TimestampedIdMint {
+    boot: String,
+    next: AtomicU64,
+}
+
+impl TimestampedIdMint {
+    /// A mint for the process that started at `boot_epoch_millis` and drew `boot_nonce`. An
+    /// instant before 1970 counts as 0; the nonce still separates such boots.
+    pub fn new(boot_epoch_millis: i64, boot_nonce: u64) -> Self {
+        let millis = u64::try_from(boot_epoch_millis).unwrap_or(0);
+        Self { boot: format!("{millis:012x}_{boot_nonce:016x}"), next: AtomicU64::new(0) }
+    }
+
+    fn take(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1)
+    }
+
+    fn string_id(&self, prefix: &str) -> String {
+        format!("{prefix}_{}_{:012}", self.boot, self.take())
+    }
+}
+
+impl IdMintPort for TimestampedIdMint {
+    fn mint_session_id(&self) -> Result<SessionId, IdError> {
+        SessionId::new(self.string_id("ses"))
+    }
+
+    fn mint_message_id(&self) -> Result<MessageId, IdError> {
+        MessageId::new(self.string_id("msg"))
+    }
+
+    fn mint_part_id(&self) -> Result<PartId, IdError> {
+        PartId::new(self.string_id("prt"))
+    }
+
+    fn mint_request_id(&self) -> Result<RequestId, IdError> {
+        RequestId::new(self.string_id("req"))
+    }
+
+    fn mint_window_id(&self) -> WindowId {
+        WindowId::new(self.take())
+    }
+
+    fn mint_lease_id(&self) -> LeaseId {
+        LeaseId::new(self.take())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -128,5 +186,42 @@ mod tests {
         assert_eq!(mint.mint_message_id().unwrap().as_str(), "msg_000000000001");
         assert_eq!(mint.mint_session_id().unwrap().as_str(), "ses_000000000002");
         assert_eq!(mint.mint_window_id(), WindowId::new(3));
+    }
+
+    #[test]
+    fn timestamped_ids_of_two_boots_never_collide() {
+        // Two processes of the same build: each starts its counter at 1, as SequentialIdMint
+        // does, but a later boot instant or another nonce gives a disjoint namespace.
+        let first = TimestampedIdMint::new(1_797_814_800_000, 0x1f);
+        let restarted = TimestampedIdMint::new(1_797_814_800_001, 0x1f);
+        let same_instant = TimestampedIdMint::new(1_797_814_800_000, 0x20);
+        let minted = |mint: &TimestampedIdMint| {
+            (0..3).map(|_| mint.mint_request_id().unwrap().as_str().to_owned()).collect::<Vec<_>>()
+        };
+        let (a, b, c) = (minted(&first), minted(&restarted), minted(&same_instant));
+        assert_eq!(a[0], "req_01a2961cce80_000000000000001f_000000000001");
+        for id in &a {
+            assert!(!b.contains(id) && !c.contains(id), "{id} was minted again after a restart");
+        }
+        let sequential = SequentialIdMint::default();
+        let golden = SequentialIdMint::default();
+        assert_eq!(sequential.mint_request_id(), golden.mint_request_id(), "the golden source repeats by design");
+    }
+
+    #[test]
+    fn timestamped_ids_keep_their_prefixes_and_sort_by_boot_then_counter() {
+        let earlier = TimestampedIdMint::new(1_000, 7);
+        let later = TimestampedIdMint::new(2_000, 1);
+        assert!(earlier.mint_session_id().unwrap().as_str().starts_with("ses_"));
+        assert!(earlier.mint_message_id().unwrap().as_str().starts_with("msg_"));
+        assert!(earlier.mint_part_id().unwrap().as_str().starts_with("prt_"));
+        let third = earlier.mint_request_id().unwrap();
+        assert!(third.as_str().ends_with("_000000000004"));
+        assert!(later.mint_request_id().unwrap().as_str() > third.as_str());
+        assert_eq!(earlier.mint_window_id(), WindowId::new(5));
+        assert_eq!(
+            TimestampedIdMint::new(-5, 9).mint_request_id().unwrap().as_str(),
+            "req_000000000000_0000000000000009_000000000001"
+        );
     }
 }

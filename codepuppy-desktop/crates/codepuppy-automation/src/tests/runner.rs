@@ -201,13 +201,82 @@ fn a_lost_steer_is_switched_once_more_on_the_probe() {
     harness.engine.ignore_next_steer();
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     // The probe after the lost steer reads the item still queued; it is switched again and the
-    // phase is then read from what the engine shows.
-    assert_eq!(started(&outcome).1, &RunPhase::Staged);
+    // item is probed once more, so the run is Running as soon as the second switch takes.
+    let (run_id, phase) = started(&outcome);
+    assert!(matches!(phase, RunPhase::Running { turn_id: Some(_), .. }), "{phase:?}");
     assert_eq!(harness.engine.steers.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(harness.engine.execution_count(), 1);
-    let recovered = service.recover_on_startup(&harness.ctx());
-    assert!(matches!(recovered[0].phase, RunPhase::Running { .. }));
+    let saved = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(&saved.run(run_id).unwrap().phase, phase, "Running is on disk without a restart");
     assert_eq!(harness.engine.stage_count(), 1);
+}
+
+#[test]
+fn a_run_steered_after_recovery_is_running_at_once() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
+    harness.engine.unreachable_for(1);
+    let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
+    let run_id = started(&outcome).0.clone();
+    assert_eq!(service.recover_on_startup(&harness.ctx())[0].phase, RunPhase::Staged);
+
+    // Phase 2 from Staged: the first switch is lost, the second takes; the run is Running and
+    // can be cancelled as a running turn.
+    harness.engine.ignore_next_steer();
+    assert!(matches!(service.advance(&run_id, &harness.ctx()).unwrap(), RunPhase::Running { turn_id: Some(_), .. }));
+    assert!(matches!(service.snapshot().runs[0].phase, RunPhase::Running { .. }));
+    assert_eq!(service.cancel(&run_id, &harness.ctx()).unwrap(), RunPhase::Cancelled);
+    assert_eq!(harness.engine.execution_count(), 1);
+}
+
+#[test]
+fn a_due_slot_whose_run_cannot_be_recorded_fires_on_the_next_tick() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let due = at(START + i64::from(HOUR));
+    harness.clock.advance_millis(HOUR);
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+    assert!(matches!(service.tick(&harness.ctx()), Err(DomainError::Storage(StorageFailure::StorageFull))));
+    assert_eq!(harness.engine.calls(), (0, 0, 0, 0), "nothing is staged without a recorded run");
+    assert!(service.history(&automation("auto_brief")).is_empty());
+    assert_eq!(service.task(&automation("auto_brief")).unwrap().next_due, Some(due), "the due slot is not consumed");
+
+    // Storage recovers; the very next tick fires the same slot once.
+    let report = service.tick(&harness.ctx()).unwrap();
+    assert_eq!(report.started.len(), 1);
+    let history = service.history(&automation("auto_brief"));
+    assert_eq!((history.len(), history[0].slot, history[0].catch_up), (1, due, false));
+    assert_eq!(service.task(&automation("auto_brief")).unwrap().next_due, Some(at(START + 2 * i64::from(HOUR))));
+    assert_eq!(harness.engine.stage_count(), 1);
+    let saved = AutomationService::load(&harness.storage).unwrap();
+    assert_eq!(saved.history(&automation("auto_brief")).len(), 1);
+    assert!(service.tick(&harness.ctx()).unwrap().started.is_empty(), "the slot fires once");
+}
+
+#[test]
+fn a_queued_slot_whose_run_cannot_be_recorded_stays_queued() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    harness.clock.advance_millis(HOUR);
+    let first = service.tick(&harness.ctx()).unwrap();
+    let first_run = started(&first.started[0]).0.clone();
+    harness.clock.advance_millis(HOUR);
+    assert_eq!(service.tick(&harness.ctx()).unwrap().queued, 1);
+    let waiting = service.task(&automation("auto_brief")).unwrap().queued;
+    assert!(waiting.is_some());
+    service.settle(&first_run, TurnOutcome::Failed, &harness.ctx()).unwrap();
+
+    harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::Other));
+    assert!(service.tick(&harness.ctx()).is_err());
+    assert_eq!(service.task(&automation("auto_brief")).unwrap().queued, waiting, "the queued slot is kept");
+    assert_eq!(harness.engine.stage_count(), 1);
+
+    let report = service.tick(&harness.ctx()).unwrap();
+    assert_eq!(report.started.len(), 1);
+    assert_eq!(service.history(&automation("auto_brief"))[1].slot, at(START + 2 * i64::from(HOUR)));
+    assert_eq!(service.task(&automation("auto_brief")).unwrap().queued, None);
+    assert_eq!(harness.engine.stage_count(), 2);
 }
 
 #[test]

@@ -265,53 +265,16 @@ impl AutomationService {
         self.persist(ctx)
     }
 
-    /// Evaluates every schedule at the clock's instant and starts what is due.
+    /// Evaluates every schedule at the clock's instant and starts what is due. A slot is used up
+    /// only together with its recorded run: when the run cannot be recorded, the task's due
+    /// cursor and queued slot stay as they were and the next tick starts the same slot.
     pub fn tick(&mut self, ctx: &AutomationContext<'_>) -> Result<TickReport, DomainError> {
         let now = ctx.clock.now_utc();
         let mut report = TickReport::default();
         let ids: Vec<AutomationId> = self.document.tasks.iter().map(|task| task.id.clone()).collect();
         for id in ids {
-            if self.busy(&id) == Busy::Idle
-                && let Some(queued) = self.task_mut(&id).and_then(|task| task.queued.take())
-            {
-                let slot = DueSlot {
-                    automation: id.clone(),
-                    slot: queued.slot,
-                    catch_up: queued.catch_up,
-                    coalesced: queued.coalesced,
-                };
-                report.started.push(self.begin(&slot, ctx)?);
-            }
-            let busy = self.busy(&id);
-            let Some(task) = self.task(&id) else { continue };
-            let state = ScheduleState {
-                automation: &task.id,
-                enabled: task.enabled,
-                spec: task.schedule,
-                overlap: task.overlap,
-                catch_up: task.catch_up,
-                anchor: task.anchor,
-                next_due: task.next_due,
-            };
-            let decision = evaluate(&state, now, busy);
-            if let Some(task) = self.task_mut(&id) {
-                task.next_due = decision.next_due;
-            }
-            match decision.action {
-                DueAction::Wait => {}
-                DueAction::Fire(slot) => report.started.push(self.begin(&slot, ctx)?),
-                DueAction::Queue(slot) => {
-                    if let Some(task) = self.task_mut(&id) {
-                        task.queued =
-                            Some(QueuedSlot { slot: slot.slot, catch_up: slot.catch_up, coalesced: slot.coalesced });
-                    }
-                    report.queued += 1;
-                }
-                DueAction::SkipOverlap { .. } => report.skipped_overlap += 1,
-                DueAction::SkipMissed { missed } => {
-                    report.skipped_missed = report.skipped_missed.saturating_add(missed)
-                }
-            }
+            self.start_queued(&id, &mut report, ctx)?;
+            self.apply_due(&id, now, &mut report, ctx)?;
         }
         self.persist(ctx)?;
         Ok(report)
@@ -455,6 +418,88 @@ impl AutomationService {
         if self.unsaved { self.persist(ctx) } else { Ok(()) }
     }
 
+    /// Starts the slot queued behind `id`'s last run once that run has ended. The slot leaves
+    /// the queue in the same write that records its run; if that write fails it stays queued.
+    fn start_queued(
+        &mut self,
+        id: &AutomationId,
+        report: &mut TickReport,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        if self.busy(id) != Busy::Idle {
+            return Ok(());
+        }
+        let Some(queued) = self.task_mut(id).and_then(|task| task.queued.take()) else { return Ok(()) };
+        let slot = DueSlot {
+            automation: id.clone(),
+            slot: queued.slot,
+            catch_up: queued.catch_up,
+            coalesced: queued.coalesced,
+        };
+        match self.begin(&slot, ctx) {
+            Ok(outcome) => {
+                report.started.push(outcome);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(task) = self.task_mut(id) {
+                    task.queued = Some(queued);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Applies `id`'s schedule decision at `now`. The due cursor moves in the same write that
+    /// records a fired slot's run; if that write fails the cursor is put back, so the slot is
+    /// still due on the next tick.
+    fn apply_due(
+        &mut self,
+        id: &AutomationId,
+        now: UtcTimestamp,
+        report: &mut TickReport,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let busy = self.busy(id);
+        let Some(task) = self.task(id) else { return Ok(()) };
+        let state = ScheduleState {
+            automation: &task.id,
+            enabled: task.enabled,
+            spec: task.schedule,
+            overlap: task.overlap,
+            catch_up: task.catch_up,
+            anchor: task.anchor,
+            next_due: task.next_due,
+        };
+        let previous_due = task.next_due;
+        let decision = evaluate(&state, now, busy);
+        if let Some(task) = self.task_mut(id) {
+            task.next_due = decision.next_due;
+        }
+        match decision.action {
+            DueAction::Wait => {}
+            DueAction::Fire(slot) => match self.begin(&slot, ctx) {
+                Ok(outcome) => report.started.push(outcome),
+                Err(error) => {
+                    if let Some(task) = self.task_mut(id) {
+                        task.next_due = previous_due;
+                    }
+                    return Err(error);
+                }
+            },
+            DueAction::Queue(slot) => {
+                if let Some(task) = self.task_mut(id) {
+                    task.queued =
+                        Some(QueuedSlot { slot: slot.slot, catch_up: slot.catch_up, coalesced: slot.coalesced });
+                }
+                report.queued += 1;
+            }
+            DueAction::SkipOverlap { .. } => report.skipped_overlap += 1,
+            DueAction::SkipMissed { missed } => report.skipped_missed = report.skipped_missed.saturating_add(missed),
+        }
+        Ok(())
+    }
+
     fn task_mut(&mut self, id: &AutomationId) -> Option<&mut AutomationTask> {
         self.document.tasks.iter_mut().find(|task| &task.id == id)
     }
@@ -464,14 +509,15 @@ impl AutomationService {
     }
 
     /// Switches the staged item to `steer` and reads where it stands. The switch's receipt
-    /// does not count: an item still queued is switched once more, and the next step follows
-    /// only what the probe shows.
+    /// does not count: an item still queued is switched once more and probed again, and the run
+    /// records what the latest probe shows, so a switch that took is Running at once.
     fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
         let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
         let _ = ctx.engine.steer(&staged);
-        let probe = ctx.engine.probe(&staged);
+        let mut probe = ctx.engine.probe(&staged);
         if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue }) {
             let _ = ctx.engine.steer(&staged);
+            probe = ctx.engine.probe(&staged);
         }
         self.apply_probe(run_id, probe, ctx);
     }

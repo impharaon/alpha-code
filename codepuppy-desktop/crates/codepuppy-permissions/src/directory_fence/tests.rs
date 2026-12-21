@@ -3,9 +3,10 @@
 
 use std::sync::Mutex;
 
-use codepuppy_contracts::primitives::AmbiguousCause;
+use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 
 use super::*;
+use crate::rules::{MatchPurpose, PolicySelector, RuleEffect};
 use crate::tests::support::{dir, target, write_facts};
 use crate::tests::{Fault, Recorder, clock, decision, fence, project, request};
 use crate::{Command, RequestKind};
@@ -133,7 +134,12 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
     assert_eq!(receipt.fingerprint, canonical_permission_fingerprint(&facts));
     assert_eq!(receipt.scope, project());
     let saved = world.engine.calls()[2].clone();
-    assert!(saved.contains("DirectoryScope") && saved.contains("/work/repo/out"), "{saved}");
+    // Saved as V1 does: the engine's `external_directory` action for the folder and below.
+    assert!(
+        saved.contains(r#"action: "external_directory""#) && saved.contains(r#"resource: "/work/repo/out/*""#),
+        "{saved}"
+    );
+    assert!(saved.contains(r#"saved_at: SavedAt("2023-11-14T22:13:20.000Z")"#), "{saved}");
     // The replay returns the receipt and touches nothing.
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Ok(receipt));
     assert_eq!(world.calls().len(), 6);
@@ -144,7 +150,19 @@ fn a_grant_restats_then_grants_saves_the_folder_rule_records_and_replies_once() 
         decide(&mut service, &world, &facts, &scope, "dec_1").unwrap();
         assert_eq!(world.calls(), ["restat", "grant", "awaiting", "once", "settled"], "{scope:?}: no folder rule");
     }
-    assert_eq!(folder_rule(&dir("/work/repo")).effect, RuleEffect::Allow);
+    let rule = folder_rule(&dir("/work/repo"), SavedAt::from_utc(UtcTimestamp::UNIX_EPOCH));
+    assert_eq!(rule.effect, RuleEffect::Allow);
+    let PolicySelector::Capability(grant) = &rule.selector else { panic!("{rule:?}") };
+    assert_eq!(
+        (grant.action.as_str(), grant.resource.as_str(), grant.exact),
+        ("external_directory", "/work/repo/*", false)
+    );
+    // It grants writes into the folder and below, never into a sibling sharing its prefix.
+    let below = write_facts(target("/work/repo/out/deep", "/work/repo/out/deep", 1, 2));
+    let beside = write_facts(target("/work/repo2", "/work/repo2", 1, 2));
+    assert!(rule.selector.matches(&write_facts(target("/work/repo", "/work/repo", 1, 2)), MatchPurpose::Grant));
+    assert!(rule.selector.matches(&below, MatchPurpose::Grant));
+    assert!(!rule.selector.matches(&beside, MatchPurpose::Grant));
 }
 
 #[test]

@@ -356,3 +356,152 @@ fn file_parts_reach_the_engine_in_draft_order() {
         [PromptPartSnapshotV1::File { mime: csv().mime, url: csv().url, filename: csv().filename }]
     );
 }
+
+#[test]
+fn ac08_a_late_snapshot_of_the_same_generation_never_rolls_the_timeline_back() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let inbox = |seq, event| live(1, seq, TimelineEvent::Inbox(event));
+    let turn = || Some(TurnId::new("turn_1").unwrap());
+    for event in [
+        inbox(4, InboxEvent::Enqueued { item: queued("in_1", "先这样") }),
+        inbox(5, InboxEvent::Enqueued { item: queued("in_2", "再那样") }),
+        live(1, 6, TimelineEvent::ExecutionStarted { turn_id: turn() }),
+        live(
+            1,
+            7,
+            TimelineEvent::PartUpserted {
+                message_id: mid("msg_a1"),
+                part_id: pid("prt_a1"),
+                part: PartPayload::Text(TextPart { text: String::from("第一段") }),
+            },
+        ),
+        live(
+            1,
+            8,
+            TimelineEvent::TextDelta {
+                message_id: mid("msg_a1"),
+                part_id: pid("prt_a1"),
+                delta: String::from("，第二段"),
+            },
+        ),
+        // Newer than the snapshot that is about to arrive late (seq 10).
+        live(1, 11, TimelineEvent::MessageRemoved { message_id: mid("msg_a0") }),
+        inbox(12, InboxEvent::Delivered { id: InboxItemId::new("in_1").unwrap() }),
+        live(1, 13, TimelineEvent::ExecutionIdle),
+        inbox(14, InboxEvent::Enqueued { item: queued("in_3", "第三条") }),
+        live(
+            1,
+            15,
+            TimelineEvent::TextDelta {
+                message_id: mid("msg_a1"),
+                part_id: pid("prt_a1"),
+                delta: String::from("，第三段"),
+            },
+        ),
+    ] {
+        assert_eq!(sessions.apply_live_event(s(), event), LiveOutcome::Applied);
+    }
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(timeline.last_seq(), Some(EventSeq::new(15)));
+
+    // The engine's history as of seq 10, read before seq 11 and delivered after seq 15. It holds
+    // the user message the live stream never carried.
+    let mut late = history(
+        1,
+        10,
+        vec![
+            message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")]),
+            message("msg_a0", MessageRole::Assistant, vec![text("prt_a0", "你好，有什么可以帮你？")]),
+            message("msg_u1", MessageRole::User, vec![text("prt_u1", "帮我写周报")]),
+            message("msg_a1", MessageRole::Assistant, vec![text("prt_a1", "第一段，第二段")]),
+        ],
+        HistoryExecution::Running { turn_id: turn() },
+    );
+    late.inbox = vec![queued("in_1", "先这样"), queued("in_2", "再那样")];
+    sessions.apply_history(s(), late).unwrap();
+
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_u1", "msg_a1"], "the missing history is merged in");
+    assert!(timeline.message(&mid("msg_a0")).is_none(), "a message removed at seq 11 stays removed");
+    assert_eq!(text_of(&sessions, "ses_1", "msg_a1", "prt_a1"), "第一段，第二段，第三段");
+    assert_eq!(timeline.status(), &ExecutionStatus::Idle, "the turn ended at seq 13");
+    assert_eq!(
+        timeline.dock().queue(),
+        [queued("in_2", "再那样"), queued("in_3", "第三条")],
+        "in_1 was delivered at seq 12; in_3 was queued at seq 14"
+    );
+    assert_eq!(timeline.last_seq(), Some(EventSeq::new(15)), "the sequence does not move back");
+
+    // The stream goes on from where it was: an event the snapshot covers is dropped, and so is a
+    // replay of an event already applied; the next one applies.
+    let started_again = TimelineEvent::ExecutionStarted { turn_id: turn() };
+    assert_eq!(sessions.apply_live_event(s(), live(1, 9, started_again)), LiveOutcome::DroppedOutOfOrder);
+    let delivered_again = InboxEvent::Enqueued { item: queued("in_1", "先这样") };
+    assert_eq!(sessions.apply_live_event(s(), inbox(12, delivered_again)), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(timeline_status(&sessions), ExecutionStatus::Idle);
+    let next = TimelineEvent::ExecutionStarted { turn_id: Some(TurnId::new("turn_2").unwrap()) };
+    assert_eq!(sessions.apply_live_event(s(), live(1, 16, next)), LiveOutcome::Applied);
+    assert_eq!(sessions.snapshot().timeline(&s()).unwrap().last_seq(), Some(EventSeq::new(16)));
+}
+
+#[test]
+fn ac08_a_late_snapshot_after_a_reconnect_shows_what_the_engine_reported_last() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    sessions.apply_live_event(s(), live(1, 4, TimelineEvent::ExecutionStarted { turn_id: None }));
+    sessions.apply_live_event(s(), live(1, 6, TimelineEvent::ExecutionIdle));
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
+    let queued_later = TimelineEvent::Inbox(InboxEvent::Enqueued { item: queued("in_9", "补充") });
+    assert_eq!(sessions.apply_live_event(s(), live(1, 7, queued_later)), LiveOutcome::Buffered);
+
+    // A snapshot read at seq 5, while the turn still ran.
+    let late = history(
+        1,
+        5,
+        vec![message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")])],
+        HistoryExecution::Running { turn_id: None },
+    );
+    let report = sessions.apply_history(s(), late).unwrap();
+    assert_eq!(report.applied_buffered, 1);
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(timeline.status(), &ExecutionStatus::Idle, "the idle report of seq 6 is not rolled back");
+    assert!(!timeline.awaiting_snapshot());
+    assert_eq!(timeline.dock().queue(), [queued("in_9", "补充")]);
+    assert_eq!(timeline.last_seq(), Some(EventSeq::new(7)));
+
+    // A newer snapshot of the same generation still decides the status.
+    let newer = history(1, 20, Vec::new(), HistoryExecution::Running { turn_id: None });
+    sessions.apply_history(s(), newer).unwrap();
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(timeline.status(), &ExecutionStatus::Running { turn_id: None });
+    assert!(timeline.dock().queue().is_empty(), "the newer snapshot no longer holds in_9");
+    assert_eq!(timeline.last_seq(), Some(EventSeq::new(20)));
+}
+
+fn timeline_status(sessions: &SessionService) -> ExecutionStatus {
+    sessions.snapshot().timeline(&session("ses_1")).unwrap().status().clone()
+}
+
+#[test]
+fn ac08_snapshots_arriving_out_of_order_keep_the_newer_coverage() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let both = || {
+        vec![
+            message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")]),
+            message("msg_a0", MessageRole::Assistant, vec![text("prt_a0", "你好，有什么可以帮你？")]),
+        ]
+    };
+    sessions.apply_history(s(), history(1, 20, both(), HistoryExecution::Idle)).unwrap();
+    sessions.apply_history(s(), history(1, 10, both(), HistoryExecution::Idle)).unwrap();
+    // A replay of an event the seq-20 snapshot already covers is not applied again.
+    let replayed = TimelineEvent::MessageRemoved { message_id: mid("msg_a0") };
+    assert_eq!(sessions.apply_live_event(s(), live(1, 15, replayed)), LiveOutcome::DroppedOutOfOrder);
+    assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_a0"]);
+    assert_eq!(sessions.snapshot().timeline(&s()).unwrap().last_seq(), Some(EventSeq::new(20)));
+}

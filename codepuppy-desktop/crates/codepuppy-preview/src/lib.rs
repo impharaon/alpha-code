@@ -37,7 +37,7 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind,
 };
-pub use service::{MAX_HISTORY, MAX_TEXT_PREVIEW_BYTES, PreviewService};
+pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewService};
 
 use codepuppy_contracts::entities::{
     A11yNodeKey, AccountEpoch, CanonicalDirectory, EngineGeneration, McpAppViewId, PreviewResourceRef, SurfaceMode,

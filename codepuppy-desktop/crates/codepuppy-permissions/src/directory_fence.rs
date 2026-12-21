@@ -16,7 +16,7 @@ use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint, path_within};
-use crate::rules::{CapabilityRule, PolicySelector, RuleEffect};
+use crate::rules::{CapabilityGrant, CapabilityRule, EXTERNAL_DIRECTORY_ACTION, SavedAt};
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown.
@@ -104,13 +104,15 @@ pub trait DirectoryApprovalPorts: Send + Sync {
     ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
-/// The rule that remembers a folder grant.
-pub fn folder_rule(directory: &CanonicalDirectory) -> CapabilityRule {
-    CapabilityRule {
-        selector: PolicySelector::DirectoryScope(directory.clone()),
-        effect: RuleEffect::Allow,
-        binding_evidence_digest: None,
-    }
+/// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
+/// action for the directory and everything below it (`<directory>/*`).
+pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> CapabilityRule {
+    CapabilityRule::from(CapabilityGrant {
+        action: EXTERNAL_DIRECTORY_ACTION.to_owned(),
+        resource: format!("{}/*", directory.as_str().trim_end_matches('/')),
+        exact: false,
+        saved_at,
+    })
 }
 
 /// One user decision on a directory-write card.
@@ -170,7 +172,12 @@ impl PermissionsService {
                 Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
             }
             if is_persistent(decision.scope)
-                && directory.persist_folder_rule(decision.scope, &folder_rule(&shown.canonical_dir)).is_err()
+                && directory
+                    .persist_folder_rule(
+                        decision.scope,
+                        &folder_rule(&shown.canonical_dir, SavedAt::from_utc(clock.now_utc())),
+                    )
+                    .is_err()
             {
                 // The fence grant cannot be withdrawn; a retry grants again and saves again first.
                 return Err(DomainError::SaveFailed);

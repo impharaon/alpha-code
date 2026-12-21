@@ -11,14 +11,14 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::entities::{CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
 };
 
-use crate::dock::request_stop;
+use crate::dock::{CancelQueuedRequest, request_stop};
 use crate::media_prefetch::classify_attachment;
 use crate::prompt::{PromptInput, PromptOrigin, prepare_submission};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -127,6 +127,17 @@ impl SessionService {
             }
         }
         Ok(&self.snapshot)
+    }
+
+    /// The request that withdraws a queued follow-up of `session`. Nothing changes here: the item
+    /// leaves the queue when the engine reports it cancelled.
+    pub fn request_cancel_queued(
+        &self,
+        session: &SessionId,
+        item: &InboxItemId,
+    ) -> Result<CancelQueuedRequest, DomainError> {
+        let timeline = self.snapshot.timelines.get(session).ok_or(DomainError::UnknownSession)?;
+        timeline.dock().request_cancel(session, item).map_err(DomainError::Dock)
     }
 
     /// Applies one live event to the session's timeline. A user message it reports settles the

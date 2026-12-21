@@ -743,16 +743,36 @@ fn cancel_and_close_stop_the_read() {
 }
 
 #[test]
-fn history_keeps_the_most_recent_entries() {
+fn history_keeps_every_entry_and_each_step_back_is_authorised_again() {
+    const ENTRIES: usize = 100;
     let adapter = Adapter::default();
+    for index in 0..ENTRIES {
+        serve_file(&adapter, &format!("f{index}.txt"), b"x");
+    }
     let mut service = service_in_workspace(&adapter);
-    for index in 0..MAX_HISTORY + 3 {
+    for index in 0..ENTRIES {
         open(&mut service, &adapter, file(&format!("f{index}.txt")));
     }
     let pane = service.pane(WINDOW).unwrap();
-    assert_eq!(pane.history.len(), MAX_HISTORY);
-    assert_eq!(pane.history[0].resource, file("f3.txt"));
-    assert_eq!(pane.cursor, Some(MAX_HISTORY - 1));
+    assert_eq!(pane.history.len(), ENTRIES, "no entry is forgotten");
+    assert_eq!(pane.history[0].resource, file("f0.txt"));
+    assert_eq!(pane.cursor, Some(ENTRIES - 1));
+    adapter.take_asked();
+
+    for index in (0..ENTRIES - 1).rev() {
+        let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+        let entry = file(&format!("f{index}.txt"));
+        assert_eq!(adapter.take_asked(), std::slice::from_ref(&entry), "step back to {index} asks again");
+        assert_eq!(fetch_of(&back).1.resource, entry);
+    }
+    assert_eq!(service.pane(WINDOW).unwrap().cursor, Some(0));
+    assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "the first entry is read again");
+    assert_eq!(service.apply(Command::Back { window: WINDOW }, &adapter), Err(DomainError::NoHistory));
+
+    // The oldest entry is still refused once its access is gone.
+    adapter.revoke(&file("f0.txt"));
+    service.apply(Command::Reauthorise, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
 }
 
 #[test]

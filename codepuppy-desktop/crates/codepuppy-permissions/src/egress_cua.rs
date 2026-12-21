@@ -1,8 +1,9 @@
 //! Outbound egress policy and computer-use (`cua-driver`) authorization.
 //!
-//! **Egress.** Persistent site rules (`Allow` / `Ask` / `Deny` per host, optionally per port) are
-//! a typed view of the [`PolicySelector::EgressHost`] rules in the capability rules document, so
-//! a site rule has exactly one persisted home. Every admitted tunnel holds an ephemeral
+//! **Egress.** Site rules (`Allow` / `Ask` / `Deny` per host, optionally per port) are a typed
+//! view of the [`PolicySelector::EgressHost`] rules of a rule list. They are not saved in the
+//! capability rules document, whose V1 format holds only `allow` grants of engine permission
+//! actions; V1 keeps approved sites in a document of their own. Every admitted tunnel holds an ephemeral
 //! [`EgressPass`] bound to a lease, the identity fence and an expiry. Changing or revoking a rule
 //! re-checks every open pass against the new rule set, and advancing the fence drops every pass
 //! of the old identity; both return the exact leases whose `CONNECT` tunnels the proxy must close.

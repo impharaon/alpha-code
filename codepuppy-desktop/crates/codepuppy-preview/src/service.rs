@@ -23,8 +23,6 @@ use crate::{
     PreviewFailure, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
 };
 
-/// Most entries a pane remembers; the oldest is forgotten first.
-pub const MAX_HISTORY: usize = 64;
 /// Most bytes of a text entry shown; the rest is still read and verified.
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
@@ -237,11 +235,9 @@ impl PreviewService {
         if pane.current() != Some(&resource) {
             let keep = pane.cursor.map_or(0, |cursor| cursor.saturating_add(1));
             pane.history.truncate(keep);
+            // No count or age limit (`preview-history.ts`): every entry stays reopenable, and each
+            // reopening is authorised again.
             pane.history.push(PreviewDescriptor { resource });
-            if pane.history.len() > MAX_HISTORY {
-                let excess = pane.history.len() - MAX_HISTORY;
-                pane.history.drain(..excess);
-            }
             pane.cursor = pane.history.len().checked_sub(1);
         }
         self.navigate(window, ports, out);

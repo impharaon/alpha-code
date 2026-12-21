@@ -24,7 +24,7 @@ use codepuppy_contracts::session::{
     AmbiguousSendCause, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
 };
 
-pub use dock::{DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,
@@ -35,7 +35,7 @@ pub use service::{SessionService, SubmitOutcome};
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
-pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet};
+pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows
 /// never overwrite or clear each other's drafts.

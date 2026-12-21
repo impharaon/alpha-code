@@ -46,10 +46,15 @@ ui_mac_run_group() {
 # 独占工作持排他锁。锁属于本 bash 进程打开的那个文件,进程退出(含 SIGKILL)时由内核释放 —— 没有 PID 文件,
 # 也就没有要回收的过期锁、没有 PID 复用。子进程一律不继承锁 fd(run_group 带 9>&-),残留子进程不会替死掉的 runner 占锁。
 # 无死锁:一个 runner 任一时刻至多持一把锁,从共享转独占时先放掉共享锁再等(不持有着等待);探针不持锁。
-# 没设 GATE_REPORT_DIR(直接手跑单个 runner)⇒ 没有兄弟,不加锁。
-runner_lock_file=""
+# 没设 GATE_REPORT_DIR(例如直接 `affected-tests run`)时兄弟 runner 照样并行:它们都是同一个 affected-tests 进程用
+# Popen 直接起的子进程,共享 $PPID,锁按它放在 TMPDIR 下。那个父进程在全部 runner 退出前一直活着,它的 PID 不会被别的
+# 进程同时占用;同号旧文件只是一个空文件,flock 状态不随文件保存,复用无害。这个文件不删:兄弟还在用时删掉,
+# 新来的 runner 会建出另一个文件、拿到另一把锁,独占就失效了。手跑单个 runner 时它独自持锁,没有区别。
 if [ -n "${GATE_REPORT_DIR:-}" ]; then
   runner_lock_file="$GATE_REPORT_DIR/.active-runners/lock"
+else
+  runner_lock_tmp="${TMPDIR:-/tmp}"
+  runner_lock_file="${runner_lock_tmp%/}/codepuppy-gate-lock-$PPID/lock"
 fi
 runner_unlock() { exec 9>&-; }
 runner_lock() { # shared | exclusive:放掉手上的锁,再阻塞到拿到这一种

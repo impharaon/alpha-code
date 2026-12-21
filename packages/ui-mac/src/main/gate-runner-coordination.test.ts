@@ -15,7 +15,7 @@
 // 删掉本文件会失去什么:「独占」只剩脚本注释里的一句话;把锁写坏、漏掉打包门、或忘了等探针,都不会有任何东西变红。
 
 import { afterAll, describe, expect, test } from "bun:test"
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
@@ -23,7 +23,8 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..", "..")
 const RUNNER = "scripts/bun-test-ui-mac.sh"
 const COPIED = [RUNNER, "scripts/bun-test-floor.sh", "scripts/junit-split-layers.py", "scripts/known-fails-compare.py", ".gate-tests"]
 /** 生产脚本里打开锁的那一行;控制臂把它换成空,等于没有锁。 */
-const LOCK_LINE = 'runner_lock_file="$GATE_REPORT_DIR/.active-runners/lock"'
+// 控制臂在这一行前面插一句 runner_lock_file="",两种定位(有无 GATE_REPORT_DIR)下锁都关掉。
+const LOCK_OFF_ANCHOR = "runner_unlock() { exec 9>&-; }"
 
 type GateRunner = { step?: string; root: string; command: string[] }
 const GATE_TESTS = JSON.parse(readFileSync(resolve(REPO_ROOT, ".gate-tests"), "utf8")) as { parallel?: number; runners: GateRunner[] }
@@ -111,8 +112,8 @@ function makeRepo(opts: { lock: boolean }) {
   }
   if (!opts.lock) {
     const runner = readFileSync(join(root, RUNNER), "utf8")
-    expect(runner.includes(LOCK_LINE), `${RUNNER} 里找不到打开锁的那一行 —— 控制臂会变成空对空`).toBe(true)
-    writeFileSync(join(root, RUNNER), runner.replace(LOCK_LINE, 'runner_lock_file=""'))
+    expect(runner.includes(LOCK_OFF_ANCHOR), `${RUNNER} 里找不到 ${LOCK_OFF_ANCHOR} —— 控制臂会变成空对空`).toBe(true)
+    writeFileSync(join(root, RUNNER), runner.replace(LOCK_OFF_ANCHOR, `runner_lock_file=""\n${LOCK_OFF_ANCHOR}`))
   }
   writeFileSync(join(root, "scripts/known-fails.tsv"), "# empty: the fixture's fake bun reports no failures\n")
   for (const rel of FIXTURE_FILES) {
@@ -127,9 +128,11 @@ function makeRepo(opts: { lock: boolean }) {
   for (const d of ["active", "arrived"]) mkdirSync(join(sim, d), { recursive: true })
   const reports = join(root, ".reports")
   mkdirSync(reports)
+  const tmp = join(root, ".tmp") // runner 的 TMPDIR:没设 GATE_REPORT_DIR 时锁落在这里,各场景互不相干
+  mkdirSync(tmp)
   const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root, env: cleanEnv() })
   expect(init.exitCode).toBe(0)
-  return { root, bin, sim, reports }
+  return { root, bin, sim, reports, tmp }
 }
 
 /** 父进程(本仓的门)可能带着自己的报告目录、探针、git 钩子变量 —— 一个都不许漏进夹具。 */
@@ -194,13 +197,18 @@ function sleeper(seconds: number) {
   return Bun.spawn(["sleep", String(seconds)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" })
 }
 
-/** 主场景:ext / core / ui-mac(非引擎 + 真引擎)同时起;非引擎组过栅栏后起打包门;第一段独占开跑时再起一个晚到的兄弟。 */
-async function scenario(repo: Repo, probeSeconds: number) {
+/**
+ * 主场景:ext / core / ui-mac(非引擎 + 真引擎)同时起;非引擎组过栅栏后起打包门;第一段独占开跑时再起一个晚到的兄弟。
+ * reportDir=false:不设 GATE_REPORT_DIR(直接 `affected-tests run`)。runner 都由本测试进程直接起,与 affected-tests
+ * 用 Popen 直接起它们一样,共享同一个父进程。
+ */
+async function scenario(repo: Repo, probeSeconds: number, opts: { reportDir: boolean } = { reportDir: true }) {
   const probe = sleeper(probeSeconds)
   const env = {
     ...cleanEnv(),
     PATH: `${repo.bin}:${process.env.PATH ?? ""}`,
-    GATE_REPORT_DIR: repo.reports,
+    TMPDIR: repo.tmp,
+    ...(opts.reportDir ? { GATE_REPORT_DIR: repo.reports } : {}),
     CODEPUPPY_TEST_FULL: "0",
     CODEPUPPY_TEST_PROBE_PIDS: String(probe.pid),
     SIM: repo.sim,
@@ -261,6 +269,17 @@ describe("#2042 兄弟 runner 协调(scripts/bun-test-ui-mac.sh)", () => {
     for (const r of results) expect(r.code, `${r.step} 退出码\n${r.output}\n${log}`).toBe(0)
     expect(log.split("\n").filter((l) => l.startsWith("VIOLATION")), log).toEqual([])
     expect(log.match(/^start exclusive /gm)?.length, log).toBe(2)
+  })
+
+  test("没设 GATE_REPORT_DIR ⇒ 同一父进程起的兄弟 runner 仍共用一把锁,独占照样成立", { timeout: 180_000 }, async () => {
+    const repo = makeRepo({ lock: true })
+    const { results, log } = await scenario(repo, 1, { reportDir: false })
+    for (const r of results) expect(r.code, `${r.step} 退出码\n${r.output}\n${log}`).toBe(0)
+    expect(log.split("\n").filter((l) => l.startsWith("VIOLATION")), log).toEqual([])
+    expect(log.match(/^start exclusive /gm)?.length, log).toBe(2)
+    // 锁按父进程定位:runner 的 $PPID 就是本测试进程。
+    expect(existsSync(join(repo.tmp, `codepuppy-gate-lock-${process.pid}`, "lock")), log).toBe(true)
+    expect(readdirSync(repo.reports), "没设 GATE_REPORT_DIR 时不该往报告目录里写东西").toEqual([])
   })
 
   test("控制臂:同一场景、同一夹具,只把锁关掉 ⇒ 记出重叠(夹具测得出这个已知的坏)", { timeout: 180_000 }, async () => {

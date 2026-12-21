@@ -7,10 +7,11 @@ use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor, Redacted, Sha256
 
 use super::{FakeAccount, Harness, epoch, job};
 use crate::DomainError;
-use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome};
+use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome, ReconcileFinding};
 use crate::limits::{CheckedLimits, PayloadRejection};
 use crate::tools::{
-    CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, UploadConsentLedger, UploadIntent,
+    CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, UploadConsentLedger,
+    UploadIntent,
 };
 use crate::video_archive::{
     ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
@@ -123,7 +124,119 @@ fn another_accounts_video_job_is_never_resumed() {
         recovery.complete(&mut restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
         Err(DomainError::StaleEpoch)
     );
-    assert!(recovery.cached(&clip()).is_none());
+    assert!(recovery.cached(epoch(1), &clip()).is_none());
+    assert!(recovery.cached(epoch(2), &clip()).is_none());
+}
+
+fn ambiguous_timeout() -> Result<CloudAnswer, codepuppy_contracts::primitives::MutationFailure<crate::CloudFailure>> {
+    Err(codepuppy_contracts::primitives::MutationFailure::Ambiguous {
+        correlation_id: String::from("video"),
+        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+    })
+}
+
+#[test]
+fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatched_again() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    // The submission and the lookup after it both time out: the platform may hold the request.
+    h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::Unreachable { cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout });
+    let outcome = jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "{outcome:?}");
+    let first = h.transport.sent(0);
+    let request_id = first.request_id().clone();
+    let idempotency_key = IdempotencyKey::for_request(&request_id);
+    assert_eq!(first.idempotency_key(), Some(&idempotency_key));
+    let reconcile =
+        VideoPlan::ReconcileByRequestId { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() };
+
+    let recovery = VideoCloudRecovery::new(8);
+    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), reconcile, "asking again never mints a billable request");
+    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, epoch(1), &clip()), reconcile, "nor after a restart");
+    let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
+    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch, "another account owns nothing here");
+
+    // Only a read-only lookup proving the platform never received the request allows a resend,
+    // and the resend keeps the request id and the idempotency key.
+    h.transport.find(ReconcileFinding::NotReceived);
+    assert_eq!(
+        restarted.reconcile(&request_id, &h.ctx()).unwrap(),
+        DispatchOutcome::NotReceived { request_id: request_id.clone() }
+    );
+    assert_eq!(
+        recovery.plan(&restarted, epoch(1), &clip()),
+        VideoPlan::ResendNotReceived { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() }
+    );
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    restarted.resend_not_received(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
+    let resent = h.transport.sent(1);
+    assert_eq!((resent.request_id(), resent.idempotency_key()), (&request_id, Some(&idempotency_key)));
+    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(h.transport.send_count(), 2);
+    assert_eq!(h.transport.lookup_count(), 2);
+}
+
+#[test]
+fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
+    use crate::jobs::{PendingRun, PendingRunsDocument, PendingState};
+    let h = Harness::new(1);
+    let request_id = RequestId::new("req_video").unwrap();
+    let document = PendingRunsDocument {
+        runs: vec![PendingRun {
+            request_id: request_id.clone(),
+            epoch: epoch(1),
+            tool: FirstPartyCloudTool::VideoUnderstand,
+            idempotency_key: IdempotencyKey::for_request(&request_id),
+            created_at: UtcTimestamp::from_epoch_millis(1),
+            body_digest: Sha256Digest::hash_bytes(br#"{"question":"q"}"#),
+            state: PendingState::PreCommitted,
+            video: Some(clip()),
+        }],
+        ..PendingRunsDocument::default()
+    };
+    h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(
+        VideoCloudRecovery::new(1).plan(&jobs, epoch(1), &clip()),
+        VideoPlan::ReconcileByRequestId {
+            request_id: request_id.clone(),
+            idempotency_key: IdempotencyKey::for_request(&request_id)
+        }
+    );
+}
+
+#[test]
+fn a_transcript_is_only_served_to_the_account_that_paid_for_it() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    let mut recovery = VideoCloudRecovery::new(8);
+    let transcript = recovery.complete(&mut jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
+
+    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), VideoPlan::UseCached(transcript.clone()));
+    assert_eq!(
+        recovery.plan(&jobs, epoch(2), &clip()),
+        VideoPlan::Dispatch,
+        "account B never sees account A's footage"
+    );
+    assert!(recovery.cached(epoch(2), &clip()).is_none());
+    assert_eq!(recovery.cached(epoch(1), &clip()), Some(&transcript));
+
+    h.account.switch_to(2);
+    recovery.account_changed(epoch(2));
+    assert!(recovery.cached(epoch(1), &clip()).is_none(), "an earlier account's transcripts are dropped");
 }
 
 fn turn(text: &str) -> ChatArchiveTurn {

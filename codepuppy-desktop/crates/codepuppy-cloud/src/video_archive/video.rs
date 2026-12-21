@@ -1,8 +1,11 @@
 //! Video understanding recovery (writer `video-cloud-recovery`). An in-flight video job is a
 //! ledgered run carrying its [`VideoSource`]; after a restart it is resumed by
-//! `(AccountEpoch, Sha256Digest, CloudJobId)` instead of being dispatched again. Finished
-//! transcripts are cached by source digest and range, so asking about the same footage again
-//! reuses the answer rather than paying for it twice.
+//! `(AccountEpoch, Sha256Digest, CloudJobId)` instead of being dispatched again. A request whose
+//! outcome is unknown is looked up by its request id, never replaced by a new billable request;
+//! only one the cloud confirmed it never received is resent, with the same request id and
+//! idempotency key. Finished transcripts are cached per account epoch by source digest and range,
+//! so asking about the same footage again reuses the answer rather than paying for it twice, and
+//! one account's transcripts are never served to another.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -11,8 +14,8 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
-use crate::jobs::{CloudContext, CloudJobService, PendingState};
-use crate::tools::FirstPartyCloudTool;
+use crate::jobs::{CloudContext, CloudJobService, PendingRun, PendingState};
+use crate::tools::{FirstPartyCloudTool, IdempotencyKey};
 
 /// A half-open range of the source video in milliseconds; `start_ms < end_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,6 +82,12 @@ pub enum VideoPlan {
     UseCached(VideoTranscript),
     /// A job for the same footage is already running under this account; follow it.
     AttachInflight { job: CloudJobId },
+    /// A request for the same footage under this account was ledgered but its outcome is
+    /// unknown. Look it up read-only by its request id; no new request is minted for it.
+    ReconcileByRequestId { request_id: RequestId, idempotency_key: IdempotencyKey },
+    /// The cloud confirmed it never received the earlier request for the same footage. It may
+    /// be resent, on the user's request, with the same request id and idempotency key.
+    ResendNotReceived { request_id: RequestId, idempotency_key: IdempotencyKey },
     /// Nothing known; dispatch a new job.
     Dispatch,
 }
@@ -121,11 +130,14 @@ pub fn decode_video_result(bytes: &[u8], range: SourceRange) -> Result<VideoTran
     })
 }
 
+/// A cached transcript belongs to the account epoch that paid for it.
+type CacheKey = (AccountEpoch, VideoSource);
+
 /// Video recovery state: the transcript cache. In-flight jobs live in the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoCloudRecovery {
-    transcripts: BTreeMap<VideoSource, VideoTranscript>,
-    order: VecDeque<VideoSource>,
+    transcripts: BTreeMap<CacheKey, VideoTranscript>,
+    order: VecDeque<CacheKey>,
     capacity: usize,
 }
 
@@ -135,19 +147,56 @@ impl VideoCloudRecovery {
         Self { transcripts: BTreeMap::new(), order: VecDeque::new(), capacity: capacity.max(1) }
     }
 
-    pub fn cached(&self, source: &VideoSource) -> Option<&VideoTranscript> {
-        self.transcripts.get(source)
+    /// The transcript `epoch`'s account paid for, if it is still cached.
+    pub fn cached(&self, epoch: AccountEpoch, source: &VideoSource) -> Option<&VideoTranscript> {
+        self.transcripts.get(&(epoch, *source))
     }
 
-    /// Decides how to answer a question about `source` under `epoch`.
+    /// The account changed to `epoch`: transcripts of every other epoch are dropped.
+    pub fn account_changed(&mut self, epoch: AccountEpoch) {
+        self.transcripts.retain(|(owner, _), _| *owner == epoch);
+        self.order.retain(|(owner, _)| *owner == epoch);
+    }
+
+    /// Decides how to answer a question about `source` under `epoch`. A ledgered request for the
+    /// same footage is always followed: an accepted job is attached, an unknown outcome is looked
+    /// up and a request the cloud never received is resent as it was. Only footage with no run of
+    /// this account is dispatched anew.
     pub fn plan(&self, jobs: &CloudJobService, epoch: AccountEpoch, source: &VideoSource) -> VideoPlan {
-        if let Some(transcript) = self.cached(source) {
+        if let Some(transcript) = self.cached(epoch, source) {
             return VideoPlan::UseCached(transcript.clone());
         }
-        self.resumable(jobs, epoch)
-            .into_iter()
-            .find(|resumable| &resumable.source == source)
-            .map_or(VideoPlan::Dispatch, |resumable| VideoPlan::AttachInflight { job: resumable.job })
+        let runs: Vec<&PendingRun> = jobs
+            .runs()
+            .iter()
+            .filter(|run| run.epoch == epoch && run.tool == FirstPartyCloudTool::VideoUnderstand)
+            .filter(|run| run.video.as_ref() == Some(source))
+            .collect();
+        let accepted = runs.iter().find_map(|run| match &run.state {
+            PendingState::Accepted { job, .. } => Some(VideoPlan::AttachInflight { job: job.clone() }),
+            _ => None,
+        });
+        let unknown = || {
+            runs.iter().find_map(|run| match run.state {
+                PendingState::PreCommitted | PendingState::Unconfirmed { .. } => {
+                    Some(VideoPlan::ReconcileByRequestId {
+                        request_id: run.request_id.clone(),
+                        idempotency_key: run.idempotency_key.clone(),
+                    })
+                }
+                _ => None,
+            })
+        };
+        let not_received = || {
+            runs.iter().find_map(|run| match run.state {
+                PendingState::NotReceived => Some(VideoPlan::ResendNotReceived {
+                    request_id: run.request_id.clone(),
+                    idempotency_key: run.idempotency_key.clone(),
+                }),
+                _ => None,
+            })
+        };
+        accepted.or_else(unknown).or_else(not_received).unwrap_or(VideoPlan::Dispatch)
     }
 
     /// Accepted video jobs of `epoch`. Runs of earlier accounts are frozen and never listed.
@@ -173,22 +222,17 @@ impl VideoCloudRecovery {
         result: &[u8],
         ctx: &CloudContext<'_>,
     ) -> Result<VideoTranscript, DomainError> {
-        let source = jobs
-            .runs()
-            .iter()
-            .find(|run| run.job() == Some(job))
-            .ok_or(DomainError::UnknownJob)?
-            .video
-            .ok_or(DomainError::InvalidCall)?;
+        let run = jobs.runs().iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+        let (epoch, source) = (run.epoch, run.video.ok_or(DomainError::InvalidCall)?);
         let transcript = decode_video_result(result, source.range)?;
         jobs.settle_job(job, ctx)?;
-        self.insert(source, transcript.clone());
+        self.insert((epoch, source), transcript.clone());
         Ok(transcript)
     }
 
-    fn insert(&mut self, source: VideoSource, transcript: VideoTranscript) {
-        if self.transcripts.insert(source, transcript).is_none() {
-            self.order.push_back(source);
+    fn insert(&mut self, key: CacheKey, transcript: VideoTranscript) {
+        if self.transcripts.insert(key, transcript).is_none() {
+            self.order.push_back(key);
         }
         while self.order.len() > self.capacity {
             if let Some(oldest) = self.order.pop_front() {

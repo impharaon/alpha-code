@@ -5,7 +5,29 @@
 //! data: it performs no I/O and can be inspected headlessly in tests. Keyboard behaviour
 //! follows Rune's headless WAI-ARIA primitives; rendering the tree with Rune is this crate's
 //! job alone (T02). Features never depend on Rune directly.
+//!
+//! - [`theme`]: the CodePuppy [`DesktopTheme`] (light and dark palettes, type scale).
+//! - [`i18n`]: the typed [`I18nCatalog`] over the closed [`Message`] set.
+//! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
+//! - [`timeline`]: the six-milestone [`StartupTimeline`].
+//! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
 #![forbid(unsafe_code)]
+
+pub mod commands;
+pub mod i18n;
+pub mod render;
+pub mod theme;
+pub mod timeline;
+pub mod widgets;
+
+pub use commands::{Command, CommandRegistry, InvalidKeybind, KeybindConflict};
+pub use i18n::{I18nCatalog, Locale, Message};
+pub use render::{RenderContext, UiIntent, option_key, render_node};
+pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
+pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
+pub use widgets::{
+    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, switch_control, text_preview_box,
+};
 
 use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError};
 use rune_headless::list_nav::{NavAction, NavPolicy};
@@ -22,6 +44,33 @@ pub enum Role {
     Option,
     Textbox,
     Status,
+    Alert,
+    Radio,
+    Tab,
+    TabList,
+    TabPanel,
+}
+
+impl Role {
+    /// WAI-ARIA role name given to the rendered element.
+    pub const fn aria(self) -> &'static str {
+        match self {
+            Self::Group => "group",
+            Self::Heading => "heading",
+            Self::Text => "text",
+            Self::Button => "button",
+            Self::Switch => "switch",
+            Self::Listbox => "listbox",
+            Self::Option => "option",
+            Self::Textbox => "textbox",
+            Self::Status => "status",
+            Self::Alert => "alert",
+            Self::Radio => "radio",
+            Self::Tab => "tab",
+            Self::TabList => "tablist",
+            Self::TabPanel => "tabpanel",
+        }
+    }
 }
 
 /// One choice of a selection list.

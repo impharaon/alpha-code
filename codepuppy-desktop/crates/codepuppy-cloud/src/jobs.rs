@@ -4,9 +4,10 @@
 //! A billable call is written to the ledger before it is sent. When its answer is lost the
 //! domain asks the cloud, read-only, what it recorded for the request id; it never sends the
 //! request again on its own, and never under a new id. A request the cloud provably never
-//! received may be resent by the user with the same id and idempotency key. When the account
-//! changes, runs of the earlier epoch are frozen: they are never polled, resent or allowed to
-//! attach artifacts under the new account.
+//! received may be resent by the user with the same id and idempotency key. A new call never
+//! takes a request id a ledgered run holds, and an answer never rebinds a run to another job.
+//! When the account changes, runs of the earlier epoch are frozen: they are never polled,
+//! resent or allowed to attach artifacts under the new account.
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
@@ -99,6 +100,17 @@ pub enum PendingState {
     },
 }
 
+impl PendingState {
+    /// The job this state binds its request to, if any.
+    pub const fn job(&self) -> Option<&CloudJobId> {
+        match self {
+            Self::Accepted { job, .. } => Some(job),
+            Self::Frozen { job } => job.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 /// One ledgered billable request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -117,12 +129,8 @@ pub struct PendingRun {
 
 impl PendingRun {
     /// The accepted job, if any.
-    pub fn job(&self) -> Option<&CloudJobId> {
-        match &self.state {
-            PendingState::Accepted { job, .. } => Some(job),
-            PendingState::Frozen { job } => job.as_ref(),
-            _ => None,
-        }
+    pub const fn job(&self) -> Option<&CloudJobId> {
+        self.state.job()
     }
 
     pub const fn is_frozen(&self) -> bool {
@@ -179,6 +187,9 @@ pub struct RecoveryReport {
     pub frozen: usize,
     /// Runs of the current epoch looked up read-only, with their new standing.
     pub reconciled: Vec<DispatchOutcome>,
+    /// Lookups whose answer contradicted the job a run is bound to; those runs were left as
+    /// they were.
+    pub conflicts: Vec<DomainError>,
 }
 
 /// The ports one cloud operation uses.
@@ -254,7 +265,7 @@ impl CloudJobService {
     ) -> Result<DispatchOutcome, DomainError> {
         let epoch = ctx.account.current_epoch();
         self.fence(epoch, ctx.storage);
-        let request_id = ctx.ids.mint_request_id()?;
+        let request_id = self.mint_free_request_id(ctx.ids)?;
         let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
         if call.tool.is_billable() {
             let idempotency_key = IdempotencyKey::for_request(&request_id);
@@ -274,7 +285,7 @@ impl CloudJobService {
             }
         }
         let answer = ctx.transport.send(&request);
-        Ok(self.settle_answer(&request, answer, ctx))
+        self.settle_answer(&request, answer, ctx)
     }
 
     /// Looks up a kept run read-only. Never sends the request.
@@ -292,7 +303,7 @@ impl CloudJobService {
             return Err(DomainError::InvalidState);
         }
         let finding = ctx.transport.reconcile_by_request_id(epoch, request_id);
-        Ok(self.apply_finding(request_id, epoch, finding, ctx))
+        self.apply_finding(request_id, epoch, finding, ctx)
     }
 
     /// Resends, on the user's request, a call the cloud confirmed it never received. The call
@@ -320,7 +331,7 @@ impl CloudJobService {
             return Err(error);
         }
         let answer = ctx.transport.send(&request);
-        Ok(self.settle_answer(&request, answer, ctx))
+        self.settle_answer(&request, answer, ctx)
     }
 
     /// Startup pass: freezes runs of earlier epochs and looks up, read-only, every run of the
@@ -336,14 +347,15 @@ impl CloudJobService {
             .filter(|run| matches!(run.state, PendingState::PreCommitted | PendingState::Unconfirmed { .. }))
             .map(|run| run.request_id.clone())
             .collect();
-        let reconciled = unknown
-            .iter()
-            .map(|request_id| {
-                let finding = ctx.transport.reconcile_by_request_id(epoch, request_id);
-                self.apply_finding(request_id, epoch, finding, ctx)
-            })
-            .collect();
-        RecoveryReport { frozen, reconciled }
+        let mut report = RecoveryReport { frozen, ..RecoveryReport::default() };
+        for request_id in &unknown {
+            let finding = ctx.transport.reconcile_by_request_id(epoch, request_id);
+            match self.apply_finding(request_id, epoch, finding, ctx) {
+                Ok(outcome) => report.reconciled.push(outcome),
+                Err(conflict) => report.conflicts.push(conflict),
+            }
+        }
+        report
     }
 
     /// Accepted runs of `epoch`, the only ones that may be polled.
@@ -382,6 +394,25 @@ impl CloudJobService {
         if self.unsaved { self.persist(storage) } else { Ok(()) }
     }
 
+    /// A request id no ledgered run holds, so a new call can never take over another call's run.
+    /// A source that repeats ids, such as a counter that starts over after a restart, is asked
+    /// again. Of `runs + 1` distinct ids at least one is free, so a source that returned that
+    /// many ids without a free one repeats itself and is refused before anything is ledgered.
+    fn mint_free_request_id(&self, ids: &dyn IdMintPort) -> Result<RequestId, DomainError> {
+        let mut candidate = ids.mint_request_id()?;
+        for _ in 0..self.document.runs.len() {
+            if self.position(&candidate).is_none() {
+                return Ok(candidate);
+            }
+            candidate = ids.mint_request_id()?;
+        }
+        if self.position(&candidate).is_none() {
+            Ok(candidate)
+        } else {
+            Err(DomainError::DuplicateRequestId(candidate))
+        }
+    }
+
     /// Freezes every run of an epoch other than `current`; returns how many were frozen.
     fn fence(&mut self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> usize {
         let mut frozen = 0;
@@ -411,34 +442,34 @@ impl CloudJobService {
         request: &DirectCloudHttpRequest,
         answer: Result<CloudAnswer, MutationFailure<CloudFailure>>,
         ctx: &CloudContext<'_>,
-    ) -> DispatchOutcome {
+    ) -> Result<DispatchOutcome, DomainError> {
         let request_id = request.request_id().clone();
         if ctx.account.current_epoch() != request.epoch() {
             let job = match &answer {
                 Ok(CloudAnswer::Accepted { job }) => Some(job.clone()),
                 _ => None,
             };
-            self.set_state(&request_id, PendingState::Frozen { job }, ctx.storage);
-            return DispatchOutcome::DiscardedStaleEpoch { request_id };
+            self.set_state(&request_id, PendingState::Frozen { job }, ctx.storage)?;
+            return Ok(DispatchOutcome::DiscardedStaleEpoch { request_id });
         }
         match answer {
             Ok(CloudAnswer::Accepted { job }) => {
                 let accepted_at = ctx.clock.now_utc();
-                self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage);
-                DispatchOutcome::Accepted { request_id, job }
+                self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
+                Ok(DispatchOutcome::Accepted { request_id, job })
             }
             Ok(CloudAnswer::Body(body)) => {
-                self.remove(&request_id, ctx.storage);
-                DispatchOutcome::Answered { request_id, body }
+                self.remove(&request_id, ctx.storage)?;
+                Ok(DispatchOutcome::Answered { request_id, body })
             }
             Err(MutationFailure::Definite { error }) => {
-                self.remove(&request_id, ctx.storage);
-                DispatchOutcome::Refused { request_id, failure: error }
+                self.remove(&request_id, ctx.storage)?;
+                Ok(DispatchOutcome::Refused { request_id, failure: error })
             }
             Err(MutationFailure::Ambiguous { cause, .. }) => {
                 if self.position(&request_id).is_none() {
                     // A free read: nothing was charged and there is nothing to look up.
-                    return DispatchOutcome::Unconfirmed { request_id, cause };
+                    return Ok(DispatchOutcome::Unconfirmed { request_id, cause });
                 }
                 let finding = ctx.transport.reconcile_by_request_id(request.epoch(), &request_id);
                 self.apply_finding(&request_id, request.epoch(), finding, ctx)
@@ -452,33 +483,33 @@ impl CloudJobService {
         epoch: AccountEpoch,
         finding: ReconcileFinding,
         ctx: &CloudContext<'_>,
-    ) -> DispatchOutcome {
+    ) -> Result<DispatchOutcome, DomainError> {
         let request_id = request_id.clone();
         if ctx.account.current_epoch() != epoch {
             let job = match &finding {
                 ReconcileFinding::Received { job } => job.clone(),
                 _ => None,
             };
-            self.set_state(&request_id, PendingState::Frozen { job }, ctx.storage);
-            return DispatchOutcome::DiscardedStaleEpoch { request_id };
+            self.set_state(&request_id, PendingState::Frozen { job }, ctx.storage)?;
+            return Ok(DispatchOutcome::DiscardedStaleEpoch { request_id });
         }
         match finding {
             ReconcileFinding::Received { job: Some(job) } => {
                 let accepted_at = ctx.clock.now_utc();
-                self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage);
-                DispatchOutcome::Accepted { request_id, job }
+                self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
+                Ok(DispatchOutcome::Accepted { request_id, job })
             }
             ReconcileFinding::Received { job: None } => {
-                self.remove(&request_id, ctx.storage);
-                DispatchOutcome::ReceivedWithoutResult { request_id }
+                self.remove(&request_id, ctx.storage)?;
+                Ok(DispatchOutcome::ReceivedWithoutResult { request_id })
             }
             ReconcileFinding::NotReceived => {
-                self.set_state(&request_id, PendingState::NotReceived, ctx.storage);
-                DispatchOutcome::NotReceived { request_id }
+                self.set_state(&request_id, PendingState::NotReceived, ctx.storage)?;
+                Ok(DispatchOutcome::NotReceived { request_id })
             }
             ReconcileFinding::Unreachable { cause } => {
-                self.set_state(&request_id, PendingState::Unconfirmed { cause }, ctx.storage);
-                DispatchOutcome::Unconfirmed { request_id, cause }
+                self.set_state(&request_id, PendingState::Unconfirmed { cause }, ctx.storage)?;
+                Ok(DispatchOutcome::Unconfirmed { request_id, cause })
             }
         }
     }
@@ -487,18 +518,41 @@ impl CloudJobService {
         self.document.runs.iter().position(|run| &run.request_id == request_id)
     }
 
-    fn set_state(&mut self, request_id: &RequestId, state: PendingState, storage: &dyn CloudStoragePorts) {
-        if let Some(index) = self.position(request_id) {
-            self.document.runs[index].state = state;
-            self.persist_best_effort(storage);
+    /// A run bound to a job keeps it: an answer for the same request id that names another job,
+    /// or none, contradicts the ledger. It is refused and nothing is written over.
+    fn check_binding(&self, index: usize, reported: Option<&CloudJobId>) -> Result<(), DomainError> {
+        let run = &self.document.runs[index];
+        match run.job() {
+            Some(bound) if reported != Some(bound) => Err(DomainError::JobConflict {
+                request_id: run.request_id.clone(),
+                bound: bound.clone(),
+                reported: reported.cloned(),
+            }),
+            _ => Ok(()),
         }
     }
 
-    fn remove(&mut self, request_id: &RequestId, storage: &dyn CloudStoragePorts) {
+    fn set_state(
+        &mut self,
+        request_id: &RequestId,
+        state: PendingState,
+        storage: &dyn CloudStoragePorts,
+    ) -> Result<(), DomainError> {
         if let Some(index) = self.position(request_id) {
+            self.check_binding(index, state.job())?;
+            self.document.runs[index].state = state;
+            self.persist_best_effort(storage);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, request_id: &RequestId, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {
+        if let Some(index) = self.position(request_id) {
+            self.check_binding(index, None)?;
             self.document.runs.remove(index);
             self.persist_best_effort(storage);
         }
+        Ok(())
     }
 
     fn persist(&mut self, storage: &dyn CloudStoragePorts) -> Result<(), DomainError> {

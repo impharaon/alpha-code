@@ -307,3 +307,128 @@ fn a_save_that_fails_after_the_answer_keeps_the_outcome_and_marks_the_ledger_uns
     assert!(!service.snapshot().unsaved);
     assert!(storage.text(CloudStateFile::PendingRuns).contains("job_6"));
 }
+
+#[test]
+fn a_restarted_counter_never_reuses_a_ledgered_request_id_or_rebinds_its_job() {
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let mut before_restart = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
+    before_restart.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+    let first = h.transport.sent(0).request_id().clone();
+
+    // The process restarts and its identifier counter starts over, as SequentialIdMint does.
+    let restarted_ids = codepuppy_contracts::ports::SequentialIdMint::default();
+    let ctx = crate::jobs::CloudContext { ids: &restarted_ids, ..h.ctx() };
+    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_8") }));
+    let outcome = restarted.dispatch(&dispatch_call(), &fixture.planner(), &ctx).unwrap();
+
+    let second = h.transport.sent(1).request_id().clone();
+    assert_ne!(second, first, "a new call never takes a ledgered request id");
+    assert_eq!(outcome, DispatchOutcome::Accepted { request_id: second.clone(), job: job("job_8") });
+    assert_eq!(restarted.run(&first).unwrap().job(), Some(&job("job_7")), "the first run keeps its job");
+    assert_eq!(restarted.run(&second).unwrap().job(), Some(&job("job_8")));
+    assert_eq!(restarted.runs().len(), 2);
+    assert_eq!(h.transport.send_count(), 2);
+}
+
+/// An identifier source that returns one request id forever.
+struct StuckIds;
+
+impl codepuppy_contracts::ports::IdMintPort for StuckIds {
+    fn mint_session_id(
+        &self,
+    ) -> Result<codepuppy_contracts::entities::SessionId, codepuppy_contracts::entities::IdError> {
+        codepuppy_contracts::entities::SessionId::new("ses_stuck")
+    }
+    fn mint_message_id(
+        &self,
+    ) -> Result<codepuppy_contracts::entities::MessageId, codepuppy_contracts::entities::IdError> {
+        codepuppy_contracts::entities::MessageId::new("msg_stuck")
+    }
+    fn mint_part_id(&self) -> Result<codepuppy_contracts::entities::PartId, codepuppy_contracts::entities::IdError> {
+        codepuppy_contracts::entities::PartId::new("prt_stuck")
+    }
+    fn mint_request_id(
+        &self,
+    ) -> Result<codepuppy_contracts::entities::RequestId, codepuppy_contracts::entities::IdError> {
+        codepuppy_contracts::entities::RequestId::new("req_stuck")
+    }
+    fn mint_window_id(&self) -> codepuppy_contracts::entities::WindowId {
+        codepuppy_contracts::entities::WindowId::new(1)
+    }
+    fn mint_lease_id(&self) -> codepuppy_contracts::primitives::LeaseId {
+        codepuppy_contracts::primitives::LeaseId::new(1)
+    }
+}
+
+#[test]
+fn a_source_that_only_repeats_a_ledgered_request_id_is_refused_before_anything_is_sent() {
+    let h = Harness::new(1);
+    let fixture = Fixture::new();
+    let ctx = crate::jobs::CloudContext { ids: &StuckIds, ..h.ctx() };
+    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
+    service.dispatch(&dispatch_call(), &fixture.planner(), &ctx).unwrap();
+    let ledger = h.storage.get(CloudStateFile::PendingRuns);
+    let stuck = codepuppy_contracts::entities::RequestId::new("req_stuck").unwrap();
+
+    assert_eq!(
+        service.dispatch(&dispatch_call(), &fixture.planner(), &ctx),
+        Err(DomainError::DuplicateRequestId(stuck.clone()))
+    );
+    let mut status = CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new());
+    status.job = Some(job("job_7"));
+    assert_eq!(
+        service.dispatch(&status, &fixture.planner(), &ctx),
+        Err(DomainError::DuplicateRequestId(stuck.clone())),
+        "a free read cannot answer into a billable run either"
+    );
+    assert_eq!(h.transport.send_count(), 1, "nothing was sent under the taken id");
+    assert_eq!(h.storage.get(CloudStateFile::PendingRuns), ledger, "the ledger was not touched");
+    assert_eq!(service.run(&stuck).unwrap().job(), Some(&job("job_7")));
+}
+
+#[test]
+fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over() {
+    use crate::jobs::{PendingRun, PendingRunsDocument};
+    use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+
+    // A ledger written by a build that reused request ids: one id, two runs, the first bound.
+    let h = Harness::new(1);
+    let request_id = codepuppy_contracts::entities::RequestId::new("req_000000000001").unwrap();
+    let run = |state| PendingRun {
+        request_id: request_id.clone(),
+        epoch: epoch(1),
+        tool: FirstPartyCloudTool::Dispatch,
+        idempotency_key: IdempotencyKey::for_request(&request_id),
+        created_at: UtcTimestamp::from_epoch_millis(1),
+        body_digest: Sha256Digest::hash_bytes(b"{}"),
+        state,
+        video: None,
+    };
+    let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
+    let document = PendingRunsDocument {
+        runs: vec![run(accepted.clone()), run(PendingState::PreCommitted)],
+        ..PendingRunsDocument::default()
+    };
+    h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
+    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.find(ReconcileFinding::Received { job: Some(job("job_8")) });
+
+    let report = service.recover_on_startup(&h.ctx());
+
+    assert!(report.reconciled.is_empty());
+    assert_eq!(
+        report.conflicts,
+        vec![DomainError::JobConflict {
+            request_id: request_id.clone(),
+            bound: job("job_7"),
+            reported: Some(job("job_8"))
+        }]
+    );
+    assert_eq!(service.runs()[0].state, accepted, "the bound job is kept");
+    assert_eq!(service.runs()[1].state, PendingState::PreCommitted);
+    assert_eq!(h.transport.send_count(), 0);
+}

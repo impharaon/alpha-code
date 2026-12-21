@@ -77,6 +77,8 @@ dependencies = [
  "codepuppy-contracts",
  "codepuppy-models",
  "codepuppy-storage",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

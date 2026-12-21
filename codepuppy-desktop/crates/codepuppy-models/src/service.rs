@@ -5,16 +5,23 @@
 //! Account facts belong to one [`AccountEpoch`]: a newer epoch drops them, and until facts of
 //! the current epoch arrive nothing account-dependent is decided (default `Wait`, preflight
 //! `NotReady`, a platform selection is not suspended).
+//!
+//! The service is also the writer of the custom endpoint list: edits are validated by
+//! [`CustomProvidersV1::apply`] and refused until the stored list has been read, so an edit can
+//! never overwrite endpoints it did not see.
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, PreflightBlockReason, ProviderId,
+    DefaultResolution, EngineModelFacts, EngineModelRef, PreflightBlockReason, ProviderId, ReasoningVariantId,
 };
 
+use crate::catalog_wire::ModelTraitsIndex;
+use crate::custom_providers::{CustomProviderError, CustomProvidersV1};
 use crate::resolve::{
-    ModelCatalog, ModelResolveCtx, PreflightCtx, check_selected_model, model_choices, preflight_block_reason,
-    resolve_default_model, send_verdict,
+    ModelCatalog, ModelResolveCtx, PreflightCtx, check_selected_model, model_choices, model_variants,
+    preflight_block_reason, resolve_default_model, send_verdict,
 };
+use crate::variants::resolve_active_variant;
 use crate::{Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
 
 /// Account facts of one epoch, as the account domain publishes them.
@@ -45,6 +52,9 @@ pub struct ModelsService {
     account: Option<AccountFacts>,
     catalog: CatalogFacts,
     preferred: Option<EngineModelRef>,
+    traits: ModelTraitsIndex,
+    custom: Option<CustomProvidersV1>,
+    requested_variant: Option<ReasoningVariantId>,
     snapshot: Snapshot,
 }
 
@@ -55,6 +65,9 @@ impl ModelsService {
             account: None,
             catalog: CatalogFacts::default(),
             preferred: None,
+            traits: ModelTraitsIndex::default(),
+            custom: None,
+            requested_variant: None,
             snapshot: Snapshot::initial(account_epoch),
         }
     }
@@ -86,7 +99,14 @@ impl ModelsService {
 
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
         match command {
-            Command::Select(key) => self.snapshot.selected = Some(key),
+            Command::Select(key) => {
+                // Switching models drops a requested variant the new model does not list.
+                if self.snapshot.selected.as_ref() != Some(&key) {
+                    let available = model_variants(&key.engine_ref(), &self.resolve_ctx(self.account.as_ref()));
+                    self.requested_variant = resolve_active_variant(self.requested_variant.as_ref(), &available);
+                }
+                self.snapshot.selected = Some(key);
+            }
             Command::EngineFactsArrived(engine) => return self.accept_engine(engine),
             Command::AccountChanged(epoch) => self.advance_epoch(epoch)?,
             Command::AccountFactsArrived(facts) => {
@@ -95,6 +115,13 @@ impl ModelsService {
             }
             Command::CatalogChanged(catalog) => self.catalog = catalog,
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
+            Command::SelectVariant(variant) => self.requested_variant = variant,
+            Command::ModelTraitsChanged(traits) => self.traits = traits,
+            Command::CustomProvidersChanged(custom) => self.custom = Some(custom),
+            Command::EditCustomProviders(edit) => {
+                let current = self.custom.as_ref().ok_or(CustomProviderError::NotLoaded)?;
+                self.custom = Some(current.apply(edit)?);
+            }
         }
         self.recompute();
         Ok(&self.snapshot)
@@ -139,6 +166,7 @@ impl ModelsService {
             local_keyed_byok_providers: self.catalog.local_keyed_byok_providers.clone(),
             preferred: self.preferred.clone(),
             catalog: self.catalog.catalog.clone(),
+            custom_providers: self.custom.clone(),
         }
     }
 
@@ -148,7 +176,14 @@ impl ModelsService {
             engine_models: self.snapshot.engine.facts.clone(),
             logged_in: account.logged_in,
             platform_provider_id: platform.cloned(),
-            has_configured_byok: self.catalog.configured_providers.iter().any(|provider| Some(provider) != platform),
+            has_configured_byok: self.catalog.configured_providers.iter().any(|provider| Some(provider) != platform)
+                || self.custom.as_ref().is_some_and(|custom| custom.usable().next().is_some()),
+            local_custom_models: self
+                .custom
+                .iter()
+                .flat_map(CustomProvidersV1::usable)
+                .flat_map(|entry| entry.engine_refs())
+                .collect(),
         }
     }
 
@@ -157,6 +192,7 @@ impl ModelsService {
         let ctx = self.resolve_ctx(account);
         let selected = self.snapshot.selected.as_ref().map(|key| key.engine_ref());
         let platform = self.catalog.platform_provider_id.as_ref();
+        let custom = self.custom.as_ref();
         let verified = account.is_some_and(|account| account.verified);
         let selected_invalid = selected.as_ref().and_then(|reference| {
             // A platform selection is suspended only on a verified account value.
@@ -168,25 +204,36 @@ impl ModelsService {
             None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
             Some(account) => {
                 let default = resolve_default_model(&ctx);
-                let target = selected.or_else(|| match &default {
-                    DefaultResolution::Model(model) => Some(EngineModelRef {
-                        provider_id: model.provider_id.clone(),
-                        model_id: model.model_id.clone(),
-                    }),
-                    DefaultResolution::Wait | DefaultResolution::None => None,
-                });
+                let target = selected.clone().or_else(|| default_ref(&default));
                 let preflight = preflight_block_reason(target.as_ref(), &self.preflight_ctx(account));
                 (default, preflight)
             }
         };
-        let verdict = send_verdict(self.snapshot.selected.as_ref(), selected_invalid, preflight, &default, platform);
-        self.snapshot.choices = model_choices(&ctx);
+        let verdict =
+            send_verdict(self.snapshot.selected.as_ref(), selected_invalid, preflight, &default, platform, custom);
+        let variant_choices =
+            selected.or_else(|| default_ref(&default)).map(|target| model_variants(&target, &ctx)).unwrap_or_default();
+        self.snapshot.variant = resolve_active_variant(self.requested_variant.as_ref(), &variant_choices);
+        self.snapshot.variant_choices = variant_choices;
+        self.snapshot.choices = model_choices(&ctx, &self.traits);
         self.snapshot.default = default;
         self.snapshot.selected_invalid = selected_invalid;
         self.snapshot.preflight = preflight;
+        self.snapshot.custom_projection = custom.map(CustomProvidersV1::projection_trigger);
+        self.snapshot.custom_providers = self.custom.clone();
         (self.snapshot.executable_target, self.snapshot.send_block) = match verdict {
             Ok(target) => (Some(target), None),
             Err(block) => (None, Some(block)),
         };
+    }
+}
+
+/// The engine reference of a resolved default, if there is one.
+fn default_ref(default: &DefaultResolution) -> Option<EngineModelRef> {
+    match default {
+        DefaultResolution::Model(model) => {
+            Some(EngineModelRef { provider_id: model.provider_id.clone(), model_id: model.model_id.clone() })
+        }
+        DefaultResolution::Wait | DefaultResolution::None => None,
     }
 }

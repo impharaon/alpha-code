@@ -1,0 +1,69 @@
+//! Engine storage for both purposes, derived once per data root (D3).
+
+use std::path::Path;
+
+use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_contracts::layout::{EngineStoragePaths, EngineStorageRoots, ResolvedDataLayout};
+use codepuppy_storage::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
+
+/// Engine storage of the interactive and automation purposes; they never share a database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineStorageSet {
+    pub interactive: EngineStoragePaths,
+    pub automation: EngineStoragePaths,
+}
+
+impl EngineStorageSet {
+    pub fn for_purpose(&self, purpose: EnginePurpose) -> &EngineStoragePaths {
+        match purpose {
+            EnginePurpose::Interactive => &self.interactive,
+            EnginePurpose::Automation => &self.automation,
+        }
+    }
+}
+
+/// Resolves both purposes against one data root.
+pub fn resolve_engine_storage(
+    layout: &ResolvedDataLayout,
+    roots: &EngineStorageRoots,
+    database_override: Option<&Path>,
+) -> Result<EngineStorageSet, EngineStorageError> {
+    let resolve =
+        |purpose| resolve_engine_storage_paths(&EngineStorageInput { layout, purpose, roots, database_override });
+    let interactive = resolve(EnginePurpose::Interactive)?;
+    let automation = match database_override {
+        // One explicit database cannot serve both purposes; automation keeps its own file.
+        Some(_) => resolve_engine_storage_paths(&EngineStorageInput {
+            layout,
+            purpose: EnginePurpose::Automation,
+            roots,
+            database_override: None,
+        })?,
+        None => resolve(EnginePurpose::Automation)?,
+    };
+    Ok(EngineStorageSet { interactive, automation })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
+    use codepuppy_storage::resolve_data_layout;
+
+    use super::*;
+
+    #[test]
+    fn both_purposes_resolve_to_distinct_databases_under_an_isolated_root() {
+        let layout = resolve_data_layout(&DataRootLayout {
+            channel: BuildChannel::Dev,
+            root: DataRoot::new("/tmp/cp-engine").unwrap(),
+        })
+        .unwrap();
+        let set = resolve_engine_storage(&layout, &EngineStorageRoots::IsolatedUnderDataRoot, None).unwrap();
+        assert_ne!(
+            set.for_purpose(EnginePurpose::Interactive).database,
+            set.for_purpose(EnginePurpose::Automation).database
+        );
+        assert!(set.automation.database.starts_with("/tmp/cp-engine"));
+    }
+}

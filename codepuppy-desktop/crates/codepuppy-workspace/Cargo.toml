@@ -1,0 +1,15 @@
+[package]
+name = "codepuppy-workspace"
+description = "CodePuppy workspace domain: Snapshot, Command, DomainError and Ports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,53 @@
+# CodePuppy native desktop workspace (DESIGN-codepuppy-native-upgrade §6.1).
+# Six layers, 23 packages: 1 application + 7 features + 15 crates. The dependency rules
+# are enforced by `bun scripts/native-architecture/check.ts` from the repository root.
+[workspace]
+resolver = "3"
+members = ["apps/desktop", "features/*", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Local packages consumed through the workspace table (added with their first consumer).
+# Contract layer (zero I/O leaf).
+codepuppy-contracts = { path = "crates/codepuppy-contracts" }
+# UI layer.
+codepuppy-ui = { path = "crates/codepuppy-ui" }
+# Feature layer.
+feature-models = { path = "features/models" }
+feature-settings = { path = "features/settings" }
+# Domain layer.
+codepuppy-settings = { path = "crates/codepuppy-settings" }
+codepuppy-models = { path = "crates/codepuppy-models" }
+# Adapter layer.
+codepuppy-engine = { path = "crates/codepuppy-engine" }
+codepuppy-platform = { path = "crates/codepuppy-platform" }
+codepuppy-storage = { path = "crates/codepuppy-storage" }
+
+# External crates. Every anomalyco/rune crate shares one git URL and rev (E5).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full"] }
+rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+await_holding_lock = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

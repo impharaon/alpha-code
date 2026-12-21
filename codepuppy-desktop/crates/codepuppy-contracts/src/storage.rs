@@ -1,0 +1,46 @@
+//! Storage port data shared by domains and the storage adapter (design §4.7, R4).
+
+use serde::{Deserialize, Serialize};
+
+/// Result of a side-effect-free read: the file is absent, or these are its exact bytes.
+/// A read never renames, repairs, creates or truncates anything.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RawReadOutcome {
+    Missing,
+    Bytes(Vec<u8>),
+}
+
+impl std::fmt::Debug for RawReadOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => f.write_str("Missing"),
+            Self::Bytes(bytes) => write!(f, "Bytes({} bytes)", bytes.len()),
+        }
+    }
+}
+
+/// Whether a durable write must be readable by the current user only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confidentiality {
+    Ordinary,
+    OwnerOnly,
+}
+
+/// Closed classification of storage failures; no paths or contents are carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageFailure {
+    #[error("permission denied")]
+    PermissionDenied,
+    #[error("the target is not a regular file")]
+    NotAFile,
+    #[error("the target lies outside the data root")]
+    OutsideDataRoot,
+    #[error("no space left on the device")]
+    StorageFull,
+    #[error("the operation was interrupted")]
+    Interrupted,
+    #[error("the storage operation failed")]
+    Other,
+}

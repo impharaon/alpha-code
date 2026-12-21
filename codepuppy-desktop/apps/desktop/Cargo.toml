@@ -1,0 +1,42 @@
+[package]
+name = "codepuppy-desktop"
+description = "CodePuppy native desktop composition root."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+codepuppy-contracts = { workspace = true }
+codepuppy-ui = { workspace = true }
+feature-models = { workspace = true }
+feature-settings = { workspace = true }
+codepuppy-settings = { workspace = true }
+codepuppy-models = { workspace = true }
+codepuppy-engine = { workspace = true }
+codepuppy-platform = { workspace = true }
+codepuppy-storage = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[[test]]
+name = "t00_baseline"
+path = "../../tests/contracts/t00_baseline.rs"
+
+[[test]]
+name = "settings_golden"
+path = "../../tests/contracts/settings_golden.rs"
+
+[[test]]
+name = "storage_durability"
+path = "../../tests/integration/storage_durability.rs"
+
+[[test]]
+name = "channel_isolation"
+path = "../../tests/scenarios/channel_isolation.rs"
+
+[lints]
+workspace = true

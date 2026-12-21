@@ -5,23 +5,33 @@
 //! parent document, applies only the requested section or fields and keeps the others.
 #![forbid(unsafe_code)]
 
+mod capability;
 mod document;
+mod endpoints;
+mod jsonc;
 mod merge;
 mod service;
 mod sha256;
 mod validate;
 
+pub use capability::{
+    CapabilityConfigPorts, CapabilityConfigView, CapabilityEdit, CapabilityEditError, CapabilityEditService,
+    CapabilityEditSuccess, CapabilityKey,
+};
+
 pub use document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, UnknownSections, decode_settings_document,
     encode_settings_document, ui_revision,
 };
+pub use endpoints::{InvalidEndpoint, MAX_ENDPOINT_BYTES, apply_endpoint_patch, normalize_endpoint};
 pub use merge::rebase;
 pub use service::{SettingsReadError, SettingsService};
 pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, normalize_ui, validate_ui};
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
-    CodePuppySettings, DesktopSettingsSection, SettingsAuthority, SettingsWriteError, UpdaterPersistentStateV1,
+    CodePuppySettings, DesktopSettingsSection, EndpointOverridesV1, SettingsAuthority, SettingsWriteError,
+    UpdaterPersistentStateV1, WslServerConfigV1,
 };
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
@@ -51,13 +61,34 @@ impl Snapshot {
     }
 }
 
+/// One field of the `desktop` section, committed by its own requester. Changing one never
+/// touches its siblings, whatever they currently hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DesktopFieldPatch {
+    /// Server requester; `None` clears the field.
+    DefaultServerUrl(Option<String>),
+    /// WSL requester; an empty list clears the field.
+    WslServers(Vec<WslServerConfigV1>),
+    /// Window requester; `None` clears the field.
+    PinchZoomEnabled(Option<bool>),
+}
+
 /// Requests accepted by the serial queue. Each variant names the only section it may touch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Reload,
-    SubmitUi { expected: RevisionToken, value: Box<CodePuppySettings> },
+    SubmitUi {
+        expected: RevisionToken,
+        value: Box<CodePuppySettings>,
+    },
+    /// Present fields replace their requester's field; absent fields are kept.
     PatchDesktop(DesktopSettingsSection),
+    /// Exactly one `desktop` field.
+    PatchDesktopField(DesktopFieldPatch),
     PatchUpdater(UpdaterPersistentStateV1),
+    /// An explicit user edit of the pinned endpoints: absent fields are kept, blank fields clear
+    /// their pin, present fields must be `http`/`https` origins.
+    PatchEndpoints(EndpointOverridesV1),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

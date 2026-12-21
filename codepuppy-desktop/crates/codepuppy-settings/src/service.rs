@@ -18,18 +18,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{
-    CodePuppySettings, SettingsAuthority, SettingsWriteError, SettingsWriteRejection, SettingsWriteResult,
-    SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
+    CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError, SettingsWriteRejection,
+    SettingsWriteResult, SettingsWriteSuccess, UpdaterPersistentStateV1, WslServerConfigV1,
 };
 use codepuppy_contracts::storage::RawReadOutcome;
 
 use crate::document::{
     RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
+use crate::endpoints::apply_endpoint_patch;
 use crate::merge::rebase;
 use crate::sha256::revision_of;
 use crate::validate::{checked_ui, normalize_ui, validate_ui};
-use crate::{Command, DocumentState, DomainError, Ports, Snapshot};
+use crate::{Command, DesktopFieldPatch, DocumentState, DomainError, Ports, Snapshot};
 
 /// Authorities remembered so a revision-only submission can still rebase on its base.
 const SEEN_CAPACITY: usize = 32;
@@ -325,6 +326,32 @@ impl<P: Ports> SettingsService<P> {
         self.patch_sections(|sections| sections.updater = updater)
     }
 
+    /// One `desktop` field; its siblings are carried over as stored.
+    pub fn patch_desktop_field(&self, patch: DesktopFieldPatch) -> Result<Snapshot, DomainError> {
+        match patch {
+            DesktopFieldPatch::DefaultServerUrl(url) => self.patch_desktop_server(url),
+            DesktopFieldPatch::WslServers(servers) => {
+                self.patch_desktop_wsl(if servers.is_empty() { None } else { Some(servers) })
+            }
+            DesktopFieldPatch::PinchZoomEnabled(enabled) => self.patch_desktop_window(enabled),
+        }
+    }
+
+    /// An explicit user edit of the pinned endpoints. The patch is validated before anything is
+    /// read; `ui` (even an invalid one, byte-exact), `desktop`, `updater` and unknown sections are
+    /// carried over. Login discovery never calls this.
+    pub fn patch_endpoints(&self, patch: &EndpointOverridesV1) -> Result<Snapshot, DomainError> {
+        if apply_endpoint_patch(&EndpointOverridesV1::default(), patch).is_err() {
+            return Err(DomainError::Write(SettingsWriteError::InvalidInput));
+        }
+        let mut refused = false;
+        let snapshot = self.patch_sections(|sections| match apply_endpoint_patch(&sections.endpoints, patch) {
+            Ok(next) => sections.endpoints = next,
+            Err(_) => refused = true,
+        })?;
+        if refused { Err(DomainError::Write(SettingsWriteError::InvalidInput)) } else { Ok(snapshot) }
+    }
+
     /// Explicit repair. An invalid or corrupt document is first preserved through
     /// [`Ports::quarantine_corrupt`], then replaced by a valid document whose `ui` is
     /// `replacement_ui` (or the defaults); usable sections are kept. On a healthy document it
@@ -386,7 +413,9 @@ impl<P: Ports> SettingsService<P> {
                     desktop.pinch_zoom_enabled = patch.pinch_zoom_enabled;
                 }
             }),
+            Command::PatchDesktopField(patch) => self.patch_desktop_field(patch),
             Command::PatchUpdater(updater) => self.patch_updater(updater),
+            Command::PatchEndpoints(patch) => self.patch_endpoints(&patch),
         }
     }
 }

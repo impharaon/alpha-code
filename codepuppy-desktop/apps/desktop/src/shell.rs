@@ -12,12 +12,16 @@ use codepuppy_account::{
     AccountService, DomainError as AccountError, PkceCallback, RouteSelection, Snapshot as AccountSnapshot,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, AutomationRunId, CanonicalDirectory, ContentDigest,
+    EngineGeneration, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, SurfaceMode,
+    WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{Redacted, RevisionToken};
+use codepuppy_contracts::primitives::{
+    EpochFence, LeaseGeneration, LeaseOwner, Redacted, ResourceLease, RevisionToken, Sha256Digest,
+};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority, SettingsWriteError};
 use codepuppy_contracts::telemetry::StartupMilestone;
@@ -28,7 +32,9 @@ use codepuppy_models::{
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
-    DomainError as SessionError, DraftKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
+    AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
+    PrefetchKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot, TranscriptPrefetchState,
+    TrustedBindingSet,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{AppStateFileStore, AppStateWriteError, DataRootWiper, app_state_revision};
@@ -43,10 +49,22 @@ use codepuppy_workspace::{
     Ingested, MemoryEntryId, MemoryScope, Snapshot as WorkspaceSnapshot, WorkspaceService,
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
-use feature_models::{FeatureAction as ModelsAction, SendNotice};
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
+use feature_models::{FeatureAction as ModelsAction, PickerAction, SearchEdit, SendNotice};
 use feature_settings::{FullSettingsAction as SettingsAction, SettingsSectionTab, SettingsTextField};
+use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
+use crate::bindings::automation::{AutomationError, AutomationHost};
+use crate::bindings::conversation::{
+    self as conversation_binding, ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, ControlFailure,
+    DecisionContext, EngineControl, EngineControlPort, PendingApproval,
+};
+use crate::bindings::customization::{
+    ConnectorFacts, CustomizationError, CustomizationWindow, ExtensionsHost, LedgerRecovery,
+};
 use crate::bindings::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use crate::bindings::models::{self as models_binding, SendResult, SendTarget};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
@@ -54,7 +72,7 @@ use crate::bindings::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{
     self as workspace_binding, DesktopMemory, DesktopWorkspaces, LexicalWorkspaces, MemoryPortsBox, SharedClock,
-    WindowMemory,
+    WindowMemory, WorkspaceFacts, WorkspaceWindow,
 };
 use crate::composition::{AccountEpochSink, HostConfig, HostEnvironment, HostParts, SettingsPortsBox};
 
@@ -67,22 +85,46 @@ const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 /// The page a window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Surface {
+    Conversation,
     Models,
-    Settings,
-    Account,
     Workspace,
+    Customization,
+    Automations,
+    Account,
+    Settings,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 4] = [Surface::Models, Surface::Settings, Surface::Account, Surface::Workspace];
+    pub const ALL: [Surface; 7] = [
+        Surface::Conversation,
+        Surface::Models,
+        Surface::Workspace,
+        Surface::Customization,
+        Surface::Automations,
+        Surface::Account,
+        Surface::Settings,
+    ];
 
     /// Accessibility key of the surface's navigation tab.
     pub const fn tab_key(self) -> &'static str {
         match self {
+            Self::Conversation => "nav/conversation",
             Self::Models => "nav/models",
-            Self::Settings => "nav/settings",
-            Self::Account => "nav/account",
             Self::Workspace => "nav/workspace",
+            Self::Customization => "nav/customization",
+            Self::Automations => "nav/automations",
+            Self::Account => "nav/account",
+            Self::Settings => "nav/settings",
+        }
+    }
+
+    /// The window mode a preview's native view belongs to.
+    pub const fn mode(self) -> SurfaceMode {
+        match self {
+            Self::Conversation | Self::Models | Self::Workspace => SurfaceMode::Chat,
+            Self::Customization => SurfaceMode::Extensions,
+            Self::Automations => SurfaceMode::Automations,
+            Self::Account | Self::Settings => SurfaceMode::Settings,
         }
     }
 
@@ -92,10 +134,13 @@ impl Surface {
 
     const fn label(self) -> Message {
         match self {
+            Self::Conversation => Message::NavConversation,
             Self::Models => Message::NavModels,
-            Self::Settings => Message::NavSettings,
-            Self::Account => Message::NavAccount,
             Self::Workspace => Message::NavWorkspace,
+            Self::Customization => Message::NavCustomization,
+            Self::Automations => Message::NavAutomations,
+            Self::Account => Message::NavAccount,
+            Self::Settings => Message::NavSettings,
         }
     }
 }
@@ -114,6 +159,12 @@ pub struct EpochPropagation {
     pub wiped: EpochWipeReport,
     /// Egress tunnels of the previous fence that were revoked.
     pub revoked_tunnels: usize,
+    /// Approval requests shown under the previous account that can no longer be decided.
+    pub withdrawn_approvals: usize,
+    /// Cloud runs of earlier accounts that are now frozen.
+    pub frozen_cloud_runs: usize,
+    /// Preview reads and native views the previous account's grants no longer cover.
+    pub preview_effects: Vec<codepuppy_preview::Effect>,
 }
 
 /// What became of a deep link handed to the host.
@@ -187,6 +238,26 @@ pub enum HostError {
     AppState(#[from] AppStateWriteError),
     #[error("the operating system's random source failed")]
     RandomSource,
+    #[error("the window shows no chat session")]
+    NoChatSession,
+    #[error(transparent)]
+    Control(#[from] ControlFailure),
+    #[error(transparent)]
+    Approval(#[from] ApprovalError),
+    #[error(transparent)]
+    Customization(#[from] CustomizationError),
+    #[error(transparent)]
+    Automation(#[from] AutomationError),
+    #[error(transparent)]
+    Cloud(#[from] codepuppy_cloud::DomainError),
+    #[error("no cloud connection is available")]
+    CloudOffline,
+    #[error(transparent)]
+    Preview(#[from] codepuppy_preview::DomainError),
+    #[error(transparent)]
+    Workspace(#[from] codepuppy_workspace::DomainError),
+    #[error(transparent)]
+    Models(#[from] ModelsError),
 }
 
 /// The account domain of a host and its sign-in seams.
@@ -221,6 +292,92 @@ struct Wave1 {
     epoch_log: Vec<EpochPropagation>,
 }
 
+/// The cloud domain of a host and its connection.
+struct CloudHost {
+    service: Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>,
+    storage: Box<dyn codepuppy_cloud::CloudStoragePorts>,
+    transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
+    limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
+    consents: codepuppy_cloud::UploadConsentLedger,
+    recovery: Option<codepuppy_cloud::RecoveryReport>,
+}
+
+/// The account epoch the cloud domain fences its runs with.
+struct CurrentEpoch(AccountEpoch);
+
+impl codepuppy_cloud::AccountEpochPort for CurrentEpoch {
+    fn current_epoch(&self) -> AccountEpoch {
+        self.0
+    }
+}
+
+/// A cloud transport that never connects; used only to fence runs, which sends nothing.
+struct NoCloud;
+
+impl codepuppy_cloud::CloudTransportPort for NoCloud {
+    fn send(
+        &self,
+        _request: &codepuppy_cloud::DirectCloudHttpRequest,
+    ) -> Result<
+        codepuppy_cloud::CloudAnswer,
+        codepuppy_contracts::primitives::MutationFailure<codepuppy_cloud::CloudFailure>,
+    > {
+        Err(codepuppy_contracts::primitives::MutationFailure::Ambiguous {
+            correlation_id: String::new(),
+            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+        })
+    }
+
+    fn reconcile_by_request_id(&self, _epoch: AccountEpoch, _request: &RequestId) -> codepuppy_cloud::ReconcileFinding {
+        codepuppy_cloud::ReconcileFinding::Unreachable {
+            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
+        }
+    }
+}
+
+/// The second wave of desktop domains: approvals, engine controls, extensions, automations, cloud
+/// runs and previews.
+struct Wave2 {
+    approvals: ApprovalDesk,
+    replies: Option<Arc<dyn ApprovalReplyPort>>,
+    policy: codepuppy_storage::PolicyJsonStores,
+    engine_control: Option<Arc<dyn EngineControlPort>>,
+    controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
+    extensions: ExtensionsHost,
+    automations: AutomationHost,
+    cloud: CloudHost,
+    preview: codepuppy_preview::PreviewService,
+    preview_authority: Arc<dyn codepuppy_preview::Ports>,
+    preview_effects: Vec<codepuppy_preview::Effect>,
+    workspace_facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
+    custom_providers: codepuppy_storage::CustomProvidersFileStore,
+    /// What the start found in the custom endpoint document.
+    custom_list: CustomListState,
+}
+
+/// The custom endpoint document as the start found it. The models domain gets no list from it in
+/// this build: there is no published wire format for `CustomProvidersV1`, and a guessed or empty
+/// list would hide the custom endpoints the engine registered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CustomListState {
+    /// No document: the engine's registrations decide which custom endpoints are offered.
+    #[default]
+    NotStored,
+    /// A document exists that this build cannot read; it is left untouched.
+    StoredUnread,
+    /// The document could not be read at all.
+    Unreadable,
+}
+
+/// The window-local choices of the second-wave pages.
+#[derive(Clone, Debug, Default)]
+struct WindowWave2 {
+    picker_query: String,
+    customization: CustomizationWindow,
+    automation: Option<AutomationId>,
+    workspace: WorkspaceWindow,
+}
+
 /// The chat a window shows: its workspace, that workspace's directory and the session slot
 /// (`None` is the new-chat slot).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,6 +406,7 @@ struct WindowState {
     preedit: Option<String>,
     presented: Option<Presented>,
     rendered_generation: u64,
+    wave2: WindowWave2,
 }
 
 struct HostCore {
@@ -270,6 +428,7 @@ struct HostCore {
     published_preference: Option<Option<EngineModelRef>>,
     generation: u64,
     wave1: Wave1,
+    wave2: Wave2,
 }
 
 impl HostCore {
@@ -418,6 +577,89 @@ impl HostCore {
         }
     }
 
+    /// The fence every second-wave decision is taken under: the current account epoch and engine
+    /// generation.
+    fn fence(&self) -> EpochFence {
+        EpochFence {
+            account_epoch: self.wave1.published_epoch,
+            engine_generation: self.wave1.engine_generation,
+            workspace_id: None,
+        }
+    }
+
+    /// Hands the session domain's pending work to the engine, in order, and keeps each outcome.
+    fn drain_session_effects(&mut self) {
+        let effects = self.session.take_effects();
+        for control in conversation_binding::controls_of(effects) {
+            // Each outcome is kept in the control log; a refused or unconfirmed control is
+            // reconciled from the engine's own next snapshot, never retried blind.
+            self.send_control(control).ok();
+        }
+    }
+
+    fn send_control(&mut self, control: EngineControl) -> Result<(), ControlFailure> {
+        let result = match &self.wave2.engine_control {
+            Some(engine) => engine.control(&control),
+            None => Err(ControlFailure::EngineOffline),
+        };
+        self.wave2.controls.push((control, result));
+        result
+    }
+
+    /// Applies a preview command and keeps the effects for the native view and read adapters.
+    fn preview(&mut self, command: codepuppy_preview::Command) -> Result<codepuppy_preview::Outcome, HostError> {
+        let outcome = self.wave2.preview.apply(command, self.wave2.preview_authority.as_ref())?;
+        self.wave2.preview_effects.extend(outcome.effects.iter().cloned());
+        self.generation += 1;
+        Ok(outcome)
+    }
+
+    fn chat_session(&self, window: WindowId) -> Option<SessionId> {
+        self.windows.get(&window)?.chat.as_ref()?.session.clone()
+    }
+
+    fn chat_project(&self, window: WindowId) -> Option<(ProjectId, WorkspaceId, CanonicalDirectory)> {
+        let chat = self.windows.get(&window)?.chat.as_ref()?;
+        let open = self.workspaces.snapshot().open.into_iter().find(|open| open.id == chat.workspace)?;
+        Some((open.project, open.id, open.directory))
+    }
+
+    fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
+        let key = self.draft_key(window);
+        let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
+        let approval = session.and_then(|session| self.wave2.approvals.first_for(session));
+        conversation_binding::props(self.session.snapshot(), key.as_ref(), approval, state.preedit.clone(), false)
+    }
+
+    fn picker_props(&self, state: &WindowState) -> feature_models::PickerProps {
+        models_binding::picker_props(self.models.snapshot(), &state.wave2.picker_query)
+    }
+
+    fn customization_props(&self, window: WindowId, state: &WindowState) -> feature_customization::ViewProps {
+        let project = self.chat_project(window).map(|(project, ..)| project);
+        self.wave2.extensions.props(&state.wave2.customization, project.as_ref())
+    }
+
+    fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
+        self.wave2.automations.props(state.wave2.automation.as_ref(), state.summary.locale)
+    }
+
+    fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::WorkspacePageProps {
+        let chat = state.chat.as_ref();
+        let directory = chat.map_or(&self.default_directory, |chat| &chat.directory);
+        let workspace = chat.map(|chat| &chat.workspace);
+        let facts = workspace.and_then(|workspace| self.wave2.workspace_facts.get(workspace));
+        let snapshot = self.workspaces.snapshot();
+        let terminals: Vec<ResourceLease> = snapshot
+            .open
+            .iter()
+            .find(|open| Some(&open.id) == workspace)
+            .map(|open| open.terminals.clone())
+            .unwrap_or_default();
+        let pane = self.wave2.preview.pane(window);
+        workspace_binding::page_props(Some(directory), &state.wave2.workspace, facts, &terminals, pane.as_ref())
+    }
+
     fn settings_props(&self, state: &WindowState, settings: &SettingsSnapshot) -> feature_settings::FullSettingsProps {
         let window = WindowSettings {
             section: state.section,
@@ -462,13 +704,16 @@ impl HostCore {
     fn page(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Node> {
         let state = self.windows.get(&window)?;
         Some(match state.summary.surface {
-            Surface::Models => feature_models::view(&self.models_props(window, state, settings)),
+            Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
+            Surface::Models => {
+                let picker = state.summary.picker_open.then(|| self.picker_props(state));
+                feature_models::view_with_picker(&self.models_props(window, state, settings), picker.as_ref())
+            }
+            Surface::Workspace => feature_workspace::view_page(&self.workspace_page_props(window, state)),
+            Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
+            Surface::Automations => feature_automation::view(&self.automation_props(state)),
             Surface::Settings => feature_settings::view_full(&self.settings_props(state, settings)),
             Surface::Account => feature_account::view(&self.account_props(settings)),
-            Surface::Workspace => {
-                let directory = state.chat.as_ref().map_or(&self.default_directory, |chat| &chat.directory);
-                feature_workspace::view(&workspace_binding::workspace_props(directory))
-            }
         })
     }
 
@@ -491,9 +736,57 @@ impl HostCore {
             let revoked_tunnels = self.wave1.egress.as_ref().map_or(0, |egress| egress.advance_fence(fence).len());
             self.wave1.published_epoch = snapshot.epoch;
             let models_epoch = self.models.snapshot().account_epoch;
-            self.wave1.epoch_log.push(EpochPropagation { epoch: snapshot.epoch, models_epoch, wiped, revoked_tunnels });
+            let fence = self.fence();
+            let withdrawn_approvals = self.wave2.approvals.pending().len();
+            self.wave2.approvals.fence_advanced(fence, self.clock.as_ref());
+            let frozen_before = self.cloud_frozen();
+            if let Ok(service) = self.wave2.cloud.service.as_mut() {
+                let epoch = CurrentEpoch(snapshot.epoch);
+                let ctx = codepuppy_cloud::CloudContext {
+                    transport: &NoCloud,
+                    storage: self.wave2.cloud.storage.as_ref(),
+                    ids: self.ids.as_ref(),
+                    clock: self.clock.as_ref(),
+                    account: &epoch,
+                };
+                // Fencing only freezes runs of other accounts; it sends nothing.
+                service.apply(codepuppy_cloud::Command::AccountChanged(snapshot.epoch), &ctx).ok();
+            }
+            let frozen_cloud_runs = self.cloud_frozen().saturating_sub(frozen_before);
+            let changed = codepuppy_preview::Command::FenceChanged {
+                account_epoch: snapshot.epoch,
+                engine_generation: self.wave1.engine_generation,
+            };
+            let preview_effects = self.preview(changed).map(|outcome| outcome.effects).unwrap_or_default();
+            self.wave1.epoch_log.push(EpochPropagation {
+                epoch: snapshot.epoch,
+                models_epoch,
+                wiped,
+                revoked_tunnels,
+                withdrawn_approvals,
+                frozen_cloud_runs,
+                preview_effects,
+            });
         }
         self.generation += 1;
+    }
+
+    /// Notes what the custom endpoint document holds. No list reaches the models domain from it
+    /// (see [`CustomListState`]): its edits are refused rather than overwriting the file.
+    fn load_custom_providers(&mut self) {
+        self.wave2.custom_list = match self.wave2.custom_providers.read() {
+            Ok(codepuppy_contracts::storage::RawReadOutcome::Missing) => CustomListState::NotStored,
+            Ok(_) => CustomListState::StoredUnread,
+            Err(_) => CustomListState::Unreadable,
+        };
+    }
+
+    fn cloud_frozen(&self) -> usize {
+        self.wave2
+            .cloud
+            .service
+            .as_ref()
+            .map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
     }
 
     /// Asks for a fresh read of the memory for every window (or only `only`); the windows take it
@@ -630,6 +923,17 @@ impl DesktopHost {
             web_surfaces,
             egress,
             engine_generation,
+            engine_control,
+            approvals,
+            automation_engine,
+            cloud_transport,
+            preview_authority,
+            packages,
+            runtime_snapshot,
+            custom_providers,
+            policy,
+            automations,
+            cloud_state,
         } = parts;
         let timeline = StartupTimeline::start(clock.monotonic());
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
@@ -681,6 +985,49 @@ impl DesktopHost {
             published_epoch: start_epoch,
             epoch_log: Vec::new(),
         };
+        // Every ledger starts here, before the first frame: interrupted extension transactions are
+        // rolled back and committed ones republished; unfinished automation and cloud runs are
+        // reconciled read-only, never resent.
+        let extensions = ExtensionsHost::open(packages, runtime_snapshot, engine_generation, clock.as_ref());
+        let automations = AutomationHost::open(automations, automation_engine, ids.as_ref(), clock.as_ref());
+        let mut cloud = CloudHost {
+            service: codepuppy_cloud::CloudJobService::load(cloud_state.as_ref()),
+            storage: cloud_state,
+            transport: cloud_transport,
+            limits: codepuppy_cloud::CheckedLimits::locked(),
+            consents: codepuppy_cloud::UploadConsentLedger::new(),
+            recovery: None,
+        };
+        if let Some(transport) = cloud.transport.clone() {
+            let epoch = CurrentEpoch(start_epoch);
+            let ctx = codepuppy_cloud::CloudContext {
+                transport: transport.as_ref(),
+                storage: cloud.storage.as_ref(),
+                ids: ids.as_ref(),
+                clock: clock.as_ref(),
+                account: &epoch,
+            };
+            if let Ok(service) = cloud.service.as_mut() {
+                cloud.recovery = Some(service.recover_on_startup(&ctx));
+            }
+        }
+        let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
+        let wave2 = Wave2 {
+            approvals: ApprovalDesk::new(start_fence),
+            replies: approvals,
+            policy,
+            engine_control,
+            controls: Vec::new(),
+            extensions,
+            automations,
+            cloud,
+            preview: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
+            preview_authority,
+            preview_effects: Vec::new(),
+            workspace_facts: BTreeMap::new(),
+            custom_providers,
+            custom_list: CustomListState::NotStored,
+        };
         let mut core = HostCore {
             settings,
             writer,
@@ -697,7 +1044,9 @@ impl DesktopHost {
             published_preference: None,
             generation: 0,
             wave1,
+            wave2,
         };
+        core.load_custom_providers();
         let snapshot = core.settings.shared_snapshot();
         core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the
@@ -739,10 +1088,17 @@ impl DesktopHost {
                 preedit: None,
                 presented: None,
                 rendered_generation: 0,
+                wave2: WindowWave2::default(),
             },
         );
         core.generation += 1;
         core.observe_memory(Some(window));
+        let workspace =
+            core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
+        // A window's preview pane follows the workspace its chat is in; reads it was not authorised
+        // for are refused by the preview domain itself.
+        core.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace }).ok();
+        core.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
         WindowShell { host: self.clone(), window }
     }
 
@@ -751,6 +1107,8 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.windows.remove(&window);
         core.wave1.deep_links.window_gone(window);
+        // The window's native view and reads go with it.
+        core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         // Detaching a closed window from every workspace cannot fail.
         core.workspaces.handle(WorkspaceCommand::CloseWindow { window }).ok();
         let keys: Vec<DraftKey> =
@@ -876,17 +1234,45 @@ impl DesktopHost {
 
     pub fn set_surface(&self, window: WindowId, surface: Surface) {
         let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
-            state.summary.surface = surface;
-        }
+        let Some(state) = core.windows.get_mut(&window) else { return };
+        let before = state.summary.surface;
+        state.summary.surface = surface;
         core.generation += 1;
+        if before.mode() != surface.mode() {
+            // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
+            core.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
     }
 
     /// Runs a closed command in `window`.
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
         match command {
-            Command::SurfaceConversation | Command::SurfaceModels => self.set_surface(window, Surface::Models),
+            Command::SurfaceConversation => self.set_surface(window, Surface::Conversation),
+            Command::SurfaceModels => self.set_surface(window, Surface::Models),
             Command::SurfaceSettings => self.set_surface(window, Surface::Settings),
+            Command::SurfaceCustomization => self.set_surface(window, Surface::Customization),
+            Command::SurfaceAutomations => self.set_surface(window, Surface::Automations),
+            Command::ConversationStop => return self.conversation_action(window, ConversationAction::Stop),
+            Command::ApprovalAllowOnce => {
+                return self.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+            }
+            Command::ApprovalAllowAlways => {
+                return self
+                    .conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowAlways));
+            }
+            Command::ApprovalDeny => {
+                return self.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::Deny));
+            }
+            Command::AutomationRunNow => {
+                let selected = {
+                    let core = self.core.borrow();
+                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+                    core.automation_props(state).selected
+                };
+                let id = selected.ok_or(HostError::NotConnected(command))?;
+                return self.automation_action(window, AutomationAction::RunNow(id));
+            }
+            Command::ModelsCustomAdd => return self.picker_action(window, PickerAction::AddCustomProvider),
             Command::ThemeToggle => {
                 let mut core = self.core.borrow_mut();
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
@@ -925,17 +1311,9 @@ impl DesktopHost {
             }
             // These domains are not connected in this build: the command is refused by name and
             // nothing changes.
-            Command::WorkspaceChoose
-            | Command::SurfaceCustomization
-            | Command::SurfaceAutomations
-            | Command::ConversationStop
-            | Command::ApprovalAllowOnce
-            | Command::ApprovalAllowAlways
-            | Command::ApprovalDeny
-            | Command::ApprovalDismiss
-            | Command::AutomationRunNow
-            | Command::CustomizationRefresh
-            | Command::ModelsCustomAdd => return Err(HostError::NotConnected(command)),
+            Command::WorkspaceChoose | Command::ApprovalDismiss | Command::CustomizationRefresh => {
+                return Err(HostError::NotConnected(command));
+            }
         }
         Ok(())
     }
@@ -1246,18 +1624,665 @@ impl DesktopHost {
         Ok(phase)
     }
 
-    /// A press on the models page.
+    /// A press on the models page: the open picker's controls first, then the page's own.
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let (picker, action) = {
+            let core = self.core.borrow();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            let picker = state
+                .summary
+                .picker_open
+                .then(|| feature_models::picker_intent_action(&core.picker_props(state), intent))
+                .flatten();
+            let settings = core.settings.shared_snapshot();
+            (picker, feature_models::intent_action(&core.models_props(window, state, &settings), intent))
+        };
+        match (picker, action) {
+            (Some(picker), _) => self.picker_action(window, picker),
+            (None, Some(action)) => self.models_action(window, action),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// Forwards a model picker action to the models domain; the search text stays in the window.
+    pub fn picker_action(&self, window: WindowId, action: PickerAction) -> Result<(), HostError> {
+        use codepuppy_models::custom_providers::CustomProviderEdit;
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        core.generation += 1;
+        match action {
+            PickerAction::SetSearchQuery(query) => state.wave2.picker_query = query,
+            PickerAction::Select(model) => {
+                state.summary.picker_open = false;
+                // Selecting only replaces the explicit choice; it cannot fail.
+                core.models.apply(ModelsCommand::Select(model)).ok();
+            }
+            PickerAction::SelectVariant(variant) => {
+                core.models.apply(ModelsCommand::SelectVariant(variant)).ok();
+            }
+            PickerAction::ToggleCustomProvider { provider_id, enabled } => {
+                let edit = CustomProviderEdit::SetEnabled { provider_id, enabled };
+                core.models.apply(ModelsCommand::EditCustomProviders(edit))?;
+            }
+            PickerAction::RemoveCustomProvider(provider_id) => {
+                core.models.apply(ModelsCommand::EditCustomProviders(CustomProviderEdit::Remove(provider_id)))?;
+            }
+            // Adding an endpoint needs its editor, which no page offers in this build.
+            PickerAction::AddCustomProvider => return Err(HostError::NotConnected(Command::ModelsCustomAdd)),
+        }
+        Ok(())
+    }
+
+    /// Adds, replaces or removes a custom endpoint in the models domain.
+    pub fn edit_custom_providers(
+        &self,
+        edit: codepuppy_models::custom_providers::CustomProviderEdit,
+    ) -> Result<ModelsSnapshot, HostError> {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        Ok(core.models.apply(ModelsCommand::EditCustomProviders(edit))?.clone())
+    }
+
+    /// A press on the conversation page.
+    pub fn conversation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let settings = core.settings.shared_snapshot();
-            feature_models::intent_action(&core.models_props(window, state, &settings), intent)
+            feature_conversation::intent_action(&core.conversation_props(window, state), intent)
         };
         match action {
-            Some(action) => self.models_action(window, action),
+            Some(action) => self.conversation_action(window, action),
             None => Ok(()),
         }
+    }
+
+    /// Forwards a conversation page action. Drafts and sends go the same way as on the models
+    /// page; stop and steer go through the session domain, whose effects reach the engine.
+    pub fn conversation_action(&self, window: WindowId, action: ConversationAction) -> Result<(), HostError> {
+        let models_action = match action {
+            ConversationAction::EditDraft(text) => {
+                let mut core = self.core.borrow_mut();
+                let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
+                core.generation += 1;
+                core.session.apply(codepuppy_session::Command::EditDraft { key, text })?;
+                return Ok(());
+            }
+            ConversationAction::Send => ModelsAction::Send,
+            ConversationAction::SendWith(delivery) => ModelsAction::SendWith(delivery),
+            ConversationAction::ReconcileNow => ModelsAction::Reconcile,
+            ConversationAction::Stop => {
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                if core.wave2.engine_control.is_none() {
+                    return Err(ControlFailure::EngineOffline.into());
+                }
+                core.mark(StartupMilestone::InputReady);
+                core.generation += 1;
+                core.session.apply(codepuppy_session::Command::RequestStop { session })?;
+                core.drain_session_effects();
+                return Ok(());
+            }
+            ConversationAction::SteerQueued(item) => {
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                if core.wave2.engine_control.is_none() {
+                    return Err(ControlFailure::EngineOffline.into());
+                }
+                core.generation += 1;
+                core.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
+                core.drain_session_effects();
+                return Ok(());
+            }
+            ConversationAction::CancelQueued(item) => {
+                // The engine owns the queue; its inbox event takes the item off the timeline.
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                core.generation += 1;
+                core.send_control(EngineControl::CancelQueued { session, item })?;
+                return Ok(());
+            }
+            ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::AnswerApproval(answer) => return self.answer_approval(window, answer).map(|_| ()),
+        };
+        self.models_action(window, models_action)
+    }
+
+    /// Answers the oldest approval request of the chat `window` shows. "Always" is remembered for
+    /// the project of the chat's workspace, saved before the single `once` reply.
+    pub fn answer_approval(
+        &self,
+        window: WindowId,
+        answer: ApprovalAnswer,
+    ) -> Result<Option<ApprovalReceipt>, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+        let choice = match answer {
+            ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
+            ApprovalAnswer::Deny => ApprovalChoice::Deny,
+            ApprovalAnswer::AllowAlways => {
+                let (project, workspace, _) = core.chat_project(window).ok_or(HostError::NoWorkspace)?;
+                ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
+            }
+        };
+        let account = core.wave1.account.as_ref().and_then(|account| account.service.snapshot().account.clone());
+        let context = DecisionContext { account };
+        core.mark(StartupMilestone::InputReady);
+        core.generation += 1;
+        let receipt = core.wave2.approvals.decide(
+            &session,
+            choice,
+            &context,
+            &core.wave2.policy,
+            core.wave2.replies.as_ref(),
+            core.clock.as_ref(),
+        )?;
+        Ok(receipt)
+    }
+
+    /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a
+    /// bar that never blocks the timeline, the tabs or the composer (#1478).
+    pub fn approval_asked(
+        &self,
+        request: ApprovalRequestId,
+        session: SessionId,
+        facts: codepuppy_permissions::fingerprint::ApprovalFacts,
+        title: &str,
+    ) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let fence = core.fence();
+        let clock = Arc::clone(&core.clock);
+        core.wave2.approvals.ask(request, session, facts, title.to_owned(), fence, clock.as_ref())?;
+        core.generation += 1;
+        Ok(())
+    }
+
+    /// Approval requests waiting for the user, oldest first.
+    pub fn pending_approvals(&self) -> Vec<PendingApproval> {
+        self.core.borrow().wave2.approvals.pending().to_vec()
+    }
+
+    /// The approval receipts and pending requests of the permissions domain.
+    pub fn permissions_snapshot(&self) -> codepuppy_permissions::Snapshot {
+        self.core.borrow().wave2.approvals.service().snapshot().clone()
+    }
+
+    /// Engine controls sent so far, with their outcome, oldest first.
+    pub fn engine_controls(&self) -> Vec<(EngineControl, Result<(), ControlFailure>)> {
+        self.core.borrow().wave2.controls.clone()
+    }
+
+    /// Switches `window` to `session` in its current workspace (`None` is the new-chat slot).
+    pub fn open_chat_session(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        if !core.open_chat(window, None, session) {
+            return Err(HostError::NoWorkspace);
+        }
+        core.generation += 1;
+        Ok(())
+    }
+
+    /// One event of the engine's live stream for `session`.
+    pub fn session_live_event(&self, session: SessionId, event: LiveEvent) -> LiveOutcome {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        let outcome = core.session.apply_live_event(session, event);
+        core.drain_session_effects();
+        outcome
+    }
+
+    /// The history snapshot the engine returned for `session` (after a reconnect, or on open).
+    pub fn session_history(&self, session: SessionId, snapshot: HistorySnapshot) -> Result<MergeReport, HostError> {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        let report = core.session.apply_history(session, snapshot)?;
+        core.drain_session_effects();
+        Ok(report)
+    }
+
+    /// The engine event stream dropped: every timeline waits for a history snapshot first.
+    pub fn session_stream_disconnected(&self) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        // Marking the stream down cannot fail.
+        core.session.apply(codepuppy_session::Command::StreamDisconnected).ok();
+    }
+
+    /// The event stream is back under `generation`.
+    pub fn session_stream_reconnected(&self, generation: EngineGeneration) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();
+    }
+
+    /// The tool bindings the host verified; only these keep a first-party authority (#587).
+    pub fn set_trusted_tool_bindings(&self, bindings: TrustedBindingSet) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
+    }
+
+    /// Attaches a file to `window`'s draft; an audio or video file with its digest starts its
+    /// transcript at once (#233).
+    pub fn attach_to_draft(
+        &self,
+        window: WindowId,
+        attachment: AttachmentRef,
+        content: Option<Sha256Digest>,
+    ) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        core.generation += 1;
+        core.session.apply(codepuppy_session::Command::AttachToDraft { key, attachment, content })?;
+        core.drain_session_effects();
+        Ok(())
+    }
+
+    /// Progress of a transcript the engine is producing.
+    pub fn transcript_progress(&self, prefetch: PrefetchKey, state: TranscriptPrefetchState) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch, state })?;
+        Ok(())
+    }
+
+    /// A press on the Customization Center.
+    pub fn customization_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let action = {
+            let core = self.core.borrow();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            feature_customization::intent_action(&core.customization_props(window, state), intent)
+        };
+        match action {
+            Some(action) => self.customization_action(window, action),
+            None => Ok(()),
+        }
+    }
+
+    /// Forwards a Customization Center action to the extensions ledger.
+    pub fn customization_action(&self, window: WindowId, action: CustomizationAction) -> Result<(), HostError> {
+        use codepuppy_storage::packages_db::PackageKey;
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let now = core.clock.now_utc();
+        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        core.generation += 1;
+        match action {
+            CustomizationAction::SelectChannel(channel) => {
+                state.wave2.customization = CustomizationWindow { channel, selected: None };
+            }
+            CustomizationAction::Select(item) => state.wave2.customization.selected = Some(item),
+            CustomizationAction::ToggleEnabled { item, enabled } => {
+                let key = PackageKey { id: item.id, scope: item.scope };
+                core.wave2.extensions.set_enabled(&key, enabled, now)?;
+            }
+            CustomizationAction::Uninstall(item) => {
+                let key = PackageKey { id: item.id, scope: item.scope };
+                core.wave2.extensions.uninstall(&key, now)?;
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.wave2.customization.selected = None;
+                }
+            }
+            CustomizationAction::GrantProjectTrust(project) => {
+                let directory =
+                    core.chat_project(window).map(|(_, _, directory)| directory).ok_or(HostError::NoWorkspace)?;
+                core.wave2.extensions.grant_project_trust(project, directory, now)?;
+            }
+            CustomizationAction::ResetQuarantine(item) => core.wave2.extensions.reset_quarantine(&item.id)?,
+            // The catalog, connector authorization and connection tests are not connected yet.
+            CustomizationAction::Install(_)
+            | CustomizationAction::AuthorizeConnector(_)
+            | CustomizationAction::TestConnection(_)
+            | CustomizationAction::RefreshCatalog => {
+                return Err(HostError::NotConnected(Command::CustomizationRefresh));
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs (or updates) one package in a single ledger transaction.
+    pub fn install_package(&self, install: &codepuppy_storage::packages_db::PackageInstall) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let now = core.clock.now_utc();
+        core.generation += 1;
+        Ok(core.wave2.extensions.install(install, now)?)
+    }
+
+    /// The effective state of a package, as the Customization Center and the engine snapshot read it.
+    pub fn package_state(
+        &self,
+        id: &PackageId,
+        scope: &codepuppy_contracts::entities::InstallScope,
+    ) -> Option<codepuppy_extensions::governance::PackageRuntimeState> {
+        self.core.borrow().wave2.extensions.state_of(id, scope)
+    }
+
+    /// Whether an uninstalled preinstalled package left its tombstone.
+    pub fn package_tombstoned(&self, id: &PackageId) -> Result<bool, HostError> {
+        Ok(self.core.borrow().wave2.extensions.is_tombstoned(id)?)
+    }
+
+    /// What startup recovery of the extensions ledger found.
+    pub fn ledger_recovery(&self) -> LedgerRecovery {
+        self.core.borrow().wave2.extensions.recovery()
+    }
+
+    /// Starts one host-code load attempt.
+    pub fn begin_host_code(&self, attempt: codepuppy_extensions::supervisor::BeginAttempt) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        Ok(core.wave2.extensions.begin_host_code(attempt)?)
+    }
+
+    /// A host-code crash the engine adapter observed.
+    pub fn report_host_code_crash(
+        &self,
+        report: &codepuppy_extensions::supervisor::CrashReport,
+    ) -> Vec<codepuppy_extensions::supervisor::SupervisorEvent> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.generation += 1;
+        core.wave2.extensions.host_code_crashed(report, core.clock.as_ref())
+    }
+
+    /// What the current engine generation loaded, by package.
+    pub fn extensions_loaded(
+        &self,
+        loaded: std::collections::HashMap<codepuppy_storage::packages_db::PackageKey, ContentDigest>,
+    ) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.wave2.extensions.engine_loaded(loaded);
+    }
+
+    /// What the engine adapter knows about a connector.
+    pub fn report_connector(&self, id: PackageId, facts: ConnectorFacts) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.wave2.extensions.report_connector(id, facts);
+    }
+
+    /// A press on the automations page.
+    pub fn automation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let action = {
+            let core = self.core.borrow();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            feature_automation::intent_action(&core.automation_props(state), intent)
+        };
+        match action {
+            Some(action) => self.automation_action(window, action),
+            None => Ok(()),
+        }
+    }
+
+    /// Forwards an automations page action to the automation domain. A run's report opens
+    /// read-only in the window's preview pane; reopening it never runs anything again.
+    pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
+        let report = {
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            let ids = Arc::clone(&core.ids);
+            let clock = Arc::clone(&core.clock);
+            let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+            core.generation += 1;
+            match action {
+                AutomationAction::Select(id) => {
+                    state.wave2.automation = Some(id);
+                    return Ok(());
+                }
+                AutomationAction::SetEnabled { id, enabled } => {
+                    core.wave2.automations.set_enabled(&id, enabled, ids.as_ref(), clock.as_ref())?;
+                    return Ok(());
+                }
+                AutomationAction::RunNow(id) => {
+                    core.wave2.automations.run_now(&id, ids.as_ref(), clock.as_ref())?;
+                    return Ok(());
+                }
+                AutomationAction::CancelRun(run) => {
+                    core.wave2.automations.cancel(&run, ids.as_ref(), clock.as_ref())?;
+                    return Ok(());
+                }
+                AutomationAction::OpenRunReport(run) => core.wave2.automations.open_report(&run)?,
+            }
+        };
+        self.open_preview(window, report)
+    }
+
+    /// Adds or replaces an automation.
+    pub fn upsert_automation(&self, task: codepuppy_automation::AutomationTask) -> Result<(), HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.generation += 1;
+        Ok(core.wave2.automations.upsert(task, core.ids.as_ref(), core.clock.as_ref())?)
+    }
+
+    /// Starts every due automation slot.
+    pub fn tick_automations(&self) -> Result<usize, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.generation += 1;
+        Ok(core.wave2.automations.tick(core.ids.as_ref(), core.clock.as_ref())?)
+    }
+
+    /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
+    pub fn advance_automation(&self, run: &AutomationRunId) -> Result<codepuppy_automation::RunPhase, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.generation += 1;
+        Ok(core.wave2.automations.advance(run, core.ids.as_ref(), core.clock.as_ref())?)
+    }
+
+    /// The engine reported how a run's turn ended.
+    pub fn settle_automation(
+        &self,
+        run: &AutomationRunId,
+        outcome: codepuppy_automation::TurnOutcome,
+    ) -> Result<codepuppy_automation::RunPhase, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        core.generation += 1;
+        Ok(core.wave2.automations.settle(run, outcome, core.ids.as_ref(), core.clock.as_ref())?)
+    }
+
+    pub fn automation_snapshot(&self) -> Option<codepuppy_automation::Snapshot> {
+        self.core.borrow().wave2.automations.snapshot()
+    }
+
+    /// Unfinished runs the start reconciled.
+    pub fn automation_recovered(&self) -> Vec<codepuppy_automation::RecoveredRun> {
+        self.core.borrow().wave2.automations.recovered().to_vec()
+    }
+
+    /// Sends one first-party cloud tool call. A billable call is ledgered before it leaves; an
+    /// ambiguous answer is resolved read-only by request id, never by a second send.
+    pub fn cloud_dispatch(
+        &self,
+        call: &codepuppy_cloud::CloudToolCall,
+    ) -> Result<codepuppy_cloud::DispatchOutcome, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let transport = core.wave2.cloud.transport.clone().ok_or(HostError::CloudOffline)?;
+        let limits = core.wave2.cloud.limits.map_err(|_| HostError::CloudOffline)?;
+        let epoch = CurrentEpoch(core.wave1.published_epoch);
+        let CloudHost { service, storage, consents, .. } = &mut core.wave2.cloud;
+        let planner = codepuppy_cloud::CloudRequestPlanner::new(&limits, consents);
+        let ctx = codepuppy_cloud::CloudContext {
+            transport: transport.as_ref(),
+            storage: storage.as_ref(),
+            ids: core.ids.as_ref(),
+            clock: core.clock.as_ref(),
+            account: &epoch,
+        };
+        let service = service.as_mut().map_err(|error| HostError::Cloud(error.clone()))?;
+        let outcome = service.dispatch(call, &planner, &ctx)?;
+        core.generation += 1;
+        Ok(outcome)
+    }
+
+    /// Looks up an unconfirmed cloud run by its request id; nothing is sent again.
+    pub fn cloud_reconcile(&self, request: &RequestId) -> Result<codepuppy_cloud::DispatchOutcome, HostError> {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let transport = core.wave2.cloud.transport.clone().ok_or(HostError::CloudOffline)?;
+        let epoch = CurrentEpoch(core.wave1.published_epoch);
+        let cloud = &mut core.wave2.cloud;
+        let ctx = codepuppy_cloud::CloudContext {
+            transport: transport.as_ref(),
+            storage: cloud.storage.as_ref(),
+            ids: core.ids.as_ref(),
+            clock: core.clock.as_ref(),
+            account: &epoch,
+        };
+        let service = cloud.service.as_mut().map_err(|error| HostError::Cloud(error.clone()))?;
+        let outcome = service.reconcile(request, &ctx)?;
+        core.generation += 1;
+        Ok(outcome)
+    }
+
+    pub fn cloud_snapshot(&self) -> Option<codepuppy_cloud::Snapshot> {
+        self.core.borrow().wave2.cloud.service.as_ref().ok().map(codepuppy_cloud::CloudJobService::snapshot)
+    }
+
+    /// What the start found in the custom endpoint document.
+    pub fn custom_list(&self) -> CustomListState {
+        self.core.borrow().wave2.custom_list
+    }
+
+    /// What the start's read-only reconciliation of unfinished cloud runs found.
+    pub fn cloud_recovery(&self) -> Option<codepuppy_cloud::RecoveryReport> {
+        self.core.borrow().wave2.cloud.recovery.clone()
+    }
+
+    /// Opens `resource` in `window`'s preview pane; the preview domain re-authorises it first.
+    pub fn open_preview(&self, window: WindowId, resource: PreviewResourceRef) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        if !core.windows.contains_key(&window) {
+            return Err(HostError::UnknownWindow);
+        }
+        core.preview(codepuppy_preview::Command::Open { window, resource })?;
+        Ok(())
+    }
+
+    /// Applies a preview command from an adapter (read chunks, native placement, overlays).
+    pub fn preview_command(
+        &self,
+        command: codepuppy_preview::Command,
+    ) -> Result<codepuppy_preview::Outcome, HostError> {
+        self.core.borrow_mut().preview(command)
+    }
+
+    pub fn preview_pane(&self, window: WindowId) -> Option<codepuppy_preview::PaneSnapshot> {
+        self.core.borrow().wave2.preview.pane(window)
+    }
+
+    /// Preview effects (reads to start or cancel, native views to show or hide) since the last take.
+    pub fn take_preview_effects(&self) -> Vec<codepuppy_preview::Effect> {
+        std::mem::take(&mut self.core.borrow_mut().wave2.preview_effects)
+    }
+
+    /// A press on the workspace page.
+    pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let action = {
+            let core = self.core.borrow();
+            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            feature_workspace::intent_action(&core.workspace_page_props(window, state), intent)
+        };
+        match action {
+            Some(action) => self.workspace_action(window, action),
+            None => Ok(()),
+        }
+    }
+
+    /// Forwards a workspace page action: tabs and selections stay in the window, a diff or file
+    /// opens in the preview pane, terminals are leases of the workspace.
+    pub fn workspace_action(&self, window: WindowId, action: WorkspaceAction) -> Result<(), HostError> {
+        let resource = {
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            let workspace = core
+                .windows
+                .get(&window)
+                .ok_or(HostError::UnknownWindow)?
+                .chat
+                .as_ref()
+                .map(|chat| chat.workspace.clone());
+            core.generation += 1;
+            let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+            match action {
+                WorkspaceAction::SelectTab(tab) => {
+                    state.wave2.workspace.tab = tab;
+                    return Ok(());
+                }
+                WorkspaceAction::OpenFile { path } => {
+                    state.wave2.workspace.selected_file = Some(path.clone());
+                    path
+                }
+                WorkspaceAction::Change { path, action } => {
+                    state.wave2.workspace.selected_change = Some(path.clone());
+                    if action != feature_workspace::ChangeAction::Open {
+                        // Staging and reverting go through the engine's file tools, not connected yet.
+                        return Err(HostError::NotConnected(Command::WorkspaceChoose));
+                    }
+                    path
+                }
+                WorkspaceAction::SelectTerminal { lease } => {
+                    state.wave2.workspace.selected_terminal = Some(lease);
+                    return Ok(());
+                }
+                WorkspaceAction::NewTerminal => {
+                    let workspace = workspace.ok_or(HostError::NoWorkspace)?;
+                    let lease = ResourceLease {
+                        lease_id: core.ids.mint_lease_id(),
+                        owner: LeaseOwner::Window { id: window },
+                        generation: LeaseGeneration::new(1),
+                    };
+                    let lease_id = lease.lease_id;
+                    core.workspaces.handle(codepuppy_workspace::Command::AcquireLease { workspace, lease })?;
+                    if let Some(state) = core.windows.get_mut(&window) {
+                        state.wave2.workspace.selected_terminal = Some(lease_id);
+                    }
+                    return Ok(());
+                }
+                WorkspaceAction::CloseTerminal { lease } => {
+                    let workspace = workspace.ok_or(HostError::NoWorkspace)?;
+                    core.workspaces.handle(codepuppy_workspace::Command::ReleaseLease {
+                        workspace,
+                        lease: lease.lease_id,
+                        generation: lease.generation,
+                    })?;
+                    if let Some(state) = core.windows.get_mut(&window) {
+                        state.wave2.workspace.selected_terminal = None;
+                    }
+                    return Ok(());
+                }
+                WorkspaceAction::PreviewBack => {
+                    core.preview(codepuppy_preview::Command::Back { window })?;
+                    return Ok(());
+                }
+                WorkspaceAction::PreviewForward => {
+                    core.preview(codepuppy_preview::Command::Forward { window })?;
+                    return Ok(());
+                }
+                WorkspaceAction::ChooseDirectory
+                | WorkspaceAction::CloseWorkspace
+                | WorkspaceAction::ToggleFolder { .. } => {
+                    return Err(HostError::NotConnected(Command::WorkspaceChoose));
+                }
+            }
+        };
+        let workspace = self.chat(window).map(|chat| chat.workspace).ok_or(HostError::NoWorkspace)?;
+        self.open_preview(
+            window,
+            PreviewResourceRef::WorkspaceFile { workspace_id: workspace, relative_path: resource },
+        )
+    }
+
+    /// What the engine adapter reported about a workspace's files and changes.
+    pub fn report_workspace(&self, workspace: WorkspaceId, facts: WorkspaceFacts) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        core.wave2.workspace_facts.insert(workspace, facts);
     }
 
     /// A press on the settings page.
@@ -1500,6 +2525,38 @@ impl DesktopHost {
         format!("{current}{typed}")
     }
 
+    /// Whether `focused` is the window's draft: the models page's draft box or the conversation
+    /// composer. Both edit the same draft of the chat the window shows.
+    fn draft_focused(&self, window: WindowId, focused: Option<&str>) -> bool {
+        let core = self.core.borrow();
+        core.windows.get(&window).is_some_and(|state| match state.summary.surface {
+            Surface::Models => focused == Some(feature_models::DRAFT_KEY),
+            Surface::Conversation => focused == Some(feature_conversation::COMPOSER),
+            _ => false,
+        })
+    }
+
+    /// Whether `focused` is the open model picker's search field.
+    fn search_focused(&self, window: WindowId, focused: Option<&str>) -> bool {
+        let core = self.core.borrow();
+        focused == Some(feature_models::SEARCH_KEY)
+            && core
+                .windows
+                .get(&window)
+                .is_some_and(|state| state.summary.surface == Surface::Models && state.summary.picker_open)
+    }
+
+    /// Applies one edit of the picker's search field.
+    fn edit_search(&self, window: WindowId, edit: SearchEdit) {
+        let action = {
+            let core = self.core.borrow();
+            let Some(state) = core.windows.get(&window) else { return };
+            feature_models::edit_search(&core.picker_props(state), edit)
+        };
+        // Changing the search text cannot fail.
+        self.picker_action(window, action).ok();
+    }
+
     /// Routes an input method event to the focused text: the models draft, or a settings text
     /// field. The open composition shows in the field without being part of it, and committed
     /// text is appended to it. Any other event, or one while nothing editable has focus, is not
@@ -1524,12 +2581,15 @@ impl DesktopHost {
             }
             return true;
         }
-        let typing = {
-            let core = self.core.borrow();
-            let on_models = core.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Models);
-            on_models && focused == Some(feature_models::DRAFT_KEY)
-        };
-        if !typing {
+        if self.search_focused(window, focused) {
+            match event {
+                Ime::Commit(text) => self.edit_search(window, SearchEdit::Append(text.clone())),
+                Ime::Preedit(..) | Ime::Disabled => {}
+                _ => return false,
+            }
+            return true;
+        }
+        if !self.draft_focused(window, focused) {
             return false;
         }
         let composing = match event {
@@ -1585,15 +2645,25 @@ impl DesktopHost {
         {
             return true;
         }
-        let (typing, registry) = {
+        if plain && self.search_focused(window, focused) {
+            let edit = match &event.key {
+                Key::Text(text) => Some(SearchEdit::Append(text.clone())),
+                Key::Backspace => Some(SearchEdit::DeleteBackward),
+                _ => None,
+            };
+            if let Some(edit) = edit {
+                self.edit_search(window, edit);
+                return true;
+            }
+        }
+        let typing = self.draft_focused(window, focused);
+        let registry = {
             let core = self.core.borrow();
-            let on_models = core.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Models);
             let settings = core.settings.shared_snapshot();
-            let registry = match &settings.ui {
+            match &settings.ui {
                 Some(ui) => CommandRegistry::from_overrides(&ui.value.keybinds),
                 None => CommandRegistry::with_defaults(),
-            };
-            (on_models && focused == Some(feature_models::DRAFT_KEY), registry)
+            }
         };
         if typing && plain {
             let action = match &event.key {
@@ -1680,7 +2750,18 @@ impl DesktopHost {
                     shell.host.account_intent(shell.window, intent).ok();
                 }),
             ),
-            Surface::Workspace => render_node(&page, context, ignore),
+            Surface::Conversation => render_node(&page, context, |shell: &mut WindowShell, intent| {
+                shell.host.conversation_intent(shell.window, intent).ok();
+            }),
+            Surface::Workspace => render_node(&page, context, |shell: &mut WindowShell, intent| {
+                shell.host.workspace_intent(shell.window, intent).ok();
+            }),
+            Surface::Customization => render_node(&page, context, |shell: &mut WindowShell, intent| {
+                shell.host.customization_intent(shell.window, intent).ok();
+            }),
+            Surface::Automations => render_node(&page, context, |shell: &mut WindowShell, intent| {
+                shell.host.automation_intent(shell.window, intent).ok();
+            }),
         };
         let status = render_node(&status, context, ignore);
         let tabs: Vec<NavTab<'_>> = Surface::ALL

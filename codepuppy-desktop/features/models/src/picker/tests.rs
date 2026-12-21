@@ -382,3 +382,34 @@ fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
     assert_eq!(element(&english, "models/group-custom").label.as_deref(), Some("Custom endpoint"));
     assert_eq!(element(&english, "models/picker-recovery").label.as_deref(), Some("Sign in to Code Puppy"));
 }
+
+#[test]
+fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_lists() {
+    let page = crate::ViewProps {
+        readiness: Readiness::Ready,
+        rows: Vec::new(),
+        selected: None,
+        selected_invalid: None,
+        preflight: None,
+        picker_open: true,
+        draft: String::new(),
+        preedit: None,
+        followup: codepuppy_contracts::session::PromptDelivery::Queue,
+        notice: None,
+    };
+    let tree = crate::view_with_picker(&page, Some(&props()));
+    assert_eq!(tree.validate(), Ok(()));
+    assert_eq!(I18nCatalog::new(Locale::ZhCn).missing_keys(&tree), Vec::<&str>::new());
+    let Node::Column { children, .. } = &tree else { panic!("page root is a column") };
+    assert!(matches!(children.first(), Some(Node::Button { key: "models/picker", .. })));
+    assert!(
+        matches!(children.get(1), Some(Node::Column { key: "models/picker-root", .. })),
+        "the picker follows its toggle"
+    );
+    assert!(tree.find(SEARCH_KEY).is_some());
+    assert!(tree.find("models/list-byok").is_none(), "the plain lists are not drawn next to the picker");
+
+    let closed = crate::ViewProps { picker_open: false, ..page };
+    let tree = crate::view_with_picker(&closed, Some(&props()));
+    assert!(tree.find("models/picker-root").is_none(), "a closed picker draws nothing");
+}

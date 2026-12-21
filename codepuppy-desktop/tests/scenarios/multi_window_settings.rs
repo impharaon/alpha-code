@@ -106,7 +106,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     host.set_surface(id1, Surface::Models);
     refresh(&mut rt1);
     press(&mut rt1, "models/picker");
-    press(&mut rt1, "models/option-byok");
+    press(&mut rt1, "models/picker-option-byok");
     assert_eq!(host.models_snapshot().selected, Some(model_key(ModelSource::Byok, BYOK, "deepseek-chat")));
     press(&mut rt1, DRAFT_KEY);
     type_text(&mut rt1, "按跟进设置发送");

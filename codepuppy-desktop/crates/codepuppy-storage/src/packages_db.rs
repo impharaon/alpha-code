@@ -505,6 +505,20 @@ impl PackagesDb {
         Ok(db)
     }
 
+    /// Opens the ledger of `layout` only when it already exists. A data root nobody has installed
+    /// into yet has no ledger and nothing to recover; it is created by the first change
+    /// ([`open`](Self::open)), so reading a fresh data root writes nothing.
+    pub fn open_existing(
+        layout: &ResolvedDataLayout,
+        hardening: Arc<dyn WriteHardening>,
+    ) -> Result<Option<Self>, PackagesDbError> {
+        match fs::symlink_metadata(layout.path(LayoutKey::PackagesDb)) {
+            Ok(_) => Self::open(layout, hardening).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&error)),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

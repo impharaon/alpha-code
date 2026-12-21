@@ -53,7 +53,7 @@ fn journey(
     press(&mut settings_rt, "settings/new-chat-option#2");
     refresh(&mut models_rt);
     press(&mut models_rt, "models/picker");
-    press(&mut models_rt, "models/option-byok");
+    press(&mut models_rt, "models/picker-option-byok");
     press(&mut models_rt, DRAFT_KEY);
     type_text(&mut models_rt, "端口替换前后行为一致");
     press(&mut models_rt, "models/send");

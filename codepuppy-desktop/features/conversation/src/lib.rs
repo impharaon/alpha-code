@@ -22,7 +22,8 @@ const QUEUE: &str = "conversation/queue";
 const APPROVAL: &str = "conversation/approval";
 const ATTACHMENTS: &str = "conversation/attachments";
 const MORE_ATTACHMENTS: &str = "conversation/attachments-more";
-const COMPOSER: &str = "conversation/composer";
+/// Accessibility key of the composer; the shell routes typed text to it while focused.
+pub const COMPOSER: &str = "conversation/composer";
 const DOCK: &str = "conversation/dock";
 
 /// Submission state as projected by the session domain.

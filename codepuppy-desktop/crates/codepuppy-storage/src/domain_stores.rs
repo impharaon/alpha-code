@@ -186,6 +186,9 @@ impl AutomationRunFile {
 
 const DEFINITION_SUFFIX: &str = ".json";
 const RUNS_DIR: &str = "runs";
+/// The automation domain's single tasks-and-runs ledger. Its name starts with `.`, so it can never
+/// be taken for a definition (a definition's id is a segment, which does not start with `.`).
+const LEDGER_FILE: &str = ".ledger.json";
 
 /// One path segment the automation tree may use: letters, digits, `.`, `_` and `-`, not starting with
 /// `.`. Anything else could leave the automations directory and is refused.
@@ -251,6 +254,21 @@ impl AutomationsFileStore {
         write_durable(&path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 
+    /// Path of the automation domain's tasks-and-runs ledger.
+    pub fn ledger_path(&self) -> PathBuf {
+        self.root.join(LEDGER_FILE)
+    }
+
+    /// The tasks-and-runs ledger as stored; reading never creates it.
+    pub fn read_ledger(&self) -> Result<RawReadOutcome, StorageFailure> {
+        read_raw(&self.ledger_path())
+    }
+
+    /// Replaces the tasks-and-runs ledger in one durable write.
+    pub fn commit_ledger(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        write_durable(&self.ledger_path(), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+
     /// Removes a definition; an absent one is already removed. Its runs are kept.
     pub fn remove_definition(&self, automation: &AutomationId) -> Result<(), MutationFailure<StorageFailure>> {
         let path = self.definition_path(automation).map_err(MutationFailure::definite)?;
@@ -311,6 +329,18 @@ impl AutomationsFileStore {
     }
 }
 
+/// The automation domain's state document is this directory's ledger file; definitions and run
+/// files are never read or written through it.
+impl codepuppy_automation::AutomationStoragePort for AutomationsFileStore {
+    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        self.read_ledger()
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.commit_ledger(bytes)
+    }
+}
+
 /// Cloud-owned state (D3): pending runs and the chat archive cursor live in the cloud state directory,
 /// never in the application lifecycle file.
 #[derive(Clone)]
@@ -340,6 +370,17 @@ impl CloudStateFileStore {
 
     pub fn commit(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         write_durable(&self.path(file), bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
+    }
+}
+
+/// The cloud domain's state files are this store's files.
+impl codepuppy_cloud::CloudStoragePorts for CloudStateFileStore {
+    fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+        CloudStateFileStore::read(self, file)
+    }
+
+    fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        self.commit(file, bytes)
     }
 }
 
@@ -450,6 +491,23 @@ mod tests {
         store.remove_definition(&automation).unwrap();
         assert_eq!(store.definitions().unwrap(), vec![AutomationId::new("weekly").unwrap()]);
         assert!(run_dir.join("report.md").is_file(), "removing a definition keeps its runs");
+    }
+
+    #[test]
+    fn the_automation_ledger_is_one_document_that_is_never_a_definition() {
+        let (root, layout, hardening) = root("stores-automation-ledger");
+        let store = AutomationsFileStore::new(&layout, hardening);
+        assert_eq!(store.read_ledger(), Ok(RawReadOutcome::Missing));
+        assert!(!root.0.exists(), "a read creates nothing");
+        store.commit_ledger(br#"{"schemaVersion":1,"tasks":[],"runs":[]}"#).unwrap();
+        store.commit_ledger(br#"{"schemaVersion":1,"tasks":[{"id":"a"}],"runs":[]}"#).unwrap();
+        assert_eq!(
+            store.read_ledger(),
+            Ok(RawReadOutcome::Bytes(br#"{"schemaVersion":1,"tasks":[{"id":"a"}],"runs":[]}"#.to_vec()))
+        );
+        assert!(store.ledger_path().starts_with(root.0.join("state").join("automations")));
+        store.commit_definition(&AutomationId::new("weekly").unwrap(), b"{}").unwrap();
+        assert_eq!(store.definitions().unwrap(), vec![AutomationId::new("weekly").unwrap()]);
     }
 
     #[test]

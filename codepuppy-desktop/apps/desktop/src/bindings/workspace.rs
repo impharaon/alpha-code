@@ -198,3 +198,104 @@ pub fn landing(route: &DeepLinkRoute) -> Option<(Surface, Option<SettingsSection
         DeepLinkRoute::AuthCallback { .. } => Some((Surface::Account, None)),
     }
 }
+
+/// What the engine adapter reported about one workspace's files and changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceFacts {
+    pub files: Vec<feature_workspace::FileTreeItemView>,
+    pub changes: Vec<feature_workspace::ChangedFileView>,
+    /// Hunks of each changed path.
+    pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
+}
+
+/// The window-local choices of the workspace page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceWindow {
+    pub tab: feature_workspace::WorkspaceTab,
+    pub selected_file: Option<String>,
+    pub selected_change: Option<String>,
+    pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
+}
+
+const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_workspace::PreviewFormat {
+    use codepuppy_preview::{ContentKind, OfficeFormat};
+    use feature_workspace::{OfficeKindView, PreviewFormat};
+    match kind {
+        ContentKind::PlainCodeOrDiff => PreviewFormat::Code,
+        ContentKind::MarkdownDoc => PreviewFormat::Markdown,
+        ContentKind::ImageMedia => PreviewFormat::Image,
+        ContentKind::OfficeDocument { format: OfficeFormat::Docx } => PreviewFormat::Office(OfficeKindView::Docx),
+        ContentKind::OfficeDocument { format: OfficeFormat::Xlsx } => PreviewFormat::Office(OfficeKindView::Xlsx),
+        ContentKind::OfficeDocument { format: OfficeFormat::Pptx } => PreviewFormat::Office(OfficeKindView::Pptx),
+        ContentKind::OfficeDocument { format: OfficeFormat::Pdf } => PreviewFormat::Office(OfficeKindView::Pdf),
+        ContentKind::SandboxedHtml | ContentKind::RichBlock { .. } => PreviewFormat::HtmlSandbox,
+        ContentKind::McpInteractiveApp => PreviewFormat::McpApp,
+    }
+}
+
+/// The preview pane of one window, from the preview domain's pane.
+pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
+    use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
+    use feature_workspace::{IntegrityBadge, PreviewBodyView, PreviewPaneState, PreviewPaneView};
+    let Some(pane) = pane else { return PreviewPaneView::default() };
+    let state = match &pane.status {
+        PreviewStatus::Empty => PreviewPaneState::Empty,
+        PreviewStatus::Loading { kind, progress, .. } => {
+            PreviewPaneState::Loading { format: Some(preview_format(kind)), percent: progress.percent() }
+        }
+        PreviewStatus::Converting { format, .. } => PreviewPaneState::Loading {
+            format: Some(preview_format(&codepuppy_preview::ContentKind::OfficeDocument { format: *format })),
+            percent: None,
+        },
+        PreviewStatus::Ready(ready) => PreviewPaneState::Ready {
+            format: preview_format(&ready.kind),
+            integrity: ready.content.as_ref().map(|content| match content.status {
+                IntegrityStatus::Verified => IntegrityBadge::Verified,
+                IntegrityStatus::Unverified => IntegrityBadge::Unverified,
+            }),
+            body: match &ready.body {
+                PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
+                PreviewBody::Image | PreviewBody::Office(_) => PreviewBodyView::Canvas,
+                PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
+            },
+        },
+        PreviewStatus::BlockedNotAuthorised => PreviewPaneState::NotAuthorised,
+        PreviewStatus::IntegrityMismatch => PreviewPaneState::IntegrityMismatch,
+        PreviewStatus::Unsupported => PreviewPaneState::Unsupported,
+        PreviewStatus::Failed(_) => PreviewPaneState::Failed,
+    };
+    PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
+}
+
+/// The full workspace page of a window.
+pub fn page_props(
+    directory: Option<&CanonicalDirectory>,
+    window: &WorkspaceWindow,
+    facts: Option<&WorkspaceFacts>,
+    terminals: &[ResourceLease],
+    pane: Option<&codepuppy_preview::PaneSnapshot>,
+) -> feature_workspace::WorkspacePageProps {
+    let mut props = feature_workspace::WorkspacePageProps::for_directory(directory.cloned());
+    props.tab = window.tab;
+    props.selected_file.clone_from(&window.selected_file);
+    props.selected_change.clone_from(&window.selected_change);
+    if let Some(facts) = facts {
+        props.files.clone_from(&facts.files);
+        props.changes.clone_from(&facts.changes);
+        if let Some(change) = &window.selected_change {
+            props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
+        }
+    }
+    props.terminals = terminals
+        .iter()
+        .enumerate()
+        .map(|(index, lease)| feature_workspace::TerminalTabView {
+            lease: lease.clone(),
+            title: format!("{}", index + 1),
+            running: true,
+        })
+        .collect();
+    props.selected_terminal = window.selected_terminal.or_else(|| terminals.first().map(|lease| lease.lease_id));
+    props.preview = preview_pane(pane);
+    props
+}

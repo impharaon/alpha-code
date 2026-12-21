@@ -9,6 +9,9 @@ pub mod shell;
 /// Per-feature read-only projections and action forwarding.
 pub mod bindings {
     pub mod account;
+    pub mod automation;
+    pub mod conversation;
+    pub mod customization;
     pub mod memory_worker;
     pub mod models;
     pub mod settings;
@@ -32,8 +35,8 @@ pub use composition::{
     SettingsPortsBox, compose, compose_with_sealer,
 };
 pub use shell::{
-    ChatSlot, DesktopHost, EpochPropagation, HostError, LinkOutcome, Presented, Surface, WINDOW_SIZE, WindowShell,
-    WindowSummary,
+    ChatSlot, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, Presented, Surface, WINDOW_SIZE,
+    WindowShell, WindowSummary,
 };
 
 /// Channel of this build.

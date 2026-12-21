@@ -109,13 +109,21 @@ fn notice_node(notice: SendNotice) -> Node {
 }
 
 pub fn view(props: &ViewProps) -> Node {
+    view_with_picker(props, None)
+}
+
+/// The composer page with the searchable picker (T14) in place of the plain source lists while
+/// the picker is open: one picker, right under the control that opened it.
+pub fn view_with_picker(props: &ViewProps, picker: Option<&PickerProps>) -> Node {
     let mut children = vec![Node::Button {
         key: PICKER_KEY,
         message: Message::ModelsPickerOpen.key(),
         command: Command::ModelPickerToggle.id_str(),
         enabled: props.readiness == Readiness::Ready,
     }];
-    if props.picker_open {
+    if let (true, Some(picker)) = (props.picker_open, picker) {
+        children.push(view_picker(picker));
+    } else if props.picker_open {
         for (source, list_key, option_key) in LIST_KEYS {
             let choices: Vec<Choice> = rows_of(props, source)
                 .map(|row| {

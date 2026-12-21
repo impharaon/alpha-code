@@ -21,14 +21,16 @@ use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier,
 use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
-    AppStateFileStore, CapabilityConfigFileStore, CredentialFileStore, CredentialSealer, DataRootWiper,
-    EngineInputFiles, EngineStorageError, MemoryFileStore, SettingsFileStore, UnavailableSealer, WriteHardening,
-    data_root_memory_dir, resolve_data_layout,
+    AppStateFileStore, AutomationsFileStore, CapabilityConfigFileStore, CloudStateFileStore, CredentialFileStore,
+    CredentialSealer, CustomProvidersFileStore, DataRootWiper, EngineInputFiles, EngineStorageError,
+    ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError, PolicyJsonStores, SettingsFileStore,
+    UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::MemoryPorts;
 
 use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
+use crate::bindings::conversation::{ApprovalReplyPort, EngineControlPort};
 use crate::shell::DesktopHost;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
@@ -79,6 +81,29 @@ pub struct Composition {
     pub memory: MemoryFileStore,
     /// The one-click data clear of this data root.
     pub wiper: DataRootWiper,
+    /// The engine's extension runtime snapshot, published only from committed ledger rows.
+    pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    /// The user's custom model endpoints.
+    pub custom_providers: CustomProvidersFileStore,
+    /// Saved capability rules, write locations and egress documents.
+    pub policy: PolicyJsonStores,
+    /// Automation definitions, run files and the tasks-and-runs ledger.
+    pub automations: AutomationsFileStore,
+    /// Pending cloud runs and the chat archive cursor.
+    pub cloud_state: CloudStateFileStore,
+    /// How every store of this data root restricts and syncs its files; the extensions ledger
+    /// opens with it when a host is built.
+    hardening: Hardening,
+}
+
+/// The write hardening a composition keeps for the stores it opens later.
+#[derive(Clone)]
+struct Hardening(Arc<dyn WriteHardening>);
+
+impl std::fmt::Debug for Hardening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hardening")
+    }
 }
 
 /// Composes the adapters of `layout`. Pure construction: nothing is read or written. This build
@@ -104,7 +129,12 @@ pub fn compose_with_sealer(
     let perception = PerceptionFiles::new(&resolved, hardening.clone())?;
     let engine_inputs = EngineInputFiles::new(&resolved, hardening.clone());
     let memory = MemoryFileStore::new(data_root_memory_dir(&resolved), hardening.clone());
-    let wiper = DataRootWiper::new(&resolved, hardening);
+    let wiper = DataRootWiper::new(&resolved, hardening.clone());
+    let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
+    let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
+    let policy = PolicyJsonStores::new(&resolved, hardening.clone());
+    let automations = AutomationsFileStore::new(&resolved, hardening.clone());
+    let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
     Ok(Composition {
         layout: resolved,
         settings,
@@ -117,6 +147,12 @@ pub fn compose_with_sealer(
         engine_inputs,
         memory,
         wiper,
+        runtime_snapshot,
+        custom_providers,
+        policy,
+        automations,
+        cloud_state,
+        hardening: Hardening(hardening),
     })
 }
 
@@ -139,6 +175,16 @@ impl Composition {
     /// and every test build their host here: there is no second way to assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
         let report = self.credentials.read_restored();
+        // The extensions ledger opens here, not in `compose`. Only an existing one is opened (and
+        // recovered) at startup; a fresh data root gets its ledger from the first install.
+        let packages = {
+            let layout = self.layout.clone();
+            let hardening = Arc::clone(&self.hardening.0);
+            PackagesLedger {
+                existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
+                create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+            }
+        };
         let HostEnvironment {
             clock,
             ids,
@@ -152,6 +198,11 @@ impl Composition {
             egress,
             registration,
             settings,
+            engine_control,
+            approvals,
+            automation_engine,
+            cloud_transport,
+            preview_authority,
         } = environment;
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
@@ -173,6 +224,17 @@ impl Composition {
             web_surfaces,
             egress,
             engine_generation,
+            engine_control,
+            approvals,
+            automation_engine,
+            cloud_transport,
+            preview_authority: preview_authority.unwrap_or_else(|| Arc::new(DenyPreviews)),
+            packages,
+            runtime_snapshot: self.runtime_snapshot.clone(),
+            custom_providers: self.custom_providers.clone(),
+            policy: self.policy.clone(),
+            automations: Box::new(self.automations.clone()),
+            cloud_state: Box::new(self.cloud_state.clone()),
         };
         DesktopHost::assemble(parts, config)
     }
@@ -215,6 +277,18 @@ pub struct HostEnvironment {
     /// A settings store standing in for this data root's settings file (an in-memory document or
     /// an injected storage fault); `None` uses the file.
     pub settings: Option<Box<dyn codepuppy_settings::Ports>>,
+    /// The engine controls a session needs besides sending (stop, steer, withdraw a queued
+    /// follow-up, transcripts); `None` until an engine is connected, so they are refused by name.
+    pub engine_control: Option<Arc<dyn EngineControlPort>>,
+    /// The engine's approval replies; `None` refuses every decision before anything is saved.
+    pub approvals: Option<Arc<dyn ApprovalReplyPort>>,
+    /// The engine side of automation runs; `None` refuses a run by name.
+    pub automation_engine: Option<Arc<dyn codepuppy_automation::AutomationEnginePort>>,
+    /// The direct cloud transport; `None` refuses a dispatch by name and leaves pending runs as
+    /// they are.
+    pub cloud_transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
+    /// Who may read a preview resource now; `None` authorises nothing.
+    pub preview_authority: Option<Arc<dyn codepuppy_preview::Ports>>,
 }
 
 impl HostEnvironment {
@@ -234,6 +308,11 @@ impl HostEnvironment {
             egress: None,
             registration: None,
             settings: None,
+            engine_control: None,
+            approvals: None,
+            automation_engine: None,
+            cloud_transport: None,
+            preview_authority: None,
         }
     }
 
@@ -265,6 +344,48 @@ pub(crate) struct HostParts {
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub egress: Option<Arc<EgressProxyHost>>,
     pub engine_generation: EngineGeneration,
+    pub engine_control: Option<Arc<dyn EngineControlPort>>,
+    pub approvals: Option<Arc<dyn ApprovalReplyPort>>,
+    pub automation_engine: Option<Arc<dyn codepuppy_automation::AutomationEnginePort>>,
+    pub cloud_transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
+    pub preview_authority: Arc<dyn codepuppy_preview::Ports>,
+    /// The extensions ledger as it opened; a ledger that cannot be opened is reported, never
+    /// replaced by an empty one.
+    pub packages: PackagesLedger,
+    pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    pub custom_providers: CustomProvidersFileStore,
+    pub policy: PolicyJsonStores,
+    pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
+    pub cloud_state: Box<dyn codepuppy_cloud::CloudStoragePorts>,
+}
+
+/// The extensions ledger of a data root: the one that exists (if any) and how the first change
+/// creates it.
+pub struct PackagesLedger {
+    pub existing: Result<Option<PackagesDb>, PackagesDbError>,
+    pub create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError>>,
+}
+
+impl std::fmt::Debug for PackagesLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackagesLedger")
+            .field("existing", &self.existing.as_ref().map(Option::is_some))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Without a preview authority nothing is authorised: a preview shows that it is blocked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DenyPreviews;
+
+impl codepuppy_preview::Ports for DenyPreviews {
+    fn authorise(
+        &self,
+        _resource: &codepuppy_contracts::entities::PreviewResourceRef,
+        _fence: &codepuppy_contracts::primitives::EpochFence,
+    ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
+        Err(codepuppy_preview::DomainError::NotAuthorised)
+    }
 }
 
 /// Facts the host starts with that no domain publishes yet.

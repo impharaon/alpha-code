@@ -88,7 +88,7 @@ fn journey(locale: Locale, system_dark: bool) {
     // The engine has not registered `deepseek-byok`; its local key keeps the selection (#595).
     press(&mut rt1, "models/picker");
     assert!(host.window(id1).unwrap().picker_open);
-    press(&mut rt1, "models/option-byok");
+    press(&mut rt1, "models/picker-option-byok");
     let byok = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
     let models = host.models_snapshot();
     assert_eq!(models.selected.as_ref(), Some(&byok));
@@ -263,7 +263,7 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_send_and_keeps_the_s
     let id = shell.window();
     let mut rt = runtime(shell, false);
     press(&mut rt, "models/picker");
-    press(&mut rt, "models/option-custom");
+    press(&mut rt, "models/picker-option-custom");
     let custom = model_key(ModelSource::Custom, "lab", "qwen");
     assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&custom));
 
@@ -301,7 +301,7 @@ fn an_account_change_that_loses_credit_blocks_the_send_and_keeps_the_selection()
     let id = shell.window();
     let mut rt = runtime(shell, false);
     press(&mut rt, "models/picker");
-    press(&mut rt, "models/option-platform");
+    press(&mut rt, "models/picker-option-platform");
     let platform = model_key(ModelSource::Platform, PLATFORM, "fable");
     assert_eq!(host.models_snapshot().executable_target.as_ref(), Some(&platform));
 

@@ -142,3 +142,52 @@ pub fn delete_backward(session: &mut SessionService, key: &DraftKey) -> Result<(
     }
     session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
 }
+
+/// The model picker of the models domain's snapshot, filtered by the window's search text.
+pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::PickerProps {
+    use codepuppy_models::recovery::{ModelRecoveryAction, selected_recovery};
+    let recovery = models.selected_invalid.map(selected_recovery).and_then(|action| match action {
+        ModelRecoveryAction::ShowAccountState | ModelRecoveryAction::ShowExistingBillingEntry => {
+            Some(feature_models::RecoveryLink::OpenAccount)
+        }
+        ModelRecoveryAction::PromptLoginKeepInput | ModelRecoveryAction::GuideLoginOrByokSetup => {
+            Some(feature_models::RecoveryLink::SignIn)
+        }
+        _ => None,
+    });
+    feature_models::PickerProps {
+        readiness: readiness(models),
+        rows: models
+            .choices
+            .iter()
+            .map(|choice| feature_models::PickerRow {
+                key: choice.key.clone(),
+                name: choice.name.clone(),
+                unavailable: choice.unavailable,
+                image_input: choice.traits.as_ref().is_some_and(|traits| traits.image_input),
+                reasoning: choice.traits.as_ref().is_some_and(|traits| traits.reasoning),
+            })
+            .collect(),
+        selected: models.selected.clone(),
+        query: query.to_owned(),
+        variant_choices: models.variant_choices.clone(),
+        variant: models.variant.clone(),
+        send_block: models.send_block,
+        recovery,
+        custom_providers: models
+            .custom_providers
+            .as_ref()
+            .map(|providers| {
+                providers
+                    .entries()
+                    .iter()
+                    .map(|entry| feature_models::CustomProviderRow {
+                        provider_id: entry.provider_id.clone(),
+                        display_name: entry.display_name.clone(),
+                        enabled: entry.enabled,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}

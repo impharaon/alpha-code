@@ -98,6 +98,10 @@ name = "staged_start"
 path = "../../tests/scenarios/staged_start.rs"
 
 [[test]]
+name = "foundation_proof_c5"
+path = "../../tests/scenarios/foundation_proof_c5.rs"
+
+[[test]]
 name = "production_composition_g6"
 path = "../../tests/integration/production_composition_g6.rs"
 

@@ -465,7 +465,7 @@ mod tests {
         ] {
             let service = CapabilityEditService::new(Memory::with(document));
             let revision = service.read().unwrap().revision;
-            let error = service.apply(&revision, &[set(value.clone())]).expect_err(&value.to_string());
+            let Err(error) = service.apply(&revision, &[set(value.clone())]) else { panic!("{value} was added") };
             assert_eq!(error.code(), SettingsWriteError::InvalidInput, "{value}");
             assert_eq!(service.ports.text().as_deref(), Some(document), "{value}");
             assert_eq!(service.ports.commits(), 0, "{value}");
@@ -542,7 +542,8 @@ mod tests {
             json!({ "timeout": { "startup": 5_000, "catalog": 5_000, "execution": 60_000 } }),
         ] {
             let (outcome, _) = apply(value.clone());
-            assert_eq!(outcome.expect(&value.to_string()).view.values[&CapabilityKey::Mcp], value);
+            let saved = outcome.unwrap_or_else(|error| panic!("{value}: {error}"));
+            assert_eq!(saved.view.values[&CapabilityKey::Mcp], value);
         }
         for value in [
             // The flat spelling the engine projection strips: it would be saved and never take effect.
@@ -559,7 +560,7 @@ mod tests {
         ] {
             let (outcome, commits) = apply(value.clone());
             let refused = CapabilityEditError::InvalidValue { key: CapabilityKey::Mcp };
-            assert_eq!((outcome.expect_err(&value.to_string()), commits), (refused, 0), "{value}");
+            assert_eq!((outcome, commits), (Err(refused), 0), "{value}");
         }
     }
 

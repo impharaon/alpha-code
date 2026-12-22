@@ -1,0 +1,220 @@
+// The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. Run with
+// `bun test ./scripts/native-architecture/g10.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
+import { expect, test } from "bun:test"
+import { createRequire } from "node:module"
+import { join, resolve } from "node:path"
+import { ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
+import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
+import { checkG10, collectG10Violations, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
+import { readWorkspaceSources } from "./rules"
+
+const root = resolve(import.meta.dir, "../..")
+const files = readWorkspaceSources(join(root, "codepuppy-desktop"))
+const inputs = readG10Inputs(root)
+type Tree = { files: Map<string, string>; inputs: G10Inputs }
+
+const found = ({ files, inputs }: Tree) => collectG10Violations(files, inputs).violations.map(({ rule, subject }) => `${rule}: ${subject}`)
+const real = (): Tree => ({ files: new Map(files), inputs: { ...inputs, scripts: new Map(inputs.scripts), evidence: new Map(inputs.evidence) } })
+
+function rust(file: string, from: string | RegExp, to: string): Tree {
+  const tree = real()
+  const text = tree.files.get(file)!
+  const edited = text.replace(from, to)
+  expect(edited, `${file} has ${from}`).not.toBe(text)
+  tree.files.set(file, edited)
+  return tree
+}
+function script(file: string, from: string | RegExp, to: string): Tree {
+  const tree = real()
+  const text = tree.inputs.scripts.get(file)!
+  const edited = text.replaceAll(from, to)
+  expect(edited, `${file} has ${from}`).not.toBe(text)
+  tree.inputs.scripts.set(file, edited)
+  return tree
+}
+function sample(file: string, edit: (text: string) => string): Tree {
+  const tree = real()
+  const path = `${SAMPLES}/${file}`
+  const text = tree.inputs.evidence.get(path)!.toString("utf8")
+  const edited = edit(text)
+  expect(edited).not.toBe(text)
+  tree.inputs.evidence.set(path, Buffer.from(edited))
+  return tree
+}
+function claim(edit: (platforms: Record<string, any>) => void): Tree {
+  const tree = real()
+  const evidence = JSON.parse(tree.inputs.evidence.get(EVIDENCE_FILE)!.toString("utf8"))
+  edit(evidence.platforms)
+  tree.inputs.evidence.set(EVIDENCE_FILE, Buffer.from(JSON.stringify(evidence)))
+  return tree
+}
+
+test("the real tree and its evidence hold", () => {
+  expect(collectG10Violations(files, inputs).violations.map((item) => item.message)).toEqual([])
+  expect(checkG10(files, inputs)).toEqual({
+    proofs: 6,
+    tests: 6,
+    refused: 15,
+    platforms: { "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" },
+  })
+})
+
+test("each part of the proof needs a test that runs", () => {
+  const { target, file } = G10_GATE
+  const manifest = "apps/desktop/Cargo.toml"
+  expect(found(rust(manifest, `name = "${target}"`, `name = "another"`))).toEqual([`gate-test: ${target}`])
+  expect(found(rust(file, "#[test]\nfn a_packaged", "#[test]\n#[ignore]\nfn a_packaged"))).toEqual([`gate-test: ${target}`, "proof: bundled-engine"])
+  expect(found(rust(file, "#[test]\nfn a_packaged", `#[test]\n#[cfg(target_os = "linux")]\nfn a_packaged`))).toEqual([`gate-test: ${target}`, "proof: bundled-engine"])
+  const cases: [string, string | RegExp, string][] = [
+    ["clean-root", /"default\.dat"/g, `"other.dat"`],
+    ["windows-contracts", "job_limit::KILL_ON_JOB_CLOSE |", ""],
+    ["online-backup", "assert_eq!(ledger.backup(at), Err(PackagesDbError::Integrity));", ""],
+    ["coexistence", "assert_eq!(documents(), before", "assert_eq!(before, before"],
+    ["signed-release", "assert_eq!(verify(&bytes, &revoked), Err(ReleaseVerifyError::SigningKeyRevoked));", ""],
+    ["bundled-engine", "command.env_clear()", "command"],
+  ]
+  for (const [subject, from, to] of cases) expect(found(rust(file, from, to)), subject).toEqual([`proof: ${subject}`])
+})
+
+test("a candidate holds nothing of Electron, of the TypeScript desktop or of a developer", () => {
+  const at = (path: string, text = "") => [{ path, bytes: Buffer.from(text) }]
+  const machine = ["/work/checkout"]
+  const engine = (path: string) => `${ENGINE_DIRECTORY}/${path}`
+  const refused: [string, string, string?][] = [
+    ["an Electron archive", "Contents/Resources/app.asar"],
+    ["has no place", "Contents/Resources/app.asar.unpacked/node.node"],
+    ["an Electron runtime", "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"],
+    ["an Electron runtime", "Contents/Frameworks/Squirrel.framework/Squirrel"],
+    ["a Chromium runtime", "Contents/Frameworks/icudtl.dat"],
+    ["a preload script", engine("preload.cjs")],
+    ["a build of the Electron desktop", "Contents/Resources/out/main/index.js"],
+    ["a source map", engine("sidecar.js.map")],
+    ["has no place", "Contents/Resources/readme.md"],
+    ["has no place", engine("../other/index.js")],
+    ["a link to Electron", `Contents/MacOS/${EXECUTABLE}`, "@rpath/Electron Framework.framework/Electron Framework"],
+    ["Electron run as Node", engine(ENGINE_FILES.entry), `env.ELECTRON_RUN_AS_NODE = "1"`],
+    ["Electron run as Node", "Contents/Info.plist", "<key>ELECTRON_RUN_AS_NODE</key><string>1</string>"],
+    ["an import of Electron", engine(ENGINE_FILES.engine), `await import("electron")`],
+    ["/work/checkout", engine(ENGINE_FILES.node), "/work/checkout/build"],
+    ["/Users/somebody/", engine(ENGINE_FILES.fence), "/Users/somebody/fence.node"],
+    ["/home/runner/", engine(ENGINE_FILES.engine), "/home/runner/work"],
+  ]
+  for (const [why, path, text] of refused) expect(forbiddenContents(at(path, text), machine), path).toEqual([expect.stringContaining(why)])
+  // Taking the variable away, comparing it, and the published files of others are none of that.
+  const allowed: [string, string][] = [
+    [engine(ENGINE_FILES.entry), "delete process.env.ELECTRON_RUN_AS_NODE"],
+    [engine(ENGINE_FILES.entry), `if (env.ELECTRON_RUN_AS_NODE === "1") leave()`],
+    [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
+  ]
+  for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
+  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 4)
+})
+
+test("a package keeps the names the native code looks for", () => {
+  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.beta"`))).toEqual(["package-layout: beta"])
+  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `["com.tide.codepuppy", `, `["com.tide.codepuppy.native", `))).toEqual(["package-layout: older client"])
+  expect(found(rust("apps/desktop/src/composition/managed_engine.rs", `engine.join("sidecar.js")`, `engine.join("main.js")`))).toEqual([`package-layout: ${ENGINE_FILES.entry}`])
+})
+
+test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
+  const builder = "packaging-script: build-candidate.ts"
+  for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
+  for (const call of ["driveEngine(", "lsof", `"--engine-smoke"`]) expect(found(script("verify-candidate.ts", call, "skip")), call).toEqual(["packaging-script: verify-candidate.ts"])
+  for (const line of ["packages/ui-mac/out/main/index.js", "electron-builder", "/Users/somebody/checkout/"]) {
+    expect(found(script("build-candidate.ts", "async function main() {", `const taken = "${line}"\nasync function main() {`)), line).toEqual([builder])
+  }
+})
+
+test("the release documents verify byte by byte and under their own key only", () => {
+  const own = `${MANIFEST_FILE}.sig`
+  // Without a manifest that verifies, nothing can be said of the release the evidence names.
+  const unverified = ["release: signature", "platform-evidence: macOS-arm64"]
+  expect(found(sample(MANIFEST_FILE, (text) => text.replace(/"version": "0/, `"version": "1`)))).toEqual(unverified)
+  expect(found(sample(MANIFEST_FILE, (text) => text + " "))).toEqual(unverified)
+  expect(found(sample(own, (text) => (text.startsWith("A") ? "B" : "A") + text.slice(1)))).toEqual(unverified)
+  expect(found(sample(TRUST_FILE, (text) => text.replace(`"active"`, `"revoked"`)))).toEqual(unverified)
+  const feed = [...inputs.evidence.keys()].map((path) => path.split("/").at(-1)!).find((name) => name.endsWith(".yml"))!
+  expect(found(sample(feed, (text) => text.replace(/size: \d+/, "size: 1")))).toEqual([`release: ${feed}`])
+  // The files of the engine as long as Cargo.lock is the one the candidate was built from; else the bill cannot be made again.
+  const changed = found(sample("runtime-manifest.json", (text) => text.replace(/"sha256": "[0-9a-f]{64}"/, `"sha256": "${"0".repeat(64)}"`)))
+  expect([["sbom: digest", "sbom: candidate"], ["sbom: digest"]]).toContainEqual(changed)
+  const published = real()
+  published.inputs.publishedTrust = JSON.parse(inputs.evidence.get(`${SAMPLES}/${TRUST_FILE}`)!.toString("utf8"))
+  expect(found(published)).toEqual(["release: published trust"])
+  const missing = real()
+  missing.inputs.evidence.delete(`${SAMPLES}/${own}`)
+  expect(found(missing)).toEqual(["release: samples", "platform-evidence: macOS-arm64"])
+})
+
+test("the bill names every crate and file, and depends on them alone", () => {
+  const runtime = JSON.parse(inputs.evidence.get(`${SAMPLES}/runtime-manifest.json`)!.toString("utf8")) as RuntimeManifest
+  const input = { name: "candidate", version: "1.0.0", channel: "dev", timestamp: "2026-12-22T00:00:00.000Z", cargoLock: files.get("Cargo.lock")!, runtime }
+  const bill = buildSbom(input)
+  expect(buildSbom({ ...input, runtime: { ...runtime, files: runtime.files.toReversed() } })).toBe(bill)
+  expect(checkSbom(bill, input)).toEqual([])
+  const crates = (Bun.TOML.parse(input.cargoLock) as { package: unknown[] }).package.length
+  const { bomFormat, specVersion, components } = JSON.parse(bill)
+  expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
+  expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
+  expect(checkSbom(bill, { ...input, runtime: { ...runtime, files: [...runtime.files, { path: "more.js", bytes: 1, sha256: "0".repeat(64) }] } })).toEqual([expect.stringContaining("more.js")])
+  expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
+})
+
+test("the updater of today reads the feed and would fetch the archive", () => {
+  const provider = createRequire(join(root, "packages/ui-mac/package.json"))("electron-updater/out/providers/Provider")
+  const { updater, artifacts, version } = JSON.parse(inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
+  const name = updater.feeds[0].filename as string
+  const feed = inputs.evidence.get(`${SAMPLES}/${name}`)!.toString("utf8")
+  const info = provider.parseUpdateInfo(feed, name, new URL(`https://example.invalid/${name}`))
+  expect(info.version).toBe(version)
+  // What `MacUpdater` does with them: the files of its architecture, and of those the archive.
+  const offered = provider.resolveFiles(info, new URL("https://example.invalid/")).filter((file: { url: URL }) => file.url.pathname.includes("arm64"))
+  const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
+  const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
+  expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
+  // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])
+})
+
+test("a platform is verified by facts of its own only, and leaves no process behind", () => {
+  const [mac, windows] = ["platform-evidence: macOS-arm64", "platform-evidence: Windows-x64"]
+  const only = (tree: Tree, subject: string, name: string) => {
+    const subjects = found(tree)
+    expect(subjects.length, name).toBeGreaterThan(0)
+    expect(new Set(subjects), name).toEqual(new Set([subject]))
+  }
+  const windowsClaims: [string, (platforms: Record<string, any>) => void][] = [
+    ["installed without facts", (all) => (all["Windows-x64"].status = "verified-installed-candidate")],
+    ["detached without facts", (all) => (all["Windows-x64"].status = "verified-detached-candidate")],
+    ["the facts of a Mac", (all) => (all["Windows-x64"] = structuredClone(all["macOS-arm64"]))],
+    ["the facts of a Mac under its own host", (all) => (all["Windows-x64"] = { ...structuredClone(all["macOS-arm64"]), host: { platform: "win32", arch: "x64" }, status: "verified-installed-candidate" })],
+    ["a word of its own", (all) => (all["Windows-x64"].status = "ready")],
+    ["no gap", (all) => (all["Windows-x64"].unverified = [])],
+    ["a contract nobody tests", (all) => (all["Windows-x64"].contracts[0].test = "a_test_that_is_not_there")],
+    ["no contract", (all) => (all["Windows-x64"].contracts = [])],
+    ["nothing said", (all) => delete all["Windows-x64"]],
+  ]
+  for (const [name, edit] of windowsClaims) only(claim(edit), windows, name)
+  const macClaims: [string, (facts: any) => void][] = [
+    ["a child left", (facts) => (facts.execution.ownedChildrenAfterExit = 1)],
+    ["a child of the engine left", (facts) => (facts.execution.engine.ownedChildrenAfterExit = 1)],
+    ["children not counted", (facts) => delete facts.execution.ownedChildrenAfterExit],
+    ["a file of the developer", (facts) => (facts.execution.session.developerFiles = 1)],
+    ["a file of Electron", (facts) => (facts.execution.engine.electronFiles = 1)],
+    ["an engine that failed", (facts) => (facts.execution.engine.exit = 1)],
+    ["no turn", (facts) => (facts.execution.session.turn.modelRequests = [])],
+    ["an open door", (facts) => (facts.execution.session.handshake.withoutPassword = 200)],
+    ["a changed older client", (facts) => (facts.execution.olderClient.filesChanged = 1)],
+    ["files outside the data root", (facts) => (facts.execution.dataRoot.filesOutside = 1)],
+    ["a source nobody can look up", (facts) => facts.candidate.modified.push(" M codepuppy-desktop/Cargo.toml")],
+    ["installed without a signature", (facts) => (facts.status = "verified-installed-candidate")],
+    ["silent about notarization", (facts) => (facts.unverified = ["a window on a screen"])],
+    ["another host", (facts) => (facts.host.arch = "x64")],
+    ["another manifest", (facts) => (facts.release.manifestSha256 = "0".repeat(64))],
+    ["the published trust", (facts) => (facts.release.acceptedByPublishedTrust = true)],
+  ]
+  for (const [name, edit] of macClaims) only(claim((all) => edit(all["macOS-arm64"])), mac, name)
+  expect(found(claim((all) => (all["Linux-x64"] = { status: "unverified" })))).toEqual(["platform-evidence: Linux-x64"])
+})

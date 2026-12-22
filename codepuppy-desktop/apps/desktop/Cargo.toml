@@ -114,6 +114,10 @@ name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
 
 [[test]]
+name = "t09_t23_packaging_g10"
+path = "../../tests/integration/t09_t23_packaging_g10.rs"
+
+[[test]]
 name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
 

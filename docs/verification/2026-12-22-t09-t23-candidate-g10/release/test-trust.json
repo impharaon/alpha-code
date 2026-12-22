@@ -1,0 +1,14 @@
+{
+  "schema": "codepuppy.release-manifest.trust.v1",
+  "sequence": 1,
+  "publishedAt": "2026-12-22T21:48:05.000Z",
+  "keys": [
+    {
+      "keyId": "048231204d047c1ba8ea264f6dd669ba1575bb8531bef221d3e49c063dfd711f",
+      "publicKey": "MCowBQYDK2VwAyEAc66UGNs/PV3pUVry0c4YuQjl92qQzWdxDTNf2A8uXyA=",
+      "status": "active",
+      "notBefore": "2026-12-22T21:48:05.000Z"
+    }
+  ],
+  "revokedManifests": []
+}

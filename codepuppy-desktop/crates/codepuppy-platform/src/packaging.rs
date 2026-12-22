@@ -1,0 +1,166 @@
+//! How an installed application finds what was packaged with it (design E2).
+//!
+//! On macOS that is the `Resources` folder of the bundle around the program, elsewhere the program's own
+//! folder. Nothing here reads an environment variable or a working directory, so a copy of the
+//! application finds its own files wherever it lies.
+//!
+//! On Windows the application is one library with a small program in front of it. Windows Defender reads a
+//! program it has not seen from end to end before it runs, so the large part is not the program.
+//! [`WindowsLauncherDescriptor`] is what the two agree on; the installer writes it beside them.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Where the application around `executable` carries its resources. The program is taken where it really
+/// is, so a link to it leads to the same place. `None` when it is not there.
+pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
+    // Windows names a canonical path in a form that not every program takes, and its own is absolute.
+    let program = if cfg!(windows) { executable.to_path_buf() } else { std::fs::canonicalize(executable).ok()? };
+    let folder = program.parent()?;
+    let contents = folder.parent().filter(|contents| folder.ends_with("MacOS") && contents.ends_with("Contents"));
+    Some(contents.map_or_else(|| folder.to_path_buf(), |contents| contents.join("Resources")))
+}
+
+/// The program that runs now, as the operating system names it.
+pub fn own_executable() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// The file name of the descriptor, beside the launcher.
+pub const WINDOWS_LAUNCHER_DESCRIPTOR: &str = "launcher.json";
+const DESCRIPTOR_VERSION: u32 = 1;
+
+/// Why a launcher descriptor is not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum LauncherDescriptorError {
+    #[error("the launcher descriptor is not valid JSON of the known shape")]
+    Malformed,
+    #[error("the launcher descriptor has an unsupported version")]
+    UnsupportedVersion,
+    #[error("the launcher descriptor does not name a library beside the launcher")]
+    Library,
+    #[error("the launcher descriptor does not name an exported function")]
+    EntryPoint,
+}
+
+/// What the Windows launcher loads and calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsLauncherDescriptor {
+    library: String,
+    entry_point: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DescriptorText {
+    schema_version: u32,
+    library: String,
+    entry_point: String,
+}
+
+impl WindowsLauncherDescriptor {
+    /// Reads a descriptor. The library is one plain `.dll` name, so nothing in it can lead out of the
+    /// folder of the launcher.
+    pub fn parse(bytes: &[u8]) -> Result<Self, LauncherDescriptorError> {
+        let text: DescriptorText = serde_json::from_slice(bytes).map_err(|_| LauncherDescriptorError::Malformed)?;
+        if text.schema_version != DESCRIPTOR_VERSION {
+            return Err(LauncherDescriptorError::UnsupportedVersion);
+        }
+        let named = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-';
+        let stem = text.library.strip_suffix(".dll").ok_or(LauncherDescriptorError::Library)?;
+        if stem.is_empty() || !stem.bytes().all(named) {
+            return Err(LauncherDescriptorError::Library);
+        }
+        let letters = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        if !text.entry_point.bytes().all(letters)
+            || !text.entry_point.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+        {
+            return Err(LauncherDescriptorError::EntryPoint);
+        }
+        Ok(Self { library: text.library, entry_point: text.entry_point })
+    }
+
+    /// The library, by its whole path in the launcher's own `folder`. It is never looked up by name: the
+    /// search order of Windows would take one of the same name from the working directory.
+    pub fn library_in(&self, folder: &Path) -> PathBuf {
+        folder.join(&self.library)
+    }
+
+    pub fn entry_point(&self) -> &str {
+        &self.entry_point
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let base = std::env::temp_dir().join(format!("cp-packaging-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        Scratch(std::fs::canonicalize(&base).unwrap())
+    }
+
+    fn program(at: &Path) -> PathBuf {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "").unwrap();
+        at.to_path_buf()
+    }
+
+    #[test]
+    fn an_application_finds_its_resources_in_its_bundle_or_beside_the_program() {
+        let base = scratch("layouts");
+        let bundled = program(&base.0.join("Code Puppy.app/Contents/MacOS/codepuppy-desktop"));
+        assert_eq!(packaged_resources(&bundled), Some(base.0.join("Code Puppy.app/Contents/Resources")));
+        let flat = program(&base.0.join("Code Puppy/codepuppy-desktop"));
+        assert_eq!(packaged_resources(&flat), Some(base.0.join("Code Puppy")));
+        // Only the whole shape of a bundle is one.
+        let lookalike = program(&base.0.join("other/MacOS/codepuppy-desktop"));
+        assert_eq!(packaged_resources(&lookalike), Some(base.0.join("other/MacOS")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_program_leads_to_the_bundle_it_lies_in() {
+        let base = scratch("link");
+        let bundled = program(&base.0.join("App.app/Contents/MacOS/codepuppy-desktop"));
+        let link = base.0.join("codepuppy");
+        std::os::unix::fs::symlink(&bundled, &link).unwrap();
+        assert_eq!(packaged_resources(&link), Some(base.0.join("App.app/Contents/Resources")));
+        assert_eq!(packaged_resources(&base.0.join("missing")), None);
+    }
+
+    fn descriptor(library: &str, entry_point: &str) -> Result<WindowsLauncherDescriptor, LauncherDescriptorError> {
+        let text = serde_json::json!({ "schemaVersion": 1, "library": library, "entryPoint": entry_point });
+        WindowsLauncherDescriptor::parse(text.to_string().as_bytes())
+    }
+
+    #[test]
+    fn a_launcher_loads_one_named_library_of_its_own_folder() {
+        let read = descriptor("codepuppy_desktop.dll", "codepuppy_desktop_main").unwrap();
+        assert_eq!(read.library_in(Path::new("/install")), Path::new("/install").join("codepuppy_desktop.dll"));
+        assert_eq!(read.entry_point(), "codepuppy_desktop_main");
+        let outside = ["..\\evil.dll", "../evil.dll", "C:evil.dll", "\\\\host\\evil.dll", "a.dll:b.dll", ".dll"];
+        for library in outside.into_iter().chain(["codepuppy_desktop.exe", "codepuppy_desktop", ""]) {
+            assert_eq!(descriptor(library, "main"), Err(LauncherDescriptorError::Library), "{library:?}");
+        }
+        for entry_point in ["", "1main", "main;", "main main"] {
+            assert_eq!(descriptor("a.dll", entry_point), Err(LauncherDescriptorError::EntryPoint), "{entry_point:?}");
+        }
+        let later = br#"{"schemaVersion":2,"library":"a.dll","entryPoint":"main"}"#;
+        assert_eq!(WindowsLauncherDescriptor::parse(later), Err(LauncherDescriptorError::UnsupportedVersion));
+        let more = br#"{"schemaVersion":1,"library":"a.dll","entryPoint":"main","searchPath":"C:/"}"#;
+        assert_eq!(WindowsLauncherDescriptor::parse(more), Err(LauncherDescriptorError::Malformed));
+    }
+}

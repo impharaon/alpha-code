@@ -2358,6 +2358,48 @@ mod tests {
     }
 
     #[test]
+    fn the_first_task_the_user_sends_to_the_cloud_is_their_consent_for_its_project() {
+        use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
+        use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+        const DISPATCH_TOOL: &str = "plugin:codepuppy-cloud:cloud_dispatch";
+        let cloud = Cloud::start(|_| (404, Vec::new()));
+        let (host, _) = application("project-consent", connected(&cloud));
+        let window = host.open_window(Surface::Conversation).window();
+        send(&host, window, "review this").unwrap();
+        let (session, (project, _, directory)) = {
+            let core = host.core.borrow();
+            (core.chat_session(window).unwrap(), core.chat_project(window).unwrap())
+        };
+        let agreed = |project: &ProjectId| {
+            let core = host.core.borrow();
+            let epoch = core.account.published_epoch;
+            core.cloud.held().consents.covers_project(epoch, project)
+        };
+        for (request, tool, said, consent) in [
+            ("apr_1", DISPATCH_TOOL, ApprovalAnswer::Deny, false),
+            ("apr_2", "plugin:codepuppy-cloud:cloud_image_generate", ApprovalAnswer::AllowOnce, false),
+            ("apr_3", "mcp:other:cloud_dispatch", ApprovalAnswer::AllowOnce, false),
+            ("apr_4", DISPATCH_TOOL, ApprovalAnswer::AllowOnce, true),
+        ] {
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new(tool).unwrap(),
+                origin: ToolOrigin::Plugin,
+                namespace: None,
+                action: ApprovalAction::Tool,
+                normalized_resources: vec![String::from("*")],
+                binding_evidence_digest: None,
+                workspace_directory: Some(directory.clone()),
+                target_identity: None,
+            };
+            host.approval_asked(ApprovalRequestId::new(request).unwrap(), session.clone(), facts, request).unwrap();
+            answer(&host, window, said).unwrap();
+            settle(&host);
+            assert_eq!((card(&host, window), agreed(&project)), (None, consent), "{request}");
+        }
+        assert!(!agreed(&ProjectId::new("prj_other").unwrap()));
+    }
+
+    #[test]
     fn a_transcript_nobody_waits_for_any_more_is_stopped_in_the_cloud() {
         for uploading in [false, true] {
             let cloud = Cloud::start(|line| match line {

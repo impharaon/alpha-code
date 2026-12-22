@@ -7,6 +7,10 @@
 //! (pinned by the snapshot; sequence, version and replacement checks) → payload (exact digest
 //! and size, signed by a usable trust key, not revoked or pulled) → one coherent set committed.
 //!
+//! The documents have the shape alpha-web publishes and signs
+//! (`contracts/catalog-channels/*.v1.schema.json`): SPKI public keys and signatures in base64, a key id
+//! that is the SHA-256 of the SPKI, and ISO 8601 UTC timestamps.
+//!
 //! Signatures are checked over the exact bytes before they are parsed. Cryptography and storage
 //! are ports, so the state machine stays free of I/O and can be driven by deterministic keys.
 
@@ -19,6 +23,7 @@ use codepuppy_contracts::storage::StorageFailure;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::encoding::{decode_base64, ed25519_spki, encode_lower_hex, iso_utc, raw_ed25519_key};
 use crate::sha256::{decode_lower_hex, sha256};
 
 /// Ed25519 verification supplied by the composition root.
@@ -41,6 +46,12 @@ pub struct SignedDocument {
 }
 
 impl SignedDocument {
+    /// A fetched document with the published `.sig` beside it: the base64 text of the signature.
+    pub fn published(body: Vec<u8>, signature: &str) -> Option<Self> {
+        let signature = decode_base64(signature.trim()).filter(|bytes| bytes.len() == 64)?;
+        Some(Self { body, signature_hex: encode_lower_hex(&signature) })
+    }
+
     pub fn digest(&self) -> Sha256Digest {
         sha256(&self.body)
     }
@@ -51,6 +62,19 @@ impl SignedDocument {
 pub struct TrustRoot {
     pub key_id: SigningKeyId,
     pub public_key_hex: String,
+}
+
+/// The public key the desktop client ships as its catalog trust root
+/// (`BUILTIN_CATALOG_PUBKEY_B64` in `packages/ui-mac/src/main/catalog-channels.ts`).
+pub const BUILTIN_CATALOG_KEY: &str = "MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI=";
+
+impl TrustRoot {
+    /// The root of a base64 SPKI public key, as it is published.
+    pub fn from_spki_base64(spki: &str) -> Option<Self> {
+        let raw = raw_ed25519_key(spki)?;
+        let key_id = SigningKeyId::new(sha256(&ed25519_spki(&raw)).to_hex()).ok()?;
+        Some(Self { key_id, public_key_hex: encode_lower_hex(&raw) })
+    }
 }
 
 // ── wire documents (R2: strict shape, unknown fields rejected) ───────────────────────────
@@ -79,15 +103,27 @@ pub enum AdvisoriesSchema {
     V1,
 }
 
-/// One signing key; usable inside `[not_before, expires_at)` unless revoked.
+/// Whether a published key may still sign. A retiring key signs until its window ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustKeyStatus {
+    Active,
+    Retiring,
+    Revoked,
+}
+
+/// One signing key; usable inside `[not_before, not_after)` unless revoked.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TrustKeyV1 {
     pub key_id: SigningKeyId,
-    pub public_key_hex: String,
+    /// Base64 of the SPKI DER.
+    pub public_key: String,
+    pub status: TrustKeyStatus,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub not_before: UtcTimestamp,
-    pub expires_at: UtcTimestamp,
-    pub revoked: bool,
+    #[serde(default, deserialize_with = "iso_utc::present")]
+    pub not_after: Option<UtcTimestamp>,
 }
 
 /// A catalog payload digest withdrawn by the trust document (R11).
@@ -96,6 +132,7 @@ pub struct TrustKeyV1 {
 pub struct RevokedTargetV1 {
     pub sha256: Sha256Digest,
     pub reason: String,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub revoked_at: UtcTimestamp,
 }
 
@@ -104,7 +141,9 @@ pub struct RevokedTargetV1 {
 pub struct CatalogTrustV1 {
     pub schema: TrustSchema,
     pub sequence: u64,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub published_at: UtcTimestamp,
+    #[serde(rename = "expires", deserialize_with = "iso_utc::deserialize")]
     pub expires_at: UtcTimestamp,
     /// The key that signed this document.
     pub key_id: SigningKeyId,
@@ -112,9 +151,8 @@ pub struct CatalogTrustV1 {
     pub revoked_targets: Vec<RevokedTargetV1>,
 }
 
-/// Members a snapshot pins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+/// Members a snapshot pins, seen from one channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PinnedDocument {
     Trust,
     Advisories,
@@ -129,16 +167,55 @@ pub struct SnapshotPin {
     pub sequence: u64,
 }
 
+/// The members of one publication. Trust and advisories are always pinned; a channel that is not
+/// published has no entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotEntries {
+    pub trust: SnapshotPin,
+    pub advisories: SnapshotPin,
+    #[serde(default, deserialize_with = "present")]
+    pub stable: Option<SnapshotPin>,
+    #[serde(default, deserialize_with = "present")]
+    pub preview: Option<SnapshotPin>,
+    #[serde(default, deserialize_with = "present")]
+    pub dev: Option<SnapshotPin>,
+}
+
+/// An optional member that is either absent or a value: `null` is not published.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct CatalogSnapshotV1 {
     pub schema: SnapshotSchema,
-    pub channel: ReleaseChannel,
     pub sequence: u64,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub published_at: UtcTimestamp,
+    #[serde(rename = "expires", deserialize_with = "iso_utc::deserialize")]
     pub expires_at: UtcTimestamp,
     pub key_id: SigningKeyId,
-    pub targets: BTreeMap<PinnedDocument, SnapshotPin>,
+    pub entries: SnapshotEntries,
+}
+
+impl CatalogSnapshotV1 {
+    /// What the snapshot pins for `document`, where the channel document is `channel`'s.
+    pub const fn pin(&self, document: PinnedDocument, channel: ReleaseChannel) -> Option<SnapshotPin> {
+        match (document, channel) {
+            (PinnedDocument::Trust, _) => Some(self.entries.trust),
+            (PinnedDocument::Advisories, _) => Some(self.entries.advisories),
+            (PinnedDocument::Channel, ReleaseChannel::Stable) => self.entries.stable,
+            (PinnedDocument::Channel, ReleaseChannel::Preview) => self.entries.preview,
+            (PinnedDocument::Channel, ReleaseChannel::Dev) => self.entries.dev,
+        }
+    }
+
+    fn pins(&self) -> impl Iterator<Item = SnapshotPin> {
+        let SnapshotEntries { trust, advisories, stable, preview, dev } = self.entries;
+        [Some(trust), Some(advisories), stable, preview, dev].into_iter().flatten()
+    }
 }
 
 /// The catalog payload one channel points at; the digest is the only authority, the URLs are
@@ -159,57 +236,63 @@ pub struct CatalogChannelMetadataV1 {
     pub schema: ChannelSchema,
     pub channel: ReleaseChannel,
     pub sequence: u64,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub published_at: UtcTimestamp,
+    #[serde(rename = "expires", deserialize_with = "iso_utc::deserialize")]
     pub expires_at: UtcTimestamp,
     pub key_id: SigningKeyId,
     pub target: ChannelTargetV1,
 }
 
-/// Versions `[introduced, fixed)`; a missing bound is unbounded.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VersionRange {
-    #[serde(default)]
-    pub introduced: Option<String>,
-    #[serde(default)]
-    pub fixed: Option<String>,
+/// What a digest-scoped advisory's `sha256` is the digest of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdvisoryDigestDomain {
+    /// One file of the package.
+    FileSha256,
+    /// The package's whole content.
+    AggregateFiles,
 }
 
-impl VersionRange {
-    pub fn contains(&self, version: &str) -> bool {
-        self.introduced.as_deref().is_none_or(|low| !version_less(version, low))
-            && self.fixed.as_deref().is_none_or(|high| version_less(version, high))
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdvisoryStatus {
+    Active,
+    Withdrawn,
 }
 
-/// What an advisory pulls.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum AdvisorySubject {
-    ContentDigest {
-        digest: ContentDigest,
-    },
-    PackageVersions {
-        #[serde(rename = "packageId")]
-        package_id: PackageId,
-        range: VersionRange,
-    },
-}
-
+/// One notice about a catalog package. `catalog_id` is what it applies to; `name` is display only.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AdvisoryRecordV1 {
     pub advisory_id: String,
-    pub subject: AdvisorySubject,
+    pub catalog_id: String,
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub sha256: Option<Sha256Digest>,
+    #[serde(default, deserialize_with = "present")]
+    pub digest_domain: Option<AdvisoryDigestDomain>,
     pub reason: String,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub published_at: UtcTimestamp,
-    #[serde(default)]
+    pub status: AdvisoryStatus,
+    #[serde(default, deserialize_with = "iso_utc::present")]
     pub withdrawn_at: Option<UtcTimestamp>,
+    #[serde(default, deserialize_with = "present")]
+    pub superseded_by: Option<String>,
 }
 
 impl AdvisoryRecordV1 {
-    pub const fn active(&self) -> bool {
-        self.withdrawn_at.is_none()
+    /// Whether the notice keeps this package content from being activated.
+    pub fn denies(&self, id: &PackageId, content: &ContentDigest, files: &[Sha256Digest]) -> bool {
+        self.status == AdvisoryStatus::Active
+            && self.catalog_id == id.as_str()
+            && match (&self.sha256, self.digest_domain) {
+                (None, _) | (Some(_), None) => true,
+                (Some(digest), Some(AdvisoryDigestDomain::AggregateFiles)) => digest == content.digest(),
+                (Some(digest), Some(AdvisoryDigestDomain::FileSha256)) => files.contains(digest),
+            }
     }
 }
 
@@ -218,32 +301,24 @@ impl AdvisoryRecordV1 {
 pub struct CatalogAdvisoriesV1 {
     pub schema: AdvisoriesSchema,
     pub sequence: u64,
+    #[serde(deserialize_with = "iso_utc::deserialize")]
     pub published_at: UtcTimestamp,
+    #[serde(rename = "expires", deserialize_with = "iso_utc::deserialize")]
     pub expires_at: UtcTimestamp,
     pub key_id: SigningKeyId,
     pub records: Vec<AdvisoryRecordV1>,
 }
 
 impl CatalogAdvisoriesV1 {
-    /// The active advisory that pulls this digest, if any.
-    pub fn pulling_digest(&self, digest: &Sha256Digest) -> Option<&AdvisoryRecordV1> {
-        self.records.iter().find(|record| {
-            record.active()
-                && matches!(&record.subject, AdvisorySubject::ContentDigest { digest: pulled } if pulled.digest() == digest)
-        })
-    }
-
-    /// The active advisory that denies this package version or content, if any.
-    pub fn denying_package(&self, id: &PackageId, version: &str, content: &ContentDigest) -> Option<&AdvisoryRecordV1> {
-        self.records.iter().find(|record| {
-            record.active()
-                && match &record.subject {
-                    AdvisorySubject::ContentDigest { digest } => digest == content,
-                    AdvisorySubject::PackageVersions { package_id, range } => {
-                        package_id == id && range.contains(version)
-                    }
-                }
-        })
+    /// The active advisory that denies this package content, if any; `files` are the digests of the
+    /// files the package installs.
+    pub fn denying_package(
+        &self,
+        id: &PackageId,
+        content: &ContentDigest,
+        files: &[Sha256Digest],
+    ) -> Option<&AdvisoryRecordV1> {
+        self.records.iter().find(|record| record.denies(id, content, files))
     }
 }
 
@@ -305,8 +380,6 @@ pub enum CatalogTrustError {
     KeyBindingMismatch { key_id: SigningKeyId },
     #[error("R11: the payload digest is revoked by the trust document")]
     PayloadRevoked { digest: Sha256Digest },
-    #[error("the payload digest is pulled by an advisory")]
-    PayloadPulledByAdvisory { advisory_id: String },
     #[error("R13: the snapshot has no entry for {document:?}")]
     SnapshotEntryMissing { document: PinnedDocument },
     #[error("R13: the {document:?} bytes or sequence differ from the snapshot pin")]
@@ -392,10 +465,16 @@ fn claimed_key_id(body: &[u8], document: CatalogDocument) -> Result<SigningKeyId
     parse::<Claim>(body, document).map(|claim| claim.key_id)
 }
 
-/// A key id is an index, not evidence: it must be the SHA-256 of the public key bytes.
+/// A key id is an index, not evidence: it must be the SHA-256 of the key's SPKI.
 fn key_binding_holds(key_id: &SigningKeyId, public_key_hex: &str) -> bool {
     public_key_hex.len() == 64
-        && decode_lower_hex(public_key_hex).is_some_and(|bytes| sha256(&bytes).to_hex() == key_id.as_str())
+        && decode_lower_hex(public_key_hex).is_some_and(|raw| sha256(&ed25519_spki(&raw)).to_hex() == key_id.as_str())
+}
+
+/// A usable trust key as the verifier takes it.
+struct UsableKey {
+    id: SigningKeyId,
+    public_key_hex: String,
 }
 
 /// Lowest key id string accepted: 64 lowercase hex characters.
@@ -404,36 +483,36 @@ fn key_id_form(key_id: &SigningKeyId) -> bool {
 }
 
 /// R10: the usable key for `key_id` in `trust`.
-fn lookup_key<'a>(
-    trust: &'a CatalogTrustV1,
+fn lookup_key(
+    trust: &CatalogTrustV1,
     key_id: &SigningKeyId,
     now: UtcTimestamp,
     policy: DocPolicy,
-) -> Result<&'a TrustKeyV1, CatalogTrustError> {
+) -> Result<UsableKey, CatalogTrustError> {
     let key = trust
         .keys
         .iter()
         .find(|key| &key.key_id == key_id)
         .ok_or_else(|| CatalogTrustError::UnknownKey { key_id: key_id.clone() })?;
-    if key.revoked {
+    if key.status == TrustKeyStatus::Revoked {
         return Err(CatalogTrustError::KeyRevoked { key_id: key_id.clone() });
     }
     if policy.require_window {
         if now < key.not_before {
             return Err(CatalogTrustError::KeyNotYetValid { key_id: key_id.clone() });
         }
-        if now >= key.expires_at {
+        if key.not_after.is_some_and(|end| now >= end) {
             return Err(CatalogTrustError::KeyExpired { key_id: key_id.clone() });
         }
     }
-    if !key_binding_holds(&key.key_id, &key.public_key_hex) {
-        return Err(CatalogTrustError::KeyBindingMismatch { key_id: key_id.clone() });
-    }
-    Ok(key)
+    raw_ed25519_key(&key.public_key)
+        .map(|raw| UsableKey { id: key.key_id.clone(), public_key_hex: encode_lower_hex(&raw) })
+        .filter(|usable| key_binding_holds(&usable.id, &usable.public_key_hex))
+        .ok_or_else(|| CatalogTrustError::KeyBindingMismatch { key_id: key_id.clone() })
 }
 
-fn usable_keys(trust: &CatalogTrustV1, now: UtcTimestamp, policy: DocPolicy) -> Vec<&TrustKeyV1> {
-    trust.keys.iter().filter(|key| lookup_key(trust, &key.key_id, now, policy).is_ok()).collect()
+fn usable_keys(trust: &CatalogTrustV1, now: UtcTimestamp, policy: DocPolicy) -> Vec<UsableKey> {
+    trust.keys.iter().filter_map(|key| lookup_key(trust, &key.key_id, now, policy).ok()).collect()
 }
 
 fn check_expiry(
@@ -494,31 +573,57 @@ fn check_monotonic(
 
 fn check_pin(
     snapshot: &CatalogSnapshotV1,
+    channel: ReleaseChannel,
     document: PinnedDocument,
     body_digest: &Sha256Digest,
     sequence: u64,
 ) -> Result<(), CatalogTrustError> {
-    let pin = snapshot.targets.get(&document).ok_or(CatalogTrustError::SnapshotEntryMissing { document })?;
+    let pin = snapshot.pin(document, channel).ok_or(CatalogTrustError::SnapshotEntryMissing { document })?;
     if &pin.sha256 != body_digest || pin.sequence != sequence {
         return Err(CatalogTrustError::SnapshotPinMismatch { document });
     }
     Ok(())
 }
 
-fn advisories_consistent(document: &CatalogAdvisoriesV1) -> bool {
-    let mut ids = BTreeSet::new();
-    document.records.iter().all(|record| {
-        let id_ok = record.advisory_id.starts_with("adv-")
-            && record.advisory_id.len() <= 68
-            && record
-                .advisory_id
-                .bytes()
-                .skip(4)
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            && record.advisory_id.len() > 4;
-        let reason_ok = !record.reason.is_empty() && record.reason.chars().count() <= 500;
-        id_ok && reason_ok && ids.insert(record.advisory_id.as_str())
+fn advisory_id_form(id: &str) -> bool {
+    id.strip_prefix("adv-").is_some_and(|rest| {
+        rest.len() <= 64
+            && rest.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && rest.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
     })
+}
+
+fn catalog_id_form(id: &str) -> bool {
+    id.split_once(':').is_some_and(|(kind, name)| {
+        matches!(kind, "package" | "mcp" | "skill" | "plugin" | "bundle" | "agent" | "cloud")
+            && name.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
+/// R2: the text forms the advisories schema fixes.
+fn advisories_form(document: &CatalogAdvisoriesV1) -> bool {
+    // The schema counts UTF-16 units, as every JSON-schema validator in JavaScript does.
+    let sized = |text: &str, max: usize| !text.is_empty() && text.encode_utf16().count() <= max;
+    document.records.iter().all(|record| {
+        advisory_id_form(&record.advisory_id)
+            && catalog_id_form(&record.catalog_id)
+            && record.name.as_deref().is_none_or(|name| sized(name, 200))
+            && sized(&record.reason, 500)
+            && record.superseded_by.as_deref().is_none_or(advisory_id_form)
+    })
+}
+
+/// R14: ids are unique, a withdrawal is dated exactly when withdrawn, a digest names its domain and
+/// a successor exists.
+fn advisories_consistent(document: &CatalogAdvisoriesV1) -> bool {
+    let ids: BTreeSet<&str> = document.records.iter().map(|record| record.advisory_id.as_str()).collect();
+    ids.len() == document.records.len()
+        && document.records.iter().all(|record| {
+            (record.status == AdvisoryStatus::Withdrawn) == record.withdrawn_at.is_some()
+                && (record.sha256.is_none() || record.digest_domain.is_some())
+                && record.superseded_by.as_deref().is_none_or(|next| ids.contains(next))
+        })
 }
 
 /// R14 retention: committed records are never removed or rewritten, and a withdrawal is final.
@@ -526,10 +631,21 @@ fn check_retention(previous: &CatalogAdvisoriesV1, next: &CatalogAdvisoriesV1) -
     for old in &previous.records {
         let violated = || CatalogTrustError::AdvisoryRetentionViolated { advisory_id: old.advisory_id.clone() };
         let new = next.records.iter().find(|record| record.advisory_id == old.advisory_id).ok_or_else(violated)?;
-        if new.subject != old.subject || new.reason != old.reason || new.published_at != old.published_at {
+        let fixed = |record: &AdvisoryRecordV1| {
+            (
+                record.catalog_id.clone(),
+                record.name.clone(),
+                record.sha256,
+                record.digest_domain,
+                record.reason.clone(),
+                record.published_at,
+            )
+        };
+        if fixed(new) != fixed(old) {
             return Err(violated());
         }
-        if old.withdrawn_at.is_some() && new.withdrawn_at != old.withdrawn_at {
+        let withdrawal = |record: &AdvisoryRecordV1| (record.status, record.withdrawn_at, record.superseded_by.clone());
+        if old.status == AdvisoryStatus::Withdrawn && withdrawal(new) != withdrawal(old) {
             return Err(violated());
         }
     }
@@ -615,27 +731,25 @@ impl CatalogTrustState {
         now: UtcTimestamp,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<VerifiedTrust, CatalogTrustError> {
-        let mut candidates: Vec<(&SigningKeyId, &str)> =
-            self.roots.iter().map(|root| (&root.key_id, root.public_key_hex.as_str())).collect();
-        if let Some(committed) = &self.trust {
-            candidates.extend(
-                usable_keys(&committed.document, now, FRESH)
-                    .into_iter()
-                    .map(|key| (&key.key_id, key.public_key_hex.as_str())),
-            );
-        }
-        let signer = candidates
-            .into_iter()
-            .filter(|(key_id, public_key)| key_binding_holds(key_id, public_key))
-            .find(|(_, public_key)| verifier.verify_ed25519(public_key, &signed.body, &signed.signature_hex))
-            .map(|(key_id, _)| key_id.clone())
+        let committed = self.trust.iter().flat_map(|trust| usable_keys(&trust.document, now, FRESH));
+        let signer = self
+            .roots
+            .iter()
+            .map(|root| UsableKey { id: root.key_id.clone(), public_key_hex: root.public_key_hex.clone() })
+            .chain(committed)
+            .filter(|key| key_binding_holds(&key.id, &key.public_key_hex))
+            .find(|key| verifier.verify_ed25519(&key.public_key_hex, &signed.body, &signed.signature_hex))
+            .map(|key| key.id)
             .ok_or(CatalogTrustError::SignatureInvalid { document: CatalogDocument::Trust })?;
         let document: CatalogTrustV1 = parse(&signed.body, CatalogDocument::Trust)?;
         check_sequence(CatalogDocument::Trust, document.sequence)?;
         if document.keys.is_empty()
             || !key_id_form(&document.key_id)
-            || document.keys.iter().any(|key| !key_id_form(&key.key_id) || key.public_key_hex.len() != 64)
-            || document.revoked_targets.iter().any(|target| target.reason.is_empty())
+            || document.keys.iter().any(|key| !key_id_form(&key.key_id))
+            || document
+                .revoked_targets
+                .iter()
+                .any(|target| target.reason.is_empty() || target.reason.encode_utf16().count() > 500)
         {
             return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Trust });
         }
@@ -659,16 +773,14 @@ impl CatalogTrustState {
         let snapshot: CatalogSnapshotV1 =
             verify_routed(&candidate.snapshot, CatalogDocument::Snapshot, &trust.document, now, FRESH, verifier)?;
         check_sequence(CatalogDocument::Snapshot, snapshot.sequence)?;
-        if snapshot.targets.values().any(|pin| pin.sequence == 0) {
+        if snapshot.pins().any(|pin| pin.sequence == 0) {
             return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Snapshot });
-        }
-        if snapshot.channel != candidate.channel {
-            return Err(CatalogTrustError::ChannelMismatch { requested: candidate.channel, found: snapshot.channel });
         }
         check_expiry(CatalogDocument::Snapshot, snapshot.expires_at, now, FRESH)?;
         let committed = self.committed_channel(candidate.channel).and_then(|channel| channel.snapshot);
         check_monotonic(CatalogDocument::Snapshot, committed, snapshot.sequence, &candidate.snapshot.digest())?;
-        check_pin(&snapshot, PinnedDocument::Trust, &trust.signed.digest(), trust.document.sequence)?;
+        let trust_digest = trust.signed.digest();
+        check_pin(&snapshot, candidate.channel, PinnedDocument::Trust, &trust_digest, trust.document.sequence)?;
         Ok(snapshot)
     }
 
@@ -683,12 +795,15 @@ impl CatalogTrustState {
         let document: CatalogAdvisoriesV1 =
             verify_routed(&candidate.advisories, CatalogDocument::Advisories, &trust.document, now, FRESH, verifier)?;
         check_sequence(CatalogDocument::Advisories, document.sequence)?;
+        if !advisories_form(&document) {
+            return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Advisories });
+        }
         check_expiry(CatalogDocument::Advisories, document.expires_at, now, FRESH)?;
         if !advisories_consistent(&document) {
             return Err(CatalogTrustError::AdvisoriesInconsistent);
         }
         let digest = candidate.advisories.digest();
-        check_pin(snapshot, PinnedDocument::Advisories, &digest, document.sequence)?;
+        check_pin(snapshot, candidate.channel, PinnedDocument::Advisories, &digest, document.sequence)?;
         let committed = self.advisories.as_ref().map(|item| (item.document.sequence, item.signed.digest()));
         check_monotonic(CatalogDocument::Advisories, committed, document.sequence, &digest)?;
         if let Some(previous) = &self.advisories {
@@ -716,7 +831,7 @@ impl CatalogTrustState {
         }
         check_expiry(CatalogDocument::Channel, metadata.expires_at, now, FRESH)?;
         let digest = candidate.metadata.digest();
-        check_pin(snapshot, PinnedDocument::Channel, &digest, metadata.sequence)?;
+        check_pin(snapshot, candidate.channel, PinnedDocument::Channel, &digest, metadata.sequence)?;
         let committed = self.committed_channel(candidate.channel);
         check_monotonic(
             CatalogDocument::Channel,
@@ -738,16 +853,16 @@ impl CatalogTrustState {
                 return Err(CatalogTrustError::ContentReplaced { version: new.catalog_version.clone() });
             }
         }
-        // Revocation and advisories are judged on the payload digest, which R8 binds to this target.
+        // Revocation is judged on the payload digest, which R8 binds to this target.
         Ok(metadata)
     }
 
-    /// R8 exact digest and size, R1 signature by any usable trust key, R11 and advisories.
+    /// R8 exact digest and size, R1 signature by any usable trust key, R11 revocation. Advisories
+    /// name packages, not payloads: [`CatalogAdvisoriesV1::denying_package`] judges those.
     fn verify_payload(
         payload: &SignedDocument,
         target: &ChannelTargetV1,
         trust: &CatalogTrustV1,
-        advisories: &CatalogAdvisoriesV1,
         now: UtcTimestamp,
         policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
@@ -768,9 +883,6 @@ impl CatalogTrustState {
         }
         if trust.revoked_targets.iter().any(|revoked| revoked.sha256 == actual) {
             return Err(CatalogTrustError::PayloadRevoked { digest: actual });
-        }
-        if let Some(record) = advisories.pulling_digest(&actual) {
-            return Err(CatalogTrustError::PayloadPulledByAdvisory { advisory_id: record.advisory_id.clone() });
         }
         Ok(())
     }
@@ -803,8 +915,8 @@ impl CatalogTrustState {
         let now = clock.now_utc();
         let trust = self.effective_trust(candidate, now, verifier)?;
         let snapshot = self.verify_snapshot(candidate, &trust, now, verifier)?;
-        let advisories = self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
-        self.coherent_set(candidate, &trust, snapshot, &advisories, now, verifier)
+        self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
+        self.coherent_set(candidate, &trust, snapshot, now, verifier)
     }
 
     fn coherent_set(
@@ -812,20 +924,11 @@ impl CatalogTrustState {
         candidate: &CatalogCandidate,
         trust: &VerifiedTrust,
         snapshot: CatalogSnapshotV1,
-        advisories: &VerifiedAdvisories,
         now: UtcTimestamp,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CoherentCatalogSet, CatalogTrustError> {
         let metadata = self.verify_metadata(candidate, trust, &snapshot, now, verifier)?;
-        Self::verify_payload(
-            &candidate.payload,
-            &metadata.target,
-            &trust.document,
-            &advisories.document,
-            now,
-            FRESH,
-            verifier,
-        )?;
+        Self::verify_payload(&candidate.payload, &metadata.target, &trust.document, now, FRESH, verifier)?;
         Ok(CoherentCatalogSet {
             channel: candidate.channel,
             snapshot,
@@ -860,7 +963,7 @@ impl CatalogTrustState {
             persist(store.persist_advisories(&advisories.signed), PersistStage::Advisories)?;
             self.advisories = Some(advisories.clone());
         }
-        let set = self.coherent_set(candidate, &trust, snapshot, &advisories, now, verifier)?;
+        let set = self.coherent_set(candidate, &trust, snapshot, now, verifier)?;
         persist(store.persist_coherent_set(&set), PersistStage::CoherentSet)?;
         let entry = self.channels.entry(channel_key(candidate.channel)).or_default();
         entry.snapshot = Some((set.snapshot.sequence, set.snapshot_signed.digest()));
@@ -870,8 +973,8 @@ impl CatalogTrustState {
     }
 
     /// The committed set for `channel`, re-verified against the committed trust and advisories.
-    /// Expiry and key windows relax for cached content; revoked keys, revoked or pulled payloads
-    /// and a deny-list older than the one the set was published with still reject it.
+    /// Expiry and key windows relax for cached content; revoked keys, revoked payloads and a
+    /// deny-list older than the one the set was published with still reject it.
     pub fn last_known_good(
         &self,
         channel: ReleaseChannel,
@@ -885,12 +988,7 @@ impl CatalogTrustState {
             .ok_or(CatalogTrustError::NoLastKnownGood)?;
         let trust = self.trust.as_ref().ok_or(CatalogTrustError::NoTrust)?;
         let advisories = self.advisories.as_ref().ok_or(CatalogTrustError::AdvisoriesNotPersisted)?;
-        let pinned_advisories = set
-            .snapshot
-            .targets
-            .get(&PinnedDocument::Advisories)
-            .ok_or(CatalogTrustError::SnapshotEntryMissing { document: PinnedDocument::Advisories })?;
-        if advisories.document.sequence < pinned_advisories.sequence {
+        if advisories.document.sequence < set.snapshot.entries.advisories.sequence {
             return Err(CatalogTrustError::AdvisoriesNotPersisted);
         }
         verify_routed::<CatalogSnapshotV1>(
@@ -909,15 +1007,7 @@ impl CatalogTrustState {
             CACHED,
             verifier,
         )?;
-        Self::verify_payload(
-            &set.payload,
-            &set.metadata.target,
-            &trust.document,
-            &advisories.document,
-            now,
-            CACHED,
-            verifier,
-        )?;
+        Self::verify_payload(&set.payload, &set.metadata.target, &trust.document, now, CACHED, verifier)?;
         Ok(set)
     }
 }

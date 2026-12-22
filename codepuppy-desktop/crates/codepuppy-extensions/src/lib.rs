@@ -14,6 +14,7 @@
 
 pub mod admission;
 pub mod catalog_trust;
+pub mod encoding;
 pub mod governance;
 pub mod package_validator;
 mod sha256;

@@ -13,7 +13,9 @@ use codepuppy_settings::CapabilityDocument;
 use codepuppy_workspace::WipeAuthorization;
 
 use super::settings_writer::DesktopCapabilities;
+use super::sidecar_answers::ShutAnswers;
 use super::*;
+use crate::composition::PackagesLedger;
 use crate::runtime::ResourceKind;
 
 /// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
@@ -38,17 +40,21 @@ struct PressedClear {
     engine: Option<Arc<LazyEngine>>,
     /// Only a data clear ends the terminals; signing out leaves the user's shells alone.
     pty: Option<Arc<dyn PtySupervisor>>,
+    /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
+    /// before that is still answered, and the answer may write.
+    answers: Option<Arc<ShutAnswers>>,
     /// Whether the credentials are gone; `None` until they were asked to go.
     credentials: Option<bool>,
 }
 
 impl PressedClear {
-    /// Ends the engines and terminals and waits for their end until the step gives up. Returns whether
-    /// none is left. Off the frame only.
+    /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
+    /// given, until the step gives up. Returns whether none is left. Off the frame only.
     fn quiesce(&self) -> bool {
         let engines = self.engine.as_ref().is_none_or(|engine| engines_ended(engine, self.until));
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(self.until) == 0);
-        engines && terminals
+        let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(self.until));
+        engines && terminals && answers
     }
 }
 
@@ -204,6 +210,7 @@ impl HostCore {
             until: Instant::now() + CLEAR_WITHIN,
             engine: self.server.engine.clone(),
             pty: self.workspace.pty.clone().filter(|_| level == ClearLevel::Data),
+            answers: (level == ClearLevel::Data).then(|| Arc::new(self.answering.shut())),
             credentials: None,
         };
         self.generation += 1;
@@ -267,21 +274,26 @@ impl HostCore {
             // The turns ended with their engines and hold nothing any more.
             engine.running_turns().iter().for_each(|session| engine.work_settled(session));
         }
+        if let Some(answers) = &clear.answers {
+            answers.data_root_emptied();
+        }
         let clear = PressedClear { until: Instant::now() + CLEAR_WITHIN, ..clear };
         self.wipe_for(clear, Arc::new(Mutex::new(Some(authorization))), Duration::ZERO)
     }
 
-    /// Forgets the credentials and, for a data clear, empties the data root, off the frame.
+    /// Forgets the credentials and, for a data clear, empties the data root and reads every domain again,
+    /// off the frame.
     fn wipe_for(&mut self, mut clear: PressedClear, held: HeldWipe, pause: Duration) -> Option<HostError> {
+        let mut alone = true;
         if clear.level == ClearLevel::Data {
-            // The ledger is a database this host holds open; nothing of it may be written back.
-            self.reopen_extensions(self.extensions.source.unopened());
             // The terminals have ended: one that runs after this was opened since.
             self.release_terminals();
+            alone = !self.is_writing();
         }
         let account = self.account.host.as_ref().map(|account| Arc::clone(&account.service));
-        let (wiper, wiping, ending, window) =
-            (self.app.wiper.clone(), Arc::clone(&held), Arc::clone(&held), clear.window);
+        let (root, window) = (self.cleared_root(), clear.window);
+        let (wiping, ending) = (Arc::clone(&held), Arc::clone(&held));
+        let answers = clear.answers.clone();
         let step = move || -> HostApply {
             std::thread::sleep(pause);
             let quiet = clear.quiesce();
@@ -289,68 +301,108 @@ impl HostCore {
                 let gone = |account: Arc<AccountService>| account.forget_all_credentials().persisted.is_ok();
                 clear.credentials = Some(account.is_some_and(gone));
             }
-            if let Some(authorization) = wiping.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-                && authorization.level() == ClearLevel::Data
-            {
-                // What could not go, or came back meanwhile, is met again by the last look below.
-                wiper.wipe(authorization).ok();
-            }
-            Box::new(move |core, _, _| core.clear_wiped(clear, wiping, quiet))
+            let emptied = match wiping.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                Some(authorization) if authorization.level() == ClearLevel::Data => {
+                    // The ledger is a database this host holds open; nothing of it may be written back.
+                    root.reopen_ledger(root.packages.unopened());
+                    Some(root.empty(authorization))
+                }
+                _ => None,
+            };
+            Box::new(move |core, _, _| core.clear_wiped(clear, wiping, quiet, emptied))
         };
         let ended = move |core: &mut HostCore, _: &ReceiptTag| {
-            core.settle_clear(&ending, false, false);
+            core.clear_without_worker(&ending);
+            drop(answers);
         };
         let queued = self.submit_lane_work_or(Some(window), LaneName::Engine, ended, step);
-        queued.is_err().then(|| self.settle_clear(&held, false, false)).flatten()
+        self.app.wiped_at = alone.then_some(self.submitted);
+        queued.is_err().then(|| self.clear_without_worker(&held)).flatten()
     }
 
-    /// The step that wipes ended. Whatever a window started meanwhile lands first and is wiped too; the
-    /// last wipe runs here, over what is then next to nothing, so nothing can come between it and the
-    /// first-run state the windows show.
-    fn clear_wiped(&mut self, clear: PressedClear, held: HeldWipe, quiet: bool) -> Option<HostError> {
-        let writing =
-            clear.level == ClearLevel::Data && (self.is_writing() || !self.workspace.running_terminals.is_empty());
-        if quiet && writing && Instant::now() < clear.until {
+    /// The step that wipes ended. Whatever a window started beside it lands first and is wiped too: only
+    /// contents that were read with nothing else running are the first-run state the windows show.
+    fn clear_wiped(
+        &mut self,
+        clear: PressedClear,
+        held: HeldWipe,
+        quiet: bool,
+        emptied: Option<Emptied>,
+    ) -> Option<HostError> {
+        let Some(Emptied { removed, domains }) = emptied else {
+            return self.settle_clear(&held, clear.credentials == Some(true), None);
+        };
+        let alone = !self.is_writing()
+            && self.workspace.running_terminals.is_empty()
+            && self.app.wiped_at == Some(self.submitted);
+        if quiet && !alone && Instant::now() < clear.until {
             return self.wipe_for(clear, held, CLEAR_RECHECK);
         }
-        self.settle_clear(&held, clear.credentials == Some(true), quiet && !writing)
+        self.settle_clear(&held, removed && quiet && alone, Some(domains))
     }
 
     /// Ends the clear whose authorization is `held`. Returns why, when it did not do all of it.
-    fn settle_clear(&mut self, held: &HeldWipe, credentials_gone: bool, quiet: bool) -> Option<HostError> {
+    fn settle_clear(&mut self, held: &HeldWipe, done: bool, domains: Option<ClearedDomainBundle>) -> Option<HostError> {
         let authorization = held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let ended = self.wipe_and_publish(authorization, credentials_gone, quiet);
+        let ended = self.publish_cleared(authorization, done, domains);
         (!matches!(ended, Ok(ClearPhase::Completed { .. }))).then_some(CLEAR_FAILED)
     }
 
-    /// Wipes what `authorization` allows, shows every window what is left and tells every subscriber of
-    /// the account. `quiet` is whether nothing could write any more.
-    fn wipe_and_publish(
+    /// The worker of the clear whose authorization is `held` ended before the step that wipes did, and
+    /// the lane takes no other: what is left of the data root is emptied here, and the clear says that
+    /// it did not finish.
+    fn clear_without_worker(&mut self, held: &HeldWipe) -> Option<HostError> {
+        let authorization = held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        self.clear_here(authorization, false, false).ok();
+        Some(CLEAR_FAILED)
+    }
+
+    /// Does on this thread what `authorization` allows. `credentials_gone` is whether the credentials
+    /// went, `quiet` whether nothing could write any more; only then are terminals waited for. Off the
+    /// frame only, or without a worker to do it.
+    fn clear_here(
         &mut self,
         authorization: WipeAuthorization,
         credentials_gone: bool,
         quiet: bool,
     ) -> Result<ClearPhase, HostError> {
+        if authorization.level() == ClearLevel::Credentials {
+            return self.publish_cleared(authorization, credentials_gone, None);
+        }
+        let until = Instant::now() + if quiet { TERMINALS_WITHIN } else { Duration::ZERO };
+        let terminals_ended = self.workspace.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
+        self.reopen_extensions(self.extensions.source.unopened());
+        let Emptied { removed, domains } = self.cleared_root().empty(&authorization);
+        self.publish_cleared(authorization, removed && terminals_ended && quiet, Some(domains))
+    }
+
+    /// Ends the clear of `authorization`: shows every window what is left and tells every subscriber of
+    /// the account. `done` is whether all of it went and nothing could write any more. Reads and writes
+    /// no file.
+    fn publish_cleared(
+        &mut self,
+        authorization: WipeAuthorization,
+        done: bool,
+        domains: Option<ClearedDomainBundle>,
+    ) -> Result<ClearPhase, HostError> {
         if let Some(account) = self.account.host.as_mut() {
             account.pending_nonce = None;
         }
-        let wiped = match authorization.level() {
-            ClearLevel::Credentials => credentials_gone,
-            ClearLevel::Data => {
-                // The extensions ledger is a database the host holds open: it is closed before the
-                // wipe, so nothing of it survives or is written back, and opened clean after.
-                self.reopen_extensions(self.extensions.source.unopened());
-                let removed = self.app.wiper.wipe(&authorization).is_ok();
-                // A pressed clear has waited for the terminals already and does not wait here again.
-                let terminals_ended =
-                    self.reset_after_data_clear(if quiet { TERMINALS_WITHIN } else { Duration::ZERO });
-                removed && terminals_ended && quiet
-            }
-        };
+        if let Some(domains) = domains {
+            self.show_cleared(domains);
+        }
         self.generation += 1;
-        let phase = self.app.clear.finish(authorization, wiped)?.clone();
+        let phase = self.app.clear.finish(authorization, done)?.clone();
         self.publish_account();
+        self.answer_after_clear();
         Ok(phase)
+    }
+
+    /// Lets engines ask again once no clear of [`DesktopHost::begin_clear`] runs any more.
+    fn answer_after_clear(&mut self) {
+        if !self.is_clearing() {
+            self.app.answers_shut = None;
+        }
     }
 
     /// Gives back the terminals of every window, each ending what runs in it.
@@ -362,7 +414,7 @@ impl HostCore {
                     lease: held.lease.lease_id,
                     generation: held.lease.generation,
                 };
-                // A session that could not be released is still the supervisor's, which ends it below.
+                // A session that could not be released is still the supervisor's, which ends it.
                 self.workspace.service.handle(release).ok();
                 self.windows.lease_released(&held.lease);
             }
@@ -370,50 +422,57 @@ impl HostCore {
         self.workspace.running_terminals.clear();
     }
 
-    /// Rebuilds every domain after the data root was wiped, from what is on disk now: settings,
-    /// models, account (by the caller's publish), cloud, session, permissions, extensions,
-    /// workspace, preview and automation. Nothing held from before the clear is written back, and what
-    /// ran in a terminal ends. Returns whether every terminal did `within` the time they get.
-    pub(super) fn reset_after_data_clear(&mut self, within: Duration) -> bool {
+    fn cleared_root(&self) -> ClearedRoot {
+        ClearedRoot {
+            wiper: self.app.wiper.clone(),
+            settings: Arc::clone(&self.settings),
+            registration: Arc::clone(&self.registration),
+            custom: self.custom.store.clone(),
+            fence: self.fence(),
+            journal: self.approvals.journal.clone(),
+            egress: self.account.egress.clone(),
+            extensions: Arc::clone(&self.extensions.host),
+            packages: self.extensions.source.clone(),
+            runtime_snapshot: self.extensions.runtime_snapshot.clone(),
+            automations: Arc::clone(&self.automation.host),
+            cloud: Arc::clone(&self.cloud),
+            clock: Arc::clone(&self.clock),
+            diagnostics: Arc::clone(&self.diagnostics),
+        }
+    }
+
+    /// Takes the domains of the emptied data root into use: settings, models, account (by the caller's
+    /// publish), cloud, session, permissions, extensions, workspace, preview and automation. Nothing held
+    /// from before the clear is written back.
+    fn show_cleared(&mut self, domains: ClearedDomainBundle) {
+        let ClearedDomainBundle { engine, custom, approvals, extensions, automation } = domains;
         self.release_terminals();
-        let terminals_ended = self.workspace.pty.as_ref().is_none_or(|pty| pty.shutdown(Instant::now() + within) == 0);
-        // A missing document reads as the defaults; a read failure leaves it unread and says so.
-        let settings = self.settings.reload().unwrap_or_else(|_| self.settings.snapshot());
         // Models: a fresh domain over the same registrations; the custom endpoint file is gone.
         let epoch = self.account.published_epoch;
         let mut models = ModelsService::new(Box::new(SharedRegistration(Arc::clone(&self.registration))), epoch);
         // Facts of an earlier epoch are refused; the publish after the clear brings the current ones.
         models.apply(ModelsCommand::AccountFactsArrived(self.start_account.clone())).ok();
         models.apply(ModelsCommand::CatalogChanged(self.catalog.clone())).ok();
-        // Missing engine facts are reported by the snapshot itself.
-        models.refresh().ok();
         self.models = models;
         self.published_preference = None;
+        let settings = self.settings.shared_snapshot();
         self.sync_preference(&settings);
         self.custom.pending = None;
         self.custom.error = None;
-        self.load_custom_providers();
+        // Missing engine facts are reported by the snapshot itself.
+        self.models_restored(engine, custom);
         // Session: drafts, timelines, submissions and scroll positions all go.
         self.session = SessionService::new();
         if let Some(bindings) = self.trusted.clone() {
             self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
         }
         // Permissions: no pending request or receipt survives.
-        let desk = ApprovalDesk::new(self.fence(), Some(self.approvals.journal.clone()));
-        self.approvals.view = ApprovalsView::of(&desk);
-        self.approvals.desk = Arc::new(Mutex::new(desk));
+        self.approvals.view = ApprovalsView::of(&approvals);
+        self.approvals.desk = Arc::new(Mutex::new(approvals));
         self.approvals.fence_due = None;
-        // Extensions: the ledger opens clean.
-        self.reopen_extensions(self.extensions.source.open());
-        // Automation and cloud read their (now empty) ledgers again.
-        let view = {
-            let mut host = self.automations();
-            host.reload();
-            host.view()
-        };
-        self.automation.view = view;
+        self.show_extensions(extensions);
+        self.automation.view = automation;
         self.automation.reports.clear();
-        self.cloud.reset();
         // Workspace and preview: facts, local listings and open previews go.
         self.workspace.facts.clear();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the
@@ -433,7 +492,86 @@ impl HostCore {
             self.observe_capability();
         }
         self.generation += 1;
-        terminals_ended
+    }
+}
+
+/// Every domain of an emptied data root as it was read right after, for the host to take into use
+/// without reading anything itself. What windows and lanes share (the settings, the cloud runs, the
+/// ledgers) was read again in place.
+struct ClearedDomainBundle {
+    engine: Result<EngineModelsSnapshot, CatalogError>,
+    custom: StoredCustomProviders,
+    approvals: ApprovalDesk,
+    extensions: ExtensionsView,
+    automation: AutomationView,
+}
+
+/// What became of the data root a clear emptied.
+struct Emptied {
+    /// Whether nothing is left in it.
+    removed: bool,
+    domains: ClearedDomainBundle,
+}
+
+/// The data root as a clear empties it and reads it again, on any thread but the one that draws.
+struct ClearedRoot {
+    wiper: DataRootWiper,
+    settings: Arc<DesktopSettings>,
+    registration: Arc<dyn RegistrationSource>,
+    custom: codepuppy_storage::CustomProvidersFileStore,
+    /// The identity the new approval desk starts under.
+    fence: EpochFence,
+    journal: ApprovalDecisionJournalStore,
+    egress: Option<Arc<EngineEgress>>,
+    extensions: Arc<Mutex<ExtensionsHost>>,
+    packages: PackagesLedgerSource,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    automations: Arc<Mutex<AutomationHost>>,
+    cloud: Arc<CloudHost>,
+    clock: Arc<dyn ClockPort>,
+    diagnostics: Arc<RuntimeDiagnostics>,
+}
+
+impl ClearedRoot {
+    /// Opens the extensions host over `ledger` in place of the one in use, whose ledger closes.
+    fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsView {
+        self.diagnostics.frame().note_blocking();
+        let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
+        let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
+        let mut host = self.extensions.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.take_over(&mut host);
+        *host = opened;
+        host.view()
+    }
+
+    /// Removes everything `authorization` allows and reads every domain from what is there then. The
+    /// extensions ledger was closed before.
+    fn empty(&self, authorization: &WipeAuthorization) -> Emptied {
+        self.diagnostics.frame().note_blocking();
+        if let Some(egress) = &self.egress {
+            egress.reset();
+        }
+        let removed = self.wiper.wipe(authorization).is_ok();
+        // A missing document reads as the defaults; a read failure leaves it unread and says so.
+        self.settings.reload().ok();
+        let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
+        if let Some(desk) = self.egress.as_ref().and_then(|egress| egress.desk()) {
+            approvals.serve_egress(desk);
+        }
+        let automation = {
+            let mut host = self.automations.lock().unwrap_or_else(PoisonError::into_inner);
+            host.reload();
+            host.view()
+        };
+        self.cloud.reset();
+        let domains = ClearedDomainBundle {
+            engine: self.registration.snapshot(),
+            custom: self.custom.read_document(),
+            approvals,
+            extensions: self.reopen_ledger(self.packages.open()),
+            automation,
+        };
+        Emptied { removed, domains }
     }
 }
 
@@ -520,11 +658,23 @@ impl DesktopHost {
     }
 
     /// Starts a clear of `level`. The host's own background writers (settings and memory) are
-    /// drained here; the engine and the package store report for themselves before `deadline_ms`.
+    /// drained here; the engine and the package store report for themselves before `deadline_ms`. What
+    /// an engine asked before a data clear is answered first: an answer that is not given before
+    /// `deadline_ms` may still write, so the clear ends there with nothing removed.
     pub fn begin_clear(&self, level: ClearLevel, deadline_ms: u64) -> Result<ClearGeneration, HostError> {
+        let until = Instant::now() + Duration::from_millis(deadline_ms);
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
+        if level == ClearLevel::Data {
+            let shut = core.answering.shut();
+            if !shut.drained(until) {
+                core.app.clear.report_failed(generation, ClearSubsystem::EngineSidecars)?;
+                core.generation += 1;
+                return Err(CLEAR_FAILED);
+            }
+            core.app.answers_shut = Some(shut);
+        }
         // Every queued settings, memory, policy, approval, automation, extensions and endpoint
         // write lands before the writers count as drained, and every accepted prompt has been
         // handed to the engine, which reports for itself.
@@ -533,8 +683,11 @@ impl DesktopHost {
         let ready = core.app.memory.finish();
         core.absorb_memory(ready);
         core.finish_all();
-        core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
+        let now = core.clock.monotonic();
+        let reported = core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, now).map(|_| ());
+        core.answer_after_clear();
         core.generation += 1;
+        reported?;
         Ok(generation)
     }
 
@@ -548,13 +701,15 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let now = core.clock.monotonic();
-        let phase = if drained {
-            core.app.clear.report_drained(generation, subsystem, now)?.clone()
+        let reported = if drained {
+            core.app.clear.report_drained(generation, subsystem, now)
         } else {
-            core.app.clear.report_failed(generation, subsystem)?.clone()
+            core.app.clear.report_failed(generation, subsystem)
         };
+        let reported = reported.cloned();
+        core.answer_after_clear();
         core.generation += 1;
-        Ok(phase)
+        Ok(reported?)
     }
 
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
@@ -566,7 +721,9 @@ impl DesktopHost {
         let core = &mut *guard;
         let now = core.clock.monotonic();
         core.app.clear.check_deadline(now);
-        let authorization = core.app.clear.authorize_wipe(generation)?;
+        let authorized = core.app.clear.authorize_wipe(generation);
+        core.answer_after_clear();
+        let authorization = authorized?;
         let credentials_gone = match &core.account.host {
             Some(account) => account.service.forget_all_credentials().persisted.is_ok(),
             None => false,
@@ -578,8 +735,11 @@ impl DesktopHost {
             let ready = core.app.memory.finish();
             core.absorb_memory(ready);
             core.finish_all();
+            if let Some(shut) = &core.app.answers_shut {
+                shut.data_root_emptied();
+            }
         }
-        core.wipe_and_publish(authorization, credentials_gone, true)
+        core.clear_here(authorization, credentials_gone, true)
     }
 
     /// A press on the settings page.
@@ -680,6 +840,7 @@ impl DesktopHost {
             None => current.ui.clone(),
         };
         // The commit runs on the writer; the window shows its result once the host absorbs it.
+        core.submitted += 1;
         core.settings_writer.submit(WriteJob { window, base, action });
         let ready = core.settings_writer.drain();
         core.absorb(ready);
@@ -995,7 +1156,8 @@ mod tests {
         assert_eq!((engine.stopped(), lazy.registry().is_dormant(ResourceKind::Engine)), (2, true));
         assert!(host.window_leases(other).is_empty(), "no terminal is left in any window");
         assert_eq!(terminals.released.lock().unwrap().len(), 1);
-        assert_ne!(terminals.shutdowns.lock().unwrap()[0], std::thread::current().id(), "not waited for in a frame");
+        let waited = terminals.shutdowns.lock().unwrap().clone();
+        assert!(!waited.is_empty() && !waited.contains(&std::thread::current().id()), "not waited for in a frame");
         assert_eq!(root.is_filled(), Some(false), "nothing is left of the user");
         assert_eq!((host.job_error(window), host.job_error(other)), (None, None));
         // The page is ready for the next one, and an engine starts again when it is needed.
@@ -1003,6 +1165,32 @@ mod tests {
         drop(used);
         lazy.give_back(lazy.request_blocking(LeaseOwner::Window { id: window }, EngineDemand::user("test")).unwrap());
         assert_eq!(engine.started(), 3);
+    }
+
+    /// The data root is emptied on a worker while the windows go on: whatever one of them saves beside
+    /// that, before or after the files went, goes too.
+    #[test]
+    fn what_a_window_saves_while_the_data_root_is_emptied_is_gone_with_it() {
+        let root = Root::new("clear-beside");
+        let (terminals, engine) = (Arc::new(Terminals::default()), Idle::default());
+        let (host, _) = clearing_host(&root, &terminals, &engine);
+        let [window, other] = [(); 2].map(|()| host.open_window(Surface::Settings).window());
+        let unsaved = host.settings_snapshot().ui.map(|ui| ui.value);
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        while !matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
+            host.poll_background();
+        }
+        // The step that empties it is on its way; its end is only heard of once the host looks again.
+        std::thread::sleep(Duration::from_millis(50));
+        host.settings_action(other, SettingsAction::SetFontSize(19)).unwrap();
+        host.flush_settings();
+        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19));
+
+        host.flush_background();
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(root.is_filled(), Some(false));
+        assert!(!root.0.settings.path().exists(), "saved after the files went, and gone as well");
+        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value), unsaved);
     }
 
     #[test]

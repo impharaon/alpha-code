@@ -24,6 +24,7 @@ impl HostCore {
     /// Queues a memory job of this host's scope.
     pub(super) fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
         let job = MemoryJob { purpose, scope: self.app.memory_scope.clone(), request };
+        self.submitted += 1;
         self.app.memory.submit(job);
     }
 
@@ -153,6 +154,7 @@ impl HostCore {
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
+        self.submitted += 1;
         self.lane(job.lane()).submit((tag, job), work)
     }
 

@@ -1,6 +1,8 @@
 //! The connectors of the Customization Center on the engine: over a real engine connection to an HTTP
 //! server that answers as `packages/protocol/src/groups/{mcp,integration,debug}.ts` declare.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;

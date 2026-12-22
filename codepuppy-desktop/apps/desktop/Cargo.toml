@@ -113,5 +113,9 @@ path = "../../tests/integration/runtime_lifecycle_g7.rs"
 name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
 
+[[test]]
+name = "engine_connectors"
+path = "../../tests/integration/engine_connectors.rs"
+
 [lints]
 workspace = true

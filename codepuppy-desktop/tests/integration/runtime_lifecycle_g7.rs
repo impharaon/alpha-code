@@ -1037,53 +1037,95 @@ fn a_prompt_nobody_knows_the_engine_took_keeps_the_engine_until_that_is_known() 
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
-/// The same account calls models another way: its endpoint moved or a key changed. The next prompt
-/// gets an engine that knows; until then the one that runs is left to its work.
+/// The same account calls models another way: its endpoint moved or a key changed. The engine that
+/// does not know ends with the work it has, and the prompt of another window waits for that.
 #[test]
-fn an_engine_that_calls_models_the_earlier_way_ends_for_the_next_prompt_and_for_nothing_else() {
+fn an_engine_that_calls_models_the_earlier_way_finishes_its_work_and_the_next_prompt_gets_another() {
     let activator = CountingEngine::managed();
     let engine = lazy(&activator);
-    let ask = |demand| engine.request_blocking(window(1), demand).unwrap();
     let prompt = || EngineDemand::user("conversation.send");
-    let (chat, run) = (SessionId::new("ses_chat").unwrap(), SessionId::new("ses_run").unwrap());
-    let scheduled = ask(EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask));
-    assert!(engine.turn_started_in(&run, scheduled.ports().generation));
-    let first = ask(prompt());
-    assert!(engine.turn_started_in(&chat, first.ports().generation));
+    let ask = |id| match engine.request(window(id), prompt()).unwrap() {
+        EngineAnswer::Starting(starting) => starting,
+        EngineAnswer::Ready(held) => panic!("the engine is out of date: {held:?}"),
+    };
+    let counts = || (activator.start_count(), activator.stop_count());
+    let chat = SessionId::new("ses_chat").unwrap();
+    let first = engine.request_blocking(window(1), prompt()).unwrap();
+    let earlier = first.ports().generation;
+    assert_eq!(engine.send(first, &submission(&chat)).admission, PromptAdmission::Admitted);
+    assert_eq!(engine.running_turns(), std::slice::from_ref(&chat));
 
     activator.change_access();
     engine.refresh_models();
-    let fence = EpochFence {
-        account_epoch: AccountEpoch::new(1),
-        engine_generation: first.ports().generation,
-        workspace_id: None,
-    };
+    let waiting = ask(2);
+    let withdrawn = ask(3);
+    let fence = EpochFence { account_epoch: AccountEpoch::new(1), engine_generation: earlier, workspace_id: None };
     engine.reply_once(&ApprovalRequestId::new("per_1").unwrap(), &fence).unwrap();
     engine.probe_admitted(&chat, &MessageId::new("msg_1").unwrap());
     let stop = EngineControl::Interrupt { session: chat.clone(), turn: None };
     assert_eq!(engine.control(&stop), Ok(()));
-    assert_eq!((activator.start_count(), activator.stop_count()), (2, 0), "what concerns a turn stays with its engine");
-    assert_eq!(engine.running_turns(), [chat.clone(), run.clone()]);
+    assert!(matches!(engine.poll(&waiting), EnginePoll::Starting), "the turn of the other window still runs");
+    // What only reads, or waits on a thread the end of the turn may need, does not wait for that end.
+    let read = engine.request_blocking(window(1), EngineDemand::user("conversation.open")).unwrap();
+    assert_eq!(read.ports().generation, earlier);
+    engine.give_back(read);
+    assert_eq!((counts(), engine.running_generation()), ((1, 0), Some(earlier)), "nothing took its engine");
+    assert_eq!(engine.running_turns(), std::slice::from_ref(&chat));
+    engine.cancel(&withdrawn);
 
-    let second = ask(prompt());
-    assert!(second.ports().generation > first.ports().generation);
-    assert_eq!((activator.start_count(), activator.stop_count()), (3, 1));
-    assert_eq!(engine.running_turns(), [run], "the scheduled work keeps its engine");
-    let third = ask(prompt());
+    engine.turn_ended_in(&chat, earlier);
+    let second = engine.wait(&waiting).unwrap();
+    assert!(second.ports().generation > earlier);
+    assert_eq!(counts(), (2, 1));
+    assert!(matches!(engine.poll(&withdrawn), EnginePoll::Failed(AcquireError::Cancelled)));
+    let third = engine.request_blocking(window(1), prompt()).unwrap();
     assert_eq!(third.ports().instance, second.ports().instance, "that one is up to date");
+    [second, third].into_iter().for_each(|held| engine.give_back(held));
 
     // It changes again while an engine starts: nobody is given one that does not know.
     activator.change_access();
     let gate = activator.hold_starts();
-    let EngineAnswer::Starting(starting) = engine.request(window(2), prompt()).unwrap() else {
-        panic!("the engine is out of date")
-    };
+    let starting = ask(2);
     gate.wait_entered(1);
     activator.change_access();
     gate.open();
     let fourth = engine.wait(&starting).unwrap();
-    assert_eq!((activator.start_count(), activator.stop_count()), (5, 3));
-    assert_eq!(fourth.ports().generation, activator.starts.lock().unwrap()[4].generation);
+    assert_eq!(counts(), (4, 3));
+    assert_eq!(fourth.ports().generation, activator.starts.lock().unwrap()[3].generation);
+
+    // The account changes while a prompt waits for the work of the engine: it goes to nobody.
+    activator.change_access();
+    let left = ask(3);
+    engine.account_changed(AccountEpoch::new(2));
+    assert!(matches!(engine.poll(&left), EnginePoll::Failed(_)));
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
+/// The runs of the automations are looked after through the engine they run on. A run that starts
+/// meanwhile joins it: waiting for the end of the others would keep everybody from hearing of it.
+#[test]
+fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
+    let activator = CountingEngine::managed();
+    let engine = lazy(&activator);
+    let scheduled = || EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    let run = SessionId::new("ses_run").unwrap();
+    let first = engine.request_blocking(LeaseOwner::Application, scheduled()).unwrap();
+    let earlier = first.ports().generation;
+    assert!(engine.turn_started_in(&run, earlier));
+    engine.give_back(first);
+
+    activator.change_access();
+    let EngineAnswer::Ready(joined) = engine.request(LeaseOwner::Application, scheduled()).unwrap() else {
+        panic!("the run would never be looked after")
+    };
+    assert_eq!(joined.ports().generation, earlier);
+    engine.give_back(joined);
+    assert_eq!((activator.stop_count(), engine.running_turns()), (0, vec![run.clone()]));
+
+    engine.work_settled(&run);
+    let next = engine.request_blocking(LeaseOwner::Application, scheduled()).unwrap();
+    assert!(next.ports().generation > earlier);
+    assert_eq!((activator.start_count(), activator.stop_count()), (2, 1));
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 

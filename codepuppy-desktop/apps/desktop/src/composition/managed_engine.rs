@@ -54,7 +54,7 @@ use super::local::data_root_fence;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
 use crate::application::approval_desk::WriteFence;
-use crate::application::{AskingEngine, SidecarAnswers};
+use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
@@ -150,7 +150,9 @@ struct EngineDesk {
 
 /// One question on its way, with everything its answer needs.
 struct Question {
-    answers: Option<SidecarAnswers>,
+    /// The host's answers and their leave to answer this question; `None` before the host took over
+    /// and while its data root is cleared.
+    answers: Option<(SidecarAnswers, AdmittedAnswer)>,
     engine: Option<AskingEngine>,
     pinned: PinnedFiles,
     message: SidecarInbound,
@@ -161,7 +163,7 @@ impl Question {
     fn answer(self) {
         let known = match (&self.message, &self.answers, &self.engine) {
             (SidecarInbound::PinnedFile(asked), ..) => Some(HostReply::PinnedFile(self.pinned.deliver(&asked.file_id))),
-            (asked, Some(answers), Some(engine)) => answers.answer(engine, asked),
+            (asked, Some((answers, admitted)), Some(engine)) => answers.answer_admitted(admitted, engine, asked),
             _ => None,
         };
         self.send(known);
@@ -241,12 +243,20 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
 }
 
 impl EngineDesk {
+    /// The host's answers, with the leave to give one now. It is taken on the thread that was asked, so
+    /// a data clear knows of every answer from the moment its question arrived.
+    fn admitted(&self) -> Option<(SidecarAnswers, AdmittedAnswer)> {
+        let answers = self.answers.get()?;
+        Some((answers.clone(), answers.admit()?))
+    }
+
     /// The engine of `generation` broke. Whether a package it had loaded is to blame is the host's to
     /// find out.
     fn broke(&self, generation: EngineGeneration, reason: TripReason) {
         lock(&self.engines).remove(&generation);
-        if let Some(answers) = self.answers.get().cloned() {
-            aside(answers, move |answers| answers.engine_broke(generation, reason)).ok();
+        if let Some(admitted) = self.admitted() {
+            aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
+                .ok();
         }
     }
 }
@@ -257,7 +267,7 @@ impl SidecarHost for EngineDesk {
     fn receive(&self, call: SidecarCall) {
         let SidecarCall { generation, message, reply: Some(reply) } = call else { return };
         let engine = lock(&self.engines).get(&generation).cloned();
-        let (answers, pinned) = (self.answers.get().cloned(), self.pinned.clone());
+        let (answers, pinned) = (self.admitted(), self.pinned.clone());
         if let Err(question) = aside(Question { answers, engine, pinned, message, reply }, Question::answer) {
             question.send(None);
         }
@@ -299,12 +309,16 @@ struct Running {
     purpose: EnginePurpose,
     generation: EngineGeneration,
     account_epoch: AccountEpoch,
+    /// What it was started with. The keys of the providers are part of what it loaded then.
+    started_with: ModelsGiven,
+    /// What it was handed last.
     given: ModelsGiven,
     /// The credential tables it was handed since its start.
     revision: u64,
 }
 
 /// What an engine was given to call models with, told apart without keeping a credential.
+#[derive(Clone, PartialEq, Eq)]
 struct ModelsGiven {
     /// The platform's endpoint and which credential goes with it.
     platform: Option<(EndpointUrl, Sha256Digest)>,
@@ -692,7 +706,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 .with_models_file(&self.layout);
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         let EngineStart { purpose, generation, account_epoch, .. } = *start;
-        lock(&self.running).insert(instance, Running { purpose, generation, account_epoch, given, revision: 0 });
+        let started_with = given.clone();
+        let running = Running { purpose, generation, account_epoch, started_with, given, revision: 0 };
+        lock(&self.running).insert(instance, running);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -742,25 +758,30 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.account.set(account).ok();
     }
 
-    /// The engine reads its credentials again for every call, and its endpoint and which providers
-    /// have a key only as it starts.
+    /// The engine reads the platform's credential for every call. The keys of the providers it reads
+    /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
+    /// reach the folders it opens from then on, and the others only in an engine started anew. Its
+    /// endpoint it reads as it starts.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         let mut running = lock(&self.running);
         let Some(engine) = running.get_mut(&instance) else { return true };
         let Ok(models) = self.models_of(engine.account_epoch) else { return false };
         let now = ModelsGiven::of(&models);
-        if now.provider_keys != engine.given.provider_keys {
-            return false;
-        }
+        let same_keys = now.provider_keys == engine.started_with.provider_keys;
         match (&engine.given.platform, &now.platform) {
-            // An expired credential is replaced once it was renewed.
-            (_, None) => return true,
-            (Some(given), Some(now)) if given == now => return true,
+            // An expired credential is replaced once it was renewed; the turn that runs keeps it.
+            (Some(_), None) => return same_keys,
             (Some((given, _)), Some((now, _))) if given == now => {}
+            (None, None) => {}
+            // What goes with one endpoint is never handed to an engine that calls another.
             _ => return false,
         }
-        let handed = self.hand_over(engine, models);
-        engine.given = now;
-        handed
+        if now != engine.given {
+            if !self.hand_over(engine, models) {
+                return false;
+            }
+            engine.given = now;
+        }
+        same_keys
     }
 }

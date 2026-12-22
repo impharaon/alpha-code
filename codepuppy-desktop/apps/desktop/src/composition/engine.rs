@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
@@ -42,7 +43,7 @@ use codepuppy_session::{
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
 use crate::application::SidecarAnswers;
-use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField};
+use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
     AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
     ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext, StartFailure, StopReport, ThreadExecutor,
@@ -51,6 +52,8 @@ use crate::runtime::{
 
 /// How long one request waits for the engine to become ready.
 pub const ENGINE_START_WAIT_MS: u32 = 60_000;
+/// How long a thread that waits for the work of an engine sleeps between two looks at it.
+const WORK_POLL: Duration = Duration::from_millis(10);
 
 /// The registry of this host's on-demand resources. The engine is the one category with a driver;
 /// every other category stays dormant until one is registered.
@@ -143,9 +146,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
-    /// Brings a running engine up to date with what its account calls models with now, without
-    /// waiting for it. `false` when only an engine started anew would call them that way. An engine
-    /// this activator does not configure is always up to date.
+    /// Brings a running engine up to date with what its account calls models with now, as far as it
+    /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
+    /// would call them that way throughout. An engine this activator does not configure is always up
+    /// to date.
     fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
         true
     }
@@ -464,7 +468,31 @@ impl Drop for EngineHold {
 #[must_use]
 pub struct StartingEngine {
     key: Arc<ResourceKey>,
-    waiter: WaiterId,
+    waits: Mutex<WaitsFor>,
+}
+
+/// What a request without an engine waits for.
+#[derive(Debug)]
+enum WaitsFor {
+    /// The end of the work an engine still has that calls models the way the account did before. That
+    /// engine takes no other prompt; one that is up to date is asked for once it is idle.
+    EarlierWork {
+        owner: LeaseOwner,
+        demand: EngineDemand,
+    },
+    Start(WaiterId),
+    /// It was answered or withdrawn.
+    Nothing,
+}
+
+impl StartingEngine {
+    const fn new(key: Arc<ResourceKey>, waits: WaitsFor) -> Self {
+        Self { key, waits: Mutex::new(waits) }
+    }
+
+    fn waits(&self) -> MutexGuard<'_, WaitsFor> {
+        self.waits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The immediate answer to a request for the engine.
@@ -663,9 +691,9 @@ impl LazyEngine {
         ended.into_values().for_each(|turn| self.give_back(turn.held));
     }
 
-    /// What the account calls models with may have changed: every running engine that can be brought
-    /// up to date is, also in the middle of a turn. One that cannot goes on with what it runs, and
-    /// the next request that needs a model replaces it.
+    /// What the account calls models with may have changed: every running engine is brought up to date
+    /// as far as it can be, also in the middle of a turn. One that needs a new start for the rest goes
+    /// on with what it runs, and the next request that finds it idle replaces it.
     pub fn refresh_models(&self) {
         let running: Vec<EngineInstanceId> =
             self.generations.instances().values().filter_map(|instance| instance.engine).collect();
@@ -675,44 +703,113 @@ impl LazyEngine {
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, so that the
-    /// request at hand gets one that does not.
-    fn replace_outdated(&self, key: &ResourceKey) {
-        let Some((engine, generation, instance)) = self.generations.of_key(key) else { return };
-        if !self.activator.refresh_models(instance) && self.registry.retire(key, generation) {
-            self.turns_ended_with(engine);
+    /// request at hand gets one that does not. An engine that still has work keeps running, whoever
+    /// asks: `true` then.
+    fn outdated_at_work(&self, key: &ResourceKey) -> bool {
+        let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
+        // Whether anything holds it is decided as it is stopped, so no work gets in between.
+        if self.activator.refresh_models(instance) || self.registry.expire_idle(key, generation).is_ok() {
+            return false;
         }
+        let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
+        self.registry.view(key).is_some_and(runs)
+    }
+
+    fn acquire(
+        &self,
+        key: &ResourceKey,
+        owner: LeaseOwner,
+        demand: EngineDemand,
+    ) -> Result<Acquisition<EngineRuntimePorts>, AcquireError> {
+        let activation = self.activation(demand, crate::runtime::scope_of(&owner))?;
+        self.registry.acquire(AcquireRequest { key: key.clone(), owner, activation, wait_ms: ENGINE_START_WAIT_MS })
+    }
+
+    /// Asks for the engine of `key`; `None` while the request has to wait for earlier work.
+    ///
+    /// Scheduled work never does: its runs are looked after through the very engine they run on, in
+    /// one turn with the start of the next, so that turn could not end what it waited for.
+    fn acquire_up_to_date(
+        &self,
+        key: &ResourceKey,
+        owner: LeaseOwner,
+        demand: EngineDemand,
+    ) -> Result<Option<Acquisition<EngineRuntimePorts>>, AcquireError> {
+        self.settle_losses();
+        if self.outdated_at_work(key) && demand.purpose == EnginePurpose::Interactive {
+            return Ok(None);
+        }
+        self.acquire(key, owner, demand).map(Some)
     }
 
     /// Asks for an engine that calls models the way the account does now, without waiting: it is
-    /// ready, or it starts on another thread.
+    /// ready, it starts on another thread, or it starts once the one that runs has done its work.
     pub fn request(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<EngineAnswer, AcquireError> {
         self.enter_on_demand();
-        self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
-        self.replace_outdated(&key);
-        let activation = self.activation(demand, crate::runtime::scope_of(&owner))?;
-        let request =
-            AcquireRequest { key: ResourceKey::clone(&key), owner, activation, wait_ms: ENGINE_START_WAIT_MS };
-        Ok(match self.registry.acquire(request)? {
-            Acquisition::Ready(leased) => EngineAnswer::Ready(HeldEngine { key, leased }),
-            Acquisition::Waiting(waiter) => EngineAnswer::Starting(StartingEngine { key, waiter }),
+        Ok(match self.acquire_up_to_date(&key, owner.clone(), demand)? {
+            Some(Acquisition::Ready(leased)) => EngineAnswer::Ready(HeldEngine { key, leased }),
+            Some(Acquisition::Waiting(waiter)) => {
+                EngineAnswer::Starting(StartingEngine::new(key, WaitsFor::Start(waiter)))
+            }
+            None => EngineAnswer::Starting(StartingEngine::new(key, WaitsFor::EarlierWork { owner, demand })),
         })
     }
 
     /// Where a waiting request stands, without waiting. An answer other than `Starting` is given
     /// once.
     pub fn poll(&self, starting: &StartingEngine) -> EnginePoll {
-        match self.registry.poll(starting.waiter) {
-            WaiterPoll::Pending => EnginePoll::Starting,
-            WaiterPoll::Ready(leased) => EnginePoll::Ready(HeldEngine { key: Arc::clone(&starting.key), leased }),
-            WaiterPoll::Failed(error) => EnginePoll::Failed(error),
+        let mut waits = starting.waits();
+        let answer = match &*waits {
+            WaitsFor::EarlierWork { owner, demand } => {
+                match self.acquire_up_to_date(&starting.key, owner.clone(), *demand) {
+                    Ok(None) => return EnginePoll::Starting,
+                    Ok(Some(Acquisition::Waiting(waiter))) => {
+                        *waits = WaitsFor::Start(waiter);
+                        return EnginePoll::Starting;
+                    }
+                    Ok(Some(Acquisition::Ready(leased))) => Ok(leased),
+                    Err(error) => Err(error),
+                }
+            }
+            WaitsFor::Start(waiter) => match self.registry.poll(*waiter) {
+                WaiterPoll::Pending => return EnginePoll::Starting,
+                WaiterPoll::Ready(leased) => Ok(leased),
+                WaiterPoll::Failed(error) => Err(error),
+            },
+            WaitsFor::Nothing => Err(AcquireError::Cancelled),
+        };
+        *waits = WaitsFor::Nothing;
+        match answer {
+            Ok(leased) => EnginePoll::Ready(HeldEngine { key: Arc::clone(&starting.key), leased }),
+            Err(error) => EnginePoll::Failed(error),
         }
     }
 
-    /// Waits for a request. Never on the UI thread.
+    /// Waits for a request, for as long as one start may take also when it waits for earlier work.
+    /// Never on the UI thread.
     pub fn wait(&self, starting: &StartingEngine) -> Result<HeldEngine, AcquireError> {
-        let leased = self.registry.wait(starting.waiter)?;
-        Ok(HeldEngine { key: Arc::clone(&starting.key), leased })
+        let deadline = Instant::now() + Duration::from_millis(u64::from(ENGINE_START_WAIT_MS));
+        loop {
+            match self.poll(starting) {
+                EnginePoll::Ready(held) => return Ok(held),
+                EnginePoll::Failed(error) => return Err(error),
+                EnginePoll::Starting => {}
+            }
+            let start = match &*starting.waits() {
+                WaitsFor::Start(waiter) => Some(*waiter),
+                WaitsFor::EarlierWork { .. } | WaitsFor::Nothing => None,
+            };
+            if let Some(waiter) = start {
+                let leased = self.registry.wait(waiter)?;
+                return Ok(HeldEngine { key: Arc::clone(&starting.key), leased });
+            }
+            if Instant::now() >= deadline {
+                self.cancel(starting);
+                return Err(AcquireError::TimedOut);
+            }
+            thread::sleep(WORK_POLL);
+        }
     }
 
     /// Starts the engine without holding it: it is reclaimed when nobody asks for it in time.
@@ -726,15 +823,23 @@ impl LazyEngine {
 
     /// Gives up a waiting request. The start goes on only while someone else waits for it.
     pub fn cancel(&self, starting: &StartingEngine) {
-        self.registry.cancel_waiter(starting.waiter);
+        if let WaitsFor::Start(waiter) = std::mem::replace(&mut *starting.waits(), WaitsFor::Nothing) {
+            self.registry.cancel_waiter(waiter);
+        }
     }
 
-    /// Asks for the engine and waits for it. Never on the UI thread.
+    /// Asks for the engine and waits for it. Never on the UI thread. An engine that still has work is
+    /// used as it is: the thread that waits here may be the one that would hear of the end of it.
     pub fn request_blocking(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<HeldEngine, AcquireError> {
-        match self.request(owner, demand)? {
-            EngineAnswer::Ready(held) => Ok(held),
-            EngineAnswer::Starting(starting) => self.wait(&starting),
-        }
+        self.enter_on_demand();
+        self.settle_losses();
+        let key = Arc::new(self.key(demand.purpose)?);
+        self.outdated_at_work(&key);
+        let leased = match self.acquire(&key, owner, demand)? {
+            Acquisition::Ready(leased) => leased,
+            Acquisition::Waiting(waiter) => self.registry.wait(waiter)?,
+        };
+        Ok(HeldEngine { key, leased })
     }
 
     /// Runs `call` on the engine `held` holds and gives it back. The engine is not reclaimed during

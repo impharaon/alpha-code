@@ -101,6 +101,7 @@ impl HostCore {
         directory: CanonicalDirectory,
         delivery: PromptDelivery,
     ) -> Result<(), HostError> {
+        self.draft_passes(&key)?;
         let HeldSend { window, key, directory, delivery } =
             match self.start.hold(HeldSend { window, key, directory, delivery }) {
                 Ok(()) => return Ok(()),

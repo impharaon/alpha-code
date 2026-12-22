@@ -426,10 +426,6 @@ impl DesktopHost {
                 return self.core.borrow_mut().remove_attachment(window, index);
             }
         };
-        if matches!(models_action, ModelsAction::Send | ModelsAction::SendWith(_)) {
-            let core = self.core.borrow();
-            core.draft_key(window).map_or(Ok(()), |key| core.draft_passes(&key))?;
-        }
         self.models_action(window, models_action)
     }
 

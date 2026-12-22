@@ -302,17 +302,20 @@ mod tests {
         }
     }
 
-    const USER_DOC: &str = "{\n  // my own settings\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"docs\": { \"type\": \"remote\" }, // pinned\n  },\n  \"share\": \"manual\",\n}\n";
+    const USER_DOC: &str = "{\n  // my own settings\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"servers\": { \"docs\": { \"type\": \"remote\" } }, // pinned\n  },\n  \"share\": \"manual\",\n}\n";
 
     #[test]
     fn an_edit_changes_only_its_member_and_keeps_user_keys_and_comments() {
         let service = CapabilityEditService::new(Memory::with(USER_DOC));
         let view = service.read().unwrap();
         assert!(view.exists);
-        assert_eq!(view.values[&CapabilityKey::Mcp]["docs"]["type"], "remote");
+        assert_eq!(view.values[&CapabilityKey::Mcp]["servers"]["docs"]["type"], "remote");
         let edits = [
-            CapabilityEdit::Set { key: CapabilityKey::Plugin, value: json!(["notify@1.2.0"]) },
-            CapabilityEdit::Set { key: CapabilityKey::Mcp, value: json!({ "docs": { "type": "local" } }) },
+            CapabilityEdit::Set { key: CapabilityKey::Instructions, value: json!(["AGENTS.md"]) },
+            CapabilityEdit::Set {
+                key: CapabilityKey::Mcp,
+                value: json!({ "servers": { "docs": { "type": "local" } } }),
+            },
         ];
         let saved = service.apply(&view.revision, &edits).unwrap();
         assert!(saved.changed);
@@ -320,11 +323,11 @@ mod tests {
         assert!(text.contains("// my own settings"), "{text}");
         assert!(text.contains("\"theme\": \"dark\""), "{text}");
         assert!(text.contains("\"share\": \"manual\""), "{text}");
-        assert_eq!(saved.view.values[&CapabilityKey::Plugin], json!(["notify@1.2.0"]));
-        assert_eq!(saved.view.values[&CapabilityKey::Mcp]["docs"]["type"], "local");
+        assert_eq!(saved.view.values[&CapabilityKey::Instructions], json!(["AGENTS.md"]));
+        assert_eq!(saved.view.values[&CapabilityKey::Mcp]["servers"]["docs"]["type"], "local");
         assert_eq!(saved.view.revision, revision_of(text.as_bytes()));
         let members = parse_object(&text).unwrap();
-        assert_eq!(members.keys().collect::<Vec<_>>(), ["mcp", "plugin", "share", "theme"]);
+        assert_eq!(members.keys().collect::<Vec<_>>(), ["instructions", "mcp", "share", "theme"]);
     }
 
     #[test]
@@ -393,6 +396,87 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_plugin_entry_is_never_added_and_existing_ones_can_be_taken_away() {
+        let stored = r#"{ "plugin": ["a@1", ["b@1", { "x": 1, "y": 2 }], "a@1"], "share": "manual" }"#;
+        let set = |value: Value| CapabilityEdit::Set { key: CapabilityKey::Plugin, value };
+        for (document, value) in [
+            ("{}", json!(["notify@1.2.0"])),
+            (USER_DOC, json!(["notify@1.2.0"])),
+            (stored, json!(["a@1", "notify@1.2.0"])),
+            // A third copy, a changed option and a dropped option are all entries nobody listed.
+            (stored, json!(["a@1", "a@1", "a@1"])),
+            (stored, json!([["b@1", { "x": 1, "y": 3 }]])),
+            (stored, json!(["b@1"])),
+            // What a list that is not an array already holds cannot be proven.
+            (r#"{ "plugin": "notify@1.2.0" }"#, json!(["notify@1.2.0"])),
+        ] {
+            let service = CapabilityEditService::new(Memory::with(document));
+            let revision = service.read().unwrap().revision;
+            let error = service.apply(&revision, &[set(value.clone())]).expect_err(&value.to_string());
+            assert_eq!(error.code(), SettingsWriteError::InvalidInput, "{value}");
+            assert_eq!(service.ports.text().as_deref(), Some(document), "{value}");
+            assert_eq!(service.ports.commits(), 0, "{value}");
+        }
+        let missing = CapabilityEditService::new(Memory::default());
+        let revision = missing.read().unwrap().revision;
+        assert!(missing.apply(&revision, &[set(json!(["notify@1.2.0"]))]).is_err());
+        assert_eq!(missing.ports.text(), None, "a refused edit creates no document");
+
+        for value in [
+            json!([]),
+            json!(["a@1"]),
+            json!([["b@1", { "y": 2, "x": 1 }], "a@1"]),
+            json!(["a@1", "a@1", ["b@1", { "x": 1, "y": 2 }]]),
+        ] {
+            let service = CapabilityEditService::new(Memory::with(stored));
+            let revision = service.read().unwrap().revision;
+            let saved = service.apply(&revision, &[set(value.clone())]).unwrap();
+            assert_eq!((saved.changed, &saved.view.values[&CapabilityKey::Plugin]), (true, &value));
+        }
+        let service = CapabilityEditService::new(Memory::with(stored));
+        let revision = service.read().unwrap().revision;
+        let removed = service.apply(&revision, &[CapabilityEdit::Remove { key: CapabilityKey::Plugin }]).unwrap();
+        assert!(removed.changed && !removed.view.values.contains_key(&CapabilityKey::Plugin));
+    }
+
+    #[test]
+    fn mcp_takes_only_the_members_opencode_2_reads() {
+        let apply = |value: Value| {
+            let service = CapabilityEditService::new(Memory::with("{}"));
+            let revision = service.read().unwrap().revision;
+            let outcome = service.apply(&revision, &[CapabilityEdit::Set { key: CapabilityKey::Mcp, value }]);
+            (outcome, service.ports.commits())
+        };
+        for value in [
+            json!({}),
+            json!({ "servers": {} }),
+            json!({ "timeout": 30_000 }),
+            json!({ "servers": { "docs": { "type": "local", "command": ["docs-mcp"] } }, "timeout": 30_000 }),
+            json!({ "timeout": { "startup": 5_000, "catalog": 5_000, "execution": 60_000 } }),
+        ] {
+            let (outcome, _) = apply(value.clone());
+            assert_eq!(outcome.expect(&value.to_string()).view.values[&CapabilityKey::Mcp], value);
+        }
+        for value in [
+            // The flat spelling the engine projection strips: it would be saved and never take effect.
+            json!({ "docs": { "type": "local" } }),
+            json!({ "servers": { "docs": { "type": "local" } }, "search": { "type": "remote" } }),
+            json!({ "servers": { "type": "local" } }),
+            json!({ "servers": { "": { "type": "local" } } }),
+            json!({ "servers": ["docs"] }),
+            json!({ "timeout": 0 }),
+            json!({ "timeout": -1 }),
+            json!({ "timeout": 1.5 }),
+            json!({ "timeout": "30s" }),
+            json!({ "timeout": { "startup": 0 } }),
+        ] {
+            let (outcome, commits) = apply(value.clone());
+            let refused = CapabilityEditError::InvalidValue { key: CapabilityKey::Mcp };
+            assert_eq!((outcome.expect_err(&value.to_string()), commits), (refused, 0), "{value}");
+        }
+    }
+
+    #[test]
     fn a_missing_document_is_created_by_the_first_edit() {
         let service = CapabilityEditService::new(Memory::default());
         let view = service.read().unwrap();
@@ -452,7 +536,7 @@ mod tests {
             *memory.fault.lock().unwrap() = Some(fault);
             let service = CapabilityEditService::new(memory);
             let revision = service.read().unwrap().revision;
-            let edit = [CapabilityEdit::Set { key: CapabilityKey::Plugin, value: json!(["a"]) }];
+            let edit = [CapabilityEdit::Set { key: CapabilityKey::Instructions, value: json!(["a"]) }];
             let error = service.apply(&revision, &edit).unwrap_err();
             assert!(matches!(error, CapabilityEditError::WriteFailed { persisted: Some(_) }), "{fault}: {error:?}");
             assert_eq!(error.code(), SettingsWriteError::WriteFailed);

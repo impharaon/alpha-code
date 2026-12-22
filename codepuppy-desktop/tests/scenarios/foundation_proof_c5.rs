@@ -38,12 +38,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_account::ProcessEndpointOverrides;
+use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
 use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId, ServerOwner, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::TimestampedIdMint;
-use codepuppy_contracts::primitives::{AmbiguousCause, RevisionToken};
+use codepuppy_contracts::primitives::{AmbiguousCause, Redacted, RevisionToken};
 use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
@@ -66,6 +66,7 @@ use codepuppy_session::{
 use codepuppy_ui::ThemeChoice;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use feature_conversation::COMPOSER;
+use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -330,6 +331,10 @@ impl EngineActivatorPort for Observed {
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.activator.call_models_as(account);
     }
+
+    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+        self.activator.refresh_models(instance)
+    }
 }
 
 impl PromptTransportPort for ObservedPorts {
@@ -427,8 +432,14 @@ impl Machine {
         CanonicalDirectory::new(project.to_str().unwrap()).unwrap()
     }
 
-    /// The Production host the application starts, on the activator it starts engines with.
+    /// The Production host the application starts, on the activator it starts engines with. The
+    /// environment of the process pins the platform to this computer.
     fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
+        let platform = Some(self.model.origin());
+        self.start_with(ProcessEndpointOverrides { platform, ..ProcessEndpointOverrides::default() })
+    }
+
+    fn start_with(&self, process_endpoints: ProcessEndpointOverrides) -> (DesktopHost, Arc<ManagedEngineActivator>) {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let bun = std::env::split_paths(&path).map(|folder| folder.join("bun")).find(|file| file.is_file());
         let install = EngineInstall {
@@ -444,12 +455,11 @@ impl Machine {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let activator = Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
-        let platform = Some(self.model.origin());
         let seams = HostSeams {
             engine: Some(Arc::new(observed)),
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
-            process_endpoints: ProcessEndpointOverrides { platform, ..ProcessEndpointOverrides::default() },
+            process_endpoints,
             ..self.outside.seams()
         };
         let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap();
@@ -985,4 +995,71 @@ fn a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go() {
     assert_eq!(desk.rows(window), ["a long turn", "part-one part-two"], "what was said stays");
     let report = desk.host.shutdown(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// The account stays the same while its credential is renewed and then its platform moves. The engine
+/// that runs takes the credential; only another one takes the route. No later request of either is
+/// made the way the account called models before.
+#[test]
+fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account() {
+    let machine = Machine::new("c5-access");
+    machine.ran_before();
+    let moved = Model::start();
+    let (host, activator) = machine.start_with(ProcessEndpointOverrides::default());
+    let mut desk = Desk::new(host, &machine);
+    let window = desk.open(Surface::Models);
+    desk.settle();
+    let platform_at = |desk: &mut Desk, model: &Model| {
+        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
+        desk.host.settings_action(desk.id(window), action).unwrap();
+        desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
+        assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
+    };
+    platform_at(&mut desk, &machine.model);
+    desk.begin_chat(&machine, window);
+    let account = desk.host.account_service().unwrap();
+    let (epoch, signed_in) = (account.snapshot().epoch, fixtures::token(&desk.host));
+    let say = |desk: &mut Desk, model: &Model, text: &str, reply: &'static str| {
+        model.answers_next(Answer::Whole(reply));
+        desk.compose(window, "", text);
+        desk.press(window, "conversation/send");
+        desk.until(reply, |desk| desk.rows(window).last().is_some_and(|row| row == reply) && desk.idle(window));
+        activator.process(EnginePurpose::Interactive).unwrap().pid()
+    };
+    let bearers = |model: &Model| -> Vec<String> {
+        model.turns().into_iter().map(|turn| turn.authorization.unwrap().replace("Bearer ", "")).collect()
+    };
+    let first = say(&mut desk, &machine.model, "one", "reply-one");
+    assert_eq!(bearers(&machine.model), [signed_in.as_str()]);
+
+    // The credential is renewed: the engine that runs sends the new one.
+    let generation = account.snapshot().credential_generation;
+    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
+    let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
+    account.settle_renewal(ticket_id, epoch, renewed).unwrap();
+    let renewed = fixtures::token(&desk.host);
+    assert_ne!(renewed, signed_in);
+    let second = say(&mut desk, &machine.model, "two", "reply-two");
+    assert_eq!((second, machine.traffic.starts.load(Ordering::SeqCst)), (first, 1), "the engine goes on");
+    assert_eq!(bearers(&machine.model), [signed_in.as_str(), &renewed]);
+
+    // The platform moves: the engine that knows only the earlier one is replaced for the next turn,
+    // which goes on with the same conversation.
+    platform_at(&mut desk, &moved);
+    let third = say(&mut desk, &moved, "three", "reply-three");
+    assert_ne!(third, second);
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (2, 1));
+    assert_eq!((bearers(&machine.model).len(), bearers(&moved)), (2, vec![renewed]), "nothing went the earlier way");
+    assert_eq!(moved.turns()[0].texts("user"), ["one", "two", "three"]);
+    assert_eq!(desk.rows(window), ["one", "reply-one", "two", "reply-two", "three", "reply-three"]);
+
+    // A key of the user's own is read only as an engine starts, too.
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new("sk-own".to_owned()));
+    account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    assert_ne!(say(&mut desk, &moved, "four", "reply-four"), third);
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (3, 1));
+    assert_eq!(account.snapshot().epoch, epoch, "it is the same account all along");
+    let report = desk.host.shutdown(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work, machine.engine_processes()), (0, 0, 0));
 }

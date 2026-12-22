@@ -1515,6 +1515,23 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         Ok(())
     }
 
+    /// Stops the ready instance of `generation`, whoever holds it: what it was started with is no
+    /// longer in force. Its key stays, so the next request gets a new instance once this one is gone.
+    pub fn retire(&self, key: &ResourceKey, generation: LeaseGeneration) -> bool {
+        let mut effects = Vec::new();
+        let retired = {
+            let mut state = self.lock();
+            let ready = state.slots.get(key).is_some_and(|slot| slot.is_ready_at(generation));
+            if ready {
+                self.fence_slot(&mut state, key, &AcquireError::Invalidated, StopReason::Fenced, &mut effects);
+            }
+            ready
+        };
+        self.inner.changed.notify_all();
+        self.run(effects);
+        retired
+    }
+
     /// Stops a degraded instance again. It does nothing while a stop of it still runs.
     pub fn drain(&self, key: &ResourceKey) -> bool {
         let mut effects = Vec::new();

@@ -226,6 +226,10 @@ impl HostCore {
             });
         }
         self.sync_custom_credentials();
+        if let Some(engine) = &self.server.engine {
+            // A renewed credential reaches a turn that still runs.
+            engine.refresh_models();
+        }
         self.generation += 1;
     }
 

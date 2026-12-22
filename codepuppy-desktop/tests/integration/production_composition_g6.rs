@@ -20,7 +20,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides};
+use codepuppy_account::{Command as AccountCommand, DiscoveredEndpoints, Edition, ProcessEndpointOverrides};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
@@ -858,16 +858,18 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
 
     // What a start for `epoch` is given: the model route, and each credential by its file name.
-    let mut generation = 1;
-    let mut given = |epoch: AccountEpoch| -> (Option<String>, BTreeMap<String, String>) {
-        generation += 1;
-        let start = EngineStart {
+    let generation = Cell::new(1);
+    let start = |epoch: AccountEpoch| {
+        generation.set(generation.get() + 1);
+        activator.spec(&EngineStart {
             purpose: EnginePurpose::Interactive,
             account_epoch: epoch,
-            generation: EngineGeneration::new(generation),
+            generation: EngineGeneration::new(generation.get()),
             cancel: CancelFlag::default(),
-        };
-        let spec = activator.spec(&start).unwrap();
+        })
+    };
+    let given = |epoch: AccountEpoch| -> (Option<String>, BTreeMap<String, String>) {
+        let spec = start(epoch).unwrap();
         let secrets = root.compose().layout.path(LayoutKey::Secrets).to_path_buf();
         let table = serde_json::to_value(&spec.credentials).unwrap();
         let named = |(path, entry): (&String, &Value)| {
@@ -899,8 +901,57 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     let route = Some("http://127.0.0.1:9/v1".to_owned());
     assert_eq!(given(epoch()), (route, signed_in), "the token of `model.invoke`, on the endpoint in force");
 
-    sign_out(&host, window);
+    // The account is gone and the host has not heard of it: no engine starts for it any more.
+    let left = epoch();
+    account.sign_out();
+    assert_eq!(start(left).unwrap_err().code.as_str(), "engine-account-changed");
+    host.account_changed();
     assert_eq!(given(epoch()), (None, own), "the account took its credential along");
+}
+
+/// The account changes on a thread of its own while engines are started. What an engine is given is
+/// one account's or nothing: never the token of one with the route or the keys of another.
+#[test]
+fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
+    const SWITCHES: u64 = 60;
+    let (root, outside) = (TempRoot::new("g6-switch", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let host = outside.start(&root);
+    let (_window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let (account, link) = (host.account_service().unwrap(), outside.engine.account());
+    let provider = ProviderId::new("deepseek").unwrap();
+
+    // The account of epoch n has the platform n and the token n; the user then stores the key n.
+    let sign_in = |epoch: AccountEpoch| {
+        let next = epoch.next().get();
+        let of = |service: &str| format!("https://{service}-{next}.test");
+        let found = DiscoveredEndpoints::new(&of("web"), &of("platform"), &of("account"), &of("cloud"), None);
+        let grant = fixtures::grant(&next.to_string(), Edition::Intl, found.ok());
+        let epoch = account.complete_sign_in(epoch, grant).unwrap().snapshot.epoch;
+        let api_key = Redacted::new(next.to_string());
+        account.apply(AccountCommand::SetByokKey { provider: provider.clone(), api_key }).unwrap();
+        epoch
+    };
+    let first = sign_in(account.snapshot().epoch);
+    let mut whole = 0;
+    std::thread::scope(|scope| {
+        let switching = scope.spawn(|| (0..SWITCHES).fold(first, |epoch, _| sign_in(epoch)));
+        while !switching.is_finished() {
+            let epoch = account.snapshot().epoch;
+            // The account moved on since: nothing is handed out.
+            let Some(models) = link.model_access(epoch) else { continue };
+            let platform = models.platform.expect("the account of this epoch is signed in");
+            assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
+            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
+            // The key n is stored after the sign-in of account n and before the next one.
+            let key: u64 = key.expose_secret().parse().unwrap();
+            assert!(key == epoch.get() || key + 1 == epoch.get(), "key {key} was stored under a later account");
+            whole += 1;
+        }
+        assert_eq!(switching.join().unwrap().get(), first.get() + SWITCHES);
+    });
+    assert!(whole > SWITCHES, "only {whole} reads were compared");
 }
 
 #[test]

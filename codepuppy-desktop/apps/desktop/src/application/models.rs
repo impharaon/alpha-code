@@ -160,7 +160,25 @@ impl HostCore {
                     state.job_error = Some(HostError::PromptRefused(error));
                 }
             }
-            SubmitOutcome::Unconfirmed { .. } => {}
+            SubmitOutcome::Unconfirmed { .. } => {
+                if !self.windows.contains_key(&key.window) {
+                    self.give_up_unconfirmed(key.window);
+                }
+            }
+        }
+    }
+
+    /// Only the window a prompt was sent from can look for it. Once `window` closed, a prompt whose
+    /// outcome is unknown keeps no engine any more.
+    pub(super) fn give_up_unconfirmed(&self, window: WindowId) {
+        let Some(engine) = &self.server.engine else { return };
+        let of_window = self.session.snapshot().submissions.values().filter(|record| record.key.window == window);
+        for record in
+            of_window.filter(|record| matches!(record.state, codepuppy_session::SubmissionState::Unconfirmed { .. }))
+        {
+            if let Some(session) = &record.submission.session_id {
+                engine.prompt_given_up(session, &record.submission.message_id);
+            }
         }
     }
 

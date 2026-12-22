@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
@@ -18,6 +18,7 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_desktop::composition::CompositionError;
+use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineStart,
 };
@@ -136,6 +137,11 @@ pub struct CountingEngine {
     pub approvals: Arc<RecordedReplies>,
     pub inbox: Arc<ModelInbox>,
     pub live: Arc<ScriptedLive>,
+    account: OnceLock<Arc<AccountLink>>,
+    /// How often what models are called with changed in a way only a new engine takes.
+    access: AtomicUsize,
+    /// What that count was as each engine was started.
+    started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
 }
 
 impl CountingEngine {
@@ -163,7 +169,20 @@ impl CountingEngine {
             approvals: Arc::default(),
             inbox: Arc::default(),
             live: Arc::default(),
+            account: OnceLock::new(),
+            access: AtomicUsize::new(0),
+            started_with: Mutex::default(),
         })
+    }
+
+    /// From now on models are called in a way that no engine started before knows.
+    pub fn change_access(&self) {
+        self.access.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The account the composition told it to call models as.
+    pub fn account(&self) -> Arc<AccountLink> {
+        Arc::clone(self.account.get().expect("the composition hands the account over"))
     }
 
     /// Holds every later start at a gate the test steps.
@@ -210,6 +229,7 @@ impl EngineActivatorPort for CountingEngine {
             starts.push(start.clone());
             EngineInstanceId(starts.len() as u64)
         };
+        self.started_with.lock().unwrap().insert(instance, self.access.load(Ordering::SeqCst));
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
@@ -237,6 +257,14 @@ impl EngineActivatorPort for CountingEngine {
 
     fn disconnect_engine(&self, _instance: EngineInstanceId) {
         self.disconnects.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn call_models_as(&self, account: Arc<AccountLink>) {
+        self.account.set(account).ok();
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+        self.started_with.lock().unwrap()[&instance] == self.access.load(Ordering::SeqCst)
     }
 }
 

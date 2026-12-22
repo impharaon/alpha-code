@@ -27,7 +27,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
-use codepuppy_contracts::primitives::{EpochFence, LeaseOwner};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
@@ -208,6 +208,41 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     let starts = outside.engine.starts.lock().unwrap();
     assert_eq!(starts.len(), 2);
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
+}
+
+/// The answer to a prompt is lost, so its turn may run: the engine stays, however long the user takes
+/// to look. Only the window it was sent from can look; once that one closed, nobody waits for it.
+#[test]
+fn an_unconfirmed_prompt_keeps_the_engine_for_as_long_as_its_window_can_look_for_it() {
+    // The window closes while it says that the outcome is unknown, or before the answer is lost.
+    for closes_first in [false, true] {
+        let root = TempRoot::new("c4-unconfirmed", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, _rt) = signed_in_host(&root, &outside);
+        let (_other, _rt2) = open_drawn(&host, Surface::Models);
+        let answer = outside.engine.prompts.hold();
+        outside.engine.prompts.admissions.lock().unwrap().push_back(ambiguous(AmbiguousCause::Transport));
+        press_send(&host, window, "did it arrive?");
+        poll_until(&host, "the prompt", |_| answer.entered() == 1);
+        if closes_first {
+            host.close_window(window);
+        }
+        answer.open();
+        host.flush_background();
+        if !closes_first {
+            outside.idle();
+            for _ in 0..20 {
+                host.poll_background();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(outside.engine.stop_count(), 0, "the turn it may have started was cut off");
+            assert_eq!(engine_states(&host), [RuntimeState::Ready]);
+            host.close_window(window);
+        }
+        outside.idle();
+        poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
+        assert_eq!(outside.engine.prompts.submitted().len(), 1, "it is never sent again");
+    }
 }
 
 #[test]

@@ -6,13 +6,13 @@
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_account::{
-    AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, PlatformPurposeScope,
-    ProcessEndpointOverrides, RouteSelection, TokenPurpose,
+    AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, ModelAccess,
+    PlatformPurposeScope, ProcessEndpointOverrides, RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
-use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_platform::{CloudCredentialPort, EndpointSource};
 
 use crate::bindings::settings::DesktopSettings;
@@ -26,20 +26,11 @@ pub struct AccountFactsSource {
     pub process: ProcessEndpointOverrides,
 }
 
-/// The platform's model proxy and the credential it takes. One is of no use without the other.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlatformModels {
-    pub base_url: String,
-    pub credential: Redacted<String>,
-}
-
-/// What an engine of one account calls models with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelAccess {
-    /// `None` while the account holds no valid credential for models.
-    pub platform: Option<PlatformModels>,
-    /// The user's own key of each provider that has one.
-    pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
+impl AccountFactsSource {
+    /// The endpoints the settings document pins.
+    fn manual_endpoints(&self) -> EndpointOverridesV1 {
+        self.settings.shared_snapshot().endpoints.clone().unwrap_or_default()
+    }
 }
 
 /// The account domain of one host, bound when the host is assembled.
@@ -62,23 +53,16 @@ impl AccountLink {
     /// login discovery, then the locked registry.
     fn route(&self) -> Option<RouteSelection> {
         let account = self.0.get()?;
-        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
+        let manual = account.manual_endpoints();
         account.service.resolve_endpoints(&account.process, &manual).ok()
     }
 
-    /// What an engine started for the account of `epoch` calls models with. The platform credential
-    /// is handed out only while that account is the current one.
-    pub fn model_access(&self, epoch: AccountEpoch) -> ModelAccess {
-        let platform = || {
-            let credential = self.token(epoch, TokenPurpose::platform(PlatformPurposeScope::ModelInvoke))?;
-            Some(PlatformModels { base_url: self.route()?.model_route().base_url.to_string(), credential })
-        };
-        let own = self.0.get().map(|account| &account.service);
-        let provider_keys = own.into_iter().flat_map(|service| {
-            let keyed = service.snapshot().byok_providers.into_iter();
-            keyed.filter_map(|provider| service.byok_key(&provider).map(|key| (provider, key)))
-        });
-        ModelAccess { platform: platform(), provider_keys: provider_keys.collect() }
+    /// What an engine started for the account of `epoch` calls models with; `None` once another
+    /// account is the current one. A host without an account domain has nothing to call them with.
+    pub fn model_access(&self, epoch: AccountEpoch) -> Option<ModelAccess> {
+        let Some(account) = self.0.get() else { return Some(ModelAccess::default()) };
+        let manual = account.manual_endpoints();
+        account.service.model_access(epoch, &account.process, &manual).ok()
     }
 }
 
@@ -95,7 +79,7 @@ pub struct SignInEndpoints(pub Arc<AccountLink>);
 impl EndpointSource for SignInEndpoints {
     fn endpoints(&self, edition: Option<Edition>) -> Option<EndpointSet> {
         let account = self.0.0.get()?;
-        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
+        let manual = account.manual_endpoints();
         let inputs = EndpointInputs {
             tier: account.tier,
             edition: edition.or(account.service.snapshot().edition),

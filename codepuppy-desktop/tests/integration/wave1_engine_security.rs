@@ -4,8 +4,18 @@
 //! (`sidecar-stop-drains`); a fenced macOS engine never starts without a compiled Seatbelt
 //! profile; an untrusted project never receives executable definitions; a package whose bytes
 //! do not match its digest is refused; a rolled-back catalog is refused; host code that keeps
-//! crashing is quarantined, and a sleep is never judged as a stall.
+//! crashing is quarantined, and a sleep is never judged as a stall. A file is attached from the
+//! composer and read off the frame, and a chat opened again shows its history.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
 
 use std::collections::BTreeMap;
 
@@ -467,4 +477,229 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
             .any(|event| matches!(event, SupervisorEvent::GenerationFailed { reason: TripReason::HeartbeatStall, .. })),
         "{stalled:?}"
     );
+}
+
+/// The conversation page over a real data root: files, history and approvals as a window has them.
+mod conversation {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use codepuppy_contracts::entities::{MessageId, PartId, SessionId, WindowId};
+    use codepuppy_contracts::layout::BuildChannel;
+    use codepuppy_contracts::models::ModelSource;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use codepuppy_contracts::session::PromptPartSnapshotV1;
+    use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+    use codepuppy_session::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, TextPart,
+    };
+    use codepuppy_session::{ControlFailure, EngineControl, MediaKind, PrefetchKey, TranscriptPrefetchState};
+    use codepuppy_ui::host::Runtime;
+    use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, UiIntent, action_list_key};
+    use feature_conversation::{ATTACH, ATTACH_COMMAND, ATTACHED_FILES, ATTACHMENT_INPUT, FeatureAction};
+    use feature_models::PickerAction;
+
+    use crate::fixtures::sealed_composition;
+    use crate::production::{CountingEngine, Outside, poll_until};
+    use crate::support::*;
+    use crate::wave2::{RecordingControls, World, start_host};
+
+    fn badge(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
+        match host.page(window).unwrap().find(key) {
+            Some(Node::Badge { label: ChoiceLabel::Text(text), .. }) => Some(text.clone()),
+            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some((*message).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn typed(host: &DesktopHost, window: WindowId) -> String {
+        match host.page(window).unwrap().find(ATTACHMENT_INPUT) {
+            Some(Node::TextInput { value, .. }) => value.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+        press(rt, ATTACHMENT_INPUT);
+        type_text(rt, path.to_str().unwrap());
+        press(rt, ATTACH);
+    }
+
+    fn file(folder: &TempRoot, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = folder.path.join(name);
+        write(&path, bytes);
+        path
+    }
+
+    #[test]
+    fn a_video_attached_from_the_composer_is_read_off_the_frame_and_its_transcript_goes_out_with_the_first_prompt() {
+        let (root, folder) =
+            (TempRoot::new("c5-attach", BuildChannel::Dev), TempRoot::new("c5-files", BuildChannel::Dev));
+        let composition = sealed_composition(&root);
+        write_engine_models(&composition, &[(BYOK, "deepseek-chat")]);
+        let mut world = World::new(clock());
+        let (controls, prompts) = (Arc::new(RecordingControls::default()), ScriptedTransport::new(vec![], vec![]));
+        world.controls = Some(Arc::clone(&controls));
+        world.prompts = Some(prompts.clone());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.picker_action(window, PickerAction::Select(model)).unwrap();
+        let workspace = host.chat(window).unwrap().workspace;
+
+        // The press shows the file at once and reads nothing itself.
+        let bytes = b"a recording of a meeting".repeat(9_000);
+        let video = file(&folder, "会议 1.mp4", &bytes);
+        press(&mut rt, ATTACHMENT_INPUT);
+        type_text(&mut rt, video.to_str().unwrap());
+        host.conversation_intent(window, UiIntent::Command(ATTACH_COMMAND)).unwrap();
+        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("会议 1.mp4"));
+        let reading = Some(Message::ConversationAttachmentLoading.key());
+        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), reading);
+        assert_eq!((typed(&host, window).as_str(), host.pending_background_jobs()), ("", 1));
+        assert!(controls.sent().is_empty(), "the digest is not known yet");
+
+        host.flush_background();
+        let key = PrefetchKey { workspace, digest: Sha256Digest::hash_bytes(&bytes) };
+        let sent = controls.sent();
+        let [EngineControl::StartTranscript { key: started, kind: MediaKind::Video, url }] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(started, &key, "the transcript is addressed by the content of the file");
+        assert!(url.starts_with("file:///") && url.ends_with("/%E4%BC%9A%E8%AE%AE%201.mp4"), "{url}");
+
+        // A document needs no transcript, and a file taken off again is not sent.
+        attach(&mut rt, &file(&folder, "notes.txt", b"plain"));
+        attach(&mut rt, &file(&folder, "wrong.txt", b"oops"));
+        press(&mut rt, &action_list_key(ATTACHED_FILES, 2, "remove"));
+        assert_eq!(controls.sent().len(), 1);
+
+        let summary = String::from("三项需求");
+        host.transcript_progress(key, TranscriptPrefetchState::Ready { transcript_summary: summary, segment_count: 2 })
+            .unwrap();
+        host.conversation_action(window, FeatureAction::EditDraft(String::from("summarise"))).unwrap();
+        refresh(&mut rt);
+        press(&mut rt, "conversation/send");
+        let submitted = prompts.submitted();
+        assert_eq!(submitted.len(), 1);
+        let [
+            PromptPartSnapshotV1::File { url: first, .. },
+            PromptPartSnapshotV1::Text { text },
+            PromptPartSnapshotV1::File { filename, .. },
+        ] = submitted[0].parts.as_slice()
+        else {
+            panic!("{:?}", submitted[0].parts)
+        };
+        assert_eq!(first, url);
+        assert!(text.contains("三项需求"), "bound right after its file: {text}");
+        assert_eq!(filename.as_deref(), Some("notes.txt"));
+        assert!(host.page(window).unwrap().find(ATTACHED_FILES).is_none(), "the draft left with its files");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_gives_its_path_back_and_one_without_a_transcript_is_still_sent() {
+        let (root, folder) =
+            (TempRoot::new("c5-unread", BuildChannel::Dev), TempRoot::new("c5-gone", BuildChannel::Dev));
+        let composition = sealed_composition(&root);
+        let mut world = World::new(clock());
+        let controls = Arc::new(RecordingControls::default());
+        world.controls = Some(Arc::clone(&controls));
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+
+        let missing = folder.path.join("gone.mp3");
+        attach(&mut rt, &missing);
+        assert_eq!(badge(&host, window, "conversation/chip-0"), None, "nothing unreadable stays on the draft");
+        assert_eq!(typed(&host, window), missing.to_str().unwrap());
+        assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert!(host.presented(window).unwrap().status.find("app/window-error").is_some(), "the window says so");
+
+        // The same path works once the file is there; the engine makes no transcript of it.
+        write(&missing, b"sound");
+        controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
+        press(&mut rt, ATTACH);
+        assert_eq!(host.job_error(window), None);
+        let failed = Some(Message::ConversationTranscriptFailed.key());
+        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), failed);
+        let key = host.draft_key(window).unwrap();
+        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 1, "the file itself is still sent");
+
+        // A folder is attached like a file.
+        attach(&mut rt, &folder.path);
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 2);
+    }
+
+    fn history(generation: codepuppy_contracts::entities::EngineGeneration, text: &str) -> HistorySnapshot {
+        let part = HistoryPart {
+            id: PartId::new("prt_1").unwrap(),
+            payload: PartPayload::Text(TextPart { text: text.to_owned() }),
+        };
+        HistorySnapshot {
+            generation,
+            seq: EventSeq::new(4),
+            messages: vec![HistoryMessage {
+                id: MessageId::new("msg_1").unwrap(),
+                role: MessageRole::User,
+                turn_id: None,
+                parts: vec![part],
+            }],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_chat_opened_again_reads_its_history_once_and_starts_the_engine_that_holds_it() {
+        let root = TempRoot::new("c5-reopen", BuildChannel::Dev);
+        write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
+        let outside = Outside::new(CountingEngine::managed());
+        let host = outside.start(&root);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+        poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+        let live = Arc::clone(&outside.engine.live);
+        let session = |name: &str| SessionId::new(name).unwrap();
+        let (old, other) = (session("ses_old"), session("ses_other"));
+
+        // An engine that does not come up is named, and opening the chat again asks again.
+        outside.engine.fail_next_start("no-engine");
+        host.open_chat_session(window, Some(old.clone())).unwrap();
+        host.flush_background();
+        assert_eq!(host.job_error(window), Some(HostError::Control(ControlFailure::EngineOffline)));
+
+        // The generation the next start runs under is the one its history is of.
+        let starts = outside.engine.hold_starts();
+        host.open_chat_session(window, Some(old.clone())).unwrap();
+        starts.wait_entered(1);
+        let generation = outside.engine.starts.lock().unwrap().last().unwrap().generation;
+        live.histories.lock().unwrap().insert(old.clone(), history(generation, "what we said"));
+        live.histories.lock().unwrap().insert(other.clone(), history(generation, "another chat"));
+        starts.open();
+        poll_until(&host, "the history", |host| host.session_snapshot().timeline(&old).is_some());
+        refresh(&mut rt);
+        assert!(rendered(&rt).iter().any(|drawn| drawn.text.as_deref() == Some("what we said")));
+
+        // The running engine is asked for the next chat; one that is shown already is not read again.
+        for chat in [&other, &old] {
+            host.open_chat_session(window, Some(chat.clone())).unwrap();
+            host.poll_background();
+            host.flush_background();
+        }
+        assert_eq!(*live.read.lock().unwrap(), [old.clone(), other.clone()]);
+        assert!(host.session_snapshot().timeline(&other).is_some());
+        host.open_chat_session(window, None).unwrap();
+        host.flush_background();
+        assert_eq!(live.read.lock().unwrap().len(), 2, "a new chat has no history");
+        assert_eq!(outside.engine.start_count(), 2);
+
+        // A path is seen from the folder of the chat.
+        file(&outside.folder, "brief.txt", b"plain");
+        refresh(&mut rt);
+        attach(&mut rt, Path::new("brief.txt"));
+        assert_eq!((host.job_error(window), typed(&host, window)), (None, String::new()));
+        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("brief.txt"));
+    }
 }

@@ -336,6 +336,33 @@ fn many_attachments_are_counted_after_the_chips() {
     assert!(tree.find("conversation/chip-7").is_some());
 }
 
+#[test]
+fn a_named_file_can_be_attached_and_every_attached_file_can_be_removed() {
+    let empty = ViewProps::new(None);
+    assert!(matches!(view(&empty).find(ATTACH), Some(Node::Button { enabled: false, .. })));
+    assert_eq!(intent_action(&empty, UiIntent::Command(ATTACH_COMMAND)), None, "no file is named");
+    assert!(view(&empty).find(ATTACHED_FILES).is_none());
+    let blank = ViewProps { attachment_input: String::from("  "), ..ViewProps::new(None) };
+    assert_eq!(intent_action(&blank, UiIntent::Command(ATTACH_COMMAND)), None);
+
+    // More files than there are chips: the ones that are only counted can be removed as well.
+    let attachments = (0..11)
+        .map(|index| AttachmentChipView { name: format!("录音{index}.mp3"), status: ChipStatus::Reading })
+        .collect();
+    let input = String::from("/Users/a/会议.mp4");
+    let props = ViewProps { attachments, attachment_input: input.clone(), ..ViewProps::new(None) };
+    assert_eq!(view(&props).validate(), Ok(()));
+    let mut rt = runtime(&props, Locale::ZhCn);
+    assert!(rt.find(ATTACHMENT_INPUT).is_some() && shown(&rt, &input), "the field shows what was typed");
+    let attach = press(&mut rt, ATTACH).unwrap();
+    assert_eq!(intent_action(&props, attach), Some(FeatureAction::Attach));
+    let last = UiIntent::Choose { listbox: ATTACHED_FILES, index: 10 };
+    assert_eq!(intent_action(&props, last), Some(FeatureAction::RemoveAttachment(10)));
+    let remove = press(&mut rt, &action_list_key(ATTACHED_FILES, 0, "remove")).unwrap();
+    assert_eq!(intent_action(&props, remove), Some(FeatureAction::RemoveAttachment(0)));
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: ATTACHED_FILES, index: 11 }), None);
+}
+
 /// The text of the mounted row that shows `text`, if one does.
 fn shown(rt: &Runtime<Window>, text: &str) -> bool {
     rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text))

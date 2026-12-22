@@ -33,6 +33,13 @@ const MORE_ATTACHMENTS: &str = "conversation/attachments-more";
 pub const COMPOSER: &str = "conversation/composer";
 /// Accessibility key of the attachment path field; the shell routes typed text to it while focused.
 pub const ATTACHMENT_INPUT: &str = "conversation/attachment-input";
+/// The button that attaches the file the path field names.
+pub const ATTACH: &str = "conversation/attach";
+/// The attached files, each with its remove button.
+pub const ATTACHED_FILES: &str = "conversation/attached-files";
+/// This page's own command, not one of the application's: attach the file the path field names.
+pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
+const ATTACH_ROW: &str = "conversation/attach-row";
 const DOCK: &str = "conversation/dock";
 
 /// Submission state as projected by the session domain.
@@ -213,6 +220,8 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// The path typed into the attachment field.
+    pub attachment_input: String,
     pub submission: SubmissionState,
 }
 
@@ -230,6 +239,7 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            attachment_input: String::new(),
             submission: SubmissionState::Idle,
         }
     }
@@ -237,6 +247,11 @@ impl ViewProps {
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
         matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused) && !self.draft.trim().is_empty()
+    }
+
+    /// Whether the attachment field names a file.
+    fn can_attach(&self) -> bool {
+        !self.attachment_input.trim().is_empty()
     }
 
     /// Index of the first row in view among the rows the timeline shows.
@@ -342,6 +357,10 @@ pub enum FeatureAction {
     CancelQueued(InboxItemId),
     OpenPreview(PreviewResourceRef),
     AnswerApproval(ApprovalAnswer),
+    /// Attach the file the path field names.
+    Attach,
+    /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
+    RemoveAttachment(usize),
 }
 
 /// The keys one mounted timeline row uses.
@@ -401,6 +420,9 @@ const CANCEL_BUTTON: ActionListButton =
     ActionListButton { part: "cancel", message: Message::ConversationQueuedCancel.key() };
 /// The buttons each queued follow-up carries, in this order.
 const QUEUE_BUTTONS: [ActionListButton; 2] = [STEER_BUTTON, CANCEL_BUTTON];
+
+const REMOVE_BUTTON: ActionListButton =
+    ActionListButton { part: "remove", message: Message::ConversationRemoveAttachment.key() };
 
 /// The rows the timeline shows, in order: reasoning is left out unless summaries are shown.
 fn visible(props: &ViewProps) -> Vec<(usize, &TimelineItemView)> {
@@ -545,6 +567,34 @@ fn attachments_node(props: &ViewProps) -> Option<Node> {
     Some(Node::Row { key: ATTACHMENTS, children })
 }
 
+/// The attached files by name, each with its remove button.
+fn attached_files_node(props: &ViewProps) -> Option<Node> {
+    (!props.attachments.is_empty()).then(|| Node::ActionList {
+        key: ATTACHED_FILES,
+        label_message: Message::ConversationRemoveAttachment.key(),
+        buttons: vec![REMOVE_BUTTON],
+        entries: props.attachments.iter().map(|chip| chip.name.clone()).collect(),
+        enabled: true,
+    })
+}
+
+fn attach_node(props: &ViewProps) -> Node {
+    let field = Node::TextInput {
+        key: ATTACHMENT_INPUT,
+        label_message: Message::ConversationAttach.key(),
+        value: props.attachment_input.clone(),
+        placeholder_message: Message::ConversationAttach.key(),
+        editable: true,
+    };
+    let attach = Node::Button {
+        key: ATTACH,
+        message: Message::ConversationAttach.key(),
+        command: ATTACH_COMMAND,
+        enabled: props.can_attach(),
+    };
+    Node::Row { key: ATTACH_ROW, children: vec![field, attach] }
+}
+
 fn button(command: Command, enabled: bool, key: &'static str) -> Node {
     Node::Button { key, message: command.label().key(), command: command.id_str(), enabled }
 }
@@ -605,6 +655,8 @@ pub fn view(props: &ViewProps) -> Node {
         SubmissionState::Idle | SubmissionState::Sending => {}
     }
     children.extend(attachments_node(props));
+    children.extend(attached_files_node(props));
+    children.push(attach_node(props));
     children.push(Node::Textbox {
         key: COMPOSER,
         message: Message::ConversationComposerLabel.key(),
@@ -619,6 +671,7 @@ pub fn view(props: &ViewProps) -> Node {
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     match intent {
+        UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
             Command::ConversationSendQueue => {
@@ -652,6 +705,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             } else {
                 Some(FeatureAction::CancelQueued(queued.id.clone()))
             }
+        }
+        UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
+            (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
         // History controls move the window, which is not a page action (see `scroll_intent`).
         UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,

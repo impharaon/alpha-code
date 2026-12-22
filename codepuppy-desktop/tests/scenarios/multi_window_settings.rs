@@ -351,3 +351,46 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let page = host.page(id).unwrap();
     assert!(page.find("settings/error").is_none(), "no queued edit was refused");
 }
+
+/// A refusal belongs to the edit it refused: an older edit of the same window that commits after
+/// it does not take the refusal off the page.
+#[test]
+fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
+    use feature_settings::FeatureAction as SettingsAction;
+
+    let gate = Arc::new(CommitGate::default());
+    let settings = GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) };
+    let registration = SwitchableRegistration::ready(&[(PLATFORM, "fable")]);
+    let root = TempRoot::new("refusal-order", BuildChannel::Dev);
+    let host = host_in(
+        &root,
+        config(Locale::ZhCn),
+        environment_with_settings(Box::new(settings), Box::new(registration), None),
+    );
+    let id = host.open_window(Surface::Settings).window();
+    let refusal = |host: &codepuppy_desktop::DesktopHost| host.page(id).unwrap().find("settings/error").is_some();
+    CommitGate::watchdog(&gate, std::time::Duration::from_secs(10));
+
+    // One commit is stuck in storage and the writer's queue behind it is full: the next edit of the
+    // same window is refused at once and the page says so.
+    host.settings_action(id, SettingsAction::SetFontSize(17)).unwrap();
+    gate.wait_entered();
+    let mut queued = 0;
+    while !refusal(&host) {
+        host.settings_action(id, SettingsAction::SetFontSize(18)).unwrap();
+        queued += 1;
+        assert!(queued <= 1000, "the queue is bounded");
+    }
+    assert!(!gate.rescued(), "a refused edit never waits");
+
+    // The older edits land. They are what the page shows now, and the refused one stays refused.
+    gate.open();
+    host.flush_settings();
+    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 18, "the accepted edits committed");
+    assert!(refusal(&host), "an older commit does not answer for the refused edit");
+
+    // The next accepted edit does.
+    host.settings_action(id, SettingsAction::SetFontSize(15)).unwrap();
+    host.flush_settings();
+    assert!(!refusal(&host));
+}

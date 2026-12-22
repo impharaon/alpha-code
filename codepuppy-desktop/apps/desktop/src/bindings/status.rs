@@ -8,8 +8,13 @@ use codepuppy_models::Snapshot as ModelsSnapshot;
 use codepuppy_settings::Snapshot as SettingsSnapshot;
 use codepuppy_ui::{Message, Node};
 
+use crate::application::HostError;
+use crate::application::automation_host::AutomationError;
+
 pub const FOLLOWUP_KEY: &str = "app/status-followup";
 pub const MODELS_KEY: &str = "app/status-models";
+/// Why the window's last press, or the work it queued, failed.
+pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What the status bar shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,12 +34,32 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
     StatusSummary { followup, models }
 }
 
-pub fn view(summary: &StatusSummary) -> Node {
-    Node::Column {
-        key: "app/status",
-        children: vec![
-            Node::Notice { key: FOLLOWUP_KEY, message: Message::status_followup(summary.followup).key() },
-            Node::Notice { key: MODELS_KEY, message: summary.models.key() },
-        ],
+/// The catalogue message closest to why a window's press failed.
+fn window_error(error: &HostError) -> Message {
+    use codepuppy_preview::DomainError as PreviewError;
+    use codepuppy_session::ControlFailure;
+    match error {
+        HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
+            Message::ConversationEngineOffline
+        }
+        HostError::Busy(_) | HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => {
+            Message::SettingsErrorWriteFailed
+        }
+        HostError::CustomProvidersUnreadable => Message::SettingsErrorReadFailed,
+        HostError::NoWorkspace => Message::WorkspaceChoose,
+        HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
+        HostError::Preview(PreviewError::NotAuthorised) => Message::WorkspacePreviewNotAuthorised,
+        HostError::Preview(_) => Message::WorkspacePreviewFailed,
+        _ => Message::AutomationRunFailed,
     }
+}
+
+/// The status bar of one window: the shared summary, and the window's own failure while it has one.
+pub fn view(summary: &StatusSummary, failure: Option<&HostError>) -> Node {
+    let mut children = vec![
+        Node::Notice { key: FOLLOWUP_KEY, message: Message::status_followup(summary.followup).key() },
+        Node::Notice { key: MODELS_KEY, message: summary.models.key() },
+    ];
+    children.extend(failure.map(|error| Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(error).key() }));
+    Node::Column { key: "app/status", children }
 }

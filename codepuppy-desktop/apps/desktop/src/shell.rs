@@ -1,7 +1,8 @@
 //! Shell: Rune events and view assembly. Every window is a [`WindowShell`] over the shared
 //! [`DesktopHost`]: its view draws the frame the application projected, its poll applies finished
 //! background work and its key and input-method hooks hand events to the application's input
-//! routing. Presses on a page go to that page's intent handler; nothing here decides anything.
+//! routing. Presses on a page go to that page's intent handler and the host keeps how each was
+//! taken; nothing here decides anything.
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, KeyEvent, Runtime, Tx};
@@ -75,33 +76,40 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             let OpenFrame { summary, theme, page, status, account_epoch } = *open;
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
+            // A refused press leaves the domains as they were; its window says why.
             let body = match summary.surface {
                 Surface::Models => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    // A refused action leaves the domains as they were and the page shows them.
-                    shell.host.models_intent(shell.window, intent).ok();
+                    let taken = shell.host.models_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
                 Surface::Settings => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    shell.host.settings_intent(shell.window, intent).ok();
+                    let taken = shell.host.settings_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
                 // The account page is drawn under its account epoch: a press on a frame of an
                 // earlier account never reaches the controls of the account that replaced it.
                 Surface::Account => press_scope(
                     format!("account-epoch-{}", account_epoch.get()),
                     render_node(&page, context, |shell: &mut WindowShell, intent| {
-                        shell.host.account_intent(shell.window, intent).ok();
+                        let taken = shell.host.account_intent(shell.window, intent);
+                        shell.host.record_intent_result(shell.window, taken);
                     }),
                 ),
                 Surface::Conversation => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    shell.host.conversation_intent(shell.window, intent).ok();
+                    let taken = shell.host.conversation_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
                 Surface::Workspace => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    shell.host.workspace_intent(shell.window, intent).ok();
+                    let taken = shell.host.workspace_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
                 Surface::Customization => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    shell.host.customization_intent(shell.window, intent).ok();
+                    let taken = shell.host.customization_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
                 Surface::Automations => render_node(&page, context, |shell: &mut WindowShell, intent| {
-                    shell.host.automation_intent(shell.window, intent).ok();
+                    let taken = shell.host.automation_intent(shell.window, intent);
+                    shell.host.record_intent_result(shell.window, taken);
                 }),
             };
             let status = render_node(&status, context, ignore);

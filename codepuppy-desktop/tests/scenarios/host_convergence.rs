@@ -6,21 +6,77 @@
 //! leases it held.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/wave1.rs"]
+mod fixtures;
 #[path = "../support/desktop.rs"]
 mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
 
 use std::sync::Arc;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_account::Edition;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, SessionId, ToolOrigin,
+};
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptAdmission;
-use codepuppy_desktop::{HostConfig, HostError, LinkOutcome, Surface};
-use codepuppy_ui::{Locale, ThemeChoice};
-use feature_conversation::FeatureAction as ConversationAction;
+use codepuppy_desktop::runtime::TaskSubmitError;
+use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_ui::{Locale, ThemeChoice, approval_part_key};
+use feature_account::FeatureAction as AccountAction;
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_models::PickerAction;
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
 use feature_workspace::FeatureAction as WorkspaceAction;
+use fixtures::{browser_sign_in, grant, sealed_composition, signed_out_config};
 use support::*;
+use wave2::{ModelInbox, RecordingReplies, World, start_host};
+
+/// A shell call of the workspace at `directory`, as the engine asks about it.
+fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
+    ApprovalFacts {
+        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+        origin: ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Shell { program: String::from("cargo") },
+        normalized_resources: vec![String::from("cargo"), command.to_owned()],
+        binding_evidence_digest: None,
+        workspace_directory: Some(directory.clone()),
+        target_identity: None,
+    }
+}
+
+fn request(name: &str) -> ApprovalRequestId {
+    ApprovalRequestId::new(name).unwrap()
+}
+
+fn ask(host: &DesktopHost, name: &str, session: &SessionId, directory: &CanonicalDirectory) {
+    host.approval_asked(request(name), session.clone(), shell_facts(directory, name), name).unwrap();
+}
+
+fn pending(host: &DesktopHost) -> Vec<ApprovalRequestId> {
+    host.pending_approvals().into_iter().map(|pending| pending.request).collect()
+}
+
+fn hourly(name: &str) -> AutomationTask {
+    AutomationTask {
+        id: AutomationId::new(name).unwrap(),
+        name: name.to_owned(),
+        prompt: String::from("brief"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: clock().now_utc(),
+        next_due: None,
+        queued: None,
+    }
+}
 
 #[test]
 fn two_windows_keep_their_own_page_draft_picker_theme_and_section_but_share_committed_settings() {
@@ -160,4 +216,162 @@ fn closing_a_window_gives_back_only_the_leases_it_held() {
     // The last window closes the workspace with it.
     host.close_window(id2);
     assert!(host.workspaces_snapshot().open.iter().all(|open| open.id != workspace));
+}
+
+/// Decisions queued under an account that has gone land after the switch: nothing they carry is
+/// shown under the account that replaced it, between them or after them.
+#[test]
+fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_cards_back() {
+    let root = TempRoot::new("c1-stale", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let host = start_host(&composition, signed_out_config(), &world);
+    host.upsert_automation(hourly("auto-stale")).unwrap();
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    world.gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_stale").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let directory = host.chat(window).unwrap().directory;
+    for name in ["apr_a", "apr_b", "apr_c"] {
+        ask(&host, name, &session, &directory);
+    }
+
+    // The reply to A is on its way, B waits behind it and C is unanswered when the account goes.
+    let gate = replies.hold();
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    allow().unwrap();
+    allow().unwrap();
+    let off = AutomationAction::SetEnabled { id: AutomationId::new("auto-stale").unwrap(), enabled: false };
+    host.automation_action(window, off).unwrap();
+    let enabled = |host: &DesktopHost| host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled);
+    gate.wait_entered(1);
+    assert_eq!(pending(&host), [request("apr_c")]);
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    assert!(pending(&host).is_empty(), "nothing of the earlier account can be answered");
+
+    // A lands while B is still on its way: its view of the desk is the earlier account's.
+    gate.release(1);
+    gate.wait_entered(2);
+    host.poll_background();
+    assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
+    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
+    gate.open();
+    host.flush_background();
+    assert!(pending(&host).is_empty());
+    assert!(!enabled(&host), "a change of the data root's own ledger is shown once the switch settled");
+
+    // The desk decides under the new account: a new request is shown and answered.
+    ask(&host, "apr_d", &session, &directory);
+    assert_eq!(pending(&host), [request("apr_d")]);
+    allow().unwrap();
+    host.flush_background();
+    assert!(pending(&host).is_empty());
+    assert_eq!(replies.sent().last().unwrap().request, request("apr_d"));
+}
+
+/// A press the background queue cannot take changes nothing and says so in its own window.
+#[test]
+fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_what_the_user_had() {
+    let root = TempRoot::new("c1-full", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    host.upsert_automation(hourly("auto-full")).unwrap();
+
+    let chat = host.open_window(Surface::Conversation);
+    let page = host.open_window(Surface::Automations);
+    let (w1, w2) = (chat.window(), page.window());
+    let session = SessionId::new("ses_full").unwrap();
+    host.open_chat_session(w1, Some(session.clone())).unwrap();
+    let directory = host.chat(w1).unwrap().directory;
+    ask(&host, "apr_first", &session, &directory);
+    ask(&host, "apr_second", &session, &directory);
+    host.conversation_action(w1, ConversationAction::EditDraft(String::from("typed meanwhile"))).unwrap();
+    let mut rt1 = runtime(chat, false);
+    let mut rt2 = runtime(page, false);
+    let alert = |window| host.presented(window).unwrap().status.find("app/window-error").is_some();
+    assert!(!alert(w1) && !alert(w2));
+
+    // The first answer is on its way to the engine and the queue behind it is full.
+    let gate = replies.hold();
+    let allow = approval_part_key("conversation/approval", "allow-once");
+    press_only(&mut rt1, &allow);
+    gate.wait_entered(1);
+    let toggle = |enabled| AutomationAction::SetEnabled { id: AutomationId::new("auto-full").unwrap(), enabled };
+    let mut queued = 0;
+    while host.automation_action(w2, toggle(true)).is_ok() {
+        queued += 1;
+        assert!(queued <= 1000, "the queue is bounded");
+    }
+
+    // The next answer is refused at once: the card and the draft stay and the window says why.
+    let full = Some(HostError::Busy(TaskSubmitError::QueueFull));
+    press_only(&mut rt1, &allow);
+    assert_eq!(host.job_error(w1), full);
+    assert!(alert(w1), "the refusal is drawn");
+    assert_eq!(pending(&host), [request("apr_second")], "the unanswered card stays");
+    assert_eq!(host.draft(w1), "typed meanwhile");
+    // So is a press on the automations page, in the window that made it.
+    press_only(&mut rt2, "automation/enabled");
+    assert_eq!(host.job_error(w2), full);
+    assert!(alert(w2));
+    assert!(host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled), "nothing changed");
+
+    // With room again the same press is taken and the refusal goes.
+    gate.open();
+    host.flush_background();
+    press(&mut rt1, &allow);
+    assert_eq!(host.job_error(w1), None);
+    assert!(!alert(w1));
+    assert!(alert(w2), "another window's refusal is its own");
+    assert!(pending(&host).is_empty());
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, [request("apr_first"), request("apr_second")]);
+}
+
+/// The background worker ends inside a decision: the decision is reported as unknown, its card is
+/// what the desk still holds, and nothing after it is taken as if it had worked.
+#[test]
+fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
+    let root = TempRoot::new("c1-died", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_died").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let directory = host.chat(window).unwrap().directory;
+    ask(&host, "apr_died", &session, &directory);
+    ask(&host, "apr_next", &session, &directory);
+
+    let gate = replies.hold();
+    replies.die.store(true, std::sync::atomic::Ordering::SeqCst);
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    allow().unwrap();
+    gate.wait_entered(1);
+    allow().unwrap();
+    assert!(pending(&host).is_empty() && host.pending_background_jobs() == 2);
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.pending_background_jobs(), 0, "neither decision is left without an end");
+    assert_eq!(host.job_error(window), Some(HostError::Interrupted));
+    assert_eq!(pending(&host), [request("apr_died"), request("apr_next")], "the desk decided neither");
+    assert_eq!(replies.sent().len(), 1, "nothing is sent again on its own");
+    assert_eq!(allow(), Err(HostError::Busy(TaskSubmitError::WorkerStopped)));
+    assert_eq!(pending(&host).len(), 2, "a refused press keeps the card");
 }

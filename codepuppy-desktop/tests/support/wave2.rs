@@ -32,7 +32,7 @@ use codepuppy_preview::{
 use codepuppy_storage::PolicyDocument;
 
 use crate::fixtures::{CountingSecrets, ScriptedGateway};
-use crate::support::environment;
+use crate::support::{StepGate, environment};
 
 // ── engine session controls ─────────────────────────────────────────────────────────────────
 
@@ -78,6 +78,10 @@ pub struct RecordingReplies {
     pub sent: Mutex<Vec<SentReply>>,
     /// Replies still to be lost in transit: recorded, then reported as unconfirmed.
     pub lose: Mutex<usize>,
+    /// While set, every recorded reply waits its turn here before it is answered.
+    pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// The next recorded reply ends the thread it runs on.
+    pub die: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingReplies {
@@ -86,7 +90,16 @@ impl RecordingReplies {
             rules: composition.policy.path(PolicyDocument::CapabilityRules).to_path_buf(),
             sent: Mutex::new(Vec::new()),
             lose: Mutex::new(0),
+            gate: Mutex::new(None),
+            die: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Holds every later reply at a gate the test steps.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 
     pub fn sent(&self) -> Vec<SentReply> {
@@ -96,6 +109,11 @@ impl RecordingReplies {
     fn record(&self, request: &ApprovalRequestId, reply: Reply) -> Result<(), MutationFailure<PermissionsError>> {
         let rules_on_disk = self.rules.exists();
         self.sent.lock().unwrap().push(SentReply { request: request.clone(), reply, rules_on_disk });
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        assert!(!self.die.swap(false, Ordering::SeqCst), "the reply ends its thread, as the test asked");
         let mut lose = self.lose.lock().unwrap();
         if *lose == 0 {
             return Ok(());

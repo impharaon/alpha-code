@@ -21,7 +21,7 @@ use feature_settings::{SettingsSectionTab, SettingsTextField};
 use crate::application::HostError;
 use crate::application::approval_desk::{ApprovalError, PresentedApproval};
 use crate::navigation::Surface;
-use crate::runtime::{HeldLease, LeaseBook};
+use crate::runtime::{HeldLease, LastRefusal, LeaseBook};
 
 /// Window size of a real window, in points.
 pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
@@ -38,7 +38,7 @@ pub struct WindowMemory {
     /// The window's own writes still with the memory worker.
     pub writing: usize,
     /// The last write of this window refused for a reason other than a conflict.
-    pub refused: Option<MemoryError>,
+    pub refused: LastRefusal<MemoryError>,
 }
 
 impl WindowMemory {
@@ -73,12 +73,12 @@ impl WindowMemory {
     pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
         self.draft = None;
         self.conflict = false;
-        self.refused = None;
+        self.refused.clear();
         self.base = current.ok();
     }
 
-    /// The result of this window's own write. A text typed while the write was in flight stays.
-    pub fn written(&mut self, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
+    /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
+    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
         self.writing = self.writing.saturating_sub(1);
         match result {
             Ok(projection) => {
@@ -87,10 +87,10 @@ impl WindowMemory {
                 }
                 self.base = Some(projection);
                 self.conflict = false;
-                self.refused = None;
+                self.refused.committed(seq);
             }
             Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
-            Err(error) => self.refused = Some(error),
+            Err(error) => self.refused.refused(seq, error),
         }
     }
 }
@@ -175,12 +175,14 @@ pub(crate) struct WindowState {
     pub(crate) links_ready: bool,
     /// A send that never reached the session domain (blocked, or no engine).
     pub(crate) transient: Option<SendNotice>,
-    pub(crate) settings_error: Option<SettingsWriteError>,
+    /// Why the window's last settings edit was refused, until a later edit commits.
+    pub(crate) settings_error: LastRefusal<SettingsWriteError>,
     pub(crate) presented: Option<Presented>,
     pub(crate) rendered_generation: u64,
     /// What the window's last background approval decision ended in, until read.
     pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
-    /// Why the window's last background change was refused.
+    /// Why the window's last press, or the background work it queued, failed; until a later press
+    /// is accepted.
     pub(crate) job_error: Option<HostError>,
 }
 
@@ -200,7 +202,7 @@ impl WindowState {
             preedit: None,
             links_ready: false,
             transient: None,
-            settings_error: None,
+            settings_error: LastRefusal::default(),
             presented: None,
             rendered_generation: 0,
             approval_outcome: None,
@@ -220,7 +222,7 @@ impl WindowState {
         self.composing = None;
         self.preedit = None;
         self.transient = None;
-        self.settings_error = None;
+        self.settings_error.clear();
         self.presented = None;
         self.approval_outcome = None;
         self.job_error = None;

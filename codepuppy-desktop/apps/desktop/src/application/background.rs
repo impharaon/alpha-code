@@ -1,6 +1,11 @@
 //! Background lanes of the host: settings writes, memory jobs and the host lane for approvals,
 //! custom endpoint saves, automation changes and preview reads. Results are applied only when a
 //! window polls (or an off-frame caller waits), each under the window and fence it was asked for.
+//!
+//! One rule holds for every host lane receipt: what it says about an identity (approval requests,
+//! an answer, a window's failure) and the views it read are taken only while the fence it was asked
+//! under is still the current one. The fence advance itself runs on the same lane, after every
+//! older job, and publishes what those were not allowed to.
 
 use super::*;
 
@@ -17,7 +22,7 @@ impl HostCore {
         if ready.is_empty() {
             return false;
         }
-        for MemoryDone { purpose, scope, saved_text, result } in ready {
+        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
             if scope != self.app.memory_scope {
                 continue;
             }
@@ -45,7 +50,7 @@ impl HostCore {
                     };
                     for (other, state) in self.windows.iter_mut() {
                         if *other == window {
-                            state.memory.written(saved_text.as_deref(), result.clone());
+                            state.memory.written(seq, saved_text.as_deref(), result.clone());
                         } else if let Some(stored) = &stored {
                             state.memory.observe(Ok(stored.clone()));
                         }
@@ -63,12 +68,13 @@ impl HostCore {
             return false;
         }
         let published = self.settings.shared_snapshot();
-        for WriteDone { window, effect } in ready {
+        for WriteDone { window, seq, effect } in ready {
             let Some(state) = self.windows.get_mut(&window) else { continue };
             match effect {
                 SettingsEffect::Theme(choice) => state.summary.theme = choice,
                 SettingsEffect::Committed { .. } => {
-                    state.settings_error = None;
+                    // An older edit landing after a newer one was refused does not answer for it.
+                    state.settings_error.committed(seq);
                     // The window now shows its own commit; its next edit is based on it.
                     if let Some(presented) = state.presented.as_mut() {
                         presented.settings.clone_from(&published.ui);
@@ -80,7 +86,7 @@ impl HostCore {
                         field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
                     });
                 }
-                SettingsEffect::Refused(code) => state.settings_error = Some(code),
+                SettingsEffect::Refused(code) => state.settings_error.refused(seq, code),
             }
         }
         self.sync_preference(&published);
@@ -88,66 +94,142 @@ impl HostCore {
         true
     }
 
-    /// Hands `work` to the background lane, tagged with `window` and the current fence. A full or
-    /// stopped lane refuses at once; the work never runs on this thread.
+    /// Hands `work` to the background lane as `job`, tagged with `window` and the current fence. A
+    /// full or stopped lane refuses at once; the work never runs on this thread.
     pub(super) fn submit_job(
         &mut self,
         window: Option<WindowId>,
+        job: HostJob,
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
-        self.tasks.submit(move || Receipt { tag, outcome: work() })
+        self.tasks.submit((tag, job), work)
     }
 
-    /// Applies finished background jobs, in submission order. Returns whether any finished.
-    pub(super) fn absorb_jobs(&mut self, ready: Vec<Receipt<HostOutcome>>) -> bool {
-        if ready.is_empty() {
+    /// Applies the background jobs that ended, in submission order. Returns whether any did.
+    pub(super) fn absorb_jobs(&mut self, ended: Vec<LaneOutcome<HostOutcome, JobTicket>>) -> bool {
+        if ended.is_empty() {
             return false;
         }
-        for receipt in ready {
-            // A receipt asked under an identity that has gone is never shown as the current one's.
-            let current = receipt.is_current(&self.fence());
-            let Receipt { tag, outcome } = receipt;
-            match outcome {
-                HostOutcome::CustomProviders { seq, candidate, written } => self.custom_saved(seq, candidate, written),
-                HostOutcome::Approval { result, view } => {
-                    self.approvals.view = *view;
-                    if let (Some(result), Some(window)) = (result, tag.window)
-                        && let Some(state) = self.windows.get_mut(&window)
-                    {
-                        // An answer given under an identity that has gone is not shown as this one's.
-                        state.job_error = result.as_ref().err().filter(|_| current).cloned().map(HostError::from);
-                        state.approval_outcome = Some(result);
-                    }
-                }
-                HostOutcome::Automation { result, view } => {
-                    self.automation.view = view;
-                    if let Some(state) = tag.window.and_then(|window| self.windows.get_mut(&window)) {
-                        state.job_error = result.err().filter(|_| current).map(HostError::from);
-                    }
-                }
-                HostOutcome::PreviewRead { window, request, read } => {
-                    // A read the pane no longer waits for is refused by the preview domain itself.
-                    match read {
-                        Ok(chunks) => {
-                            for (index, bytes) in chunks.into_iter().enumerate() {
-                                let Ok(index) = u32::try_from(index) else { break };
-                                let chunk = codepuppy_preview::Command::ChunkArrived { window, request, index, bytes };
-                                if self.preview(chunk).is_err() {
-                                    break;
-                                }
-                            }
-                            self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
-                        }
-                        Err(_) => {
-                            self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
-                        }
-                    }
-                }
-            }
+        for outcome in ended {
+            let receipt = match outcome {
+                LaneOutcome::Completed { meta: (tag, _), result } => Receipt { tag, outcome: result },
+                LaneOutcome::Aborted { meta: (tag, job) } => Receipt { tag, outcome: HostOutcome::Aborted(job) },
+            };
+            self.absorb_job(receipt);
         }
         self.generation += 1;
         true
+    }
+
+    fn absorb_job(&mut self, receipt: Receipt<HostOutcome>) {
+        let current = receipt.is_current(&self.fence());
+        // Until the desk itself is under the current fence, nothing it says is the current identity's.
+        let desk_current = current && self.approvals.fence_due.is_none();
+        let Receipt { tag, outcome } = receipt;
+        let failure = match outcome {
+            // The endpoint document belongs to the data root, not to an account: what is on disk is
+            // always the models domain's list.
+            HostOutcome::CustomProviders { seq, written } => self.custom_saved(seq, written).err(),
+            HostOutcome::Approval { result, view } => {
+                if !desk_current {
+                    return;
+                }
+                self.approvals.view = *view;
+                let failure = result.as_ref().err().cloned().map(HostError::from);
+                if let Some(state) = tag.window.and_then(|window| self.windows.get_mut(&window)) {
+                    state.approval_outcome = Some(result);
+                }
+                failure
+            }
+            HostOutcome::FenceAdvanced(views) => {
+                if desk_current {
+                    self.publish_views(*views);
+                }
+                None
+            }
+            HostOutcome::Automation { result, view } => {
+                if !current {
+                    return;
+                }
+                self.automation.view = view;
+                result.err().map(HostError::from)
+            }
+            HostOutcome::PreviewRead { window, request, read } => {
+                // The fence change asked for its own read; this one is awaited by no pane.
+                if current {
+                    self.deliver_read(window, request, read);
+                }
+                None
+            }
+            HostOutcome::Aborted(job) => self.job_aborted(job, desk_current),
+        };
+        // A failure is shown until a later press of the window is accepted: older work finishing
+        // well says nothing about it. An identity that has gone reports nothing.
+        if current
+            && let Some(error) = failure
+            && let Some(state) = tag.window.and_then(|window| self.windows.get_mut(&window))
+        {
+            state.job_error = Some(error);
+        }
+    }
+
+    /// The worker ended before `job` did. What the job changed is read back from where it writes;
+    /// nothing is run again.
+    fn job_aborted(&mut self, job: HostJob, desk_current: bool) -> Option<HostError> {
+        match job {
+            HostJob::CustomProviders { seq } => {
+                let unknown = MutationFailure::Ambiguous {
+                    correlation_id: String::new(),
+                    cause: codepuppy_contracts::primitives::AmbiguousCause::DurabilityUnconfirmed,
+                };
+                return self.custom_saved(seq, Err(unknown)).err();
+            }
+            HostJob::Approval if desk_current => self.publish_approvals(),
+            HostJob::Approval => {}
+            // The desk still has to move on; the next poll or off-frame caller sees to it.
+            HostJob::FenceAdvance => {
+                self.approvals.fence_due = Some(self.fence());
+                return None;
+            }
+            HostJob::Automation => {
+                let view = self.automations().view();
+                self.automation.view = view;
+            }
+            HostJob::PreviewRead { window, request } => {
+                // A read the pane no longer waits for is refused by the preview domain itself.
+                self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
+                return None;
+            }
+        }
+        Some(HostError::Interrupted)
+    }
+
+    /// Hands the preview domain the bytes a read delivered. A read the pane no longer waits for is
+    /// refused by the preview domain itself.
+    fn deliver_read(
+        &mut self,
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+        read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
+    ) {
+        let Ok(chunks) = read else {
+            self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
+            return;
+        };
+        for (index, bytes) in chunks.into_iter().enumerate() {
+            let Ok(index) = u32::try_from(index) else { break };
+            if self.preview(codepuppy_preview::Command::ChunkArrived { window, request, index, bytes }).is_err() {
+                break;
+            }
+        }
+        self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
+    }
+
+    pub(super) fn publish_views(&mut self, views: HostViews) {
+        let HostViews { approvals, automation } = views;
+        self.approvals.view = approvals;
+        self.automation.view = automation;
     }
 
     /// Waits for every queued background job and applies the results. Never from a press handler:
@@ -155,14 +237,13 @@ impl HostCore {
     /// do can overtake a queued job.
     pub(super) fn finish_jobs(&mut self) {
         self.submit_due_fence();
-        let ready = self.tasks.finish();
-        self.absorb_jobs(ready);
+        let ended = self.tasks.finish();
+        self.absorb_jobs(ended);
         // A fence advance the lane could not take is applied here: this path is off the frame.
-        if let Some(fence) = self.approvals.fence_due.take() {
-            let desk = Arc::clone(&self.approvals.desk);
-            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-            desk.fence_advanced(fence, self.clock.as_ref());
-            self.approvals.view = ApprovalsView::of(&desk);
+        if self.approvals.fence_due.is_some() {
+            let views = self.fence_advance()();
+            self.approvals.fence_due = None;
+            self.publish_views(views);
         }
     }
 
@@ -204,8 +285,8 @@ impl DesktopHost {
         let settings = core.absorb(ready);
         let ready = core.app.memory.drain();
         let memory = core.absorb_memory(ready);
-        let ready = core.tasks.drain();
-        core.absorb_jobs(ready) || memory || settings
+        let ended = core.tasks.drain();
+        core.absorb_jobs(ended) || memory || settings
     }
 
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.
@@ -233,7 +314,21 @@ impl DesktopHost {
         self.core.borrow().tasks.pending()
     }
 
-    /// Why the last background job of `window`'s press failed, if it did.
+    /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
+    /// until a later press is accepted. The press itself changed nothing.
+    pub(crate) fn record_intent_result(&self, window: WindowId, result: Result<(), HostError>) {
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let Some(state) = core.windows.get_mut(&window) else { return };
+        let error = result.err();
+        if state.job_error != error {
+            state.job_error = error;
+            core.generation += 1;
+        }
+    }
+
+    /// Why the last press of `window`, or the background work it queued, failed; `None` once a later
+    /// press was accepted.
     pub fn job_error(&self, window: WindowId) -> Option<HostError> {
         self.core.borrow().windows.get(&window).and_then(|state| state.job_error.clone())
     }

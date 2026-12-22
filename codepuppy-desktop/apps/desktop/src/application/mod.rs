@@ -75,7 +75,7 @@ use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox,
 };
 use crate::navigation::{self, Surface};
-use crate::runtime::{Receipt, ReceiptTag, SerialLane, TaskSubmitError};
+use crate::runtime::{LaneOutcome, Receipt, ReceiptTag, SerialLane, TaskSubmitError};
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, CustomizationWindow, Presented, WindowManager, WindowState, WindowSummary};
 
@@ -200,6 +200,8 @@ pub enum HostError {
     CustomProvidersUnreadable,
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
+    #[error("the background worker ended before the action finished; whether it took effect is not known")]
+    Interrupted,
     #[error("the custom endpoint document could not be saved")]
     CustomProvidersNotSaved(Option<CustomProvidersDocumentError>),
 }
@@ -277,16 +279,37 @@ impl ApprovalsView {
     }
 }
 
-/// What a background job of the host did.
+/// The published copies of the facts the background lane changes, read together on the worker.
+struct HostViews {
+    approvals: ApprovalsView,
+    automation: AutomationView,
+}
+
+/// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
+/// first still settles.
+#[derive(Clone, Debug)]
+enum HostJob {
+    /// The custom endpoint document save `seq`.
+    CustomProviders { seq: u64 },
+    /// A window's approval decision.
+    Approval,
+    /// The approval desk moves on to the fence the job is tagged with.
+    FenceAdvance,
+    /// A window's automation change.
+    Automation,
+    /// The read of an authorised workspace file.
+    PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
+}
+
+/// How a background job of the host ended.
 enum HostOutcome {
-    /// A custom endpoint document save; `candidate` is the list it wrote.
-    CustomProviders {
-        seq: u64,
-        candidate: CustomProvidersV1,
-        written: Result<(), MutationFailure<CustomProvidersDocumentError>>,
-    },
+    /// A custom endpoint document save, with the list it wrote.
+    CustomProviders { seq: u64, written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>> },
     /// An approval decision (policy rule, fence grant, journal and engine reply).
-    Approval { result: Option<Result<Option<ApprovalReceipt>, ApprovalError>>, view: Box<ApprovalsView> },
+    Approval { result: Result<Option<ApprovalReceipt>, ApprovalError>, view: Box<ApprovalsView> },
+    /// The approval desk is under the current fence. Everything queued before it has landed, so the
+    /// views it read are the facts receipts of the earlier fence were not allowed to publish.
+    FenceAdvanced(Box<HostViews>),
     /// An automation change written to its ledger.
     Automation { result: Result<(), AutomationError>, view: AutomationView },
     /// The bytes of an authorised workspace file.
@@ -295,7 +318,12 @@ enum HostOutcome {
         request: codepuppy_preview::PreviewRequestId,
         read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
     },
+    /// The worker ended before this job did: what it changed is read back, never assumed.
+    Aborted(HostJob),
 }
+
+/// Who asked for a background job, under which identity, and what for.
+type JobTicket = (ReceiptTag, HostJob);
 
 /// The registration source the models domain reads, shared so the domain can be rebuilt over it.
 struct SharedRegistration(Arc<dyn RegistrationSource>);
@@ -450,7 +478,7 @@ struct HostCore {
     settings_writer: SettingsWriter,
     /// Approval decisions, custom endpoint saves, automation changes and preview reads run on this
     /// lane, off the frame and input path.
-    tasks: SerialLane<Receipt<HostOutcome>>,
+    tasks: SerialLane<HostOutcome, JobTicket>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
     locale: Locale,

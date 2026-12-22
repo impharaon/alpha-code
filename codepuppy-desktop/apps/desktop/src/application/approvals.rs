@@ -22,17 +22,29 @@ impl HostCore {
         self.submit_due_fence();
     }
 
-    /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
-    pub(super) fn submit_due_fence(&mut self) {
-        let Some(fence) = self.approvals.fence_due.clone() else { return };
-        let desk = Arc::clone(&self.approvals.desk);
+    /// The pending fence advance as work: the desk moves on to the current fence and everything the
+    /// lane changes is read again.
+    pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> HostViews + Send> {
+        let fence = self.approvals.fence_due.clone().unwrap_or_else(|| self.fence());
+        let (desk, automations) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.automation.host));
         let clock = Arc::clone(&self.clock);
-        let advance = move || {
+        Box::new(move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             desk.fence_advanced(fence, clock.as_ref());
-            HostOutcome::Approval { result: None, view: Box::new(ApprovalsView::of(&desk)) }
-        };
-        if self.submit_job(None, advance).is_ok() {
+            let automation = automations.lock().unwrap_or_else(PoisonError::into_inner).view();
+            HostViews { approvals: ApprovalsView::of(&desk), automation }
+        })
+    }
+
+    /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
+    pub(super) fn submit_due_fence(&mut self) {
+        if self.approvals.fence_due.is_none() {
+            return;
+        }
+        let advance = self.fence_advance();
+        // The job is tagged with the fence it advances to, which is the current one.
+        let work = move || HostOutcome::FenceAdvanced(Box::new(advance()));
+        if self.submit_job(None, HostJob::FenceAdvance, work).is_ok() {
             self.approvals.fence_due = None;
         }
     }
@@ -51,8 +63,12 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.finish_jobs();
         let state = core.windows.get_mut(&window).ok_or(ApprovalError::Unknown)?;
-        state.job_error = None;
-        Ok(state.approval_outcome.take().ok_or(ApprovalError::Unknown)??)
+        // The caller is told how the decision ended; the window has nothing left to show.
+        let failure = state.job_error.take();
+        match state.approval_outcome.take() {
+            Some(result) => Ok(result?),
+            None => Err(failure.unwrap_or_else(|| ApprovalError::Unknown.into())),
+        }
     }
 
     /// Queues the decision of `window`'s approval card on the background lane; a lane that cannot take
@@ -69,6 +85,10 @@ impl DesktopHost {
                 core.approvals.view.first_for(&session).map(PendingApproval::presented).ok_or(ApprovalError::Unknown)?
             }
         };
+        // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
+        if !target.fence.admits(&core.fence()) {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
@@ -85,7 +105,7 @@ impl DesktopHost {
         let protected = core.approvals.protected.clone();
         let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
         let request = target.request.clone();
-        core.submit_job(Some(window), move || {
+        core.submit_job(Some(window), HostJob::Approval, move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
             let context = DecisionContext { account };
@@ -96,13 +116,13 @@ impl DesktopHost {
                 protected: &protected,
             };
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
-            HostOutcome::Approval { result: Some(result), view: Box::new(ApprovalsView::of(&desk)) }
+            HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
         })?;
         // Accepted: the card goes at once and the lane's view replaces this one when the decision
         // settled. A refused press keeps the card, so the user can answer it again.
         core.approvals.view.pending.retain(|pending| pending.request != request);
         if let Some(state) = core.windows.get_mut(&window) {
-            state.job_error = None;
+            state.approval_outcome = None;
         }
         core.generation += 1;
         Ok(())

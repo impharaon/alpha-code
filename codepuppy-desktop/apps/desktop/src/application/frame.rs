@@ -68,7 +68,8 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let status = status_binding::view(&status_binding::summary(core.models.snapshot(), &settings));
+        let failure = core.windows.get(&window).and_then(|state| state.job_error.as_ref());
+        let status = status_binding::view(&status_binding::summary(core.models.snapshot(), &settings), failure);
         let page = core.page(window, &settings);
         let generation = core.generation;
         let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);

@@ -43,7 +43,8 @@ impl HostCore {
                     let (window, request, grant) = (*window, *request, grant.clone());
                     let read = move || HostOutcome::PreviewRead { window, request, read: read_workspace_file(&grant) };
                     // A read the background lane cannot take now fails at once; the pane says so.
-                    if self.submit_job(Some(window), read).is_err() {
+                    let job = HostJob::PreviewRead { window, request };
+                    if self.submit_job(Some(window), job, read).is_err() {
                         refused.push((window, request));
                     }
                 }

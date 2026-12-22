@@ -69,10 +69,9 @@ impl HostCore {
         let store = self.custom.store.clone();
         let queued = candidate.clone();
         // A refused save changes nothing: the list stays as it was and the edit can be made again.
-        self.submit_job(window, move || HostOutcome::CustomProviders {
+        self.submit_job(window, HostJob::CustomProviders { seq }, move || HostOutcome::CustomProviders {
             seq,
-            candidate: queued,
-            written: store.write_document(&document),
+            written: store.write_document(&document).map(|()| queued),
         })?;
         self.custom.pending = Some(candidate);
         self.custom.error = None;
@@ -104,22 +103,21 @@ impl HostCore {
     }
 
     /// A custom endpoint save finished: what is on disk is the models domain's list. An unconfirmed
-    /// write is read back, so the list is never ahead of or behind the file.
+    /// write is read back, so the list is never ahead of or behind the file. Returns why the save is
+    /// not known to have worked.
     pub(super) fn custom_saved(
         &mut self,
         seq: u64,
-        candidate: CustomProvidersV1,
-        written: Result<(), MutationFailure<CustomProvidersDocumentError>>,
-    ) {
+        written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>>,
+    ) -> Result<(), HostError> {
         // The switches the user set last: the list still queued, else the models domain's.
         let switches = self.custom.pending.clone().or_else(|| self.models.snapshot().custom_providers.clone());
         if seq == self.custom.seq {
             self.custom.pending = None;
         }
-        match written {
-            Ok(()) => {
-                // Keys and switches are not part of the document; the ones in memory stay.
-                let mut saved = candidate;
+        let failure = match written {
+            // Keys and switches are not part of the document; the ones in memory stay.
+            Ok(mut saved) => {
                 if let Some(current) = switches.as_ref() {
                     for entry in current.entries() {
                         let edit = CustomProviderEdit::SetEnabled {
@@ -133,17 +131,17 @@ impl HostCore {
                 self.models.apply(ModelsCommand::CustomProvidersChanged(saved)).ok();
                 self.sync_custom_credentials();
                 self.custom.list = CustomListState::Loaded;
+                return Ok(());
             }
-            Err(MutationFailure::Definite { error }) => {
-                self.custom.pending = None;
-                self.custom.error = Some(HostError::CustomProvidersNotSaved(Some(error)));
-            }
+            Err(MutationFailure::Definite { error }) => HostError::CustomProvidersNotSaved(Some(error)),
             Err(MutationFailure::Ambiguous { .. }) => {
-                self.custom.pending = None;
-                self.custom.error = Some(HostError::CustomProvidersNotSaved(None));
                 self.load_custom_providers();
+                HostError::CustomProvidersNotSaved(None)
             }
-        }
+        };
+        self.custom.pending = None;
+        self.custom.error = Some(failure.clone());
+        Err(failure)
     }
 
     pub(super) fn picker_props(&self, state: &WindowState) -> feature_models::PickerProps {

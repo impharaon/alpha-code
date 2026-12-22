@@ -11,7 +11,7 @@ impl HostCore {
         let window = WindowSettings {
             section: state.section,
             theme: state.summary.theme,
-            last_error: state.settings_error,
+            last_error: state.settings_error.error().copied(),
             memory: settings_binding::memory_view(&state.memory),
             text_drafts: state.text_drafts.clone(),
             composing: state.composing.clone(),
@@ -128,7 +128,7 @@ impl DesktopHost {
             state.memory.draft = Some(text.clone());
         }
         state.memory.writing += 1;
-        state.memory.refused = None;
+        state.memory.refused.clear();
         core.submit_memory(MemoryPurpose::Write(window), request);
         core.generation += 1;
         Ok(())
@@ -136,7 +136,7 @@ impl DesktopHost {
 
     /// The last memory write of `window` refused for a reason other than a conflict.
     pub fn memory_refusal(&self, window: WindowId) -> Option<codepuppy_workspace::MemoryError> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.memory.refused.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.memory.refused.error().cloned())
     }
 
     /// The app-shell state as stored.

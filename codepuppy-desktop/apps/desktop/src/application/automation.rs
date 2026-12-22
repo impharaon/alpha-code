@@ -35,7 +35,7 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let host = Arc::clone(&self.automation.host);
         let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
-        self.submit_job(Some(window), move || {
+        self.submit_job(Some(window), HostJob::Automation, move || {
             let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
             let result = act(&mut host, ids.as_ref(), clock.as_ref());
             HostOutcome::Automation { result, view: host.view() }
@@ -71,7 +71,6 @@ impl DesktopHost {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
             let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-            state.job_error = None;
             core.generation += 1;
             match action {
                 AutomationAction::Select(id) => {

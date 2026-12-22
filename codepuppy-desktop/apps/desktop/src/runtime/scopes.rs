@@ -3,9 +3,11 @@
 //! The host keeps the six [`LifecycleScope`]s apart: the application (data root services and
 //! background lanes), the account (identity and epoch), the server (engine generation and its
 //! connection), each window (its own page state and the leases it holds), each workspace and each
-//! session. Two rules cross them, and both live here:
+//! session. Three rules cross them, and all live here:
 //!
 //! * a background receipt is applied only under the fence it was asked under ([`Receipt`]);
+//! * a refusal a window was told about is answered only by a later change of its own, never by an
+//!   earlier one that lands after it ([`LastRefusal`]);
 //! * a lease is released by exactly its owner, generation and id ([`LeaseBook`]); closing one
 //!   window never releases another window's lease.
 
@@ -47,6 +49,42 @@ impl<T> Receipt<T> {
     /// shown to a window as the current identity's result.
     pub fn is_current(&self, current: &EpochFence) -> bool {
         self.tag.fence.admits(current)
+    }
+}
+
+/// The last refusal a window was told about, by the number of the change it refused. A full lane
+/// refuses a change before the older ones ahead of it have landed: those say nothing about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastRefusal<E>(Option<(u64, E)>);
+
+impl<E> Default for LastRefusal<E> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<E> LastRefusal<E> {
+    /// Change `seq` was refused: shown unless a later change was refused already.
+    pub fn refused(&mut self, seq: u64, error: E) {
+        if self.0.as_ref().is_none_or(|(last, _)| *last <= seq) {
+            self.0 = Some((seq, error));
+        }
+    }
+
+    /// Change `seq` took effect: it answers for the refusals before it, and only those.
+    pub fn committed(&mut self, seq: u64) {
+        if self.0.as_ref().is_some_and(|(last, _)| *last < seq) {
+            self.0 = None;
+        }
+    }
+
+    /// Forgets it (the user starts over).
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn error(&self) -> Option<&E> {
+        self.0.as_ref().map(|(_, error)| error)
     }
 }
 
@@ -170,5 +208,19 @@ mod tests {
         let receipt = Receipt { tag: ReceiptTag { window: None, fence: fence(1) }, outcome: () };
         assert!(receipt.is_current(&fence(1)));
         assert!(!receipt.is_current(&fence(2)), "a receipt of an earlier account is stale");
+    }
+    #[test]
+    fn only_a_later_change_answers_for_a_refusal() {
+        let mut shown = LastRefusal::default();
+        shown.refused(5, "full");
+        shown.committed(4);
+        assert_eq!(shown.error(), Some(&"full"), "an older change landing later says nothing about it");
+        shown.refused(3, "older");
+        assert_eq!(shown.error(), Some(&"full"), "nor does an older refusal replace it");
+        shown.committed(6);
+        assert_eq!(shown.error(), None);
+        shown.refused(7, "again");
+        shown.clear();
+        assert_eq!(shown.error(), None);
     }
 }

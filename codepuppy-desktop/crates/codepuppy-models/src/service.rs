@@ -12,7 +12,7 @@
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, PreflightBlockReason, ProviderId, ReasoningVariantId,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId, ReasoningVariantId,
 };
 
 use crate::catalog_wire::ModelTraitsIndex;
@@ -74,6 +74,58 @@ impl ModelsService {
 
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// The current facts resolved for one explicit choice and requested variant, read-only. Windows
+    /// keep their own choice, so each reads its own resolution; `None` is the default model.
+    pub fn snapshot_for(
+        &self,
+        selected: Option<&ModelKey>,
+        requested_variant: Option<&ReasoningVariantId>,
+    ) -> Snapshot {
+        let account = self.account.as_ref();
+        let ctx = self.resolve_ctx(account);
+        let reference = selected.map(ModelKey::engine_ref);
+        let platform = self.catalog.platform_provider_id.as_ref();
+        let custom = self.custom.as_ref();
+        let verified = account.is_some_and(|account| account.verified);
+        let selected_invalid = reference.as_ref().and_then(|reference| {
+            // A platform selection is suspended only on a verified account value.
+            let unverified_platform = Some(&reference.provider_id) == platform && !verified;
+            if unverified_platform { None } else { check_selected_model(reference, &ctx).err() }
+        });
+        let (default, preflight) = match account {
+            // Nothing account-dependent is decided before the facts of this epoch arrive.
+            None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
+            Some(account) => {
+                let default = resolve_default_model(&ctx);
+                let target = reference.clone().or_else(|| default_ref(&default));
+                let preflight = preflight_block_reason(target.as_ref(), &self.preflight_ctx(account));
+                (default, preflight)
+            }
+        };
+        let (executable_target, send_block) =
+            match send_verdict(selected, selected_invalid, preflight, &default, platform, custom) {
+                Ok(target) => (Some(target), None),
+                Err(block) => (None, Some(block)),
+            };
+        let variant_choices =
+            reference.or_else(|| default_ref(&default)).map(|target| model_variants(&target, &ctx)).unwrap_or_default();
+        Snapshot {
+            account_epoch: self.snapshot.account_epoch,
+            engine: self.snapshot.engine.clone(),
+            choices: model_choices(&ctx, &self.traits),
+            selected: selected.cloned(),
+            selected_invalid,
+            default,
+            preflight,
+            executable_target,
+            send_block,
+            variant: resolve_active_variant(requested_variant, &variant_choices),
+            variant_choices,
+            custom_projection: custom.map(CustomProvidersV1::projection_trigger),
+            custom_providers: self.custom.clone(),
+        }
     }
 
     /// Reads registration facts from the current source. A catalog failure makes the facts
@@ -188,43 +240,7 @@ impl ModelsService {
     }
 
     fn recompute(&mut self) {
-        let account = self.account.as_ref();
-        let ctx = self.resolve_ctx(account);
-        let selected = self.snapshot.selected.as_ref().map(|key| key.engine_ref());
-        let platform = self.catalog.platform_provider_id.as_ref();
-        let custom = self.custom.as_ref();
-        let verified = account.is_some_and(|account| account.verified);
-        let selected_invalid = selected.as_ref().and_then(|reference| {
-            // A platform selection is suspended only on a verified account value.
-            let unverified_platform = Some(&reference.provider_id) == platform && !verified;
-            if unverified_platform { None } else { check_selected_model(reference, &ctx).err() }
-        });
-        let (default, preflight) = match account {
-            // Nothing account-dependent is decided before the facts of this epoch arrive.
-            None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
-            Some(account) => {
-                let default = resolve_default_model(&ctx);
-                let target = selected.clone().or_else(|| default_ref(&default));
-                let preflight = preflight_block_reason(target.as_ref(), &self.preflight_ctx(account));
-                (default, preflight)
-            }
-        };
-        let verdict =
-            send_verdict(self.snapshot.selected.as_ref(), selected_invalid, preflight, &default, platform, custom);
-        let variant_choices =
-            selected.or_else(|| default_ref(&default)).map(|target| model_variants(&target, &ctx)).unwrap_or_default();
-        self.snapshot.variant = resolve_active_variant(self.requested_variant.as_ref(), &variant_choices);
-        self.snapshot.variant_choices = variant_choices;
-        self.snapshot.choices = model_choices(&ctx, &self.traits);
-        self.snapshot.default = default;
-        self.snapshot.selected_invalid = selected_invalid;
-        self.snapshot.preflight = preflight;
-        self.snapshot.custom_projection = custom.map(CustomProvidersV1::projection_trigger);
-        self.snapshot.custom_providers = self.custom.clone();
-        (self.snapshot.executable_target, self.snapshot.send_block) = match verdict {
-            Ok(target) => (Some(target), None),
-            Err(block) => (None, Some(block)),
-        };
+        self.snapshot = self.snapshot_for(self.snapshot.selected.as_ref(), self.requested_variant.as_ref());
     }
 }
 

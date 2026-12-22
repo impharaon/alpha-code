@@ -13,17 +13,17 @@ use codepuppy_account::{
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
+    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
     WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::models::EngineModelRef;
+use codepuppy_contracts::models::{EngineModelRef, ModelKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{
     EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
     Sha256Digest,
 };
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
@@ -35,8 +35,8 @@ use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
-    PrefetchKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot, TranscriptPrefetchState,
-    TrustedBindingSet, ViewportKey,
+    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
+    SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
@@ -62,7 +62,7 @@ use crate::bindings::account::{self as account_binding, AccountGateway, GatewayE
 use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
-use crate::bindings::models::{self as models_binding, Reconciled, SendResult, SendTarget};
+use crate::bindings::models::{self as models_binding, SendCheck};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
@@ -200,6 +200,8 @@ pub enum HostError {
     CustomProvidersUnreadable,
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
+    #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
+    PromptRefused(DefiniteSendError),
     #[error("the background worker ended before the action finished; whether it took effect is not known")]
     Interrupted,
     #[error("the custom endpoint document could not be saved")]
@@ -302,6 +304,17 @@ enum HostJob {
     Extensions,
     /// The read of an authorised workspace file.
     PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
+    /// The prompt `message_id`, sent from the draft of `key`.
+    Prompt { key: DraftKey, message_id: MessageId },
+    /// The read-only check of a window's unconfirmed prompt.
+    Reconcile,
+}
+
+impl HostJob {
+    /// Whether the job talks to the engine about a prompt. Those run on their own lane.
+    const fn is_prompt(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Reconcile)
+    }
 }
 
 /// How a background job of the host ended.
@@ -328,6 +341,10 @@ enum HostOutcome {
         request: codepuppy_preview::PreviewRequestId,
         read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
     },
+    /// What sending a prompt came back with.
+    Prompt { key: DraftKey, message_id: MessageId, receipt: PromptReceipt },
+    /// What the read-only check of an unconfirmed prompt found.
+    Reconcile { key: DraftKey, message_id: MessageId, outcome: ReconcileOutcome },
     /// The worker ended before this job did: what it changed is read back, never assumed.
     Aborted(HostJob),
 }
@@ -491,6 +508,9 @@ struct HostCore {
     /// Approval decisions, custom endpoint saves, automation and extensions ledger changes and
     /// preview reads run on this lane, off the frame and input path.
     tasks: SerialLane<HostOutcome, JobTicket>,
+    /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
+    /// up neither the frame nor the jobs above, which engine events wait for.
+    prompts: SerialLane<HostOutcome, JobTicket>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
     locale: Locale,
@@ -673,6 +693,7 @@ impl DesktopHost {
             settings,
             settings_writer,
             tasks: SerialLane::start("codepuppy-host-worker", crate::runtime::DEFAULT_CAPACITY),
+            prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
             clock,
             ids,
             locale,
@@ -794,6 +815,8 @@ impl DesktopHost {
         self.core.borrow().settings.snapshot()
     }
 
+    /// The models domain's published snapshot. Its selection is the last pick of any window; what a
+    /// window shows and sends on is resolved from its own choice.
     pub fn models_snapshot(&self) -> ModelsSnapshot {
         self.core.borrow().models.snapshot().clone()
     }
@@ -802,7 +825,8 @@ impl DesktopHost {
         self.core.borrow().session.snapshot().clone()
     }
 
-    /// The status bar summary: a second read-only consumer of both projections.
+    /// The summary of the published snapshots: a second read-only consumer of both projections. Each
+    /// window's status bar shows the summary of its own model choice.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
         status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())

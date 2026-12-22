@@ -1,14 +1,15 @@
 //! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page,
-//! theme, locale, picker, page selections, typed drafts, input-method composition and the leases it
-//! holds. Nothing here is a business fact: every window reads the domains' published snapshots, so
-//! a commit in one window is what every window shows on its next frame, while what one window types
-//! or selects never reaches another.
+//! theme, locale, model choice, picker, page selections, typed drafts, input-method composition and
+//! the leases it holds. Nothing here is a business fact: every window reads the domains' published
+//! facts, so a commit in one window is what every window shows on its next frame, while what one
+//! window types or selects never reaches another.
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, AutomationId, CanonicalDirectory, SessionId, WindowId, WorkspaceId,
 };
+use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
 use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
@@ -157,6 +158,10 @@ pub(crate) struct WindowState {
     pub(crate) memory: WindowMemory,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
+    /// The model this window's user chose; without one the window sends on the default.
+    pub(crate) selected_model: Option<ModelKey>,
+    /// The reasoning variant this window's user asked for; it applies while the model lists it.
+    pub(crate) selected_variant: Option<ReasoningVariantId>,
     /// What the window typed into the open model picker's search field.
     pub(crate) picker_query: String,
     /// The Customization Center channel and entry the window selected.
@@ -193,6 +198,8 @@ impl WindowState {
             section: SettingsSectionTab::default(),
             memory: WindowMemory::default(),
             chat,
+            selected_model: None,
+            selected_variant: None,
             picker_query: String::new(),
             customization: CustomizationWindow::default(),
             automation: None,
@@ -214,6 +221,8 @@ impl WindowState {
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
         self.memory = WindowMemory::default();
+        self.selected_model = None;
+        self.selected_variant = None;
         self.picker_query.clear();
         self.customization = CustomizationWindow::default();
         self.automation = None;

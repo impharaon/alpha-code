@@ -1,9 +1,14 @@
 //! The stateful session domain service: drafts per window, workspace and session, and the
 //! admission of prompt submissions (design §4.2, §4.3).
 //!
-//! `submit_prompt` sends exactly once. An ambiguous outcome is reconciled read-only by the
+//! A submission is sent exactly once. An ambiguous outcome is reconciled read-only by the
 //! pre-minted message id; while unconfirmed, the draft and the message id are kept so a user
 //! retry reuses the same id and the engine admits the message at most once (S2).
+//!
+//! Sending is three steps, so the engine call can run off the frame: the service prepares a
+//! submission and records it as on its way, [`send_prepared`] calls the engine and touches no
+//! state, and the service settles what came back by message id. `submit_prompt` runs all three in
+//! place.
 //!
 //! The service also owns the session timelines. A user message the engine reports, live or in a
 //! history snapshot, proves its prompt was admitted: a kept submission with that id settles, and
@@ -37,7 +42,8 @@ pub enum SubmitOutcome {
     Admitted {
         session_id: Option<SessionId>,
         message_id: MessageId,
-        /// False when the draft was edited after the send and is therefore kept.
+        /// False when the draft was edited after the send and is therefore kept, or when the event
+        /// stream had already settled the submission.
         draft_cleared: bool,
     },
     Rejected {
@@ -50,6 +56,60 @@ pub enum SubmitOutcome {
         cause: AmbiguousSendCause,
         recovery: PromptRecoveryAction,
     },
+}
+
+/// A submission ready to go out: its content and ids, and the draft it was made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedPrompt {
+    key: DraftKey,
+    submission: PromptSubmissionSnapshot,
+    confirmed: Draft,
+}
+
+impl PreparedPrompt {
+    pub const fn submission(&self) -> &PromptSubmissionSnapshot {
+        &self.submission
+    }
+}
+
+/// What sending one submission came back with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptReceipt {
+    pub admission: PromptAdmission,
+    /// What the read-only check found; made only after an ambiguous admission.
+    pub probed: Option<ReconcileOutcome>,
+}
+
+impl PromptReceipt {
+    /// The send ended without an answer: it may have reached the engine or not.
+    pub const fn unanswered() -> Self {
+        let failure =
+            SendFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousSendCause::DurabilityUnconfirmed };
+        Self { admission: PromptAdmission::Rejected { failure }, probed: None }
+    }
+
+    /// Whether the engine definitely refused it: certain, whoever asks and whenever.
+    pub const fn definitely_refused(&self) -> bool {
+        matches!(self.admission, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
+    }
+}
+
+/// Sends `submission` once and, only when the outcome is ambiguous, checks it read-only by its
+/// message id. Never resends and touches no session state, so it can run on any thread.
+pub fn send_prepared(ports: &dyn Ports, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
+    let admission = ports.submit(submission);
+    let ambiguous = matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } });
+    let probed = ambiguous.then(|| probe_submission(ports, submission));
+    PromptReceipt { admission, probed }
+}
+
+/// Read-only check of a sent submission. One without a session id cannot be located, so its
+/// outcome stays unknown.
+pub fn probe_submission(ports: &dyn PromptReconcilePort, submission: &PromptSubmissionSnapshot) -> ReconcileOutcome {
+    match &submission.session_id {
+        Some(session) => ports.probe_admitted(session, &submission.message_id),
+        None => ReconcileOutcome::StillUnknown,
+    }
 }
 
 /// Owns the session drafts, submission state and timelines for one application instance.
@@ -179,8 +239,25 @@ impl SessionService {
         ports: &dyn Ports,
         ids: &dyn IdMintPort,
     ) -> Result<SubmitOutcome, DomainError> {
+        let prepared = self.prepare_prompt_submission(key, directory, origin, ids)?;
+        let submission = prepared.submission.clone();
+        self.begin_prompt_submission(prepared);
+        self.settle_prompt_submission(&submission.message_id, send_prepared(ports, &submission))
+    }
+
+    /// The submission the draft of `key` goes out as. Changes nothing: it counts as sent only from
+    /// [`Self::begin_prompt_submission`]. Unchanged content keeps its message id; while that very
+    /// submission is on its way there is nothing to send ([`DomainError::SubmissionInFlight`]).
+    pub fn prepare_prompt_submission(
+        &self,
+        key: &DraftKey,
+        directory: CanonicalDirectory,
+        origin: PromptOrigin,
+        ids: &dyn IdMintPort,
+    ) -> Result<PreparedPrompt, DomainError> {
         let draft = self.snapshot.drafts.get(key).cloned().ok_or(DomainError::NoDraft)?;
-        let previous = self.snapshot.latest_submission(key).map(|record| &record.submission);
+        let latest = self.snapshot.latest_submission(key);
+        let previous = latest.map(|record| &record.submission);
         let input = PromptInput {
             directory,
             session_id: key.session.clone(),
@@ -192,28 +269,61 @@ impl SessionService {
             variant: draft.variant.clone(),
         };
         let submission = prepare_submission(previous, input, ids)?;
-        let message_id = submission.message_id.clone();
-        self.supersede_latest(key, &message_id);
+        let in_flight = latest.is_some_and(|record| {
+            record.state == SubmissionState::Sending && record.submission.message_id == submission.message_id
+        });
+        if in_flight {
+            return Err(DomainError::SubmissionInFlight);
+        }
+        Ok(PreparedPrompt { key: key.clone(), submission, confirmed: draft })
+    }
 
-        let admission = ports.submit(&submission);
-        if !matches!(admission, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } }) {
-            // The file may have reached the engine: its transcript is no longer an orphan.
-            self.snapshot.media.mark_sent(key, &message_id);
+    /// Records that `prepared` is on its way to the engine. Its draft stays until it is settled.
+    pub fn begin_prompt_submission(&mut self, prepared: PreparedPrompt) {
+        let PreparedPrompt { key, submission, confirmed } = prepared;
+        let message_id = submission.message_id.clone();
+        self.supersede_latest(&key, &message_id);
+        let record = SubmissionRecord { key, submission, confirmed, state: SubmissionState::Sending };
+        self.snapshot.submissions.insert(message_id, record);
+    }
+
+    /// Applies what a send came back with to the submission it was for. The event stream may have
+    /// settled it first: what is already certain (admitted, or definitely refused) stays.
+    pub fn settle_prompt_submission(
+        &mut self,
+        message_id: &MessageId,
+        receipt: PromptReceipt,
+    ) -> Result<SubmitOutcome, DomainError> {
+        if self.snapshot.is_admitted(message_id) {
+            return self.settle_admitted(message_id);
         }
-        match admission {
-            PromptAdmission::Admitted => Ok(self.admit(key, submission, &draft)),
-            PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
-                self.keep(key, submission, draft, SubmissionState::Rejected { error });
-                Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
+        let failure = match receipt {
+            PromptReceipt { admission: PromptAdmission::Rejected { failure }, probed }
+                if probed != Some(ReconcileOutcome::Accepted) =>
+            {
+                failure
             }
-            PromptAdmission::Rejected { failure: SendFailure::Ambiguous { cause, .. } } => {
-                if probe(ports, &submission) == ReconcileOutcome::Accepted {
-                    return Ok(self.admit(key, submission, &draft));
-                }
-                self.keep(key, submission, draft, SubmissionState::Unconfirmed { cause });
-                Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) })
+            _ => return self.settle_admitted(message_id),
+        };
+        let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
+        let message_id = message_id.clone();
+        let error = match (failure, record.state) {
+            (SendFailure::Definite { error }, _) | (_, SubmissionState::Rejected { error }) => error,
+            (SendFailure::Ambiguous { cause, .. }, _) => {
+                record.state = SubmissionState::Unconfirmed { cause };
+                // The files may have reached the engine.
+                let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
+                self.mark_files_sent(&key, &message_id, &confirmed);
+                return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
+        };
+        record.state = SubmissionState::Rejected { error };
+        // One the user already replaced has nothing left to correct or reconcile and is dropped; the
+        // caller still learns of the refusal.
+        if self.snapshot.latest.get(&record.key) != Some(&message_id) {
+            self.snapshot.submissions.remove(&message_id);
         }
+        Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
     /// Read-only check of a kept submission by its message id. Never resends.
@@ -226,13 +336,35 @@ impl SessionService {
             return Ok(ReconcileOutcome::Accepted);
         }
         let record = self.snapshot.submissions.get(message_id).ok_or(DomainError::UnknownSubmission)?;
-        let outcome = probe(ports, &record.submission);
-        if outcome == ReconcileOutcome::Accepted
-            && let Some(record) = self.snapshot.submissions.remove(message_id)
-        {
-            self.record_admitted(&record.key, &record.submission, &record.confirmed);
+        let outcome = probe_submission(ports, &record.submission);
+        self.settle_reconcile_probe(message_id, outcome)
+    }
+
+    /// Applies what a read-only check found: only an accepted submission changes anything.
+    pub fn settle_reconcile_probe(
+        &mut self,
+        message_id: &MessageId,
+        outcome: ReconcileOutcome,
+    ) -> Result<ReconcileOutcome, DomainError> {
+        if outcome == ReconcileOutcome::Accepted {
+            self.settle_admitted(message_id)?;
         }
         Ok(outcome)
+    }
+
+    /// The new-chat slot `slot` became `session`: the submissions sent to that session from the
+    /// slot now belong to the session's own draft.
+    pub fn bind_submissions(&mut self, slot: &DraftKey, session: &SessionId) {
+        let bound = DraftKey { session: Some(session.clone()), ..slot.clone() };
+        for record in self.snapshot.submissions.values_mut() {
+            if &record.key == slot && record.submission.session_id.as_ref() == Some(session) {
+                record.key = bound.clone();
+            }
+        }
+        let follows = self.snapshot.latest_submission(slot).is_some_and(|record| record.key == bound);
+        if follows && let Some(latest) = self.snapshot.latest.remove(slot) {
+            self.snapshot.latest.insert(bound, latest);
+        }
     }
 
     fn edit_draft(&mut self, key: DraftKey, edit: impl FnOnce(&mut Draft)) {
@@ -319,8 +451,7 @@ impl SessionService {
         }
         match admission {
             PromptAdmission::Admitted => {
-                let record = self.snapshot.submissions.remove(message_id).ok_or(DomainError::UnknownSubmission)?;
-                self.record_admitted(&record.key, &record.submission, &record.confirmed);
+                self.settle_admitted(message_id)?;
             }
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
@@ -349,15 +480,25 @@ impl SessionService {
         }
     }
 
-    fn keep(&mut self, key: &DraftKey, submission: PromptSubmissionSnapshot, confirmed: Draft, state: SubmissionState) {
-        let record = SubmissionRecord { key: key.clone(), submission, confirmed, state };
-        self.snapshot.submissions.insert(record.submission.message_id.clone(), record);
+    /// The submission was admitted, or the event stream already said so.
+    fn settle_admitted(&mut self, message_id: &MessageId) -> Result<SubmitOutcome, DomainError> {
+        if let Some(session) = self.snapshot.admitted_in(message_id) {
+            let (session_id, message_id) = (Some(session.clone()), message_id.clone());
+            return Ok(SubmitOutcome::Admitted { session_id, message_id, draft_cleared: false });
+        }
+        let record = self.snapshot.submissions.remove(message_id).ok_or(DomainError::UnknownSubmission)?;
+        let draft_cleared = self.record_admitted(&record.key, &record.submission, &record.confirmed);
+        let PromptSubmissionSnapshot { session_id, message_id, .. } = record.submission;
+        Ok(SubmitOutcome::Admitted { session_id, message_id, draft_cleared })
     }
 
-    fn admit(&mut self, key: &DraftKey, submission: PromptSubmissionSnapshot, confirmed: &Draft) -> SubmitOutcome {
-        self.snapshot.submissions.remove(&submission.message_id);
-        let draft_cleared = self.record_admitted(key, &submission, confirmed);
-        SubmitOutcome::Admitted { session_id: submission.session_id, message_id: submission.message_id, draft_cleared }
+    /// The files of a submission may have reached the engine: their transcripts are no longer
+    /// orphans. A draft whose files changed since holds other ones too, so nothing is marked.
+    fn mark_files_sent(&mut self, key: &DraftKey, message_id: &MessageId, confirmed: &Draft) {
+        let unchanged = self.snapshot.drafts.get(key).is_some_and(|draft| draft.attachments == confirmed.attachments);
+        if unchanged {
+            self.snapshot.media.mark_sent(key, message_id);
+        }
     }
 
     /// Records the admitted message once in the session projection and clears the draft of
@@ -373,19 +514,12 @@ impl SessionService {
         if self.snapshot.latest.get(key) == Some(message_id) {
             self.snapshot.latest.remove(key);
         }
+        self.mark_files_sent(key, message_id, confirmed);
         let cleared = self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);
         }
         cleared
-    }
-}
-
-/// A submission without a session id cannot be located, so its outcome stays unknown.
-fn probe(ports: &dyn PromptReconcilePort, submission: &PromptSubmissionSnapshot) -> ReconcileOutcome {
-    match &submission.session_id {
-        Some(session) => ports.probe_admitted(session, &submission.message_id),
-        None => ReconcileOutcome::StillUnknown,
     }
 }

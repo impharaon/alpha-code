@@ -154,6 +154,7 @@ pub fn props(
             .collect();
     }
     props.submission = match key.and_then(|key| session.latest_submission(key)).map(|record| record.state) {
+        Some(SessionSubmission::Sending) => SubmissionState::Sending,
         Some(SessionSubmission::Unconfirmed { .. }) => SubmissionState::Reconciling,
         Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
         None => SubmissionState::Idle,

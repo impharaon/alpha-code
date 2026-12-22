@@ -165,12 +165,13 @@ impl DesktopHost {
         let core = &mut *guard;
         let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
         // Every queued settings, memory, policy, approval, automation, extensions and endpoint
-        // write lands before the writers count as drained.
+        // write lands before the writers count as drained, and every accepted prompt has been
+        // handed to the engine, which reports for itself.
         let ready = core.settings_writer.finish();
         core.absorb(ready);
         let ready = core.app.memory.finish();
         core.absorb_memory(ready);
-        core.finish_jobs();
+        core.finish_all();
         core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
         core.generation += 1;
         Ok(generation)
@@ -220,7 +221,7 @@ impl DesktopHost {
                 core.absorb(ready);
                 let ready = core.app.memory.finish();
                 core.absorb_memory(ready);
-                core.finish_jobs();
+                core.finish_all();
                 // The extensions ledger is a database the host holds open: it is closed before the
                 // wipe, so nothing of it survives or is written back, and opened clean after.
                 core.reopen_extensions(core.extensions.source.unopened());

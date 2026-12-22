@@ -3,7 +3,8 @@
 //! open the picker, theme and pick settings sections independently while both draw the one
 //! committed settings document; a cold start without a chosen workspace opens no chat (the data
 //! root is never a workspace) until a link names one; and a closed window gives back only the
-//! leases it held.
+//! leases it held. Work that leaves the frame (decisions, ledger changes, prompts) ends by name under
+//! the identity that asked for it, and each window sends on the model it picked.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/wave1.rs"]
@@ -21,8 +22,10 @@ use codepuppy_contracts::entities::{
     ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, SessionId, ToolOrigin,
 };
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptAdmission;
+use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::runtime::TaskSubmitError;
 use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -475,4 +478,243 @@ fn always_is_remembered_for_the_project_that_asked_whichever_window_answers() {
     press(&mut rt1, &approval_part_key("conversation/approval", "allow-once"));
     assert!(pending(&host).is_empty());
     assert_eq!(rules(), before);
+}
+
+/// Each window sends on the model it shows: what another window picks never changes it.
+#[test]
+fn two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows() {
+    let root = TempRoot::new("c1-models", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let (first, second) = (host.open_window(Surface::Models), host.open_window(Surface::Models));
+    let (w1, w2) = (first.window(), second.window());
+    let mut rt1 = runtime(first, false);
+    let mut rt2 = runtime(second, false);
+    let fable = model_key(ModelSource::Platform, PLATFORM, "fable");
+    let deepseek = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+
+    host.picker_action(w1, PickerAction::Select(fable.clone())).unwrap();
+    host.picker_action(w2, PickerAction::Select(deepseek.clone())).unwrap();
+    for (window, text) in [(w1, "from window one"), (w2, "from window two")] {
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+    }
+    refresh(&mut rt1);
+    refresh(&mut rt2);
+    press(&mut rt1, "models/send");
+    press(&mut rt2, "models/send");
+    let sent: Vec<_> = transport.submitted().into_iter().map(|sent| (sent.text, sent.model)).collect();
+    assert_eq!(
+        sent,
+        [
+            (String::from("from window one"), Some(fable.engine_ref())),
+            (String::from("from window two"), Some(deepseek.engine_ref())),
+        ]
+    );
+
+    // A model window two cannot send on blocks window two, and only its status bar says so.
+    host.picker_action(w2, PickerAction::Select(model_key(ModelSource::Byok, BYOK, "withdrawn"))).unwrap();
+    for window in [w1, w2] {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("again"))).unwrap();
+    }
+    refresh(&mut rt1);
+    refresh(&mut rt2);
+    assert_ne!(host.presented(w1).unwrap().status, host.presented(w2).unwrap().status);
+    press(&mut rt2, "models/send");
+    assert_eq!(transport.submitted().len(), 2, "a window without a usable model sends nothing");
+    press(&mut rt1, "models/send");
+    let sent = transport.submitted();
+    assert_eq!((sent.len(), &sent[2].model), (3, &Some(fable.engine_ref())), "window one still sends on its own");
+
+    // A window opened later starts on the default, not on what another window picked.
+    let third = host.open_window(Surface::Models).window();
+    host.conversation_action(third, ConversationAction::EditDraft(String::from("third"))).unwrap();
+    host.conversation_action(third, ConversationAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!(transport.submitted()[3].model, Some(fable.engine_ref()));
+}
+
+/// The engine answers a prompt slowly: the press that sent it returns at once, every window keeps
+/// working, engine events are taken, and the prompt is admitted once under the id it left with.
+#[test]
+fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() {
+    let root = TempRoot::new("c1-slow", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let (first, second) = (host.open_window(Surface::Models), host.open_window(Surface::Conversation));
+    let (w1, w2) = (first.window(), second.window());
+    let mut rt1 = runtime(first, false);
+    let mut rt2 = runtime(second, false);
+    host.conversation_action(w1, ConversationAction::EditDraft(String::from("take your time"))).unwrap();
+    refresh(&mut rt1);
+
+    let gate = transport.hold();
+    press_only(&mut rt1, "models/send");
+    gate.wait_entered(1);
+    let admitted =
+        |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
+    assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
+    assert_eq!(host.draft(w1), "take your time", "the draft stays until the engine admitted it");
+    assert_eq!(host.job_error(w1), None);
+
+    // Window two types and draws, and takes an approval request, while the prompt is on its way.
+    press_only(&mut rt2, feature_conversation::COMPOSER);
+    rt2.key(codepuppy_ui::host::KeyEvent {
+        key: codepuppy_ui::host::Key::Text(String::from("meanwhile")),
+        mods: codepuppy_ui::host::Mods::NONE,
+    });
+    rt2.frame(0.0);
+    assert_eq!(host.draft(w2), "meanwhile");
+    let session = SessionId::new("ses_other").unwrap();
+    host.open_chat_session(w2, Some(session.clone())).unwrap();
+    ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
+    assert_eq!(pending(&host), [request("apr_meanwhile")]);
+    assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
+    // Pressing send again sends nothing again: this very prompt is already on its way.
+    press_only(&mut rt1, "models/send");
+    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+
+    gate.open();
+    host.flush_background();
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(admitted(&host), [sent[0].message_id.clone()]);
+    assert_eq!(host.chat(w1).unwrap().session, sent[0].session_id, "the new chat is the session it started");
+    assert_eq!(host.draft(w1), "");
+    assert!(host.timeline().elapsed_nanos(StartupMilestone::FirstMessageAdmitted).is_some());
+}
+
+/// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
+/// ends, every prompt it had accepted stays checkable and none is sent again.
+#[test]
+fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
+    let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let shell = host.open_window(Surface::Models);
+    let window = shell.window();
+    let mut rt = runtime(shell, false);
+    let type_in = |text: String| host.conversation_action(window, ConversationAction::EditDraft(text)).unwrap();
+
+    let gate = transport.hold();
+    type_in(String::from("first"));
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    gate.wait_entered(1);
+    let mut waiting = 0;
+    let refused = loop {
+        type_in(format!("waiting {waiting}"));
+        match host.conversation_action(window, ConversationAction::Send) {
+            Ok(()) => waiting += 1,
+            Err(error) => break error,
+        }
+        assert!(waiting <= 1000, "the queue is bounded");
+    };
+    assert_eq!(refused, HostError::Busy(TaskSubmitError::QueueFull));
+    let accepted = host.session_snapshot().submissions.len();
+    assert_eq!(accepted, waiting + 1, "the refused prompt was never on its way");
+    rt.frame(0.0);
+    press_only(&mut rt, "models/send");
+    assert_eq!(host.job_error(window), Some(refused), "the window that pressed send says why");
+    assert_eq!(host.draft(window), format!("waiting {waiting}"));
+
+    // The worker ends inside the first send; whatever was behind it was not sent by anyone else.
+    transport.die.store(true, std::sync::atomic::Ordering::SeqCst);
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.pending_background_jobs(), 0);
+    let session = host.session_snapshot();
+    assert_eq!(session.unsettled().count(), accepted, "each stays open for the read-only check");
+    assert!(session.admitted.is_empty());
+    assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
+    let gone = Err(HostError::Busy(TaskSubmitError::WorkerStopped));
+    assert_eq!(host.conversation_action(window, ConversationAction::Send), gone);
+    assert_eq!(host.draft(window), format!("waiting {waiting}"));
+}
+
+/// The account changes while a prompt is on its way: the answer the earlier account got is not the
+/// new one's. The draft and the prompt's id stay, and only the read-only check settles it.
+#[test]
+fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_again() {
+    let root = TempRoot::new("c1-switch", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let mut world = World::new(clock());
+    let transport = ScriptedTransport::new(Vec::new(), vec![codepuppy_session::ReconcileOutcome::Accepted]);
+    world.prompts = Some(transport.clone());
+    let host = start_host(&composition, signed_out_config(), &world);
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    world.gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+
+    let window = host.open_window(Surface::Models).window();
+    host.picker_action(window, PickerAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    host.conversation_action(window, ConversationAction::EditDraft(String::from("under account a"))).unwrap();
+    let gate = transport.hold();
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    gate.wait_entered(1);
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    gate.open();
+    host.flush_background();
+    let sent = transport.submitted();
+    let session = host.session_snapshot();
+    assert_eq!(session.unsettled().map(|record| &record.submission).collect::<Vec<_>>(), [&sent[0]]);
+    assert_eq!((host.draft(window).as_str(), host.chat(window).unwrap().session), ("under account a", None));
+
+    host.conversation_action(window, ConversationAction::ReconcileNow).unwrap();
+    host.flush_background();
+    assert_eq!((transport.submitted().len(), transport.probe_count()), (1, 1));
+    assert_eq!(host.chat(window).unwrap().session, sent[0].session_id);
+    assert_eq!(host.draft(window), "");
+}
+
+/// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of
+/// the first, whose draft is gone by then, is named in the window; the second starts the session the
+/// window shows; the third follows it there and is admitted once, whoever reports it first.
+#[test]
+fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() {
+    use codepuppy_contracts::session::{DefiniteSendError, SendFailure};
+    use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, MessageRole, TimelineEvent};
+    let root = TempRoot::new("c1-replaced", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let refused = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::InvalidRequest) };
+    let transport = ScriptedTransport::new(vec![refused], Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let window = host.open_window(Surface::Models).window();
+    let gate = transport.hold();
+    for text in ["one", "two", "three"] {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from(text))).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+    }
+    assert_eq!(host.job_error(window), None);
+
+    gate.release(2);
+    gate.wait_entered(3);
+    host.poll_background();
+    let sent = transport.submitted();
+    assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
+    assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
+    assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
+    assert_eq!(host.draft(window), "three", "the draft of the prompt still on its way moved along");
+
+    // The event stream reports the third before its own answer arrives.
+    let session = sent[1].session_id.clone().unwrap();
+    let message_id = sent[2].message_id.clone();
+    let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+    let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
+    assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
+    assert_eq!(host.draft(window), "");
+    let settled = host.session_snapshot();
+    assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
+    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.session_snapshot(), settled, "its own answer changes nothing more");
+    assert_eq!(transport.submitted().len(), 3);
 }

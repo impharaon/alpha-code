@@ -1,11 +1,13 @@
-//! Background lanes of the host: settings writes, memory jobs and the host lane for approvals,
-//! custom endpoint saves, automation and extensions ledger changes and preview reads. Results are applied only when a
-//! window polls (or an off-frame caller waits), each under the window and fence it was asked for.
+//! Background lanes of the host: settings writes, memory jobs, the host lane for approvals, custom
+//! endpoint saves, automation and extensions ledger changes and preview reads, and the prompt lane
+//! for sends and their read-only checks. Results are applied only when a window polls (or an
+//! off-frame caller waits), each under the window and fence it was asked for.
 //!
 //! One rule holds for every host lane receipt: what it says about an identity (approval requests,
 //! an answer, a window's failure) and the views it read are taken only while the fence it was asked
 //! under is still the current one. The fence advance itself runs on the same lane, after every
-//! older job, and publishes what those were not allowed to.
+//! older job, and publishes what those were not allowed to. A prompt is settled by its message id
+//! under the account it was sent for: an engine that restarted since does not lose its answer.
 
 use super::*;
 
@@ -94,8 +96,8 @@ impl HostCore {
         true
     }
 
-    /// Hands `work` to the background lane as `job`, tagged with `window` and the current fence. A
-    /// full or stopped lane refuses at once; the work never runs on this thread.
+    /// Hands `work` to the lane of `job`, tagged with `window` and the current fence. A full or
+    /// stopped lane refuses at once; the work never runs on this thread.
     pub(super) fn submit_job(
         &mut self,
         window: Option<WindowId>,
@@ -103,7 +105,8 @@ impl HostCore {
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
-        self.tasks.submit((tag, job), work)
+        let lane = if job.is_prompt() { &mut self.prompts } else { &mut self.tasks };
+        lane.submit((tag, job), work)
     }
 
     /// Applies the background jobs that ended, in submission order. Returns whether any did.
@@ -175,7 +178,15 @@ impl HostCore {
                 }
                 None
             }
-            HostOutcome::Aborted(job) => self.job_aborted(job, desk_current),
+            HostOutcome::Prompt { key, message_id, receipt } => {
+                self.prompt_ended(&tag, &key, &message_id, receipt);
+                None
+            }
+            HostOutcome::Reconcile { key, message_id, outcome } => {
+                self.reconcile_ended(&tag, &key, &message_id, outcome);
+                None
+            }
+            HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
         // A failure is shown until a later press of the window is accepted: older work finishing
         // well says nothing about it. An identity that has gone reports nothing.
@@ -189,7 +200,7 @@ impl HostCore {
 
     /// The worker ended before `job` did. What the job changed is read back from where it writes;
     /// nothing is run again.
-    fn job_aborted(&mut self, job: HostJob, desk_current: bool) -> Option<HostError> {
+    fn job_aborted(&mut self, tag: &ReceiptTag, job: HostJob, desk_current: bool) -> Option<HostError> {
         match job {
             HostJob::CustomProviders { seq } => {
                 let unknown = MutationFailure::Ambiguous {
@@ -218,6 +229,13 @@ impl HostCore {
                 self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
                 return None;
             }
+            // It may have reached the engine: the composer offers the read-only check.
+            HostJob::Prompt { key, message_id } => {
+                self.prompt_ended(tag, &key, &message_id, PromptReceipt::unanswered());
+                return None;
+            }
+            // The prompt is as unconfirmed as before; it can be checked again.
+            HostJob::Reconcile => {}
         }
         Some(HostError::Interrupted)
     }
@@ -250,9 +268,17 @@ impl HostCore {
         self.extensions.view = extensions;
     }
 
-    /// Waits for every queued background job and applies the results. Never from a press handler:
-    /// programmatic calls, engine events, a data clear, tests and shutdown use it, so nothing they
-    /// do can overtake a queued job.
+    /// Waits for every prompt on its way, then for every other queued job. For a data clear, tests
+    /// and shutdown: engine events use [`Self::finish_jobs`], so a slow prompt never holds them up.
+    pub(super) fn finish_all(&mut self) {
+        let ended = self.prompts.finish();
+        self.absorb_jobs(ended);
+        self.finish_jobs();
+    }
+
+    /// Waits for every queued job of the host lane and applies the results. Never from a press
+    /// handler: programmatic calls, engine events, a data clear, tests and shutdown use it, so
+    /// nothing they do can overtake a queued job.
     pub(super) fn finish_jobs(&mut self) {
         self.submit_due_fence();
         let ended = self.tasks.finish();
@@ -304,7 +330,9 @@ impl DesktopHost {
         let ready = core.app.memory.drain();
         let memory = core.absorb_memory(ready);
         let ended = core.tasks.drain();
-        core.absorb_jobs(ended) || memory || settings
+        let jobs = core.absorb_jobs(ended);
+        let ended = core.prompts.drain();
+        core.absorb_jobs(ended) || jobs || memory || settings
     }
 
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.
@@ -314,12 +342,12 @@ impl DesktopHost {
         core.absorb_memory(ready);
     }
 
-    /// Waits for every queued settings write and memory job. Never called from a frame: tests,
-    /// the headless smoke run and shutdown use it.
+    /// Waits for every queued settings write, memory job, host job and prompt. Never called from a
+    /// frame: tests, the headless smoke run and shutdown use it.
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
-        self.core.borrow_mut().finish_jobs();
+        self.core.borrow_mut().finish_all();
     }
 
     /// Memory jobs queued and not yet absorbed.
@@ -327,9 +355,11 @@ impl DesktopHost {
         self.core.borrow().app.memory.pending()
     }
 
-    /// Policy, approval, automation, extensions, custom endpoint and preview jobs queued and not yet absorbed.
+    /// Approval, automation, extensions, custom endpoint and preview jobs, prompts and their checks
+    /// accepted and not yet absorbed.
     pub fn pending_background_jobs(&self) -> usize {
-        self.core.borrow().tasks.pending()
+        let core = self.core.borrow();
+        core.tasks.pending() + core.prompts.pending()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

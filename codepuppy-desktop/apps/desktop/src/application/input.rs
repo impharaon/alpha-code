@@ -75,7 +75,10 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };
-            feature_models::edit_search(&core.picker_props(state), edit)
+            feature_models::edit_search(
+                &models_binding::picker_props(&core.window_models(window), &state.picker_query),
+                edit,
+            )
         };
         // Changing the search text cannot fail.
         self.picker_action(window, action).ok();

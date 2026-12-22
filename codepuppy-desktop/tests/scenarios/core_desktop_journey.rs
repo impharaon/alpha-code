@@ -801,6 +801,8 @@ fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_writte
     press(&mut rt, COMPOSER);
     type_text(&mut rt, "没发出去的草稿");
     let host = host_of(&rt);
+    let gone = model_key(codepuppy_contracts::models::ModelSource::Custom, "gone", "m1");
+    host.picker_action(window, feature_models::PickerAction::Select(gone)).unwrap();
     assert_eq!(host.pending_approvals().len(), 1);
     assert!(host.models_snapshot().custom_providers.is_some());
 
@@ -823,6 +825,15 @@ fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_writte
     refresh(&mut rt);
     host_of(&rt).flush_background();
     assert_eq!(std::fs::read_dir(&root.path).unwrap().count(), 0, "nothing held before the clear is written back");
+
+    // The model the window had picked went too: once the engine is back, the window is where one that
+    // never picked anything is.
+    write_engine_models(&composition, &[(BYOK, "deepseek-chat")]);
+    host_of(&rt).refresh_models().unwrap();
+    refresh(&mut rt);
+    let host = host_of(&rt);
+    let fresh = runtime(host.open_window(Surface::Conversation), false).state.window();
+    assert_eq!(host.presented(window).unwrap().status, host.presented(fresh).unwrap().status);
 }
 
 #[test]

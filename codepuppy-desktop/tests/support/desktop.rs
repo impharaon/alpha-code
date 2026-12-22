@@ -171,9 +171,20 @@ pub struct ScriptedTransport {
     pub probes: Mutex<VecDeque<ReconcileOutcome>>,
     pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub probed: Mutex<Vec<(SessionId, MessageId)>>,
+    /// While set, every submission waits its turn here before it is answered.
+    pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// The next submission ends the thread it runs on.
+    pub die: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedTransport {
+    /// Holds every later submission at a gate the test steps, like an engine that answers slowly.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     pub fn new(admissions: Vec<PromptAdmission>, probes: Vec<ReconcileOutcome>) -> Arc<ScriptedTransport> {
         Arc::new(ScriptedTransport {
             admissions: Mutex::new(admissions.into()),
@@ -198,6 +209,12 @@ pub fn ambiguous(cause: AmbiguousCause) -> PromptAdmission {
 impl PromptTransportPort for ScriptedTransport {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.submitted.lock().unwrap().push(submission.clone());
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let die = self.die.swap(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!die, "the submission ends its thread, as the test asked");
         self.admissions.lock().unwrap().pop_front().unwrap_or(PromptAdmission::Admitted)
     }
 }

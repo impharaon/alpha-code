@@ -47,6 +47,7 @@ fn window_error(error: &HostError) -> Message {
         }
         HostError::CustomProvidersUnreadable => Message::SettingsErrorReadFailed,
         HostError::NoWorkspace => Message::WorkspaceChoose,
+        HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
         HostError::Preview(PreviewError::NotAuthorised) => Message::WorkspacePreviewNotAuthorised,
         HostError::Preview(_) => Message::WorkspacePreviewFailed,

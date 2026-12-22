@@ -16,6 +16,7 @@ impl HostCore {
             return;
         }
         chat.session = Some(session.clone());
+        self.session.bind_submissions(sent_from, &session);
         let bound = DraftKey { session: Some(session), ..sent_from.clone() };
         if let Some(left) = self.session.snapshot().drafts.get(sent_from).cloned() {
             // Moving a draft between keys cannot fail; each step only replaces a field.
@@ -30,6 +31,149 @@ impl HostCore {
             self.drain_session_effects();
         }
         self.generation += 1;
+    }
+
+    /// The models domain's facts resolved for the choice `window` made: what its pages show, its
+    /// status bar says and its sends run on. A window without a choice of its own is on the default.
+    pub(super) fn window_models(&self, window: WindowId) -> ModelsSnapshot {
+        let state = self.windows.get(&window);
+        let selected = state.and_then(|state| state.selected_model.as_ref());
+        let variant = state.and_then(|state| state.selected_variant.as_ref());
+        self.models.snapshot_for(selected, variant)
+    }
+
+    /// `window` picked `model`. A reasoning variant it asked for before stays only if the new model
+    /// lists it. The models domain hears of the last pick of any window.
+    fn choose_model(&mut self, window: WindowId, model: ModelKey) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        state.summary.picker_open = false;
+        if state.selected_model.as_ref() != Some(&model) {
+            state.selected_variant = self.models.snapshot_for(Some(&model), state.selected_variant.as_ref()).variant;
+            state.selected_model = Some(model.clone());
+        }
+        // Selecting only replaces the explicit choice; it cannot fail.
+        self.models.apply(ModelsCommand::Select(model)).ok();
+    }
+
+    /// Sends the draft of `key` on the model `window` shows. What stops it is decided here and
+    /// nothing is queued then; the engine itself is called on the prompt lane, once. The draft stays
+    /// until the engine admitted it, so a full or stopped lane loses nothing.
+    fn submit_prompt(
+        &mut self,
+        window: WindowId,
+        key: DraftKey,
+        directory: CanonicalDirectory,
+        delivery: PromptDelivery,
+    ) -> Result<(), HostError> {
+        let models = self.window_models(window);
+        let draft = models_binding::draft_text(self.session.snapshot(), &key);
+        let checked = models_binding::check_send(&models, draft);
+        let stopped = match (&checked, &self.server.prompts) {
+            (SendCheck::Nothing, _) => return Ok(()),
+            (SendCheck::Blocked(reason), _) => Some(SendNotice::Blocked(*reason)),
+            (SendCheck::Ready { .. }, None) => Some(SendNotice::EngineOffline),
+            (SendCheck::Ready { .. }, Some(_)) => None,
+        };
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.transient = stopped;
+        }
+        let (SendCheck::Ready { model, variant }, Some(prompts)) = (checked, self.server.prompts.clone()) else {
+            return Ok(());
+        };
+        self.session.apply(codepuppy_session::Command::SetDraftModel {
+            key: key.clone(),
+            model: Some(model),
+            variant,
+        })?;
+        let origin = PromptOrigin::for_followup(delivery);
+        let prepared = match self.session.prepare_prompt_submission(&key, directory, origin, self.ids.as_ref()) {
+            Ok(prepared) => prepared,
+            // Pressed again while this very prompt is on its way.
+            Err(SessionError::SubmissionInFlight) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let submission = prepared.submission().clone();
+        let message_id = submission.message_id.clone();
+        let job = HostJob::Prompt { key: key.clone(), message_id: message_id.clone() };
+        self.submit_job(Some(window), job, move || HostOutcome::Prompt {
+            key,
+            message_id,
+            receipt: codepuppy_session::send_prepared(prompts.as_ref(), &submission),
+        })?;
+        self.session.begin_prompt_submission(prepared);
+        Ok(())
+    }
+
+    /// Checks the last submission of `key` read-only, on the prompt lane. Never resends.
+    fn submit_reconcile(&mut self, window: WindowId, key: DraftKey) -> Result<(), HostError> {
+        let Some(prompts) = self.server.prompts.clone() else { return Ok(()) };
+        let Some(record) = self.session.snapshot().latest_submission(&key) else { return Ok(()) };
+        let submission = record.submission.clone();
+        let message_id = submission.message_id.clone();
+        self.submit_job(Some(window), HostJob::Reconcile, move || HostOutcome::Reconcile {
+            key,
+            message_id,
+            outcome: codepuppy_session::probe_submission(prompts.as_ref(), &submission),
+        })?;
+        Ok(())
+    }
+
+    /// Settles the prompt `message_id` by what its send came back with. The answer counts for the
+    /// account it was sent under, whichever engine generation runs now. After an account change only
+    /// a definite refusal is taken as it is; anything else leaves the outcome open for the read-only
+    /// check, and nothing is sent again.
+    pub(super) fn prompt_ended(
+        &mut self,
+        tag: &ReceiptTag,
+        key: &DraftKey,
+        message_id: &MessageId,
+        receipt: PromptReceipt,
+    ) {
+        let same_account = tag.fence.account_epoch == self.fence().account_epoch;
+        let receipt = if same_account || receipt.definitely_refused() { receipt } else { PromptReceipt::unanswered() };
+        // A submission the session domain no longer holds went with a data clear.
+        let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
+        match outcome {
+            SubmitOutcome::Admitted { .. } => self.prompt_admitted(tag.window, key, message_id),
+            SubmitOutcome::Rejected { error, .. } => {
+                // The draft it left from has been replaced, so no page still holds this refusal.
+                let unseen = !self.session.snapshot().submissions.contains_key(message_id);
+                let state = tag.window.and_then(|window| self.windows.get_mut(&window));
+                if unseen
+                    && same_account
+                    && let Some(state) = state
+                {
+                    state.job_error = Some(HostError::PromptRefused(error));
+                }
+            }
+            SubmitOutcome::Unconfirmed { .. } => {}
+        }
+    }
+
+    /// Settles the prompt `message_id` by what its read-only check found under the same account.
+    pub(super) fn reconcile_ended(
+        &mut self,
+        tag: &ReceiptTag,
+        key: &DraftKey,
+        message_id: &MessageId,
+        outcome: ReconcileOutcome,
+    ) {
+        if tag.fence.account_epoch != self.fence().account_epoch {
+            return;
+        }
+        if self.session.settle_reconcile_probe(message_id, outcome) == Ok(ReconcileOutcome::Accepted) {
+            self.prompt_admitted(tag.window, key, message_id);
+        }
+    }
+
+    /// The engine admitted `message_id`, sent from the draft of `key`: the first send of a new chat
+    /// started its session, and the window it was sent from now shows it.
+    fn prompt_admitted(&mut self, window: Option<WindowId>, key: &DraftKey, message_id: &MessageId) {
+        self.mark(StartupMilestone::FirstMessageAdmitted);
+        let session = self.session.snapshot().admitted_in(message_id).cloned();
+        if let (Some(window), Some(session)) = (window, session) {
+            self.bind_new_session(window, key, session);
+        }
     }
 
     /// Keeps each custom endpoint's key flag in step with the BYOK key table.
@@ -144,10 +288,6 @@ impl HostCore {
         Err(failure)
     }
 
-    pub(super) fn picker_props(&self, state: &WindowState) -> feature_models::PickerProps {
-        models_binding::picker_props(self.models.snapshot(), &state.picker_query)
-    }
-
     /// Reads the custom endpoint document into the models domain. A missing document leaves the
     /// engine's registrations in charge; a document that cannot be read or admitted is reported and
     /// left as it is (see [`CustomListState`]).
@@ -173,15 +313,15 @@ impl HostCore {
         window: WindowId,
         state: &WindowState,
         settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
     ) -> feature_models::ViewProps {
-        let models = self.models.snapshot();
         let key = self.draft_key(window);
         // A blocked-send notice is shown only while the models domain still blocks for it.
         let transient = state.transient.filter(|notice| match notice {
             SendNotice::Blocked(reason) => models.send_block == Some(*reason),
             _ => true,
         });
-        models_binding::props(
+        let mut props = models_binding::props(
             models,
             self.session.snapshot(),
             key.as_ref(),
@@ -189,7 +329,10 @@ impl HostCore {
             state.summary.picker_open,
             state.preedit.clone(),
             transient,
-        )
+        );
+        // The picker searches with the window's query.
+        props.picker = state.summary.picker_open.then(|| models_binding::picker_props(models, &state.picker_query));
+        props
     }
 }
 
@@ -216,14 +359,14 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let mut props = core.models_props(window, state, &settings);
-            props.picker = state.summary.picker_open.then(|| core.picker_props(state));
+            let props = core.models_props(window, state, &settings, &core.window_models(window));
             feature_models::intent_action(&props, intent)
         };
         action.map_or(Ok(()), |action| self.models_action(window, action))
     }
 
-    /// Forwards a model picker action to the models domain; the search text stays in the window.
+    /// Applies a model picker action. The search text and the choice stay in the window, and the
+    /// models domain hears of the choice; custom endpoints are the models domain's.
     pub fn picker_action(&self, window: WindowId, action: PickerAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -231,12 +374,9 @@ impl DesktopHost {
         core.generation += 1;
         match action {
             PickerAction::SetSearchQuery(query) => state.picker_query = query,
-            PickerAction::Select(model) => {
-                state.summary.picker_open = false;
-                // Selecting only replaces the explicit choice; it cannot fail.
-                core.models.apply(ModelsCommand::Select(model)).ok();
-            }
+            PickerAction::Select(model) => core.choose_model(window, model),
             PickerAction::SelectVariant(variant) => {
+                state.selected_variant.clone_from(&variant);
                 core.models.apply(ModelsCommand::SelectVariant(variant)).ok();
             }
             PickerAction::ToggleCustomProvider { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
@@ -300,11 +440,7 @@ impl DesktopHost {
                 return Ok(());
             }
             ModelsAction::Select(model) => {
-                // Selecting only replaces the explicit choice; it cannot fail.
-                core.models.apply(ModelsCommand::Select(model)).ok();
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.summary.picker_open = false;
-                }
+                core.choose_model(window, model);
                 return Ok(());
             }
             _ => {}
@@ -323,48 +459,11 @@ impl DesktopHost {
                 return Ok(models_binding::append_draft(&mut core.session, &key, &typed)?);
             }
             ModelsAction::DeleteBackward => return Ok(models_binding::delete_backward(&mut core.session, &key)?),
-            ModelsAction::Reconcile => {
-                let prompts = core.server.prompts.as_deref();
-                if let Some(Reconciled { outcome: ReconcileOutcome::Accepted, session }) =
-                    models_binding::reconcile(&mut core.session, &key, prompts)?
-                {
-                    core.mark(StartupMilestone::FirstMessageAdmitted);
-                    if let Some(session) = session {
-                        core.bind_new_session(window, &key, session);
-                    }
-                }
-                return Ok(());
-            }
+            ModelsAction::Reconcile => return core.submit_reconcile(window, key),
             ModelsAction::Send => followup(&settings),
             ModelsAction::SendWith(delivery) => delivery,
         };
-        let target = SendTarget { key: &key, directory: &directory, delivery };
-        let result = models_binding::send(
-            core.models.snapshot(),
-            &mut core.session,
-            target,
-            core.server.prompts.as_deref(),
-            core.ids.as_ref(),
-        )?;
-        match result {
-            SendResult::Nothing => {}
-            SendResult::Stopped(notice) => {
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.transient = Some(notice);
-                }
-            }
-            SendResult::Submitted { admitted } => {
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.transient = None;
-                }
-                if let Some(session) = admitted {
-                    core.mark(StartupMilestone::FirstMessageAdmitted);
-                    // The first send of a new chat started this session; the window now shows it.
-                    core.bind_new_session(window, &key, session);
-                }
-            }
-        }
-        Ok(())
+        core.submit_prompt(window, key, directory, delivery)
     }
 
     /// What the start found in the custom endpoint document.

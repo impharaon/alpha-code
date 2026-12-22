@@ -68,23 +68,20 @@ fn corrupt_document_is_read_verbatim_and_never_quarantined() {
 
 #[test]
 fn platform_sealer_and_credential_file_store_roundtrip_and_reject_tampering_without_side_effects() {
-    use std::sync::Arc;
     use codepuppy_account::{ByokKeyTable, CredentialRecord, Ports as AccountPorts};
     use codepuppy_contracts::models::ProviderId;
     use codepuppy_contracts::primitives::Redacted;
-    use codepuppy_platform::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
     use codepuppy_platform::OsSecretSource;
+    use codepuppy_platform::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
+    use std::sync::Arc;
 
     let root = Root::new("sealer-roundtrip");
     let keys = Arc::new(InMemoryMasterKeyStore::new());
     let label = KeyStoreLabel::new("codepuppy.test", "dev-root").unwrap();
     let sealer = Arc::new(PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
-    let composed = codepuppy_desktop::compose_with_sealer(
-        &root.layout(),
-        &EngineStorageRoots::IsolatedUnderDataRoot,
-        sealer,
-    )
-    .unwrap();
+    let composed =
+        codepuppy_desktop::compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer)
+            .unwrap();
 
     let provider = ProviderId::new("deepseek").unwrap();
     let mut table = ByokKeyTable::default();

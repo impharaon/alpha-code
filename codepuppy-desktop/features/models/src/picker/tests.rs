@@ -9,6 +9,7 @@ use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
 
 use super::*;
+use crate::FeatureAction;
 
 fn key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
     ModelKey { source, provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
@@ -383,9 +384,9 @@ fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
     assert_eq!(element(&english, "models/picker-recovery").label.as_deref(), Some("Sign in to Code Puppy"));
 }
 
-#[test]
-fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_lists() {
-    let page = crate::ViewProps {
+/// The composer page with the picker open and drawn.
+fn page() -> crate::ViewProps {
+    crate::ViewProps {
         readiness: Readiness::Ready,
         rows: Vec::new(),
         selected: None,
@@ -397,7 +398,56 @@ fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_li
         followup: codepuppy_contracts::session::PromptDelivery::Queue,
         notice: None,
         picker: Some(props()),
-    };
+    }
+}
+
+#[test]
+fn every_picker_press_arrives_through_the_page_entry_as_a_picker_action() {
+    let lab = ProviderId::new("lab").unwrap();
+    let presses = [
+        (
+            UiIntent::Choose { listbox: "models/picker-list-custom", index: 1 },
+            PickerAction::Select(key(ModelSource::Custom, "lab", "glm-5")),
+        ),
+        (UiIntent::Choose { listbox: "models/variant", index: 0 }, PickerAction::SelectVariant(None)),
+        (
+            UiIntent::Choose { listbox: "models/custom-enabled", index: 0 },
+            PickerAction::ToggleCustomProvider { provider_id: lab.clone(), enabled: false },
+        ),
+        (UiIntent::Choose { listbox: "models/custom-enabled", index: 1 }, PickerAction::RemoveCustomProvider(lab)),
+        (UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND), PickerAction::AddCustomProvider),
+    ];
+    let closed = crate::ViewProps { picker_open: false, ..page() };
+    let plain = crate::ViewProps { picker: None, ..page() };
+    for (intent, action) in presses {
+        assert_eq!(crate::intent_action(&page(), intent), Some(FeatureAction::Picker(action)), "{intent:?}");
+        for undrawn in [&closed, &plain] {
+            assert_eq!(crate::intent_action(undrawn, intent), None, "no picker is drawn: {intent:?}");
+        }
+    }
+}
+
+#[test]
+fn an_open_picker_leaves_the_page_controls_their_own_actions() {
+    for (command, action) in [
+        ("models.picker.toggle", FeatureAction::TogglePicker),
+        ("conversation.send", FeatureAction::Send),
+        ("conversation.reconcile", FeatureAction::Reconcile),
+    ] {
+        assert_eq!(crate::intent_action(&page(), UiIntent::Command(command)), Some(action), "{command}");
+    }
+    for (what, intent) in [
+        ("an unavailable model", UiIntent::Choose { listbox: "models/picker-list-platform", index: 0 }),
+        ("the shell's sign-in", UiIntent::Command("account.sign-in")),
+        ("another page's list", UiIntent::Choose { listbox: "settings/followup", index: 0 }),
+    ] {
+        assert_eq!(crate::intent_action(&page(), intent), None, "{what}");
+    }
+}
+
+#[test]
+fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_lists() {
+    let page = page();
     let tree = crate::view(&page);
     assert_eq!(tree.validate(), Ok(()));
     assert_eq!(I18nCatalog::new(Locale::ZhCn).missing_keys(&tree), Vec::<&str>::new());

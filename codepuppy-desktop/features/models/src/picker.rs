@@ -308,8 +308,9 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
 }
 
 /// The picker action a rendered control asks for, or `None` when the intent is not this view's
-/// (the recovery button's sign-in and account commands are the shell's).
-pub fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Option<PickerAction> {
+/// (the recovery button's sign-in and account commands are the shell's). Callers outside this
+/// feature reach it through [`crate::intent_action`], as [`crate::FeatureAction::Picker`].
+pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Option<PickerAction> {
     match intent {
         UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::AddCustomProvider),
         UiIntent::Command(_) => None,

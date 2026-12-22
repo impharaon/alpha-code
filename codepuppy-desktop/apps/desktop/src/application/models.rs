@@ -212,24 +212,17 @@ impl DesktopHost {
         core.models.replace_source(Box::new(SharedRegistration(source))).cloned()
     }
 
-    /// A press on the models page: the open picker's controls first, then the page's own.
+    /// A press on the models page, its open picker included.
     pub fn models_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let (picker, action) = {
+        let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let picker = state
-                .summary
-                .picker_open
-                .then(|| feature_models::picker_intent_action(&core.picker_props(state), intent))
-                .flatten();
             let settings = core.settings.shared_snapshot();
-            (picker, feature_models::intent_action(&core.models_props(window, state, &settings), intent))
+            let mut props = core.models_props(window, state, &settings);
+            props.picker = state.summary.picker_open.then(|| core.picker_props(state));
+            feature_models::intent_action(&props, intent)
         };
-        match (picker, action) {
-            (Some(picker), _) => self.picker_action(window, picker),
-            (None, Some(action)) => self.models_action(window, action),
-            (None, None) => Ok(()),
-        }
+        action.map_or(Ok(()), |action| self.models_action(window, action))
     }
 
     /// Forwards a model picker action to the models domain; the search text stays in the window.
@@ -291,6 +284,9 @@ impl DesktopHost {
     /// Forwards a models page action to the models and session domains. Drafts and sends belong
     /// to the chat the window shows: its workspace and session slot.
     pub fn models_action(&self, window: WindowId, action: ModelsAction) -> Result<(), HostError> {
+        if let ModelsAction::Picker(action) = action {
+            return self.picker_action(window, action);
+        }
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         if !core.windows.contains_key(&window) {
@@ -324,7 +320,7 @@ impl DesktopHost {
             .ok_or(HostError::NoWorkspace)?;
         let settings = core.settings.shared_snapshot();
         let delivery = match action {
-            ModelsAction::TogglePicker | ModelsAction::Select(_) => return Ok(()),
+            ModelsAction::TogglePicker | ModelsAction::Select(_) | ModelsAction::Picker(_) => return Ok(()),
             ModelsAction::AppendDraft(typed) => {
                 return Ok(models_binding::append_draft(&mut core.session, &key, &typed)?);
             }

@@ -13,7 +13,7 @@ pub mod picker;
 
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, CustomProviderRow, PickerAction, PickerProps, PickerRow, RecoveryLink, SEARCH_KEY,
-    SearchEdit, edit_search, matches_query, picker_intent_action,
+    SearchEdit, edit_search, matches_query,
 };
 
 /// Accessibility key of the draft text box; the shell routes typed text to it while focused.
@@ -88,10 +88,17 @@ pub enum FeatureAction {
     SendWith(PromptDelivery),
     /// Check the unconfirmed submission read-only; never resends.
     Reconcile,
+    /// What a control of the open searchable picker asks for.
+    Picker(PickerAction),
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {
     props.rows.iter().filter(move |row| row.key.source == source)
+}
+
+/// The searchable picker this page draws now: given, and open. Only a drawn picker takes presses.
+fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
+    props.picker.as_ref().filter(|_| props.picker_open)
 }
 
 fn notice_node(notice: SendNotice) -> Node {
@@ -120,7 +127,7 @@ pub fn view(props: &ViewProps) -> Node {
         command: Command::ModelPickerToggle.id_str(),
         enabled: props.readiness == Readiness::Ready,
     }];
-    if let (true, Some(picker)) = (props.picker_open, props.picker.as_ref()) {
+    if let Some(picker) = drawn_picker(props) {
         children.push(picker::view_picker(picker));
     } else if props.picker_open {
         for (source, list_key, option_key) in LIST_KEYS {
@@ -192,8 +199,12 @@ pub fn view(props: &ViewProps) -> Node {
     Node::Column { key: "models/root", children }
 }
 
-/// The page action a rendered control asks for, or `None` when the intent is not this page's.
+/// The page action a rendered control asks for, or `None` when the intent is not this page's. The
+/// controls of the open searchable picker come first and arrive as [`FeatureAction::Picker`].
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = drawn_picker(props).and_then(|picker| picker::picker_intent_action(picker, intent)) {
+        return Some(FeatureAction::Picker(action));
+    }
     match intent {
         UiIntent::Command(id) => match Command::from_id_str(id)? {
             Command::ModelPickerToggle => Some(FeatureAction::TogglePicker),

@@ -7,6 +7,9 @@
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
 //! * [`governance`]: the one projection of each package's runtime state (AC-14).
+//!
+//! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
+//! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
 #![forbid(unsafe_code)]
 
 pub mod admission;
@@ -17,7 +20,7 @@ mod sha256;
 pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};
-use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
 /// One installed package as recorded in the ledger.
@@ -45,8 +48,26 @@ pub enum Command {
 pub enum DomainError {
     #[error("the package is not installed in this scope")]
     NotInstalled,
+    /// The ledger refused the transaction; nothing was written.
     #[error("the ledger transaction failed")]
     Ledger(StorageFailure),
+    /// The transaction may or may not have been written. The ledger is read back to find out; the
+    /// change is never sent again blindly.
+    #[error("the ledger transaction is not confirmed")]
+    LedgerUnconfirmed { correlation_id: String, cause: AmbiguousCause },
+    /// Host-code attempts are recorded by [`supervisor::HostCodeSupervisor`], not in the ledger's
+    /// installed rows.
+    #[error("host-code attempts are settled by the host-code supervisor")]
+    HostCodeSupervised,
+}
+
+impl From<MutationFailure<StorageFailure>> for DomainError {
+    fn from(value: MutationFailure<StorageFailure>) -> Self {
+        match value {
+            MutationFailure::Definite { error } => Self::Ledger(error),
+            MutationFailure::Ambiguous { correlation_id, cause } => Self::LedgerUnconfirmed { correlation_id, cause },
+        }
+    }
 }
 
 /// Ledger transactions.
@@ -59,13 +80,151 @@ pub trait Ports: Send + Sync {
     ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
+/// Carries out `command` on the installed packages of `snapshot`.
+///
+/// A package that is not installed in the named scope is refused before the ledger is asked. The
+/// snapshot changes only once the ledger confirmed the commit, so after a refused or unconfirmed
+/// one it still shows the last confirmed state.
+pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Ports) -> Result<(), DomainError> {
+    match command {
+        Command::SetEnabled { id, scope, enabled } => {
+            let package = snapshot
+                .installed
+                .iter_mut()
+                .find(|package| package.id == id && package.scope == scope)
+                .ok_or(DomainError::NotInstalled)?;
+            ports.commit_enabled(&id, &scope, enabled)?;
+            package.enabled = enabled;
+            Ok(())
+        }
+        Command::HostCodeSettled { .. } => Err(DomainError::HostCodeSupervised),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::sync::Mutex;
+
+    use codepuppy_contracts::entities::ProjectId;
+    use codepuppy_contracts::primitives::Sha256Digest;
+
     use super::*;
+
+    /// A ledger that records every commit it is asked for and answers `result`.
+    struct Ledger {
+        result: Result<(), MutationFailure<StorageFailure>>,
+        commits: Mutex<Vec<(PackageId, InstallScope, bool)>>,
+    }
+
+    impl Ledger {
+        fn answering(result: Result<(), MutationFailure<StorageFailure>>) -> Self {
+            Self { result, commits: Mutex::new(Vec::new()) }
+        }
+
+        fn commits(&self) -> Vec<(PackageId, InstallScope, bool)> {
+            self.commits.lock().unwrap().clone()
+        }
+    }
+
+    impl Ports for Ledger {
+        fn commit_enabled(
+            &self,
+            id: &PackageId,
+            scope: &InstallScope,
+            enabled: bool,
+        ) -> Result<(), MutationFailure<StorageFailure>> {
+            self.commits.lock().unwrap().push((id.clone(), scope.clone(), enabled));
+            self.result.clone()
+        }
+    }
+
+    fn id(name: &str) -> PackageId {
+        PackageId::new(name).unwrap()
+    }
+
+    fn project(name: &str) -> InstallScope {
+        InstallScope::Project { project_id: ProjectId::new(name).unwrap() }
+    }
+
+    /// `codepuppy:office` switched on both globally and in one project.
+    fn installed() -> Snapshot {
+        let package = |scope| InstalledPackage {
+            id: id("codepuppy:office"),
+            scope,
+            content: ContentDigest::new(Sha256Digest::from_bytes([7; 32])),
+            enabled: true,
+        };
+        Snapshot { installed: vec![package(InstallScope::Global), package(project("prj_1"))] }
+    }
+
+    fn set_enabled(name: &str, scope: InstallScope, enabled: bool) -> Command {
+        Command::SetEnabled { id: id(name), scope, enabled }
+    }
 
     #[test]
     fn snapshot_starts_empty() {
         assert!(Snapshot::default().installed.is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_commit_switches_only_the_package_of_the_named_scope() {
+        let ledger = Ledger::answering(Ok(()));
+        let mut snapshot = installed();
+        let command = set_enabled("codepuppy:office", project("prj_1"), false);
+        assert_eq!(apply_command(&mut snapshot, command, &ledger), Ok(()));
+        assert_eq!(ledger.commits(), [(id("codepuppy:office"), project("prj_1"), false)]);
+        let mut expected = installed();
+        expected.installed[1].enabled = false;
+        assert_eq!(snapshot, expected, "the global install of the same package stays on");
+    }
+
+    #[test]
+    fn a_package_not_installed_in_the_scope_never_reaches_the_ledger() {
+        for command in [
+            set_enabled("codepuppy:unknown", InstallScope::Global, false),
+            set_enabled("codepuppy:office", project("prj_2"), false),
+        ] {
+            let ledger = Ledger::answering(Ok(()));
+            let mut snapshot = installed();
+            assert_eq!(apply_command(&mut snapshot, command, &ledger), Err(DomainError::NotInstalled));
+            assert!(ledger.commits().is_empty());
+            assert_eq!(snapshot, installed());
+        }
+    }
+
+    #[test]
+    fn a_failed_or_unconfirmed_commit_keeps_its_cause_and_the_last_confirmed_snapshot() {
+        let unconfirmed = MutationFailure::Ambiguous {
+            correlation_id: String::from("tx-9"),
+            cause: AmbiguousCause::DurabilityUnconfirmed,
+        };
+        for (failure, error) in [
+            (MutationFailure::definite(StorageFailure::StorageFull), DomainError::Ledger(StorageFailure::StorageFull)),
+            (
+                unconfirmed,
+                DomainError::LedgerUnconfirmed {
+                    correlation_id: String::from("tx-9"),
+                    cause: AmbiguousCause::DurabilityUnconfirmed,
+                },
+            ),
+        ] {
+            let ledger = Ledger::answering(Err(failure));
+            let mut snapshot = installed();
+            let command = set_enabled("codepuppy:office", InstallScope::Global, false);
+            assert_eq!(apply_command(&mut snapshot, command, &ledger), Err(error));
+            assert_eq!(ledger.commits().len(), 1, "asked once, never sent again");
+            assert_eq!(snapshot, installed());
+        }
+    }
+
+    #[test]
+    fn a_host_code_settlement_is_refused_by_name_instead_of_being_dropped() {
+        let ledger = Ledger::answering(Ok(()));
+        let mut snapshot = installed();
+        let command = Command::HostCodeSettled { attempt: HostCodeAttemptId::new("attempt-1").unwrap(), crashed: true };
+        assert_eq!(apply_command(&mut snapshot, command, &ledger), Err(DomainError::HostCodeSupervised));
+        assert!(ledger.commits().is_empty());
+        assert_eq!(snapshot, installed());
     }
 }

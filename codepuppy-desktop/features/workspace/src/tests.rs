@@ -528,14 +528,26 @@ fn a_terminal_that_ended_says_so_keeps_its_text_and_takes_nothing() {
 }
 
 #[test]
-fn the_row_that_counts_unlisted_entries_opens_nothing() {
+fn the_row_that_counts_unlisted_entries_lists_the_next_batch_while_there_is_one() {
     let mut props = page();
-    props.files.push(item("+12", 0, FileNodeKind::Omitted));
+    let omitted = |path: &str, name: &str, more| FileTreeItemView {
+        name: name.to_owned(),
+        ..item(path, 1, FileNodeKind::Omitted { more })
+    };
+    let rows = [omitted("src/", "… +12", true), omitted("", "… +7", true), omitted("docs/", "… +1", false)];
+    props.files.extend(rows);
     let choices: Vec<Choice> =
         props.files.iter().map(|row| Choice::text(FILE_OPTION_KEY, file_label(row), false, true)).collect();
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let row = a11y(&rt, &option_key(&choices, 3));
-    assert_eq!((row.label(), row.is_disabled()), (Some("+12"), true));
-    assert_eq!(press(&mut rt, &option_key(&choices, 3)), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 3 }), None);
+    for (index, label, folder) in [(3, "  … +12", "src"), (4, "  … +7", "")] {
+        let row = a11y(&rt, &option_key(&choices, index));
+        assert_eq!((row.label(), row.is_disabled()), (Some(label), false));
+        let intent = press(&mut rt, &option_key(&choices, index)).unwrap();
+        let more = FeatureAction::LoadMoreFiles { folder: folder.to_owned() };
+        assert_eq!(intent_action(&props, intent), Some(more));
+    }
+    // What no listing can name offers nothing.
+    assert!(a11y(&rt, &option_key(&choices, 5)).is_disabled());
+    assert_eq!(press(&mut rt, &option_key(&choices, 5)), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 5 }), None);
 }

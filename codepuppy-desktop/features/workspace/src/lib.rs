@@ -84,8 +84,11 @@ pub enum FileNodeKind {
         expanded: bool,
     },
     File,
-    /// Says how many entries of a long folder are not listed; it opens nothing.
-    Omitted,
+    /// Says how many entries of a long folder are not listed. Pressing it lists the next batch, as
+    /// long as there are `more` that can be listed.
+    Omitted {
+        more: bool,
+    },
 }
 
 /// One visible row of the file tree, in display order.
@@ -357,6 +360,10 @@ pub enum FeatureAction {
         path: String,
         expand: bool,
     },
+    /// List the next batch of a long folder; an empty path names the workspace's own.
+    LoadMoreFiles {
+        folder: String,
+    },
     /// Open the file in the preview pane.
     OpenFile {
         path: String,
@@ -478,7 +485,7 @@ fn file_label(item: &FileTreeItemView) -> String {
     let marker = match item.kind {
         FileNodeKind::Folder { expanded: true } => "▾ ",
         FileNodeKind::Folder { expanded: false } => "▸ ",
-        FileNodeKind::File | FileNodeKind::Omitted => "",
+        FileNodeKind::File | FileNodeKind::Omitted { .. } => "",
     };
     let dirty = if item.dirty { " ●" } else { "" };
     format!("{indent}{marker}{}{dirty}", item.name)
@@ -493,7 +500,8 @@ fn file_tree(props: &ViewProps) -> Vec<Node> {
         .iter()
         .map(|item| {
             let selected = props.selected_file.as_deref() == Some(item.path.as_str());
-            Choice::text(FILE_OPTION_KEY, file_label(item), selected, item.kind != FileNodeKind::Omitted)
+            let enabled = item.kind != FileNodeKind::Omitted { more: false };
+            Choice::text(FILE_OPTION_KEY, file_label(item), selected, enabled)
         })
         .collect();
     let mut nodes = vec![Node::Listbox { key: FILES_KEY, message: Message::WorkspaceFileTreeLabel.key(), choices }];
@@ -755,7 +763,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                     Some(FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded })
                 }
                 FileNodeKind::File => Some(FeatureAction::OpenFile { path: item.path.clone() }),
-                FileNodeKind::Omitted => None,
+                // The row's path is its folder's with nothing after the separator.
+                FileNodeKind::Omitted { more } => more.then(|| FeatureAction::LoadMoreFiles {
+                    folder: item.path.strip_suffix('/').unwrap_or(&item.path).to_owned(),
+                }),
             })
         }
         UiIntent::Choose { listbox: CHANGES_KEY, index } if open && props.tab == WorkspaceTab::Changes => {

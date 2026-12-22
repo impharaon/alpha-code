@@ -104,6 +104,10 @@ pub struct WorkspaceWindow {
     pub tab: feature_workspace::WorkspaceTab,
     /// Paths of the folders the window expanded in the file tree.
     pub expanded_folders: BTreeSet<String>,
+    /// Entries the window asked to list of long folders, by path; the others keep the first batch.
+    pub folder_limits: BTreeMap<String, usize>,
+    /// Rows the window asked the whole tree to hold; less than the first batch asks for nothing.
+    pub tree_row_limit: usize,
     pub selected_file: Option<String>,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,

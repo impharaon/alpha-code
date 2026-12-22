@@ -70,7 +70,7 @@ pub fn tree_items(rows: Vec<TreeRow>) -> Vec<FileTreeItemView> {
         let (name, kind) = match row.kind {
             TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
             TreeRowKind::File => (row.name, FileNodeKind::File),
-            TreeRowKind::Omitted(count) => (format!("… +{count}"), FileNodeKind::Omitted),
+            TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
         };
         FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected: false }
     };
@@ -209,7 +209,7 @@ mod tests {
             row("src", 0, TreeRowKind::Folder),
             row("src/src", 1, TreeRowKind::Folder),
             row("src/src/main.rs", 2, TreeRowKind::File),
-            row("src/", 1, TreeRowKind::Omitted(3)),
+            row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
             row("README.md", 0, TreeRowKind::File),
         ]);
         let seen = |expanded: &[&str]| -> Vec<String> {

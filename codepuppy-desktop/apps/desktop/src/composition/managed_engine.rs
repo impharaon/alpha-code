@@ -41,11 +41,11 @@ use codepuppy_engine::{
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::byok_adapter;
 use codepuppy_platform::{
-    HostTarget, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_runtimes,
+    HostTarget, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
+use codepuppy_storage::{PolicyJsonStores, relative_path, resolve_data_layout};
 
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
@@ -101,7 +101,7 @@ impl EngineInstall {
     /// The installation packaged with the application around `executable`, under the same names.
     /// `None` when there is no such program.
     pub fn packaged(executable: &Path) -> Option<Self> {
-        packaged_runtimes(executable).map(|runtimes| Self::in_runtimes(&runtimes))
+        packaged_resources(executable).map(|own| Self::in_runtimes(&own.join(relative_path(LayoutKey::Runtimes))))
     }
 
     fn in_runtimes(runtimes: &Path) -> Self {

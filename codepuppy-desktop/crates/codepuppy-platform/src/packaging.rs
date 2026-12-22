@@ -12,17 +12,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// The folder of packaged runtimes, in the application's resources.
-const RUNTIMES: &str = "runtimes";
-
-/// Where the application around `executable` carries its runtimes. The program is taken where it really
+/// Where the application around `executable` carries its resources. The program is taken where it really
 /// is, so a link to it leads to the same place. `None` when it is not there.
-pub fn packaged_runtimes(executable: &Path) -> Option<PathBuf> {
+pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
     // Windows names a canonical path in a form that not every program takes, and its own is absolute.
     let program = if cfg!(windows) { executable.to_path_buf() } else { std::fs::canonicalize(executable).ok()? };
     let folder = program.parent()?;
     let contents = folder.parent().filter(|contents| folder.ends_with("MacOS") && contents.ends_with("Contents"));
-    Some(contents.map_or_else(|| folder.to_path_buf(), |contents| contents.join("Resources")).join(RUNTIMES))
+    Some(contents.map_or_else(|| folder.to_path_buf(), |contents| contents.join("Resources")))
 }
 
 /// The program that runs now, as the operating system names it.
@@ -122,15 +119,15 @@ mod tests {
     }
 
     #[test]
-    fn an_application_finds_its_runtimes_in_its_bundle_or_beside_the_program() {
+    fn an_application_finds_its_resources_in_its_bundle_or_beside_the_program() {
         let base = scratch("layouts");
         let bundled = program(&base.0.join("Code Puppy.app/Contents/MacOS/codepuppy-desktop"));
-        assert_eq!(packaged_runtimes(&bundled), Some(base.0.join("Code Puppy.app/Contents/Resources/runtimes")));
+        assert_eq!(packaged_resources(&bundled), Some(base.0.join("Code Puppy.app/Contents/Resources")));
         let flat = program(&base.0.join("Code Puppy/codepuppy-desktop"));
-        assert_eq!(packaged_runtimes(&flat), Some(base.0.join("Code Puppy/runtimes")));
+        assert_eq!(packaged_resources(&flat), Some(base.0.join("Code Puppy")));
         // Only the whole shape of a bundle is one.
         let lookalike = program(&base.0.join("other/MacOS/codepuppy-desktop"));
-        assert_eq!(packaged_runtimes(&lookalike), Some(base.0.join("other/MacOS/runtimes")));
+        assert_eq!(packaged_resources(&lookalike), Some(base.0.join("other/MacOS")));
     }
 
     #[cfg(unix)]
@@ -140,8 +137,8 @@ mod tests {
         let bundled = program(&base.0.join("App.app/Contents/MacOS/codepuppy-desktop"));
         let link = base.0.join("codepuppy");
         std::os::unix::fs::symlink(&bundled, &link).unwrap();
-        assert_eq!(packaged_runtimes(&link), Some(base.0.join("App.app/Contents/Resources/runtimes")));
-        assert_eq!(packaged_runtimes(&base.0.join("missing")), None);
+        assert_eq!(packaged_resources(&link), Some(base.0.join("App.app/Contents/Resources")));
+        assert_eq!(packaged_resources(&base.0.join("missing")), None);
     }
 
     fn descriptor(library: &str, entry_point: &str) -> Result<WindowsLauncherDescriptor, LauncherDescriptorError> {

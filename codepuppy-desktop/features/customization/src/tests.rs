@@ -116,6 +116,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
         RuntimeStatus::Disabled,
         RuntimeStatus::PendingReload,
         RuntimeStatus::NeedsAuth,
+        RuntimeStatus::NeedsConsent,
         RuntimeStatus::NeedsProjectTrust,
         RuntimeStatus::Quarantined,
     ] {
@@ -269,6 +270,32 @@ fn connector_rows_show_transport_and_authorization() {
     }
     let skills_props = ViewProps { selected: Some(item("pkg.review")), ..skills() };
     assert_eq!(intent_action(&skills_props, UiIntent::Command(TEST_CONNECTION_COMMAND)), None, "skills are not tested");
+}
+
+#[test]
+fn consent_authorization_and_project_trust_are_told_apart_by_their_badge() {
+    for (status, chinese, english) in [
+        (RuntimeStatus::NeedsAuth, "需要授权后才能使用", "Needs authorization before use"),
+        (RuntimeStatus::NeedsConsent, "需要确认权限后才能使用", "Needs permission confirmation before use"),
+        (
+            RuntimeStatus::NeedsProjectTrust,
+            "这个项目自带扩展，你允许后才会加载",
+            "This project includes its own extensions. They load only after you allow them.",
+        ),
+    ] {
+        for (locale, label) in [(Locale::ZhCn, chinese), (Locale::EnUs, english)] {
+            let props = ViewProps {
+                installed: vec![card("pkg.guard", "守护", status)],
+                selected: Some(item("pkg.guard")),
+                ..skills()
+            };
+            let rt = runtime(props, locale);
+            let badge = a11y(&rt, "customization/detail-status");
+            assert_eq!((badge.role(), badge.label()), (A11yRole::Status, Some(label)), "{status:?}");
+            assert_eq!(format!("{:?}", a11y(&rt, "customization/detail-enabled").toggled()), "Some(True)");
+            assert_eq!(absent(&rt, "customization/detail-authorize"), status != RuntimeStatus::NeedsAuth);
+        }
+    }
 }
 
 #[test]

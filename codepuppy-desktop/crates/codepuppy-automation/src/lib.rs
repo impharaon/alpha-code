@@ -169,6 +169,11 @@ pub trait AutomationStoragePort: Send + Sync {
     fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
+/// Engine and storage operations the automation domain needs.
+pub trait Ports: AutomationEnginePort + AutomationStoragePort {}
+
+impl<T: AutomationEnginePort + AutomationStoragePort> Ports for T {}
+
 /// The ports one automation operation uses.
 #[derive(Clone, Copy)]
 pub struct AutomationContext<'a> {

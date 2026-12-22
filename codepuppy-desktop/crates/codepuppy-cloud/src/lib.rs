@@ -155,5 +155,10 @@ pub trait CloudTransportPort: Send + Sync {
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding;
 }
 
+/// Storage, transport and account-epoch operations the cloud domain needs.
+pub trait Ports: CloudStoragePorts + CloudTransportPort + AccountEpochPort {}
+
+impl<T: CloudStoragePorts + CloudTransportPort + AccountEpochPort> Ports for T {}
+
 #[cfg(test)]
 mod tests;

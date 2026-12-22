@@ -20,6 +20,13 @@ use crate::{
     TurnOutcome,
 };
 
+/// Compile check: any type with both automation ports is a [`crate::Ports`], usable as `dyn Ports`.
+const _: () = {
+    fn _ports<T: AutomationEnginePort + AutomationStoragePort>(t: &T) -> &dyn crate::Ports {
+        t
+    }
+};
+
 /// The automation state file in memory.
 #[derive(Default)]
 pub(crate) struct MemoryStorage {

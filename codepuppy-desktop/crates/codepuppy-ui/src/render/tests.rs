@@ -311,6 +311,48 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
 }
 
 #[test]
+fn a_text_box_is_published_as_a_text_input_that_holds_the_focus_of_its_field() {
+    const SEARCH: &str = "conversation/search";
+    const OPENS_WITH: &str = "settings/open-files-with";
+    let input = |key, value: &str, editable| Node::TextInput {
+        key,
+        label_message: "settings.open-files-with",
+        value: value.to_owned(),
+        placeholder_message: "settings.open-files-with.default",
+        editable,
+    };
+    let tree = Node::Column {
+        key: "page/fields",
+        children: vec![
+            Node::Textbox {
+                key: COMPOSER,
+                message: "conversation.composer.label",
+                value: String::from("第一行\n第二行"),
+                preedit: Some(String::from("ni")),
+            },
+            input(SEARCH, "", true),
+            input(OPENS_WITH, "", false),
+        ],
+    };
+    let mut rt = runtime(Page::new(tree));
+    let label = I18nCatalog::new(Locale::ZhCn).text_or_key("conversation.composer.label").to_owned();
+    let composer = a11y(&rt, COMPOSER);
+    assert_eq!((composer.role(), composer.label()), (A11yRole::TextInput, Some(label.as_str())));
+    assert_eq!(composer.value(), Some("第一行\n第二行"), "the open composition is not yet part of the text");
+    for (key, read_only) in [(COMPOSER, false), (SEARCH, false), (OPENS_WITH, true)] {
+        let node = a11y(&rt, key);
+        assert_eq!((node.role(), node.is_read_only()), (A11yRole::TextInput, read_only), "{key}");
+        // Keyboard focus and the reader's focus are on the same field.
+        tab_to(&mut rt, key);
+        let tree = rt.accessibility_tree();
+        let node_of = |id| tree.nodes.iter().find(|(known, _)| *known == id).map(|(_, node)| node).unwrap();
+        let focused = node_of(tree.focus);
+        let read = focused.active_descendant().map_or(focused, node_of);
+        assert_eq!((read.author_id(), read.role()), (Some(key), A11yRole::TextInput), "{key}");
+    }
+}
+
+#[test]
 fn virtual_list_rows_announce_their_place_in_the_whole_list() {
     let rt = runtime(Page::new(conversation(RiskClassification::Mid, true)));
     let list = a11y(&rt, TIMELINE);

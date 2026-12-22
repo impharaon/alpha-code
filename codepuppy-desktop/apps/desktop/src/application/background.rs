@@ -127,6 +127,7 @@ impl HostCore {
             LaneName::Control => &mut self.controls,
             LaneName::Account => &mut self.accounts,
             LaneName::Cloud => &mut self.clouds,
+            LaneName::Folder => &mut self.folders,
             LaneName::Engine => &mut self.engine_reads,
         }
     }
@@ -230,6 +231,16 @@ impl HostCore {
                 }
                 None
             }
+            HostOutcome::Models { engine, custom } => {
+                self.models_restored(engine, custom);
+                None
+            }
+            HostOutcome::Folder(found) => {
+                if let Some(window) = tag.window {
+                    self.folder_found(window, found);
+                }
+                None
+            }
             HostOutcome::SessionRead { session, read } => {
                 self.session_read(session, current.then_some(read).flatten().map(|read| *read));
                 None
@@ -296,6 +307,17 @@ impl HostCore {
             HostJob::Account => self.publish_account(),
             // The runs stay unread, and a dispatch says that the cloud is not available.
             HostJob::Cloud => {}
+            // The stored endpoints are not known, so no edit may replace them.
+            HostJob::Models => {
+                self.custom.list = CustomListState::Unreadable;
+                self.models_known();
+            }
+            HostJob::Folder => {
+                if let Some(window) = tag.window {
+                    self.folder_found(window, Err(HostError::Interrupted));
+                }
+                return None;
+            }
             HostJob::SessionRead { session } => {
                 self.session_read(session, None);
                 return None;
@@ -340,6 +362,9 @@ impl HostCore {
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
     pub(super) fn finish_all(&mut self) {
+        self.finish_folders();
+        // Sends that wait for the stored models go out before the ones on their way are waited for.
+        self.finish_models().ok();
         self.finish_starting_sends();
         for lane in [LaneName::Prompt, LaneName::Control] {
             let ended = self.lane(lane).finish();
@@ -352,6 +377,19 @@ impl HostCore {
         self.absorb_jobs(ended);
         // What an account change handed to the host lane.
         self.finish_jobs();
+    }
+
+    /// Waits until every window opened what it was asked to.
+    fn finish_folders(&mut self) {
+        loop {
+            for window in self.windows.ids() {
+                self.open_waiting(window);
+            }
+            let ended = self.folders.finish();
+            if !self.absorb_jobs(ended) {
+                return;
+            }
+        }
     }
 
     /// Waits for every queued job of the host lane and applies the results. Never from a press
@@ -405,14 +443,17 @@ impl DesktopHost {
         core.restore_after_frame();
         // A fence advance the lane refused earlier is offered again first.
         core.submit_due_fence();
+        for window in core.windows.ids() {
+            if core.windows.get(&window).is_some_and(|state| state.links_ready) {
+                core.open_waiting(window);
+            }
+        }
         let ready = core.settings_writer.drain();
         let settings = core.absorb(ready);
         let ready = core.app.memory.drain();
         let memory = core.absorb_memory(ready);
-        let ended = core.tasks.drain();
-        let jobs = core.absorb_jobs(ended);
-        let mut changed = settings | memory | jobs;
-        for lane in [LaneName::Prompt, LaneName::Control, LaneName::Account, LaneName::Cloud, LaneName::Engine] {
+        let mut changed = settings | memory;
+        for lane in LaneName::ALL {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
@@ -443,8 +484,9 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let lanes = [&core.tasks, &core.prompts, &core.controls, &core.accounts, &core.clouds, &core.engine_reads];
-        let queued: usize = lanes.into_iter().map(SerialLane::pending).sum();
+        let host = [&core.tasks, &core.folders, &core.engine_reads];
+        let lanes = [&core.prompts, &core.controls, &core.accounts, &core.clouds].into_iter().chain(host);
+        let queued: usize = lanes.map(SerialLane::pending).sum();
         queued + core.server.starting.len() + core.server.news.waiting()
     }
 

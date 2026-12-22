@@ -444,8 +444,10 @@ pub fn pick_platform_model(host: &DesktopHost, window: WindowId) {
     host.models_action(window, ModelsAction::Select(model)).unwrap();
 }
 
-/// Types `text` into `window`'s draft and presses send. Returns at once, as a press does.
+/// Types `text` into `window`'s draft, which takes it once its folder is open, and presses send.
+/// The press itself waits for nothing.
 pub fn press_send(host: &DesktopHost, window: WindowId, text: &str) {
+    poll_until(host, "the window's folder", |host| host.chat(window).is_some());
     host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
     host.models_action(window, ModelsAction::Send).unwrap();
 }

@@ -47,7 +47,7 @@ use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
-    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams,
+    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams, LinkOutcome,
     ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
     production_host,
 };
@@ -270,10 +270,12 @@ fn conversation_approval(run: &Run) -> Acquired {
 fn workspace_files(run: &Run) -> Acquired {
     let real = run.outside.config().workspace.unwrap();
     let missing = CanonicalDirectory::new(format!("{}/never-created", real.as_str())).unwrap();
-    let link = |directory: &CanonicalDirectory| {
+    let link = |directory: &CanonicalDirectory| -> Result<CanonicalDirectory, String> {
         let link = format!("codepuppy://chat?directory={}", directory.as_str().replace('/', "%2F"));
-        run.host.ingest_deep_link(&link).map_err(failed("the link was refused"))?;
-        Ok::<_, String>(run.host.chat(run.window).ok_or("no chat")?.directory)
+        let taken = run.host.ingest_deep_link(&link).map_err(failed("the link was refused"))?;
+        ensure(taken == LinkOutcome::Opening(run.window), format!("the folder was not looked up: {taken:?}"))?;
+        poll_until(&run.host, "the link", |host| host.pending_background_jobs() == 0);
+        Ok(run.host.chat(run.window).ok_or("no chat")?.directory)
     };
     ensure(run.host.chat(run.window).ok_or("no chat")?.directory == real, "the folder is not attached")?;
     #[cfg(unix)]
@@ -285,8 +287,9 @@ fn workspace_files(run: &Run) -> Acquired {
         ensure(link(&way)? == real, "a linked folder became a workspace of its own")?;
         ensure(run.host.workspaces_snapshot().open.len() == 1, "one folder, one workspace")?;
     }
-    let attached = link(&missing).unwrap_or_else(|_| real.clone());
-    ensure(attached == real, "a folder that does not exist was attached")
+    ensure(link(&missing)? == real, "a folder that does not exist was attached")?;
+    let said = run.host.job_error(run.window);
+    ensure(matches!(said, Some(HostError::Workspace(_))), format!("the window does not say so: {said:?}"))
 }
 
 fn workspace_preview(run: &Run) -> Acquired {

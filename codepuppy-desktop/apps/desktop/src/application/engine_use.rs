@@ -174,10 +174,12 @@ impl HostCore {
 
     /// Starts the engine to learn which models it offers, when no run of it ever said. Its answer
     /// arrives with [`Self::follow_engine`].
-    pub(super) fn discover_models(&self) {
-        let unknown =
-            matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady);
-        let Some(engine) = self.server.engine.as_ref().filter(|_| unknown) else { return };
+    pub(super) fn discover_models(&mut self) {
+        // What the last run registered may still be on its way from the disk.
+        if !self.models_unknown() || self.start.waits_for_models() {
+            return;
+        }
+        let Some(engine) = self.server.engine.as_ref() else { return };
         let demand = EngineDemand {
             purpose: EnginePurpose::Interactive,
             policy: ActivationPolicy::OnEvent,

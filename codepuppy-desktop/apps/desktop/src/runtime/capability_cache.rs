@@ -270,7 +270,8 @@ pub struct CacheCounters {
     pub snapshot_misses: u64,
     /// Package manifests read, one each.
     pub manifest_scans: u64,
-    /// Sends that had to read every committed manifest.
+    /// Sends that had to read every committed manifest: nothing was read before them, or everything
+    /// that was read had become invalid.
     pub full_scans_in_sends: u64,
     /// Package partitions of the second layer that were built.
     pub partition_builds: u64,
@@ -283,6 +284,8 @@ pub struct CacheCounters {
 pub struct CapabilityCache {
     /// `None` until the first read, and after nothing of it can be reused.
     index: Option<CommittedPluginMetadataIndex>,
+    /// How many packages the ledger listed last.
+    committed: u64,
     /// The ledger changed: list it again before the index is used.
     relist: bool,
     /// Packages whose metadata must be read again even if their digest did not change.
@@ -312,12 +315,16 @@ impl CapabilityCache {
         source: &dyn CapabilitySource,
     ) -> Result<Arc<PermissionContextSnapshot>, CapabilityReadError> {
         let cold = self.index.is_none();
-        let scans = self.counters.manifest_scans;
-        let snapshot = self.snapshot(versions, source)?;
-        if cold && self.counters.manifest_scans > scans {
+        let before = self.counters.manifest_scans;
+        let snapshot = self.snapshot(versions, source);
+        // Counted however the read ended: a scan that failed at its last manifest cost as much.
+        let read = self.counters.manifest_scans - before;
+        // One manifest read under a warm index is the changed package, also when it is the only one.
+        let every = read > 1 && read >= self.committed;
+        if every || (cold && read > 0) {
             self.counters.full_scans_in_sends = self.counters.full_scans_in_sends.saturating_add(1);
         }
-        Ok(snapshot)
+        snapshot
     }
 
     /// The snapshot for `versions`, built from the parts that are still valid.
@@ -354,6 +361,7 @@ impl CapabilityCache {
             return Ok(());
         }
         let committed = source.committed_packages()?;
+        self.committed = u64::try_from(committed.len()).unwrap_or(u64::MAX);
         let known: HashMap<PackageKey, IndexedPackage> = self
             .index
             .iter()
@@ -521,6 +529,8 @@ mod tests {
         revoked: RefCell<Vec<PackageKey>>,
         reads: Cell<usize>,
         broken: Cell<bool>,
+        /// The one package whose manifest cannot be read.
+        broken_at: Cell<Option<&'static str>>,
     }
 
     impl Ledger {
@@ -531,6 +541,7 @@ mod tests {
                 revoked: RefCell::default(),
                 reads: Cell::new(0),
                 broken: Cell::new(false),
+                broken_at: Cell::new(None),
             }
         }
 
@@ -547,7 +558,7 @@ mod tests {
         }
 
         fn read_metadata(&self, package: &PackageKey) -> Result<PackageMetadata, CapabilityReadError> {
-            if self.broken.get() {
+            if self.broken.get() || self.broken_at.get().is_some_and(|name| *package == key(name)) {
                 return Err(CapabilityReadError::MetadataUnavailable);
             }
             self.reads.set(self.reads.get() + 1);
@@ -613,6 +624,45 @@ mod tests {
         let mut cache = CapabilityCache::default();
         cache.snapshot_for_send(&versions(), &ledger).unwrap();
         assert_eq!(cache.counters().full_scans_in_sends, 1, "the counter can tell a violation");
+    }
+
+    #[test]
+    fn a_send_that_reads_every_manifest_again_is_a_full_scan_and_one_that_reads_the_changed_one_is_not() {
+        let ledger = Ledger::of(&["a", "b", "c"]);
+        let mut cache = CapabilityCache::default();
+        cache.warm(&ledger).unwrap();
+        let changed = |cache: &mut CapabilityCache, names: &[&str]| {
+            for name in names {
+                cache.invalidate(&InvalidateReason::PackageDigest(key(name)));
+            }
+        };
+        changed(&mut cache, &["b"]);
+        cache.snapshot_for_send(&versions(), &ledger).unwrap();
+        assert_eq!((ledger.reads.get(), cache.counters().full_scans_in_sends), (4, 0));
+        changed(&mut cache, &["a", "b", "c"]);
+        cache.snapshot_for_send(&versions(), &ledger).unwrap();
+        assert_eq!((ledger.reads.get(), cache.counters().full_scans_in_sends), (7, 1));
+        // The next send reuses what this one read.
+        cache.snapshot_for_send(&versions(), &ledger).unwrap();
+        assert_eq!((ledger.reads.get(), cache.counters().full_scans_in_sends), (7, 1));
+        // The digests changed without a word, and the scan ended in a manifest that cannot be read.
+        for name in ["a", "b", "c"] {
+            ledger.publish(name, "again");
+        }
+        changed(&mut cache, &["a"]);
+        ledger.broken_at.set(Some("c"));
+        assert!(cache.snapshot_for_send(&versions(), &ledger).is_err());
+        assert_eq!(cache.counters().full_scans_in_sends, 2, "a scan that failed at its end was one");
+    }
+
+    #[test]
+    fn the_only_package_read_again_is_the_changed_one_not_a_full_scan() {
+        let ledger = Ledger::of(&["a"]);
+        let mut cache = CapabilityCache::default();
+        cache.warm(&ledger).unwrap();
+        cache.invalidate(&InvalidateReason::PackageDigest(key("a")));
+        cache.snapshot_for_send(&versions(), &ledger).unwrap();
+        assert_eq!((ledger.reads.get(), cache.counters().full_scans_in_sends), (2, 0));
     }
 
     #[test]

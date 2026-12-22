@@ -28,8 +28,8 @@ use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
 use codepuppy_models::{
-    AccountFacts, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError, ModelsService,
-    RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
+    AccountFacts, CatalogError, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError,
+    EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{ProxyFence, SecretSource};
@@ -40,8 +40,8 @@ use codepuppy_session::{
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
-    AppStateFileStore, AppStateWriteError, ApprovalDecisionJournalStore, CustomProvidersDocumentError, DataRootWiper,
-    ExtensionRuntimeSnapshotStore, app_state_revision,
+    AppStateFileStore, AppStateWriteError, ApprovalDecisionJournalStore, CustomProvidersDocumentError,
+    CustomProvidersDocumentV1, DataRootWiper, ExtensionRuntimeSnapshotStore, app_state_revision,
 };
 use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, KeyPlatform};
 use codepuppy_ui::{Command, CommandRegistry, DesktopTheme, Locale, Node, StartupTimeline, ThemeChoice, UiIntent};
@@ -82,7 +82,7 @@ use crate::runtime::{
     CapabilityCache, LaneOutcome, Receipt, ReceiptTag, RuntimeDiagnostics, SerialLane, TaskSubmitError,
 };
 use crate::shell::WindowShell;
-use crate::windows::{ChatSlot, CustomizationWindow, Presented, WindowManager, WindowState, WindowSummary};
+use crate::windows::{ChatSlot, CustomizationWindow, Opening, Presented, WindowManager, WindowState, WindowSummary};
 
 use self::account::AccountDone;
 use self::approval_desk::{
@@ -95,7 +95,7 @@ use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
-use self::startup::StagedStart;
+use self::startup::{HeldSend, StagedStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
@@ -152,6 +152,10 @@ pub struct EpochPropagation {
 pub enum LinkOutcome {
     /// Delivered to a ready window.
     Delivered(WindowId),
+    /// Taken by a ready window that is still finding the folder it opens, this link's or an earlier
+    /// one's, in the background. A folder that cannot be opened changes nothing and the window says
+    /// so.
+    Opening(WindowId),
     /// No window is ready yet; it waits in arrival order.
     Queued,
     /// Delivered, but its domain is not connected in this build; nothing changed.
@@ -331,6 +335,10 @@ enum HostJob {
     Account,
     /// The restore of the pending cloud runs.
     Cloud,
+    /// The restore of the engine's last registrations and the custom endpoint document.
+    Models,
+    /// The lookup of the folder the job's window opens next.
+    Folder,
     /// The read that catches up with a session after events of it were missed.
     SessionRead { session: SessionId },
     /// The read of what the running engine registers now.
@@ -346,7 +354,16 @@ enum LaneName {
     Control,
     Account,
     Cloud,
+    /// Folders are looked up here: a volume that does not answer holds up nothing else.
+    Folder,
     Engine,
+}
+
+impl LaneName {
+    /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
+    /// work.
+    const ALL: [LaneName; 7] =
+        [Self::Host, Self::Prompt, Self::Control, Self::Account, Self::Cloud, Self::Folder, Self::Engine];
 }
 
 impl HostJob {
@@ -367,8 +384,10 @@ impl HostJob {
             ) => LaneName::Control,
             Self::Account => LaneName::Account,
             Self::Cloud => LaneName::Cloud,
+            Self::Folder => LaneName::Folder,
             Self::SessionRead { .. } | Self::Registration => LaneName::Engine,
             Self::CustomProviders { .. }
+            | Self::Models
             | Self::Approval
             | Self::FenceAdvance
             | Self::Automation
@@ -416,6 +435,10 @@ enum HostOutcome {
         recovery: Option<codepuppy_cloud::RecoveryReport>,
         epoch: AccountEpoch,
     },
+    /// What the last engine run registered and what the custom endpoint document holds.
+    Models { engine: Result<EngineModelsSnapshot, CatalogError>, custom: StoredCustomProviders },
+    /// The workspace the job's window is attached to now.
+    Folder(Result<(WorkspaceId, CanonicalDirectory), HostError>),
     /// What the engine holds of a session; `None` when that engine was gone.
     SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
     /// The registrations of the running engine were read again.
@@ -427,11 +450,16 @@ enum HostOutcome {
 /// Who asked for a background job, under which identity, and what for.
 type JobTicket = (ReceiptTag, HostJob);
 
+/// The custom endpoint document as it was read.
+type StoredCustomProviders = Result<Option<CustomProvidersDocumentV1>, CustomProvidersDocumentError>;
+
 /// The custom endpoint document (`CustomProvidersDocumentV1`, the published truth file) as the host
 /// holds it. A document that is read becomes the models domain's list; one that cannot be read or
 /// admitted is reported and never overwritten.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CustomListState {
+    /// The start has not read the document yet.
+    NotRead,
     /// No document: the engine's registrations decide which custom endpoints are offered until the
     /// first one is added, which creates it.
     #[default]
@@ -510,7 +538,8 @@ pub struct WorkspaceFacts {
 /// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
 /// the facts the engine reported and the terminals a PTY backend confirmed.
 struct WorkspaceScope {
-    service: DesktopWorkspaces,
+    /// Shared with the folder lane, which attaches windows after a lookup.
+    service: Arc<DesktopWorkspaces>,
     /// Shared with the preview authority and the approval check.
     roots: WorkspaceRoots,
     /// The workspace a new window composes in; `None` until one was chosen. Never the data root.
@@ -528,8 +557,8 @@ struct ApprovalHost {
     journal: ApprovalDecisionJournalStore,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
     policy: codepuppy_storage::PolicyJsonStores,
-    /// Locations no directory-write approval may reach.
-    protected: ProtectedRoots,
+    /// Names the locations no directory-write approval may reach, as they are when one is decided.
+    protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
     /// A fence advance the background lane has not accepted yet; offered again on the next poll.
     fence_due: Option<EpochFence>,
 }
@@ -593,6 +622,8 @@ struct HostCore {
     accounts: SerialLane<HostOutcome, JobTicket>,
     /// The restore of the pending cloud runs.
     clouds: SerialLane<HostOutcome, JobTicket>,
+    /// The folders windows open are looked up on this lane.
+    folders: SerialLane<HostOutcome, JobTicket>,
     /// The reads that follow from what the engine reports: a long history holds up no prompt and no
     /// decision.
     engine_reads: SerialLane<HostOutcome, JobTicket>,
@@ -643,9 +674,10 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
-    /// Builds the services from `parts` and reads the settings document and engine facts once. The
-    /// stored sign-in, the ledgers and the pending runs are restored here or, in a staged start,
-    /// once the first frame is drawn. Only [`crate::Composition::desktop_host`]
+    /// Builds the services from `parts` and reads the settings document once. The engine facts of the
+    /// last run, the custom endpoints, the stored sign-in, the ledgers and the pending runs are
+    /// restored here or, in a staged start, once the first frame is drawn. Only
+    /// [`crate::Composition::desktop_host`]
     /// calls it, so every host keeps its data where its data root says.
     pub(crate) fn assemble(parts: HostParts, config: HostConfig) -> DesktopHost {
         let HostParts {
@@ -742,8 +774,10 @@ impl DesktopHost {
         // facts follow when the account is published.
         models.apply(ModelsCommand::AccountFactsArrived(account.clone())).ok();
         models.apply(ModelsCommand::CatalogChanged(catalog.clone())).ok();
-        // A catalog failure leaves the facts unknown, which the snapshot already says.
-        models.refresh().ok();
+        if !staged {
+            // A catalog failure leaves the facts unknown, which the snapshot already says.
+            models.refresh().ok();
+        }
         let settings_writer = SettingsWriter::start(Arc::clone(&settings));
         let memory: Arc<DesktopMemory> =
             Arc::new(DesktopMemory::new(MemoryPortsBox(memory), SharedClock(Arc::clone(&clock))));
@@ -816,6 +850,7 @@ impl DesktopHost {
             controls: SerialLane::start("codepuppy-control-worker", crate::runtime::DEFAULT_CAPACITY),
             accounts: SerialLane::start("codepuppy-account-worker", crate::runtime::DEFAULT_CAPACITY),
             clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
+            folders: SerialLane::start("codepuppy-folder-worker", crate::runtime::DEFAULT_CAPACITY),
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             start: StagedStart::new(order, credential_files),
             diagnostics,
@@ -828,7 +863,7 @@ impl DesktopHost {
             server,
             windows: WindowManager::default(),
             workspace: WorkspaceScope {
-                service: WorkspaceService::new(HostWorkspaces(workspace_fs), IdentityOptions::default()),
+                service: Arc::new(WorkspaceService::new(HostWorkspaces(workspace_fs), IdentityOptions::default())),
                 roots,
                 default_directory,
                 facts: BTreeMap::new(),
@@ -843,7 +878,7 @@ impl DesktopHost {
             published_preference: None,
             custom: CustomEndpoints {
                 store: custom_providers,
-                list: CustomListState::NotStored,
+                list: CustomListState::NotRead,
                 pending: None,
                 seq: 0,
                 error: None,
@@ -866,7 +901,9 @@ impl DesktopHost {
             capabilities: CapabilityCache::default(),
             registrations: 0,
         };
-        core.load_custom_providers();
+        if !staged {
+            core.load_custom_providers();
+        }
         let snapshot = core.settings.shared_snapshot();
         core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the

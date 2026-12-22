@@ -211,9 +211,8 @@ impl DesktopHost {
     /// Switches `window` to `session` in its current workspace (`None` is the new-chat slot).
     pub fn open_chat_session(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
-        if !core.open_chat(window, None, session) {
-            return Err(HostError::NoWorkspace);
-        }
+        let chat = core.windows.get(&window).and_then(|state| state.chat.clone()).ok_or(HostError::NoWorkspace)?;
+        core.enter_chat(window, chat.workspace, chat.directory, session);
         core.generation += 1;
         Ok(())
     }

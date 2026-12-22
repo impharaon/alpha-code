@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ContentDigest, EngineGeneration, EnginePurpose, InstallScope, MessageId, PackageId, RequestId,
@@ -52,13 +52,14 @@ use codepuppy_desktop::runtime::{
     RuntimeDiagnostics, RuntimeInvariantReport, SnapshotVersions, StartContext, StartFailure, StopReport, TaskExecutor,
     TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
 };
-use codepuppy_desktop::{DesktopHost, Surface};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, Surface};
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_session::PromptReceipt;
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_storage::packages_db::PackageKey;
 use feature_models::FeatureAction as ModelsAction;
+use feature_settings::FeatureAction as SettingsAction;
 use packages::{content, definition, install, pid};
 use production::*;
 use serde_json::Value;
@@ -809,6 +810,44 @@ fn a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_
     assert_eq!(seen.report().verify(), Ok(()));
 }
 
+#[test]
+fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed() {
+    let root = TempRoot::new("g7-wedged-quit", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    // A disk that never answers a commit. The watchdog only ends a test that hangs on it.
+    let gate = Arc::new(CommitGate::default());
+    CommitGate::watchdog(&gate, Duration::from_secs(4));
+    composed.environment.settings =
+        Some(Box::new(GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) }));
+    let host = composed.desktop_host(outside.config());
+    let (window, rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    // An engine that never answers a prompt, and two edits the disk keeps.
+    let prompts = outside.engine.prompts.hold();
+    press_send(&host, window, "work");
+    poll_until(&host, "the prompt", |_| prompts.entered() == 1);
+    for size in [15, 16] {
+        host.settings_action(window, SettingsAction::SetFontSize(size)).unwrap();
+    }
+    gate.wait_entered();
+    let held = host.pending_settings_writes() + host.pending_background_jobs();
+    assert!(held >= 3, "the prompt and both edits: {held}");
+
+    let begun = Instant::now();
+    let report = host.shutdown(Duration::from_millis(50));
+    drop((rt, host));
+    let took = begun.elapsed();
+    assert!(took < Duration::from_millis(500), "quitting took {took:?}");
+    assert!(!gate.rescued(), "quitting waited for the disk");
+    assert_eq!(report.unconfirmed_work, held, "none of it is said to have landed");
+    gate.open();
+    prompts.open();
+}
+
 // ── 5. account changes and the end of the application ───────────────────────────────────────
 
 #[test]
@@ -1166,6 +1205,29 @@ fn a_run_whose_send_reads_every_manifest_is_refused() {
     let mut cache = CapabilityCache::default();
     // Nothing read the manifests after the first frame, so the send has to.
     cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    let seen = Seen { counters: cache.counters(), ..Seen::default() };
+    assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
+}
+
+#[test]
+fn a_run_whose_send_reads_every_manifest_again_after_a_warm_start_is_refused() {
+    let names = ["a", "b", "c"];
+    let manifests = Manifests::of(&names);
+    let mut cache = CapabilityCache::default();
+    assert_eq!(cache.warm(&manifests), Ok(3));
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    // One package changed: its manifest is read again and the send stays within its budget.
+    cache.invalidate(&InvalidateReason::PackageDigest(package("b")));
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    let seen = Seen { counters: cache.counters(), ..Seen::default() };
+    assert_eq!((manifests.reads.get(), seen.report().verify()), (4, Ok(())));
+
+    // Every package is invalidated at once and nothing reads them ahead of the send.
+    for name in names {
+        cache.invalidate(&InvalidateReason::PackageDigest(package(name)));
+    }
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    assert_eq!(manifests.reads.get(), 7, "the send read all three");
     let seen = Seen { counters: cache.counters(), ..Seen::default() };
     assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
 }

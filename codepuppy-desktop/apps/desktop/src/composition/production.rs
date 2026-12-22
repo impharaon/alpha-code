@@ -11,12 +11,13 @@ use std::sync::Arc;
 use codepuppy_account::{EnvironmentTier, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
-use codepuppy_models::RegistrationSource;
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::web_surface::{
     BackendFailure, ManagedWebSurfaceCarrier, NativeWebViewBackend, PartitionSpec, SurfacePlacement, SurfacePolicy,
@@ -144,6 +145,20 @@ impl MasterKeyStore for Watched<dyn MasterKeyStore> {
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
         self.diagnostics.frame().note_blocking();
         self.seam.load_or_create_key(label, source)
+    }
+}
+
+impl WorkspaceFsPorts for Watched<dyn WorkspaceFsPorts> {
+    fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.resolve_realpath(raw)
+    }
+}
+
+impl RegistrationSource for Watched<dyn RegistrationSource> {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.snapshot()
     }
 }
 
@@ -339,7 +354,10 @@ impl HostEnvironment {
             // The host's own authority: only files below the real directory of an open workspace.
             preview_authority: None,
             engine: ports.engine,
-            workspace_fs: ports.workspace_fs.map(Wired::into_port),
+            workspace_fs: ports.workspace_fs.map(|folders| {
+                let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
+                Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
+            }),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,
@@ -414,7 +432,9 @@ pub fn production_ports(
         Arc::new(LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics)))
     });
     let registration = engine.clone().map(|engine| {
-        let at_rest = FileRegistrationSource::new(&composition.layout, FIRST_GENERATION);
+        let file: Arc<dyn RegistrationSource> =
+            Arc::new(FileRegistrationSource::new(&composition.layout, FIRST_GENERATION));
+        let at_rest = Watched { seam: file, diagnostics: Arc::clone(&diagnostics) };
         Wired::<dyn RegistrationSource>::of(Arc::new(LazyRegistration::new(engine, Box::new(at_rest))))
     });
     let automation_engine = engine.as_ref().map(|engine| {
@@ -457,6 +477,8 @@ pub(super) fn compose_production(
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     diagnostics.enter_phase(StartupPhase::L0);
+    // The thread that composes the application is the one that draws it.
+    diagnostics.frame().watch_current_thread();
     let sealer = credential_sealer(layout, &seams, &diagnostics)?;
     let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));

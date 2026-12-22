@@ -572,6 +572,9 @@ pub struct ShutdownReport {
     pub waiters_refused: usize,
     /// Instances, or starts, of this process not confirmed gone when the time ran out.
     pub owned_children_remaining: usize,
+    /// Accepted background work whose end was not known when the time ran out: settings and memory
+    /// writes, prompts and every other job of the host. The registry itself has none.
+    pub unconfirmed_work: usize,
 }
 
 // ── slots ────────────────────────────────────────────────────────────────────────────────────

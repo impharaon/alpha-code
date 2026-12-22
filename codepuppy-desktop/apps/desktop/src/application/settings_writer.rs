@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
@@ -22,7 +23,7 @@ use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use feature_settings::FeatureAction as SettingsAction;
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply};
-use crate::runtime::{LaneOutcome, SerialLane};
+use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -132,6 +133,23 @@ impl SettingsWriter {
     pub fn finish(&mut self) -> Vec<WriteDone> {
         let ended = self.lane.finish();
         self.settled(ended)
+    }
+
+    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
+    /// the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<WriteDone> {
+        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
+        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    }
+
+    /// Accepts nothing more; what was accepted still runs.
+    pub fn close(&mut self) {
+        self.lane.close();
+    }
+
+    /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
+    pub fn stop_until(&mut self, deadline: Instant) -> bool {
+        self.lane.stop_until(deadline)
     }
 
     /// Jobs queued and not yet drained.

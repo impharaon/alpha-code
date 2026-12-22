@@ -168,10 +168,11 @@ impl DesktopHost {
         let desk = Arc::clone(&core.approvals.desk);
         let policy = core.approvals.policy.clone();
         let replies = core.approvals.replies.clone();
-        let protected = core.approvals.protected.clone();
+        let protected = Arc::clone(&core.approvals.protected);
         let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
         let request = target.request.clone();
         core.submit_job(Some(window), HostJob::Approval, move || {
+            let protected = protected();
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
             let context = DecisionContext { account };

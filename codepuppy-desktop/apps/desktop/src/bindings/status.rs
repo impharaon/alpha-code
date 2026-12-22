@@ -38,6 +38,7 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
 fn window_error(error: &HostError) -> Message {
     use codepuppy_preview::DomainError as PreviewError;
     use codepuppy_session::ControlFailure;
+    use codepuppy_workspace::DomainError as WorkspaceError;
     match error {
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
@@ -46,7 +47,8 @@ fn window_error(error: &HostError) -> Message {
             Message::SettingsErrorWriteFailed
         }
         HostError::CustomProvidersUnreadable => Message::SettingsErrorReadFailed,
-        HostError::NoWorkspace => Message::WorkspaceChoose,
+        // A folder that cannot be opened leaves the window where it was: another one has to be chosen.
+        HostError::NoWorkspace | HostError::Workspace(WorkspaceError::Identity(_)) => Message::WorkspaceChoose,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
         HostError::Preview(PreviewError::NotAuthorised) => Message::WorkspacePreviewNotAuthorised,

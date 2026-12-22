@@ -1,18 +1,17 @@
 //! Background memory reads and writes. A window's memory read, edit or candidate decision is
-//! queued on a bounded channel and run by one worker thread against the memory domain, so reading
+//! queued on a bounded lane and run by one worker thread against the memory domain, so reading
 //! and writing the memory file never runs inside a frame or an input handler. Results come back,
 //! in submission order, on a second channel the host drains when a window polls; each names the
 //! window that asked, the scope and the revision the result is at.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread::JoinHandle;
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemoryScope};
 
-use crate::bindings::workspace::DesktopMemory;
+use crate::composition::local::DesktopMemory;
+use crate::runtime::SerialLane;
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -94,100 +93,46 @@ fn run(memory: &DesktopMemory, job: MemoryJob) -> MemoryDone {
     MemoryDone { purpose, scope, saved_text, result }
 }
 
-enum Mode {
-    /// The worker thread owns the jobs.
-    Thread(SyncSender<MemoryJob>),
-    /// No thread could be started: jobs run when they are submitted.
-    Inline(Arc<DesktopMemory>),
-    /// Shutting down: no further jobs.
-    Stopped,
-}
-
 /// The host's handle on the background memory worker.
 pub struct MemoryWorker {
-    mode: Mode,
-    thread: Option<JoinHandle<()>>,
-    done: Receiver<MemoryDone>,
-    /// Inline results, and refusals of jobs that never reached the worker.
+    lane: SerialLane<MemoryDone>,
+    memory: Arc<DesktopMemory>,
+    /// Refusals of jobs the lane did not accept.
     local: Vec<MemoryDone>,
-    /// Jobs handed to the worker whose result has not been drained.
-    in_flight: usize,
 }
 
 impl MemoryWorker {
     pub fn start(memory: Arc<DesktopMemory>) -> MemoryWorker {
-        let (jobs, inbox) = mpsc::sync_channel::<MemoryJob>(QUEUE_CAPACITY);
-        let (results, done) = mpsc::channel::<MemoryDone>();
-        let worker = Arc::clone(&memory);
-        let spawned = std::thread::Builder::new().name(String::from("codepuppy-memory-worker")).spawn(move || {
-            for job in inbox {
-                if results.send(run(&worker, job)).is_err() {
-                    break;
-                }
-            }
-        });
-        let (mode, thread) = match spawned {
-            Ok(handle) => (Mode::Thread(jobs), Some(handle)),
-            Err(_) => (Mode::Inline(memory), None),
-        };
-        MemoryWorker { mode, thread, done, local: Vec::new(), in_flight: 0 }
+        MemoryWorker { lane: SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY), memory, local: Vec::new() }
     }
 
     /// Queues `job`. Never reads or writes the file itself; a full or stopped worker refuses.
     pub fn submit(&mut self, job: MemoryJob) {
-        match &mut self.mode {
-            Mode::Thread(jobs) => match jobs.try_send(job) {
-                Ok(()) => self.in_flight += 1,
-                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                    self.local.push(MemoryDone::refused(job));
-                }
-            },
-            Mode::Inline(memory) => self.local.push(run(memory, job)),
-            Mode::Stopped => self.local.push(MemoryDone::refused(job)),
+        let memory = Arc::clone(&self.memory);
+        let refused = MemoryDone::refused(job.clone());
+        if self.lane.submit(move || run(&memory, job)).is_err() {
+            self.local.push(refused);
         }
     }
 
     /// Results that are ready now, in submission order. Never waits.
     pub fn drain(&mut self) -> Vec<MemoryDone> {
         let mut ready = std::mem::take(&mut self.local);
-        while let Ok(done) = self.done.try_recv() {
-            self.in_flight = self.in_flight.saturating_sub(1);
-            ready.push(done);
-        }
+        ready.extend(self.lane.drain());
         ready
     }
 
     /// Waits for every queued job and returns all results. Off the frame path only: tests, the
     /// headless smoke run, a data clear and shutdown.
     pub fn finish(&mut self) -> Vec<MemoryDone> {
-        let mut ready = self.drain();
-        while self.in_flight > 0 {
-            match self.done.recv() {
-                Ok(done) => {
-                    self.in_flight -= 1;
-                    ready.push(done);
-                }
-                // The worker stopped; nothing more will come.
-                Err(_) => self.in_flight = 0,
-            }
-        }
+        let mut ready = std::mem::take(&mut self.local);
+        ready.extend(self.lane.finish());
         ready
     }
 
     /// Jobs queued and not yet drained.
     pub fn pending(&self) -> usize {
-        self.in_flight + self.local.len()
-    }
-}
-
-impl Drop for MemoryWorker {
-    /// Queued writes still land: closing the queue lets the worker finish them first.
-    fn drop(&mut self) {
-        self.mode = Mode::Stopped;
-        if let Some(thread) = self.thread.take() {
-            // A worker that panicked has nothing left to finish.
-            thread.join().ok();
-        }
+        self.lane.pending() + self.local.len()
     }
 }
 
@@ -202,7 +147,7 @@ mod tests {
     use codepuppy_workspace::{MemoryCommitError, MemoryPorts};
 
     use super::*;
-    use crate::bindings::workspace::{MemoryPortsBox, SharedClock};
+    use crate::composition::local::{MemoryPortsBox, SharedClock};
 
     /// Memory storage in memory that notes which thread touched it.
     #[derive(Clone, Default)]

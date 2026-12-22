@@ -240,7 +240,7 @@ pub fn workspace() -> CanonicalDirectory {
 }
 
 pub fn config(locale: Locale) -> HostConfig {
-    HostConfig { workspace: workspace(), account: signed_in(), catalog: catalog(), locale }
+    HostConfig { workspace: Some(workspace()), account: signed_in(), catalog: catalog(), locale }
 }
 
 pub fn clock() -> Arc<ManualClock> {

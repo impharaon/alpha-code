@@ -1,0 +1,135 @@
+//! Navigation: the pages a window can show and where a delivered deep link takes it. A route
+//! names a page and what to select on it; it never decides anything inside a domain.
+
+use codepuppy_contracts::entities::SurfaceMode;
+use codepuppy_ui::Message;
+use codepuppy_workspace::{DeepLinkRoute, ExtensionDeepLinkTab, SettingsSectionId};
+use feature_customization::CustomizationChannel;
+use feature_settings::SettingsSectionTab;
+
+/// The page a window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Surface {
+    Conversation,
+    Models,
+    Workspace,
+    Customization,
+    Automations,
+    Account,
+    Settings,
+}
+
+impl Surface {
+    pub const ALL: [Surface; 7] = [
+        Surface::Conversation,
+        Surface::Models,
+        Surface::Workspace,
+        Surface::Customization,
+        Surface::Automations,
+        Surface::Account,
+        Surface::Settings,
+    ];
+
+    /// Accessibility key of the surface's navigation tab.
+    pub const fn tab_key(self) -> &'static str {
+        match self {
+            Self::Conversation => "nav/conversation",
+            Self::Models => "nav/models",
+            Self::Workspace => "nav/workspace",
+            Self::Customization => "nav/customization",
+            Self::Automations => "nav/automations",
+            Self::Account => "nav/account",
+            Self::Settings => "nav/settings",
+        }
+    }
+
+    /// The window mode a preview's native view belongs to.
+    pub const fn mode(self) -> SurfaceMode {
+        match self {
+            Self::Conversation | Self::Models | Self::Workspace => SurfaceMode::Chat,
+            Self::Customization => SurfaceMode::Extensions,
+            Self::Automations => SurfaceMode::Automations,
+            Self::Account | Self::Settings => SurfaceMode::Settings,
+        }
+    }
+
+    pub fn from_tab_key(key: &str) -> Option<Surface> {
+        Self::ALL.into_iter().find(|surface| surface.tab_key() == key)
+    }
+
+    /// The navigation tab's label.
+    pub const fn label(self) -> Message {
+        match self {
+            Self::Conversation => Message::NavConversation,
+            Self::Models => Message::NavModels,
+            Self::Workspace => Message::NavWorkspace,
+            Self::Customization => Message::NavCustomization,
+            Self::Automations => Message::NavAutomations,
+            Self::Account => Message::NavAccount,
+            Self::Settings => Message::NavSettings,
+        }
+    }
+}
+
+/// Settings tab a deep-link section opens. Sections the page does not have land on the tab
+/// whose content they belong to.
+pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
+    match section {
+        SettingsSectionId::General | SettingsSectionId::Diagnostics | SettingsSectionId::Runtimes => {
+            SettingsSectionTab::General
+        }
+        SettingsSectionId::Appearance => SettingsSectionTab::Appearance,
+        SettingsSectionId::Notifications => SettingsSectionTab::Notifications,
+        SettingsSectionId::Shortcuts => SettingsSectionTab::Keybinds,
+        SettingsSectionId::Account | SettingsSectionId::ToolsNetwork => SettingsSectionTab::Endpoints,
+        SettingsSectionId::Models => SettingsSectionTab::Models,
+        SettingsSectionId::Memory => SettingsSectionTab::Memory,
+    }
+}
+
+/// Where a delivered deep link takes the window, or `None` when its domain is not connected in
+/// this build (the link is still consumed: it is never replayed). Every route has a page now: a
+/// chat link opens the conversation, an extensions link the Customization Center, an automations
+/// link the automations page and a settings link the settings page.
+pub fn landing(route: &DeepLinkRoute) -> Option<(Surface, Option<SettingsSectionTab>)> {
+    match route {
+        DeepLinkRoute::OpenChat { .. } => Some((Surface::Conversation, None)),
+        DeepLinkRoute::OpenSettings { section } => Some((Surface::Settings, section.map(settings_tab))),
+        DeepLinkRoute::OpenExtensions { .. } => Some((Surface::Customization, None)),
+        DeepLinkRoute::OpenAutomations { .. } => Some((Surface::Automations, None)),
+        // The account flow takes the callback before any window sees it.
+        DeepLinkRoute::AuthCallback { .. } => Some((Surface::Account, None)),
+    }
+}
+
+/// The Customization Center channel an extensions link's tab opens.
+pub const fn extension_channel(tab: ExtensionDeepLinkTab) -> CustomizationChannel {
+    match tab {
+        ExtensionDeepLinkTab::Connectors => CustomizationChannel::Connectors,
+        ExtensionDeepLinkTab::Skills => CustomizationChannel::Skills,
+        ExtensionDeepLinkTab::Agents => CustomizationChannel::Agents,
+        ExtensionDeepLinkTab::Packages => CustomizationChannel::Packages,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_surface_round_trips_through_its_tab_key() {
+        for surface in Surface::ALL {
+            assert_eq!(Surface::from_tab_key(surface.tab_key()), Some(surface));
+        }
+        assert_eq!(Surface::from_tab_key("nav/unknown"), None);
+    }
+
+    #[test]
+    fn a_settings_link_lands_on_the_tab_its_section_belongs_to() {
+        let route = DeepLinkRoute::OpenSettings { section: Some(SettingsSectionId::Shortcuts) };
+        assert_eq!(landing(&route), Some((Surface::Settings, Some(SettingsSectionTab::Keybinds))));
+        let chat = DeepLinkRoute::OpenChat { directory: None, session_id: None, prompt: None };
+        assert_eq!(landing(&chat), Some((Surface::Conversation, None)));
+    }
+}

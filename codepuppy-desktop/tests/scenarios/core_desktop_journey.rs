@@ -34,8 +34,8 @@ use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, SendFailure};
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_desktop::bindings::conversation::EngineControl;
-use codepuppy_desktop::bindings::workspace::WorkspaceFacts;
+use codepuppy_desktop::application::WorkspaceFacts;
+use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
@@ -125,7 +125,7 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
         normalized_resources: vec![format!("{target}/notes.md")],
         binding_evidence_digest: None,
         workspace_directory: Some(workspace),
-        target_identity: Some(codepuppy_desktop::bindings::local::identify_directory(target).unwrap()),
+        target_identity: Some(codepuppy_desktop::composition::local::identify_directory(target).unwrap()),
     }
 }
 
@@ -186,7 +186,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     for milestone in [StartupMilestone::ProcessEntry, StartupMilestone::FirstFrame] {
         assert!(timeline.elapsed_nanos(milestone).is_some(), "{milestone:?} recorded");
     }
-    assert_eq!(host_of(&rt).ledger_recovery(), codepuppy_desktop::bindings::customization::LedgerRecovery::default());
+    assert_eq!(
+        host_of(&rt).ledger_recovery(),
+        codepuppy_desktop::application::extensions_host::LedgerRecovery::default()
+    );
 
     // Sign-in: a PKCE browser flow; the new epoch reaches every second-wave domain.
     world.gateway.will_grant(grant("a", Edition::Cn, Some(found())));
@@ -834,7 +837,7 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
     let directory = codepuppy_contracts::entities::CanonicalDirectory::new(real).unwrap();
     // No preview adapter is given: the production authority confines reads to the open workspace.
     let world = World::new(clock());
-    let config = HostConfig { workspace: directory, ..config(Locale::ZhCn) };
+    let config = HostConfig { workspace: Some(directory), ..config(Locale::ZhCn) };
     let host = start_host(&composition, config, &world);
     let window = host.open_window(Surface::Workspace).window();
     let chat = host.chat(window).unwrap();

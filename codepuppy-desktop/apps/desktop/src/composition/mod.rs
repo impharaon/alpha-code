@@ -1,6 +1,7 @@
 //! Adapter construction for one channel data root, and the one place a [`DesktopHost`] is built.
 //! Swapping a port (replay or file registration, in-memory or file settings) is a composition-root
-//! decision only: no domain, feature or binding changes with it.
+//! decision only: no domain, feature or binding changes with it. [`local`] holds the adapters that
+//! need nothing but this machine and the data root.
 
 use std::io;
 use std::path::Path;
@@ -29,11 +30,16 @@ use codepuppy_storage::{
 use codepuppy_ui::Locale;
 use codepuppy_workspace::MemoryPorts;
 
-use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
-use crate::bindings::conversation::{ApprovalReplyPort, EngineControlPort};
-use crate::bindings::local::{LocalPreviewAuthority, WorkspaceRoots};
-use crate::shell::DesktopHost;
+use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
+use codepuppy_session::EngineControlPort;
+
+use crate::application::DesktopHost;
+use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
+
+pub mod local;
+
+use self::local::{LocalPreviewAuthority, WorkspaceRoots};
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -463,8 +469,10 @@ impl codepuppy_preview::Ports for DenyPreviews {
 /// Facts the host starts with that no domain publishes yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostConfig {
-    /// The directory every new window opens its chat in until a link opens another.
-    pub workspace: CanonicalDirectory,
+    /// The workspace every new window opens its chat in until a link opens another; `None` when
+    /// no project was chosen. The data root is the application's own storage and never a
+    /// workspace: without a choice a window starts with no chat and says so.
+    pub workspace: Option<CanonicalDirectory>,
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,

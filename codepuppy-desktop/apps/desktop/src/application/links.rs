@@ -1,0 +1,88 @@
+//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window.
+
+use super::*;
+
+impl HostCore {
+    /// Opens the page a delivered link asks for in `window`, with what it names selected: the chat's
+    /// directory, session and prompt, the Customization Center's channel and package, the automation
+    /// or the settings section.
+    pub(super) fn land(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
+        let Some((surface, section)) = navigation::landing(&route) else {
+            return LinkOutcome::NotConnected(window);
+        };
+        match &route {
+            DeepLinkRoute::OpenChat { directory, session_id, prompt } => {
+                if !self.open_chat(window, directory.as_deref(), session_id.clone()) {
+                    return LinkOutcome::Refused(window);
+                }
+                if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
+                    // A refused edit leaves the draft as it was; the page still opens.
+                    models_binding::append_draft(&mut self.session, &key, prompt).ok();
+                }
+            }
+            DeepLinkRoute::OpenExtensions { tab, package_id } => {
+                let project = self.chat_project(window).map(|(project, ..)| project);
+                // A package the ledger does not hold opens the channel with nothing selected.
+                let selected = package_id.as_ref().and_then(|id| {
+                    let installed = self.extensions.host.installed().unwrap_or_default();
+                    let matching: Vec<_> = installed.into_iter().filter(|package| &package.key.id == id).collect();
+                    let preferred = matching.iter().find(|package| match &package.key.scope {
+                        codepuppy_contracts::entities::InstallScope::Project { project_id } => {
+                            project.as_ref() == Some(project_id)
+                        }
+                        codepuppy_contracts::entities::InstallScope::Global => true,
+                    });
+                    preferred.or(matching.first()).map(|package| feature_customization::ItemRef {
+                        id: package.key.id.clone(),
+                        scope: package.key.scope.clone(),
+                    })
+                });
+                if let Some(state) = self.windows.get_mut(&window) {
+                    if let Some(tab) = tab {
+                        state.customization.channel = navigation::extension_channel(*tab);
+                    }
+                    state.customization.selected = selected;
+                }
+            }
+            DeepLinkRoute::OpenAutomations { automation_id } => {
+                if let Some(state) = self.windows.get_mut(&window)
+                    && automation_id.is_some()
+                {
+                    state.automation.clone_from(automation_id);
+                }
+            }
+            DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
+        }
+        self.switch_surface(window, surface);
+        if let Some(state) = self.windows.get_mut(&window)
+            && let Some(section) = section
+        {
+            state.section = section;
+        }
+        // A link to the memory section shows the memory as it is now, like a press on its tab.
+        if section == Some(SettingsSectionTab::Memory) {
+            self.observe_memory(Some(window));
+        }
+        self.generation += 1;
+        LinkOutcome::Delivered(window)
+    }
+}
+
+impl DesktopHost {
+    /// Hands a `codepuppy://` link from the operating system (a cold-start argument, a second
+    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow;
+    /// every other link goes to the newest ready window, or waits for the first one.
+    pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        let ingested = self.core.borrow_mut().app.deep_links.ingest(link)?;
+        match ingested {
+            Ingested::Queued => Ok(LinkOutcome::Queued),
+            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().land(window, route)),
+            Ingested::Auth(route) => self.complete_sign_in(route),
+        }
+    }
+
+    /// Links waiting for a ready window.
+    pub fn pending_deep_links(&self) -> usize {
+        self.core.borrow().app.deep_links.pending()
+    }
+}

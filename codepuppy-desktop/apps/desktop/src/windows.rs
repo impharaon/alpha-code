@@ -1,0 +1,290 @@
+//! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page,
+//! theme, locale, picker, page selections, typed drafts, input-method composition and the leases it
+//! holds. Nothing here is a business fact: every window reads the domains' published snapshots, so
+//! a commit in one window is what every window shows on its next frame, while what one window types
+//! or selects never reaches another.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{
+    AccountEpoch, ApprovalReceipt, AutomationId, CanonicalDirectory, SessionId, WindowId, WorkspaceId,
+};
+use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
+use codepuppy_workspace::{MemoryError, MemoryProjection};
+use feature_customization::{CustomizationChannel, ItemRef};
+use feature_models::SendNotice;
+use feature_settings::{SettingsSectionTab, SettingsTextField};
+
+use crate::application::HostError;
+use crate::application::approval_desk::{ApprovalError, PresentedApproval};
+use crate::navigation::Surface;
+use crate::runtime::{HeldLease, LeaseBook};
+
+/// Window size of a real window, in points.
+pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
+
+/// What one window shows of the memory projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMemory {
+    /// The projection the window's draft is based on; `None` while it cannot be read.
+    pub base: Option<MemoryProjection>,
+    /// The window's unsaved text; `None` shows the base text.
+    pub draft: Option<String>,
+    /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
+    pub conflict: bool,
+    /// The window's own writes still with the memory worker.
+    pub writing: usize,
+    /// The last write of this window refused for a reason other than a conflict.
+    pub refused: Option<MemoryError>,
+}
+
+impl WindowMemory {
+    /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
+    /// its text and is told the memory changed underneath it.
+    pub fn observe(&mut self, current: Result<MemoryProjection, MemoryError>) {
+        match current {
+            Ok(projection) => {
+                let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
+                if self.draft.is_some() && moved {
+                    self.conflict = true;
+                } else if self.draft.is_none() {
+                    self.base = Some(projection);
+                    self.conflict = false;
+                }
+            }
+            Err(MemoryError::RevisionConflict { current }) => {
+                self.conflict = true;
+                if self.draft.is_none() {
+                    self.base = Some(*current);
+                }
+            }
+            Err(_) => {
+                if self.draft.is_none() {
+                    self.base = None;
+                }
+            }
+        }
+    }
+
+    /// Throws the draft away and shows `current`.
+    pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
+        self.draft = None;
+        self.conflict = false;
+        self.refused = None;
+        self.base = current.ok();
+    }
+
+    /// The result of this window's own write. A text typed while the write was in flight stays.
+    pub fn written(&mut self, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
+        self.writing = self.writing.saturating_sub(1);
+        match result {
+            Ok(projection) => {
+                if self.draft.as_deref() == saved_text {
+                    self.draft = None;
+                }
+                self.base = Some(projection);
+                self.conflict = false;
+                self.refused = None;
+            }
+            Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
+            Err(error) => self.refused = Some(error),
+        }
+    }
+}
+
+/// The window-local choices of the workspace page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceWindow {
+    pub tab: feature_workspace::WorkspaceTab,
+    pub selected_file: Option<String>,
+    pub selected_change: Option<String>,
+    pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
+}
+
+/// The window-local choices of the Customization Center.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomizationWindow {
+    pub channel: CustomizationChannel,
+    pub selected: Option<ItemRef>,
+}
+
+/// The window-local choices of one window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSummary {
+    pub surface: Surface,
+    pub theme: ThemeChoice,
+    pub locale: Locale,
+    pub picker_open: bool,
+}
+
+/// What a window showed in its last frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Presented {
+    pub surface: Surface,
+    pub theme: DesktopTheme,
+    pub system_dark: bool,
+    /// The settings authority the window showed: its edit base.
+    pub settings: Option<SettingsAuthority>,
+    /// The account epoch the window showed; its account presses carry it, so a press in a window
+    /// still showing an earlier account is dropped.
+    pub account_epoch: AccountEpoch,
+    pub followup: PromptDelivery,
+    pub font_size: u32,
+    /// The page tree rendered in the body.
+    pub page: Node,
+    /// The status bar tree rendered under the body.
+    pub status: Node,
+    /// The approval card the window drew, if any: its buttons decide exactly this request.
+    pub approval: Option<PresentedApproval>,
+}
+
+/// The chat a window shows: its workspace, that workspace's directory and the session slot
+/// (`None` is the new-chat slot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatSlot {
+    pub workspace: WorkspaceId,
+    pub directory: CanonicalDirectory,
+    pub session: Option<SessionId>,
+}
+
+/// Everything one window owns.
+pub(crate) struct WindowState {
+    pub(crate) summary: WindowSummary,
+    pub(crate) section: SettingsSectionTab,
+    pub(crate) memory: WindowMemory,
+    /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
+    pub(crate) chat: Option<ChatSlot>,
+    /// What the window typed into the open model picker's search field.
+    pub(crate) picker_query: String,
+    /// The Customization Center channel and entry the window selected.
+    pub(crate) customization: CustomizationWindow,
+    /// The automation the window selected.
+    pub(crate) automation: Option<AutomationId>,
+    /// The workspace page's tab and selections.
+    pub(crate) workspace_view: WorkspaceWindow,
+    /// What the window typed into settings text fields and has not applied.
+    pub(crate) text_drafts: BTreeMap<SettingsTextField, String>,
+    /// The input method's open composition in a settings text field.
+    pub(crate) composing: Option<(SettingsTextField, String)>,
+    /// The input method's open composition in this window's draft.
+    pub(crate) preedit: Option<String>,
+    /// The window took the deep-link stream on its first frame.
+    pub(crate) links_ready: bool,
+    /// A send that never reached the session domain (blocked, or no engine).
+    pub(crate) transient: Option<SendNotice>,
+    pub(crate) settings_error: Option<SettingsWriteError>,
+    pub(crate) presented: Option<Presented>,
+    pub(crate) rendered_generation: u64,
+    /// What the window's last background approval decision ended in, until read.
+    pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
+    /// Why the window's last background change was refused.
+    pub(crate) job_error: Option<HostError>,
+}
+
+impl WindowState {
+    pub(crate) fn new(summary: WindowSummary, chat: Option<ChatSlot>) -> WindowState {
+        WindowState {
+            summary,
+            section: SettingsSectionTab::default(),
+            memory: WindowMemory::default(),
+            chat,
+            picker_query: String::new(),
+            customization: CustomizationWindow::default(),
+            automation: None,
+            workspace_view: WorkspaceWindow::default(),
+            text_drafts: BTreeMap::new(),
+            composing: None,
+            preedit: None,
+            links_ready: false,
+            transient: None,
+            settings_error: None,
+            presented: None,
+            rendered_generation: 0,
+            approval_outcome: None,
+            job_error: None,
+        }
+    }
+
+    /// Forgets everything the window typed, selected or was told after the data root was emptied;
+    /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
+    pub(crate) fn reset_after_data_clear(&mut self) {
+        self.memory = WindowMemory::default();
+        self.picker_query.clear();
+        self.customization = CustomizationWindow::default();
+        self.automation = None;
+        self.workspace_view = WorkspaceWindow::default();
+        self.text_drafts.clear();
+        self.composing = None;
+        self.preedit = None;
+        self.transient = None;
+        self.settings_error = None;
+        self.presented = None;
+        self.approval_outcome = None;
+        self.job_error = None;
+        if let Some(chat) = self.chat.as_mut() {
+            chat.session = None;
+        }
+    }
+}
+
+/// The open windows and the leases each holds.
+#[derive(Default)]
+pub(crate) struct WindowManager {
+    windows: BTreeMap<WindowId, WindowState>,
+    leases: LeaseBook,
+}
+
+impl WindowManager {
+    pub(crate) fn insert(&mut self, window: WindowId, state: WindowState) {
+        self.windows.insert(window, state);
+    }
+
+    /// Closes `window` and forgets the leases it held; the workspace domain releases those leases
+    /// (and only those) when the window detaches.
+    pub(crate) fn remove(&mut self, window: WindowId) {
+        self.windows.remove(&window);
+        self.leases.take_owned_by(&LeaseOwner::Window { id: window });
+    }
+
+    pub(crate) fn get(&self, window: &WindowId) -> Option<&WindowState> {
+        self.windows.get(window)
+    }
+
+    pub(crate) fn get_mut(&mut self, window: &WindowId) -> Option<&mut WindowState> {
+        self.windows.get_mut(window)
+    }
+
+    pub(crate) fn contains_key(&self, window: &WindowId) -> bool {
+        self.windows.contains_key(window)
+    }
+
+    pub(crate) fn ids(&self) -> Vec<WindowId> {
+        self.windows.keys().copied().collect()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&WindowId, &mut WindowState)> {
+        self.windows.iter_mut()
+    }
+
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
+        self.windows.values_mut()
+    }
+
+    /// Records a lease `window` took in `workspace`; it goes back when the window closes.
+    pub(crate) fn hold_lease(&mut self, workspace: WorkspaceId, lease: ResourceLease) {
+        self.leases.record(workspace, lease);
+    }
+
+    /// Forgets a lease that was released by its exact id and generation.
+    pub(crate) fn lease_released(&mut self, lease: &ResourceLease) {
+        self.leases.release(lease.lease_id, lease.generation);
+    }
+
+    /// The leases `window` holds now.
+    pub(crate) fn leases_of(&self, window: WindowId) -> Vec<HeldLease> {
+        self.leases.owned_by(&LeaseOwner::Window { id: window })
+    }
+}

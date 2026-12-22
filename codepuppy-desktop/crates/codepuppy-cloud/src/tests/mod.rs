@@ -21,6 +21,13 @@ use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, ReconcileFinding};
 use crate::tools::DirectCloudHttpRequest;
 use crate::{AccountEpochPort, CloudStoragePorts, CloudTransportPort};
 
+/// Compile check: any type with all three cloud ports is a [`crate::Ports`], usable as `dyn Ports`.
+const _: () = {
+    fn _ports<T: CloudStoragePorts + CloudTransportPort + AccountEpochPort>(t: &T) -> &dyn crate::Ports {
+        t
+    }
+};
+
 /// Cloud state files in memory, with an optional failure for the next write.
 #[derive(Default)]
 pub(crate) struct MemoryStorage {

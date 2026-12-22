@@ -85,5 +85,9 @@ path = "../../tests/scenarios/core_desktop_journey.rs"
 name = "wave2_extensions_automation_cloud"
 path = "../../tests/scenarios/wave2_extensions_automation_cloud.rs"
 
+[[test]]
+name = "host_convergence"
+path = "../../tests/scenarios/host_convergence.rs"
+
 [lints]
 workspace = true

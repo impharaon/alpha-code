@@ -1,0 +1,705 @@
+// Automatic impact analysis (design §6.8, module-standards.json `derivedViews`, architecture spec AC-15/20/22).
+// Every view is derived on demand from the inputs that build and govern the code: the Cargo manifests (cross-checked
+// with `cargo metadata --no-deps` when cargo is available), the Rust sources (definitions, imports, impls, calls),
+// architecture.json, contracts.json, module-standards.json and capability-wiring.json. Nothing here is a hand-kept
+// consumer list: a new consumer in source shows up immediately, and the registry targets are shown next to what
+// the code actually does, with the differences listed rather than hidden.
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
+import { existsSync } from "node:fs"
+import { join, posix, resolve } from "node:path"
+import type capabilityWiringBaseline from "./baseline/capability-wiring.json"
+import type { ModuleStandards, PortTarget } from "./foundation"
+import { rustIdent } from "./g5"
+import { lexRust, type Policy, readWorkspaceSources, type RustToken, stripCfgTestTokens } from "./rules"
+import {
+  crateSurface,
+  type Decl,
+  type RustItem,
+  fileReferences,
+  isTestOnlyFile,
+  lineOf,
+  loadCrate,
+  parseItems,
+  pathResolver,
+  type Reference,
+  walkModules,
+} from "./rust-items"
+import { directory, verifySnapshot } from "./snapshot"
+
+type DependencyKind = "normal" | "dev" | "build"
+export type ImpactInputs = {
+  policy: Policy
+  contracts: Record<string, { writer: string; source?: string; test?: string; tasks?: string[] }>
+  moduleStandards: ModuleStandards
+  capabilityWiring: typeof capabilityWiringBaseline
+  snapshot: string
+}
+export type PackageModel = {
+  name: string
+  ident: string
+  dir: string
+  layer: string | undefined
+  dependencies: Array<{ name: string; kind: DependencyKind; local: boolean }>
+  /** Integration test targets: `[[test]]` entries plus auto-discovered `tests/*.rs`. */
+  tests: Array<{ name: string; file: string }>
+  hasUnitTests: boolean
+  sourceFiles: string[]
+  surface: Map<string, Decl>
+}
+export type WorkspaceModel = {
+  files: Map<string, string>
+  packages: Map<string, PackageModel>
+  revision: string
+  inputs: ImpactInputs
+  refs: (file: string) => FileRefs
+  /** Files of a test target (root plus loaded modules), memoized. */
+  closure: (file: string) => string[]
+  /** Production tokens and top-level items of a source file, memoized. */
+  prodItems: (file: string) => { tokens: RustToken[]; items: RustItem[] }
+}
+type FileRefs = { refs: Reference[]; prodOffsets: Set<number> | "all" | "none" }
+type Location = { file: string; line: number }
+
+const repoRoot = resolve(import.meta.dir, "../..")
+
+export async function loadInputs(): Promise<ImpactInputs> {
+  const snapshot = verifySnapshot()
+  const read = (name: string) => Bun.file(join(directory, name)).json()
+  return {
+    policy: await read("architecture.json"),
+    contracts: (await read("contracts.json")).contracts,
+    moduleStandards: await read("module-standards.json"),
+    capabilityWiring: await read("capability-wiring.json"),
+    snapshot,
+  }
+}
+
+function layerOf(policy: Policy, name: string) {
+  for (const [layer, names] of Object.entries(policy.layers) as Array<[string, string[]]>) if (names.includes(name)) return layer
+  return undefined
+}
+
+type RawManifest = {
+  package?: { name?: string; autotests?: boolean }
+  workspace?: { dependencies?: Record<string, string | { package?: string; path?: string }> }
+  test?: Array<{ name?: string; path?: string }>
+  target?: Record<string, Record<string, Record<string, unknown>>>
+} & Record<string, unknown>
+
+const models = new WeakMap<Map<string, string>, Map<string, WorkspaceModel>>()
+const inputIds = new WeakMap<ImpactInputs, number>()
+let nextInputId = 0
+
+/** Builds the package graph, test targets and public surfaces from the same files cargo reads. The model is
+ *  memoized per file map, so treat a map as immutable once a model was built from it. */
+export function buildWorkspaceModel(files: Map<string, string>, inputs: ImpactInputs, revision = "in-memory"): WorkspaceModel {
+  if (!inputIds.has(inputs)) inputIds.set(inputs, (nextInputId += 1))
+  const key = inputIds.get(inputs) + "\0" + revision
+  const known = models.get(files) ?? new Map<string, WorkspaceModel>()
+  models.set(files, known)
+  const cached = known.get(key)
+  if (cached) return cached
+  const model = deriveWorkspaceModel(files, inputs, revision)
+  known.set(key, model)
+  return model
+}
+
+function deriveWorkspaceModel(files: Map<string, string>, inputs: ImpactInputs, revision: string): WorkspaceModel {
+  const manifests = new Map<string, RawManifest>()
+  const ordered = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  for (const [file, raw] of ordered) if (file === "Cargo.toml" || file.endsWith("/Cargo.toml")) manifests.set(file, Bun.TOML.parse(raw) as RawManifest)
+  const rootDeps = manifests.get("Cargo.toml")?.workspace?.dependencies ?? {}
+  const memberNames = new Set([...manifests.values()].map(manifest => manifest.package?.name).filter(Boolean) as string[])
+  const packages = new Map<string, PackageModel>()
+  for (const [file, manifest] of manifests) {
+    const name = manifest.package?.name
+    if (!name || file === "Cargo.toml") continue
+    const dir = posix.dirname(file)
+    const dependencies: PackageModel["dependencies"] = []
+    const groups = [manifest, ...Object.values(manifest.target ?? {})] as Array<Record<string, unknown>>
+    for (const group of groups) {
+      for (const [table, kind] of [["dependencies", "normal"], ["dev-dependencies", "dev"], ["build-dependencies", "build"]] as const) {
+        for (const [alias, spec] of Object.entries((group[table] ?? {}) as Record<string, unknown>)) {
+          const inherited = typeof spec === "object" && spec !== null && (spec as { workspace?: boolean }).workspace
+          const declared = inherited ? rootDeps[alias] : spec
+          const target = typeof declared === "object" && declared !== null ? (declared as { package?: string }).package ?? alias : alias
+          dependencies.push({ name: target, kind, local: memberNames.has(target) })
+        }
+      }
+    }
+    const tests = (manifest.test ?? []).filter(entry => entry.name && entry.path)
+      .map(entry => ({ name: entry.name!, file: posix.normalize(posix.join(dir, entry.path!)) }))
+    if (manifest.package?.autotests !== false) {
+      for (const [source] of ordered) {
+        const match = source.startsWith(dir + "/tests/") && /^[^/]+\.rs$/.exec(source.slice(dir.length + 7))
+        if (match && !tests.some(test => test.file === source)) tests.push({ name: match[0].replace(/\.rs$/, ""), file: source })
+      }
+    }
+    const sourceFiles = ordered.map(([source]) => source).filter(source => source.endsWith(".rs") && source.startsWith(dir + "/src/"))
+    const hasUnitTests = sourceFiles.some(source => /#\[\s*(?:[a-z_]+::)*test\s*\]/.test(files.get(source) ?? ""))
+    const libRoot = [dir + "/src/lib.rs", dir + "/src/main.rs"].find(entry => files.has(entry))
+    const surface = libRoot ? crateSurface(loadCrate(files, libRoot, { stripTests: true })) : new Map<string, Decl>()
+    packages.set(name, { name, ident: rustIdent(name), dir, layer: layerOf(inputs.policy, name), dependencies, tests, hasUnitTests, sourceFiles, surface })
+  }
+  // Test modules and test targets are kept: their imports are references too, told apart later by `prodOffsets`.
+  const resolve = pathResolver([...packages.values()].flatMap(pkg => {
+    const roots = (entries: string[]) => entries.filter(entry => files.has(entry)).map(entry => loadCrate(files, entry, { stripTests: false }))
+    return [{ ident: pkg.ident, roots: roots([pkg.dir + "/src/lib.rs", pkg.dir + "/src/main.rs"]) }, { roots: roots(pkg.tests.map(test => test.file)) }]
+  }))
+  const exportsByIdent = new Map([...packages.values()].map(pkg => [pkg.ident, new Set([...pkg.surface.keys()].filter(key => !key.includes(" ")).map(key => key.split("::")[0]!))]))
+  const cache = new Map<string, FileRefs>()
+  const ownerOf = (file: string) => [...packages.values()].find(pkg => file.startsWith(pkg.dir + "/src/"))
+  const refs = (file: string): FileRefs => {
+    const cached = cache.get(file)
+    if (cached) return cached
+    const raw = files.get(file) ?? ""
+    const tokens = lexRust(raw, file)
+    const owner = ownerOf(file)
+    const testOnly = !owner || isTestOnlyFile(file)
+    const prodOffsets = testOnly ? "none" as const : new Set(stripCfgTestTokens(tokens, file).map(tok => tok.offset ?? -1))
+    const result = {
+      refs: fileReferences(file, tokens, {
+        crateIdent: owner?.ident,
+        ownExports: owner ? exportsByIdent.get(owner.ident) : undefined,
+        exportsOf: ident => exportsByIdent.get(ident),
+        resolve,
+      }),
+      prodOffsets,
+    }
+    cache.set(file, result)
+    return result
+  }
+  const closures = new Map<string, string[]>()
+  const closure = (file: string) => {
+    const cached = closures.get(file)
+    if (cached) return cached
+    const found = files.has(file) ? [...new Set(walkModules(loadCrate(files, file, { stripTests: false })).map(node => node.file))] : []
+    closures.set(file, found)
+    return found
+  }
+  const parsed = new Map<string, { tokens: RustToken[]; items: RustItem[] }>()
+  const prodItems = (file: string) => {
+    const cached = parsed.get(file)
+    if (cached) return cached
+    const tokens = stripCfgTestTokens(lexRust(files.get(file) ?? "", file), file)
+    const result = { tokens, items: parseItems(tokens, file) }
+    parsed.set(file, result)
+    return result
+  }
+  return { files, packages, revision, inputs, refs, closure, prodItems }
+}
+
+function isProd(entry: FileRefs, ref: Reference) {
+  return entry.prodOffsets !== "none" && (entry.prodOffsets === "all" || entry.prodOffsets.has(ref.offset))
+}
+
+function locate(model: WorkspaceModel, file: string, offset: number): Location {
+  return { file, line: lineOf(model.files.get(file) ?? "", offset) }
+}
+
+/** Compares the manifest-derived graph with `cargo metadata --no-deps`; returns "unavailable" without cargo. */
+export function verifyWithCargoMetadata(model: WorkspaceModel, workspaceDir: string) {
+  const run = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1", "--offline"], { cwd: workspaceDir, encoding: "utf8" })
+  if (run.status !== 0 || !run.stdout) return "unavailable" as const
+  const metadata = JSON.parse(run.stdout) as {
+    packages: Array<{ name: string; dependencies: Array<{ name: string; kind: string | null; path?: string }>; targets: Array<{ name: string; kind: string[] }> }>
+  }
+  assert.deepEqual(metadata.packages.map(pkg => pkg.name).sort(), [...model.packages.keys()].sort(),
+    "impact: manifest packages differ from cargo metadata")
+  for (const pkg of metadata.packages) {
+    const mine = model.packages.get(pkg.name)!
+    const local = (kind: string | null) => (kind === "dev" ? "dev" : kind === "build" ? "build" : "normal")
+    const expected = pkg.dependencies.filter(dep => dep.path).map(dep => local(dep.kind) + ":" + dep.name).sort()
+    const actual = mine.dependencies.filter(dep => dep.local).map(dep => dep.kind + ":" + dep.name).sort()
+    assert.deepEqual([...new Set(actual)], [...new Set(expected)], "impact: local dependencies of " + pkg.name + " differ from cargo metadata")
+    const tests = pkg.targets.filter(target => target.kind.includes("test")).map(target => target.name).sort()
+    assert.deepEqual(mine.tests.map(test => test.name).sort(), tests, "impact: test targets of " + pkg.name + " differ from cargo metadata")
+  }
+  return "verified" as const
+}
+
+function packageByQuery(model: WorkspaceModel, query: string) {
+  const name = query.replace(/_/g, "-")
+  const pkg = model.packages.get(name) ?? [...model.packages.values()].find(candidate => candidate.ident === query)
+  assert(pkg, "impact: unknown workspace crate " + query)
+  return pkg
+}
+
+/** Files of a test target: the target root plus every module it loads (`mod`, `#[path]`). */
+function testClosure(model: WorkspaceModel, file: string) {
+  return model.closure(file)
+}
+
+function reverseClosure(model: WorkspaceModel, start: string) {
+  const out = new Set<string>([start])
+  for (let grew = true; grew;) {
+    grew = false
+    for (const pkg of model.packages.values()) {
+      if (out.has(pkg.name)) continue
+      if (pkg.dependencies.some(dep => dep.local && out.has(dep.name))) {
+        out.add(pkg.name)
+        grew = true
+      }
+    }
+  }
+  return [...out]
+}
+
+function allowedEdges(policy: Policy, pkg: PackageModel) {
+  const layers: Record<string, string[]> = policy.layers
+  const edges: Record<string, string[]> = policy.allowed_layer_edges
+  const adapterEdges: Record<string, string[]> = policy.allowed_adapter_edges
+  const domains: Record<string, string[]> = policy.adapter_domains
+  const may = (from: string, to: string) => {
+    const src = layerOf(policy, from)
+    const dst = layerOf(policy, to)
+    if (!src || !dst || from === to) return false
+    if (src === "adapter" && dst === "adapter") return adapterEdges[from]?.includes(to) ?? false
+    if (!edges[src]?.includes(dst)) return false
+    return !(src === "adapter" && dst === "domain") || (domains[from]?.includes(to.replace(/^codepuppy-/, "")) ?? false)
+  }
+  const all = Object.values(layers).flat()
+  return {
+    dependencies: all.filter(name => may(pkg.name, name)),
+    dependents: all.filter(name => may(name, pkg.name)),
+  }
+}
+
+function ownedContracts(inputs: ImpactInputs, crate: string, signature = "") {
+  const writers: Record<string, string> = inputs.policy.writers
+  const owned = Object.keys(writers).filter(key => writers[key] === crate)
+  const words = new Set(signature.split(/[^A-Za-z0-9_]+/))
+  return {
+    writers: owned,
+    contracts: Object.entries(inputs.contracts)
+      .filter(([name, contract]) => owned.includes(contract.writer) || words.has(name))
+      .map(([name, contract]) => ({ name, writer: contract.writer, source: contract.source, test: contract.test, tasks: contract.tasks })),
+  }
+}
+
+type TestTarget = { target: string; package: string; kind: "unit" | "integration"; command: string; reasons: string[] }
+
+type Match = (ref: Reference, file: { path: string; refs: Reference[] }) => string | undefined
+
+/** Test targets whose sources hit `match`, plus unit tests of `extraUnits`. */
+function selectTests(model: WorkspaceModel, match: Match, extraUnits: Map<string, string>): TestTarget[] {
+  const out: TestTarget[] = []
+  for (const pkg of model.packages.values()) {
+    const reasons = new Set<string>()
+    const extra = extraUnits.get(pkg.name)
+    if (extra) reasons.add(extra)
+    for (const file of pkg.sourceFiles) {
+      const { refs } = model.refs(file)
+      for (const ref of refs) {
+        const reason = match(ref, { path: file, refs })
+        if (reason) reasons.add(reason)
+      }
+    }
+    if (pkg.hasUnitTests && reasons.size) {
+      out.push({ target: pkg.name, package: pkg.name, kind: "unit", command: "cargo test -p " + pkg.name + " --lib", reasons: [...reasons].sort() })
+    }
+    for (const test of pkg.tests) {
+      const hits = new Set<string>()
+      for (const file of testClosure(model, test.file)) {
+        const { refs } = model.refs(file)
+        for (const ref of refs) {
+          const reason = match(ref, { path: file, refs })
+          if (reason) hits.add(reason + (file === test.file ? "" : " (via " + file + ")"))
+        }
+      }
+      if (hits.size) {
+        out.push({ target: test.name, package: pkg.name, kind: "integration", command: "cargo test -p " + pkg.name + " --test " + test.name, reasons: [...hits].sort() })
+      }
+    }
+  }
+  return out
+}
+
+function capabilitiesFor(inputs: ImpactInputs, symbol: string, consumer: string) {
+  return inputs.capabilityWiring.capabilities
+    .filter(item => item.domain === consumer && item.ports.includes(symbol))
+    .map(item => ({ id: item.id, feature: item.feature, adapters: item.adapters, criteria: item.criteria }))
+}
+
+export type PortImpact = ReturnType<typeof analyzePort>
+
+/** `Crate::Trait` or `Crate::Trait::method`: definer, consumers, providers, composition, allowed edges, contracts,
+ *  tests and differences against module-standards.json. */
+export function analyzePort(model: WorkspaceModel, query: string) {
+  const [crateQuery, trait, method, ...rest] = query.split("::")
+  assert(crateQuery && trait && rest.length === 0, "impact: --port expects <crate>::<Trait>[::<method>], got " + query)
+  const definer = packageByQuery(model, crateQuery)
+  const symbol = method ? trait + "::" + method : trait
+  const decl = definer.surface.get(trait)
+  const definesMethod = !method || new RegExp("\\bfn " + method + " [(<]").test(decl?.signature ?? "")
+  const target = (model.inputs.moduleStandards.portTargets as PortTarget[]).find(item => item.symbol === symbol && item.consumer === definer.name)
+  const namesTrait = (ref: Reference) =>
+    ref.chain.length >= 2 && ref.chain[0] === definer.ident && ref.chain.includes(trait) &&
+    (ref.chain.at(-1) === trait || (method !== undefined && ref.chain.at(-1) === method && ref.chain.at(-2) === trait))
+
+  const implementers: Array<{ package: string; layer?: string; type?: string; role: string; at: Location }> = []
+  const consumers = new Map<string, Location[]>()
+  /** Calls of a method with the port's name in files that never name the port: the receiver's type is not in reach
+   *  of a token reader, so they are neither counted as consumers nor dropped. */
+  const unresolved = new Map<string, Location[]>()
+  const reach = new Set(reverseClosure(model, definer.name))
+  const composition = new Map<string, Location[]>()
+  const testUses: Array<{ file: string; line: number; kind: string }> = []
+  const definitionCandidates: Location[] = []
+  const scanned = new Set<string>()
+  const classify = (pkg: PackageModel | undefined, file: string) => {
+    if (scanned.has(file)) return
+    scanned.add(file)
+    const entry = model.refs(file)
+    const fileNamesTrait = (pkg?.name === definer.name) || entry.refs.some(namesTrait)
+    for (const ref of entry.refs) {
+      const isCall = method !== undefined && ref.kind === "call" && ref.detail === method && fileNamesTrait
+      const hit = ref.kind === "impl" ? namesTrait(ref) : isCall || (ref.kind !== "use" && ref.kind !== "call" && namesTrait(ref))
+      if (!hit) {
+        if (pkg && reach.has(pkg.name) && method !== undefined && ref.kind === "call" && ref.detail === method && isProd(entry, ref)) {
+          unresolved.set(pkg.name, [...(unresolved.get(pkg.name) ?? []), locate(model, file, ref.offset)])
+        }
+        continue
+      }
+      const at = locate(model, file, ref.offset)
+      const forwarding = ref.insideImplOf !== undefined && ref.insideImplOf[0] === definer.ident && ref.insideImplOf.at(-1) === trait
+      if (!pkg || !isProd(entry, ref)) {
+        testUses.push({ ...at, kind: ref.kind === "impl" ? "implements" : isCall ? "calls" : "names" })
+        continue
+      }
+      if (ref.kind === "impl") {
+        const role = pkg.layer === "application" ? "composition" : pkg.layer === "adapter" ? "provider"
+          : pkg.name === definer.name ? "definer" : "layer-violation"
+        implementers.push({ package: pkg.name, layer: pkg.layer, type: ref.detail, role, at })
+        continue
+      }
+      if (forwarding) continue
+      const bucket = pkg.layer === "application" ? composition : consumers
+      bucket.set(pkg.name, [...(bucket.get(pkg.name) ?? []), at])
+    }
+  }
+  for (const pkg of model.packages.values()) {
+    for (const file of pkg.sourceFiles) classify(pkg, file)
+    for (const test of pkg.tests) for (const file of testClosure(model, test.file)) classify(undefined, file)
+    for (const file of pkg.sourceFiles) {
+      const { tokens, items } = model.prodItems(file)
+      for (const item of items) {
+        if (item.kind !== "trait" || item.name !== trait || pkg.name === definer.name || !item.body) continue
+        // Every domain owns a trait called `Ports`; for a method query only a trait declaring that method competes.
+        const members = parseItems(tokens, file, item.body[0] + 1, item.body[1])
+        if (method && !members.some(member => member.kind === "fn" && member.name === method)) continue
+        definitionCandidates.push(locate(model, file, tokens[item.head]?.offset ?? 0))
+      }
+    }
+  }
+
+  const allowed = allowedEdges(model.inputs.policy, definer)
+  const observedDependents = [...model.packages.values()].filter(pkg => pkg.dependencies.some(dep => dep.name === definer.name)).map(pkg => pkg.name)
+  const { writers, contracts } = ownedContracts(model.inputs, definer.name, decl?.signature)
+  const contractNames = new Set(contracts.map(item => item.name))
+  const implementerPackages = new Set(implementers.map(item => item.package))
+  const consumerPackages = new Set(consumers.keys())
+  const compositionPackages = new Set(composition.keys())
+  const unresolvedFiles = new Set([...unresolved.values()].flat().map(at => at.file))
+  const match: Match = (ref, file) => {
+    if (ref.kind === "impl" && namesTrait(ref)) return "implements " + symbol
+    if (method && ref.kind === "call" && ref.detail === method) {
+      if (file.path.startsWith(definer.dir + "/src/") || file.refs.some(namesTrait)) return "calls " + method
+      return unresolvedFiles.has(file.path) ? "may call " + method : undefined
+    }
+    if (namesTrait(ref)) return "names " + definer.name + "::" + trait
+    if (ref.chain[0] === definer.ident && ref.chain.length >= 1 && ref.kind !== "call") return "uses " + definer.name
+    if (ref.kind !== "call" && contractNames.has(ref.chain.at(-1)!)) return "names contract " + ref.chain.at(-1)
+    return undefined
+  }
+  const tests = selectTests(model, match, new Map([
+    ...[...implementerPackages].map(name => [name, "implements " + symbol] as const),
+    [definer.name, "defines " + symbol] as const,
+  ]))
+  const fallback = reverseClosure(model, definer.name).map(name => "cargo test -p " + name)
+
+  const difference: Array<{ kind: string; detail: string }> = []
+  if (!decl || decl.kind !== "trait" || !definesMethod) {
+    difference.push({ kind: "definition-missing", detail: definer.name + " does not export trait " + symbol })
+  }
+  for (const candidate of definitionCandidates) {
+    difference.push({ kind: "competing-definition", detail: "trait " + trait + " also defined at " + candidate.file + ":" + candidate.line })
+  }
+  if (!target) difference.push({ kind: "unregistered-port", detail: symbol + " with consumer " + definer.name + " is not a module-standards.json port target" })
+  if (target && !implementers.some(item => item.package === target.provider)) {
+    difference.push({ kind: "provider-not-observed", detail: "target provider " + target.provider + " does not implement " + symbol })
+  }
+  for (const item of implementers) {
+    if (item.role === "layer-violation") difference.push({ kind: "implementer-layer", detail: item.package + " (" + item.layer + ") implements " + symbol })
+    if (item.role === "provider" && target && item.package !== target.provider) {
+      difference.push({ kind: "provider-not-targeted", detail: item.package + " implements " + symbol + " but module-standards.json names " + target.provider })
+    }
+  }
+  for (const name of consumerPackages) {
+    if (target && name !== target.consumer) {
+      difference.push({ kind: "consumer-not-targeted", detail: name + " consumes " + symbol + " but module-standards.json names only " + target.consumer + "; the registry cannot mask it" })
+    }
+  }
+  for (const [name, at] of unresolved) {
+    difference.push({ kind: "consumer-unresolved", detail: name + " calls " + method + " at " + at.map(item => item.file + ":" + item.line).join(", ") +
+      " without naming " + symbol + "; review it as a possible consumer" })
+  }
+  for (const name of observedDependents) {
+    if (!allowed.dependents.includes(name)) difference.push({ kind: "dependent-not-allowed", detail: name + " depends on " + definer.name + " outside architecture.json" })
+  }
+  const asList = (map: Map<string, Location[]>) => [...map].map(([pkg, at]) => ({ package: pkg, layer: layerOf(model.inputs.policy, pkg), at }))
+
+  return {
+    query,
+    symbol: definer.name + "::" + symbol,
+    revision: { snapshot: model.inputs.snapshot, workspace: model.revision },
+    definition: decl
+      ? { package: definer.name, layer: definer.layer, kind: decl.kind, signature: decl.signature, at: locate(model, decl.file, decl.offset), definesMember: definesMethod }
+      : null,
+    consumer: { target: target?.consumer ?? null, observed: asList(consumers), unresolved: asList(unresolved) },
+    provider: { target: target?.provider ?? null, observed: implementers.filter(item => item.role === "provider") },
+    implementers,
+    composition: asList(composition),
+    allowed: {
+      dependencies: allowed.dependencies,
+      dependents: allowed.dependents,
+      observedDependents,
+    },
+    contracts,
+    writers,
+    tests,
+    testUses,
+    fallback,
+    basis: {
+      portTarget: target ?? null,
+      capabilities: capabilitiesFor(model.inputs, symbol, definer.name),
+      writers,
+      layerRules: {
+        layer: definer.layer,
+        allowedLayerEdges: (model.inputs.policy.allowed_layer_edges as Record<string, string[]>)[definer.layer ?? ""] ?? [],
+      },
+    },
+    difference,
+    views: {
+      "port-ownership": {
+        symbol: definer.name + "::" + symbol,
+        definition: decl ? decl.file + ":" + lineOf(model.files.get(decl.file) ?? "", decl.offset) : null,
+        consumer: { target: target?.consumer ?? null, observed: [...consumerPackages] },
+        provider: { target: target?.provider ?? null, observed: [...implementerPackages].filter(name => layerOf(model.inputs.policy, name) === "adapter") },
+        composition: [...new Set([...compositionPackages, ...implementers.filter(item => item.role === "composition").map(item => item.package)])],
+        difference,
+      },
+      "test-impact": {
+        change: { kind: "public-signature", symbol: definer.name + "::" + symbol },
+        producer: definer.name,
+        consumers: [...new Set([...consumerPackages, ...implementerPackages, ...compositionPackages, ...unresolved.keys()])],
+        tests: tests.map(item => item.target),
+        fallback,
+      },
+    },
+  }
+}
+
+/** module-index view for one crate. */
+export function analyzeModule(model: WorkspaceModel, query: string) {
+  const pkg = packageByQuery(model, query)
+  const { policy, moduleStandards } = model.inputs
+  const surface = moduleStandards.publicSurface as Record<string, { owns?: string[]; forbidden?: string[] }>
+  const allowed = allowedEdges(policy, pkg)
+  const { writers, contracts } = ownedContracts(model.inputs, pkg.name)
+  const ports = moduleStandards.portTargets as PortTarget[]
+  const forbidden = [
+    ...(surface[pkg.layer ?? ""]?.forbidden ?? []),
+    ...policy.engine_process_only.map(name => "crate:" + name),
+    ...(pkg.layer === "ui" || pkg.layer === "feature" ? policy.forbidden_ui_closure.map(name => "crate:" + name) : []),
+    ...(pkg.layer !== "adapter" ? policy.io_only_external_crates.map(name => "crate:" + name) : []),
+  ]
+  const bindings = [...model.files.keys()].filter(file => /^apps\/desktop\/src\/bindings\//.test(file) &&
+    model.refs(file).refs.some(ref => ref.chain[0] === pkg.ident))
+  const tests = selectTests(model, ref => (ref.chain[0] === pkg.ident && ref.kind !== "call" ? "uses " + pkg.name : undefined), new Map([[pkg.name, "owns module"]]))
+  return {
+    module: pkg.name,
+    layer: pkg.layer ?? null,
+    owns: [...(surface[pkg.layer ?? ""]?.owns ?? []), ...writers.map(writer => "writer:" + writer)],
+    dependencies: {
+      declared: [...new Set(pkg.dependencies.map(dep => dep.kind + ":" + dep.name))].sort(),
+      allowedInternal: allowed.dependencies,
+      allowedDependents: allowed.dependents,
+    },
+    ports: {
+      defines: ports.filter(item => item.consumer === pkg.name).map(item => ({ ...item, exported: pkg.surface.get(item.symbol.split("::")[0]!)?.kind === "trait" })),
+      provides: ports.filter(item => item.provider === pkg.name),
+      exportedTraits: [...pkg.surface.values()].filter(decl => decl.kind === "trait").map(decl => decl.key),
+    },
+    forbidden,
+    contracts,
+    bindings,
+    tests,
+    revision: { snapshot: model.inputs.snapshot, workspace: model.revision },
+  }
+}
+
+export type ChangeClass = {
+  kind: "no-change" | "test-change" | "private-reorganization" | "public-api-change" | "dependency-change"
+  architectureDecisionRequired: boolean
+  /** Why an architecture decision is required: package graph changes or a removed port target. */
+  decisions: string[]
+  registryUpdates: string[]
+  review: string[]
+  crates: string[]
+  changedFiles: string[]
+  publicChanges: Array<{ crate: string; key: string; change: "added" | "removed" | "changed"; before?: string; after?: string }>
+  graphChanges: string[]
+  tests: TestTarget[]
+  fallback: string[]
+  portImpacts: PortImpact[]
+}
+
+/** Classifies the change between two workspace snapshots by what it does to the public surface and the package
+ *  graph, so a private reorganization needs only its crate's tests and no architecture registry update. */
+export function classifyChange(before: Map<string, string>, after: Map<string, string>, inputs: ImpactInputs): ChangeClass {
+  const old = buildWorkspaceModel(before, inputs, "before")
+  const next = buildWorkspaceModel(after, inputs, "after")
+  const changedFiles = [...new Set([...before.keys(), ...after.keys()])].filter(file => before.get(file) !== after.get(file)).sort()
+  const graphChanges: string[] = []
+  for (const name of new Set([...old.packages.keys(), ...next.packages.keys()])) {
+    const a = old.packages.get(name)
+    const b = next.packages.get(name)
+    if (!a || !b) {
+      graphChanges.push((a ? "removed" : "added") + " package " + name)
+      continue
+    }
+    const deps = (pkg: PackageModel) => new Set(pkg.dependencies.map(dep => dep.kind + ":" + dep.name))
+    for (const dep of deps(b)) if (!deps(a).has(dep)) graphChanges.push(name + " added dependency " + dep)
+    for (const dep of deps(a)) if (!deps(b).has(dep)) graphChanges.push(name + " removed dependency " + dep)
+  }
+  const publicChanges: ChangeClass["publicChanges"] = []
+  for (const [name, b] of next.packages) {
+    const a = old.packages.get(name)
+    if (!a) continue
+    for (const [key, decl] of b.surface) {
+      const prior = a.surface.get(key)
+      if (!prior) publicChanges.push({ crate: name, key, change: "added", after: decl.signature })
+      else if (prior.signature !== decl.signature) publicChanges.push({ crate: name, key, change: "changed", before: prior.signature, after: decl.signature })
+    }
+    for (const [key, decl] of a.surface) if (!b.surface.has(key)) publicChanges.push({ crate: name, key, change: "removed", before: decl.signature })
+  }
+  const owner = (file: string) => [...next.packages.values(), ...old.packages.values()].find(pkg => file.startsWith(pkg.dir + "/"))?.name
+  const crates = [...new Set(changedFiles.map(owner).filter(Boolean) as string[])].sort()
+  const onlyTests = changedFiles.length > 0 && changedFiles.every(file => file.startsWith("tests/"))
+
+  const ports = inputs.moduleStandards.portTargets as PortTarget[]
+  const portImpacts: PortImpact[] = []
+  const registryUpdates = new Set<string>()
+  const decisions = new Set<string>(graphChanges.map(change => "package graph: " + change))
+  for (const change of publicChanges) {
+    const head = change.key.split("::")[0]!
+    for (const port of ports) {
+      if (port.consumer !== change.crate || port.symbol.split("::")[0] !== head) continue
+      if (change.change === "removed") {
+        registryUpdates.add("module-standards.json portTargets " + port.symbol)
+        decisions.add("port target removed: " + change.crate + "::" + port.symbol)
+      } else portImpacts.push(analyzePort(next, change.crate + "::" + port.symbol))
+    }
+  }
+  const contractCrate = inputs.policy.layers.contract[0]
+  if (publicChanges.some(change => change.crate === contractCrate)) registryUpdates.add("contracts.json and producer schemas")
+  if (graphChanges.length) registryUpdates.add("architecture.json package graph")
+  const kind: ChangeClass["kind"] = graphChanges.length ? "dependency-change"
+    : publicChanges.length ? "public-api-change"
+    : !changedFiles.length ? "no-change"
+    : onlyTests ? "test-change" : "private-reorganization"
+  const unitOnly = (names: string[]) => names.map(name => next.packages.get(name)).filter(pkg => pkg?.hasUnitTests)
+    .map(pkg => ({ target: pkg!.name, package: pkg!.name, kind: "unit" as const, command: "cargo test -p " + pkg!.name + " --lib", reasons: ["changed crate"] }))
+  const changedTests = [...next.packages.values()].flatMap(pkg => pkg.tests
+    .filter(test => testClosure(next, test.file).some(file => changedFiles.includes(file)))
+    .map(test => ({ target: test.name, package: pkg.name, kind: "integration" as const, command: "cargo test -p " + pkg.name + " --test " + test.name, reasons: ["changed test sources"] })))
+  const tests = kind === "private-reorganization" ? unitOnly(crates)
+    : kind === "test-change" ? changedTests
+    : dedupeTests([...portImpacts.flatMap(impact => impact.tests), ...unitOnly(crates), ...changedTests])
+  const fallback = kind === "private-reorganization" ? crates.map(name => "cargo test -p " + name)
+    : [...new Set(crates.flatMap(name => (next.packages.has(name) ? reverseClosure(next, name) : [])))].map(name => "cargo test -p " + name)
+  return {
+    kind,
+    architectureDecisionRequired: decisions.size > 0,
+    decisions: [...decisions].sort(),
+    registryUpdates: [...registryUpdates].sort(),
+    // Independent of `kind`: a change can alter the package graph and a public surface at once.
+    review: [
+      ...(publicChanges.length ? ["consumers", "error-branches", "golden-samples"] : []),
+      ...(graphChanges.length ? ["dependency-graph"] : []),
+    ],
+    crates,
+    changedFiles,
+    publicChanges,
+    graphChanges,
+    tests,
+    fallback,
+    portImpacts,
+  }
+}
+
+function dedupeTests(tests: TestTarget[]) {
+  const seen = new Map<string, TestTarget>()
+  for (const test of tests) {
+    const key = test.package + "/" + test.target + "/" + test.kind
+    const prior = seen.get(key)
+    seen.set(key, prior ? { ...prior, reasons: [...new Set([...prior.reasons, ...test.reasons])].sort() } : test)
+  }
+  return [...seen.values()]
+}
+
+function gitRevision(root: string, workspace: string) {
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
+    const dirty = execFileSync("git", ["status", "--porcelain", "--", workspace], { cwd: root, encoding: "utf8" }).trim()
+    return head + (dirty ? "+worktree" : "")
+  } catch {
+    return "worktree"
+  }
+}
+
+/** Sources of the workspace at a git revision, with the same file filter as readWorkspaceSources. */
+export function readRevisionSources(root: string, ref: string, workspace: string) {
+  const listing = execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", ref, "--", workspace], { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 })
+  const paths = listing.split("\0").filter(Boolean).filter(path => {
+    const rel = path.slice(workspace.length + 1)
+    return !rel.startsWith("target/") && /(?:^|\/)(?:Cargo\.toml|Cargo\.lock)$|\.rs$/.test(rel)
+  })
+  const batch = execFileSync("git", ["cat-file", "--batch"], { cwd: root, input: paths.map(path => ref + ":" + path).join("\n") + "\n", maxBuffer: 256 << 20 })
+  const files = new Map<string, string>()
+  let pos = 0
+  for (const path of paths) {
+    const newline = batch.indexOf(10, pos)
+    const header = batch.subarray(pos, newline).toString("utf8").split(" ")
+    assert.equal(header[1], "blob", "impact: cannot read " + ref + ":" + path)
+    const size = Number(header[2])
+    files.set(path.slice(workspace.length + 1), batch.subarray(newline + 1, newline + 1 + size).toString("utf8"))
+    pos = newline + 1 + size + 1
+  }
+  return files
+}
+
+function argument(args: string[], name: string) {
+  const idx = args.indexOf(name)
+  return idx === -1 ? undefined : args[idx + 1]
+}
+
+if (import.meta.main) {
+  const args = Bun.argv.slice(2)
+  const inputs = await loadInputs()
+  const workspaceRel = inputs.policy.workspace
+  const workspaceDir = resolve(argument(args, "--workspace") ?? join(repoRoot, workspaceRel))
+  assert(existsSync(join(workspaceDir, "Cargo.toml")), "impact: no Cargo workspace at " + workspaceDir)
+  const model = buildWorkspaceModel(readWorkspaceSources(workspaceDir), inputs, gitRevision(repoRoot, workspaceRel))
+  const cargoMetadata = verifyWithCargoMetadata(model, workspaceDir)
+  const port = argument(args, "--port")
+  const module = argument(args, "--module")
+  const diff = argument(args, "--diff")
+  assert(port || module || diff, "Usage: bun scripts/native-architecture/impact.ts --port <crate>::<Trait>[::<method>] | --module <crate> | --diff <git-ref> [--workspace <dir>]")
+  const result = port ? analyzePort(model, port)
+    : module ? analyzeModule(model, module)
+    : classifyChange(readRevisionSources(repoRoot, diff!, workspaceRel), model.files, inputs)
+  console.log(JSON.stringify({ cargoMetadata, ...result }, null, 2))
+}

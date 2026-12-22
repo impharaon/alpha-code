@@ -169,7 +169,14 @@ dependencies = [
 name = "codepuppy-platform"
 version = "0.1.0"
 dependencies = [
+ "codepuppy-account",
+ "codepuppy-automation",
+ "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
+ "codepuppy-permissions",
+ "codepuppy-preview",
+ "codepuppy-workspace",
  "serde",
  "serde_json",
  "thiserror",
@@ -213,6 +220,8 @@ dependencies = [
  "codepuppy-automation",
  "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
+ "codepuppy-permissions",
  "codepuppy-settings",
  "codepuppy-workspace",
  "rusqlite",

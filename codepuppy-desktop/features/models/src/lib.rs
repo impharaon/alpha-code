@@ -13,7 +13,7 @@ pub mod picker;
 
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, CustomProviderRow, PickerAction, PickerProps, PickerRow, RecoveryLink, SEARCH_KEY,
-    SearchEdit, edit_search, matches_query, picker_intent_action, view_picker,
+    SearchEdit, edit_search, matches_query,
 };
 
 /// Accessibility key of the draft text box; the shell routes typed text to it while focused.
@@ -69,6 +69,9 @@ pub struct ViewProps {
     /// The follow-up delivery `mod+enter` and the main send button use (settings domain).
     pub followup: PromptDelivery,
     pub notice: Option<SendNotice>,
+    /// The searchable picker (T14) drawn in place of the plain source lists while the picker is
+    /// open; `None` draws the plain lists.
+    pub picker: Option<PickerProps>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,10 +88,17 @@ pub enum FeatureAction {
     SendWith(PromptDelivery),
     /// Check the unconfirmed submission read-only; never resends.
     Reconcile,
+    /// What a control of the open searchable picker asks for.
+    Picker(PickerAction),
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {
     props.rows.iter().filter(move |row| row.key.source == source)
+}
+
+/// The searchable picker this page draws now: given, and open. Only a drawn picker takes presses.
+fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
+    props.picker.as_ref().filter(|_| props.picker_open)
 }
 
 fn notice_node(notice: SendNotice) -> Node {
@@ -108,21 +118,17 @@ fn notice_node(notice: SendNotice) -> Node {
     }
 }
 
+/// The composer page. While the picker is open it shows the searchable picker when one is given,
+/// right under the control that opened it, and the plain source lists otherwise.
 pub fn view(props: &ViewProps) -> Node {
-    view_with_picker(props, None)
-}
-
-/// The composer page with the searchable picker (T14) in place of the plain source lists while
-/// the picker is open: one picker, right under the control that opened it.
-pub fn view_with_picker(props: &ViewProps, picker: Option<&PickerProps>) -> Node {
     let mut children = vec![Node::Button {
         key: PICKER_KEY,
         message: Message::ModelsPickerOpen.key(),
         command: Command::ModelPickerToggle.id_str(),
         enabled: props.readiness == Readiness::Ready,
     }];
-    if let (true, Some(picker)) = (props.picker_open, picker) {
-        children.push(view_picker(picker));
+    if let Some(picker) = drawn_picker(props) {
+        children.push(picker::view_picker(picker));
     } else if props.picker_open {
         for (source, list_key, option_key) in LIST_KEYS {
             let choices: Vec<Choice> = rows_of(props, source)
@@ -193,8 +199,12 @@ pub fn view_with_picker(props: &ViewProps, picker: Option<&PickerProps>) -> Node
     Node::Column { key: "models/root", children }
 }
 
-/// The page action a rendered control asks for, or `None` when the intent is not this page's.
+/// The page action a rendered control asks for, or `None` when the intent is not this page's. The
+/// controls of the open searchable picker come first and arrive as [`FeatureAction::Picker`].
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    if let Some(action) = drawn_picker(props).and_then(|picker| picker::picker_intent_action(picker, intent)) {
+        return Some(FeatureAction::Picker(action));
+    }
     match intent {
         UiIntent::Command(id) => match Command::from_id_str(id)? {
             Command::ModelPickerToggle => Some(FeatureAction::TogglePicker),
@@ -248,6 +258,7 @@ mod tests {
             preedit: None,
             followup: PromptDelivery::Queue,
             notice: Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered))),
+            picker: None,
         }
     }
 

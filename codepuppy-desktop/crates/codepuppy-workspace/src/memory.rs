@@ -1,4 +1,4 @@
-//! Long-term memory projection (writer `memory-projection`; ADR-025, ADR-031, ADR-045).
+//! Long-term memory projection (writer `memory-projection`; ADR-025#workspace, engine:ADR-045#injection).
 //!
 //! Each scope (the user's private memory, or one project) is one user-readable markdown file:
 //! one entry per line, confirmed entries checked, candidates unchecked, each line ending with a
@@ -573,7 +573,7 @@ impl<P: MemoryPorts, C: ClockPort> MemoryService<P, C> {
         self.commit(scope, current, next)
     }
 
-    /// Deletes the named entries, only on the user's explicit request (ADR-031 §6). Deleting the
+    /// Deletes the named entries, only on the user's explicit request (ADR-025#workspace). Deleting the
     /// last entry leaves an empty file, not a stale one.
     pub fn delete(
         &self,

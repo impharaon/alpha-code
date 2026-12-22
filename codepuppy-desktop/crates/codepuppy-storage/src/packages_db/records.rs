@@ -199,6 +199,19 @@ pub struct LedgerPackage {
     pub components: Vec<LedgerComponent>,
 }
 
+impl LedgerPackage {
+    /// The extensions domain's view of this committed row. A linked package has no content copy and
+    /// is identified by its manifest digest.
+    pub fn installed_package(&self) -> codepuppy_extensions::InstalledPackage {
+        codepuppy_extensions::InstalledPackage {
+            id: self.key.id.clone(),
+            scope: self.key.scope.clone(),
+            content: self.content.unwrap_or_else(|| ContentDigest::new(self.manifest_digest)),
+            enabled: self.enabled,
+        }
+    }
+}
+
 /// The user's decision about one project's own extensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrustDecision {

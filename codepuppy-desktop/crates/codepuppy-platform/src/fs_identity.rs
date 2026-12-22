@@ -1,7 +1,11 @@
 //! The real directory a path names and the `(device, inode)` it has now. Directory-write approval
 //! compares this identity before and after the user decides, so a directory swapped for a symlink
 //! in between is refused. Reading it follows every symlink and changes nothing.
+//!
+//! Real paths are spelled plainly on Windows (`C:\repo`, `\\server\share`), never with the verbatim
+//! prefix `canonicalize` returns there, so they compare equal to the paths users and contracts hold.
 
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -15,16 +19,48 @@ pub struct DirectoryIdentity {
 }
 
 /// Resolves `path` to its real directory and stats it. A path that is missing, unreadable or not
-/// a directory is an error; on a platform without a stable `(device, inode)` the identity is
-/// unavailable rather than guessed.
+/// a directory is an error. On Unix the identity is the device and inode; on Windows it is derived
+/// from the real path and the creation time (see `identity_of_path`).
 pub fn directory_identity(path: &Path) -> io::Result<DirectoryIdentity> {
-    let canonical = std::fs::canonicalize(path)?;
-    let metadata = std::fs::metadata(&canonical)?;
+    let canonical = canonical_path(path)?;
+    // Not followed: a link swapped in for the resolved directory is not that directory.
+    let metadata = std::fs::symlink_metadata(&canonical)?;
     if !metadata.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a directory"));
     }
-    let (device, inode) = identity_of(&metadata)?;
+    let (device, inode) = identity_of(&canonical, &metadata)?;
     Ok(DirectoryIdentity { canonical, device, inode })
+}
+
+/// The real path of `path`, every symlink resolved, in its plain spelling.
+pub(crate) fn canonical_path(path: &Path) -> io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    Ok(real.to_str().and_then(plain_spelling).map_or(real, PathBuf::from))
+}
+
+/// The plain spelling of a Windows verbatim path: `\\?\C:\repo` is `C:\repo` and
+/// `\\?\UNC\server\share` is `\\server\share`. `None` when `text` is not a verbatim drive or share
+/// path, or when Windows would read the plain spelling as another file.
+fn plain_spelling(text: &str) -> Option<String> {
+    let rest = text.strip_prefix(r"\\?\")?;
+    let (plain, names) = match rest.strip_prefix(r"UNC\") {
+        Some(share) => (format!(r"\\{share}"), share),
+        None => {
+            let names = rest.strip_prefix(|drive: char| drive.is_ascii_alphabetic())?.strip_prefix(r":\")?;
+            (rest.to_owned(), names)
+        }
+    };
+    names.split('\\').all(|name| !changes_without_the_verbatim_prefix(name)).then_some(plain)
+}
+
+/// Windows drops trailing dots and spaces from a plain path's names and reads device names as
+/// devices in any directory; only the verbatim spelling reaches files with such names.
+fn changes_without_the_verbatim_prefix(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    name.ends_with(['.', ' '])
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || numbered.is_some_and(|number| number.len() == 1 && number.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// A regular file found strictly inside a directory, both resolved to their real paths.
@@ -36,38 +72,136 @@ pub struct ContainedFile {
     pub file: PathBuf,
     /// Its size in bytes now.
     pub bytes: u64,
+    /// Which file it is, for `open_contained_file`.
+    identity: (u64, u64),
+}
+
+/// Why a path does not name a regular file inside a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainmentError {
+    /// The directory or the file does not exist.
+    Missing,
+    /// The path is absolute, empty, the directory itself, or its symlinks lead out of it.
+    Outside,
+    /// The real path names a directory, FIFO, socket or device.
+    NotAFile,
+    /// Resolving or stating failed otherwise.
+    Io(io::ErrorKind),
+}
+
+impl From<io::Error> for ContainmentError {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound { Self::Missing } else { Self::Io(error.kind()) }
+    }
+}
+
+/// Resolves `relative` below `root`, following every symlink, and returns it only when the real
+/// file is a regular file strictly inside the real `root`; each refusal names its reason.
+pub fn resolve_contained_file(root: &Path, relative: &Path) -> Result<ContainedFile, ContainmentError> {
+    if relative.is_absolute() || relative.as_os_str().is_empty() {
+        return Err(ContainmentError::Outside);
+    }
+    let root = canonical_path(root)?;
+    let file = canonical_path(&root.join(relative))?;
+    if file == root || !file.starts_with(&root) {
+        return Err(ContainmentError::Outside);
+    }
+    let metadata = std::fs::symlink_metadata(&file)?;
+    if !metadata.is_file() {
+        return Err(ContainmentError::NotAFile);
+    }
+    let identity = identity_of(&file, &metadata)?;
+    Ok(ContainedFile { root, file, bytes: metadata.len(), identity })
+}
+
+/// Opens the file `contained` resolved to and returns it with the metadata of the open handle. It
+/// is refused as [`ContainmentError::Outside`] when a link now stands on its real path or another
+/// file took its place, so what is read is always the file that was checked.
+pub(crate) fn open_contained_file(contained: &ContainedFile) -> Result<(File, Metadata), ContainmentError> {
+    let path = &contained.file;
+    let still_real = || canonical_path(path).map(|real| real == *path);
+    let file = open_refusing_links(path).map_err(|error| {
+        // Each system reports a refused link with an error of its own; the path tells them apart.
+        if matches!(still_real(), Ok(false)) { ContainmentError::Outside } else { error.into() }
+    })?;
+    let opened = file.metadata()?;
+    // Where opening refuses only a link at the end of the path, a linked parent shows here.
+    if !still_real()? {
+        return Err(ContainmentError::Outside);
+    }
+    if !opened.is_file() {
+        return Err(ContainmentError::NotAFile);
+    }
+    if identity_of(path, &opened)? != contained.identity {
+        return Err(ContainmentError::Outside);
+    }
+    Ok((file, opened))
+}
+
+/// Opens `path` for reading without following a link, as far as this system can refuse one, and
+/// on macOS without waiting for the writer of a FIFO.
+fn open_refusing_links(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        /// `<sys/fcntl.h>`: a link at any component of the path fails the open.
+        const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+        const O_NONBLOCK: i32 = 0x0000_0004;
+        options.custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// Opens a link itself instead of its target; the link is then not a regular file.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
 }
 
 /// Resolves `relative` below `root`, following every symlink, and returns it only when the real
 /// file is a regular file strictly inside the real `root`. A path whose symlinks lead out of the
 /// directory, the directory itself or anything that is not a regular file is an error.
 pub fn contained_file(root: &Path, relative: &Path) -> io::Result<ContainedFile> {
-    let outside = || io::Error::new(io::ErrorKind::PermissionDenied, "not a file inside the directory");
-    if relative.is_absolute() || relative.as_os_str().is_empty() {
-        return Err(outside());
-    }
-    let root = std::fs::canonicalize(root)?;
-    let file = std::fs::canonicalize(root.join(relative))?;
-    if file == root || !file.starts_with(&root) {
-        return Err(outside());
-    }
-    let metadata = std::fs::metadata(&file)?;
-    if !metadata.is_file() {
-        return Err(outside());
-    }
-    Ok(ContainedFile { root, file, bytes: metadata.len() })
+    resolve_contained_file(root, relative).map_err(|refusal| match refusal {
+        ContainmentError::Missing => io::Error::from(io::ErrorKind::NotFound),
+        ContainmentError::Outside | ContainmentError::NotAFile => {
+            io::Error::new(io::ErrorKind::PermissionDenied, "not a file inside the directory")
+        }
+        ContainmentError::Io(kind) => io::Error::from(kind),
+    })
 }
 
+/// Which file or directory `metadata`, read at the real path `canonical`, describes.
 #[cfg(unix)]
-fn identity_of(metadata: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+fn identity_of(_canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Ok((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
-fn identity_of(_metadata: &std::fs::Metadata) -> io::Result<(u64, u64)> {
-    // The volume serial and file index are not exposed on stable Rust: no identity, no grant.
+/// Which file or directory `metadata`, read at the real path `canonical`, describes.
+#[cfg(windows)]
+fn identity_of(canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(identity_of_path(canonical, metadata.creation_time()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity_of(_canonical: &Path, _metadata: &Metadata) -> io::Result<(u64, u64)> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no stable directory identity on this platform"))
+}
+
+/// The Windows identity. Stable Rust reads no volume serial or file index there and this crate
+/// calls no unsafe API, so the real path stands for the location (a link swapped in at any
+/// component leads to another real path) and the creation time for the object at it (a directory
+/// or file created in its place has its own).
+#[cfg(any(windows, test))]
+fn identity_of_path(canonical: &Path, created: u64) -> (u64, u64) {
+    let digest = crate::crypto::sha256(canonical.as_os_str().as_encoded_bytes());
+    let location = digest.as_bytes().iter().take(8).fold(0, |value, byte| (value << 8) | u64::from(*byte));
+    (location, created)
 }
 
 #[cfg(test)]
@@ -108,5 +242,90 @@ mod tests {
         assert!(contained_file(&real, Path::new("../file")).is_err());
         assert!(contained_file(&real, Path::new("")).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every replacement lands between the containment check and the open.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_replaced_after_it_was_checked_is_never_opened() {
+        let base = std::env::temp_dir().join(format!("cp-fs-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root/sub")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        std::fs::write(base.join("elsewhere/note.txt"), b"secret").unwrap();
+        let root = canonical_path(&base.join("root")).unwrap();
+        let note = root.join("sub/note.txt");
+        let check = || {
+            std::fs::write(&note, b"checked").unwrap();
+            resolve_contained_file(&root, Path::new("sub/note.txt")).unwrap()
+        };
+        let refusal = |contained: &ContainedFile| open_contained_file(contained).map(|_| ()).unwrap_err();
+        assert_eq!(open_contained_file(&check()).unwrap().1.len(), 7);
+
+        // Another file moved over it.
+        let checked = check();
+        std::fs::write(root.join("other.txt"), b"other").unwrap();
+        std::fs::rename(root.join("other.txt"), &note).unwrap();
+        assert_eq!(refusal(&checked), ContainmentError::Outside);
+
+        // A link in its place, even to the checked file itself.
+        let checked = check();
+        std::fs::rename(&note, root.join("moved.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("moved.txt"), &note).unwrap();
+        assert_eq!(refusal(&checked), ContainmentError::Outside);
+        std::fs::remove_file(&note).unwrap();
+
+        // A FIFO in its place is not a file, and opening it does not wait for a writer.
+        #[cfg(target_os = "macos")]
+        {
+            let checked = check();
+            std::fs::remove_file(&note).unwrap();
+            assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&note).status().unwrap().success());
+            assert_eq!(refusal(&checked), ContainmentError::NotAFile);
+            std::fs::remove_file(&note).unwrap();
+            assert_eq!(refusal(&checked), ContainmentError::Missing);
+        }
+
+        // Its directory replaced by a link out of the root.
+        let checked = check();
+        std::fs::rename(root.join("sub"), root.join("sub.moved")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("sub")).unwrap();
+        assert_eq!(refusal(&checked), ContainmentError::Outside);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn windows_verbatim_paths_are_spelled_plainly_unless_that_names_another_file() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\repo", r"C:\repo"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\d:\Users\a b\.config\com10", r"d:\Users\a b\.config\com10"),
+            (r"\\?\UNC\server\share", r"\\server\share"),
+            (r"\\?\UNC\server\share\repo", r"\\server\share\repo"),
+        ] {
+            assert_eq!(plain_spelling(verbatim).as_deref(), Some(plain));
+        }
+        for kept in [
+            r"C:\repo",
+            r"\\server\share",
+            "/Users/a",
+            r"\\?\Volume{0b1c}\repo",
+            r"\\?\GLOBALROOT\Device\X",
+            r"\\?\C:\repo.\src",
+            r"\\?\C:\repo \src",
+            r"\\?\C:\repo\aux",
+            r"\\?\C:\repo\Com1.txt",
+            r"\\?\UNC\server\share\nul .log",
+        ] {
+            assert_eq!(plain_spelling(kept), None, "{kept}");
+        }
+    }
+
+    #[test]
+    fn the_windows_identity_changes_with_the_real_path_and_with_the_object_at_it() {
+        let repo = identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_000);
+        assert_eq!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_000));
+        assert_ne!(repo, identity_of_path(Path::new(r"C:\other"), 133_000_000_000_000_000), "a link swapped in");
+        assert_ne!(repo, identity_of_path(Path::new(r"C:\repo"), 133_000_000_000_000_001), "created in its place");
     }
 }

@@ -33,7 +33,7 @@ use codepuppy_workspace::{
 };
 use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
-use feature_settings::{EndpointKind, FullSettingsAction, SettingsSectionTab};
+use feature_settings::{EndpointKind, FeatureAction as SettingsAction, SettingsSectionTab};
 use fixtures::*;
 use serde_json::json;
 use support::*;
@@ -100,7 +100,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     press_only(&mut rt1, "settings/tab-endpoints");
     host.settings_action(
         id1,
-        FullSettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),
+        SettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),
     )
     .unwrap();
     press(&mut rt2, "settings/sound-agent-enabled");
@@ -177,7 +177,7 @@ fn a_hand_edit_of_the_memory_file_is_never_overwritten_by_a_window_holding_the_o
     assert!(shown.contains("keep the changelog current") && !alert, "window 2 shows the file as it is: {shown}");
 
     // Saving the stale text is refused off the frame path; the hand edit stays.
-    host.settings_action(id1, FullSettingsAction::SaveMemory(draft.to_owned())).unwrap();
+    host.settings_action(id1, SettingsAction::SaveMemory(draft.to_owned())).unwrap();
     refresh(&mut rt1);
     assert_eq!(fs::read_to_string(&file).unwrap(), by_hand);
     assert_eq!(memory_view(&host, id1), (draft.to_owned(), true), "the draft is kept and the conflict shown");
@@ -333,7 +333,7 @@ fn a_credentials_clear_wipes_only_after_every_writer_drained() {
 
     // A settings edit queued before the clear lands before the writers count as drained.
     press_only(&mut settings_rt, "settings/tab-appearance");
-    host.settings_action(settings_id, FullSettingsAction::SetFontSize(18)).unwrap();
+    host.settings_action(settings_id, SettingsAction::SetFontSize(18)).unwrap();
     let second = host.begin_clear(ClearLevel::Credentials, 5_000).unwrap();
     assert_ne!(second, first);
     assert_eq!(host.pending_settings_writes(), 0);
@@ -634,7 +634,7 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     let host = host_of(&rt);
     let signed_in_epoch = host.account_snapshot().unwrap().epoch;
     press(&mut settings_rt, "settings/tab-appearance");
-    host.settings_action(settings_id, FullSettingsAction::SetFontSize(18)).unwrap();
+    host.settings_action(settings_id, SettingsAction::SetFontSize(18)).unwrap();
     press(&mut settings_rt, "settings/tab-memory");
     assert_eq!(memory_view(host, settings_id).0, "- answer in English\n");
     host.set_memory_draft(settings_id, "- an unsaved thought").unwrap();
@@ -646,8 +646,8 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     // A settings edit and a memory save queued after the clear began still land before the wipe,
     // and go with it: nothing written for the old data reappears after the clear.
     let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
-    host.settings_action(settings_id, FullSettingsAction::SetFontSize(20)).unwrap();
-    host.settings_action(settings_id, FullSettingsAction::SaveMemory(String::from("- saved while clearing"))).unwrap();
+    host.settings_action(settings_id, SettingsAction::SetFontSize(20)).unwrap();
+    host.settings_action(settings_id, SettingsAction::SaveMemory(String::from("- saved while clearing"))).unwrap();
     host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
     host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
     let done = host.complete_clear(generation).unwrap();

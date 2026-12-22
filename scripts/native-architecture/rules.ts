@@ -3,9 +3,12 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, posix } from "node:path"
 import { layoutPaths } from "../../packages/ui-mac/src/main/user-data-layout"
 import type baseline from "./baseline/architecture.json"
+import type { RustWorkspaces, UpstreamInventory } from "./upstream-inventory"
 
-type Policy = typeof baseline
-type Layer = keyof Policy["layers"]
+export { checkG5, collectG5Violations } from "./g5"
+
+export type Policy = typeof baseline
+export type Layer = keyof Policy["layers"]
 type DependencyKind = "dependencies" | "build-dependencies" | "dev-dependencies"
 type DependencyObject = {
   package?: string
@@ -37,13 +40,14 @@ type LockPackage = {
 type Lockfile = {
   package?: LockPackage[]
 }
-type RustToken = {
+export type RustToken = {
   kind: "ident" | "string" | "punct"
   text: string
   value: string
+  /** Byte offset of the token in its source, for file:line evidence. */
+  offset?: number
 }
 
-const ALLOWED_EXTERNAL_RUST_ROOTS = ["packages/desktop/", "packages/process-daemon/"]
 const LIVE_LAYOUT_ENTRIES = Object.entries(layoutPaths("")).map(([key, rel]) => [key, rel.slice(1)] as const)
 const LAYOUT_REL_PATHS = new Set<string>([
   ...LIVE_LAYOUT_ENTRIES.map(([, rel]) => rel),
@@ -249,19 +253,56 @@ export function checkPolicy(policy: Policy, contracts: Record<string, { writer: 
   return { policy, layers, checkEdge }
 }
 
+/** Every Rust manifest outside the desktop workspace and how it was classified (ADR-061). */
+export type ManifestSources = { inventory: UpstreamInventory; rustWorkspaces: RustWorkspaces }
+
+// Classifies each manifest outside codepuppy-desktop by its exact (path, package) pair against the inventory of the
+// pinned upstream tree. A path prefix is never enough: an unknown manifest, a renamed upstream package, an upstream
+// name at another path, an escaped desktop member and any engine-native candidate before registration fail closed.
 export function checkRepoManifestLocations(
   entries: Array<{ file: string; raw: string }>,
   workspace: string,
   layers: Map<string, Layer>,
+  sources: ManifestSources,
 ) {
+  const { inventory, rustWorkspaces } = sources
+  const native = rustWorkspaces.classes.engineNative
+  const pinned = inventory.source + "@" + inventory.revision
+  const byPath = new Map(inventory.manifests.map(manifest => [manifest.path, manifest]))
+  const byPackage = new Map<string, string[]>()
+  for (const manifest of inventory.manifests) {
+    if (manifest.package) byPackage.set(manifest.package, [...(byPackage.get(manifest.package) ?? []), manifest.path])
+  }
   for (const entry of entries) {
     if (!entry.file || entry.file === workspace + "/Cargo.toml" || entry.file.startsWith(workspace + "/")) continue
     const cargo = Bun.TOML.parse(entry.raw) as { package?: { name?: string } }
     const pkgName = cargo.package?.name ?? ""
+    const label = entry.file + " (" + (pkgName ? "package " + pkgName : "virtual workspace") + ")"
+    if (pkgName === native.candidatePackage || entry.file === native.candidateManifest) {
+      assert(native.registered,
+        "G4 engine-native candidate " + label + " is not registered: rust-workspaces.json engineNative.registered=false" +
+          " grants no exemption before the T07 registration")
+      assert(pkgName === native.candidatePackage && entry.file === native.candidateManifest,
+        "G4 engine-native candidate " + label + " does not match the registered pair " + native.candidatePackage +
+          " @ " + native.candidateManifest)
+      assert.fail("G4 engine-native candidate " + label + ": registration also requires the " + native.loader +
+        " loader and " + native.ownershipCheck + " self-ownership checks, which this gate does not implement yet")
+    }
     assert(!layers.has(pkgName) && !/^(?:codepuppy-|feature-)/.test(pkgName),
-      "G4 native package outside " + workspace + ": " + entry.file)
-    assert(ALLOWED_EXTERNAL_RUST_ROOTS.some(prefix => entry.file.startsWith(prefix)),
-      "G4 unregistered Cargo manifest outside " + workspace + ": " + entry.file)
+      "G4 native package outside " + workspace + ": " + label + " is an escaped desktop member")
+    const upstream = byPath.get(entry.file)
+    if (upstream) {
+      assert.equal(pkgName || null, upstream.package,
+        "G4 upstream impersonation: " + label + " but pinned " + pinned + " declares " +
+          (upstream.package ? "package " + upstream.package : "a virtual workspace") + " there")
+      continue
+    }
+    const homes = pkgName ? byPackage.get(pkgName) : undefined
+    assert(!homes,
+      "G4 upstream impersonation: " + label + " reuses an upstream package name that pinned " + pinned +
+        " places at " + homes?.join(", "))
+    assert.fail("G4 unregistered Cargo manifest outside " + workspace + ": " + label +
+      " is not in the pinned upstream inventory " + pinned)
   }
 }
 
@@ -455,6 +496,37 @@ function checkLockfileClosures(
       }
     }
   }
+  // HC-03 / ADR-061: engine-only libraries never enter the desktop link, whatever the layer (all six layers,
+  // rust-workspaces.json engineOnlyClosureRoots = all-desktop-members). Reports the shortest offending path.
+  const engineOnly = new Set(rules.policy.engine_process_only)
+  for (const [pkgName, layer] of rules.layers) {
+    for (const rootId of byName.get(pkgName) ?? []) {
+      const path = shortestPath(graph, rootId, id => engineOnly.has(pkgNames.get(id) ?? ""))
+      assert(!path,
+        "G4 HC-03 Cargo.lock: " + layer + " member " + pkgName + " transitively links engine-only " +
+          pkgNames.get(path?.at(-1) ?? "") + " via " + path?.map(id => pkgNames.get(id) ?? id).join(" -> "))
+    }
+  }
+}
+
+function shortestPath(graph: Map<string, Set<string>>, start: string, hit: (id: string) => boolean) {
+  const parent = new Map<string, string>()
+  const queue = [start]
+  const seen = new Set([start])
+  for (const item of queue) {
+    for (const next of graph.get(item) ?? []) {
+      if (seen.has(next)) continue
+      seen.add(next)
+      parent.set(next, item)
+      if (hit(next)) {
+        const path = [next]
+        while (path[0] !== start) path.unshift(parent.get(path[0]!)!)
+        return path
+      }
+      queue.push(next)
+    }
+  }
+  return undefined
 }
 
 function reachableNodes(graph: Map<string, Set<string>>, start: string) {
@@ -470,7 +542,7 @@ function reachableNodes(graph: Map<string, Set<string>>, start: string) {
   return seen
 }
 
-function lexRust(source: string, file: string): RustToken[] {
+export function lexRust(source: string, file: string): RustToken[] {
   const tokens: RustToken[] = []
   const cur = { i: 0 }
   while (cur.i < source.length) {
@@ -511,7 +583,7 @@ function lexRust(source: string, file: string): RustToken[] {
       const endContent = source.indexOf(closing, startContent)
       assert(endContent !== -1, "G4 unclosed raw string in " + file)
       const endFull = endContent + closing.length
-      tokens.push({ kind: "string", text: source.slice(cur.i, endFull), value: source.slice(startContent, endContent) })
+      tokens.push({ kind: "string", text: source.slice(cur.i, endFull), value: source.slice(startContent, endContent), offset: cur.i })
       cur.i = endFull
       continue
     }
@@ -535,7 +607,7 @@ function lexRust(source: string, file: string): RustToken[] {
         scan.pos += 1
       }
       assert(scan.closed, "G4 unclosed string literal in " + file)
-      tokens.push({ kind: "string", text: source.slice(cur.i, scan.pos), value: scan.chars })
+      tokens.push({ kind: "string", text: source.slice(cur.i, scan.pos), value: scan.chars, offset: cur.i })
       cur.i = scan.pos
       continue
     }
@@ -551,16 +623,16 @@ function lexRust(source: string, file: string): RustToken[] {
     }
     const ident = /^(?:r#)?[A-Za-z_][A-Za-z0-9_]*/.exec(tail)
     if (ident) {
-      tokens.push({ kind: "ident", text: ident[0], value: ident[0].replace(/^r#/, "") })
+      tokens.push({ kind: "ident", text: ident[0], value: ident[0].replace(/^r#/, ""), offset: cur.i })
       cur.i += ident[0].length
       continue
     }
     if (source.startsWith("::", cur.i)) {
-      tokens.push({ kind: "punct", text: "::", value: "::" })
+      tokens.push({ kind: "punct", text: "::", value: "::", offset: cur.i })
       cur.i += 2
       continue
     }
-    tokens.push({ kind: "punct", text: ch, value: ch })
+    tokens.push({ kind: "punct", text: ch, value: ch, offset: cur.i })
     cur.i += 1
   }
   verifyBalancedDelimiters(tokens, file)
@@ -583,7 +655,7 @@ function verifyBalancedDelimiters(tokens: RustToken[], file: string) {
   assert(stack.length === 0, "G4 unclosed delimiter in " + file)
 }
 
-function findMatchingClose(tokens: RustToken[], openIdx: number, openCh: string, closeCh: string, file: string) {
+export function findMatchingClose(tokens: RustToken[], openIdx: number, openCh: string, closeCh: string, file: string) {
   const state = { depth: 0, idx: openIdx }
   while (state.idx < tokens.length) {
     const tok = tokens[state.idx]!
@@ -696,7 +768,7 @@ function findAnnotatedSpanEnd(tokens: RustToken[], afterAttrIdx: number, file: s
   return kind === "member" ? tokens.length : assert.fail("G4 unterminated #[cfg(test)] item in " + file)
 }
 
-function stripCfgTestTokens(tokens: RustToken[], file: string): RustToken[] {
+export function stripCfgTestTokens(tokens: RustToken[], file: string): RustToken[] {
   const out: RustToken[] = []
   const cur = { idx: 0 }
   while (cur.idx < tokens.length) {
@@ -711,9 +783,9 @@ function stripCfgTestTokens(tokens: RustToken[], file: string): RustToken[] {
   return out
 }
 
-type UseBinding = { path: string[]; alias?: string }
+export type UseBinding = { path: string[]; alias?: string }
 
-function expandUseBindings(tokens: RustToken[], file: string): UseBinding[] {
+export function expandUseBindings(tokens: RustToken[], file: string): UseBinding[] {
   const bindings: UseBinding[] = []
   const cur = { idx: 0 }
   while (cur.idx < tokens.length) {
@@ -747,7 +819,7 @@ function expandUsePaths(tokens: RustToken[], file: string): string[][] {
 }
 
 /** `use std as system;` binds `system` to `["std"]`; `use std::{fs as f};` binds `f` to `["std", "fs"]`. */
-function collectUseAliases(tokens: RustToken[], file: string): Map<string, string[]> {
+export function collectUseAliases(tokens: RustToken[], file: string): Map<string, string[]> {
   const aliases = new Map<string, string[]>()
   for (const binding of expandUseBindings(tokens, file)) {
     if (binding.alias && binding.alias !== "_") aliases.set(binding.alias, binding.path)
@@ -756,7 +828,7 @@ function collectUseAliases(tokens: RustToken[], file: string): Map<string, strin
 }
 
 /** Rewrites a leading alias to the path it names, following aliases of aliases. */
-function resolveAliases(chain: string[], aliases: Map<string, string[]>): string[] {
+export function resolveAliases(chain: string[], aliases: Map<string, string[]>): string[] {
   const resolved = [...chain]
   const seen = new Set<string>()
   while (resolved.length && aliases.has(resolved[0]!) && !seen.has(resolved[0]!)) {
@@ -766,7 +838,7 @@ function resolveAliases(chain: string[], aliases: Map<string, string[]>): string
   return resolved
 }
 
-function findTopLevelSemicolon(tokens: RustToken[], start: number, file: string) {
+export function findTopLevelSemicolon(tokens: RustToken[], start: number, file: string) {
   const cur = { idx: start, depth: 0 }
   while (cur.idx < tokens.length) {
     const tok = tokens[cur.idx]!
@@ -828,7 +900,7 @@ function splitCommaTopLevel(slice: RustToken[]): RustToken[][] {
   return parts
 }
 
-function collectQualifiedPaths(tokens: RustToken[]): string[][] {
+export function collectQualifiedPaths(tokens: RustToken[]): string[][] {
   const paths: string[][] = []
   const cur = { idx: 0 }
   while (cur.idx < tokens.length) {

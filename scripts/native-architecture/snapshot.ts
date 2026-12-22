@@ -5,7 +5,22 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 export const directory = join(import.meta.dir, "baseline")
-const names = ["architecture.json", "contracts.json", "recovery.json", "settings.example.json", "verify_contracts.mjs"]
+// Design §6.8: the five original rule inputs, the four runtime inputs (§4.9) and the three architecture
+// foundation inputs are imported together from one merged documentation commit.
+export const names = [
+  "architecture.json",
+  "contracts.json",
+  "recovery.json",
+  "settings.example.json",
+  "verify_contracts.mjs",
+  "runtime-components.json",
+  "runtime-resources.json",
+  "runtime-transitions.json",
+  "runtime-benchmarks.json",
+  "module-standards.json",
+  "capability-wiring.json",
+  "rust-workspaces.json",
+]
 const source = "docs/specs/codepuppy-native-upgrade/assets"
 const origin = "impharaon/alpha-work/" + source
 const lock = join(directory, "source.lock.json")
@@ -14,13 +29,13 @@ function digest(bytes: Uint8Array) {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex")
 }
 
-export function verifySnapshot() {
-  const pin = JSON.parse(readFileSync(lock, "utf8"))
+export function verifySnapshot(dir = directory) {
+  const pin = JSON.parse(readFileSync(join(dir, "source.lock.json"), "utf8"))
   assert.match(pin.commit, /^[0-9a-f]{40}$/)
   assert.equal(pin.source, origin)
   assert.deepEqual(Object.keys(pin.files).sort(), [...names].sort())
   for (const name of names) {
-    assert.equal(digest(readFileSync(join(directory, name))), pin.files[name], "Refresh the locked snapshot instead of editing " + name)
+    assert.equal(digest(readFileSync(join(dir, name))), pin.files[name], "Refresh the locked snapshot instead of editing " + name)
   }
   return pin.commit
 }

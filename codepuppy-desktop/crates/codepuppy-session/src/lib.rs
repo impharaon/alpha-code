@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dock;
+pub mod engine_control;
 pub mod media_prefetch;
 pub mod prompt;
 pub mod recovery;
@@ -25,13 +26,14 @@ use codepuppy_contracts::session::{
 };
 
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,
 };
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
-pub use service::{SessionService, SubmitOutcome};
+pub use service::{PreparedPrompt, PromptReceipt, SessionService, SubmitOutcome, probe_submission, send_prepared};
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
@@ -78,16 +80,18 @@ impl Draft {
     }
 }
 
-/// Why a kept submission was not admitted.
+/// Where a submission that is not (yet) admitted stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmissionState {
+    /// It is on its way: the engine has not answered yet.
+    Sending,
     /// The engine definitely refused it.
     Rejected { error: DefiniteSendError },
     /// The outcome is unknown; it is reconciled by message id, never resent automatically.
     Unconfirmed { cause: AmbiguousSendCause },
 }
 
-/// A submission that was not admitted, with the draft content it was sent from.
+/// A submission not admitted (yet), with the draft content it was sent from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmissionRecord {
     pub key: DraftKey,
@@ -100,6 +104,8 @@ pub struct SubmissionRecord {
 impl SubmissionRecord {
     pub const fn recovery(&self) -> PromptRecoveryAction {
         match self.state {
+            // Like an unknown outcome it is only ever looked up by its message id, never sent again.
+            SubmissionState::Sending => PromptRecoveryAction::ReconcileByMessageId,
             SubmissionState::Rejected { error } => definite_recovery(error),
             SubmissionState::Unconfirmed { cause } => ambiguous_recovery(cause),
         }
@@ -110,7 +116,7 @@ impl SubmissionRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
-    /// Submissions not admitted (refused or unconfirmed), keyed by message id.
+    /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.
     pub submissions: BTreeMap<MessageId, SubmissionRecord>,
     /// The last submission prepared for each draft; its ids are reused for unchanged content.
     pub latest: BTreeMap<DraftKey, MessageId>,
@@ -129,13 +135,18 @@ impl Snapshot {
         self.latest.get(key).and_then(|message_id| self.submissions.get(message_id))
     }
 
-    /// Submissions whose outcome is still unknown.
+    /// Submissions that ended without a known outcome.
     pub fn unsettled(&self) -> impl Iterator<Item = &SubmissionRecord> {
         self.submissions.values().filter(|record| matches!(record.state, SubmissionState::Unconfirmed { .. }))
     }
 
     pub fn is_admitted(&self, message_id: &MessageId) -> bool {
-        self.admitted.values().any(|messages| messages.contains(message_id))
+        self.admitted_in(message_id).is_some()
+    }
+
+    /// The session that admitted `message_id`.
+    pub fn admitted_in(&self, message_id: &MessageId) -> Option<&SessionId> {
+        self.admitted.iter().find(|(_, messages)| messages.contains(message_id)).map(|(session, _)| session)
     }
 
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {
@@ -238,6 +249,8 @@ pub enum DomainError {
     NoDraft,
     #[error("no submission has this message id")]
     UnknownSubmission,
+    #[error("this very submission is already on its way")]
+    SubmissionInFlight,
     #[error(transparent)]
     IdMint(#[from] IdError),
     #[error("the engine has reported nothing for this session")]

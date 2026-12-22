@@ -1,0 +1,226 @@
+use super::*;
+use crate::network::test_server::{Reply, TestServer, closed_port};
+
+const TOKEN: &str = "tok-SECRET-123";
+
+fn url(text: &str) -> HttpUrl {
+    HttpUrl::parse(text).unwrap()
+}
+
+#[test]
+fn urls_accept_https_and_loopback_http_only() {
+    assert!(url("https://cloud.example.dev/v1/x?q=1").is_https());
+    assert!(url("http://127.0.0.1:8080/v1").is_loopback());
+    assert!(url("http://[::1]:9/").is_loopback());
+    assert!(url("http://LOCALHOST:9").is_loopback());
+    assert_eq!(url("http://127.0.0.1:9?x=1").target, "/?x=1");
+    assert_eq!(HttpUrl::parse("http://cloud.example.dev/"), Err(RequestError::InsecureScheme));
+    assert_eq!(HttpUrl::parse("https://u:p@host/"), Err(RequestError::UrlCredentialsOrFragment));
+    assert_eq!(HttpUrl::parse("https://host/#frag"), Err(RequestError::UrlCredentialsOrFragment));
+    for bad in ["", "ftp://host/", "https://", "https://host:0/", "https://host:99999/", "https://ho st/", "file:///x"]
+    {
+        assert!(HttpUrl::parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(format!("{:?}", url("https://h.dev/a?sig=SECRET")), "HttpUrl(https://h.dev/a)");
+}
+
+#[test]
+fn headers_refuse_injection_and_client_owned_names() {
+    let request = || HttpRequest::new(HttpVerb::Get, url("https://h.dev/"), Duration::from_secs(1));
+    assert!(request().header("X-Request-Id", "req_1").is_ok());
+    for (name, value) in
+        [("X-A", "a\r\nInjected: 1"), ("Bad Name", "v"), ("Authorization", "Bearer x"), ("host", "h"), ("", "v")]
+    {
+        assert_eq!(request().header(name, value).err(), Some(RequestError::InvalidHeader), "{name:?}");
+    }
+    assert!(request().bearer(Redacted::new(String::from("a b"))).is_err());
+    let debug = format!("{:?}", request().bearer(Redacted::new(TOKEN.to_owned())).unwrap());
+    assert!(!debug.contains(TOKEN) && debug.contains("[REDACTED]"), "{debug}");
+}
+
+#[test]
+fn a_loopback_post_carries_the_bearer_and_body_and_reads_the_response() {
+    let server = TestServer::start(vec![Reply::json(200, r#"{"ok":true}"#)]);
+    let request = HttpRequest::new(
+        HttpVerb::Post,
+        url(&format!("{}/v1/tools/web_search?x=1", server.base())),
+        Duration::from_secs(5),
+    )
+    .header("Content-Type", "application/json")
+    .unwrap()
+    .bearer(Redacted::new(TOKEN.to_owned()))
+    .unwrap()
+    .body(br#"{"q":"rust"}"#.to_vec());
+    let response = LoopbackHttpClient::default().exchange(&request).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, br#"{"ok":true}"#);
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    let received = server.next_request();
+    assert_eq!(received.request_line(), "POST /v1/tools/web_search?x=1 HTTP/1.1");
+    assert_eq!(received.header("authorization").unwrap(), format!("Bearer {TOKEN}"));
+    assert_eq!(received.header("host").unwrap(), format!("127.0.0.1:{}", server.port));
+    assert_eq!(received.header("content-type").unwrap(), "application/json");
+    assert_eq!(received.body, br#"{"q":"rust"}"#);
+}
+
+#[test]
+fn chunked_and_close_delimited_bodies_are_read_whole() {
+    let chunked =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n".to_vec();
+    let close = b"HTTP/1.0 404 Not Found\r\nX-A: b\r\n\r\nuntil close".to_vec();
+    let server = TestServer::start(vec![Reply::Raw(chunked), Reply::Raw(close)]);
+    let client = LoopbackHttpClient::default();
+    let get = || HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
+    assert_eq!(client.exchange(&get()).unwrap().body, b"hello world");
+    let response = client.exchange(&get()).unwrap();
+    assert_eq!((response.status, response.body.as_slice()), (404, &b"until close"[..]));
+}
+
+#[test]
+fn a_silent_server_times_out_a_closed_port_is_unreachable_and_a_drop_is_lost() {
+    let server = TestServer::start(vec![Reply::Hang, Reply::Close, Reply::Raw(b"garbage\r\n\r\n".to_vec())]);
+    let client = LoopbackHttpClient::default();
+    let started = Instant::now();
+    let slow = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_millis(300));
+    assert_eq!(client.exchange(&slow), Err(TransportFailure::Timeout));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let get = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
+    assert_eq!(client.exchange(&get), Err(TransportFailure::ConnectionLost));
+    assert_eq!(client.exchange(&get), Err(TransportFailure::TlsOrProtocol));
+
+    let refused =
+        HttpRequest::new(HttpVerb::Get, url(&format!("http://127.0.0.1:{}", closed_port())), Duration::from_secs(5));
+    assert_eq!(client.exchange(&refused), Err(TransportFailure::Unreachable));
+    let https = HttpRequest::new(HttpVerb::Get, url("https://127.0.0.1:1/"), Duration::from_secs(1));
+    assert_eq!(client.exchange(&https), Err(TransportFailure::NotPermitted));
+}
+
+#[test]
+fn a_response_past_the_cap_is_refused() {
+    let server = TestServer::start(vec![Reply::json(200, "0123456789")]);
+    let request = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
+    assert_eq!(LoopbackHttpClient::with_response_cap(4).exchange(&request), Err(TransportFailure::ResponseTooLarge));
+}
+
+#[test]
+fn the_curl_configuration_carries_every_secret_and_escapes_it() {
+    let request =
+        HttpRequest::new(HttpVerb::Post, url("https://cloud.example.dev/v1/cloud/jobs"), Duration::from_millis(2500))
+            .header("Idempotency-Key", "cp-abc")
+            .unwrap()
+            .bearer(Redacted::new(TOKEN.to_owned()))
+            .unwrap()
+            .body(b"{\"text\":\"a \\\"quote\\\"\nline\"}".to_vec());
+    let config = curl_config(&request).unwrap();
+    assert!(config.contains("url = \"https://cloud.example.dev/v1/cloud/jobs\"\n"));
+    assert!(config.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"\n")));
+    assert!(config.contains("header = \"Idempotency-Key: cp-abc\"\n"));
+    assert!(config.contains("data-raw = \"{\\\"text\\\":\\\"a \\\\\\\"quote\\\\\\\"\\nline\\\"}\"\n"));
+    assert!(config.contains("proto = \"=https\"\n"));
+    assert!(config.contains("max-time = \"2.500\"\n"));
+    let binary = request.clone().body(vec![0xff, 0xfe]);
+    assert_eq!(curl_config(&binary), Err(TransportFailure::NotPermitted));
+    let control = request.body(b"\x01".to_vec());
+    assert_eq!(curl_config(&control), Err(TransportFailure::NotPermitted));
+}
+
+#[test]
+fn curl_is_never_told_to_follow_a_redirect() {
+    for verb in [HttpVerb::Get, HttpVerb::Post] {
+        let config = curl_config(&HttpRequest::new(verb, url("https://h.dev/v1/x"), Duration::from_secs(1))).unwrap();
+        let options: Vec<&str> = config.lines().map(|line| line.split([' ', '=']).next().unwrap()).collect();
+        for followed in ["location", "location-trusted", "L", "-L", "--location", "follow", "max-redirs"] {
+            assert!(!options.contains(&followed), "{verb:?}: {followed} in {options:?}");
+        }
+    }
+}
+
+#[test]
+fn curl_output_skips_interim_responses_and_a_redirect_is_the_final_answer() {
+    let output = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 201\r\ncontent-length: 4\r\n\r\nbody";
+    let response = parse_curl_output(output).unwrap();
+    assert_eq!((response.status, response.body.as_slice()), (201, &b"body"[..]));
+    for status in [301, 302, 303, 307, 308] {
+        // A body that looks like another response is still this response's body.
+        let output = format!("HTTP/2 {status}\r\nLocation: https://b.dev/\r\n\r\nHTTP/2 200\r\n\r\nok");
+        let response = parse_curl_output(output.as_bytes()).unwrap();
+        assert_eq!((response.status, response.header("location")), (status, Some("https://b.dev/")));
+        assert_eq!(response.body, b"HTTP/2 200\r\n\r\nok");
+    }
+    assert_eq!(parse_curl_output(b"not http"), Err(TransportFailure::TlsOrProtocol));
+    assert_eq!(curl_failure(Some(28)), TransportFailure::Timeout);
+    assert_eq!(curl_failure(Some(7)), TransportFailure::Unreachable);
+    assert_eq!(curl_failure(Some(56)), TransportFailure::ConnectionLost);
+    assert_eq!(curl_failure(Some(60)), TransportFailure::TlsOrProtocol);
+    assert_eq!(curl_failure(None), TransportFailure::TlsOrProtocol);
+}
+
+#[cfg(unix)]
+mod fake_curl {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn curl_runs_with_a_fixed_argument_list_and_reads_the_secrets_from_stdin() {
+        let dir = std::env::temp_dir().join(format!("cp-fake-curl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("curl");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\ncat > '{stdin}'\nprintf 'HTTP/1.1 200 OK\\r\\ncontent-length: 2\\r\\n\\r\\nok'\n",
+            argv = dir.join("argv").display(),
+            stdin = dir.join("stdin").display(),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = CurlHttpsClient::new(script, 1024);
+        let request = HttpRequest::new(
+            HttpVerb::Get,
+            url("https://cloud.example.dev/v1/cloud/jobs/job_1"),
+            Duration::from_secs(5),
+        )
+        .bearer(Redacted::new(TOKEN.to_owned()))
+        .unwrap();
+        let response = client.exchange(&request).unwrap();
+        assert_eq!((response.status, response.body.as_slice()), (200, &b"ok"[..]));
+        let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
+        assert_eq!(argv, "--disable\n--config\n-\n", "nothing request-specific is an argument");
+        let stdin = std::fs::read_to_string(dir.join("stdin")).unwrap();
+        assert!(stdin.contains(TOKEN) && stdin.contains("cloud.example.dev/v1/cloud/jobs/job_1"));
+        assert_eq!(
+            client.exchange(&HttpRequest::new(HttpVerb::Get, url("http://127.0.0.1:1"), Duration::from_secs(1))),
+            Err(TransportFailure::NotPermitted)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The real system curl reads the stdin configuration and its failures map as documented:
+/// a plain TCP listener fails the TLS handshake, a closed port refuses the connection.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_system_curl_parses_the_stdin_configuration_and_maps_its_failures() {
+    let server = TestServer::start(vec![Reply::Raw(b"not tls".to_vec())]);
+    let client = CurlHttpsClient::default();
+    let tls = HttpRequest::new(
+        HttpVerb::Post,
+        url(&format!("https://127.0.0.1:{}/v1/x", server.port)),
+        Duration::from_secs(10),
+    )
+    .bearer(Redacted::new(TOKEN.to_owned()))
+    .unwrap()
+    .body(b"{\"a\":1}".to_vec());
+    assert_eq!(client.exchange(&tls), Err(TransportFailure::TlsOrProtocol));
+    let refused =
+        HttpRequest::new(HttpVerb::Get, url(&format!("https://127.0.0.1:{}/", closed_port())), Duration::from_secs(10));
+    assert_eq!(client.exchange(&refused), Err(TransportFailure::Unreachable));
+}
+
+#[test]
+fn the_system_client_routes_by_scheme() {
+    let server = TestServer::start(vec![Reply::json(204, "")]);
+    let client = SystemHttpClient::default();
+    let request = HttpRequest::new(HttpVerb::Get, url(&server.base()), Duration::from_secs(5));
+    assert_eq!(client.exchange(&request).unwrap().status, 204);
+}

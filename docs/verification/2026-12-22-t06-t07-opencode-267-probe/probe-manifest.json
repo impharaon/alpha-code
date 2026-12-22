@@ -1,0 +1,880 @@
+{
+  "schema": "codepuppy.verification.t06-t07-probe.v1",
+  "date": "2026-12-22",
+  "scope": "isolated probes only; no production engine generation switch (ADR-037), no upstream tree mutation",
+  "inputs": {
+    "codepuppyHead": "792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b",
+    "codepuppyUpstreamBase": {
+      "commit": "33f94fce967367888bd3108682b22d557c119102",
+      "engineVersion": "2.2.5",
+      "note": "merge-base of HEAD and the 2.6.7 pin"
+    },
+    "opencodePin": {
+      "tag": "v2.6.7",
+      "commit": "adc701182843aa571988547015c31c3117d3b82f",
+      "committed": "2026-12-20T15:57:13Z"
+    },
+    "upstreamCommitsBaseToPin": 9093,
+    "upstreamFilesChangedBaseToPin": 17142,
+    "runtimes": {
+      "electron": "42.3.3",
+      "electronNode": "24.15.0",
+      "bun": "1.4.4",
+      "rustc": "1.99.1 (pinned by packages/ai-rs/rust-toolchain.toml)"
+    }
+  },
+  "t06": {
+    "acs": [
+      "AC-01",
+      "AC-12",
+      "HC-03"
+    ],
+    "embedEntry": {
+      "pin": {
+        "start": "adc7011828:packages/server/src/process.ts:118",
+        "signature": "start(options: ServerOptions, lifecycle?, transform?: Transform, remoteURLs?)",
+        "restartContinuityOnlyWithLifecycle": "adc7011828:packages/server/src/process.ts:201",
+        "basicAuthUser": "adc7011828:packages/server/src/process.ts:291",
+        "cliHost": "adc7011828:packages/cli/src/server-process.ts:102",
+        "serverFetchAlwaysResumesSessions": "adc7011828:packages/server/src/fetch.ts:65"
+      },
+      "current": {
+        "startEngine": "792a9ed80a:packages/ui-mac/engine/engine-embed.ts:83",
+        "startCall": "792a9ed80a:packages/ui-mac/engine/engine-embed.ts:102",
+        "layers": "792a9ed80a:packages/ui-mac/engine/engine-embed.ts:61",
+        "buildScript": "792a9ed80a:packages/ui-mac/scripts/build-engine.ts"
+      },
+      "compatible": [
+        "start(options, undefined, transform) still type-checks against the 2.6.7 signature; omitting lifecycle still skips restart continuity (N1 preserved)",
+        "dispatch Basic auth unchanged (username opencode); withEngineAuthorization stays valid",
+        "port 0 binds an ephemeral port; only an undefined port starts the 4096+ scan"
+      ]
+    },
+    "managedGap": {
+      "summary": "2.6.7 deletes packages/core/src/config/managed.ts (ConfigManaged.Document, tag Config.ManagedDocument). CodePuppy never edited it, so a merge drops it silently, but two CodePuppy-held files import it.",
+      "deletedAtPin": "33f94fce96:packages/core/src/config/managed.ts -> absent at adc7011828",
+      "importers": [
+        "792a9ed80a:packages/core/src/config.ts:22",
+        "792a9ed80a:packages/core/src/config.ts:293",
+        "792a9ed80a:packages/core/src/config.ts:304",
+        "792a9ed80a:packages/core/src/config/codepuppy-project-gate.ts:47",
+        "792a9ed80a:packages/core/src/config/codepuppy-project-gate.ts:522",
+        "792a9ed80a:packages/core/src/config/codepuppy-project-gate.ts:586"
+      ],
+      "replacementAtPin": [
+        "adc7011828:packages/core/src/config.ts:368",
+        "adc7011828:packages/core/src/config.ts:388"
+      ],
+      "semanticChange": "managed documents are now plain Document instances (no subclass), so 'is this entry managed' can no longer be answered with instanceof; the project gate must derive it from the managed source set or from position inside the config.ts takeover",
+      "status": "located, not resolved (C3)"
+    },
+    "deltasAffectingEmbed": [
+      {
+        "id": "automations-default-on",
+        "evidence": [
+          "adc7011828:packages/server/src/process.ts:205",
+          "adc7011828:packages/core/src/automation.ts:412",
+          "adc7011828:packages/schema/src/config.ts:59"
+        ],
+        "impact": "start() always forks Automation.Service.run; the old experimental 'schedules' flag is gone and config 'automations' defaults to true. CodePuppy must decide (owner) or inject automations:false to keep ADR-022's single scheduler authority (ADR-048#sovereignty registry item)."
+      },
+      {
+        "id": "session-search-build",
+        "evidence": [
+          "adc7011828:packages/server/src/process.ts:207"
+        ],
+        "impact": "start() forks a one-time search index build; review fence and data-root expectations."
+      },
+      {
+        "id": "server-options-split",
+        "evidence": [
+          "adc7011828:packages/server/src/options.ts:8",
+          "adc7011828:packages/server/src/options.ts:39",
+          "adc7011828:packages/server/src/options.ts:67"
+        ],
+        "impact": "ServerOptions = AppOptions + listener fields; new instructions.claude option. buildEngineServerOptions must pass instructions.claude=false or keep the #1994 discovery takeover equivalent."
+      },
+      {
+        "id": "new-unauthenticated-upgrades",
+        "evidence": [
+          "adc7011828:packages/server/src/process.ts:303"
+        ],
+        "impact": "browser-tunnel upgrade, machine link upgrade (when machines are on) and MCP client tickets bypass Basic auth in dispatch; review against the in-process fetch wrapper and egress fence."
+      },
+      {
+        "id": "ai-client-rename",
+        "evidence": [
+          "adc7011828:packages/core/src/effect/app-node-platform.ts:76",
+          "792a9ed80a:packages/core/src/session/compaction.ts:9",
+          "792a9ed80a:packages/core/src/session/compaction.ts:259"
+        ],
+        "impact": "LLMClient (@opencode/ai/route) became AI.Service (@opencode/ai/effect); the ./route export is gone. The compaction.ts takeover must be re-expressed."
+      },
+      {
+        "id": "environment-split",
+        "evidence": [
+          "adc7011828:packages/core/src/environment/(host|path|workspace-connector).ts"
+        ],
+        "impact": "environment/environment.ts (ADR-051 L3 takeover) is deleted upstream; the execution-host seam must be relocated."
+      },
+      {
+        "id": "models-snapshot-module",
+        "evidence": [
+          "adc7011828:packages/cli/vite.node.config.ts:20",
+          "adc7011828:packages/core/src/models-dev/bundled.ts:7",
+          "792a9ed80a:packages/ui-mac/scripts/build-engine.ts:60"
+        ],
+        "impact": "build-engine passes modelsSnapshot '{}' as raw text; 2.6.7 substitutes it as the source of models-dev/bundled.ts, which must export 'bundled'. Inference (not built): the I-46 empty-catalog trick needs a module-shaped value at 2.6.7."
+      },
+      {
+        "id": "env-secrets-flag",
+        "evidence": [
+          "adc7011828:packages/schema/src/config/flag.ts:61"
+        ],
+        "impact": "new opt-in env_secrets overlaps ADR-050 secret masking; must stay off."
+      }
+    ],
+    "takeoverSurvival": {
+      "source": "scripts/north-star-guard.sh --print-takeover",
+      "count": 64,
+      "briefStatedCount": 49,
+      "summary": {
+        "clean-merged": 20,
+        "conflict": 34,
+        "modify-delete": 3,
+        "clean-ours": 7
+      },
+      "paths": [
+        {
+          "path": "packages/core/src/plugin/supervisor.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/plugin/module.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/plugin.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/config/discovery.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 3
+        },
+        {
+          "path": "packages/core/src/plugin/internal.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/src/environment/environment.ts",
+          "atPin": false,
+          "upstreamChangedSinceBase": "deleted",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "modify-delete",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/mcp.test.ts",
+          "atPin": false,
+          "upstreamChangedSinceBase": "deleted",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "modify-delete",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/plugin/src/promise/adapter.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/plugin/src/promise/command.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/plugin/src/promise/registration.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/shell.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 10
+        },
+        {
+          "path": "packages/plugin/src/effect/shell.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/plugin/src/promise/shell.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/tool-shell.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/shell-cleanup.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/tool.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 6
+        },
+        {
+          "path": "packages/plugin/src/effect/tool.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/plugin/src/promise/tool.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/tool-registry.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/plugin/promise-tool.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/plugin/tool-input-repair.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/oauth/page.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/oauth-page.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/permission.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 10
+        },
+        {
+          "path": "packages/schema/src/mcp.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/schema/test/mcp.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/client/src/promise/generated/types.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/mcp/client.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 20
+        },
+        {
+          "path": "packages/core/src/mcp/connection.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 6
+        },
+        {
+          "path": "packages/core/src/mcp/index.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 35
+        },
+        {
+          "path": "packages/core/src/mcp/oauth.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 12
+        },
+        {
+          "path": "packages/core/test/mcp-oauth.test.ts",
+          "atPin": false,
+          "upstreamChangedSinceBase": "deleted",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "modify-delete",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/session/to-session-error.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/session-runner-retry.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/tool/mcp.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/src/config/plugin/command.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 5
+        },
+        {
+          "path": "packages/core/src/session/diff.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/src/filesystem/location-watcher.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/bunfig.toml",
+          "atPin": true,
+          "upstreamChangedSinceBase": "no",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-ours",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/config.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 14
+        },
+        {
+          "path": "packages/core/src/config/plugin/skill.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 6
+        },
+        {
+          "path": "packages/core/src/instruction-discovery.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/instruction-discovery.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/config/plugin/instruction.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/session/instruction-state.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/src/session/instructions.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/instruction-state.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/session-instructions.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/config/plugin/agent.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/session/context.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 3
+        },
+        {
+          "path": "packages/core/src/session/compaction.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/session/model-request.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/config/reload.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/test/session-compaction.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/session-native-compaction.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/plugin/plan.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/plugin/plan.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        },
+        {
+          "path": "packages/core/src/skill.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 4
+        },
+        {
+          "path": "packages/core/src/skill/instructions.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/tool/plugin/skill.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/tool/plugin/read.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 1
+        },
+        {
+          "path": "packages/core/test/skill/instructions.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 5
+        },
+        {
+          "path": "packages/core/test/tool-skill.test.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "conflict",
+          "conflictHunks": 2
+        },
+        {
+          "path": "packages/core/src/location-activity.ts",
+          "atPin": true,
+          "upstreamChangedSinceBase": "yes",
+          "codepuppyChangedSinceBase": true,
+          "threeWay": "clean-merged",
+          "conflictHunks": 0
+        }
+      ]
+    },
+    "trialMerge": {
+      "method": "git merge-tree --write-tree (scratch clone, no checkout)",
+      "conflictedPaths": 43,
+      "contentConflicts": 39,
+      "modifyDeleteConflicts": 4,
+      "takeoverPathsConflicting": 37,
+      "nonTakeoverConflicts": [
+        ".github/pull_request_template.md",
+        ".gitignore",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "bun.lock",
+        "patches/@modelcontextprotocol%2Fclient@2.3.1.patch"
+      ],
+      "paths": [
+        ".github/pull_request_template.md",
+        ".gitignore",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "bun.lock",
+        "packages/core/src/config.ts",
+        "packages/core/src/config/discovery.ts",
+        "packages/core/src/config/plugin/command.ts",
+        "packages/core/src/config/plugin/instruction.ts",
+        "packages/core/src/config/plugin/skill.ts",
+        "packages/core/src/environment/environment.ts",
+        "packages/core/src/mcp/client.ts",
+        "packages/core/src/mcp/connection.ts",
+        "packages/core/src/mcp/index.ts",
+        "packages/core/src/mcp/oauth.ts",
+        "packages/core/src/permission.ts",
+        "packages/core/src/plugin/internal.ts",
+        "packages/core/src/plugin/module.ts",
+        "packages/core/src/plugin/plan.ts",
+        "packages/core/src/session/compaction.ts",
+        "packages/core/src/session/context.ts",
+        "packages/core/src/session/diff.ts",
+        "packages/core/src/session/instruction-state.ts",
+        "packages/core/src/session/instructions.ts",
+        "packages/core/src/session/to-session-error.ts",
+        "packages/core/src/shell.ts",
+        "packages/core/src/skill.ts",
+        "packages/core/src/skill/instructions.ts",
+        "packages/core/src/tool.ts",
+        "packages/core/src/tool/mcp.ts",
+        "packages/core/src/tool/plugin/read.ts",
+        "packages/core/src/tool/plugin/skill.ts",
+        "packages/core/test/mcp-oauth.test.ts",
+        "packages/core/test/mcp.test.ts",
+        "packages/core/test/plugin/promise-tool.test.ts",
+        "packages/core/test/session-compaction.test.ts",
+        "packages/core/test/skill/instructions.test.ts",
+        "packages/core/test/tool-registry.test.ts",
+        "packages/core/test/tool-shell.test.ts",
+        "packages/core/test/tool-skill.test.ts",
+        "packages/plugin/src/promise/adapter.ts",
+        "packages/schema/src/mcp.ts",
+        "patches/@modelcontextprotocol%2Fclient@2.3.1.patch"
+      ]
+    },
+    "runtimeProbe": {
+      "engine": "current managed engine (OpenCode 2.2.5 + CodePuppy takeovers), built with a copy of build-engine.ts whose only deltas are absolute import paths and the output directory",
+      "host": "Electron 42.3.3 with ELECTRON_RUN_AS_NODE=1 (Node 24.15.0)",
+      "artifacts": {
+        "engineMjsBytes": 15827186,
+        "nativeAssets": 38,
+        "extServerJsBytes": 3657206,
+        "viteBuildSeconds": 7.36
+      },
+      "observed": {
+        "extLoaded": true,
+        "listenLine": "node=24.15.0 electron=42.3.3 engine=2.2.5 onDispatchSync=true",
+        "url": "http://127.0.0.1:<port>",
+        "infoNoAuth": 401,
+        "infoAuth": 200,
+        "infoVersion": "2.2.5",
+        "extState": "active",
+        "pluginCount": 58,
+        "sseStatus": 200,
+        "sseContentType": "text/event-stream",
+        "sessionCreateStatus": 200,
+        "sseHasSessionCreated": true,
+        "sseEventTypes": [
+          "server.connected",
+          "session.created"
+        ],
+        "agentListStatus": 200,
+        "codepuppyAgents": [
+          "codepuppy-ask",
+          "codepuppy-readonly",
+          "codepuppy-unsandboxed"
+        ],
+        "exitCode": 0,
+        "stopMs": 37,
+        "closedLine": "t06-driver: closed in 25ms",
+        "listenerAfterStop": "refused (error)",
+        "injectionLine": "t06-driver: injection ok=true"
+      },
+      "nonActivePlugins": {},
+      "notCovered": [
+        "model turn",
+        "tool execution",
+        "MCP connect",
+        "v1 history conversion",
+        "Windows",
+        "the 2.6.7 tree itself"
+      ]
+    },
+    "remainingC3Actions": [
+      "Port the 37 conflicting takeover paths and the 6 other conflicts (bun.lock, MCP client patch, AGENTS.md, CHANGELOG.md, .gitignore, PR template) on an isolated upgrade branch",
+      "Re-express the project gate's managed-entry test without ConfigManaged.Document",
+      "Decide automations default (owner) and inject the decision; add the ADR-048#sovereignty registry item",
+      "Relocate the ADR-051 environment takeover and the compaction.ts LLMClient usage",
+      "Give build-engine a module-shaped modelsSnapshot and re-run the same build + runtime probe on the upgraded tree"
+    ]
+  },
+  "t07": {
+    "acs": [
+      "AC-03",
+      "AC-17"
+    ],
+    "modelCallAtPin": {
+      "turn": "adc7011828:packages/core/src/session/runner/step.ts:146",
+      "service": "adc7011828:packages/core/src/session/runner/step.ts:78",
+      "aiServiceNode": "adc7011828:packages/core/src/effect/app-node-platform.ts:76",
+      "aiServiceInterface": "adc7011828:packages/ai/src/ai-service.ts:12",
+      "streamOptions": "adc7011828:packages/ai/src/route/client.ts:53",
+      "modelRequestHook": "adc7011828:packages/core/src/session/model-request.ts:639",
+      "httpRequestHook": "adc7011828:packages/core/src/session/model-request.ts:664",
+      "directResponse": "adc7011828:packages/core/src/session/model-request.ts:669",
+      "hookShapes": [
+        "adc7011828:packages/plugin/src/effect/session.ts:85",
+        "adc7011828:packages/plugin/src/effect/session.ts:94",
+        "adc7011828:packages/plugin/src/effect/session.ts:103"
+      ],
+      "tsToRustBridge": "none: no Node-API/FFI reference in packages/ai, core, server or cli; only packages/ai/script/catalog.ts syncs byte-identical catalogs into ai-rs; no Cargo manifest outside packages/ai-rs depends on opencode-ai",
+      "routesOverridesOnlyViaServerFetch": [
+        "adc7011828:packages/server/src/routes.ts:140",
+        "adc7011828:packages/server/src/fetch.ts:23"
+      ]
+    },
+    "opencodeAi": {
+      "crate": "packages/ai-rs/crates/opencode-ai 0.1.1 (edition 2024, rust-version 1.88, unsafe_code=deny)",
+      "transportTrait": "adc7011828:packages/ai-rs/crates/opencode-ai/src/transport/mod.rs:198",
+      "httpMiddleware": "adc7011828:packages/ai-rs/crates/opencode-ai/src/transport/mod.rs:207",
+      "redirectMode": "adc7011828:packages/ai-rs/crates/opencode-ai/src/transport/mod.rs:99",
+      "clientTransport": "adc7011828:packages/ai-rs/crates/opencode-ai/src/client.rs:998",
+      "runOptions": "adc7011828:packages/ai-rs/crates/opencode-ai/src/client.rs:47",
+      "stream": "adc7011828:packages/ai-rs/crates/opencode-ai/src/client.rs:341",
+      "streamEvent": "adc7011828:packages/ai-rs/crates/opencode-ai/src/schema/events.rs:503",
+      "envKeyFallback": "adc7011828:packages/ai-rs/crates/opencode-ai/src/provider.rs:236",
+      "anthropicBetaPath": "adc7011828:packages/ai-rs/crates/opencode-ai/src/protocols/anthropic_messages.rs:646",
+      "defaultFeatures": [
+        "rustls-ring",
+        "openai",
+        "anthropic",
+        "google",
+        "openai-compatible",
+        "catalog"
+      ],
+      "probeFeatures": [
+        "openai",
+        "openai-compatible",
+        "anthropic",
+        "google"
+      ],
+      "dependencyFetch": "crates.io download pinned to packages/ai-rs/Cargo.lock (tokio 1.54.1, schemars 1.2.3, serde_json 1.0.157); no reqwest/rustls in the probe build"
+    },
+    "probes": [
+      "P9 missing_key_error=Some(\"Missing API key for provider `anthropic` (checked: ANTHROPIC_API_KEY)\") sends_before_key=0 ambient_header=Some(\"ambient-key\") compat_auth=None explicit_header=Some(\"explicit\") total_sends=3",
+      "P1 sends=1 method=POST url=http://127.0.0.1:9/v1/chat/completions redirect=Follow auth=Some(16) usage={input_tokens: Some(3), output_tokens: Some(2), total_tokens: Some(5)}",
+      "P2 sends=1 url=https://gateway.invalid/v1/messages?beta=true redirect=Follow x-api-key-set=true usage={input_tokens: Some(3), output_tokens: Some(2), total_tokens: Some(5)}",
+      "P3 sends=1 url=https://generativelanguage.googleapis.com/v1beta/models/gemini-x:streamGenerateContent?alt=sse auth-headers=[\"x-goog-api-key\"] usage={input_tokens: Some(3), output_tokens: Some(2), total_tokens: Some(5)}",
+      "P4 status=429 sends=1 retryable=true retry_after=Some(1s) elapsed_ms=3 reason=RateLimit { retry_after: Some(1s), rate_limit: None }",
+      "P4 status=500 sends=1 retryable=true retry_after=None elapsed_ms=6 reason=Provider { problem: Internal, retry_after: None }",
+      "P4 status=503 sends=1 retryable=true retry_after=None elapsed_ms=0 reason=Provider { problem: Internal, retry_after: None }",
+      "P5 sends=0 text=Hello",
+      "P6 sends=1 url=https://gateway.invalid/v1/chat/completions route=Some(\"platform\")",
+      "P7 sends=1 body_released_after_drop=true",
+      "P8 timed_out=true sends=1 send_future_dropped=true"
+    ],
+    "routeMapping": {
+      "platform": "Gateway route: keyless provider (AuthSource::None or explicit key) + per-call HttpMiddleware that rewrites URL and sets the platform credential header, as P6; mirrors ext http.request at 792a9ed80a:packages/ext/src/plugin.ts:460",
+      "byok": "provider-specific constructor with an explicit api_key (P2/P3); never from_env without a key (P9 shows ambient env is read)",
+      "custom": "OpenAiCompatible::with_id(<id>, <settings base URL>) with explicit key (P1); new() is keyless and never reads env",
+      "providerAllowList": "stays in the TS model.request hook (792a9ed80a:packages/ext/src/plugin.ts:468) which runs before AI.Service is called",
+      "singleSend": "one Transport.send per stream call; 429/500/503 surface as retryable errors with no SDK resend (P4); retry budget stays with SessionRunnerRetry",
+      "directResponse": "middleware returning a response performs zero sends (P5) = http.request before.response",
+      "cancellation": "no cancel token for text streams; dropping the EventStream releases the body (P7) and dropping the pending future drops the in-flight send (P8). A bridge must turn Effect interruption/AbortSignal into a drop",
+      "usage": "Finish.usage carries input/output/total plus provider-native usage keyed by provider id (P1-P3); billing stays with the Gateway",
+      "redirects": "SDK requests default to RedirectMode::Follow; a CodePuppy transport must not forward credentials across hops"
+    },
+    "decision": {
+      "officialInterfaceSufficient": false,
+      "why": [
+        "no upstream TS->Rust bridge exists in 2.6.7",
+        "start() (the listener path CodePuppy uses) takes no layer overrides",
+        "ServerFetch accepts overrides but always resumes suspended sessions (violates N1) and has no listener"
+      ],
+      "minimalCandidate": "L1 build-time adapter (same mechanism as build-engine.ts packageManagerAdapters) that re-exports app-node-platform with aiClient replaced by a layer whose stream/generate/compact call a CodePuppy Node-API module wrapping opencode-ai, while image/video/speech/transcription/decision/embedding delegate to the TS AI layer. No new UPSTREAM_EXCLUDES entry.",
+      "alternatives": [
+        "L3: thread overrides through server/src/process.ts start() (new takeover)",
+        "ServerFetch path (rejected: N1)"
+      ],
+      "engineNativePackageNeeded": "yes, conditionally: packages/codepuppy-engine-native (registered:false until T07 review) as the Node-API wrapper; build per target arch, N-API ABI check at load",
+      "prerequisites": [
+        "ADR-037: independent Issue/PR/decision for switching the model protocol implementation from TS @opencode/ai to opencode-ai, with the six-axis capability inventory and an inversion gate",
+        "ADR-048#sovereignty: authority registry entries l1r-platform-credential-header, l1r-output-caps and provider allow-list must keep passing with the native layer in place",
+        "ADR-061: exact package/manifest/loader registration before creating the crate; desktop must not link opencode-ai"
+      ]
+    },
+    "notVerified": [
+      "OpenAI Responses and WebSocket mode",
+      "Bedrock (SigV4 reads AWS_* env) and Vertex (ADC reads env/metadata)",
+      "real network sends, tool-call streaming, Node-API marshalling cost",
+      "parity of TS LLMRequest JSON with opencode_ai::Request serde"
+    ]
+  }
+}

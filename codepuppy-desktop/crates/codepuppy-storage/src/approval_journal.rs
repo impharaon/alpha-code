@@ -14,6 +14,7 @@ use codepuppy_contracts::entities::{ApprovalRequestId, ApprovalScope, DecisionId
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_permissions::{AwaitingReconciliation, AwaitingRejection, DecisionState};
 use serde::{Deserialize, Serialize};
 
 use crate::io::{WriteHardening, read_raw, write_durable};
@@ -60,6 +61,60 @@ pub struct PersistedDecisionRecord {
     /// The account epoch, engine generation and workspace the decision was made under.
     pub fence: EpochFence,
     pub state: PersistedDecisionState,
+}
+
+/// A rejection is journaled under the id the user decided it with, which the permissions domain's
+/// state does not carry: the caller that minted it must supply it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a rejection is journaled only under the decision id it was made with")]
+pub struct MissingRejectionDecision;
+
+impl PersistedDecisionRecord {
+    /// The entry the permissions domain's `state` owes the journal. An unresolved approval or
+    /// rejection is written ahead of its reply; a settled or cleared decision awaits nothing and owes
+    /// no entry (`None`).
+    pub fn from_decision_state(
+        state: &DecisionState,
+        rejection: Option<&DecisionId>,
+    ) -> Result<Option<Self>, MissingRejectionDecision> {
+        Ok(match state {
+            DecisionState::AwaitingReconciliation(candidate) => Some(Self {
+                decision_id: candidate.decision_id.clone(),
+                kind: PersistedDecisionKind::Allow { scope: candidate.scope.clone() },
+                fingerprint: candidate.fingerprint,
+                fence: candidate.fence.clone(),
+                state: PersistedDecisionState::AwaitingReconciliation,
+            }),
+            DecisionState::RejectionAwaitingReconciliation(rejected) => Some(Self {
+                decision_id: rejection.cloned().ok_or(MissingRejectionDecision)?,
+                kind: PersistedDecisionKind::Reject,
+                fingerprint: rejected.fingerprint,
+                fence: rejected.fence.clone(),
+                state: PersistedDecisionState::AwaitingReconciliation,
+            }),
+            DecisionState::Settled(_) | DecisionState::Cleared => None,
+        })
+    }
+
+    /// The unresolved domain state this entry stands for after a restart: the only decision that may
+    /// be replayed. A settled entry awaits nothing (`None`).
+    pub fn awaiting_state(&self) -> Option<DecisionState> {
+        if self.state != PersistedDecisionState::AwaitingReconciliation {
+            return None;
+        }
+        Some(match &self.kind {
+            PersistedDecisionKind::Allow { scope } => DecisionState::AwaitingReconciliation(AwaitingReconciliation {
+                decision_id: self.decision_id.clone(),
+                scope: scope.clone(),
+                fingerprint: self.fingerprint,
+                fence: self.fence.clone(),
+            }),
+            PersistedDecisionKind::Reject => DecisionState::RejectionAwaitingReconciliation(AwaitingRejection {
+                fingerprint: self.fingerprint,
+                fence: self.fence.clone(),
+            }),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +204,23 @@ impl ApprovalDecisionJournalStore {
         self.change(|decisions| decisions.insert(request.clone(), record.clone()).as_ref() != Some(record))
     }
 
+    /// Records the permissions domain's `state` for `request` (`Ports::record_decision_state`): an
+    /// unresolved decision replaces any earlier entry, a settled or cleared one removes it. A rejection
+    /// without the id it was decided under is refused before anything is written.
+    pub fn record_decision_state(
+        &self,
+        request: &ApprovalRequestId,
+        state: &DecisionState,
+        rejection: Option<&DecisionId>,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        match PersistedDecisionRecord::from_decision_state(state, rejection)
+            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?
+        {
+            Some(record) => self.record(request, &record),
+            None => self.clear(request),
+        }
+    }
+
     /// Forgets `request`'s decision (the engine refused the reply, or the request ended). Forgetting a
     /// decision that is not journaled writes nothing.
     pub fn clear(&self, request: &ApprovalRequestId) -> Result<(), MutationFailure<StorageFailure>> {
@@ -228,6 +300,58 @@ mod tests {
         let loaded = journal.load().unwrap();
         assert_eq!(loaded.keys().cloned().collect::<Vec<_>>(), vec![always, once.clone()]);
         assert_eq!(loaded[&once].state, PersistedDecisionState::Settled { decided_at: AT });
+    }
+
+    #[test]
+    fn domain_decision_states_round_trip_through_the_journal() {
+        let (_root, layout, hardening) = root("decision-journal-domain");
+        let journal = ApprovalDecisionJournalStore::new(&layout, hardening.clone());
+        let fingerprint = PermissionFingerprint::new(Sha256Digest::from_bytes([9; 32]));
+        let approval = DecisionState::AwaitingReconciliation(AwaitingReconciliation {
+            decision_id: DecisionId::new("dec-allow").unwrap(),
+            scope: ApprovalScope::User,
+            fingerprint,
+            fence: fence(),
+        });
+        let rejection =
+            DecisionState::RejectionAwaitingReconciliation(AwaitingRejection { fingerprint, fence: fence() });
+        let allow_request = ApprovalRequestId::new("req-allow").unwrap();
+        let reject_request = ApprovalRequestId::new("req-reject").unwrap();
+        let reject_id = DecisionId::new("dec-reject").unwrap();
+
+        journal.record_decision_state(&allow_request, &approval, None).unwrap();
+        journal.record_decision_state(&reject_request, &rejection, Some(&reject_id)).unwrap();
+
+        // After a restart each entry stands for exactly the state it was written from.
+        let loaded = ApprovalDecisionJournalStore::new(&layout, hardening.clone()).load().unwrap();
+        assert_eq!(loaded[&allow_request].awaiting_state(), Some(approval));
+        assert_eq!(loaded[&reject_request].awaiting_state(), Some(rejection.clone()));
+        assert_eq!(loaded[&reject_request].decision_id, reject_id);
+        let settled = PersistedDecisionRecord {
+            state: PersistedDecisionState::Settled { decided_at: AT },
+            ..loaded[&allow_request].clone()
+        };
+        assert_eq!(settled.awaiting_state(), None, "a settled entry replays nothing");
+
+        // A decision that ended leaves no entry.
+        journal.record_decision_state(&allow_request, &DecisionState::Cleared, None).unwrap();
+        assert!(!journal.load().unwrap().contains_key(&allow_request));
+    }
+
+    #[test]
+    fn a_rejection_without_its_decision_id_is_refused_before_anything_is_written() {
+        let (root, layout, hardening) = root("decision-journal-missing-id");
+        let journal = ApprovalDecisionJournalStore::new(&layout, hardening);
+        let fingerprint = PermissionFingerprint::new(Sha256Digest::from_bytes([1; 32]));
+        let rejection =
+            DecisionState::RejectionAwaitingReconciliation(AwaitingRejection { fingerprint, fence: fence() });
+        assert_eq!(PersistedDecisionRecord::from_decision_state(&rejection, None), Err(MissingRejectionDecision));
+        let request = ApprovalRequestId::new("req-1").unwrap();
+        assert_eq!(
+            journal.record_decision_state(&request, &rejection, None),
+            Err(MutationFailure::definite(StorageFailure::Other))
+        );
+        assert!(!root.0.exists(), "nothing was written");
     }
 
     #[test]

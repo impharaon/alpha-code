@@ -21,7 +21,9 @@ use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::AccountGateway;
-use codepuppy_desktop::bindings::conversation::{ApprovalReplyPort, ControlFailure, EngineControl, EngineControlPort};
+use codepuppy_desktop::application::approval_desk::{
+    ApprovalReplyPort, ControlFailure, EngineControl, EngineControlPort,
+};
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig};
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_preview::{
@@ -30,7 +32,7 @@ use codepuppy_preview::{
 use codepuppy_storage::PolicyDocument;
 
 use crate::fixtures::{CountingSecrets, ScriptedGateway};
-use crate::support::environment;
+use crate::support::{StepGate, environment};
 
 // ── engine session controls ─────────────────────────────────────────────────────────────────
 
@@ -76,6 +78,10 @@ pub struct RecordingReplies {
     pub sent: Mutex<Vec<SentReply>>,
     /// Replies still to be lost in transit: recorded, then reported as unconfirmed.
     pub lose: Mutex<usize>,
+    /// While set, every recorded reply waits its turn here before it is answered.
+    pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// The next recorded reply ends the thread it runs on.
+    pub die: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingReplies {
@@ -84,7 +90,16 @@ impl RecordingReplies {
             rules: composition.policy.path(PolicyDocument::CapabilityRules).to_path_buf(),
             sent: Mutex::new(Vec::new()),
             lose: Mutex::new(0),
+            gate: Mutex::new(None),
+            die: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Holds every later reply at a gate the test steps.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 
     pub fn sent(&self) -> Vec<SentReply> {
@@ -94,6 +109,11 @@ impl RecordingReplies {
     fn record(&self, request: &ApprovalRequestId, reply: Reply) -> Result<(), MutationFailure<PermissionsError>> {
         let rules_on_disk = self.rules.exists();
         self.sent.lock().unwrap().push(SentReply { request: request.clone(), reply, rules_on_disk });
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        assert!(!self.die.swap(false, Ordering::SeqCst), "the reply ends its thread, as the test asked");
         let mut lose = self.lose.lock().unwrap();
         if *lose == 0 {
             return Ok(());
@@ -237,6 +257,8 @@ pub struct ModelInbox {
     pub executions: AtomicUsize,
     unreachable_probes: AtomicUsize,
     steer_receipt_lost: std::sync::atomic::AtomicBool,
+    /// While set, every staging request waits its turn here before it is answered.
+    gate: Mutex<Option<Arc<StepGate>>>,
 }
 
 fn lost() -> MutationFailure<EngineRefusal> {
@@ -244,6 +266,13 @@ fn lost() -> MutationFailure<EngineRefusal> {
 }
 
 impl ModelInbox {
+    /// Holds every later staging request at a gate the test steps.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     pub fn script_stage(&self, script: StageScript) {
         self.stage_script.lock().unwrap().push_back(script);
     }
@@ -279,6 +308,10 @@ impl ModelInbox {
 impl AutomationEnginePort for ModelInbox {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         self.stages.lock().unwrap().push(request.clone());
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         let script = self.stage_script.lock().unwrap().pop_front().unwrap_or(StageScript::Ok);
         self.items.lock().unwrap().entry(request.staged.message_id.clone()).or_insert(Item::Pending(request.delivery));
         match script {

@@ -19,11 +19,11 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::StorageFailure;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
@@ -103,6 +103,17 @@ fn sql_error(error: rusqlite::Error) -> PackagesDbError {
 impl From<rusqlite::Error> for PackagesDbError {
     fn from(error: rusqlite::Error) -> Self {
         sql_error(error)
+    }
+}
+
+impl PackagesDbError {
+    /// The storage contract's class of this failure. Conditions of the ledger itself (busy, not
+    /// installed, not recovered) have no class of their own there.
+    const fn storage_failure(self) -> StorageFailure {
+        match self {
+            Self::Storage(failure) => failure,
+            _ => StorageFailure::Other,
+        }
     }
 }
 
@@ -1085,6 +1096,12 @@ impl PackagesDb {
         read_packages(&connection)
     }
 
+    /// The extensions domain's snapshot of every committed package, in install order.
+    pub fn extension_snapshot(&self) -> Result<codepuppy_extensions::Snapshot, PackagesDbError> {
+        let installed = self.installed_packages()?.iter().map(LedgerPackage::installed_package).collect();
+        Ok(codepuppy_extensions::Snapshot { installed })
+    }
+
     /// Whether the user removed the preinstalled package `id`.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
         tombstoned(&self.lock(), id)
@@ -1273,6 +1290,31 @@ impl PackagesDb {
     fn with_connection<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
         read(&self.lock())
     }
+}
+
+/// The extensions domain's ledger transactions.
+impl codepuppy_extensions::Ports for PackagesDb {
+    /// [`set_package_enabled_tx`](PackagesDb::set_package_enabled_tx) at the current time. A failure
+    /// is definite: the transaction was rolled back. The journal entry stays `committed`, because the
+    /// runtime snapshot it owes is not published here: the next recovery hands it out, and a caller
+    /// that publishes at once uses the transaction itself, which returns the proof publishing needs.
+    fn commit_enabled(
+        &self,
+        id: &PackageId,
+        scope: &InstallScope,
+        enabled: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let package = PackageKey { id: id.clone(), scope: scope.clone() };
+        self.set_package_enabled_tx(&package, enabled, now())
+            .map(|_owed| ())
+            .map_err(|error| MutationFailure::definite(error.storage_failure()))
+    }
+}
+
+/// The wall clock, for a port that carries no time; one set before the epoch reads as the epoch.
+fn now() -> UtcTimestamp {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    UtcTimestamp::from_epoch_millis(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn write_package(transaction: &Transaction<'_>, install: &PackageInstall, now: &str) -> Result<i64, PackagesDbError> {

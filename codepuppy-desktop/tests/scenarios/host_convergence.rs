@@ -1,0 +1,720 @@
+//! Scenario (C1, HC-01/HC-04, RT-08..11): the converged host keeps every window-local choice in
+//! its window and every business fact in its domain. Two windows of one host navigate, type,
+//! open the picker, theme and pick settings sections independently while both draw the one
+//! committed settings document; a cold start without a chosen workspace opens no chat (the data
+//! root is never a workspace) until a link names one; and a closed window gives back only the
+//! leases it held. Work that leaves the frame (decisions, ledger changes, prompts) ends by name under
+//! the identity that asked for it, and each window sends on the model it picked.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::sync::Arc;
+
+use codepuppy_account::Edition;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, SessionId, ToolOrigin,
+};
+use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::session::PromptAdmission;
+use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_desktop::runtime::TaskSubmitError;
+use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_storage::PolicyDocument;
+use codepuppy_ui::{Locale, ThemeChoice, approval_part_key};
+use feature_account::FeatureAction as AccountAction;
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_models::PickerAction;
+use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
+use feature_workspace::FeatureAction as WorkspaceAction;
+use fixtures::{browser_sign_in, grant, sealed_composition, signed_out_config};
+use support::*;
+use wave2::{ModelInbox, RecordingReplies, World, start_host};
+
+/// A shell call of the workspace at `directory`, as the engine asks about it.
+fn shell_facts(directory: &CanonicalDirectory, command: &str) -> ApprovalFacts {
+    ApprovalFacts {
+        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+        origin: ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Shell { program: String::from("cargo") },
+        normalized_resources: vec![String::from("cargo"), command.to_owned()],
+        binding_evidence_digest: None,
+        workspace_directory: Some(directory.clone()),
+        target_identity: None,
+    }
+}
+
+fn request(name: &str) -> ApprovalRequestId {
+    ApprovalRequestId::new(name).unwrap()
+}
+
+fn ask(host: &DesktopHost, name: &str, session: &SessionId, directory: &CanonicalDirectory) {
+    host.approval_asked(request(name), session.clone(), shell_facts(directory, name), name).unwrap();
+}
+
+fn pending(host: &DesktopHost) -> Vec<ApprovalRequestId> {
+    host.pending_approvals().into_iter().map(|pending| pending.request).collect()
+}
+
+fn hourly(name: &str) -> AutomationTask {
+    AutomationTask {
+        id: AutomationId::new(name).unwrap(),
+        name: name.to_owned(),
+        prompt: String::from("brief"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: clock().now_utc(),
+        next_due: None,
+        queued: None,
+    }
+}
+
+#[test]
+fn two_windows_keep_their_own_page_draft_picker_theme_and_section_but_share_committed_settings() {
+    let root = TempRoot::new("c1-windows", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let transport = ScriptedTransport::new(vec![PromptAdmission::Admitted], Vec::new());
+    let prompts: Arc<dyn codepuppy_session::Ports> = transport;
+    let host = file_host(&composition, Some(prompts), config(Locale::ZhCn));
+
+    let w1 = host.open_window_with(Surface::Models, Locale::ZhCn, ThemeChoice::Dark);
+    let w2 = host.open_window_with(Surface::Settings, Locale::EnUs, ThemeChoice::Light);
+    let (id1, id2) = (w1.window(), w2.window());
+    let mut rt1 = runtime(w1, false);
+    let mut rt2 = runtime(w2, false);
+
+    // Pages, locales and themes are each window's own.
+    let (s1, s2) = (host.window(id1).unwrap(), host.window(id2).unwrap());
+    assert_eq!((s1.surface, s1.locale, s1.theme), (Surface::Models, Locale::ZhCn, ThemeChoice::Dark));
+    assert_eq!((s2.surface, s2.locale, s2.theme), (Surface::Settings, Locale::EnUs, ThemeChoice::Light));
+    assert_ne!(host.presented(id1).unwrap().theme, host.presented(id2).unwrap().theme);
+
+    // Both compose in the same workspace, under their own draft.
+    assert_eq!(host.chat(id1).unwrap().workspace, host.chat(id2).unwrap().workspace);
+    assert_ne!(host.draft_key(id1), host.draft_key(id2));
+    host.conversation_action(id1, ConversationAction::EditDraft(String::from("window one"))).unwrap();
+    assert_eq!(host.draft(id1), "window one");
+    assert_eq!(host.draft(id2), "", "a draft typed in one window never reaches another");
+
+    // The picker and its search are window 1's.
+    press(&mut rt1, "models/picker");
+    host.picker_action(id1, PickerAction::SetSearchQuery(String::from("fab"))).unwrap();
+    assert!(host.window(id1).unwrap().picker_open);
+    assert!(!host.window(id2).unwrap().picker_open);
+
+    // A settings section is window 2's; window 1 opening settings starts on its own section.
+    host.settings_action(id2, SettingsAction::SelectSection(SettingsSectionTab::Appearance)).unwrap();
+    host.set_surface(id1, Surface::Settings);
+    refresh(&mut rt1);
+    assert_eq!(host.settings_section(id2), Some(SettingsSectionTab::Appearance));
+    assert_ne!(host.settings_section(id1), Some(SettingsSectionTab::Appearance));
+
+    // A theme change in one window writes nothing and changes no other window.
+    host.settings_action(id1, SettingsAction::SetTheme(ThemeChoice::System)).unwrap();
+    assert_eq!(host.window(id1).unwrap().theme, ThemeChoice::System);
+    assert_eq!(host.window(id2).unwrap().theme, ThemeChoice::Light);
+
+    // A committed preference is the one document: both windows draw the same revision of it.
+    let before = host.settings_snapshot().ui.map(|authority| authority.revision);
+    host.settings_action(id2, SettingsAction::SetFontSize(17)).unwrap();
+    refresh(&mut rt2);
+    refresh(&mut rt1);
+    let (p1, p2) = (host.presented(id1).unwrap(), host.presented(id2).unwrap());
+    let (a1, a2) = (p1.settings.unwrap(), p2.settings.unwrap());
+    assert_ne!(Some(a2.revision.clone()), before, "the font size was committed");
+    assert_eq!(a1.revision, a2.revision);
+    assert_eq!((p1.font_size, p2.font_size), (17, 17));
+    // ...and neither window's own choices moved with it.
+    assert_eq!(host.draft(id1), "window one");
+    assert_eq!(host.settings_section(id2), Some(SettingsSectionTab::Appearance));
+}
+
+#[test]
+fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one() {
+    let root = TempRoot::new("c1-cold", BuildChannel::Dev);
+    let composition = root.compose();
+    let data_root = root.path.to_str().unwrap().to_owned();
+    let host = file_host(&composition, None, HostConfig { workspace: None, ..config(Locale::ZhCn) });
+
+    let shell = host.open_window(Surface::Conversation);
+    let id = shell.window();
+    let mut rt = runtime(shell, false);
+
+    // No workspace was chosen: the window has no chat and nothing was opened, least of all the
+    // data root.
+    assert_eq!(host.chat(id), None);
+    assert_eq!(host.draft_key(id), None);
+    assert!(host.workspaces_snapshot().open.is_empty());
+    assert!(
+        host.workspaces_snapshot().open.iter().all(|open| open.directory.as_str() != data_root),
+        "the data root is never a workspace"
+    );
+    assert_eq!(
+        host.conversation_action(id, ConversationAction::EditDraft(String::from("x"))),
+        Err(HostError::NoWorkspace)
+    );
+    assert_eq!(host.workspace_action(id, WorkspaceAction::NewTerminal), Err(HostError::NoWorkspace));
+
+    // Pages that need no workspace still work.
+    host.set_surface(id, Surface::Settings);
+    host.settings_action(id, SettingsAction::SelectSection(SettingsSectionTab::Appearance)).unwrap();
+    refresh(&mut rt);
+    assert_eq!(host.settings_section(id), Some(SettingsSectionTab::Appearance));
+    assert_eq!(host.presented(id).unwrap().surface, Surface::Settings);
+
+    // A chat link that names a directory opens it in the window it lands in.
+    let folders = [TempRoot::new("c1-linked", BuildChannel::Dev), TempRoot::new("c1-other", BuildChannel::Dev)];
+    let [linked, other] = folders.each_ref().map(|folder| {
+        std::fs::create_dir_all(&folder.path).unwrap();
+        CanonicalDirectory::new(std::fs::canonicalize(&folder.path).unwrap().to_str().unwrap()).unwrap()
+    });
+    std::fs::write(folders[0].path.join("notes.md"), "read from the linked folder").unwrap();
+    let link = |directory: &CanonicalDirectory| {
+        host.ingest_deep_link(&format!("codepuppy://chat?directory={}", directory.as_str().replace('/', "%2F")))
+    };
+    assert_eq!(link(&linked), Ok(LinkOutcome::Delivered(id)));
+    assert_eq!(host.chat(id).map(|chat| chat.directory), Some(linked));
+    host.conversation_action(id, ConversationAction::EditDraft(String::from("linked"))).unwrap();
+    assert_eq!(host.draft(id), "linked");
+
+    // The preview pane is in the linked workspace too: a file of it opens and is read.
+    let open = WorkspaceAction::OpenFile { path: String::from("notes.md") };
+    host.workspace_action(id, open).unwrap();
+    host.flush_background();
+    let shown = |status: &PreviewStatus| match status {
+        PreviewStatus::Ready(ready) => match &ready.body {
+            PreviewBody::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let pane = host.preview_pane(id).unwrap();
+    assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
+
+    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
+    host.flush_background();
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+}
+
+#[test]
+fn closing_a_window_gives_back_only_the_leases_it_held() {
+    let root = TempRoot::new("c1-leases", BuildChannel::Dev);
+    let composition = root.compose();
+    let host = file_host(&composition, None, config(Locale::ZhCn));
+    let (id1, id2) = (host.open_window(Surface::Workspace).window(), host.open_window(Surface::Workspace).window());
+    let workspace = host.chat(id1).unwrap().workspace;
+    assert_eq!(host.chat(id2).unwrap().workspace, workspace);
+
+    host.workspace_action(id1, WorkspaceAction::NewTerminal).unwrap();
+    host.workspace_action(id2, WorkspaceAction::NewTerminal).unwrap();
+    let (held1, held2) = (host.window_leases(id1), host.window_leases(id2));
+    assert_eq!((held1.len(), held2.len()), (1, 1));
+    assert_ne!(held1, held2);
+    let terminals = |host: &codepuppy_desktop::DesktopHost| {
+        host.workspaces_snapshot()
+            .open
+            .iter()
+            .find(|open| open.id == workspace)
+            .map(|open| open.terminals.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(terminals(&host).len(), 2);
+
+    // Window 1 closes: its terminal lease goes back, window 2's stays with window 2.
+    host.close_window(id1);
+    assert_eq!(terminals(&host), held2);
+    assert_eq!(host.window_leases(id2), held2);
+    assert!(host.window_leases(id1).is_empty());
+
+    // The last window closes the workspace with it.
+    host.close_window(id2);
+    assert!(host.workspaces_snapshot().open.iter().all(|open| open.id != workspace));
+}
+
+/// Decisions queued under an account that has gone land after the switch: nothing they carry is
+/// shown under the account that replaced it, between them or after them.
+#[test]
+fn decisions_landing_after_an_account_switch_never_bring_the_earlier_accounts_cards_back() {
+    let root = TempRoot::new("c1-stale", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let host = start_host(&composition, signed_out_config(), &world);
+    host.upsert_automation(hourly("auto-stale")).unwrap();
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    world.gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_stale").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let directory = host.chat(window).unwrap().directory;
+    for name in ["apr_a", "apr_b", "apr_c"] {
+        ask(&host, name, &session, &directory);
+    }
+
+    // The reply to A is on its way, B waits behind it and C is unanswered when the account goes.
+    let gate = replies.hold();
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    allow().unwrap();
+    allow().unwrap();
+    let off = AutomationAction::SetEnabled { id: AutomationId::new("auto-stale").unwrap(), enabled: false };
+    host.automation_action(window, off).unwrap();
+    let enabled = |host: &DesktopHost| host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled);
+    gate.wait_entered(1);
+    assert_eq!(pending(&host), [request("apr_c")]);
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    assert!(pending(&host).is_empty(), "nothing of the earlier account can be answered");
+
+    // A lands while B is still on its way: its view of the desk is the earlier account's.
+    gate.release(1);
+    gate.wait_entered(2);
+    host.poll_background();
+    assert!(pending(&host).is_empty(), "a decision of the earlier account brought its cards back");
+    assert_eq!(host.job_error(window), None, "and reports nothing to the account that replaced it");
+    gate.open();
+    host.flush_background();
+    assert!(pending(&host).is_empty());
+    assert!(!enabled(&host), "a change of the data root's own ledger is shown once the switch settled");
+
+    // The desk decides under the new account: a new request is shown and answered.
+    ask(&host, "apr_d", &session, &directory);
+    assert_eq!(pending(&host), [request("apr_d")]);
+    allow().unwrap();
+    host.flush_background();
+    assert!(pending(&host).is_empty());
+    assert_eq!(replies.sent().last().unwrap().request, request("apr_d"));
+}
+
+/// A press the background queue cannot take changes nothing and says so in its own window.
+#[test]
+fn a_press_the_full_background_queue_refuses_is_named_in_its_window_and_keeps_what_the_user_had() {
+    let root = TempRoot::new("c1-full", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    world.inbox = Some(Arc::new(ModelInbox::default()));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    host.upsert_automation(hourly("auto-full")).unwrap();
+
+    let chat = host.open_window(Surface::Conversation);
+    let page = host.open_window(Surface::Automations);
+    let (w1, w2) = (chat.window(), page.window());
+    let session = SessionId::new("ses_full").unwrap();
+    host.open_chat_session(w1, Some(session.clone())).unwrap();
+    let directory = host.chat(w1).unwrap().directory;
+    ask(&host, "apr_first", &session, &directory);
+    ask(&host, "apr_second", &session, &directory);
+    host.conversation_action(w1, ConversationAction::EditDraft(String::from("typed meanwhile"))).unwrap();
+    let mut rt1 = runtime(chat, false);
+    let mut rt2 = runtime(page, false);
+    let alert = |window| host.presented(window).unwrap().status.find("app/window-error").is_some();
+    assert!(!alert(w1) && !alert(w2));
+
+    // The first answer is on its way to the engine and the queue behind it is full.
+    let gate = replies.hold();
+    let allow = approval_part_key("conversation/approval", "allow-once");
+    press_only(&mut rt1, &allow);
+    gate.wait_entered(1);
+    let toggle = |enabled| AutomationAction::SetEnabled { id: AutomationId::new("auto-full").unwrap(), enabled };
+    let mut queued = 0;
+    while host.automation_action(w2, toggle(true)).is_ok() {
+        queued += 1;
+        assert!(queued <= 1000, "the queue is bounded");
+    }
+
+    // The next answer is refused at once: the card and the draft stay and the window says why.
+    let full = Some(HostError::Busy(TaskSubmitError::QueueFull));
+    press_only(&mut rt1, &allow);
+    assert_eq!(host.job_error(w1), full);
+    assert!(alert(w1), "the refusal is drawn");
+    assert_eq!(pending(&host), [request("apr_second")], "the unanswered card stays");
+    assert_eq!(host.draft(w1), "typed meanwhile");
+    // So is a press on the automations page, in the window that made it.
+    press_only(&mut rt2, "automation/enabled");
+    assert_eq!(host.job_error(w2), full);
+    assert!(alert(w2));
+    assert!(host.automation_snapshot().unwrap().tasks.iter().all(|task| task.enabled), "nothing changed");
+
+    // With room again the same press is taken and the refusal goes.
+    gate.open();
+    host.flush_background();
+    press(&mut rt1, &allow);
+    assert_eq!(host.job_error(w1), None);
+    assert!(!alert(w1));
+    assert!(alert(w2), "another window's refusal is its own");
+    assert!(pending(&host).is_empty());
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, [request("apr_first"), request("apr_second")]);
+}
+
+/// The background worker ends inside a decision: the decision is reported as unknown, its card is
+/// what the desk still holds, and nothing after it is taken as if it had worked.
+#[test]
+fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
+    let root = TempRoot::new("c1-died", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    let window = host.open_window(Surface::Conversation).window();
+    let session = SessionId::new("ses_died").unwrap();
+    host.open_chat_session(window, Some(session.clone())).unwrap();
+    let directory = host.chat(window).unwrap().directory;
+    ask(&host, "apr_died", &session, &directory);
+    ask(&host, "apr_next", &session, &directory);
+
+    let gate = replies.hold();
+    replies.die.store(true, std::sync::atomic::Ordering::SeqCst);
+    let allow = || host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
+    allow().unwrap();
+    gate.wait_entered(1);
+    allow().unwrap();
+    assert!(pending(&host).is_empty() && host.pending_background_jobs() == 2);
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.pending_background_jobs(), 0, "neither decision is left without an end");
+    assert_eq!(host.job_error(window), Some(HostError::Interrupted));
+    assert_eq!(pending(&host), [request("apr_died"), request("apr_next")], "the desk decided neither");
+    assert_eq!(replies.sent().len(), 1, "nothing is sent again on its own");
+    assert_eq!(allow(), Err(HostError::Busy(TaskSubmitError::WorkerStopped)));
+    assert_eq!(pending(&host).len(), 2, "a refused press keeps the card");
+}
+
+/// Two windows show one session, each in its own project. "Always" is remembered for the project
+/// the call came from, whichever window answers its card.
+#[test]
+fn always_is_remembered_for_the_project_that_asked_whichever_window_answers() {
+    let root = TempRoot::new("c1-origin", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    let session = SessionId::new("ses_shared").unwrap();
+    let first = host.open_window(Surface::Conversation);
+    let w1 = first.window();
+    host.open_chat_session(w1, Some(session.clone())).unwrap();
+    let mut rt1 = runtime(first, false);
+    let second = host.open_window(Surface::Conversation);
+    let w2 = second.window();
+    let mut rt2 = runtime(second, false);
+    let link = "codepuppy://chat?directory=%2Ftmp%2Fcp-c1-project-b&session=ses_shared";
+    assert_eq!(host.ingest_deep_link(link), Ok(LinkOutcome::Delivered(w2)));
+    let (a, b) = (host.chat(w1).unwrap(), host.chat(w2).unwrap());
+    assert_eq!((&a.session, &b.session), (&Some(session.clone()), &Some(session.clone())));
+    let project = |directory: &CanonicalDirectory| {
+        let open = host.workspaces_snapshot().open;
+        open.into_iter().find(|open| &open.directory == directory).unwrap().project.as_str().to_owned()
+    };
+    let (project_a, project_b) = (project(&a.directory), project(&b.directory));
+    assert_ne!(project_a, project_b);
+    let rules = || std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
+    let always = approval_part_key("conversation/approval", "allow-always");
+
+    // Project A's call, answered in the window whose chat is in project B.
+    ask(&host, "apr_from_a", &session, &a.directory);
+    refresh(&mut rt2);
+    press(&mut rt2, &always);
+    assert_eq!(host.job_error(w2), None);
+    assert!(rules().contains(&project_a), "remembered for the project that asked: {}", rules());
+    assert!(!rules().contains(&project_b), "project B asked for nothing: {}", rules());
+
+    // And project B's, answered in project A's window.
+    ask(&host, "apr_from_b", &session, &b.directory);
+    refresh(&mut rt1);
+    press(&mut rt1, &always);
+    assert!(rules().contains(&project_b), "{}", rules());
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, [request("apr_from_a"), request("apr_from_b")]);
+
+    // A call that names no folder, of a session shown in two projects, belongs to the chat that
+    // answers it: nothing else says whose it is.
+    let unnamed = ApprovalFacts { workspace_directory: None, ..shell_facts(&a.directory, "apr_unnamed") };
+    host.approval_asked(request("apr_unnamed"), session.clone(), unnamed, "apr_unnamed").unwrap();
+    refresh(&mut rt1);
+    press(&mut rt1, &always);
+    let document: serde_json::Value = serde_json::from_str(&rules()).unwrap();
+    let remembered = |project: &str| document["partitions"]["anonymous"][project].to_string();
+    assert!(remembered(&project_a).contains("cargo apr_unnamed"), "{document}");
+    assert!(!remembered(&project_b).contains("cargo apr_unnamed"), "{document}");
+
+    // Project B's workspace closes with its last window: nothing can be remembered for it any more,
+    // and it is not remembered for A instead. The call itself can still be answered.
+    ask(&host, "apr_left", &session, &b.directory);
+    refresh(&mut rt1);
+    let before = rules();
+    drop(rt2);
+    host.close_window(w2);
+    press(&mut rt1, &always);
+    assert!(host.job_error(w1).is_some(), "the refusal is named");
+    assert_eq!(rules(), before);
+    assert_eq!(pending(&host), [request("apr_left")]);
+    press(&mut rt1, &approval_part_key("conversation/approval", "allow-once"));
+    assert!(pending(&host).is_empty());
+    assert_eq!(rules(), before);
+}
+
+/// Each window sends on the model it shows: what another window picks never changes it.
+#[test]
+fn two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows() {
+    let root = TempRoot::new("c1-models", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let (first, second) = (host.open_window(Surface::Models), host.open_window(Surface::Models));
+    let (w1, w2) = (first.window(), second.window());
+    let mut rt1 = runtime(first, false);
+    let mut rt2 = runtime(second, false);
+    let fable = model_key(ModelSource::Platform, PLATFORM, "fable");
+    let deepseek = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+
+    host.picker_action(w1, PickerAction::Select(fable.clone())).unwrap();
+    host.picker_action(w2, PickerAction::Select(deepseek.clone())).unwrap();
+    for (window, text) in [(w1, "from window one"), (w2, "from window two")] {
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+    }
+    refresh(&mut rt1);
+    refresh(&mut rt2);
+    press(&mut rt1, "models/send");
+    press(&mut rt2, "models/send");
+    let sent: Vec<_> = transport.submitted().into_iter().map(|sent| (sent.text, sent.model)).collect();
+    assert_eq!(
+        sent,
+        [
+            (String::from("from window one"), Some(fable.engine_ref())),
+            (String::from("from window two"), Some(deepseek.engine_ref())),
+        ]
+    );
+
+    // A model window two cannot send on blocks window two, and only its status bar says so.
+    host.picker_action(w2, PickerAction::Select(model_key(ModelSource::Byok, BYOK, "withdrawn"))).unwrap();
+    for window in [w1, w2] {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("again"))).unwrap();
+    }
+    refresh(&mut rt1);
+    refresh(&mut rt2);
+    assert_ne!(host.presented(w1).unwrap().status, host.presented(w2).unwrap().status);
+    press(&mut rt2, "models/send");
+    assert_eq!(transport.submitted().len(), 2, "a window without a usable model sends nothing");
+    press(&mut rt1, "models/send");
+    let sent = transport.submitted();
+    assert_eq!((sent.len(), &sent[2].model), (3, &Some(fable.engine_ref())), "window one still sends on its own");
+
+    // A window opened later starts on the default, not on what another window picked.
+    let third = host.open_window(Surface::Models).window();
+    host.conversation_action(third, ConversationAction::EditDraft(String::from("third"))).unwrap();
+    host.conversation_action(third, ConversationAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!(transport.submitted()[3].model, Some(fable.engine_ref()));
+}
+
+/// The engine answers a prompt slowly: the press that sent it returns at once, every window keeps
+/// working, engine events are taken, and the prompt is admitted once under the id it left with.
+#[test]
+fn a_slow_send_holds_no_window_and_is_admitted_once_under_the_id_it_left_with() {
+    let root = TempRoot::new("c1-slow", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let (first, second) = (host.open_window(Surface::Models), host.open_window(Surface::Conversation));
+    let (w1, w2) = (first.window(), second.window());
+    let mut rt1 = runtime(first, false);
+    let mut rt2 = runtime(second, false);
+    host.conversation_action(w1, ConversationAction::EditDraft(String::from("take your time"))).unwrap();
+    refresh(&mut rt1);
+
+    let gate = transport.hold();
+    press_only(&mut rt1, "models/send");
+    gate.wait_entered(1);
+    let admitted =
+        |host: &DesktopHost| host.session_snapshot().admitted.values().flatten().cloned().collect::<Vec<_>>();
+    assert!(admitted(&host).is_empty(), "the press did not wait for the engine");
+    assert_eq!(host.draft(w1), "take your time", "the draft stays until the engine admitted it");
+    assert_eq!(host.job_error(w1), None);
+
+    // Window two types and draws, and takes an approval request, while the prompt is on its way.
+    press_only(&mut rt2, feature_conversation::COMPOSER);
+    rt2.key(codepuppy_ui::host::KeyEvent {
+        key: codepuppy_ui::host::Key::Text(String::from("meanwhile")),
+        mods: codepuppy_ui::host::Mods::NONE,
+    });
+    rt2.frame(0.0);
+    assert_eq!(host.draft(w2), "meanwhile");
+    let session = SessionId::new("ses_other").unwrap();
+    host.open_chat_session(w2, Some(session.clone())).unwrap();
+    ask(&host, "apr_meanwhile", &session, &host.chat(w2).unwrap().directory);
+    assert_eq!(pending(&host), [request("apr_meanwhile")]);
+    assert!(admitted(&host).is_empty(), "an engine event does not wait for the prompt either");
+    // Pressing send again sends nothing again: this very prompt is already on its way.
+    press_only(&mut rt1, "models/send");
+    assert_eq!((host.pending_background_jobs(), host.job_error(w1)), (1, None));
+
+    gate.open();
+    host.flush_background();
+    let sent = transport.submitted();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(admitted(&host), [sent[0].message_id.clone()]);
+    assert_eq!(host.chat(w1).unwrap().session, sent[0].session_id, "the new chat is the session it started");
+    assert_eq!(host.draft(w1), "");
+    assert!(host.timeline().elapsed_nanos(StartupMilestone::FirstMessageAdmitted).is_some());
+}
+
+/// A send the prompt queue cannot take leaves the draft where it was and says so; when the worker
+/// ends, every prompt it had accepted stays checkable and none is sent again.
+#[test]
+fn a_send_that_is_not_taken_keeps_its_draft_and_one_that_got_no_answer_is_never_sent_again() {
+    let root = TempRoot::new("c1-prompts", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let shell = host.open_window(Surface::Models);
+    let window = shell.window();
+    let mut rt = runtime(shell, false);
+    let type_in = |text: String| host.conversation_action(window, ConversationAction::EditDraft(text)).unwrap();
+
+    let gate = transport.hold();
+    type_in(String::from("first"));
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    gate.wait_entered(1);
+    let mut waiting = 0;
+    let refused = loop {
+        type_in(format!("waiting {waiting}"));
+        match host.conversation_action(window, ConversationAction::Send) {
+            Ok(()) => waiting += 1,
+            Err(error) => break error,
+        }
+        assert!(waiting <= 1000, "the queue is bounded");
+    };
+    assert_eq!(refused, HostError::Busy(TaskSubmitError::QueueFull));
+    let accepted = host.session_snapshot().submissions.len();
+    assert_eq!(accepted, waiting + 1, "the refused prompt was never on its way");
+    rt.frame(0.0);
+    press_only(&mut rt, "models/send");
+    assert_eq!(host.job_error(window), Some(refused), "the window that pressed send says why");
+    assert_eq!(host.draft(window), format!("waiting {waiting}"));
+
+    // The worker ends inside the first send; whatever was behind it was not sent by anyone else.
+    transport.die.store(true, std::sync::atomic::Ordering::SeqCst);
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.pending_background_jobs(), 0);
+    let session = host.session_snapshot();
+    assert_eq!(session.unsettled().count(), accepted, "each stays open for the read-only check");
+    assert!(session.admitted.is_empty());
+    assert_eq!(transport.submitted().len(), 1, "nothing is sent again on its own");
+    let gone = Err(HostError::Busy(TaskSubmitError::WorkerStopped));
+    assert_eq!(host.conversation_action(window, ConversationAction::Send), gone);
+    assert_eq!(host.draft(window), format!("waiting {waiting}"));
+}
+
+/// The account changes while a prompt is on its way: the answer the earlier account got is not the
+/// new one's. The draft and the prompt's id stay, and only the read-only check settles it.
+#[test]
+fn a_prompt_answered_after_an_account_switch_is_checked_by_its_id_and_not_sent_again() {
+    let root = TempRoot::new("c1-switch", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable"), (BYOK, "deepseek-chat")]);
+    let mut world = World::new(clock());
+    let transport = ScriptedTransport::new(Vec::new(), vec![codepuppy_session::ReconcileOutcome::Accepted]);
+    world.prompts = Some(transport.clone());
+    let host = start_host(&composition, signed_out_config(), &world);
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    world.gateway.will_grant(grant("a", Edition::Cn, None));
+    browser_sign_in(&mut rt, &world.gateway, "account/sign-in", "code-a");
+    let epoch = host.account_snapshot().unwrap().epoch;
+
+    let window = host.open_window(Surface::Models).window();
+    host.picker_action(window, PickerAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    host.conversation_action(window, ConversationAction::EditDraft(String::from("under account a"))).unwrap();
+    let gate = transport.hold();
+    host.conversation_action(window, ConversationAction::Send).unwrap();
+    gate.wait_entered(1);
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    gate.open();
+    host.flush_background();
+    let sent = transport.submitted();
+    let session = host.session_snapshot();
+    assert_eq!(session.unsettled().map(|record| &record.submission).collect::<Vec<_>>(), [&sent[0]]);
+    assert_eq!((host.draft(window).as_str(), host.chat(window).unwrap().session), ("under account a", None));
+
+    host.conversation_action(window, ConversationAction::ReconcileNow).unwrap();
+    host.flush_background();
+    assert_eq!((transport.submitted().len(), transport.probe_count()), (1, 1));
+    assert_eq!(host.chat(window).unwrap().session, sent[0].session_id);
+    assert_eq!(host.draft(window), "");
+}
+
+/// Three prompts leave a new chat before any is answered. Each settles by its own id: the refusal of
+/// the first, whose draft is gone by then, is named in the window; the second starts the session the
+/// window shows; the third follows it there and is admitted once, whoever reports it first.
+#[test]
+fn prompts_sent_one_after_another_from_a_new_chat_each_settle_by_their_own_id() {
+    use codepuppy_contracts::session::{DefiniteSendError, SendFailure};
+    use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, MessageRole, TimelineEvent};
+    let root = TempRoot::new("c1-replaced", BuildChannel::Dev);
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let refused = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::InvalidRequest) };
+    let transport = ScriptedTransport::new(vec![refused], Vec::new());
+    let host = file_host(&composition, Some(transport.clone()), config(Locale::ZhCn));
+    let window = host.open_window(Surface::Models).window();
+    let gate = transport.hold();
+    for text in ["one", "two", "three"] {
+        host.conversation_action(window, ConversationAction::EditDraft(String::from(text))).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+    }
+    assert_eq!(host.job_error(window), None);
+
+    gate.release(2);
+    gate.wait_entered(3);
+    host.poll_background();
+    let sent = transport.submitted();
+    assert_eq!(sent.iter().map(|sent| sent.text.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
+    assert_eq!(host.job_error(window), Some(HostError::PromptRefused(DefiniteSendError::InvalidRequest)));
+    assert_eq!(host.chat(window).unwrap().session, sent[1].session_id);
+    assert_eq!(host.draft(window), "three", "the draft of the prompt still on its way moved along");
+
+    // The event stream reports the third before its own answer arrives.
+    let session = sent[1].session_id.clone().unwrap();
+    let message_id = sent[2].message_id.clone();
+    let event = TimelineEvent::MessageStarted { message_id, role: MessageRole::User, turn_id: None };
+    let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(1), event };
+    assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
+    assert_eq!(host.draft(window), "");
+    let settled = host.session_snapshot();
+    assert_eq!(settled.admitted[&session], [sent[1].message_id.clone(), sent[2].message_id.clone()]);
+    assert!(settled.submissions.is_empty() && settled.latest.is_empty());
+    gate.open();
+    host.flush_background();
+    assert_eq!(host.session_snapshot(), settled, "its own answer changes nothing more");
+    assert_eq!(transport.submitted().len(), 3);
+}

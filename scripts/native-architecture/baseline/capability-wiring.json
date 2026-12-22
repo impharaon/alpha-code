@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "status": "draft",
+  "purpose": "acceptance-targets",
+  "profiles": {
+    "production": "require-real-provider-on-eligible-trigger",
+    "offline": "diagnose-and-recover",
+    "development": "allow-explicit-substitution",
+    "test": "allow-recorded-substitution"
+  },
+  "evidence": ["profile","build","action","preconditions","provider","correlationId","effect","receipt","visibleResult"],
+  "capabilities": [
+    {"id":"account.sign-in","feature":"feature-account","domain":"codepuppy-account","adapters":["codepuppy-platform","codepuppy-storage"],"ports":["AccountGateway","CredentialSealer"],"actions":["login","restore","wallet","switch-account"],"criteria":["AC-13"]},
+    {"id":"models.custom","feature":"feature-models","domain":"codepuppy-models","adapters":["codepuppy-storage","codepuppy-engine"],"ports":["RegistrationSource"],"actions":["add","edit","select","reopen"],"criteria":["AC-07"]},
+    {"id":"conversation.send","feature":"feature-conversation","domain":"codepuppy-session","adapters":["codepuppy-engine"],"ports":["PromptTransportPort","PromptReconcilePort","EngineControlPort"],"actions":["send","steer","stop","reconnect","reopen"],"criteria":["AC-01","AC-08"]},
+    {"id":"conversation.approval","feature":"feature-conversation","domain":"codepuppy-permissions","adapters":["codepuppy-engine","codepuppy-storage"],"ports":["ApprovalReplyPort","Ports::persist_policy","Ports::record_decision_state"],"actions":["approve","reject","reconcile"],"criteria":["AC-09"]},
+    {"id":"workspace.files","feature":"feature-workspace","domain":"codepuppy-workspace","adapters":["codepuppy-platform"],"ports":["WorkspaceFsPorts"],"actions":["choose","expand","close","terminal","diff"],"criteria":["AC-06","AC-10"]},
+    {"id":"workspace.preview","feature":"feature-workspace","domain":"codepuppy-preview","adapters":["codepuppy-platform"],"ports":["PreviewReadPort"],"actions":["document","artifact"],"criteria":["AC-10"]},
+    {"id":"customization.install","feature":"feature-customization","domain":"codepuppy-extensions","adapters":["codepuppy-storage","codepuppy-platform","codepuppy-engine"],"ports":["Ports::commit_enabled"],"actions":["install","authorize","test-connection","refresh","disable","uninstall"],"criteria":["AC-14"]},
+    {"id":"automation.run","feature":"feature-automation","domain":"codepuppy-automation","adapters":["codepuppy-engine","codepuppy-storage"],"ports":["AutomationEnginePort"],"actions":["schedule","wake","recover"],"criteria":["AC-11"]},
+    {"id":"automation.cloud","feature":"feature-automation","domain":"codepuppy-cloud","adapters":["codepuppy-platform","codepuppy-storage"],"ports":["CloudTransportPort"],"actions":["submit","query","reconcile"],"criteria":["AC-11","AC-13"]},
+    {"id":"settings.save","feature":"feature-settings","domain":"codepuppy-settings","adapters":["codepuppy-storage"],"ports":["Ports::commit_document"],"actions":["update","concurrent-update","restart"],"criteria":["AC-04","AC-05"]}
+  ]
+}

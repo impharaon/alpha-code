@@ -1,0 +1,105 @@
+//! The engine controls a session needs besides sending (design §6.7 `EngineControlPort`). The
+//! session domain decides which controls its effects ask for; `codepuppy-engine` carries them out
+//! and the composition root injects the port.
+
+use codepuppy_contracts::entities::{CloudJobId, InboxItemId, SessionId, TurnId};
+use codepuppy_contracts::session::PromptDelivery;
+
+use crate::{DockEffect, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
+
+/// One engine control the session domain or the page asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineControl {
+    /// Stop the running turn.
+    Interrupt { session: SessionId, turn: Option<TurnId> },
+    /// Let a queued follow-up steer the running turn.
+    SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
+    /// Withdraw a queued follow-up before it is delivered.
+    CancelQueued { session: SessionId, item: InboxItemId },
+    /// Start transcribing an attached audio or video file (#233).
+    StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
+    /// Stop the transcript of a file no draft holds any more.
+    CancelTranscript { key: PrefetchKey, job: Option<CloudJobId> },
+}
+
+/// Why an engine control did not take effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ControlFailure {
+    #[error("the engine refused the request")]
+    Refused,
+    #[error("the request was sent but its effect is not confirmed")]
+    Unconfirmed,
+    #[error("no engine is connected")]
+    EngineOffline,
+}
+
+/// The engine controls a session needs besides sending.
+pub trait EngineControlPort: Send + Sync {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure>;
+}
+
+/// The engine control for each piece of work the session domain handed back, in order.
+pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
+    effects
+        .into_iter()
+        .map(|effect| match effect {
+            SessionEffect::Dock(DockEffect::Interrupt { session, turn_id }) => {
+                EngineControl::Interrupt { session, turn: turn_id }
+            }
+            SessionEffect::Dock(DockEffect::SetDelivery { session, item, delivery }) => {
+                EngineControl::SetDelivery { session, item, delivery }
+            }
+            SessionEffect::Prefetch(PrefetchEffect::Start { key, kind, url }) => {
+                EngineControl::StartTranscript { key, kind, url }
+            }
+            SessionEffect::Prefetch(PrefetchEffect::Cancel { key, job_id }) => {
+                EngineControl::CancelTranscript { key, job: job_id }
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::WorkspaceId;
+    use codepuppy_contracts::primitives::Sha256Digest;
+
+    use super::*;
+
+    #[test]
+    fn every_session_effect_becomes_its_engine_control_in_order() {
+        let session = SessionId::new("s-1").unwrap();
+        let item = InboxItemId::new("inbox-1").unwrap();
+        let key = PrefetchKey { workspace: WorkspaceId::new("ws").unwrap(), digest: Sha256Digest::hash_bytes(b"clip") };
+        let job = CloudJobId::new("job-1").unwrap();
+        let controls = controls_of(vec![
+            SessionEffect::Dock(DockEffect::SetDelivery {
+                session: session.clone(),
+                item: item.clone(),
+                delivery: PromptDelivery::Steer,
+            }),
+            SessionEffect::Prefetch(PrefetchEffect::Start {
+                key: key.clone(),
+                kind: MediaKind::Audio,
+                url: String::from("file:///clip.m4a"),
+            }),
+            SessionEffect::Prefetch(PrefetchEffect::Cancel { key: key.clone(), job_id: Some(job.clone()) }),
+            SessionEffect::Dock(DockEffect::Interrupt { session: session.clone(), turn_id: None }),
+        ]);
+        assert_eq!(
+            controls,
+            [
+                EngineControl::SetDelivery { session: session.clone(), item, delivery: PromptDelivery::Steer },
+                EngineControl::StartTranscript {
+                    key: key.clone(),
+                    kind: MediaKind::Audio,
+                    url: String::from("file:///clip.m4a")
+                },
+                EngineControl::CancelTranscript { key, job: Some(job) },
+                EngineControl::Interrupt { session, turn: None },
+            ]
+        );
+        assert!(controls_of(Vec::new()).is_empty());
+    }
+}

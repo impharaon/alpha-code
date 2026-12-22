@@ -227,6 +227,90 @@ fn enabling_and_disabling_owes_a_runtime_snapshot() {
 }
 
 #[test]
+fn the_extensions_port_commits_the_enabled_state_of_one_scope_durably() {
+    let (_root, layout, hardening, db) = open("db-extensions-port");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    installed(&db, "pkg.alpha", &project());
+    let id = PackageId::new("pkg.alpha").unwrap();
+    let scope = project().install_scope();
+    let port: &dyn codepuppy_extensions::Ports = &db;
+    port.commit_enabled(&id, &scope, false).unwrap();
+    let states = |db: &PackagesDb| -> Vec<(InstallScope, bool)> {
+        db.extension_snapshot().unwrap().installed.into_iter().map(|row| (row.scope, row.enabled)).collect()
+    };
+    let expected = [(InstallScope::Global, true), (scope.clone(), false)];
+    assert_eq!(states(&db), expected, "the same package in another scope keeps its state");
+    drop(db);
+
+    // The commit outlives the process, and so does the runtime snapshot it owes.
+    let db = reopen(&layout, &hardening);
+    assert_eq!(states(&db), expected);
+    let pending = db.recover_incomplete_transactions(AT).unwrap().pending;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].after_commit(), AfterCommit { runtime_snapshot: true, collect_garbage: false });
+    codepuppy_extensions::Ports::commit_enabled(&db, &id, &scope, true).unwrap();
+    assert!(states(&db).iter().all(|(_, enabled)| *enabled));
+}
+
+#[test]
+fn the_extensions_port_reports_a_change_that_did_not_happen_as_definite() {
+    let (_root, layout, hardening, db) = open("db-extensions-port-refused");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let id = PackageId::new("pkg.alpha").unwrap();
+    let disable = |db: &PackagesDb, id: &PackageId, scope: &InstallScope| {
+        codepuppy_extensions::Ports::commit_enabled(db, id, scope, false)
+    };
+    let journaled = count(&db, "tx_log");
+    // Not installed at all, and installed in another scope only.
+    let absent = PackageId::new("pkg.absent").unwrap();
+    let refused = Err(MutationFailure::definite(StorageFailure::Other));
+    assert_eq!(disable(&db, &absent, &InstallScope::Global), refused);
+    assert_eq!(disable(&db, &id, &project().install_scope()), refused);
+    db.with_connection(|connection| connection.execute_batch("PRAGMA query_only = ON").unwrap());
+    let read_only = Err(MutationFailure::definite(StorageFailure::PermissionDenied));
+    assert_eq!(disable(&db, &id, &InstallScope::Global), read_only, "a storage failure keeps its class");
+    assert_eq!(count(&db, "tx_log"), journaled, "a refused change is not journaled");
+    drop(db);
+    let db = reopen(&layout, &hardening);
+    assert_eq!(disable(&db, &id, &InstallScope::Global), refused, "nothing changes before recovery");
+    assert!(db.installed_packages().unwrap()[0].enabled);
+}
+
+#[test]
+fn the_extensions_snapshot_is_the_committed_rows() {
+    let (_root, _layout, _hardening, db) = open("db-extension-snapshot");
+    assert_eq!(db.extension_snapshot().unwrap(), codepuppy_extensions::Snapshot::default());
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let mut linked = install("pkg.linked", project(), 30);
+    linked.materialization = Materialization::Link { root: CanonicalDirectory::new("/Users/a/plugin").unwrap() };
+    db.finish(db.install_package_tx(&prepared, &linked, AT).unwrap(), AT).unwrap();
+    db.finish(db.set_package_enabled_tx(&key("pkg.linked", &project()), false, AT).unwrap(), AT).unwrap();
+    // A prepared install is not part of the snapshot.
+    let _invisible = db.begin(TxOp::Install, AT).unwrap();
+
+    let snapshot = db.extension_snapshot().unwrap();
+    assert_eq!(
+        snapshot.installed,
+        vec![
+            codepuppy_extensions::InstalledPackage {
+                id: PackageId::new("pkg.alpha").unwrap(),
+                scope: InstallScope::Global,
+                content: ContentDigest::new(digest(110)),
+                enabled: true,
+            },
+            codepuppy_extensions::InstalledPackage {
+                id: PackageId::new("pkg.linked").unwrap(),
+                scope: project().install_scope(),
+                content: ContentDigest::new(digest(30)),
+                enabled: false,
+            },
+        ],
+        "a linked package is identified by its manifest digest"
+    );
+}
+
+#[test]
 fn a_removed_preinstalled_package_stays_removed_across_reopen() {
     let (_root, layout, hardening, db) = open("db-tombstone");
     let mut seed = install("pkg.seed", LedgerScope::Global, 30);

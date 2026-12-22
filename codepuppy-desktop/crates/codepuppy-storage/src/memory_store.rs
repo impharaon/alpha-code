@@ -1,4 +1,4 @@
-//! The user-readable long-term memory files (ADR-025/031): one markdown file per scope in one
+//! The user-readable long-term memory files (ADR-025#workspace): one markdown file per scope in one
 //! memory directory. The composition root decides where that directory is; this store only names
 //! the files inside it. Owner-only, atomic, with a file and a directory sync, and a commit lands
 //! only while the file is still the revision it was based on.

@@ -385,6 +385,7 @@ messages! {
     CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
     CustomizationUninstall = "customization.uninstall" { zh: "卸载", en: "Uninstall" }
     CustomizationNeedsAuth = "customization.needs-auth" { zh: "需要授权后才能使用", en: "Needs authorization before use" }
+    CustomizationNeedsConsent = "customization.needs-consent" { zh: "需要确认权限后才能使用", en: "Needs permission confirmation before use" }
     CustomizationAuthorize = "customization.authorize" { zh: "去授权", en: "Authorize" }
     CustomizationProjectTrust = "customization.project-trust" {
         zh: "这个项目自带扩展，你允许后才会加载",
@@ -876,6 +877,7 @@ mod tests {
             (Message::CustomizationStatusEnabled, "customization.status.enabled", "已启用"),
             (Message::CustomizationStatusDisabled, "customization.status.disabled", "已停用"),
             (Message::CustomizationStatusPendingReload, "customization.status.pending-reload", "待生效"),
+            (Message::CustomizationNeedsConsent, "customization.needs-consent", "需要确认权限后才能使用"),
             (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
             (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
             (Message::AutomationEnabledLabel, "automation.enabled.label", "启用任务"),

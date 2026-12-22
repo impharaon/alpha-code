@@ -1,4 +1,4 @@
-//! Agent-perception materializer (alpha-work:ADR-005, T11; writer `engine-config-projection`).
+//! Agent-perception materializer (ADR-015#prompts, ADR-052#package, T11; writer `engine-config-projection`).
 //!
 //! The model sees the harness through what the engine projection hands it. This module plans
 //! four perception surfaces from typed inputs and writes the two that live in files:

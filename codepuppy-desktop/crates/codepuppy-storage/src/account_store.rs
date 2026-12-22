@@ -19,10 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{
-    AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSlot, CredentialTable,
-    DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState, PlatformPurposeScope,
-    Ports, RestoredAccount, StoredAuth, TokenPurpose,
+    AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
+    CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
+    PlatformPurposeScope, Ports, RestoredAccount, StoredAuth, TokenPurpose,
 };
+#[cfg(test)]
+use codepuppy_account::{SealError, UnavailableSealer};
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::models::ProviderId;
@@ -38,36 +40,6 @@ const ENVELOPE_VERSION: u64 = 1;
 const DISCOVERY_SCHEMA: u64 = 1;
 /// Purpose name of the archive credential inside a sealed auth record.
 const ARCHIVE_PURPOSE: &str = "archive";
-
-/// Failure of the operating-system key store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
-pub enum SealError {
-    #[error("no operating-system key store is available")]
-    Unavailable,
-    #[error("the sealed bytes could not be opened")]
-    Unreadable,
-}
-
-/// Seals and opens login credentials with the operating-system key store. It lives in
-/// `codepuppy-platform`; the composition root supplies it.
-pub trait CredentialSealer: Send + Sync {
-    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError>;
-    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
-}
-
-/// A build without an operating-system key store: nothing can be sealed or opened.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UnavailableSealer;
-
-impl CredentialSealer for UnavailableSealer {
-    fn seal(&self, _plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
-        Err(SealError::Unavailable)
-    }
-
-    fn open(&self, _sealed: &[u8]) -> Result<Vec<u8>, SealError> {
-        Err(SealError::Unavailable)
-    }
-}
 
 /// What a cold start found in the credential files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

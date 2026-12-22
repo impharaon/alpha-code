@@ -3,16 +3,27 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod credentials;
 pub mod crypto;
 pub mod data_root;
 pub mod fence;
+pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
+pub mod network;
+pub mod process;
 pub mod proxy;
 pub mod release_manifest;
+pub mod signature;
+mod subprocess;
+pub mod wake;
 pub mod web_surface;
 
 pub use clock::SystemClock;
+pub use credentials::{
+    InMemoryMasterKeyStore, KeyStoreLabel, LabelError, MASTER_KEY_BYTES, MasterKey, MasterKeyStore, OsMasterKeyStore,
+    PlatformCredentialSealer,
+};
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
@@ -22,10 +33,22 @@ pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
-pub use fs_identity::{ContainedFile, DirectoryIdentity, contained_file, directory_identity};
+pub use filesystem::{DEFAULT_PREVIEW_CHUNK_BYTES, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory};
+pub use fs_identity::{
+    ContainedFile, ContainmentError, DirectoryIdentity, contained_file, directory_identity, resolve_contained_file,
+};
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
+};
+pub use network::{
+    BrowserError, BrowserOpener, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable, CurlHttpsClient,
+    EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient,
+    PlatformAccountGateway, PlatformCloudTransport, ReconcileEndpoint, SignInClient, SystemBrowserOpener,
+    SystemHttpClient, TransportFailure,
+};
+pub use process::{
+    ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };
 pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
@@ -34,6 +57,8 @@ pub use proxy::{
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };
+pub use signature::{CatalogSignatureVerifier, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES, ed25519_spki_der};
+pub use wake::{DEFAULT_WAKE_THRESHOLD, WakeDetector};
 pub use web_surface::{
     ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfacePolicy, SurfaceSpec, WebOrigin, WebSurfaceCarrier,
     WebSurfaceError, WebSurfaceHandle, WebSurfaceRequest,

@@ -65,3 +65,48 @@ fn corrupt_document_is_read_verbatim_and_never_quarantined() {
     assert_eq!(composed.settings.read_document(), Ok(RawReadOutcome::Bytes(b"{\"v\":1,".to_vec())));
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1, "no renamed or repaired copy may appear");
 }
+
+#[test]
+fn platform_sealer_and_credential_file_store_roundtrip_and_reject_tampering_without_side_effects() {
+    use codepuppy_account::{ByokKeyTable, CredentialRecord, Ports as AccountPorts};
+    use codepuppy_contracts::models::ProviderId;
+    use codepuppy_contracts::primitives::Redacted;
+    use codepuppy_platform::OsSecretSource;
+    use codepuppy_platform::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
+    use std::sync::Arc;
+
+    let root = Root::new("sealer-roundtrip");
+    let keys = Arc::new(InMemoryMasterKeyStore::new());
+    let label = KeyStoreLabel::new("codepuppy.test", "dev-root").unwrap();
+    let sealer = Arc::new(PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
+    let composed =
+        codepuppy_desktop::compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealer)
+            .unwrap();
+
+    let provider = ProviderId::new("deepseek").unwrap();
+    let mut table = ByokKeyTable::default();
+    table.set(provider.clone(), Redacted::new(String::from("sk-test-secret-key"))).unwrap();
+    composed.credentials.store(CredentialRecord::ByokKeys(&table)).unwrap();
+
+    let byok_path = composed.layout.path(LayoutKey::ByokKeys);
+    let raw_on_disk = fs::read_to_string(byok_path).unwrap();
+    assert!(!raw_on_disk.contains("sk-test-secret-key"), "sealed file must never hold plaintext");
+
+    let report = composed.credentials.read_restored();
+    assert!(report.unreadable.is_empty());
+    assert_eq!(
+        report.restored.byok.key(&provider).map(Redacted::expose_secret).map(String::as_str),
+        Some("sk-test-secret-key"),
+    );
+
+    // Tamper the sealed envelope in place: read_restored must report ByokKeys unreadable and leave the file intact.
+    let mut tampered = raw_on_disk.into_bytes();
+    if let Some(pos) = tampered.windows(5).position(|w| w == b"\"enc\"") {
+        let idx = pos + 8;
+        tampered[idx] = if tampered[idx] == b'A' { b'B' } else { b'A' };
+    }
+    fs::write(byok_path, &tampered).unwrap();
+    let after_tamper = composed.credentials.read_restored();
+    assert_eq!(after_tamper.unreadable, vec![LayoutKey::ByokKeys]);
+    assert_eq!(fs::read(byok_path).unwrap(), tampered, "tampered credential file must not be renamed or overwritten");
+}

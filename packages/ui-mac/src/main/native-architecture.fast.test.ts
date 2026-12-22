@@ -1520,6 +1520,36 @@ test.if(hasRealWorkspace)("G6: the window of the application runs Production and
   expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
 }, 20_000)
 
+test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
+  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;"
+  const shown = "host.open_window(Surface::Models).app(WINDOW_TITLE).run();"
+  const other = "desktop_host(&run()?, None)?"
+  const cases: Array<[string, Mutation]> = [
+    ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n            let host = ${other};`)],
+    ["built under another name", edit(BOOTSTRAP, built, `${built.replace("host", "_production")}\n            let host = ${other};`)],
+    ["shadowed by a second host", edit(BOOTSTRAP, built, `${built}\n            let host = ${other};`)],
+    ["replaced after it was built", edit(BOOTSTRAP, built, `${built.replace("let host", "let mut host")}\n            host = ${other};`)],
+    ["only one of two answers", edit(BOOTSTRAP, built, `let host = if options.deep_links.is_empty() { ${built.slice("let host = ".length, -1)} } else { ${other} };`)],
+    ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n            ${shown}`)],
+    ["another host beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = ${other};`)],
+    ["a host of the composition beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());`)],
+    ["opened and never run", edit(BOOTSTRAP, shown, "host.open_window(Surface::Models).app(WINDOW_TITLE);")],
+    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n            ${other}.open_window(Surface::Models).app(WINDOW_TITLE).run();`)],
+    ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
+    ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `${shown}\n            choose_host!(options).open_window(Surface::Models);`)],
+    ["no window at all", edit(BOOTSTRAP, "        LaunchMode::Window => {", "        LaunchMode::Window => headless_smoke(options).map(|_| ()),\n        _ if false => {")],
+  ]
+  for (const [name, apply] of cases) {
+    const found = g6Of(apply(realSources()))
+    expect(found.map(item => item.rule), name).toEqual(["production-entry"])
+    expect(found[0]!.message, name).toMatch(/^G6 apps\/desktop\/src\/bootstrap\.rs:\d+: the window of the application is not opened on production_host/)
+  }
+  const renamed = chain(
+    edit(BOOTSTRAP, built, `use self::production_host as build;\n            let app = build(options.data_root.as_deref(), options.workspace.as_deref())?;\n            let kept = app;`),
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n            " + shown, "hand_over_links(&kept, &options.deep_links);\n            let window = kept.open_window(Surface::Models);\n            window.app(WINDOW_TITLE).run();"))
+  expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
+}, 20_000)
+
 test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that starts on demand pass", () => {
   const cases: Array<[string, Mutation]> = [
     ["names in a comment", edit(PRODUCTION, "// ── construction", "// UnavailableAccountGateway, UnavailableSealer, LexicalWorkspaces, None\n// ── construction")],
@@ -1573,7 +1603,7 @@ function rewrite(file: string, from: RegExp, to: string): Mutation {
 }
 
 test.if(hasRealWorkspace)("G7: the real runtime lifecycle is the listed one and its tests prove it", () => {
-  expect(checkG7(realSources(), rules, runtimeInputs)).toMatchObject({ transitions: 24, kinds: 15, axes: 10, invariants: 13 })
+  expect(checkG7(realSources(), rules, runtimeInputs)).toMatchObject({ transitions: 24, kinds: 15, axes: 10, invariants: 13, races: 9 })
 })
 
 test.if(hasRealWorkspace)("G7: every one of the 24 transitions is missed when step_runtime_state no longer takes it", () => {
@@ -1663,4 +1693,54 @@ test.if(hasRealWorkspace)("G7: a skipped, conditional or unregistered lifecycle 
   // Not named anywhere, but a proof in a step only some builds compile is none.
   const partly = rewrite(G7_TESTS, /^(    let listed = baseline\(TRANSITIONS\);)/m, "    #[cfg(windows)]\n$1")
   expect(g7Of(partly(lifecycleSources()))).toEqual([expect.stringContaining("no test compares the transitions a run took with runtime-transitions.json")])
+}, 20_000)
+
+const REGISTRY_TESTS = "apps/desktop/src/runtime/resource_registry/tests.rs"
+/** Each race the runtime has to settle, the test that proves it, and an assertion that proof cannot do without. */
+const races: Array<[race: string, file: string, test: string, assertion: string]> = [
+  ["single-flight-shared-acquire", REGISTRY_TESTS, "real_threads_share_one_start_and_shutdown_leaves_nothing_behind", "assert_eq!(handles, [1; 8]);"],
+  ["waiter-cancel-partial", G7_TESTS, "two_windows_share_one_start_and_either_may_leave", 'assert_eq!(bench.steps.waiting(), 1, "however many ask, one start runs");'],
+  ["waiter-cancel-last", G7_TESTS, "a_start_its_only_waiter_gave_up_ends_dormant_and_its_late_instance_is_disposed_of", 'assert_eq!(bench.leases(&key), 0, "nobody gets it");'],
+  ["idle-expiry-atomic-recheck", REGISTRY_TESTS, "an_idle_timer_of_an_older_generation_changes_nothing", "assert_eq!(bench.registry.expire_idle(&key, again.lease.generation), Err(TransitionError::StaleGeneration));"],
+  ["stop-timeout-quarantine-no-dual-start", G7_TESTS, "a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_is_known", "assert_eq!(bench.ask(&key, window(id)).unwrap_err(), AcquireError::Quarantined);"],
+  ["account-fence-revokes-late-and-unclaimed", G7_TESTS, "a_late_result_of_the_earlier_account_changes_nothing_of_the_new_one", "assert_eq!(bench.registry.poll(waited), WaiterPoll::Failed(AcquireError::Fenced));"],
+  ["window-close-scoped-lease-release", REGISTRY_TESTS, "closing_one_window_releases_its_leases_and_requests_only", "assert_eq!((view.state(), view.occupancy.leases), (RuntimeState::Ready, 1));"],
+  ["external-server-disconnect-only", G7_TESTS, "quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs", "assert_eq!(bench.adapter.disconnects(), 1);"],
+  ["warm-cache-invalidation-scan-bound", G7_TESTS, "one_changed_axis_costs_its_own_partition_and_nothing_else", 'assert_eq!(cache.counters().full_scans_in_sends, 0, "{axis}: no send reads every manifest");'],
+]
+const missingRace = (race: string, file: string) => expect.stringMatching(new RegExp(`^G7 ${file.replaceAll(".", "\\.")}: no test of its own proves ${race}\\b`))
+
+test.if(hasRealWorkspace)("G7: each race the runtime settles is missed by its name without the test that proves it", () => {
+  for (const [race, file, name, assertion] of races) {
+    const deleted = rewrite(file, new RegExp(`^#\\[test\\]\\nfn ${name}\\(\\) \\{\\n[\\s\\S]*?^\\}\\n`, "m"), "")
+    const named = g7Of(deleted(lifecycleSources())).filter(message => message.includes("no test of its own proves"))
+    expect(named, race).toEqual([missingRace(race, file)])
+    // The name of a test proves nothing, nor does doing it without looking at the outcome.
+    const hollow = edit(file, assertion, assertion.replace(/^assert_eq!(.*);$/, "drop($1);"))
+    expect(g7Of(hollow(lifecycleSources())), race).toEqual([missingRace(race, file)])
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: a proof counts for one race, in the test that makes it, and only where it runs", () => {
+  const [last, stop, close] = ["waiter-cancel-last", "stop-timeout-quarantine-no-dual-start", "window-close-scoped-lease-release"].map(race => races.find(row => row[0] === race)!)
+  // Two proofs in one function are one test: when it stops early, both are gone.
+  const merged = rewrite(G7_TESTS, new RegExp(`^\\}\\n\\n// [^\\n]*\\n\\n#\\[test\\]\\nfn ${stop[2]}\\(\\) \\{\\n`, "m"), "")
+  expect(g7Of(merged(lifecycleSources()))).toEqual([missingRace(stop[0], G7_TESTS)])
+  // An assertion of a helper is not one of the tests that call it.
+  const helped = chain(
+    edit(G7_TESTS, last[3], "nobody_holds(&bench, &key);"),
+    appendSource(G7_TESTS, `fn nobody_holds(bench: &Bench, key: &ResourceKey) {\n    ${last[3].replace("&key", "key")}\n}`))
+  expect(g7Of(helped(lifecycleSources()))).toEqual([missingRace(last[0], G7_TESTS)])
+  const fn = "#[test]\nfn " + close[2]
+  for (const attribute of ["#[ignore]", "#[cfg(windows)]"]) {
+    expect(g7Of(edit(REGISTRY_TESTS, fn, attribute + "\n" + fn)(lifecycleSources())), attribute).toEqual([missingRace(close[0], REGISTRY_TESTS)])
+  }
+  const partly = edit(G7_TESTS, last[3], "#[cfg(windows)]\n    " + last[3])
+  expect(g7Of(partly(lifecycleSources()))).toEqual([missingRace(last[0], G7_TESTS)])
+  // Tests of a module nobody declares are never compiled.
+  const undeclared = rewrite(REGISTRY, /^#\[cfg\(test\)\]\n#\[allow[^\n]*\nmod tests;\n/m, "")
+  const ofRegistry = races.filter(row => row[1] === REGISTRY_TESTS)
+  expect(g7Of(undeclared(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
+  const silent = edit(DESKTOP_MANIFEST, "[dependencies]\n", "[lib]\ntest = false\n\n[dependencies]\n")
+  expect(g7Of(silent(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
 }, 20_000)

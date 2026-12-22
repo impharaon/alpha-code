@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn a_form_changes_what_it_shows_and_nothing_else_of_a_stored_endpoint() {
         let relay = ProviderId::new("relay").unwrap();
-        let list = custom_list_of(&stored(), &[relay.clone()]).unwrap();
+        let list = custom_list_of(&stored(), std::slice::from_ref(&relay)).unwrap();
         let list = list.apply(CustomProviderEdit::SetEnabled { provider_id: relay.clone(), enabled: false }).unwrap();
         let mut form = form_of(&list.entries()[0]);
         assert_eq!(list_with(&list, &form), Ok((relay.clone(), list.clone())), "an untouched form changes nothing");

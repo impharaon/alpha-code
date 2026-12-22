@@ -5,10 +5,12 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, PreflightBlockReason, ResolvedModel, SelectedInvalidReason,
 };
 
+use super::custom_providers::entry;
 use super::{PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
+use crate::custom_providers::CustomProvidersV1;
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, check_selected_model, is_byok_engine_id, preferred_model_ref,
-    preflight_block_reason, resolve_default_model,
+    preflight_block_reason, resolve_default_model, selection_verdict,
 };
 
 /// `ctx({})` of the TS suite. `engineModels: []` there means "not ready" for resolution.
@@ -269,6 +271,48 @@ fn native_missing_catalog_skips_platform_and_byok_variants() {
         ..usable(engine_with_proxy())
     };
     assert_eq!(resolve_default_model(&c), model("zhipuai-byok", "glm-4.5-air", "glm-4.5-air", &[]));
+}
+
+/// Native: who is signed in and what they can pay decides over the platform's models and never over a
+/// model the user brings a key for.
+#[test]
+fn ac19_only_the_platforms_models_depend_on_the_platform_account() {
+    use SelectedInvalidReason::{NeedsCredit, NeedsLogin};
+    let (byok, custom) = (mref("deepseek-byok", "deepseek-v4-flash"), mref("my-lab", "lab-large"));
+    let list = CustomProvidersV1::new(vec![entry("my-lab", &["lab-large"])]).unwrap();
+    for (logged_in, account_usable, account_verified, platform) in [
+        (false, false, None, Err(NeedsLogin)),
+        (false, false, Some(true), Err(NeedsLogin)),
+        (true, false, Some(true), Err(NeedsCredit)),
+        (true, true, Some(true), Ok(())),
+        // Not known yet: nothing is refused by name.
+        (false, false, Some(false), Ok(())),
+        (true, false, Some(false), Ok(())),
+    ] {
+        let state = (logged_in, account_usable, account_verified);
+        let facts = ready(vec![proxy_model(), byok.clone(), custom.clone()]);
+        let c = ModelResolveCtx {
+            logged_in,
+            account_usable,
+            account_verified,
+            engine_models: facts.clone(),
+            local_keyed_byok_providers: vec![pid("deepseek-byok")],
+            custom_providers: Some(list.clone()),
+            ..ctx()
+        };
+        assert_eq!(selection_verdict(&proxy_model(), &c), platform, "platform, {state:?}");
+        let sends = PreflightCtx {
+            engine_models: facts,
+            logged_in,
+            has_configured_byok: true,
+            local_custom_models: vec![custom.clone()],
+            ..pctx()
+        };
+        for own in [&byok, &custom] {
+            assert_eq!(selection_verdict(own, &c), Ok(()), "{own:?}, {state:?}");
+            assert_eq!(preflight_block_reason(Some(own), &sends), None, "{own:?}, {state:?}");
+        }
+    }
 }
 
 // ── preflightBlockReason ─────────────────────────────────────────────────────────────────

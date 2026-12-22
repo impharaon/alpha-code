@@ -11,8 +11,10 @@ mod identity;
 mod memory;
 mod registry;
 mod sha256;
+mod terminal;
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
@@ -34,6 +36,7 @@ pub use memory::{
     decode_memory, encode_memory, memory_revision,
 };
 pub use registry::{Attached, Released, WorkspaceRegistry};
+pub use terminal::{TERMINAL_LINE_CELLS, TERMINAL_LINES, TerminalText};
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ProjectId, ServerEndpoint, ServerOwner, WindowId, WorkspaceId,
@@ -136,6 +139,8 @@ pub struct WorkspaceService<P> {
     ports: P,
     options: IdentityOptions,
     registry: Mutex<WorkspaceRegistry>,
+    /// What the terminals of held leases wrote; it goes with the lease.
+    terminals: Mutex<BTreeMap<LeaseId, TerminalText>>,
 }
 
 impl<P> std::fmt::Debug for WorkspaceService<P> {
@@ -146,7 +151,7 @@ impl<P> std::fmt::Debug for WorkspaceService<P> {
 
 impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
     pub fn new(ports: P, options: IdentityOptions) -> Self {
-        Self { ports, options, registry: Mutex::new(WorkspaceRegistry::default()) }
+        Self { ports, options, registry: Mutex::new(WorkspaceRegistry::default()), terminals: Mutex::default() }
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, WorkspaceRegistry> {
@@ -154,8 +159,29 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn terminals(&self) -> MutexGuard<'_, BTreeMap<LeaseId, TerminalText>> {
+        self.terminals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.registry().snapshot()
+    }
+
+    /// Adds what the terminal of `lease` wrote. `false` when no workspace holds the lease any more:
+    /// late output of a closed terminal is dropped.
+    pub fn terminal_wrote(&self, lease: LeaseId, bytes: &[u8]) -> bool {
+        // The registry stays locked, so a release cannot come between the check and the text.
+        let registry = self.registry();
+        let held = registry.holds(lease);
+        if held {
+            self.terminals().entry(lease).or_default().feed(bytes);
+        }
+        held
+    }
+
+    /// The text of the terminal of `lease`; `None` while it wrote nothing or once it closed.
+    pub fn terminal_text(&self, lease: LeaseId) -> Option<String> {
+        self.terminals().get(&lease).map(TerminalText::text)
     }
 
     /// Runs one command: resolve, transition the registry, then release what it gave up.
@@ -178,6 +204,10 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
             }
             Command::Release { workspace } => (None, self.registry().release(&workspace)?),
         };
+        {
+            let mut terminals = self.terminals();
+            released.leases.iter().for_each(|lease| drop(terminals.remove(&lease.lease_id)));
+        }
         let release_failures = released
             .leases
             .iter()
@@ -245,6 +275,7 @@ mod tests {
         let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
         let id = attach(&service, "/repo", 1);
         assert_eq!(attach(&service, "/link", 2), id, "a symlinked spelling reuses the workspace");
+        assert!(!service.terminal_wrote(LeaseId::new(7), b"early"), "nothing holds the lease yet");
         let terminal = ResourceLease {
             lease_id: LeaseId::new(7),
             owner: LeaseOwner::Workspace { id: id.clone() },
@@ -254,10 +285,14 @@ mod tests {
         let first = service.handle(Command::CloseWindow { window: WindowId::new(1) }).unwrap();
         assert!(first.released.is_empty());
         assert!(service.ports.released.lock().unwrap().is_empty());
+        assert!(service.terminal_wrote(LeaseId::new(7), b"still here"));
+        assert_eq!(service.terminal_text(LeaseId::new(7)).as_deref(), Some("still here"));
         let last = service.handle(Command::CloseWindow { window: WindowId::new(2) }).unwrap();
         assert_eq!(last.released, [terminal]);
         assert_eq!(last.closed, [id]);
         assert_eq!(*service.ports.released.lock().unwrap(), [LeaseId::new(7)]);
+        assert!(!service.terminal_wrote(LeaseId::new(7), b"late"));
+        assert_eq!(service.terminal_text(LeaseId::new(7)), None, "the text goes with the lease");
         assert!(last.snapshot.open.is_empty());
     }
 

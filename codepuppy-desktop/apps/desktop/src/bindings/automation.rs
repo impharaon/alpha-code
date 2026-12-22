@@ -48,7 +48,8 @@ pub fn props(
     let history =
         runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run), label: slot_label(run) }).collect();
     let new_task = NewTaskView {
-        instructions: new.instructions,
+        typed: new.typed,
+        message: new.message,
         schedules: NEW_SCHEDULES.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
         schedule: new.schedule,
     };

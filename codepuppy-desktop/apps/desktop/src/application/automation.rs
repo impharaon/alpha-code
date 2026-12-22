@@ -254,7 +254,8 @@ impl HostCore {
     }
 
     /// Makes an automation that does `instructions` on the schedule at `index` of those on offer. They
-    /// are the message `window` wrote, so the message is gone once they are on their way.
+    /// are what `window` typed for it, or the message of its chat, and are gone from there once they
+    /// are on their way.
     fn create_automation(&mut self, window: WindowId, instructions: String, index: usize) -> Result<(), HostError> {
         let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
         let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
@@ -262,7 +263,8 @@ impl HostCore {
         self.automation.view.readable()?;
         let minted = self.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
         let id = minted.map_err(|_| HostError::RandomSource)?;
-        let written_in = self.draft_key(window);
+        let typed = self.windows.get(&window).is_some_and(|state| !state.automation_prompt_input.trim().is_empty());
+        let written_in = if typed { None } else { self.draft_key(window) };
         let task = AutomationTask {
             id: id.clone(),
             name: instructions.trim().lines().next().unwrap_or_default().chars().take(NAME_CHARS).collect(),
@@ -284,8 +286,14 @@ impl HostCore {
                 if let Some(state) = core.windows.get_mut(&window) {
                     state.automation = Some(id);
                 }
-            } else if let Some(key) = draft.filter(|key| core.message_written(key).is_empty()) {
+            } else if typed {
                 // What was not taken goes back to where it was written.
+                if let Some(state) = core.windows.get_mut(&window)
+                    && state.automation_prompt_input.is_empty()
+                {
+                    state.automation_prompt_input = instructions;
+                }
+            } else if let Some(key) = draft.filter(|key| core.message_written(key).is_empty()) {
                 core.session.apply(codepuppy_session::Command::EditDraft { key, text: instructions }).ok();
             }
             result.err().map(HostError::from)
@@ -294,6 +302,9 @@ impl HostCore {
             |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.upsert(task, ids, clock);
         let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
         self.automation_job(job, None)?;
+        if typed && let Some(state) = self.windows.get_mut(&window) {
+            state.automation_prompt_input.clear();
+        }
         if let Some(key) = written_in {
             self.session.apply(codepuppy_session::Command::EditDraft { key, text: String::new() })?;
         }
@@ -438,15 +449,15 @@ impl HostCore {
         automation_binding::props(view, state.automation.as_ref(), new, followed, state.summary.locale)
     }
 
-    /// The automation the window of `state` is about to make: the message it writes, on the schedule
-    /// it chose. A window without a chat writes none.
+    /// The automation the window of `state` is about to make: what it typed for it or the message it
+    /// writes, on the schedule it chose. A window without a chat writes no message.
     fn new_automation(&self, state: &WindowState) -> NewAutomation {
         let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
         let window = self.windows.ids().into_iter().find(is_shown);
         let draft = window.and_then(|window| self.draft_key(window));
-        let written = draft.map_or("", |key| self.message_written(&key));
+        let message = draft.map_or("", |key| self.message_written(&key)).to_owned();
         let schedule = window.map_or(0, |window| self.automation.view.chosen_schedule(window));
-        NewAutomation { instructions: written.to_owned(), schedule }
+        NewAutomation { typed: state.automation_prompt_input.clone(), message, schedule }
     }
 
     fn message_written(&self, key: &DraftKey) -> &str {

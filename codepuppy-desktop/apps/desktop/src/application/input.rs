@@ -294,6 +294,7 @@ impl DesktopHost {
 mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_ui::host::Mods;
+    use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::ATTACHMENT_INPUT;
     use feature_models::CustomProviderForm;
     use feature_workspace::FOLDER_INPUT_KEY;
@@ -361,6 +362,7 @@ mod tests {
         let fields = [
             (Surface::Workspace, FOLDER_INPUT_KEY, "yan"),
             (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
+            (Surface::Automations, INSTRUCTIONS_INPUT_KEY, "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
             (Surface::Models, name, "yan"),
             // An API key is never on screen, not even while it is composed.

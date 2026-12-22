@@ -1,7 +1,7 @@
 //! Automations page: the list of automation tasks and, for the one selected, its schedule, its
 //! last run, the on/off switch, the run-now, cancel and open-report intents, the cloud jobs its last
-//! run started and its run history. Below them the user makes a new task from the message the window
-//! writes and one of the schedules on offer.
+//! run started and its run history. Below them the user makes a new task from what they type there,
+//! or from the message the window writes while they typed nothing, and one of the schedules on offer.
 //!
 //! Opening a report is read-only: it names a finished run whose report the automation domain
 //! already holds, and never starts the task again. The page renders what it is given and decides
@@ -17,6 +17,9 @@ const TASK_CHOICE_KEY: &str = "automation/task";
 const HISTORY_KEY: &str = "automation/history";
 const CLOUD_KEY: &str = "automation/cloud";
 const NEW_KEY: &str = "automation/new";
+/// Accessibility key of the field the instructions of a new task are typed into; the shell routes
+/// typed text to it while focused.
+pub const INSTRUCTIONS_INPUT_KEY: &str = "automation/new-instructions";
 const NEW_SCHEDULE_KEY: &str = "automation/new-schedule";
 /// Every schedule on offer shares this choice key; the renderer numbers the rows.
 const NEW_SCHEDULE_CHOICE_KEY: &str = "automation/new-schedule-choice";
@@ -143,8 +146,11 @@ pub struct CloudJobRowView {
 /// The task the user is about to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewTaskView {
-    /// What the task is told to do: the message the window writes.
-    pub instructions: String,
+    /// What the window typed into the field here.
+    pub typed: String,
+    /// The message the window writes in its chat: what the task is told to do while nothing is typed
+    /// here.
+    pub message: String,
     /// The schedules on offer, worded in the page's locale by the caller.
     pub schedules: Vec<String>,
     /// Index of the chosen one.
@@ -152,9 +158,18 @@ pub struct NewTaskView {
 }
 
 impl NewTaskView {
+    fn uses_message(&self) -> bool {
+        self.typed.trim().is_empty() && !self.message.trim().is_empty()
+    }
+
+    /// What the task is told to do.
+    fn instructions(&self) -> &str {
+        if self.uses_message() { &self.message } else { &self.typed }
+    }
+
     /// The task can be made: it has something to do and a schedule.
     fn is_complete(&self) -> bool {
-        !self.instructions.trim().is_empty() && self.schedule < self.schedules.len()
+        !self.instructions().trim().is_empty() && self.schedule < self.schedules.len()
     }
 }
 
@@ -359,31 +374,31 @@ fn new_task(new: &NewTaskView) -> Node {
         new.schedules.iter().enumerate().map(|(index, schedule)| {
             Choice::text(NEW_SCHEDULE_CHOICE_KEY, schedule.clone(), index == new.schedule, true)
         });
-    Node::Section {
-        key: NEW_KEY,
-        title_message: Message::AutomationListLabel.key(),
-        children: vec![
-            Node::TextInput {
-                key: "automation/new-instructions",
-                label_message: Message::ConversationComposerLabel.key(),
-                value: new.instructions.clone(),
-                placeholder_message: Message::ConversationComposerPlaceholder.key(),
-                editable: false,
-            },
-            Node::Listbox {
-                key: NEW_SCHEDULE_KEY,
-                message: Message::AutomationScheduleLabel.key(),
-                choices: schedules.collect(),
-            },
-            Node::Row {
-                key: "automation/new-actions",
-                children: vec![
-                    button("automation/new-write", Message::ConversationComposerLabel, WRITE_COMMAND, true),
-                    button("automation/new-create", Message::AutomationEnabledLabel, CREATE_COMMAND, new.is_complete()),
-                ],
-            },
-        ],
+    let mut children = vec![Node::TextInput {
+        key: INSTRUCTIONS_INPUT_KEY,
+        label_message: Message::ConversationComposerLabel.key(),
+        value: new.typed.clone(),
+        placeholder_message: Message::ConversationComposerPlaceholder.key(),
+        editable: true,
+    }];
+    if new.uses_message() {
+        children.push(Node::Text { key: "automation/new-message", text: new.message.clone() });
     }
+    children.extend([
+        Node::Listbox {
+            key: NEW_SCHEDULE_KEY,
+            message: Message::AutomationScheduleLabel.key(),
+            choices: schedules.collect(),
+        },
+        Node::Row {
+            key: "automation/new-actions",
+            children: vec![
+                button("automation/new-write", Message::ConversationComposerLabel, WRITE_COMMAND, true),
+                button("automation/new-create", Message::AutomationEnabledLabel, CREATE_COMMAND, new.is_complete()),
+            ],
+        },
+    ]);
+    Node::Section { key: NEW_KEY, title_message: Message::AutomationListLabel.key(), children }
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -420,7 +435,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(WRITE_COMMAND) => props.new_task.as_ref().map(|_| FeatureAction::WriteInstructions),
         UiIntent::Command(CREATE_COMMAND) => {
             let new = props.new_task.as_ref().filter(|new| new.is_complete())?;
-            Some(FeatureAction::Create { instructions: new.instructions.clone(), schedule: new.schedule })
+            Some(FeatureAction::Create { instructions: new.instructions().to_owned(), schedule: new.schedule })
         }
         UiIntent::Command(id) => {
             let row = props.selected_row()?;

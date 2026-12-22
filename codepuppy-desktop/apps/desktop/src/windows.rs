@@ -186,6 +186,7 @@ pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
     WorkspaceFolder,
     Attachment,
+    AutomationPrompt,
 }
 
 impl PageTextField {
@@ -195,6 +196,7 @@ impl PageTextField {
             Self::CustomProvider(field) => field.key(),
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
+            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
         }
     }
 }
@@ -218,6 +220,8 @@ pub(crate) struct WindowState {
     pub(crate) workspace_folder_input: String,
     /// The attachment path the window typed and has not attached.
     pub(crate) attachment_input: String,
+    /// The instructions the window typed for an automation it has not made.
+    pub(crate) automation_prompt_input: String,
     /// The Customization Center channel and entry the window selected.
     pub(crate) customization: CustomizationWindow,
     /// The automation the window selected.
@@ -271,6 +275,7 @@ impl WindowState {
             custom_provider_form: None,
             workspace_folder_input: String::new(),
             attachment_input: String::new(),
+            automation_prompt_input: String::new(),
             customization: CustomizationWindow::default(),
             automation: None,
             workspace_view: WorkspaceWindow::default(),
@@ -304,7 +309,9 @@ impl WindowState {
                 .then_some((PageTextField::WorkspaceFolder, self.workspace_folder_input.as_str())),
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.attachment_input.as_str())),
-            Surface::Customization | Surface::Automations | Surface::Settings | Surface::Account => None,
+            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
+                .then_some((PageTextField::AutomationPrompt, self.automation_prompt_input.as_str())),
+            Surface::Customization | Surface::Settings | Surface::Account => None,
         }
     }
 
@@ -318,6 +325,7 @@ impl WindowState {
             }
             PageTextField::WorkspaceFolder => self.workspace_folder_input = text,
             PageTextField::Attachment => self.attachment_input = text,
+            PageTextField::AutomationPrompt => self.automation_prompt_input = text,
         }
     }
 
@@ -331,6 +339,7 @@ impl WindowState {
         self.custom_provider_form = None;
         self.workspace_folder_input.clear();
         self.attachment_input.clear();
+        self.automation_prompt_input.clear();
         self.customization = CustomizationWindow::default();
         self.automation = None;
         self.workspace_view = WorkspaceWindow::default();
@@ -431,6 +440,7 @@ mod tests {
         state.set_page_text(PageTextField::CustomProvider(CustomProviderField::ApiKey), String::from("sk-typed"));
         state.set_page_text(PageTextField::WorkspaceFolder, String::from("/project"));
         state.set_page_text(PageTextField::Attachment, String::from("/project/a.png"));
+        state.set_page_text(PageTextField::AutomationPrompt, String::from("summarise"));
         state.workspace_view.expanded_folders.insert(String::from("src"));
         state.customization.notice = Some(String::from("search"));
 
@@ -438,6 +448,7 @@ mod tests {
 
         assert_eq!(state.custom_provider_form, None);
         assert_eq!((state.workspace_folder_input.as_str(), state.attachment_input.as_str()), ("", ""));
+        assert_eq!(state.automation_prompt_input, "");
         assert_eq!(state.workspace_view, WorkspaceWindow::default());
         assert_eq!(state.customization, CustomizationWindow::default());
         assert_eq!(state.summary, summary, "the page and theme stay");

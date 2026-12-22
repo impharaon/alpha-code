@@ -45,8 +45,10 @@ pub(crate) const NEW_SCHEDULES: [ScheduleSpec; 3] = [
 
 /// The automation a window is about to make.
 pub struct NewAutomation {
-    /// What it is told to do.
-    pub(crate) instructions: String,
+    /// What it is told to do: what was typed for it, or the message of the window's chat while
+    /// nothing was.
+    pub(crate) typed: String,
+    pub(crate) message: String,
     /// Index of its schedule in [`NEW_SCHEDULES`].
     pub(crate) schedule: usize,
 }

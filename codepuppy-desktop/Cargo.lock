@@ -124,9 +124,15 @@ name = "codepuppy-engine"
 version = "0.1.0"
 dependencies = [
  "codepuppy-account",
+ "codepuppy-automation",
+ "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
  "codepuppy-models",
+ "codepuppy-permissions",
  "codepuppy-platform",
+ "codepuppy-preview",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-storage",
  "codepuppy-workspace",
@@ -169,7 +175,14 @@ dependencies = [
 name = "codepuppy-platform"
 version = "0.1.0"
 dependencies = [
+ "codepuppy-account",
+ "codepuppy-automation",
+ "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
+ "codepuppy-permissions",
+ "codepuppy-preview",
+ "codepuppy-workspace",
  "serde",
  "serde_json",
  "thiserror",
@@ -213,6 +226,11 @@ dependencies = [
  "codepuppy-automation",
  "codepuppy-cloud",
  "codepuppy-contracts",
+ "codepuppy-extensions",
+ "codepuppy-models",
+ "codepuppy-permissions",
+ "codepuppy-preview",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-workspace",
  "rusqlite",

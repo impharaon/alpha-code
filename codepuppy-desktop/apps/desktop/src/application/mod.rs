@@ -67,26 +67,33 @@ use crate::bindings::settings::{self as settings_binding, DesktopSettings, Setti
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
+use crate::composition::account_link::AccountFactsSource;
+use crate::composition::engine::LazyEngine;
 use crate::composition::local::{
-    DesktopMemory, DesktopWorkspaces, LexicalWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, PreviewReadFailure,
-    SharedClock, WorkspaceRoots, read_workspace_file,
+    DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
+    SharedRegistration, WorkspaceRoots,
 };
 use crate::composition::{
-    AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox,
+    AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
 };
 use crate::navigation::{self, Surface};
-use crate::runtime::{LaneOutcome, Receipt, ReceiptTag, SerialLane, TaskSubmitError};
+use crate::runtime::{
+    CapabilityCache, LaneOutcome, Receipt, ReceiptTag, RuntimeDiagnostics, SerialLane, TaskSubmitError,
+};
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, CustomizationWindow, Presented, WindowManager, WindowState, WindowSummary};
 
+use self::account::AccountDone;
 use self::approval_desk::{
     ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
+use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
+use self::startup::StagedStart;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
@@ -95,9 +102,11 @@ mod approvals;
 mod automation;
 pub mod automation_host;
 mod background;
+mod capabilities;
 mod cloud;
 mod conversation;
 mod customization;
+mod engine_use;
 pub mod extensions_host;
 mod frame;
 mod input;
@@ -106,10 +115,12 @@ pub(crate) mod memory_worker;
 mod models;
 mod settings;
 pub(crate) mod settings_writer;
+pub mod startup;
 mod window;
 mod workspace;
 
 pub(crate) use frame::{Frame, OpenFrame};
+pub use startup::{BackgroundPlan, BackgroundResume};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.
@@ -147,6 +158,8 @@ pub enum LinkOutcome {
     Refused(WindowId),
     /// The sign-in callback completed a sign-in; `stored` says whether it outlives the run.
     SignedIn { stored: bool },
+    /// The sign-in callback is being exchanged in the background; the account page shows the result.
+    SigningIn,
 }
 
 /// Failure of a forwarded action. Every case leaves the domains as they were.
@@ -223,8 +236,9 @@ struct AccountHost {
 
 /// The cloud domain of a host and its connection.
 struct CloudHost {
-    service: Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>,
-    storage: Box<dyn codepuppy_cloud::CloudStoragePorts>,
+    /// `None` until the pending runs are read.
+    service: Option<Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>>,
+    storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
     limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
     consents: codepuppy_cloud::UploadConsentLedger,
@@ -308,12 +322,38 @@ enum HostJob {
     Prompt { key: DraftKey, message_id: MessageId },
     /// The read-only check of a window's unconfirmed prompt.
     Reconcile,
+    /// Work a session handed the engine: stop, steer, a queued follow-up or a transcript.
+    Control(EngineControl),
+    /// A sign-in, a sign-out or the restore of the stored sign-in.
+    Account,
+    /// The restore of the pending cloud runs.
+    Cloud,
+}
+
+/// The background lanes. Work of one lane runs in order; no lane waits for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaneName {
+    Host,
+    Prompt,
+    Account,
+    Cloud,
 }
 
 impl HostJob {
-    /// Whether the job talks to the engine about a prompt. Those run on their own lane.
-    const fn is_prompt(&self) -> bool {
-        matches!(self, Self::Prompt { .. } | Self::Reconcile)
+    /// What talks to the engine, the browser and token endpoint, or the cloud never holds up the
+    /// local changes of the host lane.
+    const fn lane(&self) -> LaneName {
+        match self {
+            Self::Prompt { .. } | Self::Reconcile | Self::Control(_) => LaneName::Prompt,
+            Self::Account => LaneName::Account,
+            Self::Cloud => LaneName::Cloud,
+            Self::CustomProviders { .. }
+            | Self::Approval
+            | Self::FenceAdvance
+            | Self::Automation
+            | Self::Extensions
+            | Self::PreviewRead { .. } => LaneName::Host,
+        }
     }
 }
 
@@ -339,27 +379,28 @@ enum HostOutcome {
     PreviewRead {
         window: WindowId,
         request: codepuppy_preview::PreviewRequestId,
-        read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
+        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
     },
     /// What sending a prompt came back with.
     Prompt { key: DraftKey, message_id: MessageId, receipt: PromptReceipt },
     /// What the read-only check of an unconfirmed prompt found.
     Reconcile { key: DraftKey, message_id: MessageId, outcome: ReconcileOutcome },
+    /// What the engine answered to a control.
+    Control { control: EngineControl, result: Result<(), ControlFailure> },
+    /// How a change of the sign-in ended.
+    Account(Result<AccountDone, HostError>),
+    /// The pending cloud runs as they were read and reconciled under `epoch`.
+    Cloud {
+        service: Box<Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>>,
+        recovery: Option<codepuppy_cloud::RecoveryReport>,
+        epoch: AccountEpoch,
+    },
     /// The worker ended before this job did: what it changed is read back, never assumed.
     Aborted(HostJob),
 }
 
 /// Who asked for a background job, under which identity, and what for.
 type JobTicket = (ReceiptTag, HostJob);
-
-/// The registration source the models domain reads, shared so the domain can be rebuilt over it.
-struct SharedRegistration(Arc<dyn RegistrationSource>);
-
-impl RegistrationSource for SharedRegistration {
-    fn snapshot(&self) -> Result<codepuppy_models::EngineModelsSnapshot, codepuppy_models::CatalogError> {
-        self.0.snapshot()
-    }
-}
 
 /// The custom endpoint document (`CustomProvidersDocumentV1`, the published truth file) as the host
 /// holds it. A document that is read becomes the models domain's list; one that cannot be read or
@@ -422,6 +463,12 @@ struct ServerScope {
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
     engine_control: Option<Arc<dyn EngineControlPort>>,
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
+    /// The engine behind the ports above when it starts on demand.
+    engine: Option<Arc<LazyEngine>>,
+    /// Prompts that wait for it to start, in the order they were sent.
+    starting: Vec<StartingSend>,
+    /// The running engine generation the host last took the registrations of.
+    registered: Option<EngineGeneration>,
 }
 
 /// What the engine adapter reported about one workspace's files and changes.
@@ -482,8 +529,8 @@ struct PreviewScope {
     service: codepuppy_preview::PreviewService,
     authority: Arc<dyn codepuppy_preview::Ports>,
     effects: Vec<codepuppy_preview::Effect>,
-    /// Whether the host reads the bytes of an authorised workspace file itself.
-    local_reads: bool,
+    /// Reads the bytes of an authorised workspace file; `None` leaves the read to an adapter.
+    reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
 }
 
 /// The custom endpoint document and the saves queued for it.
@@ -511,6 +558,14 @@ struct HostCore {
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     prompts: SerialLane<HostOutcome, JobTicket>,
+    /// Sign-ins and sign-outs run on this lane: the key store, the browser and the token endpoint
+    /// answer when they do.
+    accounts: SerialLane<HostOutcome, JobTicket>,
+    /// The restore of the pending cloud runs.
+    clouds: SerialLane<HostOutcome, JobTicket>,
+    /// What the start still has to restore.
+    start: StagedStart,
+    diagnostics: Arc<RuntimeDiagnostics>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
     locale: Locale,
@@ -542,6 +597,10 @@ struct HostCore {
     automation: AutomationScope,
     cloud: CloudHost,
     previews: PreviewScope,
+    /// What the installed packages offer, for sends.
+    capabilities: CapabilityCache,
+    /// Counts the registrations the engine published.
+    registrations: u64,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -551,8 +610,9 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
-    /// Builds the services from `parts` and reads the settings document and engine facts once. A
-    /// stored sign-in is restored before the first frame. Only [`crate::Composition::desktop_host`]
+    /// Builds the services from `parts` and reads the settings document and engine facts once. The
+    /// stored sign-in, the ledgers and the pending runs are restored here or, in a staged start,
+    /// once the first frame is drawn. Only [`crate::Composition::desktop_host`]
     /// calls it, so every host keeps its data where its data root says.
     pub(crate) fn assemble(parts: HostParts, config: HostConfig) -> DesktopHost {
         let HostParts {
@@ -562,8 +622,8 @@ impl DesktopHost {
             clock,
             ids,
             credentials,
+            credential_files,
             restored,
-            unreadable_credentials,
             tier,
             process_endpoints,
             gateway,
@@ -589,38 +649,58 @@ impl DesktopHost {
             roots,
             automations,
             cloud_state,
-            local_reads,
+            preview_reader,
+            engine,
+            workspace_fs,
+            account_link,
+            diagnostics,
+            start: order,
         } = parts;
         let registration: Arc<dyn RegistrationSource> = Arc::from(registration);
         let timeline = StartupTimeline::start(clock.monotonic());
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
         settings.reload().ok();
-        let HostConfig { workspace: default_directory, account, catalog, locale } = config;
+        let HostConfig { workspace: default_directory, mut account, catalog, locale } = config;
         let configured_epoch = account.epoch;
+        let staged = order == StartOrder::AfterFirstFrame;
+        if staged {
+            // Whether someone is signed in is not known until the credential files are read.
+            account.verified = false;
+        }
+        let (restored, unreadable) = restored.unwrap_or_default();
         let restoring = restored.auth.is_some();
         let pending_nonce = restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
         // The persisted identity is restored first: every service below starts at the account epoch
         // it settles on, so nothing is built for an account that is already gone.
         let mut boot_epoch = configured_epoch;
         let account_host = HostEnvironment::registry().map(|registry| {
-            let service = AccountService::new(
+            let service = Arc::new(AccountService::new(
                 credentials,
                 Box::new(SharedClock(Arc::clone(&clock))),
-                registry,
+                registry.clone(),
                 tier,
                 configured_epoch,
-            );
+            ));
             let snapshot = service.restore_signed_in(restored);
             boot_epoch = snapshot.epoch;
+            if let Some(link) = account_link {
+                link.bind(AccountFactsSource {
+                    service: Arc::clone(&service),
+                    settings: Arc::clone(&settings),
+                    registry,
+                    tier,
+                    process: process_endpoints.clone(),
+                });
+            }
             AccountHost {
-                service: Arc::new(service),
+                service,
                 gateway,
                 secrets,
                 process: process_endpoints,
                 edition: snapshot.edition.map_or_else(AccountEditionChoice::default, account_binding::choice_of),
                 pending_nonce: pending_nonce.filter(|_| snapshot.sign_in_pending),
-                unreadable: unreadable_credentials,
+                unreadable,
             }
         });
         let start_epoch = boot_epoch;
@@ -649,33 +729,38 @@ impl DesktopHost {
             web_surfaces,
             egress,
         };
-        let server = ServerScope { engine_generation, prompts, engine_control, controls: Vec::new() };
-        // Every ledger starts here, before the first frame: interrupted extension transactions are
-        // rolled back and committed ones republished; unfinished automation and cloud runs are
-        // reconciled read-only, never resent.
+        let server = ServerScope {
+            engine_generation,
+            prompts,
+            engine_control,
+            controls: Vec::new(),
+            engine: engine.clone(),
+            starting: Vec::new(),
+            registered: None,
+        };
+        // A staged start opens nothing here and restores the ledgers after the first frame. Otherwise
+        // every ledger starts now: interrupted extension transactions are rolled back and committed
+        // ones republished; unfinished automation and cloud runs are reconciled read-only, never
+        // resent.
         let extensions = ExtensionsHost::open(packages, runtime_snapshot.clone(), engine_generation, clock.as_ref());
-        let automations = AutomationHost::open(automations, automation_engine, ids.as_ref(), clock.as_ref());
+        let mut automations = AutomationHost::unread(automations, automation_engine, engine);
+        if !staged {
+            automations.restore(ids.as_ref(), clock.as_ref());
+        }
         let automation_view = automations.view();
         let mut cloud = CloudHost {
-            service: codepuppy_cloud::CloudJobService::load(cloud_state.as_ref()),
+            service: None,
             storage: cloud_state,
             transport: cloud_transport,
             limits: codepuppy_cloud::CheckedLimits::locked(),
             consents: codepuppy_cloud::UploadConsentLedger::new(),
             recovery: None,
         };
-        if let Some(transport) = cloud.transport.clone() {
-            let epoch = CurrentEpoch(start_epoch);
-            let ctx = codepuppy_cloud::CloudContext {
-                transport: transport.as_ref(),
-                storage: cloud.storage.as_ref(),
-                ids: ids.as_ref(),
-                clock: clock.as_ref(),
-                account: &epoch,
-            };
-            if let Ok(service) = cloud.service.as_mut() {
-                cloud.recovery = Some(service.recover_on_startup(&ctx));
-            }
+        if !staged {
+            let restore = cloud.restore(Arc::clone(&ids), Arc::clone(&clock), start_epoch);
+            let (service, recovery) = restore();
+            cloud.service = Some(service);
+            cloud.recovery = recovery;
         }
         let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
         let desk = ApprovalDesk::new(start_fence, Some(approval_journal.clone()));
@@ -694,6 +779,10 @@ impl DesktopHost {
             settings_writer,
             tasks: SerialLane::start("codepuppy-host-worker", crate::runtime::DEFAULT_CAPACITY),
             prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
+            accounts: SerialLane::start("codepuppy-account-worker", crate::runtime::DEFAULT_CAPACITY),
+            clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
+            start: StagedStart::new(order, credential_files),
+            diagnostics,
             clock,
             ids,
             locale,
@@ -703,7 +792,7 @@ impl DesktopHost {
             server,
             windows: WindowManager::default(),
             workspace: WorkspaceScope {
-                service: WorkspaceService::new(LexicalWorkspaces, IdentityOptions::default()),
+                service: WorkspaceService::new(HostWorkspaces(workspace_fs), IdentityOptions::default()),
                 roots,
                 default_directory,
                 facts: BTreeMap::new(),
@@ -736,8 +825,10 @@ impl DesktopHost {
                 service: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
                 authority: preview_authority,
                 effects: Vec::new(),
-                local_reads,
+                reader: preview_reader,
             },
+            capabilities: CapabilityCache::default(),
+            registrations: 0,
         };
         core.load_custom_providers();
         let snapshot = core.settings.shared_snapshot();

@@ -3,7 +3,7 @@
 //! * [`bootstrap`]: channel, data root, command line and start facts;
 //! * [`composition`]: the one production composition root that builds adapters and the host;
 //! * [`application`]: use cases that forward typed actions to the owning domain and apply receipts;
-//! * [`runtime`]: bounded background lanes, receipt fences and lease scopes;
+//! * [`runtime`]: bounded background lanes, on-demand resources, receipt fences and lease scopes;
 //! * [`windows`]: each window's own state and leases;
 //! * [`navigation`]: pages and where a deep link lands;
 //! * [`commands`]: each closed command mapped to its typed action;
@@ -34,15 +34,22 @@ pub mod bindings {
     pub mod workspace;
 }
 
-pub use application::{CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome};
+pub use application::{
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+};
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
     ArgumentError, BUILD_CHANNEL, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE, desktop_host,
-    headless_smoke, launch, launch_config, parse_arguments, run, run_at,
+    headless_smoke, launch, launch_config, parse_arguments, production_host, run, run_at,
 };
+pub use composition::engine::{
+    CommandEngineActivator, EngineActivatorPort, EngineLauncher, EngineRuntimePorts, LazyEngine,
+};
+pub use composition::production::{HostSeams, ProductionPorts};
+pub use composition::profiles::{ComposedHost, CompositionProfile, compose_for_profile};
 pub use composition::{
     AccountEpochSink, Composition, CompositionError, HostConfig, HostEnvironment, PlatformWriteHardening,
-    SettingsPortsBox, compose, compose_with_sealer,
+    SettingsPortsBox, StartOrder, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
 pub use runtime::TaskSubmitError;

@@ -1,0 +1,104 @@
+//! What the network adapters ask the account domain: which endpoints are in force and which
+//! credential a request carries. The adapters are built before the host has its account domain, so
+//! the host binds the domain once and until then every question is answered with "nothing".
+
+use std::sync::{Arc, OnceLock};
+
+use codepuppy_account::{
+    AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, PlatformPurposeScope,
+    ProcessEndpointOverrides, TokenPurpose,
+};
+use codepuppy_cloud::CloudRoute;
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::primitives::Redacted;
+use codepuppy_platform::{CloudCredentialPort, EndpointSource};
+
+use crate::bindings::settings::DesktopSettings;
+
+/// The account domain and what its endpoint resolution reads.
+pub struct AccountFactsSource {
+    pub service: Arc<AccountService>,
+    pub settings: Arc<DesktopSettings>,
+    pub registry: EnvironmentsV1,
+    pub tier: EnvironmentTier,
+    pub process: ProcessEndpointOverrides,
+}
+
+/// The account domain of one host, bound when the host is assembled.
+#[derive(Default)]
+pub struct AccountLink(OnceLock<AccountFactsSource>);
+
+impl AccountLink {
+    /// Binds the account domain. The first one stays: a host has one account domain for its life.
+    pub fn bind(&self, source: AccountFactsSource) {
+        self.0.set(source).ok();
+    }
+
+    /// The access token of the route's own purpose, only while `epoch` is the current account.
+    fn token(&self, epoch: AccountEpoch, purpose: TokenPurpose) -> Option<Redacted<String>> {
+        let lease = self.0.get()?.service.credential_for(purpose).ok()?;
+        (lease.epoch == epoch).then_some(lease.token.access_token)
+    }
+}
+
+impl EndpointSource for AccountLink {
+    /// The signed-in account's own endpoints: process pins, then the settings document's, then the
+    /// login discovery, then the locked registry.
+    fn endpoints(&self, _edition: Option<Edition>) -> Option<EndpointSet> {
+        let account = self.0.get()?;
+        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
+        account.service.resolve_endpoints(&account.process, &manual).ok().map(|route| route.preferred)
+    }
+}
+
+/// The endpoints of a browser sign-in. They never come from the discovery of the account signed in
+/// before: the authorize page and the code exchange must reach the same issuer, whoever signs in.
+pub struct SignInEndpoints(pub Arc<AccountLink>);
+
+impl EndpointSource for SignInEndpoints {
+    fn endpoints(&self, edition: Option<Edition>) -> Option<EndpointSet> {
+        let account = self.0.0.get()?;
+        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
+        let inputs = EndpointInputs {
+            tier: account.tier,
+            edition: edition.or(account.service.snapshot().edition),
+            process: &account.process,
+            manual: &manual,
+            discovery: None,
+        };
+        account.registry.resolve(&inputs).ok().map(|route| route.preferred)
+    }
+}
+
+/// The platform purpose each cloud route is authorised by: the gateway refuses a token of another
+/// purpose. Mirrors `cloud-native-tools.ts` and `codepuppy-cloud-jobs.ts`. `None` for a route that
+/// takes no platform token or that this build has no endpoint for.
+const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
+    match route {
+        CloudRoute::WebSearch
+        | CloudRoute::WebFetch
+        | CloudRoute::Vision
+        | CloudRoute::ImageGenerate
+        | CloudRoute::Decide => Some(PlatformPurposeScope::ModelInvoke),
+        CloudRoute::JobDispatch | CloudRoute::JobCancel => Some(PlatformPurposeScope::CloudDispatch),
+        CloudRoute::JobStatus => Some(PlatformPurposeScope::CloudRead),
+        CloudRoute::AccountStatus => Some(PlatformPurposeScope::AccountRead),
+        CloudRoute::VideoUnderstand
+        | CloudRoute::ArchiveTurn
+        | CloudRoute::ArchiveKeywords
+        | CloudRoute::WalletTicket
+        | CloudRoute::LedgerPage => None,
+    }
+}
+
+impl CloudCredentialPort for AccountLink {
+    fn bearer(&self, epoch: AccountEpoch, auth: CloudAuthMode, route: CloudRoute) -> Option<Redacted<String>> {
+        match auth {
+            // A credential is never sent where the route's own purpose does not take it.
+            _ if auth != route.required_auth() => None,
+            CloudAuthMode::PlatformAccess => self.token(epoch, TokenPurpose::platform(platform_purpose(route)?)),
+            CloudAuthMode::ArchiveAccess => self.token(epoch, TokenPurpose::ArchiveAccess),
+            CloudAuthMode::None => None,
+        }
+    }
+}

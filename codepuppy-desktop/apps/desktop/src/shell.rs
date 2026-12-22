@@ -4,6 +4,8 @@
 //! routing. Presses on a page go to that page's intent handler and the host keeps how each was
 //! taken; nothing here decides anything.
 
+use std::time::Duration;
+
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, KeyEvent, Runtime, Tx};
 use codepuppy_ui::{I18nCatalog, Message, NavTab, Node, RenderContext, UiIntent, app_frame, press_scope, render_node};
@@ -11,6 +13,9 @@ use codepuppy_ui::{I18nCatalog, Message, NavTab, Node, RenderContext, UiIntent, 
 use crate::application::{DesktopHost, Frame, OpenFrame};
 use crate::navigation::Surface;
 use crate::windows::WINDOW_SIZE;
+
+/// How long quitting waits for the host's background work and the engines it started.
+const QUIT_WITHIN: Duration = Duration::from_secs(10);
 
 /// Title of a headless window; nothing shows it.
 const HEADLESS_TITLE: &str = "Code Puppy (headless)";
@@ -57,7 +62,13 @@ impl WindowShell {
         let mut spec = AppSpec::without_init(title, WINDOW_SIZE, window_view);
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
-        spec.with_state(self).on_ime(window_ime).args(Vec::new())
+        spec.with_state(self)
+            .on_ime(window_ime)
+            .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
+                shell.host.shutdown(QUIT_WITHIN);
+                finished.finish();
+            })
+            .args(Vec::new())
     }
 }
 

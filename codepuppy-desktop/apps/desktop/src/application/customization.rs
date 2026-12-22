@@ -21,7 +21,7 @@ impl HostCore {
         let host = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
         let view = host.view();
         *self.extensions_host() = host;
-        self.extensions.view = view;
+        self.show_extensions(view);
     }
 
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
@@ -33,7 +33,7 @@ impl HostCore {
             let result = act(&mut host, clock.as_ref());
             (result, host.view())
         };
-        self.extensions.view = view;
+        self.show_extensions(view);
         self.generation += 1;
         result
     }

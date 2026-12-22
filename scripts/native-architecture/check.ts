@@ -3,6 +3,8 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { checkFoundation } from "./foundation"
+import { checkG6 } from "./g6"
+import { checkG7 } from "./g7"
 import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
@@ -15,18 +17,15 @@ const policy = await read("architecture.json")
 const catalog = await read("contracts.json")
 const moduleStandards = await read("module-standards.json")
 const rustWorkspaces = await read("rust-workspaces.json")
+const capabilityWiring = await read("capability-wiring.json")
+const runtime = {
+  components: await read("runtime-components.json"),
+  resources: await read("runtime-resources.json"),
+  transitions: await read("runtime-transitions.json"),
+  benchmarks: await read("runtime-benchmarks.json"),
+}
 const rules = checkPolicy(policy, catalog.contracts)
-checkFoundation(policy, {
-  moduleStandards,
-  capabilityWiring: await read("capability-wiring.json"),
-  rustWorkspaces,
-  runtime: {
-    components: await read("runtime-components.json"),
-    resources: await read("runtime-resources.json"),
-    transitions: await read("runtime-transitions.json"),
-    benchmarks: await read("runtime-benchmarks.json"),
-  },
-})
+checkFoundation(policy, { moduleStandards, capabilityWiring, rustWorkspaces, runtime })
 const result = Bun.spawnSync([process.execPath, join(directory, "verify_contracts.mjs"), root, "--worktree"],
   { stdout: "inherit", stderr: "inherit" })
 assert.equal(result.exitCode, 0, "G1–G3 candidate configuration, authority or contract check failed")
@@ -51,6 +50,8 @@ if (files.size) {
   checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
+const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
+const g7 = files.size ? checkG7(files, rules, runtime) : undefined
 const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
 console.log("G1–G4 policy", commit, files.size
   ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
@@ -58,4 +59,9 @@ console.log("G1–G4 policy", commit, files.size
 console.log("G4 upstream", inventory.source + "@" + inventory.revision, inventory.manifests.length, "manifests,",
   upstream.crossVerified ? "re-derived from the pinned git tree" : "committed inventory (pinned commit not fetched)")
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
+if (g6) console.log("G6 production composition:", g6.capabilities, "capabilities on real adapters across", g6.ports, "ports")
+if (g7) {
+  console.log("G7 runtime lifecycle:", g7.transitions, "transitions,", g7.kinds, "resource kinds,", g7.axes, "invalidation axes and",
+    g7.invariants, "per-run invariants proven by", g7.tests, "tests")
+}
 console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")

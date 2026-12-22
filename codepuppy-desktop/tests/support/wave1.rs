@@ -241,3 +241,20 @@ pub fn browser_sign_in(rt: &mut Runtime<WindowShell>, gateway: &ScriptedGateway,
 pub fn token(host: &DesktopHost) -> String {
     host.account_service().unwrap().credential_for(MODEL_INVOKE).unwrap().token.access_token.expose_secret().clone()
 }
+
+/// A custom endpoint for `id`, serving one model.
+pub fn endpoint(id: &str, base_url: &str) -> codepuppy_models::custom_providers::CustomProviderEntryV1 {
+    use codepuppy_contracts::models::{ModelId, ProviderId};
+    codepuppy_models::custom_providers::CustomProviderEntryV1 {
+        provider_id: ProviderId::new(id).unwrap(),
+        display_name: format!("{id} endpoint"),
+        protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+        base_url: base_url.to_owned(),
+        models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+            id: ModelId::new("m1").unwrap(),
+            image_input: false,
+        }],
+        enabled: true,
+        has_credential: false,
+    }
+}

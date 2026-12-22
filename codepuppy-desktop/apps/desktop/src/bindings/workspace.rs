@@ -9,8 +9,8 @@ use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
-    DeepLinkRoute, DomainError as WorkspaceError, MemoryCommitError, MemoryError, MemoryPorts, MemoryProjection,
-    MemoryScope, MemoryService, SettingsSectionId, WorkspaceFsPorts, WorkspaceService,
+    DeepLinkRoute, DomainError as WorkspaceError, ExtensionDeepLinkTab, MemoryCommitError, MemoryError, MemoryPorts,
+    MemoryProjection, MemoryScope, MemoryService, SettingsSectionId, WorkspaceFsPorts, WorkspaceService,
 };
 use feature_settings::{MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab};
 use feature_workspace::ViewProps as WorkspaceProps;
@@ -188,14 +188,28 @@ pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
 }
 
 /// Where a delivered deep link takes the window, or `None` when its domain is not connected in
-/// this build (the link is still consumed: it is never replayed).
+/// this build (the link is still consumed: it is never replayed). Every route has a page now: a
+/// chat link opens the conversation, an extensions link the Customization Center, an automations
+/// link the automations page and a settings link the settings page.
 pub fn landing(route: &DeepLinkRoute) -> Option<(Surface, Option<SettingsSectionTab>)> {
     match route {
-        DeepLinkRoute::OpenChat { .. } => Some((Surface::Models, None)),
+        DeepLinkRoute::OpenChat { .. } => Some((Surface::Conversation, None)),
         DeepLinkRoute::OpenSettings { section } => Some((Surface::Settings, section.map(settings_tab))),
-        DeepLinkRoute::OpenExtensions { .. } | DeepLinkRoute::OpenAutomations { .. } => None,
+        DeepLinkRoute::OpenExtensions { .. } => Some((Surface::Customization, None)),
+        DeepLinkRoute::OpenAutomations { .. } => Some((Surface::Automations, None)),
         // The account flow takes the callback before any window sees it.
         DeepLinkRoute::AuthCallback { .. } => Some((Surface::Account, None)),
+    }
+}
+
+/// The Customization Center channel an extensions link's tab opens.
+pub const fn extension_channel(tab: ExtensionDeepLinkTab) -> feature_customization::CustomizationChannel {
+    use feature_customization::CustomizationChannel;
+    match tab {
+        ExtensionDeepLinkTab::Connectors => CustomizationChannel::Connectors,
+        ExtensionDeepLinkTab::Skills => CustomizationChannel::Skills,
+        ExtensionDeepLinkTab::Agents => CustomizationChannel::Agents,
+        ExtensionDeepLinkTab::Packages => CustomizationChannel::Packages,
     }
 }
 
@@ -267,14 +281,26 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
 }
 
-/// The full workspace page of a window.
+/// What the workspace page reads besides the window's own choices.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkspaceSources<'a> {
+    /// What the engine adapter reported about the workspace's files and changes.
+    pub facts: Option<&'a WorkspaceFacts>,
+    /// The workspace's terminal leases.
+    pub terminals: &'a [ResourceLease],
+    /// Leases whose terminal a PTY backend confirmed is running.
+    pub running: &'a std::collections::BTreeSet<codepuppy_contracts::primitives::LeaseId>,
+}
+
+/// The full workspace page of a window. A terminal shows as running only when a PTY backend
+/// confirmed it; a lease no backend took is shown as not running, never as a live shell.
 pub fn page_props(
     directory: Option<&CanonicalDirectory>,
     window: &WorkspaceWindow,
-    facts: Option<&WorkspaceFacts>,
-    terminals: &[ResourceLease],
+    sources: WorkspaceSources<'_>,
     pane: Option<&codepuppy_preview::PaneSnapshot>,
 ) -> feature_workspace::WorkspacePageProps {
+    let WorkspaceSources { facts, terminals, running } = sources;
     let mut props = feature_workspace::WorkspacePageProps::for_directory(directory.cloned());
     props.tab = window.tab;
     props.selected_file.clone_from(&window.selected_file);
@@ -292,10 +318,36 @@ pub fn page_props(
         .map(|(index, lease)| feature_workspace::TerminalTabView {
             lease: lease.clone(),
             title: format!("{}", index + 1),
-            running: true,
+            running: running.contains(&lease.lease_id),
         })
         .collect();
     props.selected_terminal = window.selected_terminal.or_else(|| terminals.first().map(|lease| lease.lease_id));
     props.preview = preview_pane(pane);
     props
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
+
+    use super::*;
+
+    #[test]
+    fn a_terminal_shows_as_running_only_once_its_backend_confirmed_it() {
+        let lease = |id: u64| ResourceLease {
+            lease_id: LeaseId::new(id),
+            owner: LeaseOwner::Application,
+            generation: LeaseGeneration::new(1),
+        };
+        let terminals = [lease(1), lease(2)];
+        let running: BTreeSet<LeaseId> = [LeaseId::new(2)].into();
+        let sources = WorkspaceSources { facts: None, terminals: &terminals, running: &running };
+        let props = page_props(None, &WorkspaceWindow::default(), sources, None);
+        let shown: Vec<(u64, bool)> =
+            props.terminals.iter().map(|tab| (tab.lease.lease_id.get(), tab.running)).collect();
+        assert_eq!(shown, [(1, false), (2, true)], "a lease no backend took is not a live shell");
+    }
 }

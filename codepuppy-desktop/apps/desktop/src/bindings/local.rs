@@ -114,6 +114,55 @@ impl codepuppy_preview::Ports for LocalPreviewAuthority {
     }
 }
 
+/// The largest workspace file a preview reads.
+pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes per chunk a preview read delivers.
+const PREVIEW_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Why a preview read of a workspace file delivered nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewReadFailure {
+    #[error("the read was not for a workspace file the preview domain authorised")]
+    NotAWorkspaceFile,
+    #[error("the file is no longer the one that was authorised")]
+    Moved,
+    #[error("the file is larger than a preview reads")]
+    TooLarge,
+    #[error("the file could not be read")]
+    Unreadable,
+}
+
+/// Reads the bytes of the workspace file `grant` authorised, in chunks. The file is resolved again
+/// first: if it no longer resolves to the authorised real path inside its workspace (it was
+/// replaced by a link, moved or deleted since), nothing is read.
+pub fn read_workspace_file(grant: &codepuppy_preview::ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadFailure> {
+    let PreviewResourceRef::WorkspaceFile { relative_path, .. } = &grant.resource else {
+        return Err(PreviewReadFailure::NotAWorkspaceFile);
+    };
+    let location = grant.location.as_ref().ok_or(PreviewReadFailure::NotAWorkspaceFile)?;
+    if !stays_below(relative_path) {
+        return Err(PreviewReadFailure::NotAWorkspaceFile);
+    }
+    let contained = codepuppy_platform::contained_file(Path::new(location.root.as_str()), Path::new(relative_path))
+        .map_err(|_| PreviewReadFailure::Moved)?;
+    if contained.file != Path::new(&location.real_path) {
+        return Err(PreviewReadFailure::Moved);
+    }
+    if contained.bytes > MAX_PREVIEW_BYTES {
+        return Err(PreviewReadFailure::TooLarge);
+    }
+    let bytes = match codepuppy_storage::read_raw(&contained.file) {
+        Ok(codepuppy_contracts::storage::RawReadOutcome::Bytes(bytes)) => bytes,
+        // Deleted between the check and the read.
+        Ok(codepuppy_contracts::storage::RawReadOutcome::Missing) => return Err(PreviewReadFailure::Moved),
+        Err(_) => return Err(PreviewReadFailure::Unreadable),
+    };
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err(PreviewReadFailure::TooLarge);
+    }
+    Ok(bytes.chunks(PREVIEW_CHUNK_BYTES).map(<[u8]>::to_vec).collect())
+}
+
 /// The policy partition a persistent approval scope is saved in, under `account`.
 pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Option<PolicyPartition> {
     let workspace = match scope {

@@ -193,14 +193,8 @@ impl Composition {
         let report = self.credentials.read_restored();
         // The extensions ledger opens here, not in `compose`. Only an existing one is opened (and
         // recovered) at startup; a fresh data root gets its ledger from the first install.
-        let packages = {
-            let layout = self.layout.clone();
-            let hardening = Arc::clone(&self.hardening.0);
-            PackagesLedger {
-                existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
-                create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
-            }
-        };
+        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages = packages_source.open();
         let roots = WorkspaceRoots::default();
         let HostEnvironment {
             clock,
@@ -221,6 +215,9 @@ impl Composition {
             cloud_transport,
             preview_authority,
         } = environment;
+        // Only the production preview authority hands out real workspace paths for the host itself to
+        // read; an injected authority comes with its own read adapter.
+        let local_reads = preview_authority.is_none();
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -247,6 +244,8 @@ impl Composition {
             cloud_transport,
             preview_authority: preview_authority.unwrap_or_else(|| Arc::new(LocalPreviewAuthority::new(roots.clone()))),
             packages,
+            packages_source,
+            local_reads,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
@@ -384,6 +383,10 @@ pub(crate) struct HostParts {
     /// The extensions ledger as it opened; a ledger that cannot be opened is reported, never
     /// replaced by an empty one.
     pub packages: PackagesLedger,
+    /// Opens the extensions ledger of this data root again (after a data clear emptied it).
+    pub packages_source: PackagesLedgerSource,
+    /// Whether the host reads the bytes of an authorised workspace file itself.
+    pub local_reads: bool,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,
     pub policy: PolicyJsonStores,
@@ -402,6 +405,37 @@ pub(crate) struct HostParts {
 pub struct PackagesLedger {
     pub existing: Result<Option<PackagesDb>, PackagesDbError>,
     pub create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError>>,
+}
+
+/// Where the extensions ledger of a data root opens from.
+#[derive(Clone, Debug)]
+pub struct PackagesLedgerSource {
+    layout: ResolvedDataLayout,
+    hardening: Hardening,
+}
+
+impl PackagesLedgerSource {
+    /// The ledger as it is on disk now: the existing one opened (and recovered later), or none yet,
+    /// with how the first change creates it.
+    pub fn open(&self) -> PackagesLedger {
+        let layout = self.layout.clone();
+        let hardening = Arc::clone(&self.hardening.0);
+        PackagesLedger {
+            existing: PackagesDb::open_existing(&self.layout, Arc::clone(&self.hardening.0)),
+            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+        }
+    }
+
+    /// A ledger that opens nothing now; its first change would create one. A data clear holds it
+    /// while the data root is emptied, so no connection to the old ledger stays open.
+    pub fn unopened(&self) -> PackagesLedger {
+        let layout = self.layout.clone();
+        let hardening = Arc::clone(&self.hardening.0);
+        PackagesLedger {
+            existing: Ok(None),
+            create: Box::new(move || PackagesDb::open(&layout, Arc::clone(&hardening))),
+        }
+    }
 }
 
 impl std::fmt::Debug for PackagesLedger {

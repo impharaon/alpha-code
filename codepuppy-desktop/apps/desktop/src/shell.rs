@@ -4,9 +4,9 @@
 //! directly, so a commit in one window is what every window shows on its next frame.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use codepuppy_account::{
     AccountService, DomainError as AccountError, PkceCallback, RouteSelection, Snapshot as AccountSnapshot,
@@ -20,24 +20,29 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{
-    EpochFence, LeaseGeneration, LeaseOwner, Redacted, ResourceLease, RevisionToken, Sha256Digest,
+    EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
+    Sha256Digest,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority, SettingsWriteError};
 use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
 use codepuppy_models::{
-    AccountFacts, Command as ModelsCommand, DomainError as ModelsError, ModelsService, RegistrationSource,
-    Snapshot as ModelsSnapshot, preferred_model_ref,
+    AccountFacts, CatalogFacts, Command as ModelsCommand, DomainError as ModelsError, ModelsService,
+    RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot, TranscriptPrefetchState,
-    TrustedBindingSet,
+    TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
-use codepuppy_storage::{AppStateFileStore, AppStateWriteError, DataRootWiper, app_state_revision};
+use codepuppy_storage::{
+    AppStateFileStore, AppStateWriteError, ApprovalDecisionJournalStore, CustomProvidersDocumentError, DataRootWiper,
+    ExtensionRuntimeSnapshotStore, app_state_revision,
+};
 use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, Runtime, Tx};
 use codepuppy_ui::{
     Command, CommandRegistry, DesktopTheme, I18nCatalog, Locale, Message, NavTab, Node, RenderContext, StartupTimeline,
@@ -50,14 +55,14 @@ use codepuppy_workspace::{
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction, TimelineScroll};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction, SearchEdit, SendNotice};
 use feature_settings::{FullSettingsAction as SettingsAction, SettingsSectionTab, SettingsTextField};
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
-use crate::bindings::automation::{AutomationError, AutomationHost};
+use crate::bindings::automation::{AutomationError, AutomationHost, AutomationView};
 use crate::bindings::conversation::{
     self as conversation_binding, ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, ControlFailure,
     DecisionContext, DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
@@ -65,17 +70,20 @@ use crate::bindings::conversation::{
 use crate::bindings::customization::{
     ConnectorFacts, CustomizationError, CustomizationWindow, ExtensionsHost, LedgerRecovery,
 };
-use crate::bindings::local::{LocalDirectoryApprovals, WorkspaceRoots};
+use crate::bindings::host_worker::{Done, HostWorker, JobTag};
+use crate::bindings::local::{LocalDirectoryApprovals, PreviewReadFailure, WorkspaceRoots, read_workspace_file};
 use crate::bindings::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
-use crate::bindings::models::{self as models_binding, SendResult, SendTarget};
+use crate::bindings::models::{self as models_binding, Reconciled, SendResult, SendTarget};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
 use crate::bindings::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{
     self as workspace_binding, DesktopMemory, DesktopWorkspaces, LexicalWorkspaces, MemoryPortsBox, SharedClock,
-    WindowMemory, WorkspaceFacts, WorkspaceWindow,
+    WindowMemory, WorkspaceFacts, WorkspaceSources, WorkspaceWindow,
 };
-use crate::composition::{AccountEpochSink, HostConfig, HostEnvironment, HostParts, SettingsPortsBox};
+use crate::composition::{
+    AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox,
+};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 /// Window size of a real window, in points.
@@ -262,6 +270,10 @@ pub enum HostError {
     Workspace(#[from] codepuppy_workspace::DomainError),
     #[error(transparent)]
     Models(#[from] ModelsError),
+    #[error("the stored custom endpoint document cannot be read, so it is left unchanged")]
+    CustomProvidersUnreadable,
+    #[error("the custom endpoint document could not be saved")]
+    CustomProvidersNotSaved(Option<CustomProvidersDocumentError>),
 }
 
 /// The account domain of a host and its sign-in seams.
@@ -342,7 +354,11 @@ impl codepuppy_cloud::CloudTransportPort for NoCloud {
 /// The second wave of desktop domains: approvals, engine controls, extensions, automations, cloud
 /// runs and previews.
 struct Wave2 {
-    approvals: ApprovalDesk,
+    /// The approval desk; its decisions run on the background worker.
+    approvals: Arc<Mutex<ApprovalDesk>>,
+    /// What the desk held after its last change, for pages and readers.
+    approvals_view: ApprovalsView,
+    approval_journal: ApprovalDecisionJournalStore,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
     policy: codepuppy_storage::PolicyJsonStores,
     /// Locations no directory-write approval may reach.
@@ -352,28 +368,94 @@ struct Wave2 {
     engine_control: Option<Arc<dyn EngineControlPort>>,
     controls: Vec<(EngineControl, Result<(), ControlFailure>)>,
     extensions: ExtensionsHost,
-    automations: AutomationHost,
+    /// Opens the extensions ledger again after a data clear.
+    packages_source: PackagesLedgerSource,
+    runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    /// The automation domain; its changes from page presses run on the background worker.
+    automations: Arc<Mutex<AutomationHost>>,
+    /// The automation state after its last change, for pages and readers.
+    automation_view: AutomationView,
     cloud: CloudHost,
     preview: codepuppy_preview::PreviewService,
     preview_authority: Arc<dyn codepuppy_preview::Ports>,
     preview_effects: Vec<codepuppy_preview::Effect>,
     workspace_facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
+    /// Terminal leases a PTY backend confirmed are running.
+    running_terminals: BTreeSet<LeaseId>,
+    /// Whether the host reads the bytes of an authorised workspace file itself.
+    local_reads: bool,
     custom_providers: codepuppy_storage::CustomProvidersFileStore,
-    /// What the start found in the custom endpoint document.
+    /// What the custom endpoint document holds.
     custom_list: CustomListState,
+    /// The latest custom endpoint list queued for saving and not yet saved; the next edit builds on it.
+    custom_pending: Option<CustomProvidersV1>,
+    /// Counts custom endpoint saves; only the latest one clears [`Wave2::custom_pending`].
+    custom_seq: u64,
+    /// Why the last custom endpoint save failed.
+    custom_error: Option<HostError>,
 }
 
-/// The custom endpoint document as the start found it. The models domain gets no list from it in
-/// this build: there is no published wire format for `CustomProvidersV1`, and a guessed or empty
-/// list would hide the custom endpoints the engine registered.
+/// What the approval desk held after its last change.
+#[derive(Clone, Debug, Default)]
+struct ApprovalsView {
+    pending: Vec<PendingApproval>,
+    snapshot: codepuppy_permissions::Snapshot,
+}
+
+impl ApprovalsView {
+    fn of(desk: &ApprovalDesk) -> Self {
+        Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
+    }
+
+    fn first_for(&self, session: &SessionId) -> Option<&PendingApproval> {
+        self.pending.iter().find(|pending| &pending.session == session)
+    }
+}
+
+/// What a background job of the host did.
+enum HostOutcome {
+    /// A custom endpoint document save; `candidate` is the list it wrote.
+    CustomProviders {
+        seq: u64,
+        candidate: CustomProvidersV1,
+        written: Result<(), MutationFailure<CustomProvidersDocumentError>>,
+    },
+    /// An approval decision (policy rule, fence grant, journal and engine reply).
+    Approval { result: Option<Result<Option<ApprovalReceipt>, ApprovalError>>, view: Box<ApprovalsView> },
+    /// An automation change written to its ledger.
+    Automation { result: Result<(), AutomationError>, view: AutomationView },
+    /// The bytes of an authorised workspace file.
+    PreviewRead {
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+        read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
+    },
+}
+
+/// The registration source the models domain reads, shared so the domain can be rebuilt over it.
+struct SharedRegistration(Arc<dyn RegistrationSource>);
+
+impl RegistrationSource for SharedRegistration {
+    fn snapshot(&self) -> Result<codepuppy_models::EngineModelsSnapshot, codepuppy_models::CatalogError> {
+        self.0.snapshot()
+    }
+}
+
+/// The custom endpoint document (`CustomProvidersDocumentV1`, the published truth file) as the host
+/// holds it. A document that is read becomes the models domain's list; one that cannot be read or
+/// admitted is reported and never overwritten.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CustomListState {
-    /// No document: the engine's registrations decide which custom endpoints are offered.
+    /// No document: the engine's registrations decide which custom endpoints are offered until the
+    /// first one is added, which creates it.
     #[default]
     NotStored,
-    /// A document exists that this build cannot read; it is left untouched.
+    /// The document was read and is the models domain's list.
+    Loaded,
+    /// A document exists that this build cannot accept (it fails the published reader's checks, or
+    /// an endpoint is not admitted); it is left untouched and edits are refused.
     StoredUnread,
-    /// The document could not be read at all.
+    /// The document could not be read at all; edits are refused.
     Unreadable,
 }
 
@@ -415,13 +497,27 @@ struct WindowState {
     presented: Option<Presented>,
     rendered_generation: u64,
     wave2: WindowWave2,
+    /// What the window's last background approval decision ended in, until read.
+    approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
+    /// Why the window's last background change was refused.
+    job_error: Option<HostError>,
 }
 
 struct HostCore {
     settings: Arc<DesktopSettings>,
     /// Settings actions run here, off the frame and input path.
     writer: SettingsWriter,
+    /// Approval decisions, custom endpoint saves, automation ledger changes and preview reads run
+    /// here, off the frame and input path.
+    worker: HostWorker<HostOutcome>,
     models: ModelsService,
+    /// What the models domain reads its registrations from; a data clear rebuilds the domain over it.
+    registration: Arc<dyn RegistrationSource>,
+    /// The catalog and start account facts the models domain is rebuilt with.
+    catalog: CatalogFacts,
+    start_account: AccountFacts,
+    /// The tool bindings the host last verified; they outlive a data clear.
+    trusted: Option<TrustedBindingSet>,
     session: SessionService,
     prompts: Option<Arc<dyn codepuppy_session::Ports>>,
     clock: Arc<dyn ClockPort>,
@@ -552,16 +648,57 @@ impl HostCore {
     /// The in-memory state of a data root that was just emptied: the settings document and the
     /// engine facts are read again (nothing is there), every typed draft and memory view goes and
     /// the memory is read again.
+    /// Rebuilds every domain after the data root was wiped, from what is on disk now: settings,
+    /// models, account (by the caller's publish), cloud, session, permissions, extensions,
+    /// workspace, preview and automation. Nothing held from before the clear is written back.
     fn reset_after_data_clear(&mut self) {
         // A missing document reads as the defaults; a read failure leaves it unread and says so.
         let settings = self.settings.reload().unwrap_or_else(|_| self.settings.snapshot());
-        self.sync_preference(&settings);
+        // Models: a fresh domain over the same registrations; the custom endpoint file is gone.
+        let epoch = self.wave1.published_epoch;
+        let mut models = ModelsService::new(Box::new(SharedRegistration(Arc::clone(&self.registration))), epoch);
+        // Facts of an earlier epoch are refused; the publish after the clear brings the current ones.
+        models.apply(ModelsCommand::AccountFactsArrived(self.start_account.clone())).ok();
+        models.apply(ModelsCommand::CatalogChanged(self.catalog.clone())).ok();
         // Missing engine facts are reported by the snapshot itself.
-        self.models.refresh().ok();
-        let keys: Vec<DraftKey> = self.session.snapshot().drafts.keys().cloned().collect();
-        for key in keys {
-            // Discarding a draft cannot fail.
-            self.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
+        models.refresh().ok();
+        self.models = models;
+        self.published_preference = None;
+        self.sync_preference(&settings);
+        self.wave2.custom_pending = None;
+        self.wave2.custom_error = None;
+        self.load_custom_providers();
+        // Session: drafts, timelines, submissions and scroll positions all go.
+        self.session = SessionService::new();
+        if let Some(bindings) = self.trusted.clone() {
+            self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
+        }
+        // Permissions: no pending request or receipt survives.
+        let desk = ApprovalDesk::new(self.fence(), Some(self.wave2.approval_journal.clone()));
+        self.wave2.approvals_view = ApprovalsView::of(&desk);
+        self.wave2.approvals = Arc::new(Mutex::new(desk));
+        // Extensions: the ledger opens clean.
+        self.wave2.extensions = self.open_extensions(self.wave2.packages_source.open());
+        // Automation and cloud read their (now empty) ledgers again.
+        let view = {
+            let mut host = self.automations();
+            host.reload();
+            host.view()
+        };
+        self.wave2.automation_view = view;
+        self.wave2.cloud.service = codepuppy_cloud::CloudJobService::load(self.wave2.cloud.storage.as_ref());
+        self.wave2.cloud.consents = codepuppy_cloud::UploadConsentLedger::new();
+        self.wave2.cloud.recovery = None;
+        // Workspace and preview: facts, local listings, terminals and open previews go.
+        self.wave2.workspace_facts.clear();
+        self.wave2.running_terminals.clear();
+        // Reads and views asked for before the clear are dropped; the closes below are kept so the
+        // native views go.
+        self.wave2.preview_effects.clear();
+        let windows: Vec<WindowId> = self.windows.keys().copied().collect();
+        for window in &windows {
+            // A window with nothing open has nothing to close.
+            self.preview(codepuppy_preview::Command::Close { window: *window }).ok();
         }
         for state in self.windows.values_mut() {
             state.memory = WindowMemory::default();
@@ -570,9 +707,22 @@ impl HostCore {
             state.preedit = None;
             state.transient = None;
             state.settings_error = None;
+            state.presented = None;
+            state.approval_outcome = None;
+            state.job_error = None;
+            state.wave2 = WindowWave2::default();
+            if let Some(chat) = state.chat.as_mut() {
+                chat.session = None;
+            }
         }
         self.observe_memory(None);
         self.generation += 1;
+    }
+
+    /// Opens the extensions host over `ledger` and republishes what it holds.
+    fn open_extensions(&self, ledger: crate::composition::PackagesLedger) -> ExtensionsHost {
+        let generation = self.wave1.engine_generation;
+        ExtensionsHost::open(ledger, self.wave2.runtime_snapshot.clone(), generation, self.clock.as_ref())
     }
 
     fn mark(&mut self, milestone: StartupMilestone) {
@@ -621,12 +771,308 @@ impl HostCore {
         result
     }
 
-    /// Applies a preview command and keeps the effects for the native view and read adapters.
+    /// Applies a preview command and keeps the effects for the native view and read adapters. With
+    /// the production preview authority the host reads an authorised workspace file itself, on the
+    /// background worker; every other effect is left for its adapter.
     fn preview(&mut self, command: codepuppy_preview::Command) -> Result<codepuppy_preview::Outcome, HostError> {
         let outcome = self.wave2.preview.apply(command, self.wave2.preview_authority.as_ref())?;
-        self.wave2.preview_effects.extend(outcome.effects.iter().cloned());
+        for effect in &outcome.effects {
+            match effect {
+                codepuppy_preview::Effect::Fetch { window, request, grant }
+                    if self.wave2.local_reads
+                        && grant.location.is_some()
+                        && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. }) =>
+                {
+                    let (window, request, grant) = (*window, *request, grant.clone());
+                    self.submit_job(Some(window), move || HostOutcome::PreviewRead {
+                        window,
+                        request,
+                        read: read_workspace_file(&grant),
+                    });
+                }
+                other => self.wave2.preview_effects.push(other.clone()),
+            }
+        }
         self.generation += 1;
         Ok(outcome)
+    }
+
+    /// Queues `work` for the background worker, tagged with `window` and the current fence.
+    fn submit_job(&mut self, window: Option<WindowId>, work: impl FnOnce() -> HostOutcome + Send + 'static) {
+        let tag = JobTag { window, fence: self.fence() };
+        self.worker.submit(tag, work);
+    }
+
+    /// Applies finished background jobs, in submission order. Returns whether any finished.
+    fn absorb_jobs(&mut self, ready: Vec<Done<HostOutcome>>) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        for Done { tag, outcome } in ready {
+            let current = tag.fence == self.fence();
+            match outcome {
+                HostOutcome::CustomProviders { seq, candidate, written } => self.custom_saved(seq, candidate, written),
+                HostOutcome::Approval { result, view } => {
+                    self.wave2.approvals_view = *view;
+                    if let (Some(result), Some(window)) = (result, tag.window)
+                        && let Some(state) = self.windows.get_mut(&window)
+                    {
+                        // An answer given under an identity that has gone is not shown as this one's.
+                        state.job_error = result.as_ref().err().filter(|_| current).cloned().map(HostError::from);
+                        state.approval_outcome = Some(result);
+                    }
+                }
+                HostOutcome::Automation { result, view } => {
+                    self.wave2.automation_view = view;
+                    if let Some(state) = tag.window.and_then(|window| self.windows.get_mut(&window)) {
+                        state.job_error = result.err().filter(|_| current).map(HostError::from);
+                    }
+                }
+                HostOutcome::PreviewRead { window, request, read } => {
+                    // A read the pane no longer waits for is refused by the preview domain itself.
+                    match read {
+                        Ok(chunks) => {
+                            for (index, bytes) in chunks.into_iter().enumerate() {
+                                let Ok(index) = u32::try_from(index) else { break };
+                                let chunk = codepuppy_preview::Command::ChunkArrived { window, request, index, bytes };
+                                if self.preview(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
+                        }
+                        Err(_) => {
+                            self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
+                        }
+                    }
+                }
+            }
+        }
+        self.generation += 1;
+        true
+    }
+
+    /// Waits for every queued background job and applies the results. Never from a press handler:
+    /// programmatic calls, engine events, a data clear, tests and shutdown use it, so nothing they
+    /// do can overtake a queued job.
+    fn finish_jobs(&mut self) {
+        let ready = self.worker.finish();
+        self.absorb_jobs(ready);
+    }
+
+    fn desk(&self) -> MutexGuard<'_, ApprovalDesk> {
+        self.wave2.approvals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publishes what the desk holds now. The worker is idle whenever this runs on the UI thread.
+    fn publish_approvals(&mut self) {
+        let view = ApprovalsView::of(&self.desk());
+        self.wave2.approvals_view = view;
+    }
+
+    /// Advances the desk's fence on the worker, after every decision queued before it. Nothing shown
+    /// under the earlier identity can be decided any more, so the published requests go at once.
+    fn advance_approval_fence(&mut self, fence: EpochFence) {
+        let desk = Arc::clone(&self.wave2.approvals);
+        let clock = Arc::clone(&self.clock);
+        self.wave2.approvals_view.pending.clear();
+        self.submit_job(None, move || {
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            desk.fence_advanced(fence, clock.as_ref());
+            HostOutcome::Approval { result: None, view: Box::new(ApprovalsView::of(&desk)) }
+        });
+    }
+
+    fn automations(&self) -> MutexGuard<'_, AutomationHost> {
+        self.wave2.automations.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs an automation change on the UI thread after the worker finished, and publishes it.
+    fn automation_inline<T>(
+        &mut self,
+        act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
+    ) -> Result<T, AutomationError> {
+        self.finish_jobs();
+        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        let (result, view) = {
+            let mut host = self.automations();
+            let result = act(&mut host, ids.as_ref(), clock.as_ref());
+            (result, host.view())
+        };
+        self.wave2.automation_view = view;
+        self.generation += 1;
+        result
+    }
+
+    /// Queues an automation change of `window`'s press on the worker.
+    fn automation_job(
+        &mut self,
+        window: WindowId,
+        act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError>
+        + Send
+        + 'static,
+    ) {
+        let host = Arc::clone(&self.wave2.automations);
+        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        self.submit_job(Some(window), move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = act(&mut host, ids.as_ref(), clock.as_ref());
+            HostOutcome::Automation { result, view: host.view() }
+        });
+    }
+
+    /// Switches `window` to `surface`; a native preview view follows its mode.
+    fn switch_surface(&mut self, window: WindowId, surface: Surface) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        let before = state.summary.surface;
+        state.summary.surface = surface;
+        self.generation += 1;
+        if before.mode() != surface.mode() {
+            // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
+            self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+
+    /// The first admitted send of a new chat started session `session`: the window's new-chat slot
+    /// becomes that session, so its timeline, stop and follow-ups address it. Whatever the window
+    /// typed into the slot since the send moves along with it.
+    fn bind_new_session(&mut self, window: WindowId, sent_from: &DraftKey, session: SessionId) {
+        use codepuppy_session::Command as SessionCommand;
+        if sent_from.session.is_some() {
+            return;
+        }
+        let Some(chat) = self.windows.get_mut(&window).and_then(|state| state.chat.as_mut()) else { return };
+        if chat.session.is_some() || chat.workspace != sent_from.workspace {
+            return;
+        }
+        chat.session = Some(session.clone());
+        let bound = DraftKey { session: Some(session), ..sent_from.clone() };
+        if let Some(left) = self.session.snapshot().drafts.get(sent_from).cloned() {
+            // Moving a draft between keys cannot fail; each step only replaces a field.
+            let key = bound;
+            self.session.apply(SessionCommand::EditDraft { key: key.clone(), text: left.text }).ok();
+            let attachments = left.attachments;
+            self.session.apply(SessionCommand::SetDraftAttachments { key: key.clone(), attachments }).ok();
+            let (model, variant) = (left.model, left.variant);
+            self.session.apply(SessionCommand::SetDraftModel { key: key.clone(), model, variant }).ok();
+            self.session.apply(SessionCommand::SetDraftAgent { key, agent: left.agent }).ok();
+            self.session.apply(SessionCommand::DiscardDraft { key: sent_from.clone() }).ok();
+            self.drain_session_effects();
+        }
+        self.generation += 1;
+    }
+
+    /// Provider ids the BYOK key table holds a key for.
+    fn keyed_providers(&self) -> Vec<codepuppy_contracts::models::ProviderId> {
+        self.wave1.account.as_ref().map(|account| account.service.snapshot().byok_providers).unwrap_or_default()
+    }
+
+    /// Keeps each custom endpoint's key flag in step with the BYOK key table.
+    fn sync_custom_credentials(&mut self) {
+        let keyed = self.keyed_providers();
+        let Some(list) = self.models.snapshot().custom_providers.clone() else { return };
+        for entry in list.entries() {
+            let has_credential = keyed.contains(&entry.provider_id);
+            if entry.has_credential != has_credential {
+                let edit = CustomProviderEdit::SetCredential { provider_id: entry.provider_id.clone(), has_credential };
+                // The endpoint exists, so changing its key flag cannot fail.
+                self.models.apply(ModelsCommand::EditCustomProviders(edit)).ok();
+            }
+        }
+    }
+
+    /// Validates `edit` against the latest list (the one queued for saving, else the models domain's)
+    /// and queues the save of the result. A refused edit writes nothing; the models domain takes the
+    /// list once it is on disk.
+    fn submit_custom_edit(&mut self, window: Option<WindowId>, edit: CustomProviderEdit) -> Result<(), HostError> {
+        let base = match (&self.wave2.custom_pending, self.wave2.custom_list) {
+            (Some(pending), _) => pending.clone(),
+            (None, CustomListState::StoredUnread | CustomListState::Unreadable) => {
+                return Err(HostError::CustomProvidersUnreadable);
+            }
+            (None, CustomListState::Loaded) => self.models.snapshot().custom_providers.clone().unwrap_or_default(),
+            // The first endpoint creates the document.
+            (None, CustomListState::NotStored) => CustomProvidersV1::default(),
+        };
+        let candidate = base.apply(edit).map_err(|error| HostError::Models(ModelsError::CustomProvider(error)))?;
+        self.wave2.custom_pending = Some(candidate.clone());
+        self.wave2.custom_error = None;
+        self.wave2.custom_seq += 1;
+        let seq = self.wave2.custom_seq;
+        let document = models_binding::document_of(&candidate);
+        let store = self.wave2.custom_providers.clone();
+        self.submit_job(window, move || HostOutcome::CustomProviders {
+            seq,
+            candidate,
+            written: store.write_document(&document),
+        });
+        Ok(())
+    }
+
+    /// Switches a custom endpoint on or off. The endpoint document has no switch, so this lasts
+    /// until the app quits; an endpoint starts switched on.
+    fn toggle_custom(
+        &mut self,
+        provider_id: codepuppy_contracts::models::ProviderId,
+        enabled: bool,
+    ) -> Result<(), HostError> {
+        let refused = |error| HostError::Models(ModelsError::CustomProvider(error));
+        let in_models =
+            self.models.snapshot().custom_providers.as_ref().is_some_and(|list| list.contains(&provider_id));
+        let pending = self.wave2.custom_pending.as_ref().filter(|pending| pending.contains(&provider_id));
+        let edit = CustomProviderEdit::SetEnabled { provider_id, enabled };
+        if let Some(pending) = pending {
+            // An endpoint queued for saving takes its switch along when it is saved.
+            self.wave2.custom_pending = Some(pending.apply(edit.clone()).map_err(refused)?);
+            if !in_models {
+                return Ok(());
+            }
+        }
+        self.models.apply(ModelsCommand::EditCustomProviders(edit))?;
+        Ok(())
+    }
+
+    /// A custom endpoint save finished: what is on disk is the models domain's list. An unconfirmed
+    /// write is read back, so the list is never ahead of or behind the file.
+    fn custom_saved(
+        &mut self,
+        seq: u64,
+        candidate: CustomProvidersV1,
+        written: Result<(), MutationFailure<CustomProvidersDocumentError>>,
+    ) {
+        // The switches the user set last: the list still queued, else the models domain's.
+        let switches = self.wave2.custom_pending.clone().or_else(|| self.models.snapshot().custom_providers.clone());
+        if seq == self.wave2.custom_seq {
+            self.wave2.custom_pending = None;
+        }
+        match written {
+            Ok(()) => {
+                // Keys and switches are not part of the document; the ones in memory stay.
+                let mut saved = candidate;
+                if let Some(current) = switches.as_ref() {
+                    for entry in current.entries() {
+                        let edit = CustomProviderEdit::SetEnabled {
+                            provider_id: entry.provider_id.clone(),
+                            enabled: entry.enabled,
+                        };
+                        // An endpoint the save removed has no switch to keep.
+                        saved = saved.apply(edit).unwrap_or(saved);
+                    }
+                }
+                self.models.apply(ModelsCommand::CustomProvidersChanged(saved)).ok();
+                self.sync_custom_credentials();
+                self.wave2.custom_list = CustomListState::Loaded;
+            }
+            Err(MutationFailure::Definite { error }) => {
+                self.wave2.custom_pending = None;
+                self.wave2.custom_error = Some(HostError::CustomProvidersNotSaved(Some(error)));
+            }
+            Err(MutationFailure::Ambiguous { .. }) => {
+                self.wave2.custom_pending = None;
+                self.wave2.custom_error = Some(HostError::CustomProvidersNotSaved(None));
+                self.load_custom_providers();
+            }
+        }
     }
 
     fn chat_session(&self, window: WindowId) -> Option<SessionId> {
@@ -642,8 +1088,15 @@ impl HostCore {
     fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let key = self.draft_key(window);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = session.and_then(|session| self.wave2.approvals.first_for(session));
-        conversation_binding::props(self.session.snapshot(), key.as_ref(), approval, state.preedit.clone(), false)
+        let approval = session.and_then(|session| self.wave2.approvals_view.first_for(session));
+        let snapshot = self.session.snapshot();
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        // Where this window scrolled in this session: it outlives a switch to another page.
+        if let Some(session) = session {
+            let viewport = ViewportKey { window, session: session.clone() };
+            props.anchor = conversation_binding::page_anchor(snapshot, session, &snapshot.scroll_anchor(&viewport));
+        }
+        props
     }
 
     fn picker_props(&self, state: &WindowState) -> feature_models::PickerProps {
@@ -656,7 +1109,7 @@ impl HostCore {
     }
 
     fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
-        self.wave2.automations.props(state.wave2.automation.as_ref(), state.summary.locale)
+        self.wave2.automation_view.props(state.wave2.automation.as_ref(), state.summary.locale)
     }
 
     fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::WorkspacePageProps {
@@ -672,7 +1125,8 @@ impl HostCore {
             .map(|open| open.terminals.clone())
             .unwrap_or_default();
         let pane = self.wave2.preview.pane(window);
-        workspace_binding::page_props(Some(directory), &state.wave2.workspace, facts, &terminals, pane.as_ref())
+        let sources = WorkspaceSources { facts, terminals: &terminals, running: &self.wave2.running_terminals };
+        workspace_binding::page_props(Some(directory), &state.wave2.workspace, sources, pane.as_ref())
     }
 
     fn settings_props(&self, state: &WindowState, settings: &SettingsSnapshot) -> feature_settings::FullSettingsProps {
@@ -752,8 +1206,10 @@ impl HostCore {
             self.wave1.published_epoch = snapshot.epoch;
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
-            let withdrawn_approvals = self.wave2.approvals.pending().len();
-            self.wave2.approvals.fence_advanced(fence, self.clock.as_ref());
+            let withdrawn_approvals = self.wave2.approvals_view.pending.len();
+            self.advance_approval_fence(fence);
+            // An upload consent belongs to the account that gave it.
+            self.wave2.cloud.consents.retain_epoch(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
             if let Ok(service) = self.wave2.cloud.service.as_mut() {
                 let epoch = CurrentEpoch(snapshot.epoch);
@@ -783,6 +1239,7 @@ impl HostCore {
                 preview_effects,
             });
         }
+        self.sync_custom_credentials();
         self.generation += 1;
     }
 
@@ -799,18 +1256,28 @@ impl HostCore {
             egress.advance_fence(proxy);
         }
         let fence = self.fence();
-        self.wave2.approvals.fence_advanced(fence, self.clock.as_ref());
+        self.advance_approval_fence(fence);
         let changed = codepuppy_preview::Command::FenceChanged { account_epoch, engine_generation: generation };
         self.preview(changed).ok();
     }
 
-    /// Notes what the custom endpoint document holds. No list reaches the models domain from it
-    /// (see [`CustomListState`]): its edits are refused rather than overwriting the file.
+    /// Reads the custom endpoint document into the models domain. A missing document leaves the
+    /// engine's registrations in charge; a document that cannot be read or admitted is reported and
+    /// left as it is (see [`CustomListState`]).
     fn load_custom_providers(&mut self) {
-        self.wave2.custom_list = match self.wave2.custom_providers.read() {
-            Ok(codepuppy_contracts::storage::RawReadOutcome::Missing) => CustomListState::NotStored,
-            Ok(_) => CustomListState::StoredUnread,
-            Err(_) => CustomListState::Unreadable,
+        let keyed = self.keyed_providers();
+        self.wave2.custom_list = match self.wave2.custom_providers.read_document() {
+            Ok(None) => CustomListState::NotStored,
+            Ok(Some(document)) => match models_binding::custom_list_of(&document, &keyed) {
+                Ok(list) => {
+                    // A validated list always replaces the stored one.
+                    self.models.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
+                    CustomListState::Loaded
+                }
+                Err(_) => CustomListState::StoredUnread,
+            },
+            Err(CustomProvidersDocumentError::Invalid(_)) => CustomListState::StoredUnread,
+            Err(CustomProvidersDocumentError::Storage(_)) => CustomListState::Unreadable,
         };
     }
 
@@ -828,25 +1295,61 @@ impl HostCore {
         self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
     }
 
-    /// Opens the page a delivered link asks for in `window`.
+    /// Opens the page a delivered link asks for in `window`, with what it names selected: the chat's
+    /// directory, session and prompt, the Customization Center's channel and package, the automation
+    /// or the settings section.
     fn land(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
         let Some((surface, section)) = workspace_binding::landing(&route) else {
             return LinkOutcome::NotConnected(window);
         };
-        if let DeepLinkRoute::OpenChat { directory, session_id, prompt } = &route {
-            if !self.open_chat(window, directory.as_deref(), session_id.clone()) {
-                return LinkOutcome::Refused(window);
+        match &route {
+            DeepLinkRoute::OpenChat { directory, session_id, prompt } => {
+                if !self.open_chat(window, directory.as_deref(), session_id.clone()) {
+                    return LinkOutcome::Refused(window);
+                }
+                if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
+                    // A refused edit leaves the draft as it was; the page still opens.
+                    models_binding::append_draft(&mut self.session, &key, prompt).ok();
+                }
             }
-            if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
-                // A refused edit leaves the draft as it was; the page still opens.
-                models_binding::append_draft(&mut self.session, &key, prompt).ok();
+            DeepLinkRoute::OpenExtensions { tab, package_id } => {
+                let project = self.chat_project(window).map(|(project, ..)| project);
+                // A package the ledger does not hold opens the channel with nothing selected.
+                let selected = package_id.as_ref().and_then(|id| {
+                    let installed = self.wave2.extensions.installed().unwrap_or_default();
+                    let matching: Vec<_> = installed.into_iter().filter(|package| &package.key.id == id).collect();
+                    let preferred = matching.iter().find(|package| match &package.key.scope {
+                        codepuppy_contracts::entities::InstallScope::Project { project_id } => {
+                            project.as_ref() == Some(project_id)
+                        }
+                        codepuppy_contracts::entities::InstallScope::Global => true,
+                    });
+                    preferred.or(matching.first()).map(|package| feature_customization::ItemRef {
+                        id: package.key.id.clone(),
+                        scope: package.key.scope.clone(),
+                    })
+                });
+                if let Some(state) = self.windows.get_mut(&window) {
+                    if let Some(tab) = tab {
+                        state.wave2.customization.channel = workspace_binding::extension_channel(*tab);
+                    }
+                    state.wave2.customization.selected = selected;
+                }
             }
+            DeepLinkRoute::OpenAutomations { automation_id } => {
+                if let Some(state) = self.windows.get_mut(&window)
+                    && automation_id.is_some()
+                {
+                    state.wave2.automation.clone_from(automation_id);
+                }
+            }
+            DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.summary.surface = surface;
-            if let Some(section) = section {
-                state.section = section;
-            }
+        self.switch_surface(window, surface);
+        if let Some(state) = self.windows.get_mut(&window)
+            && let Some(section) = section
+        {
+            state.section = section;
         }
         // A link to the memory section shows the memory as it is now, like a press on its tab.
         if section == Some(SettingsSectionTab::Memory) {
@@ -963,6 +1466,7 @@ impl DesktopHost {
             cloud_transport,
             preview_authority,
             packages,
+            packages_source,
             runtime_snapshot,
             custom_providers,
             policy,
@@ -971,7 +1475,9 @@ impl DesktopHost {
             roots,
             automations,
             cloud_state,
+            local_reads,
         } = parts;
+        let registration: Arc<dyn RegistrationSource> = Arc::from(registration);
         let timeline = StartupTimeline::start(clock.monotonic());
         let settings = Arc::new(DesktopSettings::new(SettingsPortsBox::new(settings)));
         // A failed read leaves the document unread; the settings page says so.
@@ -1004,11 +1510,11 @@ impl DesktopHost {
             }
         });
         let start_epoch = boot_epoch;
-        let mut models = ModelsService::new(registration, start_epoch);
+        let mut models = ModelsService::new(Box::new(SharedRegistration(Arc::clone(&registration))), start_epoch);
         // Facts of an earlier epoch than the restored one are refused; the restored account's
         // facts follow when the account is published.
-        models.apply(ModelsCommand::AccountFactsArrived(account)).ok();
-        models.apply(ModelsCommand::CatalogChanged(catalog)).ok();
+        models.apply(ModelsCommand::AccountFactsArrived(account.clone())).ok();
+        models.apply(ModelsCommand::CatalogChanged(catalog.clone())).ok();
         // A catalog failure leaves the facts unknown, which the snapshot already says.
         models.refresh().ok();
         let writer = SettingsWriter::start(Arc::clone(&settings));
@@ -1031,8 +1537,9 @@ impl DesktopHost {
         // Every ledger starts here, before the first frame: interrupted extension transactions are
         // rolled back and committed ones republished; unfinished automation and cloud runs are
         // reconciled read-only, never resent.
-        let extensions = ExtensionsHost::open(packages, runtime_snapshot, engine_generation, clock.as_ref());
+        let extensions = ExtensionsHost::open(packages, runtime_snapshot.clone(), engine_generation, clock.as_ref());
         let automations = AutomationHost::open(automations, automation_engine, ids.as_ref(), clock.as_ref());
+        let automation_view = automations.view();
         let mut cloud = CloudHost {
             service: codepuppy_cloud::CloudJobService::load(cloud_state.as_ref()),
             storage: cloud_state,
@@ -1055,8 +1562,12 @@ impl DesktopHost {
             }
         }
         let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
+        let desk = ApprovalDesk::new(start_fence, Some(approval_journal.clone()));
+        let approvals_view = ApprovalsView::of(&desk);
         let wave2 = Wave2 {
-            approvals: ApprovalDesk::new(start_fence, Some(approval_journal)),
+            approvals: Arc::new(Mutex::new(desk)),
+            approvals_view,
+            approval_journal,
             replies: approvals,
             policy,
             protected,
@@ -1064,14 +1575,22 @@ impl DesktopHost {
             engine_control,
             controls: Vec::new(),
             extensions,
-            automations,
+            packages_source,
+            runtime_snapshot,
+            automations: Arc::new(Mutex::new(automations)),
+            automation_view,
             cloud,
             preview: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
             preview_authority,
             preview_effects: Vec::new(),
             workspace_facts: BTreeMap::new(),
+            running_terminals: BTreeSet::new(),
+            local_reads,
             custom_providers,
             custom_list: CustomListState::NotStored,
+            custom_pending: None,
+            custom_seq: 0,
+            custom_error: None,
         };
         let mut core = HostCore {
             settings,
@@ -1090,6 +1609,11 @@ impl DesktopHost {
             generation: 0,
             wave1,
             wave2,
+            worker: HostWorker::start("codepuppy-host-worker"),
+            registration,
+            catalog,
+            start_account: account,
+            trusted: None,
         };
         core.load_custom_providers();
         let snapshot = core.settings.shared_snapshot();
@@ -1134,6 +1658,8 @@ impl DesktopHost {
                 presented: None,
                 rendered_generation: 0,
                 wave2: WindowWave2::default(),
+                approval_outcome: None,
+                job_error: None,
             },
         );
         core.generation += 1;
@@ -1268,7 +1794,9 @@ impl DesktopHost {
     pub fn replace_registration(&self, source: Box<dyn RegistrationSource>) -> Result<ModelsSnapshot, ModelsError> {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
-        core.models.replace_source(source).cloned()
+        let source: Arc<dyn RegistrationSource> = Arc::from(source);
+        core.registration = Arc::clone(&source);
+        core.models.replace_source(Box::new(SharedRegistration(source))).cloned()
     }
 
     /// Selects the surface whose navigation tab is `key`.
@@ -1279,15 +1807,7 @@ impl DesktopHost {
     }
 
     pub fn set_surface(&self, window: WindowId, surface: Surface) {
-        let mut core = self.core.borrow_mut();
-        let Some(state) = core.windows.get_mut(&window) else { return };
-        let before = state.summary.surface;
-        state.summary.surface = surface;
-        core.generation += 1;
-        if before.mode() != surface.mode() {
-            // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
-            core.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
-        }
+        self.core.borrow_mut().switch_surface(window, surface);
     }
 
     /// Runs a closed command in `window`.
@@ -1535,6 +2055,21 @@ impl DesktopHost {
         self.core.borrow().windows.get(&window).map(|state| state.section)
     }
 
+    /// The Customization Center channel `window` shows, with the entry selected in it.
+    pub fn customization_choice(
+        &self,
+        window: WindowId,
+    ) -> Option<(feature_customization::CustomizationChannel, Option<feature_customization::ItemRef>)> {
+        let core = self.core.borrow();
+        let state = core.windows.get(&window)?;
+        Some((state.wave2.customization.channel, state.wave2.customization.selected.clone()))
+    }
+
+    /// The automation selected on `window`'s automations page.
+    pub fn selected_automation(&self, window: WindowId) -> Option<codepuppy_contracts::entities::AutomationId> {
+        self.core.borrow().windows.get(&window).and_then(|state| state.wave2.automation.clone())
+    }
+
     /// The window's unsaved memory text, typed by the user.
     pub fn set_memory_draft(&self, window: WindowId, text: &str) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
@@ -1606,11 +2141,13 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.wave1.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
-        // Every queued settings and memory write lands before the writers count as drained.
+        // Every queued settings, memory, policy, approval, automation and endpoint write lands
+        // before the writers count as drained.
         let ready = core.writer.finish();
         core.absorb(ready);
         let ready = core.wave1.memory.finish();
         core.absorb_memory(ready);
+        core.finish_jobs();
         core.wave1.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
         core.generation += 1;
         Ok(generation)
@@ -1660,6 +2197,10 @@ impl DesktopHost {
                 core.absorb(ready);
                 let ready = core.wave1.memory.finish();
                 core.absorb_memory(ready);
+                core.finish_jobs();
+                // The extensions ledger is a database the host holds open: it is closed before the
+                // wipe, so nothing of it survives or is written back, and opened clean after.
+                core.wave2.extensions = core.open_extensions(core.wave2.packages_source.unopened());
                 let removed = core.wave1.wiper.wipe(&authorization).is_ok();
                 core.reset_after_data_clear();
                 removed
@@ -1692,7 +2233,6 @@ impl DesktopHost {
 
     /// Forwards a model picker action to the models domain; the search text stays in the window.
     pub fn picker_action(&self, window: WindowId, action: PickerAction) -> Result<(), HostError> {
-        use codepuppy_models::custom_providers::CustomProviderEdit;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
@@ -1707,12 +2247,10 @@ impl DesktopHost {
             PickerAction::SelectVariant(variant) => {
                 core.models.apply(ModelsCommand::SelectVariant(variant)).ok();
             }
-            PickerAction::ToggleCustomProvider { provider_id, enabled } => {
-                let edit = CustomProviderEdit::SetEnabled { provider_id, enabled };
-                core.models.apply(ModelsCommand::EditCustomProviders(edit))?;
-            }
+            PickerAction::ToggleCustomProvider { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            // The removal is saved on the background worker; the models list follows the saved file.
             PickerAction::RemoveCustomProvider(provider_id) => {
-                core.models.apply(ModelsCommand::EditCustomProviders(CustomProviderEdit::Remove(provider_id)))?;
+                core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider_id))?;
             }
             // Adding an endpoint needs its editor, which no page offers in this build.
             PickerAction::AddCustomProvider => return Err(HostError::NotConnected(Command::ModelsCustomAdd)),
@@ -1720,27 +2258,66 @@ impl DesktopHost {
         Ok(())
     }
 
-    /// Adds, replaces or removes a custom endpoint in the models domain.
-    pub fn edit_custom_providers(
-        &self,
-        edit: codepuppy_models::custom_providers::CustomProviderEdit,
-    ) -> Result<ModelsSnapshot, HostError> {
+    /// Adds, replaces, removes or switches a custom endpoint and waits until the endpoint document
+    /// is saved: the models domain only takes a list that is on disk. A refused edit writes nothing.
+    pub fn edit_custom_providers(&self, edit: CustomProviderEdit) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
-        Ok(core.models.apply(ModelsCommand::EditCustomProviders(edit))?.clone())
+        match edit {
+            CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            CustomProviderEdit::SetCredential { .. } => {
+                // A key flag follows the BYOK key table; it is never edited by hand.
+                return Err(HostError::Models(ModelsError::CustomProvider(
+                    codepuppy_models::custom_providers::CustomProviderError::NotLoaded,
+                )));
+            }
+            edit => {
+                core.submit_custom_edit(None, edit)?;
+                core.finish_jobs();
+                if let Some(error) = core.wave2.custom_error.clone() {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(core.models.snapshot().clone())
+    }
+
+    /// Why the last custom endpoint save failed, if it did.
+    pub fn custom_providers_error(&self) -> Option<HostError> {
+        self.core.borrow().wave2.custom_error.clone()
     }
 
     /// A press on the conversation page.
     pub fn conversation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
+        let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_conversation::intent_action(&core.conversation_props(window, state), intent)
+            let props = core.conversation_props(window, state);
+            let scroll = feature_conversation::scroll_intent(&props, intent);
+            (scroll, feature_conversation::intent_action(&props, intent))
         };
+        if let Some(scroll) = scroll {
+            return self.scroll_conversation(window, scroll);
+        }
         match action {
             Some(action) => self.conversation_action(window, action),
             None => Ok(()),
         }
+    }
+
+    /// Moves `window`'s view of its chat's history. The position is kept for this window and
+    /// session, so it outlives a switch to another page; [`TimelineScroll::Latest`] follows new
+    /// messages again.
+    pub fn scroll_conversation(&self, window: WindowId, scroll: TimelineScroll) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+        let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let page = core.conversation_props(window, state).scrolled(scroll);
+        let anchor = conversation_binding::session_anchor(core.session.snapshot(), &session, page);
+        let viewport = ViewportKey { window, session };
+        core.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
+        core.generation += 1;
+        Ok(())
     }
 
     /// Forwards a conversation page action. Drafts and sends go the same way as on the models
@@ -1789,28 +2366,41 @@ impl DesktopHost {
                 return Ok(());
             }
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
-            ConversationAction::AnswerApproval(answer) => return self.answer_approval(window, answer).map(|_| ()),
+            // A press queues the decision; its policy rule, journal and reply are written off the
+            // frame and the card leaves at once.
+            ConversationAction::AnswerApproval(answer) => return self.submit_approval(window, answer),
         };
         self.models_action(window, models_action)
     }
 
-    /// Answers the oldest approval request of the chat `window` shows. "Always" is remembered for
-    /// the project of the chat's workspace, saved before the single `once` reply.
+    /// Answers the oldest approval request of the chat `window` shows and waits for the decision.
+    /// "Always" is remembered for the project of the chat's workspace, saved before the single
+    /// `once` reply. Never from a press handler: a press queues the same decision instead.
     pub fn answer_approval(
         &self,
         window: WindowId,
         answer: ApprovalAnswer,
     ) -> Result<Option<ApprovalReceipt>, HostError> {
+        self.submit_approval(window, answer)?;
+        let mut core = self.core.borrow_mut();
+        core.finish_jobs();
+        let state = core.windows.get_mut(&window).ok_or(ApprovalError::Unknown)?;
+        state.job_error = None;
+        Ok(state.approval_outcome.take().ok_or(ApprovalError::Unknown)??)
+    }
+
+    /// Queues the decision of `window`'s approval card on the background worker. The press decides
+    /// the card this window drew; a window that never drew one decides the oldest request of its
+    /// chat. A card that has gone decides nothing.
+    fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-        // The press decides the card this window drew; a window that never drew one decides the
-        // oldest request of its chat. A card that has gone decides nothing.
         let target = match core.windows.get(&window).and_then(|state| state.presented.as_ref()) {
             Some(presented) => presented.approval.clone().ok_or(ApprovalError::Unknown)?,
             None => core
                 .wave2
-                .approvals
+                .approvals_view
                 .first_for(&session)
                 .map(PendingApproval::presented)
                 .ok_or(ApprovalError::Unknown)?,
@@ -1825,18 +2415,31 @@ impl DesktopHost {
         };
         let account = core.wave1.account.as_ref().and_then(|account| account.service.snapshot().account.clone());
         core.mark(StartupMilestone::InputReady);
+        let desk = Arc::clone(&core.wave2.approvals);
+        let policy = core.wave2.policy.clone();
+        let replies = core.wave2.replies.clone();
+        let protected = core.wave2.protected.clone();
+        let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
+        // The card goes at once; the worker's view replaces this one when the decision settled.
+        core.wave2.approvals_view.pending.retain(|pending| pending.request != target.request);
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.job_error = None;
+        }
         core.generation += 1;
-        let directory = LocalDirectoryApprovals { stores: &core.wave2.policy, account: account.clone() };
-        let context = DecisionContext { account };
-        let stores = DecisionStores {
-            policy: &core.wave2.policy,
-            replies: core.wave2.replies.as_ref(),
-            directory: &directory,
-            protected: &core.wave2.protected,
-        };
-        let receipt =
-            core.wave2.approvals.decide(&target, choice, &context, &stores, core.clock.as_ref(), core.ids.as_ref())?;
-        Ok(receipt)
+        core.submit_job(Some(window), move || {
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
+            let context = DecisionContext { account };
+            let stores = DecisionStores {
+                policy: &policy,
+                replies: replies.as_ref(),
+                directory: &directory,
+                protected: &protected,
+            };
+            let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            HostOutcome::Approval { result: Some(result), view: Box::new(ApprovalsView::of(&desk)) }
+        });
+        Ok(())
     }
 
     /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a
@@ -1871,21 +2474,24 @@ impl DesktopHost {
         if facts.workspace_directory.as_ref().is_some_and(|directory| !core.wave2.roots.is_open(directory)) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
+        // Every queued decision lands before the desk takes a new request.
+        core.finish_jobs();
         let fence = core.fence();
         let clock = Arc::clone(&core.clock);
-        core.wave2.approvals.ask(request, session, facts, title.to_owned(), fence, clock.as_ref())?;
+        core.desk().ask(request, session, facts, title.to_owned(), fence, clock.as_ref())?;
+        core.publish_approvals();
         core.generation += 1;
         Ok(())
     }
 
     /// Approval requests waiting for the user, oldest first.
     pub fn pending_approvals(&self) -> Vec<PendingApproval> {
-        self.core.borrow().wave2.approvals.pending().to_vec()
+        self.core.borrow().wave2.approvals_view.pending.clone()
     }
 
     /// The approval receipts and pending requests of the permissions domain.
     pub fn permissions_snapshot(&self) -> codepuppy_permissions::Snapshot {
-        self.core.borrow().wave2.approvals.service().snapshot().clone()
+        self.core.borrow().wave2.approvals_view.snapshot.clone()
     }
 
     /// Engine controls sent so far, with their outcome, oldest first.
@@ -1941,6 +2547,8 @@ impl DesktopHost {
     pub fn set_trusted_tool_bindings(&self, bindings: TrustedBindingSet) {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
+        // Kept so a data clear's fresh session domain trusts the same bindings.
+        core.trusted = Some(bindings.clone());
         core.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
     }
 
@@ -2097,15 +2705,16 @@ impl DesktopHost {
         }
     }
 
-    /// Forwards an automations page action to the automation domain. A run's report opens
-    /// read-only in the window's preview pane; reopening it never runs anything again.
+    /// Forwards an automations page action to the automation domain. A change is written to the
+    /// run ledger on the background worker, so the press never waits for the disk; its failure
+    /// shows on the page. A run's report opens read-only in the window's preview pane; reopening
+    /// it never runs anything again.
     pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
         let report = {
             let mut guard = self.core.borrow_mut();
             let core = &mut *guard;
-            let ids = Arc::clone(&core.ids);
-            let clock = Arc::clone(&core.clock);
             let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+            state.job_error = None;
             core.generation += 1;
             match action {
                 AutomationAction::Select(id) => {
@@ -2113,18 +2722,18 @@ impl DesktopHost {
                     return Ok(());
                 }
                 AutomationAction::SetEnabled { id, enabled } => {
-                    core.wave2.automations.set_enabled(&id, enabled, ids.as_ref(), clock.as_ref())?;
+                    core.automation_job(window, move |host, ids, clock| host.set_enabled(&id, enabled, ids, clock));
                     return Ok(());
                 }
                 AutomationAction::RunNow(id) => {
-                    core.wave2.automations.run_now(&id, ids.as_ref(), clock.as_ref())?;
+                    core.automation_job(window, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
                     return Ok(());
                 }
                 AutomationAction::CancelRun(run) => {
-                    core.wave2.automations.cancel(&run, ids.as_ref(), clock.as_ref())?;
+                    core.automation_job(window, move |host, ids, clock| host.cancel(&run, ids, clock).map(|_| ()));
                     return Ok(());
                 }
-                AutomationAction::OpenRunReport(run) => core.wave2.automations.open_report(&run)?,
+                AutomationAction::OpenRunReport(run) => core.wave2.automation_view.open_report(&run)?,
             }
         };
         self.open_preview(window, report)
@@ -2132,26 +2741,17 @@ impl DesktopHost {
 
     /// Adds or replaces an automation.
     pub fn upsert_automation(&self, task: codepuppy_automation::AutomationTask) -> Result<(), HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.generation += 1;
-        Ok(core.wave2.automations.upsert(task, core.ids.as_ref(), core.clock.as_ref())?)
+        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.upsert(task, ids, clock))?)
     }
 
     /// Starts every due automation slot.
     pub fn tick_automations(&self) -> Result<usize, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.generation += 1;
-        Ok(core.wave2.automations.tick(core.ids.as_ref(), core.clock.as_ref())?)
+        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.tick(ids, clock))?)
     }
 
     /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
     pub fn advance_automation(&self, run: &AutomationRunId) -> Result<codepuppy_automation::RunPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.generation += 1;
-        Ok(core.wave2.automations.advance(run, core.ids.as_ref(), core.clock.as_ref())?)
+        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.advance(run, ids, clock))?)
     }
 
     /// The engine reported how a run's turn ended.
@@ -2160,19 +2760,16 @@ impl DesktopHost {
         run: &AutomationRunId,
         outcome: codepuppy_automation::TurnOutcome,
     ) -> Result<codepuppy_automation::RunPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.generation += 1;
-        Ok(core.wave2.automations.settle(run, outcome, core.ids.as_ref(), core.clock.as_ref())?)
+        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.settle(run, outcome, ids, clock))?)
     }
 
     pub fn automation_snapshot(&self) -> Option<codepuppy_automation::Snapshot> {
-        self.core.borrow().wave2.automations.snapshot()
+        self.core.borrow().wave2.automation_view.snapshot()
     }
 
     /// Unfinished runs the start reconciled.
     pub fn automation_recovered(&self) -> Vec<codepuppy_automation::RecoveredRun> {
-        self.core.borrow().wave2.automations.recovered().to_vec()
+        self.core.borrow().wave2.automation_view.recovered().to_vec()
     }
 
     /// Sends one first-party cloud tool call. A billable call is ledgered before it leaves; an
@@ -2345,6 +2942,7 @@ impl DesktopHost {
                     core.preview(codepuppy_preview::Command::Forward { window })?;
                     return Ok(());
                 }
+                // Listing a folder needs a directory-listing adapter, which no adapter crate offers yet.
                 WorkspaceAction::ChooseDirectory
                 | WorkspaceAction::CloseWorkspace
                 | WorkspaceAction::ToggleFolder { .. } => {
@@ -2364,6 +2962,28 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
         core.wave2.workspace_facts.insert(workspace, facts);
+    }
+
+    /// A PTY backend reported whether the terminal of `lease` runs. Until one does, a terminal
+    /// shows as not running.
+    pub fn report_terminal(&self, lease: LeaseId, running: bool) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        if running {
+            core.wave2.running_terminals.insert(lease);
+        } else {
+            core.wave2.running_terminals.remove(&lease);
+        }
+    }
+
+    /// The user agreed to upload the attachment with this digest to the cloud under the current
+    /// account. A dispatch carrying it is refused until this is recorded; another account's
+    /// consent does not count.
+    pub fn grant_upload_consent(&self, digest: codepuppy_contracts::primitives::Sha256Digest) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        let epoch = core.wave1.published_epoch;
+        core.wave2.cloud.consents.grant(epoch, digest);
     }
 
     /// A press on the settings page.
@@ -2423,8 +3043,13 @@ impl DesktopHost {
             ModelsAction::DeleteBackward => return Ok(models_binding::delete_backward(&mut core.session, &key)?),
             ModelsAction::Reconcile => {
                 let prompts = core.prompts.as_deref();
-                if models_binding::reconcile(&mut core.session, &key, prompts)? == Some(ReconcileOutcome::Accepted) {
+                if let Some(Reconciled { outcome: ReconcileOutcome::Accepted, session }) =
+                    models_binding::reconcile(&mut core.session, &key, prompts)?
+                {
                     core.mark(StartupMilestone::FirstMessageAdmitted);
+                    if let Some(session) = session {
+                        core.bind_new_session(window, &key, session);
+                    }
                 }
                 return Ok(());
             }
@@ -2450,8 +3075,10 @@ impl DesktopHost {
                 if let Some(state) = core.windows.get_mut(&window) {
                     state.transient = None;
                 }
-                if admitted {
+                if let Some(session) = admitted {
                     core.mark(StartupMilestone::FirstMessageAdmitted);
+                    // The first send of a new chat started this session; the window now shows it.
+                    core.bind_new_session(window, &key, session);
                 }
             }
         }
@@ -2542,7 +3169,9 @@ impl DesktopHost {
         let ready = core.writer.drain();
         let settings = core.absorb(ready);
         let ready = core.wave1.memory.drain();
-        core.absorb_memory(ready) || settings
+        let memory = core.absorb_memory(ready);
+        let ready = core.worker.drain();
+        core.absorb_jobs(ready) || memory || settings
     }
 
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.
@@ -2557,11 +3186,22 @@ impl DesktopHost {
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
+        self.core.borrow_mut().finish_jobs();
     }
 
     /// Memory jobs queued and not yet absorbed.
     pub fn pending_memory_jobs(&self) -> usize {
         self.core.borrow().wave1.memory.pending()
+    }
+
+    /// Policy, approval, automation, custom endpoint and preview jobs queued and not yet absorbed.
+    pub fn pending_background_jobs(&self) -> usize {
+        self.core.borrow().worker.pending()
+    }
+
+    /// Why the last background job of `window`'s press failed, if it did.
+    pub fn job_error(&self, window: WindowId) -> Option<HostError> {
+        self.core.borrow().windows.get(&window).and_then(|state| state.job_error.clone())
     }
 
     /// The settings text field `focused` names in `window`, when the window shows the settings
@@ -2793,7 +3433,7 @@ impl DesktopHost {
             .get(&window)
             .and_then(|state| state.chat.as_ref())
             .and_then(|chat| chat.session.as_ref())
-            .and_then(|session| core.wave2.approvals.first_for(session))
+            .and_then(|session| core.wave2.approvals_view.first_for(session))
             .map(PendingApproval::presented);
         let Some(state) = core.windows.get_mut(&window) else {
             // A closed window draws nothing until Rune drops it.

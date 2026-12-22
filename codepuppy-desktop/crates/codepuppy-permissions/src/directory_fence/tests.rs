@@ -236,12 +236,22 @@ fn protected_locations_are_refused_whatever_the_scope() {
 }
 
 #[test]
-fn a_directory_around_a_protected_root_is_told_from_a_protected_place() {
+fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
     let protected = ProtectedRoots::new(vec![dir("/Users/a/data")]);
-    for (path, above) in
-        [("/Users/a", true), ("/", true), ("/Users/a/data", false), ("/Users/a/data/x", false), ("/Users/ab", false)]
-    {
-        assert_eq!(protected.lies_above(path), above, "{path}");
+    let writable = [dir("/Users/a/work"), dir("/Users/a/data/scratch")];
+    for (path, standing) in [
+        ("/Users/a/work", WriteStanding::Writable),
+        ("/Users/a/work/src/new.rs", WriteStanding::Writable),
+        ("/Users/a/data/scratch/x", WriteStanding::Writable),
+        ("/Users/a/data", WriteStanding::Protected),
+        ("/Users/a/data/state/x", WriteStanding::Protected),
+        ("/Users/a/work/.git/hooks", WriteStanding::Protected),
+        ("/Users/a", WriteStanding::AroundProtected),
+        ("/", WriteStanding::AroundProtected),
+        ("/Users/a/workshop", WriteStanding::Outside),
+        ("/Users/ab", WriteStanding::Outside),
+    ] {
+        assert_eq!(protected.standing(path, &writable), standing, "{path}");
     }
 }
 

@@ -1,7 +1,13 @@
-//! Approval use cases: the desk takes engine requests and decides presses on the background lane.
+//! Approval use cases: the desk takes engine requests and decides presses on the background lane. The
+//! connections the egress proxy holds get their cards here, and a running engine its answers about
+//! writing outside the workspace.
 
-use codepuppy_permissions::fingerprint::ApprovalFacts;
+use codepuppy_engine::sidecar_wire::{
+    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteScopeReply, WriteScopeRequest,
+};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 
+use super::approval_desk::{ApprovalAsker, ComputerUse, EgressDesk, SidecarWrites, WriteFence};
 use super::*;
 
 impl HostCore {
@@ -19,6 +25,11 @@ impl HostCore {
     /// Nothing shown under the earlier identity can be decided any more, so the published requests
     /// go at once. A lane that cannot take the advance now gets it again on the next poll.
     pub(super) fn advance_approval_fence(&mut self, fence: EpochFence) {
+        // Computer use ends now, not after the decisions queued before. While one of them holds the
+        // desk, the advance that follows it ends what is left.
+        if let Ok(desk) = self.approvals.desk.try_lock() {
+            desk.computer_use().fence_changed(&fence);
+        }
         self.approvals.view.pending.clear();
         self.approvals.fence_due = Some(fence);
         self.submit_due_fence();
@@ -41,9 +52,10 @@ impl HostCore {
     }
 
     /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
+    /// Without one the desk is current, so its cards are brought up to date.
     pub(super) fn submit_due_fence(&mut self) {
         if self.approvals.fence_due.is_none() {
-            return;
+            return self.follow_desk();
         }
         let advance = self.fence_advance();
         // The job is tagged with the fence it advances to, which is the current one.
@@ -51,6 +63,84 @@ impl HostCore {
         if self.submit_job(None, HostJob::FenceAdvance, work).is_ok() {
             self.approvals.fence_due = None;
         }
+    }
+
+    /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
+    /// of those that no longer wait, and answers what the user allowed for the session already. While
+    /// a decision is on its way the desk is its own: the next poll looks again.
+    fn follow_desk(&mut self) {
+        if self.tasks.pending() > 0 {
+            return;
+        }
+        let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
+        let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
+        let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let (changed, covered) = {
+            let mut desk = self.desk();
+            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.covered_by_session(clock.as_ref()))
+        };
+        if changed {
+            self.publish_approvals();
+            self.generation += 1;
+        }
+        if let Some(target) = covered {
+            // A lane that cannot take it now leaves the card, and the next poll tries again.
+            self.submit_decision(None, target, ApprovalChoice::UnderSession).ok();
+        }
+    }
+
+    /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
+    fn presented_card(&self, window: WindowId) -> Result<(SessionId, PresentedApproval), HostError> {
+        let session = self.chat_session(window).ok_or(HostError::NoChatSession)?;
+        let target = match self.windows.get(&window).and_then(|state| state.presented.as_ref()) {
+            Some(presented) => presented.approval.clone().ok_or(ApprovalError::Unknown)?,
+            None => {
+                self.approvals.view.first_for(&session).map(PendingApproval::presented).ok_or(ApprovalError::Unknown)?
+            }
+        };
+        // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
+        if !target.fence.admits(&self.fence()) {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
+        Ok((session, target))
+    }
+
+    /// Queues the decision `choice` about `target` on the background lane.
+    fn submit_decision(
+        &mut self,
+        window: Option<WindowId>,
+        target: PresentedApproval,
+        choice: ApprovalChoice,
+    ) -> Result<(), HostError> {
+        let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
+        let desk = Arc::clone(&self.approvals.desk);
+        let policy = self.approvals.policy.clone();
+        let replies = self.approvals.replies.clone();
+        let protected = Arc::clone(&self.approvals.protected);
+        let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
+        let request = target.request.clone();
+        self.submit_job(window, HostJob::Approval, move || {
+            let protected = protected();
+            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
+            let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
+            let context = DecisionContext { account };
+            let stores = DecisionStores {
+                policy: &policy,
+                replies: replies.as_ref(),
+                directory: &directory,
+                protected: &protected,
+            };
+            let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
+        })?;
+        // Accepted: the card goes at once and the lane's view replaces this one when the decision
+        // settled. A refused press keeps the card, so the user can answer it again.
+        self.approvals.view.pending.retain(|pending| pending.request != request);
+        if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
+            state.approval_outcome = None;
+        }
+        self.generation += 1;
+        Ok(())
     }
 
     /// Whether a request with `facts` from the engine of `source` can be decided here: that engine is
@@ -142,57 +232,69 @@ impl DesktopHost {
     /// the card this window drew; a window that never drew one decides the oldest request of its
     /// chat. A card that has gone decides nothing.
     pub(super) fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-        let target = match core.windows.get(&window).and_then(|state| state.presented.as_ref()) {
-            Some(presented) => presented.approval.clone().ok_or(ApprovalError::Unknown)?,
-            None => {
-                core.approvals.view.first_for(&session).map(PendingApproval::presented).ok_or(ApprovalError::Unknown)?
-            }
-        };
-        // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
-        if !target.fence.admits(&core.fence()) {
-            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
-        }
+        let core = &mut *self.core.borrow_mut();
+        let (session, target) = core.presented_card(window)?;
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
+            // A held connection belongs to no project: its site is allowed wherever the user works.
+            ApprovalAnswer::AllowAlways if target.asker == ApprovalAsker::Egress => ApprovalChoice::AlwaysEverywhere,
             ApprovalAnswer::AllowAlways => {
                 let (project, workspace) = core.remembered_in(window, &session, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
             }
         };
-        let account = core.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
         core.mark(StartupMilestone::InputReady);
-        let desk = Arc::clone(&core.approvals.desk);
-        let policy = core.approvals.policy.clone();
-        let replies = core.approvals.replies.clone();
-        let protected = Arc::clone(&core.approvals.protected);
-        let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
-        let request = target.request.clone();
-        core.submit_job(Some(window), HostJob::Approval, move || {
-            let protected = protected();
-            let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
-            let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
-            let context = DecisionContext { account };
-            let stores = DecisionStores {
-                policy: &policy,
-                replies: replies.as_ref(),
-                directory: &directory,
-                protected: &protected,
-            };
-            let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
-            HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
-        })?;
-        // Accepted: the card goes at once and the lane's view replaces this one when the decision
-        // settled. A refused press keeps the card, so the user can answer it again.
-        core.approvals.view.pending.retain(|pending| pending.request != request);
-        if let Some(state) = core.windows.get_mut(&window) {
-            state.approval_outcome = None;
+        core.submit_decision(Some(window), target, choice)
+    }
+
+    /// Allows computer use for the chat `window` shows, answering its computer-use card: later requests
+    /// of that chat are answered without asking, until it is stopped ([`Self::computer_use`]), an hour
+    /// has passed, the screen is locked, or the account or engine changes. Queued like a press.
+    pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
+        let core = &mut *self.core.borrow_mut();
+        let (_, target) = core.presented_card(window)?;
+        let computer_use = |pending: &&PendingApproval| {
+            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
+        };
+        if core.approvals.view.pending.iter().find(computer_use).is_none() {
+            return Err(ApprovalError::Unknown.into());
         }
-        core.generation += 1;
-        Ok(())
+        core.submit_decision(Some(window), target, ApprovalChoice::Session)
+    }
+
+    /// What the user allowed the computer-use driver. The driver asks it before every call, and
+    /// stopping it takes effect at once. Take the handle once: it waits for no decision.
+    pub fn computer_use(&self) -> ComputerUse {
+        self.core.borrow().desk().computer_use().clone()
+    }
+
+    /// Asks about the connections `egress` holds in the chats on screen.
+    pub fn serve_egress(&self, egress: Arc<EgressDesk>) {
+        self.core.borrow().desk().serve_egress(egress);
+    }
+
+    /// What answers a running engine about writing outside its workspace, for the threads that serve it.
+    pub fn sidecar_writes(&self) -> SidecarWrites {
+        SidecarWrites::new(Arc::clone(&self.core.borrow().approvals.protected))
+    }
+
+    /// Whether the engine that runs under `fence` may write the path it asks about.
+    pub fn answer_sidecar_write_probe(
+        &self,
+        probe: &WorkspaceWriteProbe,
+        fence: Option<&WriteFence>,
+    ) -> WorkspaceWriteProbeReply {
+        self.sidecar_writes().write_probe(probe, fence)
+    }
+
+    /// What it takes for the engine that runs under `fence` to write each path it asks about.
+    pub fn answer_sidecar_write_scope(
+        &self,
+        request: &WriteScopeRequest,
+        fence: Option<&WriteFence>,
+    ) -> WriteScopeReply {
+        self.sidecar_writes().write_scope(request, fence)
     }
 
     /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a

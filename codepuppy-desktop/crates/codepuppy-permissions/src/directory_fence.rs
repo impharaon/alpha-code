@@ -74,10 +74,23 @@ impl ProtectedRoots {
         })
     }
 
-    /// Whether `dir` holds a protected root: the user's home around the data root, say. Granting it
-    /// would open that root, though the directory itself is no protected place.
-    pub fn lies_above(&self, dir: &str) -> bool {
-        self.roots.iter().any(|root| root.as_str() != dir && path_within(root.as_str(), dir))
+    /// Where `path`, a real path, stands under a fence that opens `writable`. A root opened inside a
+    /// protected one, as the engine's own storage in the data root, is writable; `.git` internals
+    /// never are.
+    pub fn standing(&self, path: &str, writable: &[CanonicalDirectory]) -> WriteStanding {
+        let nearest = |roots: &[CanonicalDirectory]| {
+            roots.iter().map(CanonicalDirectory::as_str).filter(|root| path_within(path, root)).map(str::len).max()
+        };
+        let (open, closed) = (nearest(writable), nearest(&self.roots));
+        if Self::git_internal(path) || (closed.is_some() && closed > open) {
+            WriteStanding::Protected
+        } else if open.is_some() {
+            WriteStanding::Writable
+        } else if self.roots.iter().any(|root| path_within(root.as_str(), path)) {
+            WriteStanding::AroundProtected
+        } else {
+            WriteStanding::Outside
+        }
     }
 
     /// True when granting `target` would let fenced code write a protected location: the target
@@ -90,6 +103,18 @@ impl ProtectedRoots {
             || Self::git_internal(&target.requested_path)
             || self.roots.iter().any(|root| path_within(dir, root.as_str()) || path_within(root.as_str(), dir))
     }
+}
+
+/// Where a path stands under the fence of a running engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WriteStanding {
+    Writable,
+    /// Inside a protected location; no answer opens it.
+    Protected,
+    /// It holds a protected location, as the user's home does: granting it would open that one too.
+    AroundProtected,
+    /// The fence keeps it closed until the user grants it.
+    Outside,
 }
 
 /// The fence, the folder-rule store and the file-system identity check.

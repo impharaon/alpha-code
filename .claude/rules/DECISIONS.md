@@ -54,6 +54,7 @@
 | [ADR-056](adrs/ADR-056-frontend-sovereignty-and-module-graph.md) | 前端唯一权威与单向模块图（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
 | [ADR-057](adrs/ADR-057-headless-design-system-and-ratchet-gate.md) | 无头设计系统与机械棘轮门禁（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
 | [ADR-058](adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) | 原生视图协调、单一预览源与时间线富块（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
+| [ADR-059](adrs/ADR-059-native-runtime-lifecycle.md) | Rust 原生桌面的轻量启动、按需加载与连接生命周期 | accepted | 2026-12-21 |
 
 > 🔒 **编号预留**:产品所有权专项(见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2) §5)预留的 ADR-027/ADR-028 均已于 2026-07-12 按号落笔,预留清空;新 ADR 从 ADR-032 起编号。
 

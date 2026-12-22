@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
@@ -17,6 +17,8 @@ import { checkFoundation, type FoundationInputs } from "../../../../scripts/nati
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
 import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/native-architecture/g8"
+import { checkG9, collectG9Violations, readG9Options, T12_EVIDENCE, type G9Options } from "../../../../scripts/native-architecture/g9"
+import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "../../../../scripts/native-architecture/g10"
 import {
   checkG11Native,
   collectG11Violations,
@@ -1280,11 +1282,17 @@ const CITING_FILES = [
   "scripts/native-architecture/README.md",
   "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
   "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
+  "docs/verification/2026-12-22-t09-t23-candidate-g10/README.md",
+  "docs/verification/2026-12-22-t12-rust-ai-sdk-g9/README.md",
 ]
 
 test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence cite only decisions in force", () => {
   const files = readG11Files(repoRoot)
   for (const file of CITING_FILES) expect(files.has(file), file).toBe(true)
+  // No record of the native upgrade is left out, whichever task wrote it.
+  const records = readdirSync(join(repoRoot, "docs/verification")).filter(name => name.startsWith("2026-12-22-"))
+  expect(records.length).toBeGreaterThanOrEqual(5)
+  for (const record of records) expect(files.has("docs/verification/" + record + "/README.md"), record).toBe(true)
   expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
 
   for (const [citation, problem] of [
@@ -1371,7 +1379,8 @@ print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
 })
 
 // ---------------------------------------------------------------------------------------------------------------
-// G6, G7 and G8 judge the real composition, runtime and page sources: every case below mutates a copy of the real tree.
+// G6 to G10 judge the real composition, runtime, page and origin sources and the committed evidence: every case below
+// mutates a copy of the real tree.
 
 const PRODUCTION = "apps/desktop/src/composition/production.rs"
 const PROFILES = "apps/desktop/src/composition/profiles.rs"
@@ -1862,3 +1871,128 @@ test.if(hasRealWorkspace)("G8: the real journeys count only while their target r
   ]
   for (const [apply, expected] of cases) expect(() => checkG8(apply(realSources()), rules), String(expected)).toThrow(expected)
 })
+
+const realG9 = () => readG9Options(repoRoot)
+const g9Of = (options: G9Options) => collectG9Violations(options).violations.map(item => item.message)
+/** The real origins with other sources, as the workspace and as the list of manifests. */
+const originsWith = (apply: Mutation): G9Options => {
+  const options = realG9()
+  const files = apply(new Map(options.files))
+  const prefix = options.policy.workspace + "/"
+  const raw = (file: string, was: string) => (file.startsWith(prefix) ? files.get(file.slice(prefix.length)) : undefined) ?? was
+  return { ...options, files, manifests: options.manifests.map(item => ({ ...item, raw: raw(item.file, item.raw) })) }
+}
+
+test.if(hasRealWorkspace)("G9: the real desktop links, loads and calls no model of its own, and the T12 receipt is current", () => {
+  const { classes, desktop, sources } = checkG9(realG9())
+  expect({ classes, desktop }).toEqual({ classes: { desktop: 24, upstream: inventory.manifests.filter(item => existsSync(join(repoRoot, item.path))).length, engineNative: 0 }, desktop: 23 })
+  expect(sources).toBeGreaterThan(300)
+})
+
+test.if(hasRealWorkspace)("G9: a link, a loader, a second revision or a model call in the real sources fails at its place", () => {
+  const cases: Array<[name: string, apply: Mutation, expected: RegExp]> = [
+    ["the SDK declared under another name", appendSource("crates/codepuppy-models/Cargo.toml", '[target."cfg(unix)".dependencies]\nsdk = { package = "opencode-ai", version = "*" }'),
+      /resolved-dependency-closure: crates\/codepuppy-models\/Cargo\.toml declares engine-only opencode-ai as sdk/],
+    ["a library loaded by name", appendSource("apps/desktop/src/composition/managed_engine.rs", "fn load() {\n    libloading::Library::new(\"sdk.node\");\n}"),
+      /actual-loader: codepuppy-desktop\/apps\/desktop\/src\/composition\/managed_engine\.rs:\d+ uses libloading/],
+    ["the engine-native module named by the desktop", appendSource("apps/desktop/src/bootstrap.rs", 'const MODULE: &str = "engine/codepuppy_engine_native.node";'),
+      /actual-loader: codepuppy-desktop\/apps\/desktop\/src\/bootstrap\.rs:\d+ uses "engine\/codepuppy_engine_native\.node"/],
+    ["a model called from the conversation page", appendSource("features/conversation/src/lib.rs", 'const DIRECT: &str = "https://gateway.test/v1/chat/completions";'),
+      /desktop-model-dispatch: codepuppy-desktop\/features\/conversation\/src\/lib\.rs:\d+ calls a model at \/chat\/completions/],
+    ["Rune resolved to another revision", tree => new Map(tree).set("Cargo.lock", tree.get("Cargo.lock")!.replaceAll("#" + architecture.pins.rune, "#" + "0".repeat(40))),
+      /source-ownership: Cargo\.lock resolves rune[\w-]* to git\+/],
+  ]
+  for (const [name, apply, expected] of cases) {
+    const options = originsWith(apply)
+    expect(g9Of(options), name).toContainEqual(expect.stringMatching(expected))
+    expect(() => checkG9(options), name).toThrow(expected)
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G9: a manifest without an owner, an unregistered native module and a receipt that claims too much fail by name", () => {
+  const added = (file: string, name: string): G9Options => {
+    const options = realG9()
+    return { ...options, manifests: [...options.manifests, { file, raw: `[package]\nname = "${name}"\nversion = "0.0.0"\n` }] }
+  }
+  const claimed = (path: string, value: unknown): G9Options => {
+    const options = realG9()
+    const receipt = JSON.parse(options.evidence.raw!)
+    const keys = path.split(".")
+    const last = keys.pop()!
+    keys.reduce((at, key) => at[key], receipt)[last] = value
+    return { ...options, evidence: { ...options.evidence, raw: JSON.stringify(receipt) } }
+  }
+  const outdated = (): G9Options => {
+    const options = realG9()
+    const [file] = Object.keys(options.evidence.harness)
+    return { ...options, evidence: { ...options.evidence, harness: { ...options.evidence.harness, [file!]: "0" } } }
+  }
+  const cases: Array<[G9Options, string]> = [
+    [added("tools/model-client/Cargo.toml", "model-client"), "manifest-classification: unregistered Cargo manifest outside codepuppy-desktop: tools/model-client/Cargo.toml"],
+    [added("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), "exists while engineNative.registered=false"],
+    [claimed("ac03Status", "production-switched"), 't12-evidence: ac03Status claims "production-switched" while engineNative.registered=false'],
+    [claimed("scenarios.platformGateway.outboundRequests", 2), "t12-evidence: scenarios.platformGateway.outboundRequests is 2, not 1"],
+    [claimed("capabilityInventory.switchAllowed", true), "t12-evidence: the inventory allows a switch with open gaps"],
+    [{ ...realG9(), evidence: { ...realG9().evidence, raw: undefined } }, "t12-evidence: there is no " + T12_EVIDENCE],
+    [outdated(), "changed after the receipt was written"],
+  ]
+  for (const [options, expected] of cases) expect(() => checkG9(options), expected).toThrow(expected)
+}, 20_000)
+
+const realG10 = () => readG10Inputs(repoRoot)
+const g10Of = (tree: Tree, inputs = realG10()) => collectG10Violations(tree, inputs).violations.map(item => item.rule + ": " + item.subject)
+
+test.if(hasRealWorkspace)("G10: the committed candidate evidence holds, and each platform is called only what was seen on it", () => {
+  const { platforms, proofs, tests } = checkG10(realSources(), realG10())
+  expect(platforms).toEqual({ "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" })
+  expect(tests).toBeGreaterThanOrEqual(proofs)
+})
+
+test.if(hasRealWorkspace)("G10: a packaging proof that is gone, hollow or skipped and a renamed package folder fail", () => {
+  const manifest = `name = "${G10_GATE.target}"`
+  const cases: Array<[name: string, apply: Mutation, expected: string[]]> = [
+    ["the target is not registered", edit(DESKTOP_MANIFEST, manifest, 'name = "elsewhere"'), ["gate-test: " + G10_GATE.target]],
+    ["the packaged engine is not run", edit(G10_GATE.file, "#[test]\nfn a_packaged", "#[test]\n#[ignore]\nfn a_packaged"), ["gate-test: " + G10_GATE.target, "proof: bundled-engine"]],
+    ["the developer's variables stay", edit(G10_GATE.file, "command.env_clear()", "command"), ["proof: bundled-engine"]],
+    ["a damaged ledger is not refused", edit(G10_GATE.file, "assert_eq!(ledger.backup(at), Err(PackagesDbError::Integrity));", ""), ["proof: online-backup"]],
+    ["another channel's folder", edit("crates/codepuppy-platform/src/data_root.rs", 'BuildChannel::Beta => "com.tide.codepuppy.native.beta"', 'BuildChannel::Beta => "com.tide.codepuppy.beta"'), ["package-layout: beta"]],
+    ["another entry of the engine", edit("apps/desktop/src/composition/managed_engine.rs", 'engine.join("sidecar.js")', 'engine.join("main.js")'), ["package-layout: sidecar.js"]],
+  ]
+  for (const [name, apply, expected] of cases) {
+    const tree = apply(realSources())
+    expect(g10Of(tree), name).toEqual(expected)
+    expect(() => checkG10(tree, realG10()), name).toThrow("G10 ")
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G10: packaging scripts, release documents and platform claims fail on one defect each", () => {
+  const evidence = "g10-evidence.json"
+  const changed = (part: "scripts" | "evidence", file: string, change: (text: string) => string): G10Inputs => {
+    const inputs = realG10()
+    const was = inputs[part].get(file)!.toString()
+    const text = change(was)
+    expect(text, file).not.toBe(was)
+    return part === "scripts"
+      ? { ...inputs, scripts: new Map(inputs.scripts).set(file, text) }
+      : { ...inputs, evidence: new Map(inputs.evidence).set(file, Buffer.from(text)) }
+  }
+  const claim = (change: (platforms: Record<string, any>) => void) => changed("evidence", evidence, text => {
+    const document = JSON.parse(text)
+    change(document.platforms)
+    return JSON.stringify(document)
+  })
+  const [mac, windows] = ["platform-evidence: macOS-arm64", "platform-evidence: Windows-x64"]
+  const cases: Array<[name: string, inputs: G10Inputs, expected: string[]]> = [
+    ["the builder forgets what it refuses", changed("scripts", "build-candidate.ts", text => text.replaceAll("forbiddenContents(", "skip(")), ["packaging-script: build-candidate.ts"]],
+    ["the builder takes the Electron build", changed("scripts", "build-candidate.ts", text => text + '\nconst host = "packages/ui-mac/out/main/index.js"\n'), ["packaging-script: build-candidate.ts"]],
+    ["a manifest other than the signed one", changed("evidence", "release/codepuppy-release-manifest.json", text => text + " "), ["release: signature", mac]],
+    ["a process left behind", claim(platforms => (platforms["macOS-arm64"].execution.ownedChildrenAfterExit = 1)), [mac]],
+    ["Windows on the word of a Mac", claim(platforms => (platforms["Windows-x64"] = structuredClone(platforms["macOS-arm64"]))), [windows]],
+    ["Windows called ready", claim(platforms => (platforms["Windows-x64"].status = "ready")), [windows]],
+  ]
+  for (const [name, inputs, expected] of cases) {
+    expect(new Set(g10Of(realSources(), inputs)), name).toEqual(new Set(expected))
+    expect(() => checkG10(realSources(), inputs), name).toThrow("G10 ")
+  }
+  expect(() => checkG10(realSources(), { ...realG10(), evidence: new Map() })).toThrow(G10_EVIDENCE)
+}, 20_000)

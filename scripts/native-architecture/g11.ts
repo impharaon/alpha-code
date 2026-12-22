@@ -23,7 +23,8 @@ const INPUTS = [
   ":(glob)codepuppy-desktop/**/*.toml",
   ":(glob)codepuppy-desktop/**/*.md",
   "scripts/native-architecture",
-  "docs/verification/2026-12-22-t06-t07-opencode-267-probe",
+  // Every verification record of the native upgrade: the documents and the machine-readable evidence beside them.
+  ":(glob)docs/verification/2026-12-22-*/**",
 ]
 
 const CLAUSE = "[a-z][a-z0-9-]*"

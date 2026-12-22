@@ -3,19 +3,21 @@
 // state, event and flag (rust-flow.ts), and so are the names, scopes and axes of the resource registry, the capability
 // cache and the per-run invariants. The proof itself is tests/integration/runtime_lifecycle_g7.rs; this gate keeps it
 // registered, unskipped and complete, so dropping a transition, an axis, an invariant or a test fails here.
+// The races of the lifecycle have no list of inputs. RACES names them, and what a test has to do and to assert to settle
+// each one; two of them need a call no window makes, so their proof is a unit test of the registry.
 import assert from "node:assert/strict"
 import type runtimeBenchmarks from "./baseline/runtime-benchmarks.json"
 import type runtimeComponents from "./baseline/runtime-components.json"
 import type runtimeResources from "./baseline/runtime-resources.json"
 import type runtimeTransitions from "./baseline/runtime-transitions.json"
 import { loadCrates, rustIdent } from "./g5"
-import { type GateTest, readGateTests } from "./gate-tests"
+import { type GateTest, readGateTests, readUnitTests } from "./gate-tests"
 import type { checkPolicy } from "./rules"
 import type { Expr, Pattern } from "./rust-expr"
 import { type Place, type Value, ValueFlow } from "./rust-flow"
 import { lineOf } from "./rust-items"
 
-export type G7Rule = "transition" | "resource-kind" | "invalidation-axis" | "zero-per-run" | "gate-test"
+export type G7Rule = "transition" | "resource-kind" | "invalidation-axis" | "zero-per-run" | "gate-test" | "race"
 export type G7Violation = { rule: G7Rule; subject: string; location: string; message: string }
 export type RuntimeInputs = {
   transitions: typeof runtimeTransitions
@@ -27,6 +29,58 @@ type Variant = { name: string; fields: Array<{ name: string; type: string }>; da
 
 const TARGET = "runtime_lifecycle_g7"
 const TEST_FILE = "tests/integration/runtime_lifecycle_g7.rs"
+const REGISTRY = "/src/runtime/resource_registry"
+
+/** A race of ADR-059#runtime: what its test calls or names itself, and the words each of its assertions has to hold.
+ *  Neither the name of the test nor anything a helper does counts. */
+type Race = { subject: string; unit?: true; settles: string; does: string[]; asserts: string[][] }
+const RACES: Race[] = [
+  {
+    subject: "single-flight-shared-acquire", unit: true, settles: "threads that ask for one key at once share one start",
+    does: ["spawn", "acquire_blocking"],
+    asserts: [["handles"], ["stopped", "owned_children_remaining"]],
+  },
+  {
+    subject: "waiter-cancel-partial", settles: "a request that is withdrawn leaves the start, and a lease each, to the others",
+    does: ["cancel_waiter", "waits", "release"],
+    asserts: [["RuntimeState::Starting"], ["poll", "AcquireError::Cancelled"], ["waiting"], ["handle"], ["lease_id"], ["started"]],
+  },
+  {
+    subject: "waiter-cancel-last", settles: "the last request that is withdrawn ends the start, and its late instance is disposed of",
+    does: ["cancel_waiter"],
+    asserts: [["RuntimeState::Stopping"], ["told_to_give_up"], ["owned_children"], ["leases"], ["releases", "RuntimeState::Dormant"], ["poll", "AcquireError::Cancelled"]],
+  },
+  {
+    subject: "idle-expiry-atomic-recheck", unit: true, settles: "an idle limit checks the generation and the leases again before it reclaims",
+    does: ["expire_idle", "release", "acquire"],
+    asserts: [["expire_idle", "TransitionError::StaleGeneration"], ["expire_idle", "TransitionError::StaleGeneration"], ["RuntimeState::Ready"]],
+  },
+  {
+    subject: "stop-timeout-quarantine-no-dual-start", settles: "a stop out of time is quarantined, and nothing starts beside it",
+    does: ["advance_millis", "stop_within_ms"],
+    asserts: [["AcquireError::StopTimedOut"], ["RuntimeState::Degraded", "quarantined"], ["ask", "AcquireError::Quarantined"], ["started", "owned_children"], ["RuntimeState::Dormant"]],
+  },
+  {
+    subject: "account-fence-revokes-late-and-unclaimed", settles: "an account change refuses who still waits, and a late result touches nothing of the new account",
+    does: ["FenceChange::Account"],
+    asserts: [["invalidate"], ["poll", "AcquireError::Fenced"], ["ask", "AcquireError::Fenced"], ["view", "before"], ["view", "is_none"], ["releases", "owned_children"]],
+  },
+  {
+    subject: "window-close-scoped-lease-release", unit: true, settles: "a window that closes gives up its own leases and requests and no other",
+    does: ["release_owned_by"],
+    asserts: [["poll", "AcquireError::Cancelled"], ["RuntimeState::Ready", "leases"]],
+  },
+  {
+    subject: "external-server-disconnect-only", settles: "quitting stops what is ours and only leaves what someone else runs",
+    does: ["ServerOwner::External", "shutdown_and_drain"],
+    asserts: [["stopped", "disconnected"], ["owned_children_remaining"], ["releases"], ["disconnects"], ["alive"]],
+  },
+  {
+    subject: "warm-cache-invalidation-scan-bound", settles: "a change costs its own partition, and no send reads every manifest",
+    does: ["warm", "invalidate", "snapshot_for_send"],
+    asserts: [["ptr_eq", "held", "renewed"], ["manifest_scans"], ["partition_builds"], ["snapshot_hits"], ["full_scans_in_sends"]],
+  },
+]
 
 /** The variants of the enum at `path` with the names and types of their fields. */
 function variantsOf(flow: ValueFlow, path: string): Variant[] {
@@ -89,6 +143,24 @@ function namesOf(pattern: Pattern): string[] {
 }
 function isEmpty(expr: Expr) {
   return (expr.kind === "block" && !expr.statements.length && !expr.tail) || (expr.kind === "tuple" && !expr.items.length)
+}
+
+/** The `wants` that stay without one of the `offers` when every offer serves one want at most. */
+function unserved<Want, Offer>(wants: Want[], offers: Offer[], fits: (want: Want, offer: Offer) => boolean) {
+  const served = new Map<Offer, Want>()
+  const serve = (want: Want, tried: Set<Offer>): boolean => offers.some(offer => {
+    if (tried.has(offer) || !fits(want, offer)) return false
+    tried.add(offer)
+    const other = served.get(offer)
+    if (other !== undefined && !serve(other, tried)) return false
+    served.set(offer, want)
+    return true
+  })
+  return wants.filter(want => !serve(want, new Set()))
+}
+function proves(one: GateTest, race: Race) {
+  return race.does.every(word => one.own.has(word))
+    && !unserved(race.asserts, one.assertions, (words, assertion) => words.every(word => assertion.has(word))).length
 }
 
 export function collectG7Violations(
@@ -232,6 +304,14 @@ export function collectG7Violations(
     need("zero-per-run", name, proven(one => reads(one, "runtime-benchmarks.json") && one.words.has("unwrap_err") && one.strings.has(name) && one.paths.has("ZeroPerRun::" + variant.name)),
       "no test proves that a run breaking " + name + " is refused by that name")
   }
+
+  const unitFile = app.dir + REGISTRY + "/tests.rs"
+  const units = readUnitTests(files, app.dir, app.dir + REGISTRY + ".rs", unitFile)
+  for (const [file, known, races] of [[unitFile, units, RACES.filter(race => race.unit)], [TEST_FILE, tests, RACES.filter(race => !race.unit)]] as const) {
+    for (const race of unserved(races, known, (race, one) => proves(one, race))) {
+      report("race", race.subject, file, "no test of its own proves " + race.subject + ": " + race.settles)
+    }
+  }
   return { violations, tests: tests.length }
 }
 
@@ -245,6 +325,7 @@ export function checkG7(files: Map<string, string>, rules: Pick<ReturnType<typeo
     kinds: Object.keys(inputs.resources.resources).length,
     axes: inputs.components.invalidateOn.length,
     invariants: inputs.benchmarks.zeroPerRun.length,
+    races: RACES.length,
     tests,
   }
 }

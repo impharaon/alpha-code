@@ -23,7 +23,7 @@ export type Value =
   | { kind: "unread"; why: string; parts: Value[]; at: Place }
 
 type Fit = "yes" | "no" | "maybe"
-type Definition = { path: string; node: ModuleNode; item: RustItem; crate: string }
+export type Definition = { path: string; node: ModuleNode; item: RustItem; crate: string }
 export type Method = { name: string; node: ModuleNode; item: RustItem; crate: string; self: string }
 export type Implementation = { trait?: string; type: string; methods: Map<string, Method> }
 type Frame = { node: ModuleNode; self?: string; crate: string; returns: Value[]; uses: Map<string, string[]> }
@@ -82,6 +82,8 @@ export class ValueFlow {
   readonly literals = new Map<string, Built[]>()
   /** Calls that were not entered because the path is in `sinks`. */
   readonly sunk: Array<{ path: string; args: Value[]; at: Place }> = []
+  /** Methods called on a value whose type has none of that name, or is not known. */
+  readonly unfollowed: Array<{ name: string; at: Place }> = []
   private readonly methods = new Map<string, Map<string, Method>>()
   private readonly constants = new Map<string, Method>()
   private readonly resolver
@@ -92,7 +94,9 @@ export class ValueFlow {
     crates: Iterable<{ ident: string; roots: ModuleNode[] }>,
     /** The crate whose functions are entered. */
     private readonly own: string,
-    private readonly sinks: Set<string> = new Set(),
+    /** Functions and methods that are recorded instead of entered, each with the type it answers. The type may be a
+     *  name of the caller's own, whose methods are then found here only. */
+    private readonly sinks: Map<string, string> = new Map(),
   ) {
     const all = [...crates]
     this.resolver = pathResolver(all)
@@ -416,9 +420,10 @@ export class ValueFlow {
     const cut = path.lastIndexOf("::")
     const type = cut === -1 ? "" : this.alias(path.slice(0, cut))
     const name = path.slice(cut + 2)
-    if (this.sinks.has(type + "::" + name)) {
+    const answers = this.sinks.get(type + "::" + name)
+    if (answers !== undefined) {
       this.sunk.push({ path: type + "::" + name, args, at })
-      return { kind: "built", type, at, parts: args }
+      return { kind: "built", type: answers, at, parts: args }
     }
     if (this.definitions.get(path)?.item.kind === "fn") return this.enter(path, args, at)
     const holder = this.definitions.get(type)
@@ -458,8 +463,8 @@ export class ValueFlow {
     const one = (value: Value): Value => {
       if (value.kind === "never") return value
       const method = value.kind === "built" ? this.methods.get(value.type)?.get(name) : undefined
-      if (method && value.kind === "built") {
-        if (this.takesMutably(method)) this.lent(expr.receiver, scopes, frame, value)
+      if (value.kind === "built" && (method || this.sinks.has(value.type + "::" + name))) {
+        if (method && this.takesMutably(method)) this.lent(expr.receiver, scopes, frame, value)
         return this.call(value.type + "::" + name, [value, ...args], at)
       }
       const absent = value.kind === "none"
@@ -478,6 +483,7 @@ export class ValueFlow {
       }
       if (name === "filter" || name === "take_if") return either([value, { kind: "none", at }], at)
       if (SAME.has(name)) return value
+      this.unfollowed.push({ name, at })
       return { kind: "unread", why: "." + name + "()", parts: [value, ...args], at }
     }
     return receiver.kind === "either" ? either(receiver.items.map(one), at) : one(receiver)

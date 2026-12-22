@@ -13,8 +13,8 @@ import assert from "node:assert/strict"
 import type { CapabilityWiring, ModuleStandards } from "./foundation"
 import { loadCrates, rustIdent } from "./g5"
 import { readGateTests } from "./gate-tests"
-import { type checkPolicy, lexRust, type RustToken } from "./rules"
-import { fieldTypes, type Built, type Implementation, type Place, type Value, ValueFlow } from "./rust-flow"
+import { type checkPolicy, lexRust } from "./rules"
+import { fieldTypes, type Built, type Definition, type Implementation, type Place, type Value, ValueFlow } from "./rust-flow"
 import { findImpls, implHeader, lineOf } from "./rust-items"
 
 export type G6Rule = "assembly-site" | "production-entry" | "port-provider" | "stand-in" | "gate-test"
@@ -81,15 +81,34 @@ function assemblySites(files: Map<string, string>, dir: string, flow: ValueFlow,
   return sites
 }
 
-/** Whether the arm of `launch` that opens a window builds its host through `production_host`. */
-function windowBuildsProduction(tokens: RustToken[], from: number, to: number) {
-  for (let idx = from; idx < to; idx += 1) {
-    if (tokens[idx]!.value !== "Window" || tokens[idx - 1]?.value !== "::" || tokens[idx + 1]?.value !== "=" || tokens[idx + 2]?.value !== ">") continue
-    for (let at = idx + 3; at < to && !(tokens[at]!.value === "=" && tokens[at + 1]?.value === ">"); at += 1) {
-      if (tokens[at]!.value === "production_host" && tokens[at + 1]?.value === "(") return true
-    }
-  }
-  return false
+/** The functions and methods of the application that hand out a host of their own, not a borrowed one. */
+function hostBuilders(flow: ValueFlow, own: string, host: string) {
+  const functions = [...flow.definitions.values()].filter(found => found.item.kind === "fn")
+  const methods = flow.implementations.flatMap(found => [...found.methods.values()].map(method => ({ ...method, path: found.type + "::" + method.name })))
+  return [...functions, ...methods].filter(({ crate, node, item }) => {
+    if (crate !== own) return false
+    const signature = node.tokens.slice(item.head, item.body?.[0] ?? item.end)
+    const arrow = signature.findLastIndex((tok, idx) => tok.value === ">" && signature[idx - 1]?.value === "-")
+    return arrow !== -1 && signature.some((tok, idx) => idx > arrow && tok.value === short(host) && signature[idx - 1]!.value !== "&")
+  }).map(found => found.path)
+}
+
+/** Runs `launch` for `LaunchMode::Window` and tells why the window it shows is not one of the host `entry` built. */
+function windowOffProduction(crates: ConstructorParameters<typeof ValueFlow>[0], own: string, host: string, builders: string[], launch: Definition, entry: string) {
+  const [opened, app] = [host + "::window", host + "::window::app"]
+  const flow = new ValueFlow(crates, own, new Map([
+    ...builders.map((path): [string, string] => [path, host]),
+    [host + "::open_window", opened], [host + "::open_window_with", opened], [opened + "::app", app], [app + "::run", "()"],
+  ]))
+  const start = { file: launch.node.file, offset: launch.node.tokens[launch.item.head]?.offset ?? 0 }
+  const mode: Value = { kind: "constant", path: flow.resolve(launch.node, start.offset, ["LaunchMode", "Window"]), at: start }
+  flow.enter(launch.path, [{ kind: "built", type: "the options", at: start, parts: [], fields: new Map([["mode", mode]]) }], start)
+  const second = flow.sunk.find(call => call.path !== entry && builders.includes(call.path))
+  if (second) return { at: second.at, why: short(second.path) + " builds another host for it" }
+  const unknown = flow.unfollowed.find(call => call.name.startsWith("open_window") && call.at.file === launch.node.file)
+  if (unknown) return { at: unknown.at, why: "what it is opened on cannot be followed" }
+  const shown = flow.sunk.some(call => call.path === app + "::run" && flow.reach(call.args[0]!).some(value => value.type === host))
+  return shown ? undefined : { at: start, why: "no window of that host is opened and run" }
 }
 
 export function collectG6Violations(
@@ -105,7 +124,8 @@ export function collectG6Violations(
   const own = rustIdent(app.name)
   const composition = app.dir + "/src/composition/"
   const host = [own, "application", "DesktopHost"].join("::")
-  const flow = new ValueFlow([...crates.values()].map(crate => ({ ident: rustIdent(crate.name), roots: crate.roots })), own, new Set([host + "::assemble"]))
+  const modules = [...crates.values()].map(crate => ({ ident: rustIdent(crate.name), roots: crate.roots }))
+  const flow = new ValueFlow(modules, own, new Map([[host + "::assemble", host]]))
   const where = (at: Place) => at.file + ":" + lineOf(files.get(at.file) ?? "", at.offset)
   const reported = new Set<string>()
   const report = (rule: G6Rule, at: Place, message: string, capability?: string) => {
@@ -146,10 +166,8 @@ export function collectG6Violations(
     return { violations, ports: 0 }
   }
   const entryAt = { file: entry.node.file, offset: entry.node.tokens[entry.item.head]?.offset ?? 0 }
-  if (!windowBuildsProduction(launch.node.tokens, launch.item.body[0], launch.item.body[1])) {
-    report("production-entry", { file: launch.node.file, offset: launch.node.tokens[launch.item.head]?.offset ?? 0 },
-      "the window of the application is not opened on production_host")
-  }
+  const off = windowOffProduction(modules, own, host, hostBuilders(flow, own, host), launch, entry.path)
+  if (off) report("production-entry", off.at, "the window of the application is not opened on production_host: " + off.why)
   const argument = (why: string): Value => ({ kind: "unread", why, parts: [], at: entryAt })
   const produced = flow.enter(entry.path, [argument("the data root"), argument("the workspace")], entryAt)
   if (flow.sunk.length !== 1 || !flow.reach(produced).some(value => value.type === host)) {

@@ -75,7 +75,10 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };
-            feature_models::edit_search(&core.picker_props(state), edit)
+            feature_models::edit_search(
+                &models_binding::picker_props(&core.window_models(window), &state.picker_query),
+                edit,
+            )
         };
         // Changing the search text cannot fail.
         self.picker_action(window, action).ok();
@@ -156,8 +159,9 @@ impl DesktopHost {
             Key::Enter if field.multiline() => self.edit_settings_field(window, field, format!("{current}\n")),
             Key::Enter => {
                 if let Some(action) = field.apply(current) {
-                    // A refused apply is shown on the page; the key is still consumed.
-                    self.settings_action(window, action).ok();
+                    // A refused apply is shown in the window; the key is still consumed.
+                    let taken = self.settings_action(window, action);
+                    self.record_intent_result(window, taken);
                 }
             }
             _ => return false,
@@ -209,8 +213,10 @@ impl DesktopHost {
         }
         match registry.lookup(event, KeyPlatform::current()) {
             Some(command) => {
-                // A refused command leaves every domain as it was.
-                self.run_command(window, command).ok();
+                // A bound command is a press: a refused one leaves every domain as it was and the
+                // window says why.
+                let taken = self.run_command(window, command);
+                self.record_intent_result(window, taken);
                 true
             }
             None => false,

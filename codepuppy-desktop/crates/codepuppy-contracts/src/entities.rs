@@ -221,7 +221,9 @@ string_id! {
     WorkspaceId;
 }
 
-/// A normalised absolute directory: no empty, `.` or `..` segments and no trailing separator.
+/// A normalised absolute directory: no empty, `.` or `..` segments and no trailing separator. A
+/// Windows network directory is written as Windows writes it, `\\server\share` with any folders
+/// below it.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct CanonicalDirectory(String);
@@ -231,6 +233,15 @@ impl CanonicalDirectory {
         let value = value.into();
         validate_id(&value)?;
         let normalized = value.replace('\\', "/");
+        if let Some(unc) = value.strip_prefix(r"\\").and(normalized.get(2..)) {
+            // `\\server\share[\folder…]`. A `?` or `.` in the server's place is a device or verbatim
+            // path, which names no directory of a server.
+            let segments: Vec<&str> = unc.split('/').collect();
+            let malformed = segments.len() < 2
+                || segments.first() == Some(&"?")
+                || segments.iter().any(|segment| segment.is_empty() || *segment == "." || *segment == "..");
+            return if malformed { Err(IdError::Malformed) } else { Ok(Self(value)) };
+        }
         let body = if let Some(rest) = normalized.strip_prefix('/') {
             rest
         } else {
@@ -587,6 +598,31 @@ mod tests {
         assert!(CanonicalDirectory::new("/a/../b").is_err());
         assert!(CanonicalDirectory::new("/a/./b").is_err());
         assert!(CanonicalDirectory::new("/a/b/").is_err());
+    }
+
+    #[test]
+    fn canonical_directory_admits_a_windows_share_and_no_other_double_separator() {
+        for share in [r"\\server\share", r"\\server\share\team\repo", r"\\10.0.0.4\work", r"\\server\share/team"] {
+            let directory = CanonicalDirectory::new(share).unwrap();
+            assert_eq!(directory.as_str(), share, "kept as written");
+        }
+        for refused in [
+            r"\\",
+            r"\\server",
+            r"\\server\",
+            r"\\server\share\",
+            r"\\server\\share",
+            r"\\\server\share",
+            r"\\server\share\..\other",
+            r"\\server\share\.",
+            r"\\?\C:\work",
+            r"\\?\UNC\server\share",
+            r"\\.\pipe\name",
+            "//server/share",
+            "//foo",
+        ] {
+            assert_eq!(CanonicalDirectory::new(refused), Err(IdError::Malformed), "{refused}");
+        }
     }
 
     #[test]

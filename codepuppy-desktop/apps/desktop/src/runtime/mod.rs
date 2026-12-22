@@ -4,5 +4,5 @@
 pub mod scopes;
 pub mod task_supervisor;
 
-pub use scopes::{HeldLease, LeaseBook, Receipt, ReceiptTag, scope_of};
-pub use task_supervisor::{DEFAULT_CAPACITY, SerialLane, TaskSubmitError};
+pub use scopes::{HeldLease, LastRefusal, LeaseBook, Receipt, ReceiptTag, scope_of};
+pub use task_supervisor::{DEFAULT_CAPACITY, LaneOutcome, SerialLane, TaskSubmitError};

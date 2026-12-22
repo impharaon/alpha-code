@@ -1,11 +1,14 @@
 //! The extensions host: the extensions ledger (`packages.db`), its startup recovery, the one runtime
 //! projection every channel reads, the engine's `ExtensionRuntimeSnapshotV1` (AC-14), and the
-//! host-code supervisor's quarantine. The Customization Center binding only projects what it holds.
+//! host-code supervisor's quarantine. Page presses change it on the host's background worker; pages
+//! and snapshots read the [`ExtensionsView`] it hands out, so drawing never waits for the ledger.
 //!
 //! - An install is admitted before the ledger is touched: the extensions domain runs its definition
 //!   through the `PluginPackageV2` validator and derives the ledger row (digest, components,
 //!   grants) from the validated definition rather than taking it from the caller. This host
 //!   only carries the ledger's types to it and back.
+//! - Switching a package on or off is the extensions domain's command: the domain checks it against
+//!   the installed packages and commits through its ledger port, which the ledger itself provides.
 //! - Every ledger change runs as one committed transaction; the runtime snapshot is derived from the
 //!   committed rows by the ledger and published before the transaction is finished, so a crash
 //!   between the two is replayed by the next startup's recovery and never leaves the engine reading
@@ -24,7 +27,6 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_extensions::InstalledPackage;
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
     self, ClaimedComponent, ClaimedGrant, ClaimedMaterialization, HOST_CODE_CAPABILITY, LedgerEntryKind,
@@ -38,6 +40,7 @@ use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason,
 };
+use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, InstalledPackage, apply_command};
 use codepuppy_storage::packages_db::{
     ComponentRecord, GrantRecord, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
     Materialization, PackageInstall, PackageKey, ProjectTrustRecord, TrustDecision,
@@ -65,6 +68,8 @@ pub enum CustomizationError {
     Refused(InstallRefusal),
     #[error(transparent)]
     Supervisor(#[from] SupervisorError),
+    #[error(transparent)]
+    Domain(#[from] DomainError),
 }
 
 /// What startup recovery found.
@@ -83,6 +88,38 @@ pub struct ConnectorFacts {
     pub health: ConnectorHealth,
 }
 
+/// One installed package as pages and readers see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageView {
+    pub package: LedgerPackage,
+    /// The effective state every channel shows.
+    pub state: PackageRuntimeState,
+    /// What the engine adapter last reported, when the package is a connector it knows.
+    pub connector: Option<ConnectorFacts>,
+    /// Whether the supervisor holds the package's host code in quarantine.
+    pub quarantined: bool,
+    /// Whether the project of a project-scoped package has not answered the trust prompt yet.
+    pub awaits_project_trust: bool,
+}
+
+/// A copy of the extensions state for reading: pages read it while a change may be running on the
+/// host's background worker. A ledger that cannot be read shows the rows last read, or none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionsView {
+    /// Committed packages, in install order.
+    pub packages: Vec<PackageView>,
+}
+
+impl ExtensionsView {
+    /// The effective state of one package, as every reader shows it.
+    pub fn state_of(&self, id: &PackageId, scope: &InstallScope) -> Option<PackageRuntimeState> {
+        self.packages
+            .iter()
+            .find(|row| &row.package.key.id == id && &row.package.key.scope == scope)
+            .map(|row| row.state)
+    }
+}
+
 /// Where the extensions ledger of the data root stands.
 enum Ledger {
     /// Nobody has installed into this data root yet: no rows, nothing to recover.
@@ -96,7 +133,7 @@ enum Ledger {
 /// The extensions ledger of one data root and what gates each package.
 pub struct ExtensionsHost {
     ledger: Ledger,
-    create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError>>,
+    create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
     snapshot: ExtensionRuntimeSnapshotStore,
     /// The engine data home the snapshot names as every package's plugin data root; `None` when the
     /// snapshot store lies outside a data root layout, and then nothing is published.
@@ -347,12 +384,6 @@ impl ExtensionsHost {
         }
     }
 
-    /// Every committed package row, as last read.
-    pub fn installed(&self) -> Result<Vec<LedgerPackage>, CustomizationError> {
-        self.existing()?;
-        Ok(self.committed.packages.clone())
-    }
-
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, CustomizationError> {
         Ok(self.existing()?.map(|db| db.is_tombstoned(id)).transpose()?.unwrap_or(false))
     }
@@ -400,20 +431,28 @@ impl ExtensionsHost {
         }
     }
 
-    /// The one runtime projection every channel reads.
-    pub fn projection(&self) -> ExtensionRuntimeProjection {
+    /// The one runtime projection every channel reads, over the committed rows as last read.
+    fn projection(&self) -> ExtensionRuntimeProjection {
         let rows: Vec<PackageRuntimeInputs> =
-            self.installed().unwrap_or_default().iter().map(|package| self.inputs(package)).collect();
+            self.committed.packages.iter().map(|package| self.inputs(package)).collect();
         project_runtime(&rows)
     }
 
-    /// The effective state of one package, as every reader shows it.
-    pub fn state_of(&self, id: &PackageId, scope: &InstallScope) -> Option<PackageRuntimeState> {
-        self.projection()
-            .packages
-            .into_iter()
-            .find(|row| &row.package.id == id && &row.package.scope == scope)
-            .map(|row| row.state)
+    /// A copy of the committed packages and their states for reading.
+    pub fn view(&self) -> ExtensionsView {
+        let projection = self.projection();
+        let packages = self.committed.packages.iter().map(|package| PackageView {
+            state: projection
+                .packages
+                .iter()
+                .find(|row| row.package.id == package.key.id && row.package.scope == package.key.scope)
+                .map_or(PackageRuntimeState::Disabled, |row| row.state),
+            connector: self.connectors.get(&package.key.id).copied(),
+            quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
+            awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+            package: package.clone(),
+        });
+        ExtensionsView { packages: packages.collect() }
     }
 
     /// Writes the runtime snapshot the ledger derived from the rows last read, which `proof` shows
@@ -465,11 +504,19 @@ impl ExtensionsHost {
         self.settle(committed, at)
     }
 
+    /// Switches a package on or off. The extensions domain decides the command against the
+    /// ledger's own rows and commits it through the ledger; what that commit still owes the engine
+    /// is handed out by the ledger's recovery and published here at once.
     pub fn set_enabled(&mut self, key: &PackageKey, enabled: bool, at: UtcTimestamp) -> Result<(), CustomizationError> {
         self.observe(at);
         self.save_quarantines(at).ok();
-        let committed = self.db(at)?.set_package_enabled_tx(key, enabled, at)?;
-        self.settle(committed, at)
+        let db = self.db(at)?;
+        let command = ExtensionsCommand::SetEnabled { id: key.id.clone(), scope: key.scope.clone(), enabled };
+        apply_command(&mut db.extension_snapshot()?, command, db)?;
+        for owed in db.recover_incomplete_transactions(at)?.pending {
+            self.settle(owed, at)?;
+        }
+        Ok(())
     }
 
     /// Uninstalls a package; a preinstalled one leaves a tombstone so it is never reinstalled
@@ -579,21 +626,6 @@ impl ExtensionsHost {
 
     pub fn report_connector(&mut self, id: PackageId, facts: ConnectorFacts) {
         self.connectors.insert(id, facts);
-    }
-
-    /// What the engine adapter last reported about a connector.
-    pub fn connector(&self, id: &PackageId) -> Option<ConnectorFacts> {
-        self.connectors.get(id).copied()
-    }
-
-    /// Whether the supervisor holds `id`'s host code in quarantine.
-    pub fn is_quarantined(&self, id: &PackageId) -> bool {
-        matches!(self.supervisor.quarantine_state(id), QuarantineState::Tripped { .. })
-    }
-
-    /// Whether the project of a project-scoped package has not answered the trust prompt yet.
-    pub fn awaits_project_trust(&self, package: &LedgerPackage) -> bool {
-        self.trust_of(package) == ProjectTrustState::Undecided
     }
 }
 

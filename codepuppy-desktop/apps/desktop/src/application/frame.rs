@@ -3,15 +3,12 @@
 use super::*;
 
 impl HostCore {
-    pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Node> {
+    /// The page of `window`; `models` is its own resolution ([`HostCore::window_models`]).
+    pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot, models: &ModelsSnapshot) -> Option<Node> {
         let state = self.windows.get(&window)?;
         Some(match state.summary.surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
-            Surface::Models => {
-                let mut props = self.models_props(window, state, settings);
-                props.picker = state.summary.picker_open.then(|| self.picker_props(state));
-                feature_models::view(&props)
-            }
+            Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
             Surface::Workspace => feature_workspace::view(&self.workspace_page_props(window, state)),
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
@@ -26,7 +23,7 @@ impl DesktopHost {
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.page(window, &settings)
+        core.page(window, &settings, &core.window_models(window))
     }
 }
 
@@ -68,8 +65,10 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let status = status_binding::view(&status_binding::summary(core.models.snapshot(), &settings));
-        let page = core.page(window, &settings);
+        let failure = core.windows.get(&window).and_then(|state| state.job_error.as_ref());
+        let models = core.window_models(window);
+        let status = status_binding::view(&status_binding::summary(&models, &settings), failure);
+        let page = core.page(window, &settings, &models);
         let generation = core.generation;
         let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);
         let published_epoch = core.account.published_epoch;

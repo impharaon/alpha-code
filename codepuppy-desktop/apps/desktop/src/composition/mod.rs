@@ -410,7 +410,7 @@ pub(crate) struct HostParts {
 /// creates it.
 pub struct PackagesLedger {
     pub existing: Result<Option<PackagesDb>, PackagesDbError>,
-    pub create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError>>,
+    pub create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
 }
 
 /// Where the extensions ledger of a data root opens from.

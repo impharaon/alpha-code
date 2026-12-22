@@ -1,11 +1,12 @@
 //! Models binding: projects the models and session domains into the picker/composer page and
-//! forwards its actions. A send runs only on the models domain's published executable target;
-//! without one it stops with the domain's block reason. Only a send with a target reaches the
-//! session domain, which submits once and never resends on its own.
+//! checks its sends. A send runs only on the executable target the models domain resolved for the
+//! window's choice; without one it stops with the domain's block reason. Only a send with a target
+//! reaches the session domain, which submits once and never resends on its own.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, IdError, SessionId};
-use codepuppy_contracts::models::{EngineModelFacts, ModelId, PreflightBlockReason, ProviderId, SendBlockReason};
-use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::entities::IdError;
+use codepuppy_contracts::models::{
+    EngineModelFacts, EngineModelRef, ModelId, PreflightBlockReason, ProviderId, ReasoningVariantId, SendBlockReason,
+};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
 use codepuppy_models::catalog_wire::ProviderProtocol;
@@ -13,8 +14,7 @@ use codepuppy_models::custom_providers::{
     CustomModelEntryV1, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
 };
 use codepuppy_session::{
-    Command as SessionCommand, DomainError, DraftKey, PromptOrigin, ReconcileOutcome, SessionService,
-    Snapshot as SessionSnapshot, SubmissionState, SubmitOutcome,
+    Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
 };
 use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1};
 use feature_models::{ModelRow, Readiness, SendNotice, ViewProps};
@@ -26,11 +26,13 @@ pub fn readiness(models: &ModelsSnapshot) -> Readiness {
     }
 }
 
-/// The notice the session domain holds for `key`: a refused or unconfirmed last submission.
+/// The notice the session domain holds for `key`: a refused or unconfirmed last submission. One
+/// still on its way has nothing to report.
 pub fn submission_notice(session: &SessionSnapshot, key: &DraftKey) -> Option<SendNotice> {
-    session.latest_submission(key).map(|record| match record.state {
-        SubmissionState::Rejected { error } => SendNotice::Rejected(error),
-        SubmissionState::Unconfirmed { cause } => SendNotice::Unconfirmed(cause),
+    session.latest_submission(key).and_then(|record| match record.state {
+        SubmissionState::Sending => None,
+        SubmissionState::Rejected { error } => Some(SendNotice::Rejected(error)),
+        SubmissionState::Unconfirmed { cause } => Some(SendNotice::Unconfirmed(cause)),
     })
 }
 
@@ -75,85 +77,30 @@ pub fn props(
     }
 }
 
-/// Where a send goes and how it is delivered.
-#[derive(Clone, Copy, Debug)]
-pub struct SendTarget<'a> {
-    pub key: &'a DraftKey,
-    pub directory: &'a CanonicalDirectory,
-    pub delivery: PromptDelivery,
-}
-
-/// What a send did, as the window shows it.
+/// Whether a draft can go out now, decided before anything is queued.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SendResult {
-    /// The draft is empty; nothing happened.
+pub enum SendCheck {
+    /// The draft is empty; nothing happens.
     Nothing,
     /// Stopped before the session domain; the draft and the selection are untouched.
-    Stopped(SendNotice),
-    /// The session domain handled it; its snapshot carries any refusal or open question.
-    Submitted {
-        /// The session of an admitted submission (minted with it when the draft had none);
-        /// `None` when it was refused or is unconfirmed.
-        admitted: Option<SessionId>,
-    },
+    Blocked(SendBlockReason),
+    /// It goes out on exactly this model and reasoning variant.
+    Ready { model: EngineModelRef, variant: Option<ReasoningVariantId> },
 }
 
-/// Sends the draft of `target.key`. The models domain's executable target decides first; without
-/// one the send never reaches the transport. A send with a target is submitted once by the session
-/// domain, on exactly that model.
-pub fn send(
-    models: &ModelsSnapshot,
-    session: &mut SessionService,
-    target: SendTarget<'_>,
-    prompts: Option<&dyn codepuppy_session::Ports>,
-    ids: &dyn IdMintPort,
-) -> Result<SendResult, DomainError> {
-    if draft_text(session.snapshot(), target.key).trim().is_empty() {
-        return Ok(SendResult::Nothing);
+/// Checks a send of `draft` from a window whose choice resolved to `models`. Without the models
+/// domain's executable target it never reaches the session domain. The reasoning variant is the one
+/// resolved for exactly this target: a variant the target does not list was already dropped there.
+pub fn check_send(models: &ModelsSnapshot, draft: &str) -> SendCheck {
+    if draft.trim().is_empty() {
+        return SendCheck::Nothing;
     }
     let Some(model) = models.executable_target.as_ref() else {
         // The domain publishes a block with every missing target; a missing one is "not known yet".
         let reason = models.send_block.unwrap_or(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
-        return Ok(SendResult::Stopped(SendNotice::Blocked(reason)));
+        return SendCheck::Blocked(reason);
     };
-    let Some(prompts) = prompts else { return Ok(SendResult::Stopped(SendNotice::EngineOffline)) };
-    // The reasoning variant the models domain resolved for exactly this target goes with it; a
-    // variant the target does not list was already dropped there.
-    session.apply(SessionCommand::SetDraftModel {
-        key: target.key.clone(),
-        model: Some(model.engine_ref()),
-        variant: models.variant.clone(),
-    })?;
-    let origin = PromptOrigin::for_followup(target.delivery);
-    let outcome = session.submit_prompt(target.key, target.directory.clone(), origin, prompts, ids)?;
-    let admitted = match outcome {
-        SubmitOutcome::Admitted { session_id, .. } => session_id,
-        SubmitOutcome::Rejected { .. } | SubmitOutcome::Unconfirmed { .. } => None,
-    };
-    Ok(SendResult::Submitted { admitted })
-}
-
-/// What a read-only reconciliation found, and the session the submission was sent to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reconciled {
-    pub outcome: ReconcileOutcome,
-    /// The session the reconciled submission addressed (minted with it for a new chat).
-    pub session: Option<SessionId>,
-}
-
-/// Read-only check of the last unconfirmed submission of `key`. Never resends.
-pub fn reconcile(
-    session: &mut SessionService,
-    key: &DraftKey,
-    prompts: Option<&dyn codepuppy_session::Ports>,
-) -> Result<Option<Reconciled>, DomainError> {
-    let Some(prompts) = prompts else { return Ok(None) };
-    let Some(message_id) = session.snapshot().latest.get(key).cloned() else { return Ok(None) };
-    let addressed =
-        session.snapshot().submissions.get(&message_id).and_then(|record| record.submission.session_id.clone());
-    let upcast: &dyn codepuppy_session::PromptReconcilePort = prompts;
-    let outcome = session.reconcile(&message_id, upcast)?;
-    Ok(Some(Reconciled { outcome, session: addressed }))
+    SendCheck::Ready { model: model.engine_ref(), variant: models.variant.clone() }
 }
 
 /// Appends typed text to the draft of `key`.

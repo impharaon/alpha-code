@@ -13,17 +13,17 @@ use codepuppy_account::{
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
+    EngineGeneration, MessageId, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
     WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::models::EngineModelRef;
+use codepuppy_contracts::models::{EngineModelRef, ModelKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{
     EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
     Sha256Digest,
 };
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_models::custom_providers::{CustomProviderEdit, CustomProvidersV1};
@@ -35,8 +35,8 @@ use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
-    PrefetchKey, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot, TranscriptPrefetchState,
-    TrustedBindingSet, ViewportKey,
+    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
+    SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
@@ -62,7 +62,7 @@ use crate::bindings::account::{self as account_binding, AccountGateway, GatewayE
 use crate::bindings::automation as automation_binding;
 use crate::bindings::conversation as conversation_binding;
 use crate::bindings::customization as customization_binding;
-use crate::bindings::models::{self as models_binding, Reconciled, SendResult, SendTarget};
+use crate::bindings::models::{self as models_binding, SendCheck};
 use crate::bindings::settings::{self as settings_binding, DesktopSettings, SettingsEffect, WindowSettings};
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
@@ -75,16 +75,16 @@ use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox,
 };
 use crate::navigation::{self, Surface};
-use crate::runtime::{Receipt, ReceiptTag, SerialLane, TaskSubmitError};
+use crate::runtime::{LaneOutcome, Receipt, ReceiptTag, SerialLane, TaskSubmitError};
 use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, CustomizationWindow, Presented, WindowManager, WindowState, WindowSummary};
 
 use self::approval_desk::{
-    ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, ControlFailure, DecisionContext, DecisionStores,
-    EngineControl, EngineControlPort, PendingApproval,
+    ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
+    DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, LedgerRecovery};
+use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -200,6 +200,10 @@ pub enum HostError {
     CustomProvidersUnreadable,
     #[error(transparent)]
     Busy(#[from] TaskSubmitError),
+    #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
+    PromptRefused(DefiniteSendError),
+    #[error("the background worker ended before the action finished; whether it took effect is not known")]
+    Interrupted,
     #[error("the custom endpoint document could not be saved")]
     CustomProvidersNotSaved(Option<CustomProvidersDocumentError>),
 }
@@ -277,25 +281,76 @@ impl ApprovalsView {
     }
 }
 
-/// What a background job of the host did.
+/// The published copies of the facts the background lane changes, read together on the worker.
+struct HostViews {
+    approvals: ApprovalsView,
+    automation: AutomationView,
+    extensions: ExtensionsView,
+}
+
+/// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
+/// first still settles.
+#[derive(Clone, Debug)]
+enum HostJob {
+    /// The custom endpoint document save `seq`.
+    CustomProviders { seq: u64 },
+    /// A window's approval decision.
+    Approval,
+    /// The approval desk moves on to the fence the job is tagged with.
+    FenceAdvance,
+    /// A window's automation change.
+    Automation,
+    /// A window's change to the extensions ledger.
+    Extensions,
+    /// The read of an authorised workspace file.
+    PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
+    /// The prompt `message_id`, sent from the draft of `key`.
+    Prompt { key: DraftKey, message_id: MessageId },
+    /// The read-only check of a window's unconfirmed prompt.
+    Reconcile,
+}
+
+impl HostJob {
+    /// Whether the job talks to the engine about a prompt. Those run on their own lane.
+    const fn is_prompt(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Reconcile)
+    }
+}
+
+/// How a background job of the host ended.
 enum HostOutcome {
-    /// A custom endpoint document save; `candidate` is the list it wrote.
-    CustomProviders {
-        seq: u64,
-        candidate: CustomProvidersV1,
-        written: Result<(), MutationFailure<CustomProvidersDocumentError>>,
-    },
+    /// A custom endpoint document save, with the list it wrote.
+    CustomProviders { seq: u64, written: Result<CustomProvidersV1, MutationFailure<CustomProvidersDocumentError>> },
     /// An approval decision (policy rule, fence grant, journal and engine reply).
-    Approval { result: Option<Result<Option<ApprovalReceipt>, ApprovalError>>, view: Box<ApprovalsView> },
+    Approval { result: Result<Option<ApprovalReceipt>, ApprovalError>, view: Box<ApprovalsView> },
+    /// The approval desk is under the current fence. Everything queued before it has landed, so the
+    /// views it read are the facts receipts of the earlier fence were not allowed to publish.
+    FenceAdvanced(Box<HostViews>),
     /// An automation change written to its ledger.
     Automation { result: Result<(), AutomationError>, view: AutomationView },
+    /// A change written to the extensions ledger, its runtime snapshot published; `removed` is the
+    /// entry it took off the page.
+    Extensions {
+        result: Result<(), CustomizationError>,
+        removed: Option<feature_customization::ItemRef>,
+        view: ExtensionsView,
+    },
     /// The bytes of an authorised workspace file.
     PreviewRead {
         window: WindowId,
         request: codepuppy_preview::PreviewRequestId,
         read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
     },
+    /// What sending a prompt came back with.
+    Prompt { key: DraftKey, message_id: MessageId, receipt: PromptReceipt },
+    /// What the read-only check of an unconfirmed prompt found.
+    Reconcile { key: DraftKey, message_id: MessageId, outcome: ReconcileOutcome },
+    /// The worker ended before this job did: what it changed is read back, never assumed.
+    Aborted(HostJob),
 }
+
+/// Who asked for a background job, under which identity, and what for.
+type JobTicket = (ReceiptTag, HostJob);
 
 /// The registration source the models domain reads, shared so the domain can be rebuilt over it.
 struct SharedRegistration(Arc<dyn RegistrationSource>);
@@ -405,9 +460,11 @@ struct ApprovalHost {
     fence_due: Option<EpochFence>,
 }
 
-/// The extensions ledger and where it opens from.
+/// The extensions ledger and where it opens from; page presses change it on the background lane.
 struct ExtensionsScope {
-    host: ExtensionsHost,
+    host: Arc<Mutex<ExtensionsHost>>,
+    /// The installed packages after the last change, for pages and readers.
+    view: ExtensionsView,
     /// Opens the ledger again after a data clear.
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
@@ -448,9 +505,12 @@ struct HostCore {
     settings: Arc<DesktopSettings>,
     /// Settings actions run on this lane, off the frame and input path.
     settings_writer: SettingsWriter,
-    /// Approval decisions, custom endpoint saves, automation changes and preview reads run on this
-    /// lane, off the frame and input path.
-    tasks: SerialLane<Receipt<HostOutcome>>,
+    /// Approval decisions, custom endpoint saves, automation and extensions ledger changes and
+    /// preview reads run on this lane, off the frame and input path.
+    tasks: SerialLane<HostOutcome, JobTicket>,
+    /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
+    /// up neither the frame nor the jobs above, which engine events wait for.
+    prompts: SerialLane<HostOutcome, JobTicket>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
     locale: Locale,
@@ -633,6 +693,7 @@ impl DesktopHost {
             settings,
             settings_writer,
             tasks: SerialLane::start("codepuppy-host-worker", crate::runtime::DEFAULT_CAPACITY),
+            prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
             clock,
             ids,
             locale,
@@ -663,7 +724,12 @@ impl DesktopHost {
                 error: None,
             },
             approvals,
-            extensions: ExtensionsScope { host: extensions, source: packages_source, runtime_snapshot },
+            extensions: ExtensionsScope {
+                view: extensions.view(),
+                host: Arc::new(Mutex::new(extensions)),
+                source: packages_source,
+                runtime_snapshot,
+            },
             automation: AutomationScope { host: Arc::new(Mutex::new(automations)), view: automation_view },
             cloud,
             previews: PreviewScope {
@@ -749,6 +815,8 @@ impl DesktopHost {
         self.core.borrow().settings.snapshot()
     }
 
+    /// The models domain's published snapshot. Its selection is the last pick of any window; what a
+    /// window shows and sends on is resolved from its own choice.
     pub fn models_snapshot(&self) -> ModelsSnapshot {
         self.core.borrow().models.snapshot().clone()
     }
@@ -757,7 +825,8 @@ impl DesktopHost {
         self.core.borrow().session.snapshot().clone()
     }
 
-    /// The status bar summary: a second read-only consumer of both projections.
+    /// The summary of the published snapshots: a second read-only consumer of both projections. Each
+    /// window's status bar shows the summary of its own model choice.
     pub fn status(&self) -> StatusSummary {
         let core = self.core.borrow();
         status_binding::summary(core.models.snapshot(), &core.settings.shared_snapshot())

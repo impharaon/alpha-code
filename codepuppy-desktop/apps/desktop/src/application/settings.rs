@@ -11,7 +11,7 @@ impl HostCore {
         let window = WindowSettings {
             section: state.section,
             theme: state.summary.theme,
-            last_error: state.settings_error,
+            last_error: state.settings_error.error().copied(),
             memory: settings_binding::memory_view(&state.memory),
             text_drafts: state.text_drafts.clone(),
             composing: state.composing.clone(),
@@ -53,7 +53,7 @@ impl HostCore {
         self.approvals.desk = Arc::new(Mutex::new(desk));
         self.approvals.fence_due = None;
         // Extensions: the ledger opens clean.
-        self.extensions.host = self.open_extensions(self.extensions.source.open());
+        self.reopen_extensions(self.extensions.source.open());
         // Automation and cloud read their (now empty) ledgers again.
         let view = {
             let mut host = self.automations();
@@ -128,7 +128,7 @@ impl DesktopHost {
             state.memory.draft = Some(text.clone());
         }
         state.memory.writing += 1;
-        state.memory.refused = None;
+        state.memory.refused.clear();
         core.submit_memory(MemoryPurpose::Write(window), request);
         core.generation += 1;
         Ok(())
@@ -136,7 +136,7 @@ impl DesktopHost {
 
     /// The last memory write of `window` refused for a reason other than a conflict.
     pub fn memory_refusal(&self, window: WindowId) -> Option<codepuppy_workspace::MemoryError> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.memory.refused.clone())
+        self.core.borrow().windows.get(&window).and_then(|state| state.memory.refused.error().cloned())
     }
 
     /// The app-shell state as stored.
@@ -164,13 +164,14 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
-        // Every queued settings, memory, policy, approval, automation and endpoint write lands
-        // before the writers count as drained.
+        // Every queued settings, memory, policy, approval, automation, extensions and endpoint
+        // write lands before the writers count as drained, and every accepted prompt has been
+        // handed to the engine, which reports for itself.
         let ready = core.settings_writer.finish();
         core.absorb(ready);
         let ready = core.app.memory.finish();
         core.absorb_memory(ready);
-        core.finish_jobs();
+        core.finish_all();
         core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
         core.generation += 1;
         Ok(generation)
@@ -220,10 +221,10 @@ impl DesktopHost {
                 core.absorb(ready);
                 let ready = core.app.memory.finish();
                 core.absorb_memory(ready);
-                core.finish_jobs();
+                core.finish_all();
                 // The extensions ledger is a database the host holds open: it is closed before the
                 // wipe, so nothing of it survives or is written back, and opened clean after.
-                core.extensions.host = core.open_extensions(core.extensions.source.unopened());
+                core.reopen_extensions(core.extensions.source.unopened());
                 let removed = core.app.wiper.wipe(&authorization).is_ok();
                 core.reset_after_data_clear();
                 removed

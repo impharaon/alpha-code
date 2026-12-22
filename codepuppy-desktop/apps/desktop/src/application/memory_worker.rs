@@ -11,7 +11,7 @@ use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemoryScope};
 
 use crate::composition::local::DesktopMemory;
-use crate::runtime::SerialLane;
+use crate::runtime::{LaneOutcome, SerialLane};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -52,6 +52,8 @@ pub struct MemoryJob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryDone {
     pub purpose: MemoryPurpose,
+    /// The job's place among every job handed to the worker, refused ones included.
+    pub seq: u64,
     pub scope: MemoryScope,
     /// The text an edit wrote, so the window can tell whether it typed more meanwhile.
     pub saved_text: Option<String>,
@@ -60,7 +62,9 @@ pub struct MemoryDone {
 }
 
 impl MemoryDone {
-    fn refused(job: MemoryJob) -> MemoryDone {
+    /// A job that was not accepted, or that the worker ended before: a write of it is guarded by
+    /// the revision it named, so making it again never overwrites one that did land.
+    fn refused(seq: u64, job: MemoryJob) -> MemoryDone {
         let error = match job.request {
             MemoryRequest::Read => MemoryError::ReadFailed,
             MemoryRequest::Edit { .. } | MemoryRequest::Confirm { .. } | MemoryRequest::Dismiss { .. } => {
@@ -71,11 +75,11 @@ impl MemoryDone {
             MemoryRequest::Edit { text, .. } => Some(text),
             _ => None,
         };
-        MemoryDone { purpose: job.purpose, scope: job.scope, saved_text, result: Err(error) }
+        MemoryDone { purpose: job.purpose, seq, scope: job.scope, saved_text, result: Err(error) }
     }
 }
 
-fn run(memory: &DesktopMemory, job: MemoryJob) -> MemoryDone {
+fn run(memory: &DesktopMemory, seq: u64, job: MemoryJob) -> MemoryDone {
     let MemoryJob { purpose, scope, request } = job;
     let (saved_text, result) = match request {
         MemoryRequest::Read => (None, memory.read(&scope)),
@@ -90,44 +94,57 @@ fn run(memory: &DesktopMemory, job: MemoryJob) -> MemoryDone {
             (None, memory.delete(&scope, &expected, &[id]).map(|outcome| outcome.projection))
         }
     };
-    MemoryDone { purpose, scope, saved_text, result }
+    MemoryDone { purpose, seq, scope, saved_text, result }
 }
 
 /// The host's handle on the background memory worker.
 pub struct MemoryWorker {
-    lane: SerialLane<MemoryDone>,
+    /// Each accepted job is kept as the refusal it becomes if the worker ends before it.
+    lane: SerialLane<MemoryDone, MemoryDone>,
     memory: Arc<DesktopMemory>,
     /// Refusals of jobs the lane did not accept.
     local: Vec<MemoryDone>,
+    /// The number of the last job handed over.
+    seq: u64,
 }
 
 impl MemoryWorker {
     pub fn start(memory: Arc<DesktopMemory>) -> MemoryWorker {
-        MemoryWorker { lane: SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY), memory, local: Vec::new() }
+        let lane = SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY);
+        MemoryWorker { lane, memory, local: Vec::new(), seq: 0 }
     }
 
     /// Queues `job`. Never reads or writes the file itself; a full or stopped worker refuses.
     pub fn submit(&mut self, job: MemoryJob) {
-        let memory = Arc::clone(&self.memory);
-        let refused = MemoryDone::refused(job.clone());
-        if self.lane.submit(move || run(&memory, job)).is_err() {
+        self.seq += 1;
+        let (memory, seq) = (Arc::clone(&self.memory), self.seq);
+        let refused = MemoryDone::refused(seq, job.clone());
+        if self.lane.submit(refused.clone(), move || run(&memory, seq, job)).is_err() {
             self.local.push(refused);
         }
     }
 
+    fn settled(&mut self, ended: Vec<LaneOutcome<MemoryDone, MemoryDone>>) -> Vec<MemoryDone> {
+        let mut ready = std::mem::take(&mut self.local);
+        ready.extend(ended.into_iter().map(|outcome| match outcome {
+            LaneOutcome::Completed { result, .. } => result,
+            LaneOutcome::Aborted { meta: refused } => refused,
+        }));
+        ready.sort_by_key(|done| done.seq);
+        ready
+    }
+
     /// Results that are ready now, in submission order. Never waits.
     pub fn drain(&mut self) -> Vec<MemoryDone> {
-        let mut ready = std::mem::take(&mut self.local);
-        ready.extend(self.lane.drain());
-        ready
+        let ended = self.lane.drain();
+        self.settled(ended)
     }
 
     /// Waits for every queued job and returns all results. Off the frame path only: tests, the
     /// headless smoke run, a data clear and shutdown.
     pub fn finish(&mut self) -> Vec<MemoryDone> {
-        let mut ready = std::mem::take(&mut self.local);
-        ready.extend(self.lane.finish());
-        ready
+        let ended = self.lane.finish();
+        self.settled(ended)
     }
 
     /// Jobs queued and not yet drained.

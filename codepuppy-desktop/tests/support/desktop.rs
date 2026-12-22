@@ -171,9 +171,20 @@ pub struct ScriptedTransport {
     pub probes: Mutex<VecDeque<ReconcileOutcome>>,
     pub submitted: Mutex<Vec<PromptSubmissionSnapshot>>,
     pub probed: Mutex<Vec<(SessionId, MessageId)>>,
+    /// While set, every submission waits its turn here before it is answered.
+    pub gate: Mutex<Option<Arc<StepGate>>>,
+    /// The next submission ends the thread it runs on.
+    pub die: std::sync::atomic::AtomicBool,
 }
 
 impl ScriptedTransport {
+    /// Holds every later submission at a gate the test steps, like an engine that answers slowly.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     pub fn new(admissions: Vec<PromptAdmission>, probes: Vec<ReconcileOutcome>) -> Arc<ScriptedTransport> {
         Arc::new(ScriptedTransport {
             admissions: Mutex::new(admissions.into()),
@@ -198,6 +209,12 @@ pub fn ambiguous(cause: AmbiguousCause) -> PromptAdmission {
 impl PromptTransportPort for ScriptedTransport {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.submitted.lock().unwrap().push(submission.clone());
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let die = self.die.swap(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!die, "the submission ends its thread, as the test asked");
         self.admissions.lock().unwrap().pop_front().unwrap_or(PromptAdmission::Admitted)
     }
 }
@@ -334,6 +351,51 @@ impl CommitGate {
         while !state.0 {
             state = self.changed.wait(state).unwrap();
         }
+    }
+}
+
+/// A gate background calls pass one at a time: the n-th caller waits until `release(n)`. A caller
+/// or a test waits at most [`StepGate::PATIENCE`], so a test stuck behind the gate fails instead of
+/// hanging.
+#[derive(Default)]
+pub struct StepGate {
+    /// Callers that arrived, and how many may leave.
+    state: Mutex<(usize, usize)>,
+    changed: std::sync::Condvar,
+}
+
+impl StepGate {
+    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Arrives at the gate and waits for its turn to leave.
+    pub fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        let place = state.0;
+        self.changed.notify_all();
+        let (_state, _) = self.changed.wait_timeout_while(state, Self::PATIENCE, |state| state.1 < place).unwrap();
+    }
+
+    /// Waits until `count` callers have arrived.
+    pub fn wait_entered(&self, count: usize) {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self.changed.wait_timeout_while(state, Self::PATIENCE, |state| state.0 < count).unwrap();
+        assert!(state.0 >= count, "only {} of {count} calls arrived", state.0);
+    }
+
+    pub fn entered(&self) -> usize {
+        self.state.lock().unwrap().0
+    }
+
+    /// Lets the first `count` callers leave.
+    pub fn release(&self, count: usize) {
+        self.state.lock().unwrap().1 = count;
+        self.changed.notify_all();
+    }
+
+    /// Lets every caller leave.
+    pub fn open(&self) {
+        self.release(usize::MAX);
     }
 }
 

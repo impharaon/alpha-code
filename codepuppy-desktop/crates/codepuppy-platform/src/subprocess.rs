@@ -1,0 +1,196 @@
+//! One bounded run of a system tool: arguments carry no secret, secret input goes over stdin, the
+//! output is captured up to a cap and the run is killed at its deadline. Helpers of the key store,
+//! the HTTPS client, the browser launcher and process termination share it.
+
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Interval between exit checks of a running tool.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Bytes of stderr kept; stderr is never surfaced, only its presence.
+const STDERR_CAP: usize = 64 * 1024;
+
+/// A finished run.
+#[derive(Debug)]
+pub(crate) struct RunOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    /// True when stdout exceeded the cap; the bytes past it were discarded.
+    pub truncated: bool,
+}
+
+/// Why a run produced no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunError {
+    /// The tool could not be started.
+    Spawn(io::ErrorKind),
+    /// The deadline passed; the tool was killed and reaped.
+    TimedOut,
+    /// Waiting on the tool failed.
+    Wait(io::ErrorKind),
+}
+
+/// What one run executes.
+pub(crate) struct ToolRun<'a> {
+    pub program: &'a Path,
+    pub args: Vec<OsString>,
+    pub stdin: Vec<u8>,
+    pub timeout: Duration,
+    pub stdout_cap: usize,
+}
+
+/// Runs the tool, writes `stdin`, then closes it and collects stdout until exit or the deadline.
+pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
+    let mut child = Command::new(tool.program)
+        .args(&tool.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| RunError::Spawn(error.kind()))?;
+    let stdout = child.stdout.take().map(|pipe| drain(pipe, tool.stdout_cap));
+    let stderr = child.stderr.take().map(drain_stderr);
+    // Written on its own thread so a tool that stops reading cannot hold the caller past the
+    // deadline; a tool that exits without reading closes the pipe and the exit status decides.
+    let writer = child.stdin.take().map(|mut pipe| {
+        let input = tool.stdin;
+        thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        })
+    });
+    let deadline = Instant::now() + tool.timeout;
+    let status = wait_until(&mut child, deadline);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    let (stdout, truncated) = stdout.and_then(|handle| handle.join().ok()).unwrap_or_default();
+    if let Some(handle) = stderr {
+        let _ = handle.join();
+    }
+    Ok(RunOutput { status: status?, stdout, truncated })
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, RunError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::TimedOut);
+            }
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunError::Wait(error.kind()));
+            }
+        }
+    }
+}
+
+fn drain(mut pipe: ChildStdout, cap: usize) -> JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let room = cap.saturating_sub(kept.len());
+                    let take = read.min(room);
+                    kept.extend_from_slice(&chunk[..take]);
+                    truncated |= take < read;
+                }
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+fn drain_stderr(mut pipe: ChildStderr) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut sink = Vec::new();
+        let mut chunk = [0u8; 4 * 1024];
+        while let Ok(read) = pipe.read(&mut chunk) {
+            if read == 0 {
+                break;
+            }
+            if sink.len() < STDERR_CAP {
+                sink.extend_from_slice(&chunk[..read.min(STDERR_CAP - sink.len())]);
+            }
+        }
+    })
+}
+
+/// A tool of the Windows system directory (`%SystemRoot%\System32\<name>`), so a same-named
+/// program earlier in `PATH` is never run.
+pub(crate) fn windows_system_tool(relative: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from("C:\\Windows"));
+    let mut path = PathBuf::from(root);
+    path.push("System32");
+    for segment in relative.split('\\') {
+        path.push(segment);
+    }
+    path
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_reaches_the_tool_and_stdout_is_capped() {
+        let output = run(ToolRun {
+            program: Path::new("/bin/cat"),
+            args: Vec::new(),
+            stdin: b"0123456789".to_vec(),
+            timeout: Duration::from_secs(5),
+            stdout_cap: 4,
+        })
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"0123");
+        assert!(output.truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_past_its_deadline_is_killed() {
+        let started = Instant::now();
+        let outcome = run(ToolRun {
+            program: Path::new("/bin/sleep"),
+            args: vec![OsString::from("30")],
+            stdin: Vec::new(),
+            timeout: Duration::from_millis(100),
+            stdout_cap: 16,
+        });
+        assert_eq!(outcome.err(), Some(RunError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_missing_tool_is_a_spawn_error() {
+        let outcome = run(ToolRun {
+            program: Path::new("/nonexistent/codepuppy-tool"),
+            args: Vec::new(),
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(1),
+            stdout_cap: 16,
+        });
+        assert!(matches!(outcome, Err(RunError::Spawn(_))));
+    }
+
+    #[test]
+    fn windows_tools_resolve_below_the_system_directory() {
+        let path = windows_system_tool("WindowsPowerShell\\v1.0\\powershell.exe");
+        assert!(path.ends_with(Path::new("System32/WindowsPowerShell/v1.0/powershell.exe")));
+    }
+}

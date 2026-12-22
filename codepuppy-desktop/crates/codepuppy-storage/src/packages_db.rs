@@ -1085,6 +1085,12 @@ impl PackagesDb {
         read_packages(&connection)
     }
 
+    /// The extensions domain's snapshot of every committed package, in install order.
+    pub fn extension_snapshot(&self) -> Result<codepuppy_extensions::Snapshot, PackagesDbError> {
+        let installed = self.installed_packages()?.iter().map(LedgerPackage::installed_package).collect();
+        Ok(codepuppy_extensions::Snapshot { installed })
+    }
+
     /// Whether the user removed the preinstalled package `id`.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
         tombstoned(&self.lock(), id)

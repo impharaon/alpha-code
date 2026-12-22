@@ -227,6 +227,40 @@ fn enabling_and_disabling_owes_a_runtime_snapshot() {
 }
 
 #[test]
+fn the_extensions_snapshot_is_the_committed_rows() {
+    let (_root, _layout, _hardening, db) = open("db-extension-snapshot");
+    assert_eq!(db.extension_snapshot().unwrap(), codepuppy_extensions::Snapshot::default());
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let prepared = db.begin(TxOp::Install, AT).unwrap();
+    let mut linked = install("pkg.linked", project(), 30);
+    linked.materialization = Materialization::Link { root: CanonicalDirectory::new("/Users/a/plugin").unwrap() };
+    db.finish(db.install_package_tx(&prepared, &linked, AT).unwrap(), AT).unwrap();
+    db.finish(db.set_package_enabled_tx(&key("pkg.linked", &project()), false, AT).unwrap(), AT).unwrap();
+    // A prepared install is not part of the snapshot.
+    let _invisible = db.begin(TxOp::Install, AT).unwrap();
+
+    let snapshot = db.extension_snapshot().unwrap();
+    assert_eq!(
+        snapshot.installed,
+        vec![
+            codepuppy_extensions::InstalledPackage {
+                id: PackageId::new("pkg.alpha").unwrap(),
+                scope: InstallScope::Global,
+                content: ContentDigest::new(digest(110)),
+                enabled: true,
+            },
+            codepuppy_extensions::InstalledPackage {
+                id: PackageId::new("pkg.linked").unwrap(),
+                scope: project().install_scope(),
+                content: ContentDigest::new(digest(30)),
+                enabled: false,
+            },
+        ],
+        "a linked package is identified by its manifest digest"
+    );
+}
+
+#[test]
 fn a_removed_preinstalled_package_stays_removed_across_reopen() {
     let (_root, layout, hardening, db) = open("db-tombstone");
     let mut seed = install("pkg.seed", LedgerScope::Global, 30);

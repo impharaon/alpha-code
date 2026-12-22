@@ -1,0 +1,643 @@
+//! One HTTP exchange without external crates: a direct HTTP/1.1 client for loopback endpoints and
+//! the system `curl` for HTTPS. A bearer token is written only at the outgoing boundary: into the
+//! socket, or into the configuration `curl` reads from stdin (`--config -`), never into an argument
+//! list, an error or a log line.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::primitives::Redacted;
+
+use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
+
+/// Default cap of a response body.
+pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
+/// Largest request body `curl` receives inline in its stdin configuration.
+const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
+/// Largest response head the loopback client parses.
+const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Request method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HttpVerb {
+    Get,
+    Post,
+}
+
+impl HttpVerb {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+}
+
+/// Why a URL or header was refused before anything was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    #[error("the URL is not an absolute http(s) URL")]
+    MalformedUrl,
+    #[error("plain http is sent only to a loopback host")]
+    InsecureScheme,
+    #[error("the URL must not embed user information or a fragment")]
+    UrlCredentialsOrFragment,
+    #[error("the header name or value is not allowed")]
+    InvalidHeader,
+}
+
+/// A validated absolute URL: `https://`, or `http://` to a loopback host.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct HttpUrl {
+    text: String,
+    https: bool,
+    host: String,
+    port: Option<u16>,
+    target: String,
+}
+
+impl HttpUrl {
+    pub fn parse(text: &str) -> Result<Self, RequestError> {
+        if text.is_empty() || text.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(RequestError::MalformedUrl);
+        }
+        let (https, rest) = if let Some(rest) = strip_prefix_ignore_case(text, "https://") {
+            (true, rest)
+        } else if let Some(rest) = strip_prefix_ignore_case(text, "http://") {
+            (false, rest)
+        } else {
+            return Err(RequestError::MalformedUrl);
+        };
+        if rest.contains('#') {
+            return Err(RequestError::UrlCredentialsOrFragment);
+        }
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, target) = rest.split_at(split);
+        if authority.contains('@') {
+            return Err(RequestError::UrlCredentialsOrFragment);
+        }
+        let (host, port) = split_authority(authority)?;
+        let target = if target.starts_with('?') {
+            format!("/{target}")
+        } else if target.is_empty() {
+            String::from("/")
+        } else {
+            target.to_owned()
+        };
+        let url = Self { text: text.to_owned(), https, host: host.to_ascii_lowercase(), port, target };
+        if !url.https && !url.is_loopback() {
+            return Err(RequestError::InsecureScheme);
+        }
+        Ok(url)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub const fn is_https(&self) -> bool {
+        self.https
+    }
+
+    /// `localhost`, `127.0.0.1` or `[::1]`, the hosts the endpoint registry treats as loopback.
+    pub fn is_loopback(&self) -> bool {
+        matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    }
+
+    fn loopback_address(&self) -> Option<SocketAddr> {
+        let ip = match self.host.as_str() {
+            "localhost" | "127.0.0.1" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "[::1]" => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            _ => return None,
+        };
+        Some(SocketAddr::new(ip, self.port.unwrap_or(80)))
+    }
+
+    fn host_header(&self) -> String {
+        self.port.map_or_else(|| self.host.clone(), |port| format!("{}:{port}", self.host))
+    }
+}
+
+impl fmt::Debug for HttpUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The query may carry a signed parameter; only origin and path are shown.
+        let path = self.target.split('?').next().unwrap_or_default();
+        write!(f, "HttpUrl({}://{}{path})", if self.https { "https" } else { "http" }, self.host_header())
+    }
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| text.get(prefix.len()..)).flatten()
+}
+
+fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError> {
+    let (host, port) = if authority.starts_with('[') {
+        let close = authority.find(']').ok_or(RequestError::MalformedUrl)?;
+        let (host, rest) = authority.split_at(close + 1);
+        match rest.strip_prefix(':') {
+            Some(port) => (host, Some(port)),
+            None if rest.is_empty() => (host, None),
+            None => return Err(RequestError::MalformedUrl),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    let valid_host = !host.is_empty()
+        && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'[' | b']' | b':'));
+    if !valid_host {
+        return Err(RequestError::MalformedUrl);
+    }
+    let port = match port {
+        None => None,
+        Some(text) => Some(text.parse::<u16>().ok().filter(|port| *port != 0).ok_or(RequestError::MalformedUrl)?),
+    };
+    Ok((host, port))
+}
+
+/// One HTTP request. Headers carry no secret; the bearer token travels separately.
+#[derive(Clone)]
+pub struct HttpRequest {
+    verb: HttpVerb,
+    url: HttpUrl,
+    headers: Vec<(String, String)>,
+    bearer: Option<Redacted<String>>,
+    body: Vec<u8>,
+    timeout: Duration,
+}
+
+impl HttpRequest {
+    pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
+        Self { verb, url, headers: Vec::new(), bearer: None, body: Vec::new(), timeout }
+    }
+
+    /// Adds a header. `Authorization`, `Host`, `Content-Length`, `Connection` and
+    /// `Transfer-Encoding` are owned by the client and refused here.
+    pub fn header(mut self, name: &str, value: &str) -> Result<Self, RequestError> {
+        let reserved = ["authorization", "host", "content-length", "connection", "transfer-encoding"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+        let name_ok = !name.is_empty()
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
+        let value_ok = value.bytes().all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f));
+        if reserved || !name_ok || !value_ok {
+            return Err(RequestError::InvalidHeader);
+        }
+        self.headers.push((name.to_owned(), value.to_owned()));
+        Ok(self)
+    }
+
+    /// Sends `Authorization: Bearer <token>`; the token is exposed only when it is written out.
+    pub fn bearer(mut self, token: Redacted<String>) -> Result<Self, RequestError> {
+        if token.expose_secret().bytes().any(|byte| byte < 0x21 || byte == 0x7f) {
+            return Err(RequestError::InvalidHeader);
+        }
+        self.bearer = Some(token);
+        Ok(self)
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
+        self
+    }
+
+    pub const fn verb(&self) -> HttpVerb {
+        self.verb
+    }
+
+    pub const fn url(&self) -> &HttpUrl {
+        &self.url
+    }
+
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn body_bytes(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub const fn has_bearer(&self) -> bool {
+        self.bearer.is_some()
+    }
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("verb", &self.verb)
+            .field("url", &self.url)
+            .field("headers", &self.headers)
+            .field("bearer", &self.bearer)
+            .field("body_bytes", &self.body.len())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// A complete response.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The first header named `name`, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers.len())
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
+}
+
+/// Why an exchange produced no response. Only [`TransportFailure::NotPermitted`] proves that
+/// nothing was sent; every other failure may have reached the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum TransportFailure {
+    #[error("the exchange did not finish before its deadline")]
+    Timeout,
+    #[error("the server could not be reached")]
+    Unreachable,
+    #[error("the connection was lost before the response was complete")]
+    ConnectionLost,
+    #[error("the TLS session or the HTTP framing failed")]
+    TlsOrProtocol,
+    #[error("the response exceeds the size this client keeps")]
+    ResponseTooLarge,
+    #[error("this client does not send this request")]
+    NotPermitted,
+}
+
+/// Sends one request and returns its complete response.
+pub trait HttpExchangePort: Send + Sync {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure>;
+}
+
+/// Direct HTTP/1.1 over a TCP socket, for `http://` loopback endpoints only. DNS is never asked:
+/// `localhost` is `127.0.0.1`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopbackHttpClient {
+    response_cap: usize,
+}
+
+impl Default for LoopbackHttpClient {
+    fn default() -> Self {
+        Self { response_cap: DEFAULT_RESPONSE_CAP }
+    }
+}
+
+impl LoopbackHttpClient {
+    pub const fn with_response_cap(response_cap: usize) -> Self {
+        Self { response_cap }
+    }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, TransportFailure> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() { Err(TransportFailure::Timeout) } else { Ok(left) }
+}
+
+fn io_failure(kind: ErrorKind) -> TransportFailure {
+    match kind {
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => TransportFailure::Timeout,
+        _ => TransportFailure::ConnectionLost,
+    }
+}
+
+impl HttpExchangePort for LoopbackHttpClient {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        if request.url.https {
+            return Err(TransportFailure::NotPermitted);
+        }
+        let address = request.url.loopback_address().ok_or(TransportFailure::NotPermitted)?;
+        let deadline = Instant::now() + request.timeout;
+        let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?).map_err(|error| {
+            if error.kind() == ErrorKind::TimedOut { TransportFailure::Timeout } else { TransportFailure::Unreachable }
+        })?;
+        stream.set_write_timeout(Some(remaining(deadline)?)).map_err(|_| TransportFailure::ConnectionLost)?;
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
+            request.verb.as_str(),
+            request.url.target,
+            request.url.host_header(),
+            request.body.len()
+        );
+        for (name, value) in &request.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let mut wire = head.into_bytes();
+        if let Some(token) = &request.bearer {
+            wire.extend_from_slice(b"Authorization: Bearer ");
+            wire.extend_from_slice(token.expose_secret().as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&request.body);
+        stream.write_all(&wire).map_err(|error| io_failure(error.kind()))?;
+        stream.flush().map_err(|error| io_failure(error.kind()))?;
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            stream.set_read_timeout(Some(remaining(deadline)?)).map_err(|_| TransportFailure::ConnectionLost)?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    received.extend_from_slice(&chunk[..read]);
+                    if received.len() > self.response_cap.saturating_add(MAX_HEAD_BYTES) {
+                        return Err(TransportFailure::ResponseTooLarge);
+                    }
+                    // A complete framed response ends the read without waiting for the close.
+                    if let Some(response) = parse_response(&received, false)? {
+                        return capped(response, self.response_cap);
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(io_failure(error.kind())),
+            }
+        }
+        let response = parse_response(&received, true)?.ok_or(TransportFailure::ConnectionLost)?;
+        capped(response, self.response_cap)
+    }
+}
+
+fn capped(response: HttpResponse, cap: usize) -> Result<HttpResponse, TransportFailure> {
+    if response.body.len() > cap { Err(TransportFailure::ResponseTooLarge) } else { Ok(response) }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// A response's status line and headers, and where its body starts.
+struct ResponseHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body_start: usize,
+}
+
+/// Parses one response head: status and headers. `None` when the head is not complete yet.
+fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
+    let Some(end) = find(bytes, b"\r\n\r\n") else {
+        return if bytes.len() > MAX_HEAD_BYTES { Err(TransportFailure::TlsOrProtocol) } else { Ok(None) };
+    };
+    let head = std::str::from_utf8(&bytes[..end]).map_err(|_| TransportFailure::TlsOrProtocol)?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or(TransportFailure::TlsOrProtocol)?;
+    let mut parts = status_line.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/") {
+        return Err(TransportFailure::TlsOrProtocol);
+    }
+    let status = parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or(TransportFailure::TlsOrProtocol)?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(TransportFailure::TlsOrProtocol)?;
+        headers.push((name.trim().to_owned(), value.trim().to_owned()));
+    }
+    Ok(Some(ResponseHead { status, headers, body_start: end + 4 }))
+}
+
+/// Parses a whole response once its body is complete. `at_eof` accepts a body delimited by the
+/// connection close. `None` while more bytes are needed.
+fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, TransportFailure> {
+    let Some(ResponseHead { status, headers, body_start }) = parse_head(bytes)? else {
+        return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
+    };
+    let rest = &bytes[body_start..];
+    let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let body = if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
+        match decode_chunked(rest)? {
+            Some(body) => body,
+            None if at_eof => return Err(TransportFailure::ConnectionLost),
+            None => return Ok(None),
+        }
+    } else if let Some(length) = header("content-length") {
+        let length: usize = length.parse().map_err(|_| TransportFailure::TlsOrProtocol)?;
+        if rest.len() < length {
+            return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
+        }
+        rest[..length].to_vec()
+    } else if status == 204 || status == 304 || (100..200).contains(&status) {
+        Vec::new()
+    } else if at_eof {
+        rest.to_vec()
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(HttpResponse { status, headers, body }))
+}
+
+/// Decodes a chunked body; `None` while incomplete.
+fn decode_chunked(mut rest: &[u8]) -> Result<Option<Vec<u8>>, TransportFailure> {
+    let mut body = Vec::new();
+    loop {
+        let Some(line_end) = find(rest, b"\r\n") else { return Ok(None) };
+        let size_text = std::str::from_utf8(&rest[..line_end]).map_err(|_| TransportFailure::TlsOrProtocol)?;
+        let size_text = size_text.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| TransportFailure::TlsOrProtocol)?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            // Trailers end with an empty line.
+            return Ok(find(rest, b"\r\n").map(|_| body));
+        }
+        if rest.len() < size.saturating_add(2) {
+            return Ok(None);
+        }
+        body.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err(TransportFailure::TlsOrProtocol);
+        }
+        rest = &rest[size + 2..];
+    }
+}
+
+/// HTTPS through the operating system's `curl`. Everything that may be secret (URL, headers,
+/// bearer, body) is written to its stdin as a configuration file; the argument list is fixed.
+#[derive(Clone, Debug)]
+pub struct CurlHttpsClient {
+    program: PathBuf,
+    response_cap: usize,
+}
+
+impl Default for CurlHttpsClient {
+    fn default() -> Self {
+        let program =
+            if cfg!(target_os = "windows") { windows_system_tool("curl.exe") } else { PathBuf::from("/usr/bin/curl") };
+        Self { program, response_cap: DEFAULT_RESPONSE_CAP }
+    }
+}
+
+impl CurlHttpsClient {
+    /// A client running `program` as curl, keeping at most `response_cap` body bytes.
+    pub fn new(program: PathBuf, response_cap: usize) -> Self {
+        Self { program, response_cap }
+    }
+}
+
+/// A quoted value of a curl configuration file; `None` for a character it cannot carry.
+fn config_value(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0b}' => out.push_str("\\v"),
+            ch if ch.is_control() => return None,
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// The configuration curl reads from stdin for `request`.
+fn curl_config(request: &HttpRequest) -> Result<String, TransportFailure> {
+    let value = |text: &str| config_value(text).ok_or(TransportFailure::NotPermitted);
+    let seconds = request.timeout.as_secs_f64().max(0.001);
+    let mut config = String::new();
+    config.push_str(&format!("url = {}\n", value(request.url.as_str())?));
+    config.push_str(&format!("request = \"{}\"\n", request.verb.as_str()));
+    for line in [
+        "silent",
+        "show-error",
+        "location",
+        "include",
+        "suppress-connect-headers",
+        "proto = \"=https\"",
+        "proto-redir = \"=https\"",
+        "max-redirs = \"5\"",
+        "header = \"Accept-Encoding: identity\"",
+    ] {
+        config.push_str(line);
+        config.push('\n');
+    }
+    config.push_str(&format!("max-time = \"{seconds:.3}\"\n"));
+    for (name, header) in &request.headers {
+        config.push_str(&format!("header = {}\n", value(&format!("{name}: {header}"))?));
+    }
+    if let Some(token) = &request.bearer {
+        config.push_str(&format!("header = {}\n", value(&format!("Authorization: Bearer {}", token.expose_secret()))?));
+    }
+    if !request.body.is_empty() {
+        if request.body.len() > CURL_INLINE_BODY_MAX {
+            return Err(TransportFailure::NotPermitted);
+        }
+        let body = std::str::from_utf8(&request.body).map_err(|_| TransportFailure::NotPermitted)?;
+        config.push_str(&format!("data-raw = {}\n", value(body)?));
+    } else if request.verb == HttpVerb::Post {
+        config.push_str("data-raw = \"\"\n");
+    }
+    Ok(config)
+}
+
+/// Maps a curl exit status (curl's `libcurl-errors`) to a transport failure.
+fn curl_failure(code: Option<i32>) -> TransportFailure {
+    match code {
+        Some(28) => TransportFailure::Timeout,
+        Some(5..=7) => TransportFailure::Unreachable,
+        Some(1..=3) => TransportFailure::NotPermitted,
+        Some(18 | 52 | 55 | 56) => TransportFailure::ConnectionLost,
+        Some(63) => TransportFailure::ResponseTooLarge,
+        _ => TransportFailure::TlsOrProtocol,
+    }
+}
+
+/// Splits curl's `--include` output: every header block it followed or skipped, then the final
+/// response head and its body.
+fn parse_curl_output(mut bytes: &[u8]) -> Result<HttpResponse, TransportFailure> {
+    loop {
+        let ResponseHead { status, headers, body_start } = parse_head(bytes)?.ok_or(TransportFailure::TlsOrProtocol)?;
+        let rest = &bytes[body_start..];
+        let followed = (100..200).contains(&status)
+            || (matches!(status, 301 | 302 | 303 | 307 | 308)
+                && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("location"))
+                && rest.starts_with(b"HTTP/"));
+        if followed {
+            bytes = rest;
+            continue;
+        }
+        return Ok(HttpResponse { status, headers, body: rest.to_vec() });
+    }
+}
+
+impl HttpExchangePort for CurlHttpsClient {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        if !request.url.https {
+            return Err(TransportFailure::NotPermitted);
+        }
+        let config = curl_config(request)?;
+        let output = run(ToolRun {
+            program: &self.program,
+            // `--disable` must come first: no user `.curlrc` may add options.
+            args: vec![OsString::from("--disable"), OsString::from("--config"), OsString::from("-")],
+            stdin: config.into_bytes(),
+            // curl enforces `max-time` itself; this is the backstop for a hung tool.
+            timeout: request.timeout.saturating_add(Duration::from_secs(5)),
+            stdout_cap: self.response_cap.saturating_add(MAX_HEAD_BYTES * 4),
+        })
+        .map_err(|error| match error {
+            RunError::Spawn(_) => TransportFailure::NotPermitted,
+            RunError::TimedOut => TransportFailure::Timeout,
+            RunError::Wait(_) => TransportFailure::ConnectionLost,
+        })?;
+        if output.truncated {
+            return Err(TransportFailure::ResponseTooLarge);
+        }
+        if !output.status.success() {
+            return Err(curl_failure(output.status.code()));
+        }
+        capped(parse_curl_output(&output.stdout)?, self.response_cap)
+    }
+}
+
+/// Sends `http://` loopback requests directly and `https://` requests through curl.
+#[derive(Clone, Debug, Default)]
+pub struct SystemHttpClient {
+    loopback: LoopbackHttpClient,
+    https: CurlHttpsClient,
+}
+
+impl SystemHttpClient {
+    pub const fn new(loopback: LoopbackHttpClient, https: CurlHttpsClient) -> Self {
+        Self { loopback, https }
+    }
+}
+
+impl HttpExchangePort for SystemHttpClient {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        if request.url.https { self.https.exchange(request) } else { self.loopback.exchange(request) }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

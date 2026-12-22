@@ -295,11 +295,73 @@ fn a_wsl_engine_receives_its_own_paths_or_nothing() {
     assert_eq!(engine.submit(&within(r"C:\repo", "file:///E:/x.png")), refused, "an unmapped file");
     assert!(server.lines().is_empty());
     assert_eq!(engine.submit(&within(r"D:\repo", "file:///C:/x.png")), refused, "another distribution");
-    assert_eq!(server.lines(), ["GET /api/session/ses_1"], "only looked at");
+    assert_eq!(engine.submit(&within(r"E:\repo", "file:///C:/x.png")), refused, "an unmapped directory");
+    assert!(server.lines().is_empty(), "refused before the session is even looked at");
     assert_eq!(engine.submit(&within(r"C:\repo", "file:///C:/x.png")), PromptAdmission::Admitted);
     let requests = server.requests();
-    assert_eq!(requests[2].json()["location"]["directory"], "/mnt/c/repo");
-    assert_eq!(requests[3].json()["files"], json!([{ "uri": "file:///mnt/c/x.png" }]));
+    assert_eq!(requests[1].json()["location"]["directory"], "/mnt/c/repo");
+    assert_eq!(requests[2].json()["files"], json!([{ "uri": "file:///mnt/c/x.png" }]));
+}
+
+#[test]
+fn a_prompt_only_reaches_a_session_of_its_own_directory() {
+    let wsl = || ServerOwner::Wsl { distro: String::from("Ubuntu") };
+    // Whose engine, the directory of the prompt, what the engine reports, and whether they agree.
+    let cases = [
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/other" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo/nested" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo" }), true),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo/" }), true),
+        (ServerOwner::External, r"C:\work\repo", json!({ "directory": "c:/work/repo" }), true),
+        (ServerOwner::External, r"C:\work\repo", json!({ "directory": r"D:\work\repo" }), false),
+        (ServerOwner::External, r"\\host\share\repo", json!({ "directory": r"\\HOST\Share\repo" }), true),
+        // Sessions of an earlier version may carry no directory.
+        (ServerOwner::External, "/work/repo", json!({ "directory": "" }), true),
+        (ServerOwner::External, "/work/repo", Value::Null, true),
+        // The engine of a distribution names its own directories, not the desktop's.
+        (wsl(), r"C:\repo", json!({ "directory": "/mnt/c/repo" }), true),
+        (wsl(), r"C:\repo", json!({ "directory": "/mnt/c/other" }), false),
+    ];
+    for (owner, directory, location, agree) in cases {
+        let named = format!("{directory} in {location}");
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "location": location })),
+            "POST /api/session/ses_1/prompt" => admitted(request),
+            _ => no_content(),
+        });
+        let mut spec = spec(&server.url(), owner);
+        spec.path_mappings = vec![WslPathMapping {
+            distro: String::from("Ubuntu"),
+            linux_path: String::from("/mnt/c"),
+            host_path: CanonicalDirectory::new(r"C:\").unwrap(),
+        }];
+        let prompt = PromptSubmissionSnapshot {
+            directory: CanonicalDirectory::new(directory).unwrap(),
+            agent: Some(String::from("plan")),
+            ..submission()
+        };
+        let expected = if agree { PromptAdmission::Admitted } else { definite(DefiniteSendError::InvalidRequest) };
+        assert_eq!(connect(spec).submit(&prompt), expected, "{named}");
+        let mut requests = vec!["GET /api/session/ses_1"];
+        if agree {
+            requests.extend(["POST /api/session/ses_1/agent", "POST /api/session/ses_1/prompt"]);
+        }
+        assert_eq!(server.lines(), requests, "{named}");
+    }
+}
+
+#[test]
+fn a_session_that_gave_no_answer_leaves_the_prompt_unsent_and_unconfirmed() {
+    // An earlier attempt under this id may have been admitted, which only a probe can tell.
+    let silent: [(fn() -> Reply, AmbiguousCause); 2] =
+        [(|| Reply::Drop, AmbiguousCause::Transport), (|| Reply::Hang, AmbiguousCause::Timeout)];
+    for (reply, cause) in silent {
+        let server = LoopbackServer::start(move |_| reply());
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(external(&server).submit(&submission()), PromptAdmission::Rejected { failure });
+        assert_eq!(server.lines(), ["GET /api/session/ses_1"]);
+    }
 }
 
 // ── reconciling ─────────────────────────────────────────────────────────────────────────────
@@ -328,15 +390,33 @@ fn a_probe_finds_a_prompt_wherever_it_is_and_never_guesses() {
     assert_eq!(probe(vec![missing(), ok(json!([])), missing()]).0, ReconcileOutcome::Absent);
     assert_eq!(probe(vec![error(404, "SessionNotFoundError")]).0, ReconcileOutcome::Absent);
 
-    for unanswered in [
+    for (index, unanswered) in [
         vec![Reply::Drop],
         vec![missing(), Reply::Drop],
         vec![missing(), ok(json!([])), Reply::Drop],
         vec![error(401, "UnauthorizedError")],
         vec![error(404, "RouteNotFound")],
         vec![missing(), ok(json!("no list"))],
-    ] {
-        assert_eq!(probe(unanswered).0, ReconcileOutcome::StillUnknown);
+        // An answer that does not name this message of this session says nothing about it.
+        vec![Reply::Json(200, json!({}))],
+        vec![Reply::Json(200, json!("proxy page"))],
+        vec![Reply::Raw(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n{\"data\":".to_vec())],
+        vec![ok(json!({}))],
+        vec![ok(json!([{ "id": "msg_1" }]))],
+        vec![ok(json!({ "id": 1 }))],
+        vec![ok(json!({ "id": "msg_2" }))],
+        vec![ok(json!({ "id": "msg_1", "sessionID": "ses_2" }))],
+        vec![ok(json!({ "id": "msg_1", "sessionId": "ses_2" }))],
+        vec![missing(), ok(json!([{ "id": "msg_1", "sessionID": "ses_2" }]))],
+        vec![missing(), ok(json!([])), ok(json!({ "id": "msg_2" }))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(probe(unanswered).0, ReconcileOutcome::StillUnknown, "answers {index}");
+    }
+    for named in [json!({ "id": "msg_1", "sessionID": "ses_1" }), json!({ "id": "msg_1", "sessionId": "ses_1" })] {
+        assert_eq!(probe(vec![ok(named)]).0, ReconcileOutcome::Accepted);
     }
 }
 

@@ -260,6 +260,17 @@ export function walkModules(root: ModuleNode): ModuleNode[] {
   return out
 }
 
+/**
+ * The files that only tests are compiled from: each way `mod` leads to them from the library or the program of their
+ * package passes a `#[cfg(test)]`. A file that nothing declares is not among them, whatever its name says.
+ */
+export function testOnlyFiles(files: Map<string, string>) {
+  const roots = [...files.keys()].filter(file => /^[^/]+\/[^/]+\/src\/(?:lib|main)\.rs$/.test(file))
+  const compiled = (stripTests: boolean) => new Set(roots.flatMap(root => walkModules(loadCrate(files, root, { stripTests })).map(node => node.file)))
+  const shipped = compiled(true)
+  return new Set([...compiled(false)].filter(file => !shipped.has(file)))
+}
+
 export function lineOf(source: string, offset = 0) {
   let line = 1
   for (let idx = 0; idx < offset && idx < source.length; idx += 1) if (source.charCodeAt(idx) === 10) line += 1

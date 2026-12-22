@@ -7,7 +7,7 @@
     "AC-17"
   ],
   "ac03Status": "isolated-verified-pending-adr037-production-switch",
-  "codepuppyRevision": "a593276cd881065cc9e2b67dacfdf11c4c718bf5",
+  "codepuppyRevision": "2e6af85284c0b2ef67436eab40ac12dffec7000c",
   "upstream": {
     "source": "anomalyco/opencode",
     "revision": "adc701182843aa571988547015c31c3117d3b82f",
@@ -30,15 +30,17 @@
   },
   "harness": {
     "scripts/native-sdk-probe/capability-inventory.ts": "e04007752d4eb35e4c4824d3d279ad9ff4176293d50389b5409d01a5406b0b26",
-    "scripts/native-sdk-probe/loopback-endpoint.ts": "60bf89243bc0a3739e67f1d4788219bc01e7c616f8c876634188d3f9f9f971ef",
+    "scripts/native-sdk-probe/loopback-endpoint.ts": "357cbf591fa7299d3bde32c722c89a108db497d117821b1299bd12ba630999d8",
     "scripts/native-sdk-probe/t12-client.rs": "8dcb7c2187e82d6320f52d1d53404b3b043b7df54e6ae3ecf9a753012b37631f",
-    "scripts/native-sdk-probe/verify-t12.ts": "1e5bac7fe2b2f7f33e1d93e54d198ac7877b40d80553e6f14ef4a0137c1e8569"
+    "scripts/native-sdk-probe/verify-t12.ts": "d1f062b46c29604baadcfbd8a961867663e72ef2d353160c256a633a483f8aeb"
   },
   "scenarios": {
     "platformGateway": {
       "outboundRequests": 1,
       "connections": 1,
       "sdkSends": 1,
+      "request": "POST /v1/chat/completions",
+      "answeredWith": 200,
       "rewrittenFrom": "http://provider.invalid/v1/chat/completions",
       "credentialBeforeRewrite": false,
       "credentialOnTheWire": true,
@@ -46,7 +48,6 @@
       "correlationId": "corr-t12-platform-0001",
       "correlationIdOnTheWire": true,
       "ambientKeyOnTheWire": false,
-      "request": "POST /v1/chat/completions",
       "text": "I'll look up the weather in Paris for you.",
       "events": [
         "text-start",
@@ -81,10 +82,11 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1/messages?beta=true",
+          "answeredWith": 200,
           "credentialHeader": "x-api-key",
           "credentialOnTheWire": true,
           "ambientKeyOnTheWire": false,
-          "request": "POST /v1/messages?beta=true",
           "text": "ready",
           "events": [
             "text-start",
@@ -104,6 +106,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1/messages?beta=true",
+          "answeredWith": 200,
           "credentialOnTheWire": false,
           "ambientKeyOnTheWire": false,
           "headersNamingACredential": []
@@ -112,6 +116,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1/messages?beta=true",
+          "answeredWith": 429,
           "status": 429,
           "retryable": true,
           "retryAfterMs": 1000,
@@ -121,6 +127,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1/messages?beta=true",
+          "answeredWith": 503,
           "status": 503,
           "retryable": true,
           "retryAfterMs": null,
@@ -132,10 +140,11 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "answeredWith": 200,
           "credentialHeader": "x-goog-api-key",
           "credentialOnTheWire": true,
           "ambientKeyOnTheWire": false,
-          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
           "text": "ready",
           "events": [
             "text-start",
@@ -155,6 +164,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "answeredWith": 200,
           "credentialOnTheWire": false,
           "ambientKeyOnTheWire": false,
           "headersNamingACredential": []
@@ -163,6 +174,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "answeredWith": 429,
           "status": 429,
           "retryable": true,
           "retryAfterMs": 1000,
@@ -172,6 +185,8 @@
           "outboundRequests": 1,
           "connections": 1,
           "sdkSends": 1,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "answeredWith": 503,
           "status": 503,
           "retryable": true,
           "retryAfterMs": null,
@@ -183,11 +198,12 @@
       "outboundRequests": 1,
       "connections": 1,
       "sdkSends": 1,
+      "request": "POST /lab/v1/chat/completions",
+      "answeredWith": 200,
       "providerId": "my-lab",
       "authorization": "Bearer <redacted>",
       "credentialOnTheWire": true,
       "ambientKeyOnTheWire": false,
-      "request": "POST /lab/v1/chat/completions",
       "text": "Hello!",
       "events": [
         "text-start",
@@ -208,6 +224,8 @@
         "outboundRequests": 1,
         "connections": 1,
         "sdkSends": 1,
+        "request": "POST /lab/v1/chat/completions",
+        "answeredWith": 200,
         "textBeforeCancel": "I'll look up the weather in Paris for you.",
         "chunk2Sent": false,
         "serverObservedDisconnectBeforeChunk2": true,
@@ -218,6 +236,8 @@
         "outboundRequests": 1,
         "connections": 1,
         "sdkSends": 1,
+        "request": "POST /lab/v1/chat/completions",
+        "answeredWith": null,
         "serverObservedDisconnectBeforeHeaders": true,
         "leakedSockets": 0,
         "leakedTasks": 0
@@ -251,13 +271,29 @@
       "shows": "the endpoint counts a second send",
       "outboundRequests": 2,
       "connections": 2,
-      "sdkSends": 2
+      "sdkSends": 2,
+      "request": "POST /lab/v1/chat/completions",
+      "answeredWith": 200
+    },
+    "wrongRoute": {
+      "shows": "a request without the /lab of the user's address is answered 404 and reaches no recording",
+      "outboundRequests": 1,
+      "connections": 1,
+      "sdkSends": 1,
+      "request": "POST /v1/chat/completions",
+      "answeredWith": 404,
+      "status": 404,
+      "retryable": false,
+      "retryAfterMs": null,
+      "text": ""
     },
     "keyFromEnvironment": {
       "shows": "a key of the environment is recognised on the wire; from_env() without a key sends it",
       "outboundRequests": 1,
       "connections": 1,
       "sdkSends": 1,
+      "request": "POST /v1/messages?beta=true",
+      "answeredWith": 200,
       "ambientKeyOnTheWire": true
     },
     "heldWithoutCancel": {
@@ -265,6 +301,8 @@
       "outboundRequests": 1,
       "connections": 1,
       "sdkSends": 1,
+      "request": "POST /lab/v1/chat/completions",
+      "answeredWith": 200,
       "serverObservedDisconnect": false,
       "chunk2Sent": true,
       "finish": "tool-calls"
@@ -272,7 +310,7 @@
   },
   "capabilityInventory": {
     "rule": "ADR-037#switch",
-    "todayAt": "a593276cd881065cc9e2b67dacfdf11c4c718bf5",
+    "todayAt": "2e6af85284c0b2ef67436eab40ac12dffec7000c",
     "targetAt": "adc701182843aa571988547015c31c3117d3b82f",
     "switchAllowed": false,
     "axes": {

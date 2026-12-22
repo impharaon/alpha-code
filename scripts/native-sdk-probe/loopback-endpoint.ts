@@ -1,6 +1,6 @@
 // The model or gateway of one T12 scenario: a raw TCP server on 127.0.0.1 that speaks HTTP/1.1 and SSE. It is the
 // witness of the verification. It runs in another process than the SDK, counts every request that reaches the socket,
-// and sees for itself when the other side hangs up.
+// and sees for itself when the other side hangs up. It serves one route, method, path and query; anything else is a 404.
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net"
 
 export type ReceivedRequest = {
@@ -22,11 +22,15 @@ export type Answer = {
   silent?: boolean
 }
 
+const NOT_FOUND: Answer = { status: 404, headers: { "content-type": "application/json" }, first: '{"error":{"message":"no such route"}}' }
+
 /** Not a divisor of any event, so that events, lines and JSON tokens are cut in the middle. */
 const CHUNK_BYTES = 97
 
 export class LoopbackEndpoint {
   readonly requests: ReceivedRequest[] = []
+  /** The status of each answer that was begun. */
+  readonly answeredWith: number[] = []
   connections = 0
   open = 0
   /** The other side hung up while a part of the answer was still held back. */
@@ -37,12 +41,13 @@ export class LoopbackEndpoint {
   #disconnected = Promise.withResolvers<void>()
   #received = Promise.withResolvers<void>()
 
-  private constructor(private readonly answer: Answer) {
+  private constructor(private readonly route: string, private readonly answer: Answer) {
     this.#server = createServer(socket => this.#serve(socket))
   }
 
-  static async start(answer: Answer) {
-    const endpoint = new LoopbackEndpoint(answer)
+  /** `route` is the one request line it answers, such as `POST /v1/messages?beta=true`. */
+  static async start(route: string, answer: Answer) {
+    const endpoint = new LoopbackEndpoint(route, answer)
     await new Promise<void>((resolve, reject) => {
       endpoint.#server.once("error", reject)
       endpoint.#server.listen(0, "127.0.0.1", resolve)
@@ -90,23 +95,25 @@ export class LoopbackEndpoint {
         bytes = bytes.subarray(request.length)
         this.requests.push(request.received)
         answering = true
-        void this.#reply(socket)
+        const known = request.received.method + " " + request.received.path === this.route
+        void this.#reply(socket, known ? this.answer : NOT_FOUND)
       }
     })
   }
 
-  async #reply(socket: Socket) {
+  async #reply(socket: Socket, answer: Answer) {
     this.#received.resolve()
-    if (this.answer.silent) return
-    const headers = { "transfer-encoding": "chunked", ...this.answer.headers }
-    socket.write(`HTTP/1.1 ${this.answer.status} Scripted\r\n` +
+    if (answer.silent) return
+    this.answeredWith.push(answer.status)
+    const headers = { "transfer-encoding": "chunked", ...answer.headers }
+    socket.write(`HTTP/1.1 ${answer.status} Scripted\r\n` +
       Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("") + "\r\n")
-    writeChunks(socket, this.answer.first)
-    if (this.answer.held !== undefined) {
+    writeChunks(socket, answer.first)
+    if (answer.held !== undefined) {
       await this.#release.promise
       if (socket.destroyed) return
       this.heldPartSent = true
-      writeChunks(socket, this.answer.held)
+      writeChunks(socket, answer.held)
     }
     socket.write("0\r\n\r\n")
   }

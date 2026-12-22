@@ -155,6 +155,37 @@ test("what the desktop may do is not refused", () => {
   for (const raw of allowed) expect(found(source("crates/codepuppy-platform/src/allowed.rs", raw + "\n")), raw).toEqual([])
 })
 
+test("what is a test is told by #[cfg(test)], not by the name of a file", () => {
+  const calls = 'const MODEL: &str = "/v1/chat/completions";\n'
+  const root = "crates/codepuppy-cloud/src"
+  const crate = (declaration: string, file: string) => both(
+    source(root + "/lib.rs", "mod cloud;\n"), source(root + "/cloud.rs", declaration + "\n"), source(file, calls))
+  const shipped: Array<[declaration: string, file: string]> = [
+    ["mod route_test;", root + "/cloud/route_test.rs"],
+    ["mod tests;", root + "/cloud/tests.rs"],
+    ["pub(crate) mod tests { pub mod route; }", root + "/cloud/tests/route.rs"],
+    ['#[path = "elsewhere_test.rs"]\nmod route;', root + "/elsewhere_test.rs"],
+    // Compiled with a feature as well, so it may ship.
+    ['#[cfg(any(test, feature = "fakes"))]\nmod route_test;', root + "/cloud/route_test.rs"],
+    // Declared twice, once of them for good.
+    ['#[cfg(test)]\nmod tests {\n    #[path = "../route_test.rs"]\n    mod again;\n}\n#[path = "cloud/route_test.rs"]\nmod route_test;', root + "/cloud/route_test.rs"],
+    // Nothing says what it is.
+    ["", root + "/cloud/route_test.rs"],
+    ["", "crates/codepuppy-cloud/tests/route.rs"],
+  ]
+  for (const [declaration, file] of shipped) {
+    expect(found(crate(declaration, file)).map(item => item.message), declaration + " " + file).toEqual(
+      [`G9 desktop-model-dispatch: codepuppy-desktop/${file}:1 calls a model at /chat/completions: model requests leave through the managed engine only`])
+  }
+  const tests: Array<[declaration: string, file: string]> = [
+    ["#[cfg(test)]\nmod route_test;", root + "/cloud/route_test.rs"],
+    ["#[cfg(test)]\nmod played;", root + "/cloud/played.rs"],
+    ["#[cfg(test)]\nmod tests {\n    mod route;\n}", root + "/cloud/tests/route.rs"],
+    ["", "tests/support/candidate.rs"],
+  ]
+  for (const [declaration, file] of tests) expect(found(crate(declaration, file)), declaration + " " + file).toEqual([])
+})
+
 test("a registration must match in package, path, loader and link", () => {
   const registered = native({ registered: true })
   const classification = (mutate: Mutation) => found(mutate).filter(item => item.check !== "t12-evidence").map(item => item.message)
@@ -226,6 +257,30 @@ test("every route, refusal and cancellation left exactly once", () => {
   }
 })
 
+test("a receipt of another route, another refusal or no tool input is refused", () => {
+  const custom = "POST /lab/v1/chat/completions"
+  const routes: Array<[path: string, route: string, other: string]> = [
+    ["platformGateway", "POST /v1/chat/completions", "POST /v1/responses"],
+    ["byok.anthropic.explicitKey", "POST /v1/messages?beta=true", "POST /v1/messages"],
+    ["byok.google.explicitKey", "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", "POST /v1beta/models/gemini-2.5-flash:generateContent"],
+    // The prefix of the user's own server is part of its address.
+    ["customEndpoint", custom, "POST /v1/chat/completions"],
+  ]
+  for (const [call, route, other] of routes) {
+    expectOnly(receipt(`scenarios.${call}.request`, other), "t12-evidence", `scenarios.${call}.request is "${other}", not "${route}"`)
+    expectOnly(receipt(`scenarios.${call}.sdkSends`, 2), "t12-evidence", `scenarios.${call}.sdkSends is 2, not 1`)
+  }
+  for (const count of [0, -1, "1", null, undefined]) {
+    expectOnly(receipt("scenarios.platformGateway.toolInputDeltas", count), "t12-evidence", "scenarios.platformGateway.toolInputDeltas counts no part of a tool's input")
+  }
+  for (const provider of ["anthropic", "google"]) {
+    for (const [refusal, other] of [[429, 503], [503, 429]] as const) {
+      const at = `scenarios.byok.${provider}.status${refusal}.status`
+      for (const status of [other, 200, String(refusal)]) expectOnly(receipt(at, status), "t12-evidence", `${at} is ${JSON.stringify(status)}, not ${refusal}`)
+    }
+  }
+})
+
 test("a receipt with a wrong observation is refused", () => {
   const wrong: Array<[string, unknown]> = [
     ["upstream.revision", "0".repeat(40)],
@@ -241,6 +296,10 @@ test("a receipt with a wrong observation is refused", () => {
     ["scenarios.cancellation.beforeHeaders.leakedTasks", 1],
     ["scenarios.reversal.outboundRequestsPerTurn", 2],
     ["scenarios.reversal.duplicateTurnRequests", 3],
+    ["scenarios.customEndpoint.answeredWith", 404],
+    ["scenarios.byok.google.status503.answeredWith", 429],
+    ["scenarios.cancellation.midStream.request", "POST /v1/chat/completions"],
+    ["controls.wrongRoute.answeredWith", 200],
     ["controls.twoCalls.outboundRequests", 1],
     ["controls.keyFromEnvironment.ambientKeyOnTheWire", false],
     ["controls.heldWithoutCancel.serverObservedDisconnect", true],

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { createInterface } from "node:readline"
-import { AC03_PENDING, collectG9Violations, readG9Options, T12_EVIDENCE } from "../native-architecture/g9"
+import { AC03_PENDING, collectG9Violations, readG9Options, T12_EVIDENCE, T12_ROUTES } from "../native-architecture/g9"
 import { capabilityInventory, cite } from "./capability-inventory"
 import { LoopbackEndpoint, type Answer } from "./loopback-endpoint"
 
@@ -197,8 +197,8 @@ const refusal = (provider: keyof typeof REFUSALS, status: number): Answer => ({
 let sendsToOtherHosts = 0
 
 /** One endpoint, one job, and what each side saw of it. */
-async function observe(binary: string, answer: Answer, job: (origin: string) => Job, during?: (endpoint: LoopbackEndpoint, tell: (line: string) => void, dropped: Promise<void>) => Promise<void>) {
-  const endpoint = await LoopbackEndpoint.start(answer)
+async function observe(binary: string, route: keyof typeof T12_ROUTES, answer: Answer, job: (origin: string) => Job, during?: (endpoint: LoopbackEndpoint, tell: (line: string) => void, dropped: Promise<void>) => Promise<void>) {
+  const endpoint = await LoopbackEndpoint.start(T12_ROUTES[route], answer)
   try {
     let leakedSockets = -1
     const report = await call(binary, job(endpoint.origin), () => { leakedSockets = endpoint.open }, during && ((tell, dropped) => during(endpoint, tell, dropped)))
@@ -211,24 +211,28 @@ async function observe(binary: string, answer: Answer, job: (origin: string) => 
 }
 type Seen = Awaited<ReturnType<typeof observe>>
 
-const counted = ({ endpoint, report }: Seen) => ({ outboundRequests: endpoint.requests.length, connections: endpoint.connections, sdkSends: report.sends })
-/** The path as sent. Only the port differs between two runs, and it is not part of it. */
-const answered = ({ report, request }: Seen, { says }: { says: { text: string; usage: Usage } }) => {
+/** The request line as sent, and what the endpoint answered it with. Only the port differs between two runs, and it is not part of it. */
+const counted = ({ endpoint, report, request }: Seen) => ({
+  outboundRequests: endpoint.requests.length, connections: endpoint.connections, sdkSends: report.sends,
+  request: request.method + " " + request.path, answeredWith: endpoint.answeredWith[0] ?? null,
+})
+const answered = ({ report }: Seen, { says }: { says: { text: string; usage: Usage } }) => {
   assert.equal(report.error, null)
   assert(report.finish, "the stream has no end")
   assert.deepEqual({ text: report.text, usage: report.finish.usage }, says, "the SDK read something else than the provider sent")
-  return { request: request.method + " " + request.path, text: report.text, events: report.events, finish: report.finish.reason, usage: report.finish.usage }
+  return { text: report.text, events: report.events, finish: report.finish.reason, usage: report.finish.usage }
 }
 
 const BYOK = {
   anthropic: { path: "/v1", model: "claude-haiku-4-5", header: "x-api-key", key: KEYS.anthropic, answer: answers.anthropic },
   google: { path: "/v1beta", model: "gemini-2.5-flash", header: "x-goog-api-key", key: KEYS.google, answer: answers.google },
 }
-const CUSTOM: Job = { provider: "openai-compatible", providerId: "my-lab", model: "lab-model", auth: "explicit", key: KEYS.custom }
+/** A server of the user's own, under a path of its own. */
+const custom = (origin: string): Job => ({ provider: "openai-compatible", providerId: "my-lab", baseUrl: origin + "/lab/v1", model: "lab-model", auth: "explicit", key: KEYS.custom })
 
 async function byok(binary: string, provider: keyof typeof BYOK) {
   const { path, model, header, key, answer } = BYOK[provider]
-  const run = (answer: Answer, auth: Job) => observe(binary, answer, origin => ({ provider, baseUrl: origin + path, model, ...auth }))
+  const run = (answer: Answer, auth: Job) => observe(binary, provider, answer, origin => ({ provider, baseUrl: origin + path, model, ...auth }))
   const explicit = { auth: "explicit", key }
   const [withKey, without, limited, unavailable] = await Promise.all([
     run(answer, explicit),
@@ -254,7 +258,7 @@ async function byok(binary: string, provider: keyof typeof BYOK) {
 
 async function platformGateway(binary: string) {
   const authorization = "Bearer " + KEYS.platform
-  const seen = await observe(binary, answers.platform, origin => ({
+  const seen = await observe(binary, "platform", answers.platform, origin => ({
     // `.invalid` never resolves: without the middleware the request goes nowhere.
     provider: "openai-compatible", providerId: "codepuppy-platform", baseUrl: "http://provider.invalid/v1", model: "platform-model", auth: "none", tool: "get_weather",
     rewrite: { url: origin + "/v1/chat/completions", headers: { authorization, "x-correlation-id": CORRELATION_ID } },
@@ -276,10 +280,10 @@ async function platformGateway(binary: string) {
 }
 
 async function customEndpoint(binary: string) {
-  const seen = await observe(binary, answers.custom, origin => ({ ...CUSTOM, baseUrl: origin + "/lab/v1" }))
+  const seen = await observe(binary, "custom", answers.custom, custom)
   return {
     ...counted(seen),
-    providerId: CUSTOM.providerId,
+    providerId: "my-lab",
     authorization: "Bearer <redacted>",
     credentialOnTheWire: seen.request.headers.authorization === "Bearer " + KEYS.custom,
     ambientKeyOnTheWire: seen.wire.includes(AMBIENT),
@@ -305,10 +309,9 @@ async function cancellation(binary: string) {
       await within("the hang-up", endpoint.disconnected, 5000)
       tell("disconnected")
     }
-  const job = (origin: string): Job => ({ ...CUSTOM, baseUrl: origin + "/v1" })
   const [midStream, beforeHeaders] = await Promise.all([
-    observe(binary, heldAnswer(), origin => ({ ...job(origin), cancel: "after-first-text" }), cancelled(async () => undefined)),
-    observe(binary, { status: 200, first: "", silent: true }, origin => ({ ...job(origin), cancel: "before-headers" }),
+    observe(binary, "custom", heldAnswer(), origin => ({ ...custom(origin), cancel: "after-first-text" }), cancelled(async () => undefined)),
+    observe(binary, "custom", { status: 200, first: "", silent: true }, origin => ({ ...custom(origin), cancel: "before-headers" }),
       cancelled(async (endpoint, tell) => {
         await endpoint.received
         tell("cancel")
@@ -325,10 +328,11 @@ async function cancellation(binary: string) {
 /** The same observations where the answer must be the other one. A check that cannot fail shows nothing. */
 async function controls(binary: string) {
   let disconnectedWhileHeld = true
-  const [twice, environment, held] = await Promise.all([
-    observe(binary, answers.custom, origin => ({ ...CUSTOM, baseUrl: origin + "/v1", calls: 2 })),
-    observe(binary, answers.anthropic, origin => ({ provider: "anthropic", baseUrl: origin + "/v1", model: "claude-haiku-4-5", auth: "environment" })),
-    observe(binary, heldAnswer(), origin => ({ ...CUSTOM, baseUrl: origin + "/v1" }), async endpoint => {
+  const [twice, astray, environment, held] = await Promise.all([
+    observe(binary, "custom", answers.custom, origin => ({ ...custom(origin), calls: 2 })),
+    observe(binary, "custom", answers.custom, origin => ({ ...custom(origin), baseUrl: origin + "/v1" })),
+    observe(binary, "anthropic", answers.anthropic, origin => ({ provider: "anthropic", baseUrl: origin + "/v1", model: "claude-haiku-4-5", auth: "environment" })),
+    observe(binary, "custom", heldAnswer(), custom, async endpoint => {
       await endpoint.received
       await Bun.sleep(HOLD_MS)
       disconnectedWhileHeld = endpoint.disconnectedWhileHeld
@@ -337,6 +341,7 @@ async function controls(binary: string) {
   ])
   return {
     twoCalls: { shows: "the endpoint counts a second send", ...counted(twice) },
+    wrongRoute: { shows: "a request without the /lab of the user's address is answered 404 and reaches no recording", ...counted(astray), ...astray.report.error, text: astray.report.text },
     keyFromEnvironment: { shows: "a key of the environment is recognised on the wire; from_env() without a key sends it", ...counted(environment), ambientKeyOnTheWire: environment.wire.includes(AMBIENT) },
     heldWithoutCancel: { shows: "a stream nobody drops stays connected and is read to its end", ...counted(held), serverObservedDisconnect: disconnectedWhileHeld, chunk2Sent: held.endpoint.heldPartSent, finish: answered(held, answers.platform).finish },
   }

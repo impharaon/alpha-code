@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { checkRepoManifestLocations, findMatchingClose, lexRust, readWorkspaceSources, stripCfgTestTokens } from "./rules"
 import type { Layer, Policy, RustToken } from "./rules"
-import { lineOf } from "./rust-items"
+import { lineOf, testOnlyFiles } from "./rust-items"
 import { directory } from "./snapshot"
 import { readInventory, type RustWorkspaces, type UpstreamInventory } from "./upstream-inventory"
 
@@ -267,6 +267,7 @@ function checkRustSources({ policy, rustWorkspaces, files, nativeReferences }: G
     }
   }
   let sources = 0
+  const tests = testOnlyFiles(new Map(files))
   for (const [file, raw] of files) {
     if (!/^(?:apps|features|crates)\/.+\.rs$/.test(file)) continue
     sources += 1
@@ -279,7 +280,7 @@ function checkRustSources({ policy, rustWorkspaces, files, nativeReferences }: G
       }
     }
     // A test may play the model on a loopback port; what ships may not call one.
-    if (/(?:^|\/)tests\.rs$|_test\.rs$|\/tests\//.test(file)) continue
+    if (tests.has(file)) continue
     for (const { token, value } of stringsOf(stripCfgTestTokens(tokens, file), file)) {
       const path = MODEL_DISPATCH.exec(value)
       if (path) report("desktop-model-dispatch", where(token) + " calls a model at " + path[0] + ": model requests leave through the managed engine only")
@@ -307,13 +308,22 @@ function stringsOf(tokens: RustToken[], file: string) {
 // ── t12-evidence ────────────────────────────────────────────────────────────────────────────
 
 const PROVIDERS = ["anthropic", "google"] as const
-/** The calls that must have reached the endpoint exactly once, by their place in the receipt. */
-const SINGLE_SENDS = [
-  "scenarios.platformGateway",
-  ...PROVIDERS.flatMap(provider => ["explicitKey", "authNone", "status429", "status503"].map(call => "scenarios.byok." + provider + "." + call)),
-  "scenarios.customEndpoint",
-  "scenarios.cancellation.midStream",
-  "scenarios.cancellation.beforeHeaders",
+/** Where each route sends its request. The endpoint of the verification answers 404 anywhere else. */
+export const T12_ROUTES = {
+  platform: "POST /v1/chat/completions",
+  anthropic: "POST /v1/messages?beta=true",
+  google: "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+  // The prefix is part of the address the user gave.
+  custom: "POST /lab/v1/chat/completions",
+} as const
+/** The calls that left the SDK and reached the endpoint exactly once: the route of each and what it was answered with. */
+const SINGLE_SENDS: Array<[path: string, route: string, answeredWith: number | null]> = [
+  ["scenarios.platformGateway", T12_ROUTES.platform, 200],
+  ...PROVIDERS.flatMap(provider => Object.entries({ explicitKey: 200, authNone: 200, status429: 429, status503: 503 })
+    .map(([call, status]): [string, string, number] => ["scenarios.byok." + provider + "." + call, T12_ROUTES[provider], status])),
+  ["scenarios.customEndpoint", T12_ROUTES.custom, 200],
+  ["scenarios.cancellation.midStream", T12_ROUTES.custom, 200],
+  ["scenarios.cancellation.beforeHeaders", T12_ROUTES.custom, null],
 ]
 /** What else the receipt has to say, by its place. */
 const FACTS: Record<string, unknown> = {
@@ -340,10 +350,16 @@ const FACTS: Record<string, unknown> = {
     return [
       [at + ".explicitKey.credentialOnTheWire", true], [at + ".explicitKey.ambientKeyOnTheWire", false],
       [at + ".authNone.credentialOnTheWire", false], [at + ".authNone.ambientKeyOnTheWire", false],
-      [at + ".status429.retryable", true], [at + ".status503.retryable", true],
+      // What the SDK made of the refusal, beside what the endpoint sent.
+      [at + ".status429.status", 429], [at + ".status429.retryable", true], [at + ".status429.retryAfterMs", 1000],
+      [at + ".status503.status", 503], [at + ".status503.retryable", true], [at + ".status503.retryAfterMs", null],
     ]
   })),
-  // The three observations that show the checks above can fail.
+  // The observations that show the checks above can fail.
+  "controls.wrongRoute.request": "POST /v1/chat/completions",
+  "controls.wrongRoute.answeredWith": 404,
+  "controls.wrongRoute.status": 404,
+  "controls.wrongRoute.text": "",
   "controls.twoCalls.outboundRequests": 2,
   "controls.keyFromEnvironment.ambientKeyOnTheWire": true,
   "controls.heldWithoutCancel.serverObservedDisconnect": false,
@@ -366,7 +382,12 @@ function checkEvidence({ policy, rustWorkspaces, evidence }: G9Options, report: 
   }
 
   expect("upstream.revision", policy.pins.opencode)
-  for (const path of SINGLE_SENDS) expect(path + ".outboundRequests", 1)
+  for (const [path, route, answeredWith] of SINGLE_SENDS) {
+    expect(path + ".outboundRequests", 1)
+    expect(path + ".sdkSends", 1)
+    expect(path + ".request", route)
+    expect(path + ".answeredWith", answeredWith)
+  }
   for (const [path, wanted] of Object.entries(FACTS)) expect(path, wanted)
   for (const path of WITH_USAGE) {
     const usage = at(path + ".usage") as Record<string, unknown> | undefined
@@ -374,6 +395,8 @@ function checkEvidence({ policy, rustWorkspaces, evidence }: G9Options, report: 
       fail(path + ".usage lacks input, output or total tokens")
     }
   }
+  const deltas = at("scenarios.platformGateway.toolInputDeltas")
+  if (!Number.isInteger(deltas) || Number(deltas) < 1) fail("scenarios.platformGateway.toolInputDeltas counts no part of a tool's input: " + JSON.stringify(deltas))
   if (!/^[0-9a-f]{40}$/.test(String(at("codepuppyRevision")))) fail("codepuppyRevision is no full commit id")
 
   // A receipt speaks for the harness that wrote it.

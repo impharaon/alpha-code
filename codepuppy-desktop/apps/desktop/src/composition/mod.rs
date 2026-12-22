@@ -23,7 +23,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
-use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_platform::{OsSecretSource, PlatformError, SecretSource, SystemClock};
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
@@ -43,6 +43,7 @@ use crate::application::DesktopHost;
 use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod egress;
 pub mod engine;
 pub mod local;
 pub mod managed_engine;
@@ -50,6 +51,7 @@ pub mod production;
 pub mod profiles;
 
 use self::account_link::AccountLink;
+use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
 use crate::runtime::RuntimeDiagnostics;
@@ -198,14 +200,17 @@ impl Composition {
         CapabilityEditService::new(self.capability_config.clone())
     }
 
-    /// The data root as no directory-write approval may reach it.
-    fn protected_roots(&self) -> ProtectedRoots {
-        let root = self.layout.root();
-        let canonical = codepuppy_platform::directory_identity(root).map_or_else(
-            |_| root.to_string_lossy().into_owned(),
-            |identity| identity.canonical.to_string_lossy().into_owned(),
-        );
-        ProtectedRoots::new(CanonicalDirectory::new(canonical).into_iter().collect())
+    /// The data root as no directory-write approval may reach it. It is looked up when an approval is
+    /// decided, off the frame: a first run has no data root to look up when it starts.
+    fn protected_roots(&self) -> impl Fn() -> ProtectedRoots + Send + Sync + use<> {
+        let root = self.layout.root().to_path_buf();
+        move || {
+            let canonical = codepuppy_platform::directory_identity(&root).map_or_else(
+                |_| root.to_string_lossy().into_owned(),
+                |identity| identity.canonical.to_string_lossy().into_owned(),
+            );
+            ProtectedRoots::new(CanonicalDirectory::new(canonical).into_iter().collect())
+        }
     }
 
     /// Builds the desktop host of this data root. Every store the host keeps (settings,
@@ -291,7 +296,7 @@ impl Composition {
             policy: self.policy.clone(),
             automations: Box::new(self.automations.clone()),
             approval_journal: self.approval_journal.clone(),
-            protected: self.protected_roots(),
+            protected: Arc::new(self.protected_roots()),
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
         };
@@ -311,8 +316,9 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     }
 }
 
-/// When a host restores what the data root holds: the stored sign-in, the extensions ledger, the
-/// automations and the pending cloud runs (ADR-059, L0 to L2).
+/// When a host restores what the data root holds: the models of the last run and the custom
+/// endpoints, the stored sign-in, the extensions ledger, the automations and the pending cloud runs
+/// (ADR-059, L0 to L2). The settings document is read before the first window either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartOrder {
     /// Before the first window, on the calling thread.
@@ -339,8 +345,8 @@ pub struct HostEnvironment {
     pub tier: EnvironmentTier,
     /// The web surface carrier whose wallet sessions belong to one account epoch.
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    /// The engine's egress proxy, fenced by account epoch and engine generation.
-    pub egress: Option<Arc<EgressProxyHost>>,
+    /// The engines' egress proxies, fenced by account epoch and engine generation.
+    pub egress: Option<Arc<EngineEgress>>,
     /// Registration facts standing in for this data root's engine models file (an engine replay);
     /// `None` reads the file.
     pub registration: Option<Box<dyn RegistrationSource>>,
@@ -444,7 +450,7 @@ pub(crate) struct HostParts {
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    pub egress: Option<Arc<EgressProxyHost>>,
+    pub egress: Option<Arc<EngineEgress>>,
     pub engine_generation: EngineGeneration,
     pub engine_control: Option<Arc<dyn EngineControlPort>>,
     pub approvals: Option<Arc<dyn ApprovalReplyPort>>,
@@ -470,8 +476,8 @@ pub(crate) struct HostParts {
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     /// The write-ahead record of approval decisions whose reply is unconfirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
-    /// Locations no directory-write approval may reach: the data root itself.
-    pub protected: ProtectedRoots,
+    /// Names the locations no directory-write approval may reach: the data root itself.
+    pub protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
     /// The open workspaces, shared with the local preview authority.
     pub roots: WorkspaceRoots,
 }

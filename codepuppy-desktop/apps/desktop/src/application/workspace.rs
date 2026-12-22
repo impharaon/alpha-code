@@ -3,19 +3,91 @@
 use super::*;
 
 impl HostCore {
-    /// Attaches `window` to the workspace of `directory` on the managed server.
-    pub(super) fn attach(&self, directory: &str, window: WindowId) -> Option<(WorkspaceId, CanonicalDirectory)> {
-        let command = WorkspaceCommand::Attach {
-            owner: ServerOwner::Managed,
-            endpoint: None,
-            directory: directory.to_owned(),
-            window,
-        };
-        let outcome = self.workspace.service.handle(command).ok()?;
+    /// Attaches `window` to the workspace of `directory` on this thread.
+    pub(super) fn attach(
+        &self,
+        directory: &CanonicalDirectory,
+        window: WindowId,
+    ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
+        let attached = attach_window(&self.workspace.service, directory, window);
         self.sync_roots();
-        let attached = outcome.attached?;
-        let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace)?;
-        Some((open.id, open.directory))
+        attached
+    }
+
+    /// Takes a closed `window` out of every workspace; the domain takes back the leases it held.
+    pub(super) fn leave_workspaces(&mut self, window: WindowId) {
+        // Detaching a closed window from every workspace cannot fail.
+        if let Ok(outcome) = self.workspace.service.handle(WorkspaceCommand::CloseWindow { window }) {
+            self.forget_released(&outcome.released);
+        }
+        self.sync_roots();
+    }
+
+    /// Opens what `window` was asked to and has not opened yet, in the order it was asked. A staged
+    /// start looks a folder up on its own lane; whatever was asked after it waits, so the window ends
+    /// where the last request takes it.
+    pub(super) fn open_waiting(&mut self, window: WindowId) {
+        let staged = self.start.is_staged();
+        while let Some(state) = self.windows.get_mut(&window)
+            && !state.looking_up
+        {
+            let Some(next) = state.opening.front() else { return };
+            let Some(directory) = next.folder().filter(|_| staged) else {
+                if let Some(Opening::Link(route)) = state.opening.pop_front() {
+                    self.land(window, &route);
+                }
+                continue;
+            };
+            let service = Arc::clone(&self.workspace.service);
+            let lookup = move || HostOutcome::Folder(attach_window(&service, &directory, window));
+            match self.queue_job(Some(window), HostJob::Folder, lookup) {
+                Ok(()) => {
+                    if let Some(state) = self.windows.get_mut(&window) {
+                        state.looking_up = true;
+                    }
+                }
+                // Offered again on the next poll.
+                Err(TaskSubmitError::QueueFull) => return,
+                Err(stopped) => self.folder_settled(window, Err(stopped.into())),
+            }
+        }
+    }
+
+    /// The lookup of the folder `window` opens next ended.
+    pub(super) fn folder_found(
+        &mut self,
+        window: WindowId,
+        found: Result<(WorkspaceId, CanonicalDirectory), HostError>,
+    ) {
+        self.folder_settled(window, found);
+        self.open_waiting(window);
+    }
+
+    fn folder_settled(&mut self, window: WindowId, found: Result<(WorkspaceId, CanonicalDirectory), HostError>) {
+        let Some(state) = self.windows.get_mut(&window) else {
+            // The window closed during the lookup, which attached it all the same.
+            return self.leave_workspaces(window);
+        };
+        state.looking_up = false;
+        let asked = state.opening.pop_front();
+        self.sync_roots();
+        match (asked, found) {
+            (Some(Opening::Folder(_)), Ok((workspace, directory))) => {
+                self.enter_chat(window, workspace, directory, None);
+            }
+            (Some(Opening::Link(route)), Ok(folder)) => {
+                self.arrive(window, &route, Some(folder));
+            }
+            // Nothing was waiting for the answer of a link any more, so the window says it.
+            (Some(Opening::Link(_)), Err(error)) => {
+                if let Some(state) = self.windows.get_mut(&window) {
+                    state.job_error = Some(error);
+                }
+            }
+            // The window starts without a folder and offers to choose one.
+            (Some(Opening::Folder(_)), Err(_)) | (None, _) => {}
+        }
+        self.generation += 1;
     }
 
     /// Shares the open workspaces with the preview authority and the approval check.
@@ -77,24 +149,18 @@ impl HostCore {
         workspace_binding::page_props(directory, &state.workspace_view, sources, pane.as_ref())
     }
 
-    /// Switches `window` to the chat of a link: the workspace of `directory` (the window's own
-    /// when absent) and the session `session` (`None` is the new-chat slot). A directory that is
-    /// not a canonical absolute path changes nothing. Leaving a workspace detaches the window from
-    /// it; the drafts it left behind stay with their own keys, and the preview pane follows the
-    /// window into its new workspace.
-    pub(super) fn open_chat(&mut self, window: WindowId, directory: Option<&str>, session: Option<SessionId>) -> bool {
-        let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return false };
-        let (workspace, directory) = match (directory, &current) {
-            (Some(raw), _) => {
-                let Ok(canonical) = CanonicalDirectory::new(raw) else { return false };
-                match self.attach(canonical.as_str(), window) {
-                    Some(target) => target,
-                    None => return false,
-                }
-            }
-            (None, Some(chat)) => (chat.workspace.clone(), chat.directory.clone()),
-            (None, None) => return false,
-        };
+    /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
+    /// (`None` is the new-chat slot). Leaving a workspace detaches the window from it; the drafts it
+    /// left behind stay with their own keys, and the preview pane follows the window into its new
+    /// workspace.
+    pub(super) fn enter_chat(
+        &mut self,
+        window: WindowId,
+        workspace: WorkspaceId,
+        directory: CanonicalDirectory,
+        session: Option<SessionId>,
+    ) {
+        let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
         let moved = current.as_ref().is_none_or(|chat| chat.workspace != workspace);
         if let Some(previous) = current.filter(|chat| chat.workspace != workspace) {
             // Leaving a workspace the window was attached to cannot fail for an attached window.
@@ -113,13 +179,44 @@ impl HostCore {
             let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace) };
             self.preview(changed).ok();
         }
-        true
     }
 
     /// Leases a workspace released (it closed with its last window) belong to no window any more.
     pub(super) fn forget_released(&mut self, released: &[ResourceLease]) {
         for lease in released {
             self.windows.lease_released(lease);
+        }
+    }
+}
+
+/// Attaches `window` to the workspace of `directory` on the managed server. The folder is looked up
+/// on the calling thread.
+fn attach_window(
+    service: &DesktopWorkspaces,
+    directory: &CanonicalDirectory,
+    window: WindowId,
+) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
+    let command = WorkspaceCommand::Attach {
+        owner: ServerOwner::Managed,
+        endpoint: None,
+        directory: directory.as_str().to_owned(),
+        window,
+    };
+    let outcome = service.handle(command)?;
+    let attached = outcome.attached.ok_or(HostError::NoWorkspace)?;
+    let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace);
+    open.map(|open| (open.id, open.directory)).ok_or(HostError::NoWorkspace)
+}
+
+impl Opening {
+    /// The folder that has to be looked up before this can be opened.
+    pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
+        match self {
+            Self::Folder(directory) => Some(directory.clone()),
+            Self::Link(DeepLinkRoute::OpenChat { directory, .. }) => {
+                CanonicalDirectory::new(directory.as_deref()?).ok()
+            }
+            Self::Link(_) => None,
         }
     }
 }

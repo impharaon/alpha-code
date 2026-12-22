@@ -4,7 +4,7 @@
 //! facts, so a commit in one window is what every window shows on its next frame, while what one
 //! window types or selects never reaches another.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, AutomationId, CanonicalDirectory, SessionId, WindowId, WorkspaceId,
@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
-use codepuppy_workspace::{MemoryError, MemoryProjection};
+use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
 use feature_models::SendNotice;
 use feature_settings::{SettingsSectionTab, SettingsTextField};
@@ -151,6 +151,14 @@ pub struct ChatSlot {
     pub session: Option<SessionId>,
 }
 
+/// Something a window was asked to open and has not opened yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// The folder the window starts in.
+    Folder(CanonicalDirectory),
+    Link(DeepLinkRoute),
+}
+
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
@@ -178,6 +186,10 @@ pub(crate) struct WindowState {
     pub(crate) preedit: Option<String>,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
+    /// What the window still has to open, in the order it was asked.
+    pub(crate) opening: VecDeque<Opening>,
+    /// The folder of the first of them is being looked up; the others wait for it.
+    pub(crate) looking_up: bool,
     /// A send that never reached the session domain (blocked, or no engine).
     pub(crate) transient: Option<SendNotice>,
     /// Why the window's last settings edit was refused, until a later edit commits.
@@ -208,6 +220,8 @@ impl WindowState {
             composing: None,
             preedit: None,
             links_ready: false,
+            opening: VecDeque::new(),
+            looking_up: false,
             transient: None,
             settings_error: LastRefusal::default(),
             presented: None,

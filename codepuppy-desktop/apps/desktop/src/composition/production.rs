@@ -11,12 +11,13 @@ use std::sync::Arc;
 use codepuppy_account::{EnvironmentTier, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
-use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
-use codepuppy_models::RegistrationSource;
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::web_surface::{
     BackendFailure, ManagedWebSurfaceCarrier, NativeWebViewBackend, PartitionSpec, SurfacePlacement, SurfacePolicy,
@@ -34,6 +35,7 @@ use codepuppy_storage::{CredentialSealer, SealError, SettingsFileStore, resolve_
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountLink, SignInEndpoints};
+use super::egress::{EgressListener, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
@@ -62,6 +64,9 @@ pub struct HostSeams {
     pub browser: Arc<dyn BrowserOpener>,
     /// What starts an engine when one is first needed.
     pub engine: Option<Arc<dyn EngineActivatorPort>>,
+    /// What serves the engines' egress proxies on loopback ports; `None` leaves a fenced engine
+    /// without a network.
+    pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
 }
 
@@ -84,13 +89,15 @@ impl HostSeams {
             http: Arc::new(SystemHttpClient::default()),
             browser: Arc::new(SystemBrowserOpener::default()),
             engine: Some(engine),
+            // The platform crate has no listener for its proxy yet.
+            egress_listener: None,
             process_endpoints: process_endpoints(read_variable),
         })
     }
 
     /// The same computer without its network: requests fail as unreachable and no browser opens.
     pub(super) fn without_network(self) -> HostSeams {
-        HostSeams { http: Arc::new(NoNetwork), browser: Arc::new(NoNetwork), ..self }
+        HostSeams { http: Arc::new(NoNetwork), browser: Arc::new(NoNetwork), egress_listener: None, ..self }
     }
 }
 
@@ -138,6 +145,20 @@ impl MasterKeyStore for Watched<dyn MasterKeyStore> {
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
         self.diagnostics.frame().note_blocking();
         self.seam.load_or_create_key(label, source)
+    }
+}
+
+impl WorkspaceFsPorts for Watched<dyn WorkspaceFsPorts> {
+    fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.resolve_realpath(raw)
+    }
+}
+
+impl RegistrationSource for Watched<dyn RegistrationSource> {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.snapshot()
     }
 }
 
@@ -217,7 +238,7 @@ pub struct ProductionPorts {
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub account_link: Arc<AccountLink>,
     pub web_surfaces: Arc<dyn AccountEpochSink>,
-    pub egress: Arc<EgressProxyHost>,
+    pub egress: Arc<EngineEgress>,
     pub settings: SettingsFileStore,
     pub account_gateway: Option<Wired<dyn AccountGateway>>,
     pub credential_sealer: Option<Wired<dyn CredentialSealer>>,
@@ -333,7 +354,10 @@ impl HostEnvironment {
             // The host's own authority: only files below the real directory of an open workspace.
             preview_authority: None,
             engine: ports.engine,
-            workspace_fs: ports.workspace_fs.map(Wired::into_port),
+            workspace_fs: ports.workspace_fs.map(|folders| {
+                let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
+                Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
+            }),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,
@@ -383,7 +407,8 @@ pub fn production_ports(
     seams: HostSeams,
     diagnostics: Arc<RuntimeDiagnostics>,
 ) -> ProductionPorts {
-    let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, process_endpoints } = seams;
+    let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, egress_listener, process_endpoints } =
+        seams;
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
@@ -391,7 +416,13 @@ pub fn production_ports(
     let gateway = PlatformAccountGateway::new(Arc::clone(&http), browser, sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
     let cloud = PlatformCloudTransport::new(http, link.clone(), link.clone(), routes);
+    let proxy = || {
+        let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
+        Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
+    };
+    let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
     let engine = engine.map(|activator| {
+        activator.leave_through(Arc::clone(&egress));
         let site = EngineSite {
             channel,
             data_root: DataRootKey::of_path(composition.layout.root()),
@@ -401,7 +432,9 @@ pub fn production_ports(
         Arc::new(LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics)))
     });
     let registration = engine.clone().map(|engine| {
-        let at_rest = FileRegistrationSource::new(&composition.layout, FIRST_GENERATION);
+        let file: Arc<dyn RegistrationSource> =
+            Arc::new(FileRegistrationSource::new(&composition.layout, FIRST_GENERATION));
+        let at_rest = Watched { seam: file, diagnostics: Arc::clone(&diagnostics) };
         Wired::<dyn RegistrationSource>::of(Arc::new(LazyRegistration::new(engine, Box::new(at_rest))))
     });
     let automation_engine = engine.as_ref().map(|engine| {
@@ -412,7 +445,6 @@ pub fn production_ports(
     let wallet = HostEnvironment::registry()
         .and_then(|registry| WebOrigin::parse(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str()).ok());
     let web_surfaces = ManagedWebSurfaceCarrier::new(NoNativeWebViews, wallet, FIRST_EPOCH);
-    let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
     ProductionPorts {
         clock,
         ids,
@@ -421,7 +453,7 @@ pub fn production_ports(
         diagnostics,
         account_link: link,
         web_surfaces: Arc::new(web_surfaces),
-        egress: Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence)),
+        egress,
         settings: composition.settings.clone(),
         account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
         credential_sealer,
@@ -445,6 +477,8 @@ pub(super) fn compose_production(
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
     diagnostics.enter_phase(StartupPhase::L0);
+    // The thread that composes the application is the one that draws it.
+    diagnostics.frame().watch_current_thread();
     let sealer = credential_sealer(layout, &seams, &diagnostics)?;
     let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
     let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));

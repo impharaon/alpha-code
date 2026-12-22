@@ -1,25 +1,59 @@
 //! Conversation use cases: the timeline, stop and steer, engine events and attachments.
 
+use codepuppy_session::timeline::ExecutionStatus;
+
+use super::engine_use::TurnChange;
 use super::*;
 
 impl HostCore {
-    /// Hands the session domain's pending work to the engine, in order, and keeps each outcome.
-    pub(super) fn drain_session_effects(&mut self) {
-        let effects = self.session.take_effects();
-        for control in approval_desk::controls_of(effects) {
-            // Each outcome is kept in the control log; a refused or unconfirmed control is
-            // reconciled from the engine's own next snapshot, never retried blind.
-            self.send_control(None, control).ok();
+    /// Applies one event of the engine's live stream.
+    pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
+        self.generation += 1;
+        let turn = TurnChange::of(&event);
+        let outcome = self.session.apply_live_event(session.clone(), event);
+        // Only what the timeline took is news: a repeated or late event says nothing about the turn
+        // that runs now.
+        if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
+            self.follow_turn(&session, turn);
         }
+        // No press waits for these; the control log says what became of them.
+        self.drain_session_effects(None).ok();
+        outcome
+    }
+
+    /// Merges the history the engine returned for `session`. The end or the start of a turn may be
+    /// among what the stream missed, so the turn is taken from the merged timeline.
+    pub(super) fn history_arrived(
+        &mut self,
+        session: SessionId,
+        snapshot: HistorySnapshot,
+    ) -> Result<MergeReport, HostError> {
+        self.generation += 1;
+        let generation = snapshot.generation;
+        let report = self.session.apply_history(session.clone(), snapshot)?;
+        let timeline = self.session.snapshot().timelines.get(&session);
+        match timeline.map(SessionTimeline::status) {
+            Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
+            Some(ExecutionStatus::Idle) => self.follow_turn(&session, TurnChange::Ended(generation)),
+            _ => {}
+        }
+        self.drain_session_effects(None).ok();
+        Ok(report)
+    }
+
+    /// Hands the session domain's pending work to the engine, in order, for the press of `window`.
+    /// Each outcome is kept in the control log, and the first piece that nobody took is returned; a
+    /// refused or unconfirmed control is reconciled from the engine's own snapshot, never retried
+    /// blind.
+    pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+        let effects = self.session.take_effects();
+        let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
+        sent.fold(Ok(()), Result::and)
     }
 
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
-    /// on the prompt lane, after the prompts before it; `window` is told when that fails.
-    pub(super) fn send_control(
-        &mut self,
-        window: Option<WindowId>,
-        control: EngineControl,
-    ) -> Result<(), ControlFailure> {
+    /// off this thread; `window` is told at once when nobody can take it, and later when it failed.
+    pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
         if let Some(engine) = self.server.engine.clone() {
             let asked = control.clone();
             let queued = self.submit_job(window, HostJob::Control(control.clone()), move || {
@@ -27,9 +61,9 @@ impl HostCore {
                 HostOutcome::Control { control: asked, result }
             });
             // Nothing reached the engine.
-            return queued.map_err(|_| {
+            return queued.map_err(|busy| {
                 self.server.controls.push((control, Err(ControlFailure::EngineOffline)));
-                ControlFailure::EngineOffline
+                busy.into()
             });
         }
         let result = match &self.server.engine_control {
@@ -37,7 +71,41 @@ impl HostCore {
             None => Err(ControlFailure::EngineOffline),
         };
         self.server.controls.push((control, result));
-        result
+        Ok(result?)
+    }
+
+    /// Keeps how `control` ended. A turn or a queued item that was not changed is shown as the
+    /// engine has it, so the press can be made again.
+    pub(super) fn control_ended(
+        &mut self,
+        control: EngineControl,
+        result: Result<(), ControlFailure>,
+        current: bool,
+    ) -> Option<HostError> {
+        if let (
+            Err(_),
+            true,
+            EngineControl::Interrupt { session, .. }
+            | EngineControl::SetDelivery { session, .. }
+            | EngineControl::CancelQueued { session, .. },
+        ) = (result, current, &control)
+        {
+            self.server.news.read_again(session.clone());
+        }
+        self.server.controls.push((control, result));
+        result.err().map(HostError::from)
+    }
+
+    /// Whether the engine can be asked about a running turn now. The session domain asks once per
+    /// turn, so it is only told when the question can leave.
+    fn control_ready(&self) -> Result<(), HostError> {
+        if !self.engine_reachable() {
+            return Err(ControlFailure::EngineOffline.into());
+        }
+        if self.server.engine.is_some() {
+            self.controls.has_room()?;
+        }
+        Ok(())
     }
 
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
@@ -106,33 +174,26 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                if !core.engine_reachable() {
-                    return Err(ControlFailure::EngineOffline.into());
-                }
+                core.control_ready()?;
                 core.mark(StartupMilestone::InputReady);
                 core.generation += 1;
                 core.session.apply(codepuppy_session::Command::RequestStop { session })?;
-                core.drain_session_effects();
-                return Ok(());
+                return core.drain_session_effects(Some(window));
             }
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                if !core.engine_reachable() {
-                    return Err(ControlFailure::EngineOffline.into());
-                }
+                core.control_ready()?;
                 core.generation += 1;
                 core.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
-                core.drain_session_effects();
-                return Ok(());
+                return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
                 // The engine owns the queue; its inbox event takes the item off the timeline.
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
                 core.generation += 1;
-                core.send_control(Some(window), EngineControl::CancelQueued { session, item })?;
-                return Ok(());
+                return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
             // A press queues the decision; its policy rule, journal and reply are written off the
@@ -150,30 +211,20 @@ impl DesktopHost {
     /// Switches `window` to `session` in its current workspace (`None` is the new-chat slot).
     pub fn open_chat_session(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
-        if !core.open_chat(window, None, session) {
-            return Err(HostError::NoWorkspace);
-        }
+        let chat = core.windows.get(&window).and_then(|state| state.chat.clone()).ok_or(HostError::NoWorkspace)?;
+        core.enter_chat(window, chat.workspace, chat.directory, session);
         core.generation += 1;
         Ok(())
     }
 
     /// One event of the engine's live stream for `session`.
     pub fn session_live_event(&self, session: SessionId, event: LiveEvent) -> LiveOutcome {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        core.follow_turn(&session, &event.event);
-        let outcome = core.session.apply_live_event(session, event);
-        core.drain_session_effects();
-        outcome
+        self.core.borrow_mut().live_event(session, event)
     }
 
     /// The history snapshot the engine returned for `session` (after a reconnect, or on open).
     pub fn session_history(&self, session: SessionId, snapshot: HistorySnapshot) -> Result<MergeReport, HostError> {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        let report = core.session.apply_history(session, snapshot)?;
-        core.drain_session_effects();
-        Ok(report)
+        self.core.borrow_mut().history_arrived(session, snapshot)
     }
 
     /// The engine event stream dropped: every timeline waits for a history snapshot first.
@@ -216,8 +267,7 @@ impl DesktopHost {
         let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;
         core.generation += 1;
         core.session.apply(codepuppy_session::Command::AttachToDraft { key, attachment, content })?;
-        core.drain_session_effects();
-        Ok(())
+        core.drain_session_effects(Some(window))
     }
 
     /// Progress of a transcript the engine is producing.

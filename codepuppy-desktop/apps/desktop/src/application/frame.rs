@@ -61,9 +61,8 @@ impl DesktopHost {
             && !state.links_ready
         {
             state.links_ready = true;
-            for route in core.app.deep_links.mark_ready(window) {
-                core.land(window, route);
-            }
+            state.opening.extend(core.app.deep_links.mark_ready(window).into_iter().map(Opening::Link));
+            core.open_waiting(window);
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);

@@ -124,8 +124,8 @@ impl HostCore {
     }
 
     /// Follows the engine without waiting: prompts it became ready for go out, a new generation is
-    /// taken over with what it registered, and what is idle for long enough is stopped. Returns
-    /// whether anything shown changed.
+    /// taken over with what it registered, what it reported is applied, and what is idle for long
+    /// enough is stopped. Returns whether anything shown changed.
     pub(super) fn follow_engine(&mut self) -> bool {
         let Some(engine) = self.server.engine.clone() else { return false };
         engine.registry().tick();
@@ -137,6 +137,7 @@ impl HostCore {
             }
         }
         self.take_over_engine();
+        self.follow_events(&engine);
         self.generation != before
     }
 
@@ -149,6 +150,7 @@ impl HostCore {
         self.server.registered = running;
         if let Some(generation) = running {
             self.generation += 1;
+            self.server.news.engine_replaced();
             self.advance_engine_generation(generation);
             self.registrations += 1;
             // A failed read leaves the facts unknown, which the snapshot says.
@@ -172,10 +174,12 @@ impl HostCore {
 
     /// Starts the engine to learn which models it offers, when no run of it ever said. Its answer
     /// arrives with [`Self::follow_engine`].
-    pub(super) fn discover_models(&self) {
-        let unknown =
-            matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady);
-        let Some(engine) = self.server.engine.as_ref().filter(|_| unknown) else { return };
+    pub(super) fn discover_models(&mut self) {
+        // What the last run registered may still be on its way from the disk.
+        if !self.models_unknown() || self.start.waits_for_models() {
+            return;
+        }
+        let Some(engine) = self.server.engine.as_ref() else { return };
         let demand = EngineDemand {
             purpose: EnginePurpose::Interactive,
             policy: ActivationPolicy::OnEvent,
@@ -194,13 +198,31 @@ impl HostCore {
         }
     }
 
-    /// Keeps the engine for as long as a turn of `session` runs on it.
-    pub(super) fn follow_turn(&self, session: &SessionId, event: &TimelineEvent) {
+    /// Keeps the engine that reported `turn` for as long as that turn of `session` runs on it.
+    pub(super) fn follow_turn(&self, session: &SessionId, turn: TurnChange) {
         let Some(engine) = &self.server.engine else { return };
-        match event {
-            TimelineEvent::ExecutionStarted { .. } => engine.turn_started(session, EnginePurpose::Interactive),
-            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => engine.turn_ended(session),
-            _ => {}
+        match turn {
+            TurnChange::Started(generation) => {
+                engine.turn_started_in(session, generation);
+            }
+            TurnChange::Ended(generation) => engine.turn_ended_in(session, generation),
+        }
+    }
+}
+
+/// What an engine event says about the turn of its session, with the generation that said it.
+#[derive(Clone, Copy)]
+pub(super) enum TurnChange {
+    Started(EngineGeneration),
+    Ended(EngineGeneration),
+}
+
+impl TurnChange {
+    pub(super) const fn of(event: &LiveEvent) -> Option<Self> {
+        match event.event {
+            TimelineEvent::ExecutionStarted { .. } => Some(Self::Started(event.generation)),
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => Some(Self::Ended(event.generation)),
+            _ => None,
         }
     }
 }

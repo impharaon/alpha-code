@@ -479,6 +479,9 @@ pub enum AcquireError {
     Cancelled,
     #[error("the identity the request was made under is no longer current")]
     Fenced,
+    /// The request was answered, but its lease ended before it was used.
+    #[error("the instance the request was given is no longer the ready one")]
+    Invalidated,
     /// The request waited for the previous instance to stop and that ran out of time.
     #[error("the previous instance did not stop in time")]
     StopTimedOut,
@@ -498,6 +501,7 @@ impl AcquireError {
             Self::TimedOut => DiagnosticLabel::sanitize("acquire-timeout"),
             Self::Cancelled => DiagnosticLabel::sanitize("cancelled"),
             Self::Fenced => DiagnosticLabel::sanitize("stale-identity"),
+            Self::Invalidated => DiagnosticLabel::sanitize("lease-invalidated"),
             Self::StopTimedOut => DiagnosticLabel::sanitize("stop-timeout"),
             Self::Quarantined => DiagnosticLabel::sanitize("stop-unconfirmed"),
         }
@@ -568,6 +572,9 @@ pub struct ShutdownReport {
     pub waiters_refused: usize,
     /// Instances, or starts, of this process not confirmed gone when the time ran out.
     pub owned_children_remaining: usize,
+    /// Accepted background work whose end was not known when the time ran out: settings and memory
+    /// writes, prompts and every other job of the host. The registry itself has none.
+    pub unconfirmed_work: usize,
 }
 
 // ── slots ────────────────────────────────────────────────────────────────────────────────────
@@ -631,6 +638,16 @@ impl<H> Slot<H> {
     }
 
     /// Whether anything of this slot may still be alive.
+    /// Whether `lease` still entitles its holder to the instance: it is the ready one and the lease
+    /// was neither released nor revoked.
+    fn honours(&self, lease: &ResourceLease) -> bool {
+        self.is_ready_at(lease.generation) && self.leases.get(&lease.lease_id) == Some(lease)
+    }
+
+    fn is_ready_at(&self, generation: LeaseGeneration) -> bool {
+        self.state() == RuntimeState::Ready && self.generation == generation
+    }
+
     fn may_be_alive(&self) -> bool {
         self.instance.is_some() || self.initializing.is_some() || self.stop_running || self.quarantined
     }
@@ -862,17 +879,24 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
     }
 
     /// Where `waiter` stands. The decided answer is handed out once; after that, and for a waiter
-    /// that was cancelled, the answer is [`AcquireError::Cancelled`].
+    /// that was cancelled, the answer is [`AcquireError::Cancelled`]. A lease is only handed out
+    /// while its instance is the ready one.
     pub fn poll(&self, waiter: WaiterId) -> WaiterPoll<H> {
         self.tick();
         let mut state = self.lock();
         match state.waiters.get(&waiter).map(|entry| entry.decided.is_some()) {
             None => WaiterPoll::Failed(AcquireError::Cancelled),
             Some(false) => WaiterPoll::Pending,
-            Some(true) => match state.waiters.remove(&waiter).and_then(|entry| entry.decided) {
-                Some(Ok(leased)) => WaiterPoll::Ready(leased),
-                Some(Err(error)) => WaiterPoll::Failed(error),
-                None => WaiterPoll::Failed(AcquireError::Cancelled),
+            Some(true) => match state.waiters.remove(&waiter).map(|entry| (entry.key, entry.decided)) {
+                Some((key, Some(Ok(leased)))) => match state.slots.get_mut(&key) {
+                    Some(slot) if slot.honours(&leased.lease) => WaiterPoll::Ready(leased),
+                    slot => {
+                        slot.and_then(|slot| slot.leases.remove(&leased.lease.lease_id));
+                        WaiterPoll::Failed(AcquireError::Invalidated)
+                    }
+                },
+                Some((_, Some(Err(error)))) => WaiterPoll::Failed(error),
+                Some((_, None)) | None => WaiterPoll::Failed(AcquireError::Cancelled),
             },
         }
     }
@@ -1123,6 +1147,20 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         }
     }
 
+    /// Takes back every lease on `key` that was granted and not picked up yet: the instance it is
+    /// for is no longer handed out, so whoever asked is told `error`. A lease somebody holds stays
+    /// theirs to release.
+    fn revoke_unclaimed(&self, state: &mut State<H>, key: &ResourceKey, error: &AcquireError) {
+        let Some(slot) = state.slots.get_mut(key) else { return };
+        for waiter in state.waiters.values_mut().filter(|waiter| &waiter.key == key) {
+            if let Some(Ok(leased)) = &waiter.decided {
+                slot.leases.remove(&leased.lease.lease_id);
+                self.span(waiter, None, Some(error));
+                waiter.decided = Some(Err(error.clone()));
+            }
+        }
+    }
+
     fn span(&self, waiter: &Waiter<H>, stop_reason: Option<StopReason>, error: Option<&AcquireError>) {
         let wait_ms = self.now().saturating_elapsed_since(waiter.asked_at) / 1_000_000;
         self.inner.diagnostics.record_span(CorrelationSpan {
@@ -1141,6 +1179,7 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         let policy = state.policy(key.kind());
         let deadline = after_millis(self.now(), policy.stop_within_ms);
         state.reaper.cancel(key);
+        self.revoke_unclaimed(state, key, &AcquireError::Invalidated);
         let Some(slot) = state.slots.get_mut(key) else { return };
         slot.background_demand = false;
         slot.stop_deadline = Some(deadline);
@@ -1278,15 +1317,54 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         generation: LeaseGeneration,
         blocker: IdleBlocker,
     ) -> Option<OccupancyGuard<H>> {
+        self.occupy_if(key, generation, blocker, |_| true)
+    }
+
+    /// Like [`Self::occupy`], for the holder of `lease`: `None` also when that lease ended. Both are
+    /// decided at once, so nothing gets between the check and the use.
+    pub fn occupy_under(
+        &self,
+        key: &ResourceKey,
+        lease: &ResourceLease,
+        blocker: IdleBlocker,
+    ) -> Option<OccupancyGuard<H>> {
+        self.occupy_if(key, lease.generation, blocker, |slot| slot.honours(lease))
+    }
+
+    fn occupy_if(
+        &self,
+        key: &ResourceKey,
+        generation: LeaseGeneration,
+        blocker: IdleBlocker,
+        entitled: impl FnOnce(&Slot<H>) -> bool,
+    ) -> Option<OccupancyGuard<H>> {
         let mut state = self.lock();
-        let slot = state.slots.get_mut(key).filter(|slot| slot.generation == generation)?;
-        if slot.state() != RuntimeState::Ready {
-            return None;
-        }
+        let slot = state.slots.get_mut(key).filter(|slot| slot.is_ready_at(generation) && entitled(slot))?;
         let count = slot.blocker_count(blocker)?;
         *count = count.saturating_add(1);
         state.reaper.cancel(key);
         Some(OccupancyGuard { registry: self.clone(), key: key.clone(), generation, blocker })
+    }
+
+    /// Another lease on the ready instance of `generation`, for `owner`. `None` when that instance
+    /// is not the ready one or is not shared; unlike [`Self::acquire`] this never starts one.
+    pub fn join_ready(
+        &self,
+        key: &ResourceKey,
+        generation: LeaseGeneration,
+        owner: LeaseOwner,
+        activation: &ActivationRecord,
+    ) -> Option<Leased<H>> {
+        let diagnostics = &self.inner.diagnostics;
+        let mut state = self.lock();
+        let shared = key.kind().is_shared();
+        let slot = state.slots.get_mut(key).filter(|slot| shared && slot.is_ready_at(generation))?;
+        let handle = slot.instance.clone()?;
+        slot.step(RuntimeEvent::Acquire, diagnostics).ok()?;
+        let lease = self.mint(slot, owner);
+        diagnostics.record_span(CorrelationSpan::acquired(key.kind(), activation, 0, true, slot.leases.len()));
+        state.reaper.cancel(key);
+        Some(Leased { lease, handle })
     }
 
     fn vacate(&self, key: &ResourceKey, generation: LeaseGeneration, blocker: IdleBlocker) {
@@ -1421,7 +1499,7 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
 
     // ── faults, fences and shutdown ──────────────────────────────────────────────────────────
 
-    /// The instance of `generation` broke. Its leases stay releasable. The next [`Self::tick`] stops
+    /// The instance of `generation` broke. Leases somebody holds stay releasable. The next [`Self::tick`] stops
     /// it, and a new one starts only when someone asks again.
     pub fn report_fault(&self, key: &ResourceKey, generation: LeaseGeneration) -> Result<(), TransitionError> {
         let mut state = self.lock();
@@ -1432,6 +1510,7 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
             .ok_or(TransitionError::StaleGeneration)?;
         slot.step(RuntimeEvent::Fault, &self.inner.diagnostics)?;
         state.reaper.cancel(key);
+        self.revoke_unclaimed(&mut state, key, &AcquireError::Invalidated);
         self.inner.diagnostics.record_stop(StopReason::Fault);
         Ok(())
     }
@@ -1469,8 +1548,9 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         Ok(())
     }
 
-    /// Fences everything started under the identity that just changed: its waiters are told, its
-    /// instances stop, and a late result is disposed of. Resources of the new identity have their
+    /// Fences everything started under the identity that just changed: its waiters are told, also
+    /// those whose lease was granted and not picked up yet, its instances stop, and a late result is
+    /// disposed of. Resources of the new identity have their
     /// own keys and are not touched.
     pub fn invalidate(&self, change: &FenceChange) -> usize {
         let mut effects = Vec::new();
@@ -1512,6 +1592,8 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
         effects: &mut Vec<Effect<H>>,
     ) {
         let diagnostics = &self.inner.diagnostics;
+        // Before the slot stops, so that whoever asked is told why.
+        self.revoke_unclaimed(state, key, error);
         let Some(slot) = state.slots.get_mut(key) else { return };
         let waiting = std::mem::take(&mut slot.waiting);
         match slot.state() {
@@ -1547,8 +1629,8 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
                 state.closing = true;
                 state.closed = ShutdownReport::default();
             }
-            let undecided = state.waiters.values().filter(|waiter| waiter.decided.is_none()).count();
-            state.closed.waiters_refused = state.closed.waiters_refused.saturating_add(undecided);
+            let refused = state.waiters.values().filter(|waiter| !matches!(waiter.decided, Some(Err(_)))).count();
+            state.closed.waiters_refused = state.closed.waiters_refused.saturating_add(refused);
             let keys: Vec<ResourceKey> = state.slots.keys().cloned().collect();
             for key in &keys {
                 self.fence_slot(&mut state, key, &AcquireError::ShuttingDown, StopReason::Shutdown, &mut effects);

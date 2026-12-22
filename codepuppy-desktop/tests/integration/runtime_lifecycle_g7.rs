@@ -23,11 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ContentDigest, EngineGeneration, InstallScope, PackageId, RequestId, ServerOwner, WindowId,
-    WorkspaceId,
+    AccountEpoch, ContentDigest, EngineGeneration, EnginePurpose, InstallScope, MessageId, PackageId, RequestId,
+    ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -37,6 +37,8 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, ActivationState, AuthorizationState, InstallationState,
     LifecycleScope, RuntimeState, StartupPhase, TransitionError,
 };
+use codepuppy_contracts::session::{PromptDelivery, PromptSubmissionSnapshot};
+use codepuppy_desktop::composition::engine::{EngineAnswer, EngineDemand, EnginePoll, EngineSite, LazyEngine};
 use codepuppy_desktop::runtime::capability_cache::{
     CapabilityReadError, PackageMetadata, PackageStamp, PackageStanding, ToolMetadata,
 };
@@ -50,11 +52,14 @@ use codepuppy_desktop::runtime::{
     RuntimeDiagnostics, RuntimeInvariantReport, SnapshotVersions, StartContext, StartFailure, StopReport, TaskExecutor,
     TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
 };
-use codepuppy_desktop::{DesktopHost, Surface};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, Surface};
+use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
-use codepuppy_session::timeline::{EventSeq, LiveEvent, TimelineEvent};
+use codepuppy_session::PromptReceipt;
+use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_storage::packages_db::PackageKey;
 use feature_models::FeatureAction as ModelsAction;
+use feature_settings::FeatureAction as SettingsAction;
 use packages::{content, definition, install, pid};
 use production::*;
 use serde_json::Value;
@@ -692,6 +697,54 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     assert_eq!(seen.report().verify(), Ok(()));
 }
 
+#[test]
+fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_engine() {
+    let root = TempRoot::new("g7-turn-owner", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
+    outside.engine.registers(&[(PLATFORM, "fable")]);
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    sign_in(&host, &outside, window, "acct_g7");
+    pick_platform_model(&host, window);
+    let send = |text| {
+        press_send(&host, window, text);
+        host.flush_background();
+        outside.engine.prompts.submitted().pop().unwrap().session_id.unwrap()
+    };
+    let says = |session: &SessionId, generation, seq, event| {
+        host.session_live_event(session.clone(), LiveEvent { generation, seq: EventSeq::new(seq), event })
+    };
+    // Whether the engine is still there once every idle limit passed.
+    let kept = || {
+        outside.idle();
+        host.poll_background();
+        host.resource_states(ResourceKind::Engine) == [RuntimeState::Ready]
+    };
+    let started = || TimelineEvent::ExecutionStarted { turn_id: None };
+
+    // One engine: the end of the first turn is reported a second time while the second turn runs.
+    let session = send("first");
+    let first = outside.engine.starts.lock().unwrap()[0].generation;
+    assert_eq!(says(&session, first, 1, started()), LiveOutcome::Applied);
+    assert_eq!(says(&session, first, 2, TimelineEvent::ExecutionIdle), LiveOutcome::Applied);
+    assert_eq!(send("second"), session);
+    assert_eq!(says(&session, first, 2, TimelineEvent::ExecutionIdle), LiveOutcome::DroppedOutOfOrder);
+    assert!(kept(), "an end the timeline refused ended the turn that runs now");
+    assert_eq!(says(&session, first, 3, TimelineEvent::ExecutionIdle), LiveOutcome::Applied);
+    assert!(!kept(), "the end of the turn itself lets the engine go");
+    poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
+
+    // Two engines: the first one's last word arrives while the second one runs a turn.
+    poll_until(&host, "dormancy", |host| host.resource_states(ResourceKind::Engine) != [RuntimeState::Stopping]);
+    assert_eq!(send("third"), session);
+    let second = outside.engine.starts.lock().unwrap()[1].generation;
+    assert!(second > first);
+    assert_ne!(says(&session, first, 4, TimelineEvent::ExecutionIdle), LiveOutcome::Buffered);
+    assert!(kept(), "an end the first engine reported ended a turn of the second");
+    assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
 // ── 3. a start nobody wants any more ────────────────────────────────────────────────────────
 
 #[test]
@@ -757,6 +810,44 @@ fn a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_
     assert_eq!(seen.report().verify(), Ok(()));
 }
 
+#[test]
+fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed() {
+    let root = TempRoot::new("g7-wedged-quit", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    // A disk that never answers a commit. The watchdog only ends a test that hangs on it.
+    let gate = Arc::new(CommitGate::default());
+    CommitGate::watchdog(&gate, Duration::from_secs(4));
+    composed.environment.settings =
+        Some(Box::new(GatedSettings { inner: MemorySettings::default(), gate: Arc::clone(&gate) }));
+    let host = composed.desktop_host(outside.config());
+    let (window, rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    // An engine that never answers a prompt, and two edits the disk keeps.
+    let prompts = outside.engine.prompts.hold();
+    press_send(&host, window, "work");
+    poll_until(&host, "the prompt", |_| prompts.entered() == 1);
+    for size in [15, 16] {
+        host.settings_action(window, SettingsAction::SetFontSize(size)).unwrap();
+    }
+    gate.wait_entered();
+    let held = host.pending_settings_writes() + host.pending_background_jobs();
+    assert!(held >= 3, "the prompt and both edits: {held}");
+
+    let begun = Instant::now();
+    let report = host.shutdown(Duration::from_millis(50));
+    drop((rt, host));
+    let took = begun.elapsed();
+    assert!(took < Duration::from_millis(500), "quitting took {took:?}");
+    assert!(!gate.rescued(), "quitting waited for the disk");
+    assert_eq!(report.unconfirmed_work, held, "none of it is said to have landed");
+    gate.open();
+    prompts.open();
+}
+
 // ── 5. account changes and the end of the application ───────────────────────────────────────
 
 #[test]
@@ -787,6 +878,97 @@ fn a_late_result_of_the_earlier_account_changes_nothing_of_the_new_one() {
     bench.steps.run_all();
     let seen = Seen::of(bench.registry.diagnostics(), &[ResourceKind::Engine]).with_adapter(&bench.adapter);
     assert_eq!(seen.report().verify(), Ok(()));
+}
+
+#[test]
+fn a_lease_nobody_picked_up_ends_with_its_instance_and_a_claimed_one_stays_releasable() {
+    let bench = bench();
+    // The account changes after the start returned and before one of its two waiters looked.
+    let key = engine(1);
+    let (claimed, unclaimed) = (bench.waits(&key, window(1)), bench.waits(&key, window(2)));
+    bench.steps.run_all();
+    let claimed = bench.leased(claimed);
+    assert_eq!(bench.leases(&key), 2);
+    bench.registry.invalidate(&FenceChange::Account(AccountEpoch::new(2)));
+    assert_eq!(bench.leases(&key), 1, "a lease nobody holds is revoked with its instance");
+    let told = bench.registry.poll(unclaimed);
+    assert!(matches!(told, WaiterPoll::Failed(_)), "the earlier account's instance was handed out: {told:?}");
+    assert_eq!(bench.registry.release(&key, &claimed.lease), Ok(()));
+    bench.steps.run_all();
+
+    // The instance breaks before its waiter looked.
+    let key = engine(2);
+    let unclaimed = bench.waits(&key, window(1));
+    bench.steps.run_all();
+    let generation = bench.registry.view(&key).unwrap().generation;
+    bench.registry.report_fault(&key, generation).unwrap();
+    let told = bench.registry.poll(unclaimed);
+    assert!(matches!(told, WaiterPoll::Failed(_)), "a broken instance was handed out: {told:?}");
+    bench.steps.run_all();
+    assert_eq!(bench.state(&key), RuntimeState::Dormant);
+
+    // The application quits before its waiter looked.
+    let unclaimed = bench.waits(&key, window(1));
+    bench.steps.run_all();
+    bench.registry.shutdown_and_drain(Duration::ZERO);
+    assert_eq!(bench.registry.poll(unclaimed), WaiterPoll::Failed(AcquireError::ShuttingDown));
+    bench.steps.run_all();
+    assert_eq!(bench.adapter.owned_children(), 0);
+}
+
+/// The engine of a host over `activator`, without the host.
+fn lazy(activator: &Arc<CountingEngine>) -> Arc<LazyEngine> {
+    let site = EngineSite {
+        channel: BuildChannel::Dev,
+        data_root: DataRootKey::of_path(&std::env::temp_dir()),
+        account_epoch: AccountEpoch::new(1),
+        generation: GENERATION,
+    };
+    let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
+    Arc::new(LazyEngine::new(activator.clone(), site, clock(), ids, diagnostics))
+}
+
+fn submission(session: &SessionId) -> PromptSubmissionSnapshot {
+    PromptSubmissionSnapshot {
+        message_id: MessageId::new("msg_g7").unwrap(),
+        session_id: Some(session.clone()),
+        directory: support::workspace(),
+        delivery: PromptDelivery::Queue,
+        text: String::from("asked under the earlier account"),
+        parts: Vec::new(),
+        agent: None,
+        model: None,
+        variant: None,
+    }
+}
+
+#[test]
+fn an_account_change_takes_the_engine_from_a_waiter_that_did_not_look_and_from_a_prompt_not_sent_yet() {
+    let activator = CountingEngine::managed();
+    let engine = lazy(&activator);
+    let gate = activator.hold_starts();
+    let ask = |id| match engine.request(window(id), EngineDemand::user("conversation.send")).unwrap() {
+        EngineAnswer::Starting(starting) => starting,
+        EngineAnswer::Ready(held) => panic!("the engine was already there: {held:?}"),
+    };
+    let (claimed, unclaimed) = (ask(1), ask(2));
+    gate.open();
+    let already_held = engine.wait(&claimed).unwrap();
+    let key = engine.key(EnginePurpose::Interactive).unwrap();
+    assert_eq!(engine.registry().view(&key).unwrap().occupancy.leases, 2, "the second answer is there, unread");
+
+    activator.live.report(EngineLiveNotification::Connected);
+    engine.account_changed(AccountEpoch::new(2));
+
+    let told = engine.poll(&unclaimed);
+    assert!(matches!(told, EnginePoll::Failed(_)), "the earlier account's engine was handed out: {told:?}");
+    let session = SessionId::new("ses_1").unwrap();
+    let receipt = engine.send(already_held, &submission(&session));
+    assert_eq!(activator.prompts.submitted().len(), 0, "a prompt reached the engine of the earlier account");
+    assert_eq!(receipt, PromptReceipt::unanswered());
+    assert!(engine.running_turns().is_empty(), "nothing runs for it");
+    assert_eq!(engine.notifications(GENERATION, 8), [], "what it still reports is not heard");
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
 #[test]
@@ -1023,6 +1205,29 @@ fn a_run_whose_send_reads_every_manifest_is_refused() {
     let mut cache = CapabilityCache::default();
     // Nothing read the manifests after the first frame, so the send has to.
     cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    let seen = Seen { counters: cache.counters(), ..Seen::default() };
+    assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
+}
+
+#[test]
+fn a_run_whose_send_reads_every_manifest_again_after_a_warm_start_is_refused() {
+    let names = ["a", "b", "c"];
+    let manifests = Manifests::of(&names);
+    let mut cache = CapabilityCache::default();
+    assert_eq!(cache.warm(&manifests), Ok(3));
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    // One package changed: its manifest is read again and the send stays within its budget.
+    cache.invalidate(&InvalidateReason::PackageDigest(package("b")));
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    let seen = Seen { counters: cache.counters(), ..Seen::default() };
+    assert_eq!((manifests.reads.get(), seen.report().verify()), (4, Ok(())));
+
+    // Every package is invalidated at once and nothing reads them ahead of the send.
+    for name in names {
+        cache.invalidate(&InvalidateReason::PackageDigest(package(name)));
+    }
+    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
+    assert_eq!(manifests.reads.get(), 7, "the send read all three");
     let seen = Seen { counters: cache.counters(), ..Seen::default() };
     assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
 }

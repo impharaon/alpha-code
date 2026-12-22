@@ -10,6 +10,10 @@
 //! item ends in exactly one [`LaneOutcome`], in submission order: its result, or
 //! [`LaneOutcome::Aborted`] when the worker ended first. [`SerialLane::pending`] counts the items
 //! that have not ended yet.
+//!
+//! Nothing at the end of the application waits without a limit. [`SerialLane::finish_until`] and
+//! [`SerialLane::stop_until`] take the moment the caller has to be done; what is not confirmed by
+//! then is reported as that, and a worker that does not return is left behind instead of waited for.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -18,6 +22,9 @@ use std::time::{Duration, Instant};
 
 /// Work items one lane holds at once before it refuses more.
 pub const DEFAULT_CAPACITY: usize = 64;
+
+/// How long a lane nobody stopped is given to finish what it accepted when it is dropped.
+pub const DROP_GRACE: Duration = Duration::from_secs(1);
 
 /// Why a lane did not accept work. Nothing ran and nothing was queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +47,14 @@ pub enum LaneOutcome<T, M> {
     Aborted { meta: M },
 }
 
+/// What ended while a lane was given a limited time, and how much of its work is not confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainOutcome<O> {
+    pub ended: Vec<O>,
+    /// Accepted work whose end is not known. It may still land, or never.
+    pub unconfirmed: usize,
+}
+
 type Work<T> = Box<dyn FnOnce() -> T + Send>;
 
 /// One serial background lane: a bounded queue in front of one worker thread. `T` is what the work
@@ -47,10 +62,14 @@ type Work<T> = Box<dyn FnOnce() -> T + Send>;
 pub struct SerialLane<T: Send + 'static, M> {
     /// `None` once the lane has no worker to hand work to.
     jobs: Option<SyncSender<Work<T>>>,
+    /// `None` once the worker was seen to end, or was left behind.
     thread: Option<JoinHandle<()>>,
     done: Receiver<T>,
+    /// Never carries anything: it disconnects when the worker ends, however that happens.
+    ended: Receiver<()>,
     /// The metadata of every accepted item that has not ended yet, oldest first.
     accepted: VecDeque<M>,
+    capacity: usize,
 }
 
 impl<T: Send + 'static, M> SerialLane<T, M> {
@@ -60,7 +79,9 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
     pub fn start(name: &str, capacity: usize) -> SerialLane<T, M> {
         let (jobs, inbox) = mpsc::sync_channel::<Work<T>>(capacity);
         let (results, done) = mpsc::channel::<T>();
+        let (alive, ended) = mpsc::channel::<()>();
         let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let _alive = alive;
             for work in inbox {
                 if results.send(work()).is_err() {
                     break;
@@ -71,7 +92,7 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
             Ok(handle) => (Some(jobs), Some(handle)),
             Err(_) => (None, None),
         };
-        SerialLane { jobs, thread, done, accepted: VecDeque::new() }
+        SerialLane { jobs, thread, done, ended, accepted: VecDeque::new(), capacity }
     }
 
     /// Hands `work` to the worker and keeps `meta` until the work ends. Returns at once: the work is
@@ -89,6 +110,15 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
                 Err(TaskSubmitError::WorkerStopped)
             }
         }
+    }
+
+    /// Whether the next submission is certain to be accepted, for a caller that changes something
+    /// before it has the work to hand over. Only this side submits, so nobody takes the room.
+    pub fn has_room(&self) -> Result<(), TaskSubmitError> {
+        if self.jobs.is_none() {
+            return Err(TaskSubmitError::WorkerStopped);
+        }
+        if self.accepted.len() < self.capacity { Ok(()) } else { Err(TaskSubmitError::QueueFull) }
     }
 
     /// The items that have ended by now, in submission order. Never waits.
@@ -120,10 +150,10 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
         ended
     }
 
-    /// Waits at most `within` for the accepted work and returns how what ended did. The rest stays
-    /// accepted. For the end of the application.
-    pub fn finish_within(&mut self, within: Duration) -> Vec<LaneOutcome<T, M>> {
-        let deadline = Instant::now() + within;
+    /// Waits for the accepted work until `deadline` and returns how what ended did. The rest stays
+    /// accepted and is counted as unconfirmed. Results that are there are taken even when the
+    /// deadline has passed. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<LaneOutcome<T, M>> {
         let mut ended = Vec::new();
         while !self.accepted.is_empty() {
             match self.done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -132,7 +162,7 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
                 Err(RecvTimeoutError::Disconnected) => self.abort_rest(&mut ended),
             }
         }
-        ended
+        DrainOutcome { ended, unconfirmed: self.accepted.len() }
     }
 
     /// The worker runs one item at a time in submission order, so a result is the oldest item's.
@@ -159,21 +189,37 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
         self.jobs.is_some()
     }
 
-    /// Stops accepting work and waits for the worker to finish what it accepted. The results stay
-    /// drainable.
-    pub fn stop(&mut self) {
+    /// Stops accepting work without waiting. The worker still finishes what it accepted.
+    pub fn close(&mut self) {
         self.jobs = None;
-        if let Some(thread) = self.thread.take() {
-            // A worker that ended abnormally has nothing left to finish.
+    }
+
+    /// Stops accepting work and waits until `deadline` for the worker to finish what it accepted.
+    /// Returns whether it ended. A worker that did not is left behind and never waited for again:
+    /// it borrows nothing of the caller, and the end of the process ends it. The results stay
+    /// drainable either way.
+    pub fn stop_until(&mut self, deadline: Instant) -> bool {
+        self.close();
+        let left = match self.thread {
+            Some(_) => deadline.saturating_duration_since(Instant::now()),
+            None => Duration::ZERO,
+        };
+        let ended = !matches!(self.ended.recv_timeout(left), Err(RecvTimeoutError::Timeout));
+        if let Some(thread) = self.thread.take()
+            && ended
+        {
+            // Its last act is over, so this does not wait; one that ended abnormally has nothing left.
             thread.join().ok();
         }
+        ended
     }
 }
 
 impl<T: Send + 'static, M> Drop for SerialLane<T, M> {
-    /// Accepted work still runs: closing the queue lets the worker finish it first.
+    /// Accepted work still runs: closing the queue lets the worker finish it first, for as long as
+    /// [`DROP_GRACE`].
     fn drop(&mut self) {
-        self.stop();
+        self.stop_until(Instant::now() + DROP_GRACE);
     }
 }
 
@@ -262,7 +308,7 @@ mod tests {
     fn a_stopped_lane_refuses_by_name_and_keeps_what_it_accepted_drainable() {
         let mut lane: SerialLane<&'static str, u8> = SerialLane::start("test-lane-stop", 4);
         lane.submit(1, || "before").unwrap();
-        lane.stop();
+        assert!(lane.stop_until(Instant::now() + Duration::from_secs(10)), "its worker ended");
         assert!(!lane.is_running());
         assert_eq!(lane.submit(2, || "after"), Err(TaskSubmitError::WorkerStopped));
         assert_eq!(lane.finish(), [completed(1, "before")], "work accepted before the stop still lands");
@@ -304,6 +350,63 @@ mod tests {
         assert_eq!((lane.pending(), lane.is_running()), (0, false));
         assert_eq!(lane.submit("late", || 3), Err(TaskSubmitError::WorkerStopped));
         assert!(lane.drain().is_empty(), "each item ends once");
+    }
+
+    #[test]
+    fn a_worker_that_does_not_return_is_reported_and_left_behind_at_the_deadline() {
+        let mut lane: SerialLane<u8, &'static str> = SerialLane::start("test-lane-wedged", 4);
+        let (open, wait) = gate();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        lane.submit("done", || 1).unwrap();
+        lane.submit("wedged", move || {
+            started_tx.send(()).ok();
+            wait.lock().unwrap().recv().ok();
+            2
+        })
+        .unwrap();
+        lane.submit("behind it", || 3).unwrap();
+        started_rx.recv().unwrap();
+        let begun = Instant::now();
+        let drained = lane.finish_until(begun + Duration::from_millis(20));
+        assert_eq!(drained, DrainOutcome { ended: vec![completed("done", 1)], unconfirmed: 2 });
+        assert!(!lane.stop_until(begun + Duration::from_millis(40)), "its worker is still at it");
+        assert_eq!(lane.submit("late", || 4), Err(TaskSubmitError::WorkerStopped));
+        let again = lane.finish_until(Instant::now());
+        assert_eq!((again.ended.len(), again.unconfirmed), (0, 2), "asking again reports the same");
+        assert!(begun.elapsed() < DROP_GRACE, "nothing waited for the worker");
+
+        assert!(!lane.stop_until(begun + Duration::from_secs(60)), "it is not waited for a second time");
+        assert!(begun.elapsed() < DROP_GRACE);
+
+        // Left behind is not cut off: what it finishes later can still be taken.
+        open.send(()).unwrap();
+        assert_eq!(lane.finish(), [completed("wedged", 2), completed("behind it", 3)]);
+    }
+
+    #[test]
+    fn dropping_a_lane_lets_healthy_work_land_and_does_not_wait_for_a_worker_that_never_returns() {
+        let landed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&landed);
+        let mut healthy: SerialLane<(), ()> = SerialLane::start("test-lane-drop", 2);
+        let slow = move || {
+            std::thread::sleep(Duration::from_millis(20));
+            flag.store(true, Ordering::SeqCst);
+        };
+        healthy.submit((), slow).unwrap();
+        drop(healthy);
+        assert!(landed.load(Ordering::SeqCst), "accepted work ran before the drop returned");
+
+        let (open, wait) = gate();
+        let mut wedged: SerialLane<(), ()> = SerialLane::start("test-lane-drop-wedged", 2);
+        wedged
+            .submit((), move || {
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).ok();
+            })
+            .unwrap();
+        let begun = Instant::now();
+        drop(wedged);
+        assert!(begun.elapsed() < DROP_GRACE * 3, "the drop took {:?}", begun.elapsed());
+        open.send(()).ok();
     }
 
     #[test]

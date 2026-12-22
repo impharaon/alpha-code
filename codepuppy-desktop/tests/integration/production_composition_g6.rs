@@ -21,39 +21,43 @@ mod support;
 mod wave2;
 
 use std::cell::RefCell;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EnginePurpose, InstallScope,
-    PreviewResourceRef, SessionId, ToolOrigin, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
+    EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::production::{Wired, production_ports};
 use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
+use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
-    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams,
+    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams, LinkOutcome,
     ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
     production_host,
 };
 use codepuppy_engine::{
-    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedLimits,
-    ManagedNodeRuntime,
+    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedEngineSpec,
+    ManagedLimits, ManagedNodeRuntime,
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, host_target};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::Runtime;
@@ -266,10 +270,12 @@ fn conversation_approval(run: &Run) -> Acquired {
 fn workspace_files(run: &Run) -> Acquired {
     let real = run.outside.config().workspace.unwrap();
     let missing = CanonicalDirectory::new(format!("{}/never-created", real.as_str())).unwrap();
-    let link = |directory: &CanonicalDirectory| {
+    let link = |directory: &CanonicalDirectory| -> Result<CanonicalDirectory, String> {
         let link = format!("codepuppy://chat?directory={}", directory.as_str().replace('/', "%2F"));
-        run.host.ingest_deep_link(&link).map_err(failed("the link was refused"))?;
-        Ok::<_, String>(run.host.chat(run.window).ok_or("no chat")?.directory)
+        let taken = run.host.ingest_deep_link(&link).map_err(failed("the link was refused"))?;
+        ensure(taken == LinkOutcome::Opening(run.window), format!("the folder was not looked up: {taken:?}"))?;
+        poll_until(&run.host, "the link", |host| host.pending_background_jobs() == 0);
+        Ok(run.host.chat(run.window).ok_or("no chat")?.directory)
     };
     ensure(run.host.chat(run.window).ok_or("no chat")?.directory == real, "the folder is not attached")?;
     #[cfg(unix)]
@@ -281,8 +287,9 @@ fn workspace_files(run: &Run) -> Acquired {
         ensure(link(&way)? == real, "a linked folder became a workspace of its own")?;
         ensure(run.host.workspaces_snapshot().open.len() == 1, "one folder, one workspace")?;
     }
-    let attached = link(&missing).unwrap_or_else(|_| real.clone());
-    ensure(attached == real, "a folder that does not exist was attached")
+    ensure(link(&missing)? == real, "a folder that does not exist was attached")?;
+    let said = run.host.job_error(run.window);
+    ensure(matches!(said, Some(HostError::Workspace(_))), format!("the window does not say so: {said:?}"))
 }
 
 fn workspace_preview(run: &Run) -> Acquired {
@@ -731,6 +738,87 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
         assert!(!left.status.success(), "a process of the engine's group is left");
     }
+}
+
+/// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.
+#[derive(Default)]
+struct LoopbackPorts(Mutex<Vec<(Arc<EgressProxyHost>, TcpListener)>>);
+
+impl EgressListener for LoopbackPorts {
+    fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
+        assert_eq!(proxy.current_fence(), fence, "the proxy knows the engine before it serves it");
+        let mut ports = self.0.lock().unwrap();
+        if let Some((_, open)) = ports.iter().find(|(served, _)| Arc::ptr_eq(served, proxy)) {
+            return Ok(open.local_addr().unwrap().port());
+        }
+        let open = TcpListener::bind("127.0.0.1:0").map_err(|_| NotListening)?;
+        let port = open.local_addr().unwrap().port();
+        ports.push((Arc::clone(proxy), open));
+        Ok(port)
+    }
+}
+
+/// The engine is told of exactly the proxy its fence lets it reach, and that one listens before the
+/// engine is started.
+#[test]
+fn the_fence_and_the_engine_know_the_same_listening_proxy() {
+    let (root, outside) = (TempRoot::new("g6-egress", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let app = root.path.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let file = |name: &str| {
+        std::fs::write(app.join(name), "").unwrap();
+        app.join(name)
+    };
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(file("node")),
+        entry: file("sidecar.js"),
+        fence_addon: file("codepuppy_fence.node"),
+        ext_plugin: None,
+        office_manifest: file("tools.json"),
+    };
+    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let listener = Arc::new(LoopbackPorts::default());
+    let seams =
+        HostSeams { engine: Some(activator.clone()), egress_listener: Some(listener.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
+
+    let start = |purpose, epoch, generation| EngineStart {
+        purpose,
+        account_epoch: AccountEpoch::new(epoch),
+        generation: EngineGeneration::new(generation),
+        cancel: CancelFlag::default(),
+    };
+    let ways_out = |spec: &ManagedEngineSpec| -> Option<Vec<String>> {
+        let lines = spec.seatbelt_profile.as_ref()?.lines().filter(|line| line.contains("allow network-outbound"));
+        Some(lines.map(str::to_owned).collect())
+    };
+    let mut ports = Vec::new();
+    for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
+        let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
+        let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
+        TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
+        if host_target() == HostTarget::MacOs {
+            let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
+            assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");
+        }
+        assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
+        ports.push(port);
+    }
+    assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
+    let interactive = egress.proxy(EnginePurpose::Interactive);
+    assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
+
+    // The next engine finds the same port; a start the account left behind takes nothing back.
+    let next = activator.spec(&start(EnginePurpose::Interactive, 1, 4)).unwrap();
+    assert_eq!(next.bootstrap.egress_proxy_port, Some(ports[0]));
+    egress.account_changed(AccountEpoch::new(2));
+    let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
+    assert_eq!(late.code.as_str(), "engine-start-superseded");
+    assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
 }
 
 #[test]

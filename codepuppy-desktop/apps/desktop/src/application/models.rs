@@ -28,7 +28,7 @@ impl HostCore {
             self.session.apply(SessionCommand::SetDraftModel { key: key.clone(), model, variant }).ok();
             self.session.apply(SessionCommand::SetDraftAgent { key, agent: left.agent }).ok();
             self.session.apply(SessionCommand::DiscardDraft { key: sent_from.clone() }).ok();
-            self.drain_session_effects();
+            self.drain_session_effects(None).ok();
         }
         self.generation += 1;
     }
@@ -65,6 +65,11 @@ impl HostCore {
         directory: CanonicalDirectory,
         delivery: PromptDelivery,
     ) -> Result<(), HostError> {
+        let HeldSend { window, key, directory, delivery } =
+            match self.start.hold(HeldSend { window, key, directory, delivery }) {
+                Ok(()) => return Ok(()),
+                Err(send) => send,
+            };
         let models = self.window_models(window);
         let draft = models_binding::draft_text(self.session.snapshot(), &key);
         let checked = models_binding::check_send(&models, draft);
@@ -209,7 +214,7 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let base = match (&self.custom.pending, self.custom.list) {
             (Some(pending), _) => pending.clone(),
-            (None, CustomListState::StoredUnread | CustomListState::Unreadable) => {
+            (None, CustomListState::NotRead | CustomListState::StoredUnread | CustomListState::Unreadable) => {
                 return Err(HostError::CustomProvidersUnreadable);
             }
             (None, CustomListState::Loaded) => self.models.snapshot().custom_providers.clone().unwrap_or_default(),
@@ -301,8 +306,49 @@ impl HostCore {
     /// engine's registrations in charge; a document that cannot be read or admitted is reported and
     /// left as it is (see [`CustomListState`]).
     pub(super) fn load_custom_providers(&mut self) {
+        self.diagnostics.frame().note_blocking();
+        self.take_custom_document(self.custom.store.read_document());
+    }
+
+    /// Takes what the start read of the last run. Models an engine registered meanwhile are newer.
+    pub(super) fn models_restored(
+        &mut self,
+        engine: Result<EngineModelsSnapshot, CatalogError>,
+        custom: StoredCustomProviders,
+    ) {
+        if self.models_unknown()
+            && let Ok(engine) = engine
+        {
+            // Facts of an older engine than the last one that ran are refused.
+            self.models.apply(ModelsCommand::EngineFactsArrived(engine)).ok();
+        }
+        self.take_custom_document(custom);
+        self.models_known();
+    }
+
+    /// What is stored is known, or it is known that it cannot be read. Whoever asked for models or
+    /// sent on one before gets the answer now.
+    pub(super) fn models_known(&mut self) {
+        let (asked, held) = self.start.models_restored();
+        if asked {
+            self.discover_models();
+        }
+        for HeldSend { window, key, directory, delivery } in held {
+            if let Err(error) = self.submit_prompt(window, key, directory, delivery)
+                && let Some(state) = self.windows.get_mut(&window)
+            {
+                state.job_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn models_unknown(&self) -> bool {
+        matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady)
+    }
+
+    fn take_custom_document(&mut self, stored: StoredCustomProviders) {
         let keyed = self.keyed_providers();
-        self.custom.list = match self.custom.store.read_document() {
+        self.custom.list = match stored {
             Ok(None) => CustomListState::NotStored,
             Ok(Some(document)) => match models_binding::custom_list_of(&document, &keyed) {
                 Ok(list) => {
@@ -404,6 +450,8 @@ impl DesktopHost {
     pub fn edit_custom_providers(&self, edit: CustomProviderEdit) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
+        // The edit changes the stored list, so that is read first.
+        core.finish_models()?;
         match edit {
             CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
             CustomProviderEdit::SetCredential { .. } => {

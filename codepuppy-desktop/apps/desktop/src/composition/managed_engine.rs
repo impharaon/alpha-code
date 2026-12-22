@@ -9,11 +9,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId};
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_engine::sidecar_wire::{
@@ -25,7 +25,8 @@ use codepuppy_engine::sidecar_wire::{
     WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineConnections, EngineLost, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
+    ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
     ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
     SidecarHost, SidecarInbound, StartError, StartedEngine, prepare_engine_directory, resolve_engine_storage,
 };
@@ -33,9 +34,13 @@ use codepuppy_platform::{
     FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
     xdg_environment,
 };
+use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
 
-use super::engine::{EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart};
+use super::egress::EngineEgress;
+use super::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
 use super::local::granted_write_locations;
 use super::{CompositionError, PlatformWriteHardening};
 use crate::runtime::{StartFailure, StopReport};
@@ -204,6 +209,8 @@ pub struct ManagedEngineActivator {
     storage: EngineStorageSet,
     policy: PolicyJsonStores,
     config: ManagedEngineConfig,
+    /// The proxies its engines leave through, once the composition handed them over.
+    egress: OnceLock<Arc<EngineEgress>>,
     next: AtomicU64,
     running: Mutex<HashMap<EngineInstanceId, (EnginePurpose, EngineGeneration)>>,
 }
@@ -266,6 +273,7 @@ impl ManagedEngineActivator {
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
             layout,
             config,
+            egress: OnceLock::new(),
             next: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
         })
@@ -303,8 +311,9 @@ impl ManagedEngineActivator {
 
     /// The Seatbelt profile of an engine: it writes its own storage, its scratch folder, the user's
     /// working folder and the folders the user granted. The rest of the data root stays read-only
-    /// and the credential files are out of reach (ADR-051#sandbox).
-    fn fence_profile(&self, prepared: &Prepared) -> Result<String, StartFailure> {
+    /// and the credential files are out of reach (ADR-051#sandbox). `proxy_port` is the one way to
+    /// the network.
+    fn fence_profile(&self, prepared: &Prepared, proxy_port: Option<u16>) -> Result<String, StartFailure> {
         let refused = |_| StartFailure::clean("engine-fence-refused");
         let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
         let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().map_err(refused)?;
@@ -320,14 +329,19 @@ impl ManagedEngineActivator {
             protected: Vec::new(),
             desktop_data_root: Some(prepared.data_root.clone()),
             credential_stores: vec![FenceTarget::Subtree(credentials)],
-            loopback_egress_proxy_port: None,
+            loopback_egress_proxy_port: proxy_port,
             unix_sockets: Vec::new(),
         };
         let profile = compile_seatbelt_profile(&spec).map_err(|_| StartFailure::clean("engine-fence-refused"))?;
         Ok(profile.text)
     }
 
-    fn bootstrap(&self, purpose: EnginePurpose, prepared: &Prepared) -> Result<BootstrapInput, StartFailure> {
+    fn bootstrap(
+        &self,
+        purpose: EnginePurpose,
+        prepared: &Prepared,
+        proxy_port: Option<u16>,
+    ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
         let install = &self.config.install;
         let ext = install.ext_plugin.as_ref().map(|ext| -> Result<ExtPluginPaths, StartFailure> {
@@ -359,7 +373,7 @@ impl ManagedEngineActivator {
             factory_skill_dirs: Vec::new(),
             policy_account: None,
             permission_ask_timeout_ms: None,
-            egress_proxy_port: None,
+            egress_proxy_port: proxy_port,
             switches: BootstrapSwitches::default(),
             // The supervisor's own to fill in.
             sidecar_generation: None,
@@ -369,17 +383,21 @@ impl ManagedEngineActivator {
     }
 
     /// Everything the engine for `start` is started with. The engine never runs without its fence
-    /// where there is one.
-    fn spec(&self, start: &EngineStart) -> Result<ManagedEngineSpec, StartFailure> {
+    /// where there is one, and is told of the same proxy port that fence lets it reach.
+    pub fn spec(&self, start: &EngineStart) -> Result<ManagedEngineSpec, StartFailure> {
         let install = &self.config.install;
         if !install.is_materialized() {
             return Err(StartFailure::clean("engine-not-installed"));
         }
         let prepared = self.prepare(start.purpose)?;
+        let proxy_port = match self.egress.get() {
+            Some(egress) => egress.port_for(start)?,
+            None => None,
+        };
         let (seatbelt_profile, fence_runtime) = if host_target() == HostTarget::MacOs {
             let runtime = FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new())
                 .map_err(|_| StartFailure::clean("engine-fence-refused"))?;
-            (Some(self.fence_profile(&prepared)?), Some(runtime))
+            (Some(self.fence_profile(&prepared, proxy_port)?), Some(runtime))
         } else {
             (None, None)
         };
@@ -389,7 +407,7 @@ impl ManagedEngineActivator {
             working_directory: prepared.scratch.as_str().into(),
             generation: start.generation,
             account_epoch: start.account_epoch,
-            bootstrap: self.bootstrap(start.purpose, &prepared)?,
+            bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port)?,
             package_manager_environment: PackageManagerEnvironment::default(),
             credentials: CredentialsTable::default(),
             fence_required: true,
@@ -429,6 +447,27 @@ impl ManagedEngineActivator {
     }
 }
 
+/// The one event stream of a connection and the reads beside it. Ending the connection, which every
+/// stop does, ends the thread that reads the stream.
+struct LiveConnection {
+    connection: EngineConnectionHandle,
+    events: Option<EngineEventStream>,
+}
+
+impl EngineLivePort for LiveConnection {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.connection.fetch_history_snapshot(session)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        self.connection.fetch_pending_approvals(session)
+    }
+}
+
 impl EngineActivatorPort for ManagedEngineActivator {
     fn engine_owner(&self) -> ServerOwner {
         ServerOwner::Managed
@@ -436,7 +475,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let spec = self.spec(start)?;
-        let connection = Arc::new(self.start_unless_cancelled(&spec, start)?.connection);
+        let StartedEngine { connection, events, .. } = self.start_unless_cancelled(&spec, start)?;
+        // Automation runs are looked up, never followed: a queue nobody reads would only fill up.
+        let events = (start.purpose == EnginePurpose::Interactive).then_some(events);
+        let live = Arc::new(LiveConnection { connection: connection.clone(), events });
+        let connection = Arc::new(connection);
         let registration =
             LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
                 .with_models_file(&self.layout);
@@ -450,6 +493,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             approvals: connection.clone(),
             registration: Arc::new(registration),
             automation: connection,
+            live,
         })
     }
 
@@ -474,5 +518,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *lock(&self.desk.watcher) = Some(watcher);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        // The composition hands them over once.
+        self.egress.set(egress).ok();
     }
 }

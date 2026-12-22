@@ -20,4 +20,4 @@ pub use resource_registry::{
     WaiterPoll,
 };
 pub use scopes::{HeldLease, LastRefusal, LeaseBook, Receipt, ReceiptTag, scope_of};
-pub use task_supervisor::{DEFAULT_CAPACITY, LaneOutcome, SerialLane, TaskSubmitError};
+pub use task_supervisor::{DEFAULT_CAPACITY, DROP_GRACE, DrainOutcome, LaneOutcome, SerialLane, TaskSubmitError};

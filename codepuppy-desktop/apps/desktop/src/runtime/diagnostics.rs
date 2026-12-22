@@ -293,8 +293,8 @@ impl FrameThreadWatch {
         }
     }
 
-    /// A blocking system call (key store, browser hand-over, process start) is about to run on the
-    /// calling thread.
+    /// A blocking system call (key store, browser hand-over, stored file, folder lookup) is about
+    /// to run on the calling thread.
     pub fn note_blocking(&self) {
         if self.on_frame_thread() {
             self.blocking_io.fetch_add(1, Ordering::SeqCst);

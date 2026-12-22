@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Interval between exit checks of a running tool.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// How long a killed tool is given to be reaped before it is left behind.
+const KILL_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bytes of stderr kept; stderr is never surfaced, only its presence.
 const STDERR_CAP: usize = 64 * 1024;
 
@@ -28,7 +30,7 @@ pub(crate) struct RunOutput {
 pub(crate) enum RunError {
     /// The tool could not be started.
     Spawn(io::ErrorKind),
-    /// The deadline passed; the tool was killed and reaped.
+    /// The deadline passed; the tool was killed.
     TimedOut,
     /// Waiting on the tool failed.
     Wait(io::ErrorKind),
@@ -43,7 +45,8 @@ pub(crate) struct ToolRun<'a> {
     pub stdout_cap: usize,
 }
 
-/// Runs the tool, writes `stdin`, then closes it and collects stdout until exit or the deadline.
+/// Runs the tool, writes `stdin`, then closes it and collects stdout until exit or the deadline. A
+/// tool past its deadline is killed and left, whatever still holds it or its pipes.
 pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
     let mut child = Command::new(tool.program)
         .args(&tool.args)
@@ -63,7 +66,7 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
         })
     });
     let deadline = Instant::now() + tool.timeout;
-    let status = wait_until(&mut child, deadline);
+    let status = wait_until(&mut child, deadline)?;
     if let Some(handle) = writer {
         let _ = handle.join();
     }
@@ -71,7 +74,7 @@ pub(crate) fn run(tool: ToolRun<'_>) -> Result<RunOutput, RunError> {
     if let Some(handle) = stderr {
         let _ = handle.join();
     }
-    Ok(RunOutput { status: status?, stdout, truncated })
+    Ok(RunOutput { status, stdout, truncated })
 }
 
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, RunError> {
@@ -79,17 +82,24 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<ExitStatus, RunErr
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill(child);
                 return Err(RunError::TimedOut);
             }
             Ok(None) => thread::sleep(POLL_INTERVAL),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill(child);
                 return Err(RunError::Wait(error.kind()));
             }
         }
+    }
+}
+
+/// Kills the tool and reaps it when it ends in time. A blocking wait could hold the caller forever.
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + KILL_REAP_TIMEOUT;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
     }
 }
 
@@ -174,6 +184,21 @@ mod tests {
         });
         assert_eq!(outcome.err(), Some(RunError::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_whose_child_keeps_the_pipes_open_still_ends_at_its_deadline() {
+        let started = Instant::now();
+        let outcome = run(ToolRun {
+            program: Path::new("/bin/sh"),
+            args: vec![OsString::from("-c"), OsString::from("/bin/sleep 5 & wait")],
+            stdin: Vec::new(),
+            timeout: Duration::from_millis(100),
+            stdout_cap: 16,
+        });
+        assert_eq!(outcome.err(), Some(RunError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     #[test]

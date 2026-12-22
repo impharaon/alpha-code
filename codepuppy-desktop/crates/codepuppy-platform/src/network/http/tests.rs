@@ -116,7 +116,7 @@ fn the_curl_configuration_carries_every_secret_and_escapes_it() {
     assert!(config.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"\n")));
     assert!(config.contains("header = \"Idempotency-Key: cp-abc\"\n"));
     assert!(config.contains("data-raw = \"{\\\"text\\\":\\\"a \\\\\\\"quote\\\\\\\"\\nline\\\"}\"\n"));
-    assert!(config.contains("proto = \"=https\"\n") && config.contains("proto-redir = \"=https\"\n"));
+    assert!(config.contains("proto = \"=https\"\n"));
     assert!(config.contains("max-time = \"2.500\"\n"));
     let binary = request.clone().body(vec![0xff, 0xfe]);
     assert_eq!(curl_config(&binary), Err(TransportFailure::NotPermitted));
@@ -125,12 +125,28 @@ fn the_curl_configuration_carries_every_secret_and_escapes_it() {
 }
 
 #[test]
-fn curl_output_skips_followed_redirects_and_interim_responses() {
-    let output = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 302 Found\r\nLocation: https://b.dev/\r\n\r\nHTTP/2 201\r\ncontent-length: 4\r\n\r\nbody";
+fn curl_is_never_told_to_follow_a_redirect() {
+    for verb in [HttpVerb::Get, HttpVerb::Post] {
+        let config = curl_config(&HttpRequest::new(verb, url("https://h.dev/v1/x"), Duration::from_secs(1))).unwrap();
+        let options: Vec<&str> = config.lines().map(|line| line.split([' ', '=']).next().unwrap()).collect();
+        for followed in ["location", "location-trusted", "L", "-L", "--location", "follow", "max-redirs"] {
+            assert!(!options.contains(&followed), "{verb:?}: {followed} in {options:?}");
+        }
+    }
+}
+
+#[test]
+fn curl_output_skips_interim_responses_and_a_redirect_is_the_final_answer() {
+    let output = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/2 201\r\ncontent-length: 4\r\n\r\nbody";
     let response = parse_curl_output(output).unwrap();
     assert_eq!((response.status, response.body.as_slice()), (201, &b"body"[..]));
-    let unfollowed = parse_curl_output(b"HTTP/1.1 302 Found\r\nLocation: http://x/\r\n\r\nmoved").unwrap();
-    assert_eq!(unfollowed.status, 302, "a redirect curl refused to follow is the final answer");
+    for status in [301, 302, 303, 307, 308] {
+        // A body that looks like another response is still this response's body.
+        let output = format!("HTTP/2 {status}\r\nLocation: https://b.dev/\r\n\r\nHTTP/2 200\r\n\r\nok");
+        let response = parse_curl_output(output.as_bytes()).unwrap();
+        assert_eq!((response.status, response.header("location")), (status, Some("https://b.dev/")));
+        assert_eq!(response.body, b"HTTP/2 200\r\n\r\nok");
+    }
     assert_eq!(parse_curl_output(b"not http"), Err(TransportFailure::TlsOrProtocol));
     assert_eq!(curl_failure(Some(28)), TransportFailure::Timeout);
     assert_eq!(curl_failure(Some(7)), TransportFailure::Unreachable);

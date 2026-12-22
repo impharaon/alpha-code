@@ -4,7 +4,14 @@
 //! (Windows), with explicit pipes, an explicit working directory and only the environment its
 //! [`ProcessSpec`] names. [`ManagedChild::stop`] closes stdin, asks the whole tree to terminate
 //! (`SIGTERM` to the group, `taskkill /T`), waits until a deadline and then kills the tree
-//! (`SIGKILL` to the group, `taskkill /F /T`), always reaping the child.
+//! (`SIGKILL` to the group, `taskkill /F /T`). It reports the child stopped only once the child is
+//! reaped and the end of its tree is confirmed; anything less is [`StopOutcome::Unreaped`]. No path,
+//! dropping included, waits for a child without a limit.
+//!
+//! Windows has no process group to signal, and the job object that would bind a tree to its owner
+//! needs an unsafe API this crate does not call. A tree is ended through its leader while that runs
+//! and through the children that name it as their parent afterwards; a descendant whose own parent
+//! had already exited before that is out of reach of both.
 //!
 //! [`ProcessSupervisor`] keeps which servers this process owns. Only a server it spawned
 //! ([`ServerOwner::Managed`]) is drained and terminated on release; an external server is only
@@ -17,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::ServerOwner;
 
@@ -29,6 +36,10 @@ const DRAIN_POLL: Duration = Duration::from_millis(10);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a forced kill waits for the child to be reaped.
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline of one signalling tool run while a child is dropped.
+const DROP_SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long dropping a child waits for it to be reaped after the kill.
+const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What a managed child runs.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,16 +106,72 @@ pub enum StopOutcome {
     Drained(ExitStatus),
     /// It was killed when the grace period ended.
     Killed,
-    /// The kill was sent but the child was not reaped in time.
+    /// The child was not reaped in time, or processes it started may still run: ending its tree
+    /// failed. Whatever it held must not be handed to a successor.
     Unreaped,
+}
+
+/// What signalling a process tree did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeSignal {
+    /// The signal reached the tree.
+    Delivered,
+    /// There is no process of the tree left to signal.
+    Gone,
+    /// The signal did not reach the whole tree, or that could not be established.
+    Failed,
+}
+
+/// The operating system's side of a managed child. It offers no blocking wait, so a child that is
+/// never reaped cannot hold its owner.
+trait ProcessTree: std::fmt::Debug + Send + Sync {
+    /// The leader's exit status once it has exited; reaps it.
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    /// Kills the leader alone.
+    fn kill_leader(&mut self) -> io::Result<()>;
+    /// Asks the whole tree to terminate, or kills it when `force`. Takes at most a few `timeout`s.
+    fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal;
+}
+
+/// A tree led by a child this process spawned. The handle keeps the leader's process id from being
+/// reused on Windows; on Unix the unreaped leader does.
+#[derive(Debug)]
+struct SpawnedTree {
+    child: Child,
+    /// Milliseconds since the Unix epoch just before the leader was started.
+    started: u128,
+}
+
+impl ProcessTree for SpawnedTree {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn kill_leader(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    fn signal(&mut self, force: bool, timeout: Duration) -> TreeSignal {
+        let leader = self.child.id();
+        if cfg!(target_os = "windows") {
+            signal_windows_tree(leader, self.started, force, timeout)
+        } else {
+            signal_group(leader, force, timeout)
+        }
+    }
 }
 
 /// A child process this application started and owns.
 #[derive(Debug)]
 pub struct ManagedChild {
-    child: Child,
+    tree: Box<dyn ProcessTree>,
     pid: u32,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
     exited: Option<ExitStatus>,
+    /// True once the leader has exited and nothing it left behind is known or feared to run.
+    tree_ended: bool,
 }
 
 #[cfg(unix)]
@@ -137,9 +204,11 @@ impl ManagedChild {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         isolate(&mut command);
-        let child = command.spawn()?;
-        let pid = child.id();
-        Ok(Self { child, pid, exited: None })
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis());
+        let mut child = command.spawn()?;
+        let (pid, stdin, stdout, stderr) = (child.id(), child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let tree = Box::new(SpawnedTree { child, started });
+        Ok(Self { tree, pid, stdin, stdout, stderr, exited: None, tree_ended: false })
     }
 
     pub const fn pid(&self) -> u32 {
@@ -147,88 +216,157 @@ impl ManagedChild {
     }
 
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.stdout.take()
     }
 
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.stderr.take()
     }
 
     /// The exit status once the child has exited; reaps it. The tree lives as long as its leader:
     /// when the exit is first seen, members the leader left behind are killed right away, before
     /// the group id could ever be reused.
     pub fn try_status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observe_exit(SIGNAL_TIMEOUT)
+    }
+
+    fn observe_exit(&mut self, signal_timeout: Duration) -> io::Result<Option<ExitStatus>> {
         if self.exited.is_none() {
-            self.exited = self.child.try_wait()?;
+            self.exited = self.tree.try_wait()?;
             if self.exited.is_some() {
-                terminate_tree(self.pid, true);
+                self.tree_ended = self.tree.signal(true, signal_timeout) != TreeSignal::Failed;
             }
         }
         Ok(self.exited)
     }
 
+    /// Checks for the exit until `limit` has passed, at least once.
+    fn exited_within(&mut self, limit: Duration, signal_timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.observe_exit(signal_timeout) {
+                Ok(None) if Instant::now() < deadline => thread::sleep(DRAIN_POLL),
+                Ok(status) => return status,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Kills the tree, and the leader by its handle in case the tree could not be signalled.
+    fn kill(&mut self, signal_timeout: Duration) {
+        // What this reached does not count: the tree is settled once the leader is seen to exit.
+        self.tree.signal(true, signal_timeout);
+        let _ = self.tree.kill_leader();
+    }
+
     /// Closes stdin, asks the tree to terminate, waits up to `grace`, then kills the tree.
     pub fn stop(&mut self, grace: Duration) -> StopOutcome {
+        self.stop_within(grace, REAP_TIMEOUT)
+    }
+
+    fn stop_within(&mut self, grace: Duration, reap: Duration) -> StopOutcome {
         if let Ok(Some(status)) = self.try_status() {
-            return StopOutcome::AlreadyExited(status);
+            return self.settled(StopOutcome::AlreadyExited(status));
         }
-        drop(self.child.stdin.take());
-        terminate_tree(self.pid, false);
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline {
-            match self.try_status() {
-                Ok(Some(status)) => return StopOutcome::Drained(status),
-                Ok(None) => thread::sleep(DRAIN_POLL),
-                Err(_) => break,
-            }
+        drop(self.stdin.take());
+        // A tree that does not take the request is killed when the grace period ends.
+        self.tree.signal(false, SIGNAL_TIMEOUT);
+        if let Some(status) = self.exited_within(grace, SIGNAL_TIMEOUT) {
+            return self.settled(StopOutcome::Drained(status));
         }
-        terminate_tree(self.pid, true);
-        let _ = self.child.kill();
-        let reap_deadline = Instant::now() + REAP_TIMEOUT;
-        while Instant::now() < reap_deadline {
-            match self.try_status() {
-                Ok(Some(_)) => return StopOutcome::Killed,
-                Ok(None) => thread::sleep(DRAIN_POLL),
-                Err(_) => break,
-            }
+        self.kill(SIGNAL_TIMEOUT);
+        match self.exited_within(reap, SIGNAL_TIMEOUT) {
+            Some(_) => self.settled(StopOutcome::Killed),
+            None => StopOutcome::Unreaped,
         }
-        StopOutcome::Unreaped
+    }
+
+    /// `outcome` of an exited child, unless processes it started may still run.
+    fn settled(&self, outcome: StopOutcome) -> StopOutcome {
+        if self.tree_ended { outcome } else { StopOutcome::Unreaped }
     }
 }
 
 impl Drop for ManagedChild {
-    /// A child is never left running when its handle goes away.
+    /// A child is never left running when its handle goes away. One that cannot be reaped is left
+    /// to the operating system: waiting for it could hold a window, or the application's exit.
     fn drop(&mut self) {
-        if !matches!(self.try_status(), Ok(Some(_))) {
-            terminate_tree(self.pid, true);
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if matches!(self.observe_exit(DROP_SIGNAL_TIMEOUT), Ok(Some(_))) {
+            return;
         }
+        self.kill(DROP_SIGNAL_TIMEOUT);
+        self.exited_within(DROP_REAP_TIMEOUT, DROP_SIGNAL_TIMEOUT);
     }
 }
 
-/// Signals the process tree of `pid`: a graceful request, or a forced kill.
-fn terminate_tree(pid: u32, force: bool) {
-    let (program, args) = if cfg!(target_os = "windows") {
-        let mut args = vec![OsString::from("/PID"), OsString::from(pid.to_string()), OsString::from("/T")];
-        if force {
-            args.push(OsString::from("/F"));
+/// Runs one signalling tool; its exit code, or `None` when it did not run to its end.
+fn signal_tool(program: &Path, args: Vec<OsString>, timeout: Duration) -> Option<i32> {
+    run(ToolRun { program, args, stdin: Vec::new(), timeout, stdout_cap: 4096 }).ok()?.status.code()
+}
+
+/// Signals the Unix process group `leader` leads.
+fn signal_group(leader: u32, force: bool, timeout: Duration) -> TreeSignal {
+    let signal = if force { "KILL" } else { "TERM" };
+    // The negative id addresses the group.
+    let args = ["-s", signal, "--", &format!("-{leader}")].map(OsString::from).to_vec();
+    match signal_tool(Path::new("/bin/kill"), args, timeout) {
+        Some(0) => TreeSignal::Delivered,
+        // `kill` finds no process it may signal in the group.
+        Some(_) => TreeSignal::Gone,
+        None => TreeSignal::Failed,
+    }
+}
+
+/// Signals the Windows process tree below `leader`, which was started at `started`.
+fn signal_windows_tree(leader: u32, started: u128, force: bool, timeout: Duration) -> TreeSignal {
+    let mut args = ["/PID", &leader.to_string(), "/T"].map(OsString::from).to_vec();
+    if force {
+        args.push(OsString::from("/F"));
+    }
+    match taskkill_signal(signal_tool(&windows_system_tool("taskkill.exe"), args, timeout)) {
+        // `taskkill` finds a tree only through a running leader, so an exited one says nothing
+        // about the children it left.
+        TreeSignal::Gone if force => {
+            let powershell = windows_system_tool("WindowsPowerShell\\v1.0\\powershell.exe");
+            let script = windows_orphan_script(leader, started);
+            let args = ["-NoProfile", "-NonInteractive", "-Command", &script].map(OsString::from).to_vec();
+            match signal_tool(&powershell, args, timeout) {
+                Some(0) => TreeSignal::Gone,
+                _ => TreeSignal::Failed,
+            }
         }
-        (windows_system_tool("taskkill.exe"), args)
-    } else {
-        // The negative id addresses the process group the child leads.
-        let signal = if force { "KILL" } else { "TERM" };
-        (
-            PathBuf::from("/bin/kill"),
-            vec![OsString::from("-s"), OsString::from(signal), OsString::from("--"), OsString::from(format!("-{pid}"))],
-        )
-    };
-    // A tree that is already gone makes the tool fail; that is the wanted state.
-    let _ = run(ToolRun { program: &program, args, stdin: Vec::new(), timeout: SIGNAL_TIMEOUT, stdout_cap: 4096 });
+        signal => signal,
+    }
+}
+
+/// What an exit code of `taskkill` says about the tree. Everything but success and "no such
+/// process" (128) leaves at least one process of it running, or unknown.
+fn taskkill_signal(code: Option<i32>) -> TreeSignal {
+    match code {
+        Some(0) => TreeSignal::Delivered,
+        Some(128) => TreeSignal::Gone,
+        _ => TreeSignal::Failed,
+    }
+}
+
+/// PowerShell that kills the trees of the children `leader` left behind and exits 0 only once none
+/// of them runs. An orphan keeps its parent's id on Windows; children older than the leader belong
+/// to an earlier process of the same id and are not touched.
+fn windows_orphan_script(leader: u32, started: u128) -> String {
+    format!(
+        "$ErrorActionPreference='Stop';\
+         $since=[DateTimeOffset]::FromUnixTimeMilliseconds({started}).LocalDateTime;\
+         function Left {{ Get-CimInstance Win32_Process -Filter 'ParentProcessId={leader}' | \
+         Where-Object {{ $_.CreationDate -ge $since }} }};\
+         foreach ($child in @(Left)) {{ \
+         & ($env:SystemRoot + '\\System32\\taskkill.exe') /PID $child.ProcessId /T /F | Out-Null }};\
+         for ($i = 0; $i -lt 10; $i++) {{ if (@(Left).Count -eq 0) {{ exit 0 }}; Start-Sleep -Milliseconds 100 }};\
+         exit 1"
+    )
 }
 
 /// Identifier of one supervised server.

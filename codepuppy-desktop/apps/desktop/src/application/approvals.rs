@@ -53,6 +53,7 @@ impl HostCore {
     pub(super) fn submit_due_fence(&mut self) {
         // Every poll begins here, before it hears what became of the prompts on their way.
         self.note_sends();
+        self.follow_transcripts();
         if self.approvals.fence_due.is_none() {
             return self.follow_desk();
         }
@@ -104,9 +105,31 @@ impl HostCore {
         Ok((session, target))
     }
 
+    /// The video whose upload the card on screen in `window` asks about. A page that showed no such
+    /// card, or asked about another file, answers nothing.
+    fn presented_upload(&self, window: WindowId) -> Option<PrefetchKey> {
+        let state = self.windows.get(&window)?;
+        let (key, card) = self.upload_card(window)?;
+        let shown = match &state.presented {
+            Some(presented) => match presented.page.find("conversation/approval") {
+                Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
+                    (title, scope_detail) == (&card.title, &card.scope_detail)
+                }
+                _ => false,
+            },
+            None => self.approvals.view.shown_in(state).is_none(),
+        };
+        shown.then_some(key)
+    }
+
     /// Collapses the approval card `window` shows, or shows what it collapsed again when it shows
-    /// none. Every request keeps waiting for its answer, and other windows keep their cards.
+    /// none. Every request keeps waiting for its answer, and other windows keep their cards. A video
+    /// that waits only for this answer is sent as it is instead.
     pub(super) fn collapse_approval(&mut self, window: WindowId) -> Result<(), HostError> {
+        if let Some(video) = self.presented_upload(window) {
+            self.answer_upload(&video, false);
+            return Ok(());
+        }
         let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
         let view = &self.approvals.view;
         state.collapsed_approvals.retain(|request| view.pending.iter().any(|pending| &pending.request == request));
@@ -249,6 +272,11 @@ impl DesktopHost {
     /// chat. A card that has gone decides nothing.
     pub(super) fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
+        if let Some(video) = core.presented_upload(window) {
+            core.mark(StartupMilestone::InputReady);
+            core.answer_upload(&video, answer != ApprovalAnswer::Deny);
+            return Ok(());
+        }
         let (session, target) = core.presented_card(window)?;
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
@@ -287,7 +315,9 @@ impl DesktopHost {
         if state.summary.surface != Surface::Conversation {
             return None;
         }
-        core.approvals.view.shown_in(state)?;
+        if core.approvals.view.shown_in(state).is_none() {
+            core.upload_card(window)?;
+        }
         Some(handle_approval_escape(focused == Some(feature_conversation::COMPOSER)))
     }
 

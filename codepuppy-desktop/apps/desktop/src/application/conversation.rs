@@ -97,6 +97,21 @@ impl HostCore {
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
     /// off this thread; `window` is told at once when nobody can take it, and later when it failed.
     pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
+        // No engine makes transcripts: the cloud does, for the host.
+        let made_here = match &control {
+            EngineControl::StartTranscript { key, kind, url } if self.makes_transcripts() => {
+                Some(self.start_transcript(key, *kind, url))
+            }
+            EngineControl::CancelTranscript { key, job } if self.makes_transcripts() => {
+                self.cancel_transcript(key, job.clone());
+                Some(Ok(()))
+            }
+            _ => None,
+        };
+        if let Some(result) = made_here {
+            self.keep_control(control, result);
+            return Ok(result?);
+        }
         if let Some(engine) = self.server.engine.clone() {
             let asked = control.clone();
             let queued = self.submit_job(window, HostJob::Control(control.clone()), move || {
@@ -301,6 +316,10 @@ impl HostCore {
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        if props.approval.is_none() {
+            // What the engine waits for comes first.
+            props.approval = self.upload_card(window).map(|(_, card)| card);
+        }
         props.attachment_input.clone_from(&state.attachment_input);
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {

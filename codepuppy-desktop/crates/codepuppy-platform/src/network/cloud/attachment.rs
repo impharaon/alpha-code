@@ -12,13 +12,13 @@ use codepuppy_extensions::encoding::decode_base64;
 pub fn attachment_bytes(url: &str, limit: u64) -> Option<Vec<u8>> {
     let bytes = match url.strip_prefix("data:") {
         Some(data) => decode_base64(data.split_once(',').filter(|(head, _)| head.ends_with(";base64"))?.1)?,
-        None => read_file(&file_path(url)?, limit)?,
+        None => read_file(&attachment_path(url)?, limit)?,
     };
     (!bytes.is_empty() && u64::try_from(bytes.len()).is_ok_and(|size| size <= limit)).then_some(bytes)
 }
 
 /// The path a `file:` URL names: `file:///C:/a` is `C:/a`, and `file://server/a` is `//server/a`.
-fn file_path(url: &str) -> Option<PathBuf> {
+pub fn attachment_path(url: &str) -> Option<PathBuf> {
     let named = percent_decode(url.strip_prefix("file://")?)?;
     let drive = named.strip_prefix('/').filter(|rest| rest.as_bytes().get(1) == Some(&b':'));
     let path = match drive {
@@ -71,7 +71,7 @@ mod tests {
             ("file:///work/%2", None),
             ("https://example.test/a.png", None),
         ] {
-            assert_eq!(file_path(url), path.map(PathBuf::from), "{url}");
+            assert_eq!(attachment_path(url), path.map(PathBuf::from), "{url}");
         }
     }
 

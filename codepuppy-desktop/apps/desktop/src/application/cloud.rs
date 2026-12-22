@@ -1,5 +1,5 @@
 //! Cloud use cases: first-party tool calls, read-only reconciliation, job status, video questions,
-//! the chat archive with its keywords, and consent.
+//! the transcripts of attached videos, the chat archive with its keywords, and consent.
 //!
 //! Whatever asks the network runs on the cloud lane with handles taken on the host's thread
 //! ([`CloudDesk`]), so no window, automation or engine caller waits for it. The desk belongs to the
@@ -14,18 +14,21 @@ use codepuppy_cloud::{
     DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus,
     ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer, VideoTranscript,
 };
-use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId};
+use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, RiskClassification};
+use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext,
     CloudToolFailure, JsonDocument,
 };
 
-use codepuppy_platform::network::cloud::attachment::attachment_bytes;
+use codepuppy_platform::network::cloud::attachment::{attachment_bytes, attachment_path};
 use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
 use codepuppy_platform::network::cloud::output::{OutputRefusal, ProjectFolder, ProjectOutput};
 use codepuppy_platform::{CatalogFetchError, ContainmentError};
+use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
+use feature_conversation::InlineApprovalView;
 
 use super::background::HostApply;
 use super::*;
@@ -60,6 +63,61 @@ pub(super) struct CloudHeld {
     sent: BTreeMap<MessageId, (AccountEpoch, EngineModelRef)>,
     /// The turns the archive did not take yet, oldest first.
     due: VecDeque<FinishedTurn>,
+    /// The transcripts of attached videos that are not finished.
+    transcripts: BTreeMap<PrefetchKey, Transcript>,
+}
+
+/// How long a job that makes a transcript is left alone before it is asked about again.
+const TRANSCRIPT_POLL_NANOS: u64 = 3_000_000_000;
+
+/// What the cloud is asked about an attached video.
+const TRANSCRIBE: &str = "Write down everything that is said in this video in the language it is said in, one \
+                          sentence per line. Where nothing is said, describe what is shown.";
+
+/// The transcript of an attached video on its way.
+struct Transcript {
+    epoch: AccountEpoch,
+    url: String,
+    step: TranscriptStep,
+}
+
+enum TranscriptStep {
+    /// Its file is being read.
+    Reading,
+    /// The user is asked whether the file may be uploaded.
+    Asked(CloudToolCall),
+    /// The user agreed; the cloud lane takes it next.
+    Allowed(CloudToolCall),
+    /// The cloud lane works on it.
+    Busy(CloudToolCall),
+    /// `job` makes it. It was heard of at `heard`.
+    Running { call: CloudToolCall, job: CloudJobId, heard: MonotonicInstant },
+}
+
+impl TranscriptStep {
+    fn call(&self) -> Option<&CloudToolCall> {
+        match self {
+            Self::Reading => None,
+            Self::Asked(call) | Self::Allowed(call) | Self::Busy(call) | Self::Running { call, .. } => Some(call),
+        }
+    }
+}
+
+/// What the cloud lane learned about a transcript.
+enum TranscriptNews {
+    /// The video was uploaded, and `job` works on it.
+    Started(CloudJobId),
+    Running(CloudJobId),
+    Ready(VideoTranscript),
+    /// Why there will be none.
+    Failed(String),
+}
+
+/// The call that asks for the transcript of the video at `url`; `None` when that is not the file with
+/// `digest` any more, or no clip the cloud takes.
+fn transcript_call(url: &str, digest: Sha256Digest) -> Option<CloudToolCall> {
+    let clip = attachment_bytes(url, MAX_CLIP_BYTES).filter(|clip| Sha256Digest::hash_bytes(clip) == digest)?;
+    CloudToolCall::video_question(TRANSCRIBE, None).with_clip(&clip, duration_ms(&clip)?).ok()
 }
 
 /// A turn that ended in a chat of this host.
@@ -305,6 +363,44 @@ impl CloudDesk {
     ) -> Result<VideoAnswer, CloudError> {
         let _uploads = Arc::clone(shelf).hold([Arc::clone(&clip)]);
         self.run(|jobs, planner, ctx| jobs.ask_video(call, &clip, planner, ctx))
+    }
+
+    /// Uploads the video at `url` for the transcript `call` asks for.
+    fn upload_video(&self, call: &CloudToolCall, url: &str, shelf: &Arc<UploadShelf>) -> TranscriptNews {
+        let Some(clip) = attachment_bytes(url, MAX_CLIP_BYTES) else {
+            return TranscriptNews::Failed(String::from("the video cannot be read any more"));
+        };
+        match self.ask_video(call, clip.into(), shelf) {
+            Ok(VideoAnswer::Transcript(transcript)) => TranscriptNews::Ready(transcript),
+            Ok(VideoAnswer::Running { job }) => TranscriptNews::Started(job),
+            Ok(VideoAnswer::Open(DispatchOutcome::Refused { failure, .. })) => {
+                TranscriptNews::Failed(failure.to_string())
+            }
+            Ok(VideoAnswer::Open(_)) => TranscriptNews::Failed(CloudError::Unreachable.to_string()),
+            Err(error) => TranscriptNews::Failed(error.to_string()),
+        }
+    }
+
+    /// Asks about `job`, which makes the transcript `call` asks for. A cloud that does not answer is
+    /// asked again later: the job goes on without it.
+    fn follow_transcript(&self, call: &CloudToolCall, job: CloudJobId) -> TranscriptNews {
+        let asked = self.run(|jobs, planner, ctx| jobs.query(&job, planner, ctx));
+        match (self.jobs.answer_to(self.line.epoch, call), asked) {
+            (Some(transcript), _) => TranscriptNews::Ready(transcript),
+            (None, Ok(status)) if !status.phase.is_terminal() => TranscriptNews::Running(job),
+            (None, Err(CloudError::Unreachable)) => TranscriptNews::Running(job),
+            (None, Ok(_)) => TranscriptNews::Failed(String::from("the job ended without a transcript")),
+            (None, Err(error)) => TranscriptNews::Failed(error.to_string()),
+        }
+    }
+
+    /// Stops `job` and takes in what the cloud says about it.
+    fn cancel(&self, job: CloudJobId) {
+        let call = CloudToolCall { job: Some(job), ..CloudToolCall::new(FirstPartyCloudTool::Cancel, Vec::new()) };
+        if let Ok(DispatchOutcome::Answered { body, .. }) = self.send(&call) {
+            // A job that has not ended yet stays among the runs, which are followed on their own.
+            self.run(|jobs, _, ctx| jobs.record_status(&body, ctx)).ok();
+        }
     }
 
     /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
@@ -864,6 +960,221 @@ impl HostCore {
         }
     }
 
+    /// Whether this host makes the transcripts of attached files itself. A host whose engine controls
+    /// were given to it leaves them to that engine.
+    pub(super) const fn makes_transcripts(&self) -> bool {
+        self.server.engine.is_some() || self.server.engine_control.is_none()
+    }
+
+    /// Starts the transcript `key` of the file at `url`, off the frame. The cloud takes videos, from
+    /// somebody who is signed in; any other file is sent as it is. Nothing is uploaded before the user
+    /// agreed to that for this very file ([`Self::upload_card`]).
+    pub(super) fn start_transcript(
+        &mut self,
+        key: &PrefetchKey,
+        kind: MediaKind,
+        url: &str,
+    ) -> Result<(), ControlFailure> {
+        let epoch = self.account.published_epoch;
+        if kind != MediaKind::Video || self.cloud.access(epoch).state == CloudAccessState::LoggedOut {
+            return Err(ControlFailure::Refused);
+        }
+        let (asked, lost, file) = (key.clone(), key.clone(), url.to_owned());
+        let unread = move |core: &mut Self, _: &ReceiptTag| core.transcript_file_read(&lost, None);
+        let read = move || -> HostApply {
+            let call = transcript_call(&file, asked.digest);
+            Box::new(move |core, _, _| {
+                core.transcript_file_read(&asked, call);
+                None
+            })
+        };
+        self.submit_lane_work_or(None, LaneName::Folder, unread, read).map_err(|_| ControlFailure::Refused)?;
+        let transcript = Transcript { epoch, url: url.to_owned(), step: TranscriptStep::Reading };
+        self.cloud.held().transcripts.insert(key.clone(), transcript);
+        Ok(())
+    }
+
+    /// The file of the transcript `key` was read; `call` asks for it. Footage this account has the
+    /// transcript of is not uploaded again, and a file the user let go is not asked about twice.
+    fn transcript_file_read(&mut self, key: &PrefetchKey, call: Option<CloudToolCall>) {
+        let Some(call) = call else {
+            let reason = String::from("the cloud makes no transcript of this file");
+            return self.transcript_heard(key, TranscriptNews::Failed(reason));
+        };
+        let epoch = self.account.published_epoch;
+        if let Some(known) = self.cloud.read().and_then(|jobs| jobs.answer_to(epoch, &call)) {
+            return self.transcript_heard(key, TranscriptNews::Ready(known));
+        }
+        let allowed = {
+            let mut held = self.cloud.held();
+            let allowed = held.consents.covers(epoch, &key.digest);
+            let Some(transcript) = held.transcripts.get_mut(key) else { return };
+            if !matches!(transcript.step, TranscriptStep::Reading) {
+                return;
+            }
+            transcript.step = if allowed { TranscriptStep::Allowed(call) } else { TranscriptStep::Asked(call) };
+            allowed
+        };
+        self.generation += 1;
+        if allowed {
+            self.follow_transcripts();
+        }
+    }
+
+    /// Takes in what became of the transcript `key`: the chip of its file says it, and the next
+    /// prompt takes a finished one along.
+    fn transcript_heard(&mut self, key: &PrefetchKey, news: TranscriptNews) {
+        let mut held = self.cloud.held();
+        let Some(transcript) = held.transcripts.get_mut(key) else {
+            drop(held);
+            if let TranscriptNews::Started(job) = news {
+                // The file was taken off its draft while it was on its way.
+                self.cancel_transcript_job(job);
+            }
+            return;
+        };
+        let state = match news {
+            TranscriptNews::Started(job) | TranscriptNews::Running(job) => {
+                let Some(call) = transcript.step.call().cloned() else { return };
+                let heard = self.cloud.clock.monotonic();
+                transcript.step = TranscriptStep::Running { call, job: job.clone(), heard };
+                TranscriptPrefetchState::Transcribing { job_id: Some(job), progress_pct: 0 }
+            }
+            TranscriptNews::Ready(VideoTranscript { text, .. }) if !text.trim().is_empty() => {
+                let lines = text.lines().filter(|line| !line.trim().is_empty()).count();
+                let segment_count = u32::try_from(lines).unwrap_or(u32::MAX);
+                TranscriptPrefetchState::Ready { transcript_summary: text, segment_count }
+            }
+            TranscriptNews::Ready(_) => TranscriptPrefetchState::Failed { reason: String::from("it is empty") },
+            TranscriptNews::Failed(reason) => TranscriptPrefetchState::Failed { reason },
+        };
+        if state.is_finished() {
+            held.transcripts.remove(key);
+        }
+        drop(held);
+        // Progress of a transcript no draft holds any more changes nothing.
+        self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
+        self.generation += 1;
+    }
+
+    /// Hands every transcript that has something to do to the cloud lane: an upload the user agreed
+    /// to, and a question about a job that was left alone for a while. A lane that is full is asked
+    /// again on the next poll.
+    pub(super) fn follow_transcripts(&mut self) {
+        let (epoch, now) = (self.account.published_epoch, self.cloud.clock.monotonic());
+        let held = self.cloud.held();
+        let waits = held.transcripts.iter().filter(|(_, transcript)| match &transcript.step {
+            _ if transcript.epoch != epoch => true,
+            TranscriptStep::Allowed(_) => true,
+            TranscriptStep::Running { heard, .. } => now.saturating_elapsed_since(*heard) >= TRANSCRIPT_POLL_NANOS,
+            TranscriptStep::Reading | TranscriptStep::Asked(_) | TranscriptStep::Busy(_) => false,
+        });
+        let waiting: Vec<PrefetchKey> = waits.map(|(key, _)| key.clone()).collect();
+        drop(held);
+        for key in waiting {
+            if let Err(reason) = self.work_on_transcript(&key, epoch) {
+                self.transcript_heard(&key, TranscriptNews::Failed(reason));
+            }
+        }
+    }
+
+    /// Hands the next step of the transcript `key` to the cloud lane, or says why there is none.
+    fn work_on_transcript(&mut self, key: &PrefetchKey, epoch: AccountEpoch) -> Result<(), String> {
+        let (call, job, url) = {
+            let held = self.cloud.held();
+            let Some(transcript) = held.transcripts.get(key) else { return Ok(()) };
+            if transcript.epoch != epoch {
+                return Err(CloudError::StaleEpoch.to_string());
+            }
+            match &transcript.step {
+                TranscriptStep::Allowed(call) => (call.clone(), None, transcript.url.clone()),
+                TranscriptStep::Running { call, job, .. } => (call.clone(), Some(job.clone()), transcript.url.clone()),
+                _ => return Ok(()),
+            }
+        };
+        let desk = self.cloud_desk().map_err(|error| error.to_string())?;
+        let shelf = Arc::clone(&self.cloud.uploads);
+        let (asked, lost, busy) = (key.clone(), key.clone(), call.clone());
+        let aborted = move |core: &mut Self, _: &ReceiptTag| {
+            core.transcript_heard(&lost, TranscriptNews::Failed(HostError::Interrupted.to_string()));
+        };
+        let work = move || -> HostApply {
+            let news = match job {
+                None => desk.upload_video(&call, &url, &shelf),
+                Some(job) => desk.follow_transcript(&call, job),
+            };
+            Box::new(move |core, _, _| {
+                core.credentials_used(desk.credentials);
+                core.transcript_heard(&asked, news);
+                None
+            })
+        };
+        if self.submit_lane_work_or(None, LaneName::Cloud, aborted, work).is_ok()
+            && let Some(transcript) = self.cloud.held().transcripts.get_mut(key)
+        {
+            transcript.step = TranscriptStep::Busy(busy);
+        }
+        Ok(())
+    }
+
+    /// Ends the transcript `key`, which no draft waits for any more, and the job that makes it.
+    pub(super) fn cancel_transcript(&mut self, key: &PrefetchKey, job: Option<CloudJobId>) {
+        let known = self.cloud.held().transcripts.remove(key).is_some();
+        if let Some(job) = job.filter(|_| known) {
+            self.cancel_transcript_job(job);
+        }
+    }
+
+    fn cancel_transcript_job(&mut self, job: CloudJobId) {
+        // Without a connection the job ends on its own, and its run is followed until then.
+        let Ok(desk) = self.cloud_desk() else { return };
+        self.submit_cloud(None, desk, move |desk| desk.cancel(job), |_, ()| None).ok();
+    }
+
+    /// The question whether a video in the draft of `window` may be uploaded for its transcript, and
+    /// which one it is about; `None` when nothing is asked.
+    pub(super) fn upload_card(&self, window: WindowId) -> Option<(PrefetchKey, InlineApprovalView)> {
+        let draft = self.draft_key(window)?;
+        let session = self.session.snapshot();
+        let held = self.cloud.held();
+        let asked = held.transcripts.iter().filter(|(_, held)| matches!(held.step, TranscriptStep::Asked(_)));
+        let (key, url) = asked.into_iter().find_map(|(key, _)| {
+            let mut holders = session.media.entry(key)?.holders.iter();
+            holders.find(|holder| holder.draft == draft).map(|holder| (key.clone(), holder.url.as_str()))
+        })?;
+        let files = &session.drafts.get(&draft)?.attachments;
+        let name = files.iter().find(|file| file.url == url).and_then(|file| file.filename.as_deref()).unwrap_or(url);
+        let title = match self.locale {
+            Locale::ZhCn => format!("把 {name} 上传到云端生成文字稿？会计入账号用量。"),
+            Locale::EnUs => format!("Upload {name} to the cloud to make its transcript? It counts as account usage."),
+        };
+        let scope_detail = attachment_path(url).map_or_else(|| url.to_owned(), |path| path.display().to_string());
+        Some((key, InlineApprovalView { title, scope_detail, risk: RiskClassification::Mid, allow_always: false }))
+    }
+
+    /// The user answered [`Self::upload_card`]. Agreeing covers this file and nothing else, for the
+    /// account that is signed in; a file that stays here is sent as it is.
+    pub(super) fn answer_upload(&mut self, key: &PrefetchKey, allowed: bool) {
+        if !allowed {
+            let reason = String::from("the video was not to be uploaded");
+            return self.transcript_heard(key, TranscriptNews::Failed(reason));
+        }
+        self.allow_upload(key.digest);
+        if let Some(transcript) = self.cloud.held().transcripts.get_mut(key)
+            && let TranscriptStep::Asked(call) = &transcript.step
+        {
+            transcript.step = TranscriptStep::Allowed(call.clone());
+        }
+        self.follow_transcripts();
+    }
+
+    /// Records that the user agreed to upload the file `digest` under the current account.
+    fn allow_upload(&mut self, digest: Sha256Digest) {
+        self.generation += 1;
+        let epoch = self.account.published_epoch;
+        self.cloud.held().consents.grant(epoch, digest);
+    }
+
     /// Follows the account's unfinished runs and reads its moderation keywords.
     pub(super) fn follow_account_cloud(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         let desk = self.cloud_desk()?;
@@ -1016,11 +1327,8 @@ impl DesktopHost {
     /// The user agreed to upload the attachment with this digest to the cloud under the current
     /// account. A dispatch carrying it is refused until this is recorded; another account's
     /// consent does not count.
-    pub fn grant_upload_consent(&self, digest: codepuppy_contracts::primitives::Sha256Digest) {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        let epoch = core.account.published_epoch;
-        core.cloud.held().consents.grant(epoch, digest);
+    pub fn grant_upload_consent(&self, digest: Sha256Digest) {
+        self.core.borrow_mut().allow_upload(digest);
     }
 
     /// The user agreed to dispatch tasks of this project to the cloud under the current account
@@ -1157,7 +1465,7 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
     }
     let saved = serde_json::json!({
         "saved_path": output.path(), "width": width, "height": height,
-        "sha256": codepuppy_contracts::primitives::Sha256Digest::hash_bytes(&bytes).to_hex(),
+        "sha256": Sha256Digest::hash_bytes(&bytes).to_hex(),
     });
     JsonDocument::from_json_text(&saved.to_string()).map_or_else(|_| unusable(), CloudCallReply::succeeded)
 }

@@ -363,7 +363,8 @@ impl EngineControlPort for EngineConnectionHandle {
                 self.set_delivery(session, InboxItemId::as_str(item), *delivery)
             }
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
-            // Neither the engine's routes nor the control pipe carries a transcript request.
+            // Neither the engine's routes nor the control pipe carries a transcript request: the
+            // host has the cloud make transcripts (`application/cloud.rs`) and asks no engine for one.
             EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {
                 return Err(if self.phase() == ConnectionPhase::Open {
                     ControlFailure::Refused

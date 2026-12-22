@@ -127,6 +127,7 @@ dependencies = [
  "codepuppy-contracts",
  "codepuppy-models",
  "codepuppy-platform",
+ "codepuppy-session",
  "codepuppy-settings",
  "codepuppy-storage",
  "codepuppy-workspace",

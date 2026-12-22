@@ -12,6 +12,7 @@ codepuppy-contracts = { workspace = true }
 codepuppy-account = { workspace = true }
 codepuppy-models = { workspace = true }
 codepuppy-platform = { workspace = true }
+codepuppy-session = { workspace = true }
 codepuppy-settings = { workspace = true }
 codepuppy-storage = { workspace = true }
 codepuppy-workspace = { workspace = true }

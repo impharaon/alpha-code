@@ -3,16 +3,30 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod client;
+pub mod connection;
 pub mod jsonc;
 pub mod model_stream;
 pub mod multiplexer;
 pub mod perception;
 pub mod projection;
 pub mod registration;
+mod session_shapes;
 pub mod sidecar_wire;
+pub mod sse;
 pub mod storage;
+#[cfg(test)]
+mod test_support;
 
 pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
+pub use client::{
+    ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
+    HandshakeError, NotSentReason,
+};
+pub use connection::{
+    ConnectionIdentity, ConnectionPhase, ConnectionSpec, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
+    EngineConnectionHandle, EngineConnections, EngineReadError, OpenError, StopAuthority,
+};
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,
     StreamAccept, StreamEvent, StreamPart, prepare_call,
@@ -34,5 +48,9 @@ pub use registration::ReplayRegistrationSource;
 pub use sidecar_wire::{
     DecodedInbound, HostReply, InboundRequestLedger, SidecarInbound, StartCommand, WireError, decode_inbound,
     send_reply,
+};
+pub use sse::{
+    ApprovalSource, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription, OversizedEvent,
+    SseFrame, SseParser, SubscriptionEnd,
 };
 pub use storage::{EngineStorageSet, resolve_engine_storage};

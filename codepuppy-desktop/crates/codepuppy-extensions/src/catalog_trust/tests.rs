@@ -683,16 +683,43 @@ fn versions_order_numerically_per_segment() {
     assert!(version_less("1.0-alpha", "1.0-beta"));
 }
 
-/// The repository files alpha-web published; `SOURCE.md` beside the vectors pins the revision.
-fn published(path: &str) -> Vec<u8> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac");
-    std::fs::read(root.join(path)).unwrap()
+macro_rules! vector_file {
+    ($($name:expr),+) => {
+        concat!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/", $($name),+)
+    };
 }
 
+macro_rules! vectors {
+    ($($name:literal),+ $(,)?) => {
+        [$(($name, include_str!(vector_file!($name)), include_str!(vector_file!($name, ".sig")))),+]
+    };
+}
+
+/// The documents alpha-web published for its readers, each with its signature; `SOURCE.md` beside
+/// them pins the revision.
+const VECTORS: [(&str, &str, &str); 16] = vectors![
+    "advisories.active-with-withdrawnAt.json",
+    "advisories.dangling-supersededby.json",
+    "advisories.duplicate-id.json",
+    "advisories.json",
+    "advisories.sha-without-domain.json",
+    "advisories.withdrawn-without-withdrawnAt.json",
+    "mixmatch.dev-as-stable.json",
+    "payload.catalog.json",
+    "snapshot.entry-missing.json",
+    "snapshot.json",
+    "snapshot.member-mismatch.json",
+    "snapshot.sequence-mismatch.json",
+    "stable.expired.json",
+    "stable.json",
+    "stable.tampered.json",
+    "trust.json",
+];
+
 fn vector(name: &str) -> SignedDocument {
-    let read = |name: String| published(&format!("src/main/testvectors/catalog-channels/{name}"));
-    let signature = String::from_utf8(read(format!("{name}.sig"))).unwrap();
-    SignedDocument::published(read(name.to_owned()), &signature).unwrap()
+    let listed = VECTORS.iter().find(|(own, ..)| *own == name).map(|(_, body, signature)| (*body, *signature));
+    let (body, signature) = listed.unwrap_or_else(|| panic!("{name} is not a recorded vector"));
+    SignedDocument::published(body.into(), signature).unwrap()
 }
 
 /// Accepts exactly the recorded `(message, signature)` pairs under one key. It stands in for the
@@ -716,8 +743,7 @@ fn at(text: &str) -> ManualClock {
 /// `vectors.json`: what each recorded document must come to when stable is requested.
 #[test]
 fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
-    let index: Value =
-        serde_json::from_slice(&published("src/main/testvectors/catalog-channels/vectors.json")).unwrap();
+    let index: Value = serde_json::from_str(include_str!(vector_file!("vectors.json"))).unwrap();
     let root = TrustRoot::from_spki_base64(index["signingPublicKeySpkiDerB64"].as_str().unwrap()).unwrap();
     assert_eq!(root.key_id.as_str(), index["keyId"].as_str().unwrap(), "a key id is the digest of the SPKI");
     let names: Vec<&str> = index["cases"].as_array().unwrap().iter().filter_map(|case| case["file"].as_str()).collect();
@@ -788,7 +814,8 @@ fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
 /// `resources/catalog-v2/snapshot.json`: the set the desktop ships, signed by the production key.
 #[test]
 fn the_bundled_production_set_verifies_under_the_built_in_key() {
-    let bundle: Value = serde_json::from_slice(&published("resources/catalog-v2/snapshot.json")).unwrap();
+    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle: Value = serde_json::from_str(bundle).unwrap();
     let signed = |value: &Value| {
         SignedDocument::published(value["body"].as_str().unwrap().into(), value["sig"].as_str().unwrap()).unwrap()
     };

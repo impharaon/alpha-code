@@ -2,8 +2,6 @@
 //! reads, digests and admits (T08). `testdata/generate-converted-plugins.ts` wrote the samples; the
 //! v1 digests are the ones `plugin-conversion.test.ts` holds that converter to.
 
-use std::path::Path;
-
 use codepuppy_contracts::entities::{ContentDigest, InstallScope, ProjectId};
 use serde_json::json;
 
@@ -18,13 +16,8 @@ use crate::encoding::decode_base64;
 use crate::host_code::{HostCodeRefusal, prepare_runtime, source_key};
 use crate::package_validator::package_content_digest;
 
-fn json_file(path: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
 fn goldens() -> Value {
-    json_file("testdata/converted-plugins.json")
+    serde_json::from_str(include_str!("../../testdata/converted-plugins.json")).unwrap()
 }
 
 /// One recorded conversion: the converter's own bytes and what they parse to.
@@ -106,7 +99,8 @@ fn converted_definitions_keep_their_bytes_digests_and_diagnostics() {
 
 #[test]
 fn converted_definitions_match_the_recorded_v1_converter() {
-    let parity = json_file("../../../packages/codepuppy-kernel/test/converter-v1-parity.json");
+    let parity = include_str!("../../../../../packages/codepuppy-kernel/test/converter-v1-parity.json");
+    let parity: Value = serde_json::from_str(parity).unwrap();
     let fields: Vec<&str> = parity["fields"].as_array().unwrap().iter().map(|field| field.as_str().unwrap()).collect();
     let mut compared = 0;
     for Sample { name, plugin, .. } in samples() {
@@ -242,7 +236,8 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
 /// contracts do not model yet.
 #[test]
 fn every_published_catalog_package_but_the_cloud_ones_is_admitted() {
-    let bundle = json_file("../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle: Value = serde_json::from_str(bundle).unwrap();
     let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
     let version = serde_json::from_str::<Value>(payload).unwrap()["version"].as_str().unwrap().to_owned();
     let catalog = PluginCatalog::read(payload.as_bytes(), &version).unwrap();

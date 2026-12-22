@@ -7,9 +7,8 @@ use super::*;
 use crate::definition::{ConnectorEndpoint, PackageText};
 
 fn published() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
-    let bundle: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle: Value = serde_json::from_str(bundle).unwrap();
     serde_json::from_str(bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap()).unwrap()
 }
 

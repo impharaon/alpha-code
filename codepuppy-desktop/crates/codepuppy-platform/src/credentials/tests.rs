@@ -211,6 +211,97 @@ mod fake_keychain {
     }
 }
 
+/// Two application instances that both find no key and then both file one.
+#[cfg(unix)]
+mod first_writer_wins {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
+
+    use super::*;
+
+    /// Hands out `byte` only once both racers have asked for a new key, so both have already
+    /// missed the lookup.
+    struct Racer {
+        both_missed: Arc<Barrier>,
+        byte: u8,
+    }
+
+    impl SecretSource for Racer {
+        fn fill(&self, out: &mut [u8]) -> io::Result<()> {
+            self.both_missed.wait();
+            out.fill(self.byte);
+            Ok(())
+        }
+    }
+
+    /// Races two `load_or_create_key` calls and checks both hold the one key that stayed filed.
+    fn race(store: &OsMasterKeyStore) {
+        assert_eq!(store.load_key(&label()).unwrap(), None);
+        let both_missed = Arc::new(Barrier::new(2));
+        let keys: Vec<Result<MasterKey, SealError>> = std::thread::scope(|scope| {
+            let racers: Vec<_> = [0x11, 0x22]
+                .map(|byte| Racer { both_missed: Arc::clone(&both_missed), byte })
+                .into_iter()
+                .map(|racer| scope.spawn(move || store.load_or_create_key(&label(), &racer)))
+                .collect();
+            racers.into_iter().map(|racer| racer.join().unwrap()).collect()
+        });
+        let filed = store.load_key(&label()).unwrap().expect("a key is filed");
+        assert_eq!(keys, [Ok(filed.clone()), Ok(filed.clone())], "both hold the key filed first");
+        assert_eq!(store.load_or_create_key(&label(), &BrokenSource).unwrap(), filed, "and it is never replaced");
+    }
+
+    fn tool(dir: &Path, body: &str) -> PathBuf {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join("tool");
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    #[test]
+    fn in_the_keychain() {
+        let dir = std::env::temp_dir().join(format!("cp-keychain-race-{}", std::process::id()));
+        // As `security` does: `-U` replaces an existing item, without it a duplicate exits 45.
+        let body = format!(
+            "#!/bin/sh\n\
+             state='{state}'\n\
+             if [ \"$1\" = \"-i\" ]; then\n\
+               read -r line\n\
+               printf '%s' \"$line\" | sed -n 's/.*-w \"\\([0-9a-f]*\\)\".*/\\1/p' > \"$state.$$\"\n\
+               case \"$line\" in *' -U '*) mv -f \"$state.$$\" \"$state\"; echo replaced >> \"$state.log\"; exit 0;; esac\n\
+               if ln \"$state.$$\" \"$state\" 2>/dev/null; then echo filed >> \"$state.log\"; exit 0; fi\n\
+               echo duplicate >> \"$state.log\"\n\
+               exit 45\n\
+             fi\n\
+             if [ -s \"$state\" ]; then cat \"$state\"; echo; exit 0; fi\n\
+             exit 44\n",
+            state = dir.join("state").display(),
+        );
+        let tool = tool(&dir, &body);
+        race(&OsMasterKeyStore { backend: OsKeyBackend::MacKeychain { tool, keychain: None } });
+        let mut log: Vec<String> =
+            std::fs::read_to_string(dir.join("state.log")).unwrap().lines().map(str::to_owned).collect();
+        log.sort();
+        assert_eq!(log, ["duplicate", "filed"], "one item is filed, none is replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn in_the_dpapi_directory() {
+        let dir = std::env::temp_dir().join(format!("cp-dpapi-race-{}", std::process::id()));
+        // Stands in for DPAPI: the "protected" blob is the key itself.
+        let tool = tool(&dir, "#!/bin/sh\ncat\n");
+        let directory = dir.join("keys");
+        std::fs::create_dir(&directory).unwrap();
+        race(&OsMasterKeyStore { backend: OsKeyBackend::WindowsDpapi { tool, directory: directory.clone() } });
+        let left: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(left, [dpapi_blob_path(&directory, &label())], "no staging file is left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Exercises the real `/usr/bin/security` against a throwaway keychain file, never the login
 /// keychain. Ignored by default: run with `cargo test -p codepuppy-platform -- --ignored`.
 #[cfg(target_os = "macos")]
@@ -232,7 +323,12 @@ fn the_real_keychain_round_trips_with_an_isolated_keychain_file() {
     let sealer = PlatformCredentialSealer::new(Arc::new(store.clone()), label(), Arc::new(crate::OsSecretSource));
     let sealed = sealer.seal(&auth_payload()).unwrap();
     assert_eq!(sealer.open(&sealed).unwrap(), auth_payload());
-    assert!(store.load_key(&label()).unwrap().is_some());
+    // A second instance that files its own key late is refused, and the first key stays.
+    let filed = store.load_key(&label()).unwrap().expect("sealing filed a key");
+    let late = Redacted::new([0x33; MASTER_KEY_BYTES]);
+    let tool = Path::new("/usr/bin/security");
+    assert_eq!(keychain_add(tool, Some(&keychain), &label(), &late), Err(SealError::Unavailable));
+    assert_eq!(store.load_key(&label()).unwrap(), Some(filed));
     let _ = std::process::Command::new("/usr/bin/security").arg("delete-keychain").arg(&keychain).status();
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -16,7 +16,8 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -25,7 +26,7 @@ use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::primitives::Redacted;
 
 use crate::crypto::{
-    SecretSource, constant_time_eq, decode_base64, decode_hex, encode_base64, encode_hex, hmac_sha256,
+    SecretSource, constant_time_eq, decode_base64, decode_hex, encode_base64, encode_hex, hmac_sha256, sha256,
 };
 use crate::hardening::{restrict_file_to_owner, sync_directory};
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
@@ -102,7 +103,8 @@ fn label_part_ok(part: &str) -> bool {
 pub trait MasterKeyStore: Send + Sync {
     /// The key filed under `label`; `Ok(None)` when none is. Reading creates nothing.
     fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError>;
-    /// The key filed under `label`, creating it from `source` when none is.
+    /// The key filed under `label`, creating it from `source` when none is. A filed key is never
+    /// replaced: of several callers that create one at once, all get the key filed first.
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError>;
 }
 
@@ -226,16 +228,16 @@ impl MasterKeyStore for OsMasterKeyStore {
             return Ok(key);
         }
         let key = fresh_key(source)?;
-        match &self.backend {
-            OsKeyBackend::MacKeychain { tool, keychain } => keychain_add(tool, keychain.as_deref(), label, &key)?,
-            OsKeyBackend::WindowsDpapi { tool, directory } => dpapi_store(tool, directory, label, &key)?,
-            OsKeyBackend::Unavailable => return Err(SealError::Unavailable),
-        }
-        // Read back what the store kept, so a write that silently failed never seals under a key
-        // that cannot be found again.
+        let filed = match &self.backend {
+            OsKeyBackend::MacKeychain { tool, keychain } => keychain_add(tool, keychain.as_deref(), label, &key),
+            OsKeyBackend::WindowsDpapi { tool, directory } => dpapi_store(tool, directory, label, &key),
+            OsKeyBackend::Unavailable => Err(SealError::Unavailable),
+        };
+        // Whatever filing reported, the key to seal under is the one the store holds now: ours, or
+        // that of another instance that filed first. None means nothing can be found again.
         match self.load_key(label)? {
-            Some(stored) if constant_time_eq(stored.expose_secret(), key.expose_secret()) => Ok(key),
-            _ => Err(SealError::Unavailable),
+            Some(stored) => Ok(stored),
+            None => Err(filed.err().unwrap_or(SealError::Unavailable)),
         }
     }
 }
@@ -264,10 +266,12 @@ fn keychain_find(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel) ->
     key_from_hex(&text).map(Some).ok_or(SealError::Unreadable)
 }
 
+/// Files `key` as a new item. Without `-U` an item already filed under `label` stays as it is and
+/// `security` fails with the duplicate-item status (45).
 fn keychain_add(tool: &Path, keychain: Option<&Path>, label: &KeyStoreLabel, key: &MasterKey) -> Result<(), SealError> {
     // `security -i` reads its command from stdin, so the key never appears in any argument list.
     let mut line = format!(
-        "add-generic-password -U -s \"{}\" -a \"{}\" -w \"{}\"",
+        "add-generic-password -s \"{}\" -a \"{}\" -w \"{}\"",
         label.service(),
         label.account(),
         encode_hex(key.expose_secret())
@@ -342,19 +346,24 @@ fn dpapi_load(tool: &Path, directory: &Path, label: &KeyStoreLabel) -> Result<Op
     Ok(Some(Redacted::new(key)))
 }
 
+/// Files `key` as a new blob. The blob is written whole under a name of its own and then linked to
+/// its final name, which fails when a blob is already filed there: a filed key is never replaced and
+/// never seen half written. (A file system without links has no owner-only ACL either.)
 fn dpapi_store(tool: &Path, directory: &Path, label: &KeyStoreLabel, key: &MasterKey) -> Result<(), SealError> {
     let blob = dpapi_run(tool, true, key.expose_secret())?;
     let target = dpapi_blob_path(directory, label);
-    let staging = directory.join(format!("{}.{}.dpapi.tmp", label.service(), label.account()));
-    let written = std::fs::write(&staging, &blob)
-        .and_then(|()| restrict_file_to_owner(&staging))
-        .and_then(|()| std::fs::rename(&staging, &target))
-        .and_then(|()| sync_directory(directory));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&staging);
-        return Err(SealError::Unavailable);
-    }
-    Ok(())
+    // Named after its content, so instances filing different keys never share a staging file.
+    let staging = target.with_extension(format!("{}.tmp", sha256(&blob).to_hex()));
+    let filed = write_owner_only(&staging, &blob).and_then(|()| std::fs::hard_link(&staging, &target));
+    let _ = std::fs::remove_file(&staging);
+    filed.and_then(|()| sync_directory(directory)).map_err(|_| SealError::Unavailable)
+}
+
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(path)?;
+    restrict_file_to_owner(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// The account domain's key-store need, implemented over a [`MasterKeyStore`].

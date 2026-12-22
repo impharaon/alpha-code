@@ -1020,9 +1020,10 @@ test("G5: application coordinates ports and cannot write files or open transport
     'use std::fs as disk; fn send() { disk::write("file", b"x"); }',
     'use std::net::TcpStream; fn send() { TcpStream::connect("localhost"); }',
     'fn send() { reqwest::Client::new(); }',
+    'fn send() { hyper::Client::new(); }',
     'fn send() { rusqlite::Connection::open("file"); }',
   ]) expect(() => checkG5(unit(snippet), rules, moduleStandards), snippet).toThrow("application bypasses an adapter")
-  const ok = unit("fn send() { port.submit(); }\n#[cfg(test)] mod tests { fn seed() { std::fs::write(path, value); } }")
+  const ok = unit("fn send() { let windows = port.ids(); port.submit(windows); }\n#[cfg(test)] mod tests { fn seed() { std::fs::write(path, value); } }")
   expect(() => checkG5(ok, rules, moduleStandards)).not.toThrow()
 })
 
@@ -1247,11 +1248,14 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   expect(output.symbol).toBe(SETTINGS_PORT)
   expect(output.revision.snapshot).toBe(lock.commit)
   expect(output.tests.length).toBeGreaterThan(0)
-  const short = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT, "--compact"], { encoding: "utf8" })
+  const short = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT, "--compact", "--workspace", join(repoRoot, "codepuppy-desktop")], { encoding: "utf8" })
   expect(short.status).toBe(0)
   const summary = JSON.parse(short.stdout)
   expect(summary.revision).toEqual(output.revision)
   expect(summary.consumer).toEqual(output.consumer)
+  expect(summary.implementers).toEqual(output.implementers)
+  expect(summary.composition).toEqual(output.composition)
+  expect(summary.fullQuery.slice(-2)).toEqual(["--workspace", join(repoRoot, "codepuppy-desktop")])
   expect(summary.definition.at).toEqual(output.definition.at)
   expect(summary.difference).toEqual(output.difference)
   expect(summary.tests).toEqual([...new Set(output.tests.map((t: { command: string }) => t.command))])

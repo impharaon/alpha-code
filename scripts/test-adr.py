@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from adr import GUIDES
+from adr import ENTRIES, GUIDES
 
 source = Path(__file__).resolve().parents[1]
 
@@ -38,8 +38,7 @@ def exercise(root):
     for spec in [*map(Path, GUIDES), *(p.relative_to(source) for p in (source / "docs/specs").glob("*/spec.md"))]:
         (root / spec).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / spec, root / spec)
-    for name in ("AGENTS.md", "CLAUDE.md", "GOALS.md", *[str(p.relative_to(source)) for p in
-              (source / "codepuppy-desktop").rglob("AGENTS.md") if "target" not in p.parts]):
+    for name in ENTRIES:
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, root / name)
     cli("--check")
@@ -86,11 +85,14 @@ def exercise(root):
     rules = root / "docs/decisions"
     mutate(root / "CLAUDE.md", lambda _: "# No import", "CLAUDE.md")
     mutate(root / "codepuppy-desktop/features/AGENTS.md", lambda s: s+"\nUse ADR-020.\n", "ADR-020")
+    mutate(root / "codepuppy-desktop/AGENTS.md", lambda _: "x", "codepuppy-desktop/AGENTS.md")
+    mutate(root / "docs/architecture/constraints.md", lambda s: s+"\nUse ADR-020.\n", "ADR-020")
     duplicate = root / ".claude/rules/adrs/ADR-003-old.md"
     duplicate.parent.mkdir(parents=True)
     duplicate.write_text("archived copy")
     cli("--check", reject="ADR-003-old.md")
     duplicate.unlink()
+    mutate(rules / "ADR-040-host-code-amendment.md", lambda s: s.replace("status: proposed", "status: accepted"), "ADR-040")
     mutate(root / "GOALS.md", lambda s: s+"\nFollow [old](adrs/ADR-020-frontend-freeze.md).\n", "ADR-020")
     mutate(agents, lambda s: s.replace("scripts/adr.py", "missing"), "AGENTS.md")
     mutate(rules / "DECISIONS.md", lambda s: s.replace("partially_superseded", "accepted"), "DECISIONS.md")

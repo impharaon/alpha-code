@@ -32,10 +32,10 @@ last_reviewed: 2026-12-01
 
 | 证据 | 承重事实（`6e6dbc7d37`） |
 | --- | --- |
-| P-01 | [ADR-040 决策三、四、方案 C 与判据①](../../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)禁止安装写 `plugin[]` 和引擎内第三方代码；`ui-mac/src/main/engine-plugin-seal.ts:109` 的 `sealEnginePluginAdditions` 封住磁盘 `plugin`、`plugins` 新增。项目原生来源已有后果 4 的信任例外。 |
+| P-01 | [ADR-040 决策三、四、方案 C 与判据①](../../../docs/decisions/ADR-040-extension-package-taxonomy.md)禁止安装写 `plugin[]` 和引擎内第三方代码；`ui-mac/src/main/engine-plugin-seal.ts:109` 的 `sealEnginePluginAdditions` 封住磁盘 `plugin`、`plugins` 新增。项目原生来源已有后果 4 的信任例外。 |
 | P-02 | `core/src/plugin/module.ts:44–57` 在 npm 解析、`Host.resolve`、`Host.load` / `sources.read` **之前**判 `ManagedPolicy(..., "plugin.use", target)`，去版本只按最后一个 `@` 切；`:168` 的 `loadServer` 求值后才验证 default 的 `id + effect/setup`。验 ABI 本身会执行顶层代码。 |
 | P-03 | `core/src/plugin/supervisor.ts:142–148` 的 `PluginSupervisor.activate` 只从 `ConfigPluginSource.operations()` 取装载目标；`sdk.all()` / `instance.all()` 是宿主已求值的 Plugin 值，不是装载目标。`core/src/config/plugin/source.ts:76–81` 每次 `operations()` 重读 `config.entries()` 再 `scan`。`core/src/config.ts:270–275` 的 `options.content` 在 `start()` 时定型。 |
-| P-04 | [ADR-049](../../../.claude/rules/adrs/ADR-049-project-opencode-config-behind-trust.md)的唯一规则在 `core/src/config/codepuppy-project-gate.ts`；已接管的 `config.ts` 每次 load 调它的 `finish`（`codepuppy-project-gate.ts:609`），`finish` 已经在这里产出一份 `plugin.use` deny 文档（`:586`）。`ui-mac/engine/engine-embed.ts:78` 的 `startEngine` 在 `start()` 前安装闸门。 |
+| P-04 | [ADR-049](../../../docs/decisions/ADR-049-project-opencode-config-behind-trust.md)的唯一规则在 `core/src/config/codepuppy-project-gate.ts`；已接管的 `config.ts` 每次 load 调它的 `finish`（`codepuppy-project-gate.ts:609`），`finish` 已经在这里产出一份 `plugin.use` deny 文档（`:586`）。`ui-mac/engine/engine-embed.ts:78` 的 `startEngine` 在 `start()` 前安装闸门。 |
 | P-05 | `ui-mac/src/main/index.ts:1135–1136` 将同一个 `serverReady` 给调度器和解析器；`automation-scheduler.ts:245–296`、`automation-llm.ts:44–62` 先取得引擎/创建会话，后登记 unattended。会话登记挡不住此前的模块求值。 |
 | P-06 | `ui-mac/src/main/plugin-sources.ts:74` 的 `createPluginSources` 持有 capture；`:261–267` 校验 npm integrity；`:452–457` 钉 Git commit。`install-from-source.ts:105` 排除 OpenCode 整包，`:467` 的 `sourceOf` 丢弃 Git/本地定位信息。`ext-ipc.ts:1468–1504` 与 `:1312` 是写通道登记。 |
 | P-07 | `ui-mac/src/main/server.ts:639` 的 `spawnLocalServer`、`:1186` 的 `onExit`；`:155` `SIDECAR_SERVICE_NAME`、`:156` 启动停滞 60 秒。`index.ts:319–323` 的 `handleSidecarExit` 在 `!server`（未就绪）时直接返回 —— 就绪前死掉的代不进入自愈。`engine-runaway-guard.ts:1–5` 只是日志失控计数。 |
@@ -398,7 +398,7 @@ main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动�
 
 **Option B 的 JS/TS 本体（含同进程依赖）是唯一显式 opt-in 的宿主代码例外**，不向 MCP/LSP/命令 hook 扩散；普通 hook 不能包成 JS 壳自动获得例外。宿主 JS 自行调用 `child_process` 无法被普通 wrapper 约束，属已披露风险。GUI/TUI 入口不随 server 插件激活（§4.4 第 6 步）。
 
-依赖方向遵守[模块图](../../architecture/modules.md#依赖方向)；Client 不导入 Core/Server 运行时代码；不增加外部依赖，不改 Protocol/HttpApi，不触发引擎代际切换。`constraints.md`：**K1 不变**（Auto 权威属 I-71，purpose 不是档位），**K2 收敛**（一个准入、一个账本、一个派生器）。按 [ADR-048](../../../.claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md)，三处接管与准入端口在实现片登记进权威登记册并带反向臂测试。生产新增模块在其实现片同步更新模块图；本次无生产变更。
+依赖方向遵守[模块图](../../architecture/modules.md#依赖方向)；Client 不导入 Core/Server 运行时代码；不增加外部依赖，不改 Protocol/HttpApi，不触发引擎代际切换。`constraints.md`：**K1 不变**（Auto 权威属 I-71，purpose 不是档位），**K2 收敛**（一个准入、一个账本、一个派生器）。按 [ADR-048](../../../docs/decisions/ADR-048-upstream-updates-never-regress-codepuppy-authority.md)，三处接管与准入端口在实现片登记进权威登记册并带反向臂测试。生产新增模块在其实现片同步更新模块图；本次无生产变更。
 
 ## 8. 分工边界与验证判据
 

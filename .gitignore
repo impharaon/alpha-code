@@ -61,3 +61,7 @@ legal-drafts-private/
 # electron-vite transpiles its config next to the source while loading it (packaging gate R-07 cleans normal leftovers;
 # declared here so a killed load never leaves an untracked file behind)
 *.vite.config.*.timestamp-*
+
+# Personal overrides only. Shared instructions and evidence are tracked.
+CLAUDE.local.md
+.claude/settings.local.json

@@ -6,7 +6,7 @@ alpha-code 的**后端隔离扩展**:零改 opencode 源码的 server plugin + �
 
 桌面端的 opencode server 跑在 **Electron 的 Node** 里。Node 能 type-strip `.ts`,但**不会**把源码里的 `./tool.js` 重映射到 `./tool.ts`。而 `@opencode/plugin` 只发 TS 源、且内部用 `.js` 写法 —— 直接交给 Node 加载会 `ERR_MODULE_NOT_FOUND` 崩溃。
 
-所以本包**必须先打包成自包含的 ESM**(把 `@opencode/plugin` 和它带的 effect 内联进一个 `.js`),运行时只交给 Node 一个已解析完的 JS。详见 `.claude/rules/DECISIONS.md` 的 **ADR-006**。
+所以本包**必须先打包成自包含的 ESM**(把 `@opencode/plugin` 和它带的 effect 内联进一个 `.js`),运行时只交给 Node 一个已解析完的 JS。详见 `docs/decisions/DECISIONS.md` 的 **ADR-006**。
 
 - 源码:`src/plugin.ts`(OpenCode 2 插件 Context 上的钩子与 transform,`@opencode/plugin` 经 `workspace:*` 解析)
 - 产物:`dist/server.js`(`bun build --target node --format esm`,见 `scripts/build.ts`)

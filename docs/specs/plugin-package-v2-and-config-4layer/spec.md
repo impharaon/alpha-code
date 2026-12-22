@@ -19,7 +19,7 @@ last_reviewed: 2026-11-30
 
 - [impharaon/alpha-work:INT-mcp-and-plugin-platform I-08、I-10（及 I-05 转换库交界）@df6c891](https://github.com/impharaon/alpha-work/blob/df6c891263a267b0ceee0d0e9d38059a32e758ef/docs/intents/INT-mcp-and-plugin-platform.md#意图点)；四层配置来源是该意图所引用的 [impharaon/alpha-work:INT-unified-config I-05](https://github.com/impharaon/alpha-work/blob/df6c891263a267b0ceee0d0e9d38059a32e758ef/docs/intents/INT-unified-config.md#意图点)，不是 MCP 意图 I-05 的三生态转换范围。
 - 技术依据：[DESIGN-plugin-package-v2-and-config-4layer](design.md)，输入基线 [@81f1ba64c6 §10](https://github.com/impharaon/alpha-code/blob/81f1ba64c6bc3195b99e4d8bed8126e69da123b0/docs/specs/plugin-package-v2-and-config-4layer/design.md#10-裁决与审查结论)。owner 2026-11-30 原话：**「全部按照你的推荐。」** 该记录明确选定 R1＝1A，并授权 R2 新 ADR 取代旧全局根与落盘决定；不是本规格的批准记录。
-- 长期决定：[ADR-052](../../../.claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md)。独立根与会话迁移交界：[S14 规格](../data-sovereignty-migration-i45/spec.md)及其[设计](../../design/data-sovereignty-migration-i45.md)。
+- 长期决定：[ADR-052](../../../docs/decisions/ADR-052-plugin-package-v2-and-config-4layer.md)。独立根与会话迁移交界：[S14 规格](../data-sovereignty-migration-i45/spec.md)及其[设计](../../design/data-sovereignty-migration-i45.md)。
 
 ## 用户与范围
 

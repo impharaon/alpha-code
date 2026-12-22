@@ -10,7 +10,7 @@ review_after: 2026-11-03
 
 > # ⛔ 本稿整体作废，不得据此开工
 >
-> **2026-08-03 owner 裁决**：[`ADR-040 扩展安装唯一形态是 Bundle`](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)
+> **2026-08-03 owner 裁决**：[`ADR-040 扩展安装唯一形态是 Bundle`](../../docs/decisions/ADR-040-extension-package-taxonomy.md)
 > 否决了本稿的**题目本身** —— 不是某几条结论过期，是「Catalog 托管的 OpenCode Plugin」这条路
 > 被整条封死。ADR-040「被否决的方案 C」就是本稿。
 >

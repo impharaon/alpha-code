@@ -10,7 +10,7 @@ accepted contracts. Follow the [Code Puppy Documentation Contract](https://githu
 | 目录 | 放什么 | 从哪里读起 |
 | --- | --- | --- |
 | [`architecture/`](architecture/) | 系统形状、模块边界、约束与已知偏离，以及按日期保存的勘破记录 | [总览](architecture/overview.md) · [模块地图](architecture/modules.md) · [约束](architecture/constraints.md) · [上游集成](architecture/upstream-integration.md) · [质量门与环境](architecture/quality-gate-environments.md) |
-| [`decisions/`](decisions/) | 本仓文档化的 ADR；运行期加载的 ADR 在受保护的 `.claude/rules/adrs/` | [ADR-040](decisions/ADR-040-host-code-amendment.md) |
+| [`decisions/`](decisions/) | 产品架构取舍、生效条款与替代依据 | [决策表](decisions/DECISIONS.md) |
 | [`contracts/`](contracts/) | 其他系统或仓依赖的接口、记录与发版信任 | 见下方索引 contracts 节 |
 | [`runbooks/`](runbooks/) | 构建、分发、门、卸载、恢复等操作步骤 | [门与排查](runbooks/ci.md) · [分发](runbooks/distribution.md) |
 | [`design/`](design/) | 界面与视觉设计稿、设计系统，以及早期放在这里的方案基线 | [设计稿模型](design/README.md) · [页面地图](design/PAGE-MAP.md) |
@@ -21,8 +21,8 @@ accepted contracts. Follow the [Code Puppy Documentation Contract](https://githu
 | [`archive/`](archive/) | 已退役开发文档的唯一台账 | [DEPRECATED.md](archive/DEPRECATED.md) |
 | 根目录 | 用户可见的已发布变更 | [CHANGELOG.md](../CHANGELOG.md) |
 
-Runtime-loaded decisions remain in the protected `.claude/rules/adrs/`
-namespace. They are rule/decision assets and are not copied into docs. The old
+Find effective decisions in the protected [decision index](decisions/DECISIONS.md).
+See [GOALS](../GOALS.md) for product scope and [constraints](architecture/constraints.md) for checks. The old
 backlog, requirements, plans, Sprints, process handbook, and implementation
 plans were removed after their valid conclusions and delivery identities were
 promoted. Do not recreate role aliases, `latest`, `done`, or local work-state
@@ -89,6 +89,7 @@ status.
 | `ARCH-modules` | [architecture/modules.md](architecture/modules.md) | 标明桌面宿主、引擎、共享契约和上游工作区包的边界。 | active |
 | `ARCH-alpha-code-overview` | [architecture/overview.md](architecture/overview.md) | Code Puppy architecture overview | active |
 | `ARCH-alpha-code-package-mcp-oauth-boundary` | [architecture/package-mcp-oauth-boundary.md](architecture/package-mcp-oauth-boundary.md) | Package MCP OAuth ownership boundary | active |
+| `ARCH-codepuppy-product-origins` | [architecture/product-origins.md](architecture/product-origins.md) | 旧版定位、排除项、技术说明和术语的追溯入口。 | active |
 | `ARCH-alpha-code-quality-gate-environments` | [architecture/quality-gate-environments.md](architecture/quality-gate-environments.md) | 质量门 × 运行环境 —— 每道门在每个环境里的真实状态 | active |
 | `ARCH-alpha-code-understanding` | [architecture/understanding.md](architecture/understanding.md) | 理解 opencode(为 alpha-code 制图) | active |
 | `ARCH-alpha-code-upstream-integration` | [architecture/upstream-integration.md](architecture/upstream-integration.md) | Code Puppy upstream integration | active |
@@ -186,7 +187,68 @@ status.
 
 | id | 文件 | 做什么 | 状态 |
 | --- | --- | --- | --- |
+| `ADR-001` | [decisions/ADR-001-opencode-submodule.md](decisions/ADR-001-opencode-submodule.md) | 仅供追溯。接替依据见 ADR-005。 | superseded |
+| `ADR-002` | [decisions/ADR-002-backend-seams.md](decisions/ADR-002-backend-seams.md) | 后端优先采用公开插件、工具、MCP 与进程接缝，例外按上游接管登记核对。 | accepted |
+| `ADR-003` | [decisions/ADR-003-frontend-appinterface.md](decisions/ADR-003-frontend-appinterface.md) | 仅供追溯。接替依据见 ADR-016。 | superseded |
+| `ADR-004` | [decisions/ADR-004-upgrade-isolation-ci.md](decisions/ADR-004-upgrade-isolation-ci.md) | 早期隔离方案处于试验记录，现行上游保护由 029、043、044、048 和实际守卫确定。 | trial |
+| `ADR-005` | [decisions/ADR-005-fork-pivot.md](decisions/ADR-005-fork-pivot.md) | 保持原仓 fork 与上游同步，差异按现行接管和保护规则核对。 | accepted |
+| `ADR-006` | [decisions/ADR-006-runtime-worlds.md](decisions/ADR-006-runtime-worlds.md) | 旧桌面的构建工具与随包 Node 运行环境分别验证。自有引擎扩展须预打包为自包含 ESM，不依赖运行时解析 TypeScript。 | accepted |
+| `ADR-007` | [decisions/ADR-007-brand-transform.md](decisions/ADR-007-brand-transform.md) | 产品外观和本地化由自有界面控制，保护上游源码。 | partially_superseded |
+| `ADR-008` | [decisions/ADR-008-sidebar.md](decisions/ADR-008-sidebar.md) | 仅供追溯。接替依据见 ADR-056。 | superseded |
+| `ADR-009` | [decisions/ADR-009-websearch-default.md](decisions/ADR-009-websearch-default.md) | 仅供追溯。接替依据见 ADR-046。 | superseded |
+| `ADR-012` | [decisions/ADR-012-ui-mac-channel.md](decisions/ADR-012-ui-mac-channel.md) | 旧端发行渠道、标识和隔离按随包配置核对，不能据此发布新端。 | accepted |
+| `ADR-014` | [decisions/ADR-014-extension-hub.md](decisions/ADR-014-extension-hub.md) | 定制中心统一呈现扩展，安装形态和来源准入按现行包规范。 | partially_superseded |
+| `ADR-015` | [decisions/ADR-015-prompt-optimization-strategy.md](decisions/ADR-015-prompt-optimization-strategy.md) | 保留上游提示底座与能力感知身份叠加，核对实际请求合并结果。 | accepted |
+| `ADR-016` | [decisions/ADR-016-frontend-takeover.md](decisions/ADR-016-frontend-takeover.md) | 仅供追溯。接替依据见 ADR-056。 | superseded |
+| `ADR-017` | [decisions/ADR-017-desktop-auth-deeplink.md](decisions/ADR-017-desktop-auth-deeplink.md) | 桌面授权回调核对系统注册、PKCE 和请求归属。 | accepted |
+| `ADR-018` | [decisions/ADR-018-req-lifecycle.md](decisions/ADR-018-req-lifecycle.md) | 仅供追溯。接替依据见 alpha-work:ADR-001。 | superseded |
+| `ADR-019` | [decisions/ADR-019-alpha-workdir.md](decisions/ADR-019-alpha-workdir.md) | 保留项目自有目录、项目范围和用户内容边界。 | partially_superseded |
+| `ADR-020` | [decisions/ADR-020-frontend-freeze.md](decisions/ADR-020-frontend-freeze.md) | 仅供追溯。接替依据见 ADR-034。 | superseded |
+| `ADR-021` | [decisions/ADR-021-cloud-data-boundary.md](decisions/ADR-021-cloud-data-boundary.md) | 显式云派发按项目首次同意，优先 diff，默认保护 denied_paths。序列化超过 1MB 或输入命中密钥须拒发并说明，隐式通道按原告知与退出规则。 | accepted |
+| `ADR-022` | [decisions/ADR-022-automations.md](decisions/ADR-022-automations.md) | 本地调度和任务权限隔离，按当前账号、渠道与自动化场景恢复。 | accepted |
+| `ADR-023` | [decisions/ADR-023-external-ecosystem-adaptation.md](decisions/ADR-023-external-ecosystem-adaptation.md) | 外部生态在安装时转换并保留来源，采用当前包格式。 | accepted |
+| `ADR-024` | [decisions/ADR-024-ecosystem-inheritance-default-deny.md](decisions/ADR-024-ecosystem-inheritance-default-deny.md) | 默认拒绝外部生态继承，用户同意后转换导入，不恢复隐式继承。 | accepted |
+| `ADR-025` | [decisions/ADR-025-user-workspace-alpha-dir.md](decisions/ADR-025-user-workspace-alpha-dir.md) | 按修订维护用户可见工作目录，新会话保留未选项目语义，不能用应用数据根代替。 | partially_superseded |
+| `ADR-026` | [decisions/ADR-026-windows-platform-support.md](decisions/ADR-026-windows-platform-support.md) | 支持 macOS 与 Windows，各自核验系统接缝及产物。 | accepted |
+| `ADR-027` | [decisions/ADR-027-alpha-product-kernel.md](decisions/ADR-027-alpha-product-kernel.md) | 保留内核与产品接缝的职责边界及非前端能力。 | partially_superseded |
+| `ADR-028` | [decisions/ADR-028-extension-registry-v2.md](decisions/ADR-028-extension-registry-v2.md) | 保留来源校验、严格解码、安装事实派生和项目隔离。 | partially_superseded |
+| `ADR-029` | [decisions/ADR-029-upstream-sovereignty-ladder.md](decisions/ADR-029-upstream-sovereignty-ladder.md) | 先复用上游公开接缝，按主权阶梯核对获准接管范围。 | accepted |
+| `ADR-030` | [decisions/ADR-030-project-scope-generation-recall.md](decisions/ADR-030-project-scope-generation-recall.md) | 项目范围的受管安装按正文限制执行，保留 MCP 专项例外及遗留清理边界。 | accepted |
+| `ADR-031` | [decisions/ADR-031-hybrid-user-memory.md](decisions/ADR-031-hybrid-user-memory.md) | 混合记忆提案不单独新增约束，按已批准的记忆需求与适用引擎核对。 | proposed |
+| `ADR-032` | [decisions/ADR-032-artifact-timeline-preview-ia.md](decisions/ADR-032-artifact-timeline-preview-ia.md) | 仅供追溯。接替依据见 ADR-058。 | superseded |
+| `ADR-033` | [decisions/ADR-033-permission-kernel-takeover.md](decisions/ADR-033-permission-kernel-takeover.md) | 按已登记的权限接管维护引擎权限语义与验证责任。 | accepted |
+| `ADR-034` | [decisions/ADR-034-frontend-rolling-pin.md](decisions/ADR-034-frontend-rolling-pin.md) | 仅供追溯。接替依据见 ADR-056。 | superseded |
+| `ADR-035` | [decisions/ADR-035-websearch-tool-takeover.md](decisions/ADR-035-websearch-tool-takeover.md) | 按登记的上游工具接管范围处理搜索失败，核对实际执行副本。 | accepted |
+| `ADR-036` | [decisions/ADR-036-single-engine-generation-for-session-send.md](decisions/ADR-036-single-engine-generation-for-session-send.md) | 同一会话发送链保持单一引擎代次，历史 v1 路径只说明当时版本，生产换代另行决策。 | partially_superseded |
+| `ADR-037` | [decisions/ADR-037-engine-generation-switch-is-its-own-change.md](decisions/ADR-037-engine-generation-switch-is-its-own-change.md) | 生产引擎代次切换独立决策、清点能力并验证，不随其他功能切换。 | accepted |
+| `ADR-038` | [decisions/ADR-038-v1-permission-ask-deadline.md](decisions/ADR-038-v1-permission-ask-deadline.md) | 旧引擎 v1 审批期限仅对该代次的请求适用。审批等待必须有期限，超时只结束原请求并按失败处理，绝不放行。 | accepted |
+| `ADR-039` | [decisions/ADR-039-model-catalog-v2-hard-cut.md](decisions/ADR-039-model-catalog-v2-hard-cut.md) | 平台模型目录只消费当前一代 ModelCatalogV4，禁止双读。独立的 ByokCatalogV2 按自身契约解析。 | accepted |
+| `ADR-040` | [decisions/ADR-040-extension-package-taxonomy.md](decisions/ADR-040-extension-package-taxonomy.md) | 保留扩展准入和磁盘插件数组封口，受管交互插件按已批准的托管规格及签署范围核验，自动化保持隔离。 | partially_superseded |
 | `ADR-040-host-code-amendment` | [decisions/ADR-040-host-code-amendment.md](decisions/ADR-040-host-code-amendment.md) | 待 owner 签署的精确替代条款；保留磁盘插件数组封口，以四道护栏准入唯一宿主代码例外。 | proposed |
+| `ADR-041` | [decisions/ADR-041-tool-identity-ledger.md](decisions/ADR-041-tool-identity-ledger.md) | 维护工具身份与显示快照，权限判定使用规范身份。 | accepted |
+| `ADR-042` | [decisions/ADR-042-oauth-callback-brand.md](decisions/ADR-042-oauth-callback-brand.md) | 保留授权回环页品牌与成功、失败反馈，核对当前平台回调实现。 | accepted |
+| `ADR-043` | [decisions/ADR-043-alpha-owned-files-under-upstream-paths.md](decisions/ADR-043-alpha-owned-files-under-upstream-paths.md) | 以结构化规则识别上游路径中的自有文件。 | accepted |
+| `ADR-044` | [decisions/ADR-044-north-star-jurisdiction-is-every-upstream-package.md](decisions/ADR-044-north-star-jurisdiction-is-every-upstream-package.md) | 保护全部上游包，仅允许明确登记的例外。 | accepted |
+| `ADR-045` | [decisions/ADR-045-memory-injection-seam.md](decisions/ADR-045-memory-injection-seam.md) | v1 记忆注入接缝只适用于该代次，其他代次按对应规格验证。按授权及启用状态注入有界记忆，保持项目隔离，按实际代次核验注入钩子。 | accepted |
+| `ADR-046` | [decisions/ADR-046-web-tools-two-legs-account-routing.md](decisions/ADR-046-web-tools-two-legs-account-routing.md) | 账号决定云端能力，本地搜索不受登录态强制关闭。继承默认开放、密钥入口与存放限制及逃生开关。 | partially_superseded |
+| `ADR-047` | [decisions/ADR-047-opencode2-engine-generation.md](decisions/ADR-047-opencode2-engine-generation.md) | 换代提案本身不授权切换，按已批准的换代规格执行。 | proposed |
+| `ADR-048` | [decisions/ADR-048-upstream-updates-never-regress-codepuppy-authority.md](decisions/ADR-048-upstream-updates-never-regress-codepuppy-authority.md) | 上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。 | partially_superseded |
+| `ADR-049` | [decisions/ADR-049-project-opencode-config-behind-trust.md](decisions/ADR-049-project-opencode-config-behind-trust.md) | 三个新接管与命令接管扩展只在读取点调用同一闸门;复核字段、来源、归一化与消费者,上游升级不得回退项目信任 | accepted |
+| `ADR-050` | [decisions/ADR-050-secrets-output-capture.md](decisions/ADR-050-secrets-output-capture.md) | SC-01 在同一 shell 捕获回调内逐段发布、终态替换并清理孤立密文；SC-02 收口根工具进度，秘密规则归 Ext。 | accepted |
+| `ADR-051` | [decisions/ADR-051-scheme-b-subprocess-sandbox.md](decisions/ADR-051-scheme-b-subprocess-sandbox.md) | 登记 Environment 新 L3 接管及 Tool、Shell、Promise adapter 既有接管扩展，默认派生围栏与文件工作进程共同承接内核边界。 | accepted |
+| `ADR-052` | [decisions/ADR-052-plugin-package-v2-and-config-4layer.md](decisions/ADR-052-plugin-package-v2-and-config-4layer.md) | PluginPackageV2 与主进程单一 SQLite 账本统一插件事实，四层布局归每渠道桌面根，按 1A 保留四项并退役旧扩展存储。 | accepted |
+| `ADR-053` | [decisions/ADR-053-data-sovereignty-independent-roots.md](decisions/ADR-053-data-sovereignty-independent-roots.md) | 独立桌面与引擎根承接一次只读来源迁移，以最小 L3 隔离配置与 Console；降级保留两边分叉，不双写、不覆盖回灌。 | accepted |
+| `ADR-054` | [decisions/ADR-054-mcp-2026-skills-and-tasks-seams.md](decisions/ADR-054-mcp-2026-skills-and-tasks-seams.md) | 远端技能的按需加载、摘要同意与回合稳定索引落在已批准设计点名的上游技能与工具读取点；现代 Tasks 的追踪与终态在既有 MCP 接管文件与 durable 合成事件上完成。 | accepted |
+| `ADR-055` | [decisions/ADR-055-cloud-native-tools-generation-switch.md](decisions/ADR-055-cloud-native-tools-generation-switch.md) | 聊天 Agent、定制中心表单、自动识图与视频理解的云调用一律经 `@codepuppy/ext` 的 10 个 `cloud_*` 原生工具 → `hubBridge` → 主进程 `MainCloudHttpClient`；桌面引擎配置不再注册 `mcp.servers["codepuppy"]`，不再持有 `CODEPUPPY_MCP_TOKEN`，sidecar 出网不放行云控制面。外部 Harness 仍经 `/mcp`。 | accepted |
+| `ADR-056` | [decisions/ADR-056-frontend-sovereignty-and-module-graph.md](decisions/ADR-056-frontend-sovereignty-and-module-graph.md) | Code Puppy 独占桌面前端，先切运行时再卸旧壳，四层依赖与四级状态统一归属。 | accepted |
+| `ADR-057` | [decisions/ADR-057-headless-design-system-and-ratchet-gate.md](decisions/ADR-057-headless-design-system-and-ratchet-gate.md) | 以单一令牌、四层组件与两条状态契约统一桌面，AST 与 CSS 解析阻止退化。 | accepted |
+| `ADR-058` | [decisions/ADR-058-native-view-coordinator-and-rich-blocks.md](decisions/ADR-058-native-view-coordinator-and-rich-blocks.md) | 单一动态预览页签保留全部产物能力，统一原生宿主与富块生命周期，并由同源契约告知模型。 | accepted |
+| `ADR-059` | [decisions/ADR-059-native-runtime-lifecycle.md](decisions/ADR-059-native-runtime-lifecycle.md) | 首屏只等待必要依赖。按能力触发加载与连接，同一作用域内复用，最后一个使用者离开后自动回收空闲资源，保留授权与任务事实。 | accepted |
+| `ADR-060` | [decisions/ADR-060-native-desktop-boundaries.md](decisions/ADR-060-native-desktop-boundaries.md) | 原生桌面按职责和生命周期组织，先验证可复用的模块边界，再让产品功能接入。保留单一装配根和每项业务的唯一决定方。 | accepted |
+| `ADR-061` | [decisions/ADR-061-rust-workspace-ownership.md](decisions/ADR-061-rust-workspace-ownership.md) | 桌面、官方上游与引擎专用原生模块分开识别。同步依据来源和版本核验，桌面依赖边界与引擎代际另行验证。 | accepted |
+| `ADR-062` | [decisions/ADR-062-decision-lifecycle.md](decisions/ADR-062-decision-lifecycle.md) | 从决策原文派生可执行条款和取代关系，按当前工程选择约束，历史只用于追溯。 | accepted |
+| `ADR-063` | [decisions/ADR-063-agent-instructions-and-ownership.md](decisions/ADR-063-agent-instructions-and-ownership.md) | 共享工程事实纳入 Git，入口只负责定位任务所需的权威契约和验收，不依赖个人工具配置。 | accepted |
+| `ARCH-codepuppy-decision-index` | [decisions/DECISIONS.md](decisions/DECISIONS.md) | 按生效条款查询产品决策、退役范围及接替依据。 | active |
 
 ### design
 
@@ -307,6 +369,7 @@ status.
 | `RUNBOOK-alpha-code-naming-migration` | [runbooks/naming-migration.md](runbooks/naming-migration.md) | 升级到新名字:首次启动的数据迁移与回退 | superseded |
 | `RUNBOOK-alpha-code-settings-storage-recovery` | [runbooks/settings-storage-recovery.md](runbooks/settings-storage-recovery.md) | Settings storage recovery | active |
 | `RUNBOOK-alpha-code-uninstall` | [runbooks/uninstall.md](runbooks/uninstall.md) | 卸载 Code Puppy 与数据残留清单(C16) | active |
+| `RUNBOOK-upstream-development` | [runbooks/upstream-development.md](runbooks/upstream-development.md) | Use these package conventions for upstream and legacy TypeScript work. | active |
 | `RUNBOOK-upstream-update` | [runbooks/upstream-update.md](runbooks/upstream-update.md) | 上游更新按权威登记与闭集能力准入保持 Code Puppy 唯一权威，包含内置技能、插件、工具命名空间的收纳蒸馏与项目配置复核 SOP | active |
 
 ### specs

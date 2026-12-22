@@ -10,7 +10,7 @@ review_after: 2026-10-29
 
 # #681 生产入口 inversion(2026-07-29)
 
-[ADR-039](../../../.claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md) §4 要求:
+[ADR-039](../../../docs/decisions/ADR-039-model-catalog-v2-hard-cut.md) §4 要求:
 「记录一次把生产入口恢复到 V1 后该 gate 变红的 inversion」。本文件是那次记录。
 
 **但持久的闸不是这份记录。** 手工复原只证明「当时红过一次」;真正每次 PR 都在跑的是

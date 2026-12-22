@@ -34,7 +34,7 @@ last_reviewed: 2026-11-30
   ADR-019、ADR-028、ADR-040、ADR-044、ADR-048;已批设计 DESIGN-stored-credentials-fence、DESIGN-engine-config-fence、
   DESIGN-upgrade-extension-manifest、DESIGN-upgrade-bootstrap-config(本设计与它们的交界与改动逐条在 §10)。
 - 本版是第 2 轮审查后的修订:第 1 轮 finding B1–B6 / M1–M4 / m1–m4 与第 2 轮 finding R2-B1–B4 / R2-M1–M3 / R2-m1–m5 及跨设计对齐一条,处置逐条在 §10 下表。
-- 已裁决的长期决定登记在 [ADR-052](../../../.claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md)；桌面独立身份、会话迁移与源保留边界由 [ADR-053](../../../.claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md)及 [S14 设计](../../design/data-sovereignty-migration-i45.md)持有。ADR accepted 不代替规格批准或实现证据。
+- 已裁决的长期决定登记在 [ADR-052](../../../docs/decisions/ADR-052-plugin-package-v2-and-config-4layer.md)；桌面独立身份、会话迁移与源保留边界由 [ADR-053](../../../docs/decisions/ADR-053-data-sovereignty-independent-roots.md)及 [S14 设计](../../design/data-sovereignty-migration-i45.md)持有。ADR accepted 不代替规格批准或实现证据。
 
 ## 2. 地面真相
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Bundle @codepuppy/ext into a SELF-CONTAINED ESM file the embedded Electron-Node
-// server can load without resolving raw TS at runtime. See .claude/rules/DECISIONS.md ADR-006.
+// server can load without resolving raw TS at runtime. See docs/decisions/DECISIONS.md ADR-006.
 //
 // Why bundle at all:
 //   The desktop server runs under Electron's Node. Node type-strips `.ts` but does NOT

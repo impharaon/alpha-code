@@ -33,10 +33,10 @@ Choose exactly one and provide paths or a reason:
 - [ ] **收编面** —— `packages/` 下由 `scripts/north-star-guard.sh` 的 `UPSTREAM_EXCLUDES` 白名单
       放行的上游文件(**数一遍,别抄这里**:`grep -c "':(exclude)" scripts/north-star-guard.sh`;
       2026-09-08 实读 48 条)。
-      → 新增收编要有**自己的 ADR**([ADR-029 主权阶梯](../.claude/rules/adrs/ADR-029-upstream-sovereignty-ladder.md) §3),
+      → 新增收编要有**自己的 ADR**([ADR-029 主权阶梯](../docs/decisions/ADR-029-upstream-sovereignty-ladder.md) §3),
       不得静默往白名单里加一行。
       → 它其实是 alpha 自己写的文件?走
-      [ADR-043](../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md) 的谓词
+      [ADR-043](../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md) 的谓词
       (命名成 `codepuppy-*`,或在文件里写一行 `north-star:codepuppy-owned`),**不要**加 exclude。
       → 改的是**已经收编**的文件(白名单里已有的那几条):它在下一次 fork-sync 必然冲突、由我们手解。
       改动要落在对应 ADR 记下的接管面之内;越界 = 扩大收编 = 仍然要走新 ADR。

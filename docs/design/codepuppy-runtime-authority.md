@@ -207,8 +207,8 @@ request ID、session ID，只有实际缺少时才补版本字段，不建设通
 
 该变化需要同步规则/ADR 的具名更新，属于独立发布链变更；本设计不改受保护的 ADR，
 也不把当前“L3”文字自动解释成已经拥有正确的隔离机制。详见
-[ADR-029](../../.claude/rules/adrs/ADR-029-upstream-sovereignty-ladder.md)、
-[ADR-041](../../.claude/rules/adrs/ADR-041-tool-identity-ledger.md) 与
+[ADR-029](../../docs/decisions/ADR-029-upstream-sovereignty-ladder.md)、
+[ADR-041](../../docs/decisions/ADR-041-tool-identity-ledger.md) 与
 [上游集成现状](../architecture/upstream-integration.md)。
 
 ### 2.6 未采用的替代与未来方向

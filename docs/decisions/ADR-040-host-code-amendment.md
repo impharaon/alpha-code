@@ -14,7 +14,7 @@ last_reviewed: 2026-11-30
 
 ## 效力与依据
 
-**这是送签草案，不是生效 ADR。** 不修改或替换运行时加载的 [ADR-040](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)，不借草案宣称此前被否决的 Phase 4 已恢复。生效条文须由 owner 明确签署本版本；编排器才可把下列替代条款并入原 ADR，保留原文历史与本稿/设计链接，并在原 ADR 标明受替代的小节。ADR 修改合并前必须有签署记录；本草案合并也不得被当作放行生产宿主代码的授权。
+**这是送签草案，不是生效 ADR。** 不修改或替换运行时加载的 [ADR-040](../../docs/decisions/ADR-040-extension-package-taxonomy.md)，不借草案宣称此前被否决的 Phase 4 已恢复。生效条文须由 owner 明确签署本版本；编排器才可把下列替代条款并入原 ADR，保留原文历史与本稿/设计链接，并在原 ADR 标明受替代的小节。ADR 修改合并前必须有签署记录；本草案合并也不得被当作放行生产宿主代码的授权。
 
 产品选择已经批准：[alpha-work:INT-mcp-and-plugin-platform I-06 U-02/U-03](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-mcp-and-plugin-platform.md)，U-03 原话「选 b，确认。」本稿只把该选择的架构边界具体化，不把作者的数值、接口和实现判断写成 owner 原话。技术细节的唯一来源是 [设计 v3](../specs/opencode-js-runtime-plugins/design.md) §4–6；v1 经第 1 轮跨家族独立审查（REVISE）修订为 v2，v2 经第 2 轮聚焦复审修订为 v3，复审待安排。
 

@@ -22,7 +22,7 @@
       "additionalProperties":false,
       "required":["path","status","active_clauses","retired_clauses"],
       "properties":{
-        "path":{"type":"string","pattern":"^\\.claude/rules/adrs/ADR-[0-9]{3,}-.+\\.md$"},
+        "path":{"type":"string","pattern":"^docs/decisions/ADR-[0-9]{3,}-.+\\.md$"},
         "status":{"$ref":"#/$defs/state"},
         "review_note":{"type":"string","minLength":1},
         "active_clauses":{

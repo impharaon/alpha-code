@@ -26,7 +26,7 @@ docs/runbooks/distribution.md	https://github.com/impharaon/alpha-work/blob/afcfa
 #   retired-guard     认出已退役旧路径并拒绝使用它的守卫字符串
 #   external-anchor   外部注册或别的仓定义的名字(GitHub 仓库名、Cloudflare 资源、别的仓的契约取值)
 #   pending           由在途票接手改名的旧名;理由里必须写接手票号,接手票合入后「登记 ⊆ 命中」会逼它删行
-.github/pull_request_template.md	../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
+.github/pull_request_template.md	../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 .github/pull_request_template.md	alpha-web	3	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 .github/required-contexts.txt	repos/impharaon/alpha-code/branches/alpha	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 .github/workflows/codepuppy-ci.yml	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -48,9 +48,6 @@ ALPHA.md	alpha-work https://github.com/impharaon/alpha-work/tree/main/governance
 ALPHA.md	/Users/tide/app/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 ALPHA.md	impharaon/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 ALPHA.md	Alpha	1	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
-CLAUDE.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-CLAUDE.md	Alpha impharaon/alpha-work	1	external-anchor	别的仓现存的文档 / 组合名 Alpha(alpha-work 的 Alpha intents、Alpha 组合),本文只引用该名字,不是本产品显示品牌
-CLAUDE.md	impharaon/alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/README.md	alpha-code	5	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/README.md	alpha-web alpha-code	1	external-anchor	生成文档索引引用跨仓设计的 GitHub 仓库标识，不是产品显示品牌。
 docs/README.md	Alpha	1	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
@@ -222,7 +219,7 @@ docs/architecture/2026-09-08-managed-policy-and-hook-abort-decision.md	ARCH-alph
 docs/architecture/2026-09-08-permission-prompt-classification-seam.md	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/2026-09-08-permission-prompt-classification-seam.md	https://github.com/impharaon/alpha-code/issues/1285	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/2026-09-08-permission-prompt-classification-seam.md	alpha-code@32c924c15	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-docs/architecture/2026-09-08-permission-prompt-classification-seam.md	../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md	2	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
+docs/architecture/2026-09-08-permission-prompt-classification-seam.md	../../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md	2	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 docs/architecture/2026-09-08-permission-prompt-classification-seam.md	alpha-code@842c374a7	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/2026-09-08-permission-prompt-classification-seam.md	ARCH-alpha-code-2026-09-08-permission-prompt-classification-seam	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/architecture/2026-09-09-multi-workspace-fence-decision.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -485,7 +482,7 @@ docs/design/system/replacing-opencode.md	alpha-code	1	external-anchor	GitHub 仓
 docs/design/system/replacing-opencode.md	Alpha	1	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
 docs/design/system/tokens.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/artifact-quota-reservation-recovery.md	RUNBOOK-alpha-code-artifact-quota-reservation-recovery	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-docs/runbooks/ci.md	../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
+docs/runbooks/ci.md	../../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
 docs/runbooks/ci.md	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/ci.md	../alpha-web	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/ci.md	RUNBOOK-alpha-code-ci	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -883,7 +880,6 @@ packages/ui-mac/src/main/platform-config.ts	import.meta.env.ALPHA_ENV	1	external
 packages/ui-mac/src/shared/data/egress-static.v1.json	alpha-web	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 .github/workflows/codepuppy-windows-build.yml	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-CLAUDE.md	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 docs/architecture/2026-09-08-managed-policy-and-hook-abort-decision.md	packages/ui-mac/src/shared/host-extension-package-contract/alpha-package-envelope-v1.schema.json	1	historical	带日期的调研 / 决策记录,记录的是当时的名字
 docs/contracts/host-extension-package-v1.md	packages/codepuppy-contracts-consumer/alpha-web-extension-package.lock.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/test-fixtures/catalog-v2/fixture.ts	impharaon/alpha-web@45f53ab	1	external-anchor	Immutable producer or historical contract revision; retained as fixture provenance.
@@ -937,3 +933,15 @@ scripts/adr.py	alpha-platform:	1	external-anchor	ADR-062 的已迁移决策的�
 docs/design/system/replacing-opencode.md	https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/docs/design/system/replacing-opencode.md	1	external-anchor	旧客户端替换方法原始版本的固定历史链接。
 scripts/adr.py	alpha-code	1	external-anchor	GitHub 本仓限定名，防止跨仓同号 ADR 混用。
 scripts/native-architecture/g11.ts	alpha-code	1	external-anchor	GitHub 本仓限定名，与 scripts/adr.py 同一判定，防止跨仓同号 ADR 混用。
+docs/README.md	alpha-work:ADR-001	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名
+docs/README.md	decisions/ADR-019-alpha-workdir.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/README.md	decisions/ADR-025-user-workspace-alpha-dir.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/README.md	decisions/ADR-027-alpha-product-kernel.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/README.md	decisions/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/product-origins.md	alpha-code	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名
+docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/POSITIONING.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/GOALS.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/NON_GOALS.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/ARCHITECTURE.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/architecture/product-origins.md	https://github.com/impharaon/alpha-code/blob/63a157a4f750411a727beb2fed57554b0456c08e/.claude/rules/GLOSSARY.md	1	historical	保留历史决定文件名或固定版本的原始资料链接
+docs/runbooks/upstream-development.md	alpha-code	1	external-anchor	GitHub 仓库属主或跨仓决定的限定名

@@ -16,44 +16,108 @@
 //!   the last rows read stay.
 //! - A quarantine is a ledger change too: it survives a restart and keeps the package's host code
 //!   out of the snapshot until the user lets it back in.
+//! - What takes the network or another process is split in three: this host says what is needed
+//!   ([`CatalogFetch`], [`PackageFetch`], [`PendingAuthorization`], [`ConnectionTest`]), that part
+//!   runs without holding this host, and its outcome is checked here again before it is committed.
+//! - A connector's authorization is a committed ledger row. Whether an instance of it runs is the
+//!   resource registry's business: reclaiming an idle one never touches the row (ADR-059#runtime).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, EnginePurpose, HostCodeAttemptId, InstallScope, PackageId,
-    ProjectId,
+    ProjectId, ReleaseChannel, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::{DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::primitives::{
+    LeaseOwner, MutationFailure, Redacted, RevisionToken, Sha256Digest, UtcTimestamp,
+};
+use codepuppy_contracts::runtime::{
+    ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState,
+};
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_engine::sidecar_wire::{
+    HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
+    HostCodeSettleReply, HostCodeSettleRequest, HubInstallSubjectReply, HubInstallSubjectRequest, HubReasonCode,
+    HubRowScope, HubStateReason, HubStateWord, HubStatusItem, HubStatusReply, HubStatusRequest, HubView, HubViewReply,
+    HubViewRequest, HubViewRow, InstallSubjectFailure, InstallSubjectRef, NativeFileSyncFailure, NativeFileSyncReply,
+    ProjectConfigSections, ProjectConfigViewReply, StatusObservation,
+};
 pub use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::admission::{
     self, ClaimedComponent, ClaimedGrant, ClaimedMaterialization, HOST_CODE_CAPABILITY, LedgerEntryKind,
     PackageAdmissionInput,
 };
+use codepuppy_extensions::archive::{ArchiveRefusal, read_package_archive};
+use codepuppy_extensions::catalog::{CatalogPackage, CatalogRefusal, PluginCatalog};
+use codepuppy_extensions::catalog_trust::{
+    BUILTIN_CATALOG_KEY, CatalogAdvisoriesV1, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState,
+    CatalogTrustV1, CoherentCatalogSet, SignatureVerifierPort, SignedDocument, TrustRoot,
+};
+use codepuppy_extensions::connection::{
+    AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectionRecordV1, ConnectionRefusal,
+    ConnectorAuthorizerPort, outstanding,
+};
+use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
+use codepuppy_extensions::definition::{
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, connector_definitions,
+};
 use codepuppy_extensions::governance::{
     ConnectorHealth, ExtensionRuntimeProjection, LedgerCommit as RowCommit, McpSkillConsentState, PackageRuntimeInputs,
     PackageRuntimeState, ProjectTrustState, project_runtime,
 };
+use codepuppy_extensions::host_code::{self, HostCodeRefusal, LOAD_SHIM};
+use codepuppy_extensions::probe::{INITIALIZE_HEADERS, ProbeAnswer, initialize_request, read_initialize_answer};
 use codepuppy_extensions::supervisor::{
     BeginAttempt, CrashReport, HostCodeSupervisor, QuarantineState, SupervisorError, SupervisorEvent, SupervisorPolicy,
     TripReason,
 };
 use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, InstalledPackage, apply_command};
+use codepuppy_platform::{
+    HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
+};
 use codepuppy_storage::packages_db::{
-    ComponentRecord, GrantRecord, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
-    Materialization, PackageInstall, PackageKey, ProjectTrustRecord, TrustDecision,
+    ChannelStateRecord, ChannelTarget, ComponentRecord, ConnectionRecord, DesiredState, GrantRecord,
+    HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponentKind, LedgerPackage,
+    LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord, TrustDecision,
 };
 use codepuppy_storage::{
-    CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, LedgerCommit,
-    PackagesDb, PackagesDbError, RuntimeScope, RuntimeSnapshotInputs, TxOp, relative_path, resolve_data_layout,
-    resolve_engine_storage_paths,
+    CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
+    LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs, TxOp,
+    read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::ConnectorTransport;
+use serde_json::{Value, json};
+
+use crate::composition::PlatformWriteHardening;
+use crate::runtime::resource_registry::{DataRootKey, KeyBase, KeyPart, ScopeField};
+use crate::runtime::{
+    AcquireError, AcquireRequest, ResourceDriver, ResourceKey, ResourceKind, ResourceRegistry, RuntimeDiagnostics,
+    StartContext, StartFailure, StopReport, ThreadExecutor,
+};
 
 /// Version of the project trust prompt this host asks; older answers are not carried.
 const TRUST_PROMPT_VERSION: u32 = 1;
+
+/// The global packages this app seeds (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
+/// Installing one marks its row as the seed does, so removing it leaves the tombstone.
+const PREINSTALL_SEED: [&str; 5] =
+    ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
+
+/// How long one signed catalog document may take, and how large each kind may be
+/// (`packages/ui-mac/src/main/catalog-channels.ts`).
+const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(8);
+const DOCUMENT_CAP: usize = 512 * 1024;
+const SIGNATURE_CAP: usize = 8 * 1024;
+const CATALOG_CAP: usize = 2 * 1024 * 1024;
+
+/// How long a connector may take to answer a test, and an instance of it to start first.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const START_WAIT_MS: u32 = 30_000;
 
 /// Why a Customization Center action did not take effect. Every case leaves the ledger as it was.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -70,6 +134,49 @@ pub enum CustomizationError {
     Supervisor(#[from] SupervisorError),
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// This build was composed without the service the action needs; nothing was attempted.
+    #[error("no {0} is connected")]
+    NotConnected(&'static str),
+    #[error("the address cannot be asked")]
+    AddressRefused,
+    #[error("the address could not be reached")]
+    Unreachable(TransportFailure),
+    #[error("the address answered {0}")]
+    Answered(u16),
+    #[error("the answer is not the size it must have")]
+    WrongSize,
+    #[error("the download is not the published file")]
+    WrongContent,
+    #[error("the published catalog is not trusted")]
+    CatalogUntrusted(CatalogTrustError),
+    #[error("the published catalog cannot be read")]
+    CatalogUnreadable(CatalogRefusal),
+    #[error("the catalog does not offer this package")]
+    NotOffered,
+    #[error("the package was withdrawn from the catalog")]
+    Withdrawn,
+    #[error("what the user agreed to is not what is waiting")]
+    ConsentChanged,
+    #[error("the package archive was refused")]
+    Archive(ArchiveRefusal),
+    #[error("the converted plugin was refused")]
+    Import(ConversionRefusal),
+    #[error("the package's code cannot be prepared on this computer")]
+    HostCode(HostCodeRefusal),
+    #[error("the package files could not be written")]
+    FilesUnwritten(MutationFailure<StorageFailure>),
+    #[error("the connector needs a key this app cannot take yet")]
+    SecretsMissing,
+    #[error("the connector waits for the user's authorization")]
+    AwaitsAuthorization,
+    #[error("nothing about the connector waits for an authorization")]
+    NothingToAuthorize,
+    #[error(transparent)]
+    Authorization(#[from] AuthorizationFailure),
+    #[error(transparent)]
+    ConnectionRecord(#[from] ConnectionRefusal),
+    #[error("the connector cannot be tested from here")]
+    Untestable,
 }
 
 /// What startup recovery found.
@@ -94,12 +201,23 @@ pub struct PackageView {
     pub package: LedgerPackage,
     /// The effective state every channel shows.
     pub state: PackageRuntimeState,
-    /// What the engine adapter last reported, when the package is a connector it knows.
+    /// What the engine adapter last reported, or a test found, when the package is a connector.
     pub connector: Option<ConnectorFacts>,
+    /// How the package's connector is reached, as its definition says.
+    pub transport: Option<ConnectorTransport>,
     /// Whether the supervisor holds the package's host code in quarantine.
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
+}
+
+/// An install a window was asked to agree to. Agreeing covers exactly `definition`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsentView {
+    pub key: PackageKey,
+    pub definition: Arc<PackageDefinition>,
+    /// What did not survive the conversion of an external plugin.
+    pub notices: Vec<ConversionNotice>,
 }
 
 /// A copy of the extensions state for reading: pages read it while a change may be running on the
@@ -108,6 +226,10 @@ pub struct PackageView {
 pub struct ExtensionsView {
     /// Committed packages, in install order.
     pub packages: Vec<PackageView>,
+    /// What the last verified catalog offers beyond the installed packages, in catalog order.
+    pub catalog: Vec<Arc<CatalogPackage>>,
+    /// The windows that were asked to agree to an install.
+    pub consents: BTreeMap<WindowId, ConsentView>,
 }
 
 impl ExtensionsView {
@@ -118,6 +240,440 @@ impl ExtensionsView {
             .find(|row| &row.package.key.id == id && &row.package.key.scope == scope)
             .map(|row| row.state)
     }
+}
+
+// ── services ─────────────────────────────────────────────────────────────────────────────────
+
+/// Where the signed catalog is published, the keys that vouch for it and what checks a signature.
+#[derive(Clone)]
+pub struct CatalogSource {
+    base: String,
+    roots: Vec<TrustRoot>,
+    verifier: Arc<dyn SignatureVerifierPort>,
+}
+
+impl CatalogSource {
+    /// The catalog below `base`, trusted through `roots`. `None` for an address that is never asked.
+    pub fn new(base: &str, roots: Vec<TrustRoot>, verifier: Arc<dyn SignatureVerifierPort>) -> Option<Self> {
+        HttpUrl::parse(base).ok()?;
+        Some(Self { base: base.trim_end_matches('/').to_owned(), roots, verifier })
+    }
+
+    /// The catalog the web origin `origin` publishes, under the key this app ships.
+    pub fn published(origin: &str, verifier: Arc<dyn SignatureVerifierPort>) -> Option<Self> {
+        let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY)?;
+        Self::new(&format!("{}/catalog/v2", origin.trim_end_matches('/')), vec![root], verifier)
+    }
+}
+
+/// What a connector that runs on this computer is started from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectorLaunch {
+    /// The committed package: its roots, options and credential references.
+    pub package: RuntimePackage,
+    pub connector: ConnectorDefinition,
+    /// The project folder it works in, when a window has one open.
+    pub directory: Option<CanonicalDirectory>,
+}
+
+/// One running instance of a connector.
+pub trait ConnectorInstance: Send + Sync {
+    /// Whether it answers the MCP handshake now. Runs off the frame.
+    fn answers(&self) -> bool;
+    /// Ends it within `within_ms` and says whether it is gone.
+    fn stop(&self, within_ms: u32) -> StopReport;
+}
+
+/// Starts connectors that run on this computer (a process, an app's bridge, a container) inside the
+/// one sandboxed execution host (ADR-040#host-code). This host never starts a process itself.
+pub trait ConnectorLauncher: Send + Sync {
+    /// Runs off the frame. A start `context.cancel` withdraws ends as a clean failure.
+    fn launch(
+        &self,
+        launch: &ConnectorLaunch,
+        context: &StartContext,
+    ) -> Result<Arc<dyn ConnectorInstance>, StartFailure>;
+}
+
+/// What the Customization Center needs from outside this process. A service that is absent makes its
+/// actions refuse by name.
+#[derive(Clone)]
+pub struct CustomizationServices {
+    pub http: Arc<dyn HttpExchangePort>,
+    pub catalog: Option<CatalogSource>,
+    pub authorizer: Option<Arc<dyn ConnectorAuthorizerPort>>,
+    pub launcher: Option<Arc<dyn ConnectorLauncher>>,
+}
+
+impl Default for CustomizationServices {
+    /// Connectors on this computer's loopback can be tested; nothing else is connected.
+    fn default() -> Self {
+        Self { http: Arc::new(LoopbackHttpClient::default()), catalog: None, authorizer: None, launcher: None }
+    }
+}
+
+type Instances = ResourceRegistry<Arc<dyn ConnectorInstance>>;
+type Launches = Arc<Mutex<HashMap<ResourceKey, ConnectorLaunch>>>;
+
+/// The connector instances this process runs: one per connector, project and authorization, shared
+/// by whoever uses it and reclaimed by the resource registry when nobody does.
+#[derive(Clone)]
+pub struct ConnectorRuntime {
+    registry: Instances,
+    launches: Launches,
+    ids: Arc<dyn IdMintPort>,
+}
+
+struct LaunchDriver {
+    launcher: Arc<dyn ConnectorLauncher>,
+    launches: Launches,
+}
+
+impl ResourceDriver<Arc<dyn ConnectorInstance>> for LaunchDriver {
+    fn start_instance(&self, context: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+        let launch = lock(&self.launches).get(&context.key).cloned();
+        let launch = launch.ok_or_else(|| StartFailure::clean("connector-unknown"))?;
+        self.launcher.launch(&launch, context)
+    }
+
+    fn stop_instance(&self, handle: &Arc<dyn ConnectorInstance>, within_ms: u32) -> StopReport {
+        handle.stop(within_ms)
+    }
+
+    fn disconnect_instance(&self, _handle: &Arc<dyn ConnectorInstance>) {
+        // Every instance here was started by this process, so there is none to merely let go of.
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ConnectorRuntime {
+    pub fn new(
+        launcher: Arc<dyn ConnectorLauncher>,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdMintPort>,
+        diagnostics: Arc<RuntimeDiagnostics>,
+    ) -> Self {
+        let registry = Instances::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
+        let launches = Launches::default();
+        for kind in [ResourceKind::Connection, ResourceKind::Container] {
+            let driver = LaunchDriver { launcher: Arc::clone(&launcher), launches: Arc::clone(&launches) };
+            registry.register_driver(kind, Arc::new(driver));
+        }
+        Self { registry, launches, ids }
+    }
+
+    /// Asks the one instance of `key` whether it answers, starting it when none runs. Several who
+    /// ask at once share one start.
+    fn test(&self, key: &ResourceKey, launch: &ConnectorLaunch, window: WindowId) -> Verdict {
+        lock(&self.launches).insert(key.clone(), launch.clone());
+        let Ok(trigger) = self.ids.mint_request_id() else { return Verdict::Unknown };
+        let activation = ActivationRecord::new(
+            ActivationPolicy::OnDemand,
+            ActivationReason::UserAction,
+            LifecycleScope::Window,
+            trigger,
+            &launch.package.package_id,
+        );
+        let Ok(activation) = activation else { return Verdict::Unknown };
+        let owner = LeaseOwner::Window { id: window };
+        let request = AcquireRequest { key: key.clone(), owner, activation, wait_ms: START_WAIT_MS };
+        let leased = match self.registry.acquire_blocking(request) {
+            Ok(leased) => leased,
+            // The request ended before the connector could show anything.
+            Err(AcquireError::ShuttingDown | AcquireError::Cancelled | AcquireError::Fenced) => {
+                return Verdict::Unknown;
+            }
+            Err(_) => return Verdict::Failed,
+        };
+        let answers = leased.handle.answers();
+        if !answers {
+            // It is stopped and the next use starts another one.
+            self.registry.report_fault(key, leased.lease.generation).ok();
+        }
+        self.registry.release(key, &leased.lease).ok();
+        if answers { Verdict::Healthy } else { Verdict::Failed }
+    }
+
+    fn runs(&self, key: &ResourceKey) -> bool {
+        self.registry.view(key).is_some_and(|slot| slot.state() == RuntimeState::Ready)
+    }
+
+    /// Stops the instances whose launch `ended` picks: what they were started from is no longer in
+    /// force.
+    fn retire(&self, ended: impl Fn(&ConnectorLaunch) -> bool) {
+        let keys: Vec<ResourceKey> =
+            lock(&self.launches).iter().filter(|(_, launch)| ended(launch)).map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            if let Some(slot) = self.registry.view(&key) {
+                self.registry.retire(&key, slot.generation);
+            }
+        }
+    }
+}
+
+// ── what runs without holding the host ───────────────────────────────────────────────────────
+
+fn answered(response: HttpResponse, cap: usize) -> Result<Vec<u8>, CustomizationError> {
+    if response.status != 200 {
+        return Err(CustomizationError::Answered(response.status));
+    }
+    if response.body.len() > cap {
+        return Err(CustomizationError::WrongSize);
+    }
+    Ok(response.body)
+}
+
+fn download(
+    http: &dyn HttpExchangePort,
+    url: &str,
+    timeout: Duration,
+    cap: usize,
+) -> Result<Vec<u8>, CustomizationError> {
+    let url = HttpUrl::parse(url).map_err(|_| CustomizationError::AddressRefused)?;
+    let request = HttpRequest::new(HttpVerb::Get, url, timeout);
+    answered(http.exchange(&request).map_err(CustomizationError::Unreachable)?, cap)
+}
+
+/// One catalog refresh on its way: what to ask, and the trust in force when it started.
+pub struct CatalogFetch {
+    http: Arc<dyn HttpExchangePort>,
+    source: CatalogSource,
+    trust: CatalogTrustState,
+}
+
+impl CatalogFetch {
+    fn document(&self, url: &str, signature: &str, cap: usize) -> Result<SignedDocument, CustomizationError> {
+        let body = download(self.http.as_ref(), url, DOCUMENT_TIMEOUT, cap)?;
+        let signature = download(self.http.as_ref(), signature, DOCUMENT_TIMEOUT, SIGNATURE_CAP)?;
+        let signature = String::from_utf8(signature).unwrap_or_default();
+        // A signature that is not one can never verify: name it as what it is.
+        SignedDocument::published(body, &signature).ok_or(CustomizationError::WrongContent)
+    }
+
+    /// Fetches one coherent publication. The payload is asked for only at the address the verified
+    /// channel document names.
+    pub fn run(&self, clock: &dyn ClockPort) -> Result<CatalogCandidate, CustomizationError> {
+        let channel = |name: &str| {
+            let url = format!("{}/channels/{name}.json", self.source.base);
+            self.document(&url, &format!("{url}.sig"), DOCUMENT_CAP)
+        };
+        let mut candidate = CatalogCandidate {
+            channel: ReleaseChannel::Stable,
+            trust: Some(channel("trust")?),
+            snapshot: channel("snapshot")?,
+            advisories: channel("advisories")?,
+            metadata: channel("stable")?,
+            payload: SignedDocument { body: Vec::new(), signature_hex: String::new() },
+        };
+        let target = self
+            .trust
+            .target(&candidate, clock, self.source.verifier.as_ref())
+            .map_err(CustomizationError::CatalogUntrusted)?;
+        candidate.payload = self.document(&target.url, &target.sig_url, CATALOG_CAP)?;
+        Ok(candidate)
+    }
+}
+
+/// A catalog package whose files are still to be fetched.
+pub struct PackageFetch {
+    http: Arc<dyn HttpExchangePort>,
+    package: Arc<CatalogPackage>,
+    scope: LedgerScope,
+    consented: bool,
+}
+
+/// A package whose files are here and which nothing of is installed yet.
+pub struct PackageFiles {
+    definition: PackageDefinition,
+    files: BTreeMap<String, Vec<u8>>,
+    scope: LedgerScope,
+    consented: bool,
+    from_catalog: bool,
+}
+
+impl PackageFetch {
+    /// Fetches the ZIP the signed catalog names and reads exactly the files its definition lists.
+    pub fn run(self) -> Result<PackageFiles, CustomizationError> {
+        let definition = self.package.definition.clone();
+        let files = match &self.package.payload {
+            None => BTreeMap::new(),
+            Some(payload) => {
+                // 64 KiB a second, between half a minute and five (`package-asset-fetch`).
+                let timeout = Duration::from_secs((payload.bytes / (64 * 1024)).clamp(30, 300));
+                let size = usize::try_from(payload.bytes).map_err(|_| CustomizationError::WrongSize)?;
+                let zip = download(self.http.as_ref(), &payload.url, timeout, size)?;
+                if zip.len() != size {
+                    return Err(CustomizationError::WrongSize);
+                }
+                if Sha256Digest::hash_bytes(&zip) != payload.sha256 {
+                    return Err(CustomizationError::WrongContent);
+                }
+                read_package_archive(&zip, &definition.tree).map_err(CustomizationError::Archive)?
+            }
+        };
+        Ok(PackageFiles { definition, files, scope: self.scope, consented: self.consented, from_catalog: true })
+    }
+}
+
+/// How an asked-for install goes on.
+pub enum InstallStep {
+    /// The window shows what it has to agree to first.
+    AwaitsConsent,
+    Fetch(PackageFetch),
+    Ready(Box<PackageFiles>),
+}
+
+/// A connector's sign-in, ready to be asked of the user.
+pub struct PendingAuthorization {
+    authorizer: Arc<dyn ConnectorAuthorizerPort>,
+    key: PackageKey,
+    request: AuthorizationRequest,
+}
+
+/// A sign-in the user finished.
+pub struct GrantedAuthorization {
+    key: PackageKey,
+    request: AuthorizationRequest,
+    account: AuthorizedAccount,
+}
+
+impl PendingAuthorization {
+    /// Waits for the user.
+    pub fn run(self) -> Result<GrantedAuthorization, CustomizationError> {
+        let account = self.authorizer.authorize(&self.request)?;
+        Ok(GrantedAuthorization { key: self.key, request: self.request, account })
+    }
+}
+
+/// What a connection test ended in, for the package it asked about.
+pub struct TestOutcome {
+    key: PackageKey,
+    verdict: Verdict,
+    /// The instances that answered.
+    instances: Vec<ResourceKey>,
+}
+
+/// What a connection test found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Healthy,
+    Failed,
+    /// It is there and does not take the authorization this app holds, or asks for one.
+    NeedsAuth,
+    /// Nothing here can tell; the connector is neither called healthy nor failed.
+    Unknown,
+}
+
+enum Probe {
+    Http {
+        url: HttpUrl,
+        account: Option<AuthorizedAccount>,
+        sends_credentials: bool,
+    },
+    Instance {
+        key: ResourceKey,
+        launch: Box<ConnectorLaunch>,
+    },
+    /// The connector takes a value only the engine has, or speaks what this test does not.
+    OutOfReach,
+}
+
+/// One connection test on its way.
+pub struct ConnectionTest {
+    http: Arc<dyn HttpExchangePort>,
+    authorizer: Option<Arc<dyn ConnectorAuthorizerPort>>,
+    runtime: Option<ConnectorRuntime>,
+    window: WindowId,
+    key: PackageKey,
+    probes: Vec<Probe>,
+}
+
+impl ConnectionTest {
+    fn ask(&self, probe: &Probe) -> Verdict {
+        match (probe, &self.runtime) {
+            (Probe::Http { url, account, sends_credentials }, _) => {
+                self.ask_server(url, account.as_ref(), *sends_credentials)
+            }
+            (Probe::Instance { key, launch }, Some(runtime)) => runtime.test(key, launch, self.window),
+            (Probe::Instance { .. }, None) | (Probe::OutOfReach, _) => Verdict::Unknown,
+        }
+    }
+
+    fn ask_server(&self, url: &HttpUrl, account: Option<&AuthorizedAccount>, sends_credentials: bool) -> Verdict {
+        let body = initialize_request(env!("CARGO_PKG_VERSION"));
+        let request = HttpRequest::new(HttpVerb::Post, url.clone(), PROBE_TIMEOUT).body(body);
+        let request = INITIALIZE_HEADERS.iter().try_fold(request, |request, (name, value)| request.header(name, value));
+        let bearer: Option<Redacted<String>> = account.and_then(|account| self.authorizer.as_ref()?.bearer(account));
+        let signed = bearer.is_some();
+        let request = request.and_then(|request| match bearer {
+            Some(token) => request.bearer(token),
+            None => Ok(request),
+        });
+        let Ok(request) = request else { return Verdict::Unknown };
+        let Ok(response) = self.http.exchange(&request) else { return Verdict::Failed };
+        match read_initialize_answer(response.status, response.header("content-type"), &response.body) {
+            ProbeAnswer::Answers => Verdict::Healthy,
+            ProbeAnswer::NotServing => Verdict::Failed,
+            // Without the credential the connector really sends, being asked for one says nothing.
+            ProbeAnswer::AsksForCredentials if signed || !sends_credentials => Verdict::NeedsAuth,
+            ProbeAnswer::AsksForCredentials => Verdict::Unknown,
+        }
+    }
+
+    /// Asks every connector of the package. One that fails decides before one that waits, and one
+    /// nobody can tell about keeps the package from being called healthy.
+    pub fn run(self) -> TestOutcome {
+        let verdicts: Vec<Verdict> = self.probes.iter().map(|probe| self.ask(probe)).collect();
+        let verdict = [Verdict::Failed, Verdict::NeedsAuth, Verdict::Unknown]
+            .into_iter()
+            .find(|verdict| verdicts.contains(verdict))
+            .unwrap_or(if verdicts.is_empty() { Verdict::Unknown } else { Verdict::Healthy });
+        let instances = self
+            .probes
+            .into_iter()
+            .zip(verdicts)
+            .filter(|(_, verdict)| *verdict == Verdict::Healthy)
+            .filter_map(|(probe, _)| match probe {
+                Probe::Instance { key, .. } => Some(key),
+                Probe::Http { .. } | Probe::OutOfReach => None,
+            })
+            .collect();
+        TestOutcome { key: self.key, verdict, instances }
+    }
+}
+
+// ── the host ─────────────────────────────────────────────────────────────────────────────────
+
+/// What waits for one window's consent.
+struct PendingConsent {
+    definition: Arc<PackageDefinition>,
+    notices: Vec<ConversionNotice>,
+    scope: LedgerScope,
+    subject: ConsentSubject,
+}
+
+enum ConsentSubject {
+    Catalog(Arc<CatalogPackage>),
+    Import(BTreeMap<String, Vec<u8>>),
+}
+
+/// The catalog this host last verified. The trust in it outlives a failed refresh.
+#[derive(Default)]
+struct CatalogShelf {
+    trust: Option<CatalogTrustState>,
+    packages: Vec<Arc<CatalogPackage>>,
+}
+
+/// Where the packages of the data root live.
+struct PackageRoots {
+    /// The engine data home the snapshot names as every package's plugin data root.
+    plugin_data: PathBuf,
+    packages: PathBuf,
+    runtime: PathBuf,
+    data_root: PathBuf,
 }
 
 /// Where the extensions ledger of the data root stands.
@@ -135,9 +691,8 @@ pub struct ExtensionsHost {
     ledger: Ledger,
     create: Box<dyn Fn() -> Result<PackagesDb, PackagesDbError> + Send>,
     snapshot: ExtensionRuntimeSnapshotStore,
-    /// The engine data home the snapshot names as every package's plugin data root; `None` when the
-    /// snapshot store lies outside a data root layout, and then nothing is published.
-    plugin_data: Option<PathBuf>,
+    /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
+    roots: Option<PackageRoots>,
     supervisor: HostCodeSupervisor,
     /// Quarantines the supervisor tripped that the ledger has not recorded yet; retried before the
     /// next change so a crashing package never stays live in the snapshot by accident.
@@ -147,6 +702,16 @@ pub struct ExtensionsHost {
     /// Content each package's committed row had when the current engine generation loaded it.
     loaded: HashMap<PackageKey, ContentDigest>,
     connectors: BTreeMap<PackageId, ConnectorFacts>,
+    /// Health the engine adapter reported, apart from what a test here found since.
+    reported: BTreeMap<PackageId, ConnectorHealth>,
+    /// The instances that answered a test of a package, which the shown health depends on.
+    instances: BTreeMap<PackageId, Vec<ResourceKey>>,
+    services: CustomizationServices,
+    runtime: Option<ConnectorRuntime>,
+    shelf: CatalogShelf,
+    consents: BTreeMap<WindowId, PendingConsent>,
+    /// Host-code attempts the engine asked for, as the ledger last recorded them.
+    attempts: HashMap<HostCodeAttemptId, HostCodeAttemptRecord>,
     /// The committed rows and their runtime snapshot as last read after a recovery or a commit.
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
@@ -161,16 +726,87 @@ struct Committed {
     trust: BTreeMap<ProjectId, TrustDecision>,
     /// Packages whose host code the user granted for their installed definition.
     host_code_granted: HashSet<PackageKey>,
+    /// Connector authorizations, with the installed package each row names. It names none once that
+    /// package was removed.
+    connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
+}
+
+/// The ledger key of a package as the runtime snapshot names it.
+fn key_of(package: &RuntimePackage) -> Option<PackageKey> {
+    let scope = match &package.scope {
+        RuntimeScope::Global => InstallScope::Global,
+        RuntimeScope::Project { scope_key, .. } => {
+            InstallScope::Project { project_id: ProjectId::new(scope_key.clone()).ok()? }
+        }
+    };
+    Some(PackageKey { id: PackageId::new(package.package_id.clone()).ok()?, scope })
+}
+
+/// `scopeKey` of a package key: the project's, or empty for a global one.
+fn scope_key(scope: &InstallScope) -> &str {
+    match scope {
+        InstallScope::Global => "",
+        InstallScope::Project { project_id } => project_id.as_str(),
+    }
+}
+
+/// The connectors `package` contributes and the user did not switch off.
+fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
+    let entries: Vec<Value> =
+        package.entries.iter().filter(|entry| entry.enabled).map(|entry| entry.entry.clone()).collect();
+    connector_definitions(&entries, &package.secrets)
+}
+
+const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
+    match endpoint {
+        ConnectorEndpoint::Http { .. } => ConnectorTransport::Http,
+        ConnectorEndpoint::Stdio { .. } => ConnectorTransport::Stdio,
+        ConnectorEndpoint::LocalApp { .. } => ConnectorTransport::LocalAppBundle,
+        ConnectorEndpoint::Container { .. } => ConnectorTransport::DockerContainer,
+    }
+}
+
+/// Writes `files` below `root`, whose name is the digest of what it holds: a file that is already
+/// there with the same content is left alone. Admission proved every path relative and contained.
+fn write_tree(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), CustomizationError> {
+    for (path, content) in files {
+        let target = root.join(path);
+        if matches!(read_raw(&target), Ok(RawReadOutcome::Bytes(held)) if held == *content) {
+            continue;
+        }
+        write_durable(&target, content, Confidentiality::Ordinary, &PlatformWriteHardening)
+            .map_err(CustomizationError::FilesUnwritten)?;
+    }
+    Ok(())
+}
+
+/// Puts the text of every live skill where `snapshot` tells the engine to read it, before the engine
+/// is told. A package whose files are not there contributes nothing to read and is left as it is.
+fn project_skills(snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), CustomizationError> {
+    let text = |entry: &RuntimeEntry, field: &str| entry.entry.get(field).and_then(Value::as_str).map(str::to_owned);
+    let sources = snapshot.packages.iter().flat_map(|package| {
+        let live = package.entries.iter().filter(|entry| entry.live());
+        let skills = live.filter(|entry| text(entry, "kind").as_deref() == Some("skill"));
+        skills.map(|entry| text(entry, "sourcePath").map(|path| Path::new(&package.package_root).join(path)))
+    });
+    // The snapshot lists one directory for each live skill, in this same order.
+    for (source, projected) in sources.zip(&snapshot.enabled_skill_dirs) {
+        let Some(source) = source else { continue };
+        let Ok(RawReadOutcome::Bytes(content)) = read_raw(&source) else { continue };
+        let file = BTreeMap::from([(String::from("SKILL.md"), content)]);
+        write_tree(Path::new(&projected.dir), &file)?;
+    }
+    Ok(())
 }
 
 fn content_of(package: &LedgerPackage) -> ContentDigest {
     package.content.unwrap_or_else(|| ContentDigest::new(package.manifest_digest))
 }
 
-/// The engine data home of the data root `snapshot` belongs to, in the storage the desktop
-/// composes (isolated under the data root).
-fn engine_data_home(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PathBuf> {
+/// The places of the data root `snapshot` belongs to, in the storage the desktop composes (isolated
+/// under the data root).
+fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoots> {
     let relative = Path::new(relative_path(LayoutKey::RuntimeSnapshot));
     let path = snapshot.path();
     if !path.ends_with(relative) {
@@ -185,7 +821,13 @@ fn engine_data_home(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PathBuf>
         roots: &EngineStorageRoots::IsolatedUnderDataRoot,
         database_override: None,
     };
-    resolve_engine_storage_paths(&input).ok().map(|paths| paths.data_home)
+    let paths = resolve_engine_storage_paths(&input).ok()?;
+    Some(PackageRoots {
+        plugin_data: paths.data_home,
+        packages: layout.path(LayoutKey::Packages).to_path_buf(),
+        runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
+        data_root: root.to_path_buf(),
+    })
 }
 
 /// The ledger's name for a supervisor trip.
@@ -231,18 +873,25 @@ impl ExtensionsHost {
             Ok(None) => Ledger::NotCreated,
             Err(error) => Ledger::Unavailable(error),
         };
-        let plugin_data = engine_data_home(&snapshot);
+        let roots = package_roots(&snapshot);
         let now = clock.now_utc();
         let mut host = Self {
             ledger,
             create,
             snapshot,
-            plugin_data,
+            roots,
             supervisor,
             unsaved: Vec::new(),
             last_seen: now,
             loaded: HashMap::new(),
             connectors: BTreeMap::new(),
+            reported: BTreeMap::new(),
+            instances: BTreeMap::new(),
+            services: CustomizationServices::default(),
+            runtime: None,
+            shelf: CatalogShelf::default(),
+            consents: BTreeMap::new(),
+            attempts: HashMap::new(),
             committed: Committed::default(),
             recovery: LedgerRecovery::default(),
         };
@@ -268,7 +917,7 @@ impl ExtensionsHost {
             }
         }
         // A store outside any data root layout has no engine data home to name.
-        let plugin_data = self.plugin_data.as_deref().ok_or(PackagesDbError::InvalidInput)?;
+        let plugin_data = &self.roots.as_ref().ok_or(PackagesDbError::InvalidInput)?.plugin_data;
         let unavailable = HashSet::new();
         let snapshot = db.runtime_snapshot(&RuntimeSnapshotInputs {
             plugin_data,
@@ -281,16 +930,15 @@ impl ExtensionsHost {
         for package in
             snapshot.packages.iter().filter(|package| package.grants.iter().any(|grant| grant == HOST_CODE_CAPABILITY))
         {
-            let id = PackageId::new(package.package_id.clone()).map_err(|_| PackagesDbError::Integrity)?;
-            let scope = match &package.scope {
-                RuntimeScope::Global => InstallScope::Global,
-                RuntimeScope::Project { scope_key, .. } => InstallScope::Project {
-                    project_id: ProjectId::new(scope_key.clone()).map_err(|_| PackagesDbError::Integrity)?,
-                },
-            };
-            host_code_granted.insert(PackageKey { id, scope });
+            host_code_granted.insert(key_of(package).ok_or(PackagesDbError::Integrity)?);
         }
-        Ok(Committed { packages, trust, host_code_granted, snapshot: Some(snapshot) })
+        // A record this build cannot read authorizes nothing; it stays in the ledger as it is.
+        let connections = db
+            .connections()?
+            .into_iter()
+            .filter_map(|row| Some((row.package, ConnectionRecordV1::read(&row.record_json).ok()?)))
+            .collect();
+        Ok(Committed { packages, trust, host_code_granted, connections, snapshot: Some(snapshot) })
     }
 
     /// Reads the committed rows again. A ledger that cannot be read is reported and the rows read
@@ -410,10 +1058,13 @@ impl ExtensionsHost {
 
     fn inputs(&self, package: &LedgerPackage) -> PackageRuntimeInputs {
         let has_connector = package.components.iter().any(|component| component.kind == LedgerComponentKind::Mcp);
-        let connector = if has_connector {
-            self.connectors.get(&package.key.id).map_or(ConnectorHealth::Starting, |facts| facts.health)
-        } else {
+        let connector = if !has_connector {
             ConnectorHealth::NotApplicable
+        } else if !self.unmet(&package.key).is_empty() {
+            // The ledger's own answer: whether an instance runs has no part in it.
+            ConnectorHealth::NeedsAuth
+        } else {
+            self.connector_facts(&package.key.id).map_or(ConnectorHealth::Starting, |facts| facts.health)
         };
         PackageRuntimeInputs {
             package: InstalledPackage {
@@ -447,18 +1098,27 @@ impl ExtensionsHost {
                 .iter()
                 .find(|row| row.package.id == package.key.id && row.package.scope == package.key.scope)
                 .map_or(PackageRuntimeState::Disabled, |row| row.state),
-            connector: self.connectors.get(&package.key.id).copied(),
+            connector: self.connector_facts(&package.key.id),
+            transport: self
+                .runtime_package(&package.key)
+                .and_then(|package| connectors_of(package).first().map(|connector| transport_of(&connector.endpoint))),
             quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
             awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
             package: package.clone(),
         });
-        ExtensionsView { packages: packages.collect() }
+        let consents = self.consents.iter().map(|(window, waiting)| {
+            let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
+            let definition = Arc::clone(&waiting.definition);
+            (*window, ConsentView { key, definition, notices: waiting.notices.clone() })
+        });
+        ExtensionsView { packages: packages.collect(), catalog: self.offered(), consents: consents.collect() }
     }
 
     /// Writes the runtime snapshot the ledger derived from the rows last read, which `proof` shows
     /// are committed.
     fn publish(&self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
         let snapshot = self.committed.snapshot.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        project_skills(snapshot)?;
         self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)
     }
 
@@ -486,21 +1146,43 @@ impl ExtensionsHost {
     /// its definition must pass `PluginPackageV2` admission and the row is derived from it, so a
     /// refused package never reaches, or creates, the ledger.
     pub fn install(&mut self, install: &PackageInstall, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.install_with(install, &[], at)
+    }
+
+    /// [`Self::install`] of a package whose files are written in the same transaction: until it
+    /// commits no row names them, and the next recovery removes what a crash left behind.
+    fn install_with(
+        &mut self,
+        install: &PackageInstall,
+        trees: &[(PathBuf, &BTreeMap<String, Vec<u8>>)],
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
         self.observe(at);
-        let record = admit(install).map_err(CustomizationError::Refused)?;
+        let mut record = admit(install).map_err(CustomizationError::Refused)?;
         self.save_quarantines(at).ok();
+        let key = PackageKey { id: record.package_id.clone(), scope: record.scope.install_scope() };
+        if let Some(previous) = self.committed.packages.iter().find(|row| row.key == key) {
+            // An update keeps the components the user switched; host code follows its consent.
+            for component in record.components.iter_mut().filter(|own| own.kind != LedgerComponentKind::HostPlugin) {
+                if let Some(held) = previous.components.iter().find(|held| held.entry_id == component.entry_id) {
+                    component.enabled = held.enabled;
+                }
+            }
+        }
         let db = self.db(at)?;
         let prepared = db.begin(TxOp::Install, at)?;
-        let committed = match db.install_package_tx(&prepared, &record, at) {
+        let written = trees.iter().try_for_each(|(root, files)| write_tree(root, files));
+        let committed = match written.and_then(|()| Ok(db.install_package_tx(&prepared, &record, at)?)) {
             Ok(committed) => committed,
             Err(error) => {
                 // The prepared entry is rolled back; nothing it would have written is visible.
                 db.abort(&prepared, at).ok();
-                return Err(error.into());
+                return Err(error);
             }
         };
         // The new rows carry no trip: the replaced version's quarantine no longer applies.
         self.supervisor.package_upgraded(&record.package_id);
+        self.forget_connector(&record.package_id);
         self.settle(committed, at)
     }
 
@@ -516,6 +1198,9 @@ impl ExtensionsHost {
         for owed in db.recover_incomplete_transactions(at)?.pending {
             self.settle(owed, at)?;
         }
+        if !enabled {
+            self.forget_connector(&key.id);
+        }
         Ok(())
     }
 
@@ -525,6 +1210,7 @@ impl ExtensionsHost {
         self.observe(at);
         self.save_quarantines(at).ok();
         let committed = self.db(at)?.uninstall_package_tx(key, at)?;
+        self.forget_connector(&key.id);
         self.settle(committed, at)
     }
 
@@ -570,9 +1256,24 @@ impl ExtensionsHost {
     /// quarantine is recorded in the ledger and the snapshot republished at once, so the engine
     /// stops loading the package now and after a restart.
     pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
+        self.record_crash(report, clock, None)
+    }
+
+    /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
+    fn record_crash(
+        &mut self,
+        report: &CrashReport,
+        clock: &dyn ClockPort,
+        reason_given: Option<HostCodeTripReason>,
+    ) -> Vec<SupervisorEvent> {
         let at = clock.now_utc();
         self.observe(at);
         let events = self.supervisor.report_crash(report, clock);
+        for event in &events {
+            if let SupervisorEvent::AttemptFailed { attempt, .. } = event {
+                self.record_phase(attempt, HostCodePhase::Failed).ok();
+            }
+        }
         for event in &events {
             let SupervisorEvent::PackageQuarantined {
                 package,
@@ -593,7 +1294,7 @@ impl ExtensionsHost {
             for key in self.host_code_keys(package) {
                 self.unsaved.push(HostCodeQuarantine {
                     package: key,
-                    reason: ledger_reason(*reason),
+                    reason: reason_given.unwrap_or(ledger_reason(*reason)),
                     attempts: attempts.clone(),
                     at: *tripped_at,
                 });
@@ -625,7 +1326,882 @@ impl ExtensionsHost {
     }
 
     pub fn report_connector(&mut self, id: PackageId, facts: ConnectorFacts) {
+        // The engine speaks for its own instance; one a test here started no longer decides.
+        self.instances.remove(&id);
+        self.reported.insert(id.clone(), facts.health);
         self.connectors.insert(id, facts);
+    }
+
+    // ── services and the catalog ─────────────────────────────────────────────────────────────
+
+    /// Connects what the Customization Center needs from outside; `runtime` runs the connectors of
+    /// this computer when there is a launcher for them.
+    pub fn connect(&mut self, services: CustomizationServices, runtime: Option<ConnectorRuntime>) {
+        let trust = services.catalog.as_ref().map(|source| CatalogTrustState::new(source.roots.clone()));
+        self.shelf = CatalogShelf { trust, packages: Vec::new() };
+        self.services = services;
+        self.runtime = runtime;
+    }
+
+    /// Takes over what `previous` was connected to. Its connector instances worked for the ledger
+    /// that closes with it, so they end.
+    pub(super) fn take_over(&mut self, previous: &mut Self) {
+        self.services = previous.services.clone();
+        self.shelf = std::mem::take(&mut previous.shelf);
+        self.runtime = previous.runtime.take();
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|_| true);
+        }
+    }
+
+    /// What a refresh asks the published catalog for.
+    pub fn catalog_fetch(&self) -> Result<CatalogFetch, CustomizationError> {
+        match (&self.services.catalog, &self.shelf.trust) {
+            (Some(source), Some(trust)) => {
+                Ok(CatalogFetch { http: Arc::clone(&self.services.http), source: source.clone(), trust: trust.clone() })
+            }
+            _ => Err(CustomizationError::NotConnected("plugin catalog")),
+        }
+    }
+
+    /// Verifies a fetched publication, records how far it went and offers its packages. One that is
+    /// refused leaves the packages offered before; a newer revocation or deny-list in it holds.
+    pub fn accept_catalog(
+        &mut self,
+        candidate: &CatalogCandidate,
+        clock: &dyn ClockPort,
+    ) -> Result<(), CustomizationError> {
+        let at = clock.now_utc();
+        self.observe(at);
+        let (Some(source), Some(mut trust)) = (self.services.catalog.clone(), self.shelf.trust.clone()) else {
+            return Err(CustomizationError::NotConnected("plugin catalog"));
+        };
+        let marks = LedgerMarks { db: self.db(at)?, at, refused: Mutex::new(None) };
+        let set = trust.advance(candidate, clock, source.verifier.as_ref(), &marks);
+        let refused = *lock(&marks.refused);
+        self.shelf.trust = Some(trust);
+        let set = set.map_err(|error| refused.map_or(CustomizationError::CatalogUntrusted(error), Into::into))?;
+        let catalog = PluginCatalog::read(&set.payload.body, &set.metadata.target.catalog_version)
+            .map_err(CustomizationError::CatalogUnreadable)?;
+        self.shelf.packages = catalog.packages.into_iter().map(Arc::new).collect();
+        Ok(())
+    }
+
+    fn is_withdrawn(&self, definition: &PackageDefinition) -> bool {
+        let advisories: Option<&CatalogAdvisoriesV1> =
+            self.shelf.trust.as_ref().and_then(|trust| trust.committed_advisories()).map(|held| &held.document);
+        advisories.is_some_and(|advisories| {
+            advisories.denying_package(&definition.id, &definition.content, &definition.file_digests()).is_some()
+        })
+    }
+
+    /// The catalog without what is withdrawn and what is installed as it stands. A package whose code
+    /// waits for the user's consent stays: installing it is how the user is asked.
+    fn offered(&self) -> Vec<Arc<CatalogPackage>> {
+        let installed = |definition: &PackageDefinition| {
+            self.committed.packages.iter().any(|row| {
+                row.key.id == definition.id
+                    && row.key.scope == InstallScope::Global
+                    && row.manifest_digest == definition.digest
+                    && self.consent_of(row) != McpSkillConsentState::Pending
+            })
+        };
+        let offers = self.shelf.packages.iter();
+        offers.filter(|offer| !installed(&offer.definition) && !self.is_withdrawn(&offer.definition)).cloned().collect()
+    }
+
+    // ── installing ───────────────────────────────────────────────────────────────────────────
+
+    /// Starts the install of a catalog package for `window`. One that runs its own code waits for the
+    /// user's agreement to exactly this definition (ADR-040#host-code). `open` are the windows there
+    /// are; what a closed one was asked is dropped.
+    pub fn request_install(
+        &mut self,
+        window: WindowId,
+        open: &BTreeSet<WindowId>,
+        id: &PackageId,
+        scope: LedgerScope,
+    ) -> Result<InstallStep, CustomizationError> {
+        let offer = self.shelf.packages.iter().find(|offer| &offer.definition.id == id);
+        let package = offer.cloned().ok_or(CustomizationError::NotOffered)?;
+        if self.is_withdrawn(&package.definition) {
+            return Err(CustomizationError::Withdrawn);
+        }
+        if !package.definition.host_code {
+            return Ok(self.fetch(package, scope, false));
+        }
+        let definition = Arc::new(package.definition.clone());
+        let subject = ConsentSubject::Catalog(package);
+        self.ask(window, open, PendingConsent { definition, notices: Vec::new(), scope, subject });
+        Ok(InstallStep::AwaitsConsent)
+    }
+
+    /// Asks `window` to agree to a plugin converted from another ecosystem. Nothing of it is written
+    /// before (ADR-023#import).
+    pub fn request_import(
+        &mut self,
+        window: WindowId,
+        open: &BTreeSet<WindowId>,
+        plugin: ConvertedPlugin,
+        scope: LedgerScope,
+    ) -> Result<(), CustomizationError> {
+        let accepted = plugin.accept().map_err(CustomizationError::Import)?;
+        let subject = ConsentSubject::Import(accepted.files);
+        let definition = Arc::new(accepted.definition);
+        self.ask(window, open, PendingConsent { definition, notices: accepted.notices, scope, subject });
+        Ok(())
+    }
+
+    fn ask(&mut self, window: WindowId, open: &BTreeSet<WindowId>, waiting: PendingConsent) {
+        self.consents.retain(|asked, _| open.contains(asked));
+        self.consents.insert(window, waiting);
+    }
+
+    fn fetch(&self, package: Arc<CatalogPackage>, scope: LedgerScope, consented: bool) -> InstallStep {
+        InstallStep::Fetch(PackageFetch { http: Arc::clone(&self.services.http), package, scope, consented })
+    }
+
+    /// The user of `window` agreed to the definition `digest` names. Anything else that waits there
+    /// by now is not what they agreed to.
+    pub fn allow_consent(
+        &mut self,
+        window: WindowId,
+        digest: &Sha256Digest,
+    ) -> Result<InstallStep, CustomizationError> {
+        if self.consents.get(&window).is_none_or(|waiting| waiting.definition.digest != *digest) {
+            return Err(CustomizationError::ConsentChanged);
+        }
+        let Some(PendingConsent { definition, scope, subject, .. }) = self.consents.remove(&window) else {
+            return Err(CustomizationError::ConsentChanged);
+        };
+        Ok(match subject {
+            ConsentSubject::Catalog(package) => self.fetch(package, scope, true),
+            ConsentSubject::Import(files) => {
+                let definition = Arc::unwrap_or_clone(definition);
+                let from_catalog = false;
+                InstallStep::Ready(Box::new(PackageFiles { definition, files, scope, consented: true, from_catalog }))
+            }
+        })
+    }
+
+    pub fn dismiss_consent(&mut self, window: WindowId) {
+        self.consents.remove(&window);
+    }
+
+    /// Installs a package whose files are here: they are checked against its definition, the
+    /// definition is admitted, and files and rows land in one ledger transaction.
+    pub fn install_files(&mut self, package: PackageFiles, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        let PackageFiles { definition, files, scope, consented, from_catalog } = package;
+        // A deny-list may have arrived while the files were on their way.
+        if self.is_withdrawn(&definition) {
+            return Err(CustomizationError::Withdrawn);
+        }
+        verify_files(&definition, &files).map_err(CustomizationError::Import)?;
+        let value: Value = serde_json::from_str(&definition.json)
+            .map_err(|_| CustomizationError::Refused(InstallRefusal::Unreadable("definition")))?;
+        let (runtime, source_key) = if definition.host_code {
+            let source = host_code::source_key(&value).ok_or(HostCodeRefusal::SourceUnknown);
+            let source = source.map_err(CustomizationError::HostCode)?;
+            let runtime = host_code::prepare_runtime(&value, &files).map_err(CustomizationError::HostCode)?;
+            (Some(runtime), Some(source))
+        } else {
+            (None, None)
+        };
+        let key = PackageKey { id: definition.id.clone(), scope: scope.install_scope() };
+        let previous = self.committed.packages.iter().find(|row| row.key == key);
+        let grants = source_key.iter().filter(|_| consented).map(|source| GrantRecord {
+            capability: HOST_CODE_CAPABILITY.to_owned(),
+            source_key: Some(source.clone()),
+        });
+        let install = PackageInstall {
+            package_id: definition.id.clone(),
+            manifest_json: definition.json.clone(),
+            manifest_digest: definition.digest,
+            materialization: Materialization::Copy { content: definition.content },
+            desired_state: if previous.is_none_or(|row| row.enabled) {
+                DesiredState::Enabled
+            } else {
+                DesiredState::Disabled
+            },
+            install_metadata_json: from_catalog.then(|| {
+                json!({ "installChannel": { "kind": "catalog", "catalogId": definition.id.as_str() } }).to_string()
+            }),
+            preinstalled: scope == LedgerScope::Global
+                && PREINSTALL_SEED.contains(&definition.id.as_str())
+                && !self.is_tombstoned(&definition.id)?,
+            components: definition
+                .entries
+                .iter()
+                .map(|entry| ComponentRecord {
+                    kind: ledger_kind(entry.kind),
+                    name: entry.name.clone(),
+                    entry_id: entry.id.clone(),
+                    // Admission derives the digest and the switch from the definition.
+                    component_digest: definition.digest,
+                    enabled: true,
+                    policy_resources_json: None,
+                    runtime: runtime
+                        .as_ref()
+                        .filter(|_| entry.kind == LedgerEntryKind::HostPlugin)
+                        .map(|runtime| runtime.digest),
+                })
+                .collect(),
+            grants: grants.collect(),
+            source_key,
+            scope,
+        };
+        let roots = self.roots.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let mut trees = vec![(roots.packages.join(definition.content.digest().to_hex()), &files)];
+        if let Some(runtime) = &runtime {
+            trees.push((roots.runtime.join(runtime.digest.digest().to_hex()), &runtime.files));
+        }
+        self.install_with(&install, &trees, at)
+    }
+
+    // ── connectors ───────────────────────────────────────────────────────────────────────────
+
+    /// The committed package of `key` as the engine sees it.
+    fn runtime_package(&self, key: &PackageKey) -> Option<&RuntimePackage> {
+        let packages = self.committed.snapshot.as_ref()?.packages.iter();
+        packages.into_iter().find(|package| {
+            package.package_id == key.id.as_str() && key_of(package).is_some_and(|own| own.scope == key.scope)
+        })
+    }
+
+    /// The authorizations the ledger holds for the package of `key`, also from before it was removed
+    /// and installed again.
+    fn connections_of(&self, key: &PackageKey) -> Vec<ConnectionRecordV1> {
+        let own = |(package, record): &&(Option<PackageKey>, ConnectionRecordV1)| match package {
+            Some(package) => package == key,
+            None => record.was_made_for(&key.id, &key.scope),
+        };
+        self.committed.connections.iter().filter(own).map(|(_, record)| record.clone()).collect()
+    }
+
+    /// The connectors of the package that wait for something, and for what.
+    fn unmet(&self, key: &PackageKey) -> Vec<(ConnectorDefinition, ConnectorNeeds)> {
+        let Some(package) = self.runtime_package(key) else { return Vec::new() };
+        let connections = self.connections_of(key);
+        let connectors = connectors_of(package).into_iter().filter_map(|connector| {
+            let held = package.secret_refs.keys();
+            let needs = outstanding(&connector.entry_id, &connector.needs, held, &connections, self.last_seen);
+            (!needs.is_empty()).then_some((connector, needs))
+        });
+        connectors.collect()
+    }
+
+    /// The last health known of a connector. One that answered through an instance which was
+    /// reclaimed since is dormant, not failed and not unauthorized (ADR-059#runtime).
+    fn connector_facts(&self, id: &PackageId) -> Option<ConnectorFacts> {
+        let facts = *self.connectors.get(id)?;
+        let reclaimed = facts.health == ConnectorHealth::Connected
+            && self.runtime.as_ref().is_some_and(|runtime| {
+                self.instances.get(id).is_some_and(|keys| keys.iter().any(|key| !runtime.runs(key)))
+            });
+        Some(if reclaimed { ConnectorFacts { health: ConnectorHealth::Dormant, ..facts } } else { facts })
+    }
+
+    /// Drops what was observed of a package's connector and ends its instances: what they were
+    /// started from is replaced or switched off. Its authorization stays.
+    fn forget_connector(&mut self, id: &PackageId) {
+        self.connectors.remove(id);
+        self.reported.remove(id);
+        self.instances.remove(id);
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|launch| launch.package.package_id == id.as_str());
+        }
+    }
+
+    /// The sign-in the package's connector waits for, ready to be asked of the user.
+    pub fn authorization(&self, key: &PackageKey) -> Result<PendingAuthorization, CustomizationError> {
+        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+        let request = |connector: &ConnectorDefinition, login: LoginNeed| AuthorizationRequest {
+            package: key.id.clone(),
+            entry_id: connector.entry_id.clone(),
+            connector: connector.name.clone(),
+            login,
+        };
+        let unmet = self.unmet(key);
+        let declared = unmet.iter().find_map(|(connector, needs)| Some(request(connector, needs.login.clone()?)));
+        let request = match declared {
+            Some(request) => request,
+            None if !unmet.is_empty() => return Err(CustomizationError::SecretsMissing),
+            // The server itself refused what is held, or asks for a sign-in nobody announced.
+            None if self.connectors.get(&key.id).is_some_and(|facts| facts.health == ConnectorHealth::NeedsAuth) => {
+                let asked = connectors_of(package).into_iter().find_map(|connector| {
+                    let ConnectorEndpoint::Http { url: Some(server_url), .. } = connector.endpoint.clone() else {
+                        return None;
+                    };
+                    let digest = Sha256Digest::hash_bytes(server_url.as_bytes()).to_hex();
+                    let unannounced = LoginNeed { service_id: format!("server-{}", &digest[..16]), server_url };
+                    Some(request(&connector, connector.needs.login.clone().unwrap_or(unannounced)))
+                });
+                asked.ok_or(CustomizationError::NothingToAuthorize)?
+            }
+            None => return Err(CustomizationError::NothingToAuthorize),
+        };
+        let authorizer =
+            self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
+        Ok(PendingAuthorization { authorizer, key: key.clone(), request })
+    }
+
+    /// Records a finished sign-in in the ledger. The credential stays with the authorizer.
+    pub fn record_authorization(
+        &mut self,
+        granted: GrantedAuthorization,
+        at: UtcTimestamp,
+    ) -> Result<(), CustomizationError> {
+        self.observe(at);
+        let GrantedAuthorization { key, request, account } = granted;
+        // The package may have been removed while the user was signing in.
+        self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        let record = ConnectionRecordV1::ready(account, (&key.id, &key.scope), &request.entry_id, at)?;
+        if !record.authorizes(&request.entry_id, &request.login, at) {
+            // An account of another service, or one that is over already, connects nothing.
+            return Err(AuthorizationFailure::Refused.into());
+        }
+        let previous = self.committed.connections.iter().find(|(_, held)| held.id() == record.id());
+        let record = match previous {
+            Some((_, held)) => record.renewing(held),
+            None => record,
+        };
+        let row = ConnectionRecord {
+            connection_id: record.id().to_owned(),
+            package: Some(key.clone()),
+            record_json: record.to_json(),
+        };
+        self.db(at)?.upsert_connection_tx(&row, at)?;
+        // Whatever was observed was observed without this authorization.
+        self.forget_connector(&key.id);
+        self.reload()
+    }
+
+    /// What a test of the package's connectors asks, for `window` with `project` open.
+    pub fn connection_test(
+        &self,
+        key: &PackageKey,
+        window: WindowId,
+        project: Option<&(WorkspaceId, CanonicalDirectory)>,
+    ) -> Result<ConnectionTest, CustomizationError> {
+        let package = self.runtime_package(key).ok_or(DomainError::NotInstalled)?;
+        if !self.unmet(key).is_empty() {
+            return Err(CustomizationError::AwaitsAuthorization);
+        }
+        let connections = self.connections_of(key);
+        let probes = connectors_of(package)
+            .into_iter()
+            .map(|connector| self.probe(key, package, connector, &connections, project))
+            .collect();
+        Ok(ConnectionTest {
+            http: Arc::clone(&self.services.http),
+            authorizer: self.services.authorizer.clone(),
+            runtime: self.runtime.clone(),
+            window,
+            key: key.clone(),
+            probes,
+        })
+    }
+
+    fn probe(
+        &self,
+        key: &PackageKey,
+        package: &RuntimePackage,
+        connector: ConnectorDefinition,
+        connections: &[ConnectionRecordV1],
+        project: Option<&(WorkspaceId, CanonicalDirectory)>,
+    ) -> Probe {
+        let account = connector.needs.login.as_ref().and_then(|login| {
+            connections.iter().find(|record| record.authorizes(&connector.entry_id, login, self.last_seen))
+        });
+        if let ConnectorEndpoint::Http { url, event_stream } = &connector.endpoint {
+            let sent_headers = package
+                .entries
+                .iter()
+                .find(|entry| entry.entry.get("id").and_then(Value::as_str) == Some(connector.entry_id.as_str()))
+                .and_then(|entry| entry.entry.get("headers")?.as_object())
+                .is_some_and(|headers| !headers.is_empty());
+            return match url.as_deref().map(HttpUrl::parse) {
+                Some(Ok(url)) if !event_stream => Probe::Http {
+                    url,
+                    account: account.map(|record| record.account().clone()),
+                    sends_credentials: sent_headers || !connector.needs.is_empty(),
+                },
+                _ => Probe::OutOfReach,
+            };
+        }
+        // The engine runs this one already: a second instance would be a duplicate, and what the
+        // engine says of its own is the answer.
+        if self.reported.get(&key.id) == Some(&ConnectorHealth::Connected) {
+            return Probe::OutOfReach;
+        }
+        let identity = json!([key.id.as_str(), scope_key(&key.scope), connector.entry_id]).to_string();
+        let account = account.map_or("none", ConnectionRecordV1::id).to_owned();
+        let launch =
+            ConnectorLaunch { package: package.clone(), connector, directory: project.map(|(_, path)| path.clone()) };
+        match self.instance_key(&launch, &identity, &account, project.map(|(workspace, _)| workspace)) {
+            Some(key) => Probe::Instance { key, launch: Box::new(launch) },
+            None => Probe::OutOfReach,
+        }
+    }
+
+    /// The identity of a connector's one instance: the same definition, authorization and workspace
+    /// share it, anything else is another one.
+    fn instance_key(
+        &self,
+        launch: &ConnectorLaunch,
+        identity: &str,
+        account: &str,
+        workspace: Option<&WorkspaceId>,
+    ) -> Option<ResourceKey> {
+        let base = KeyBase {
+            config_revision: KeyPart::Known(RevisionToken::from_digest(launch.package.manifest_digest)),
+            ..KeyBase::local(crate::BUILD_CHANNEL, DataRootKey::of_path(&self.roots.as_ref()?.data_root))
+        };
+        let workspace = workspace.map_or("no-workspace", WorkspaceId::as_str);
+        let key = if matches!(launch.connector.endpoint, ConnectorEndpoint::Container { .. }) {
+            let scope = [
+                (ScopeField::WorkspaceId, workspace),
+                (ScopeField::Target, identity),
+                (ScopeField::TaskScope, account),
+            ];
+            ResourceKey::new(ResourceKind::Container, base, &scope)
+        } else {
+            let scope = [
+                (ScopeField::WorkspaceId, workspace),
+                (ScopeField::ConnectorId, identity),
+                (ScopeField::AuthScope, account),
+            ];
+            ResourceKey::new(ResourceKind::Connection, base, &scope)
+        };
+        key.ok()
+    }
+
+    /// Records what a test found. Without a verdict of its own the engine's last report answers; a
+    /// connector nobody can tell about is refused by name rather than called failed.
+    pub fn record_test(&mut self, outcome: TestOutcome) -> Result<Verdict, CustomizationError> {
+        let TestOutcome { key, verdict, instances } = outcome;
+        let package = self.runtime_package(&key).ok_or(DomainError::NotInstalled)?;
+        let transport = connectors_of(package).first().map(|connector| transport_of(&connector.endpoint));
+        let transport = transport.ok_or(CustomizationError::Untestable)?;
+        let verdict = match (verdict, self.reported.get(&key.id)) {
+            (Verdict::Unknown, Some(ConnectorHealth::Connected)) => Verdict::Healthy,
+            (Verdict::Unknown, Some(ConnectorHealth::Failed)) => Verdict::Failed,
+            (Verdict::Unknown, Some(ConnectorHealth::NeedsAuth)) => Verdict::NeedsAuth,
+            (verdict, _) => verdict,
+        };
+        let health = match verdict {
+            Verdict::Healthy => ConnectorHealth::Connected,
+            Verdict::Failed => ConnectorHealth::Failed,
+            Verdict::NeedsAuth => ConnectorHealth::NeedsAuth,
+            Verdict::Unknown => return Err(CustomizationError::Untestable),
+        };
+        self.instances.insert(key.id.clone(), instances);
+        self.connectors.insert(key.id, ConnectorFacts { transport, health });
+        Ok(verdict)
+    }
+
+    /// Reclaims the connector instances nobody used for their idle limit. Returns whether this host
+    /// runs any. It never waits: an instance that ends does so on its own thread.
+    pub fn reclaim_idle_connectors(&self) -> bool {
+        let Some(runtime) = &self.runtime else { return false };
+        runtime.registry.tick();
+        !self.instances.is_empty()
+    }
+
+    // ── what the engine asks ─────────────────────────────────────────────────────────────────
+
+    /// What the engine may load of the project at `directory`: nothing executable of `sections`
+    /// unless the user trusts exactly this project (ADR-049#project-trust).
+    pub fn project_config_view(
+        &self,
+        directory: &CanonicalDirectory,
+        sections: ProjectConfigSections,
+    ) -> ProjectConfigViewReply {
+        ProjectConfigViewReply::new(directory.clone(), self.trusts(directory.as_str()), sections)
+    }
+
+    fn trusts(&self, directory: &str) -> bool {
+        let decisions = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.project_trust);
+        decisions.into_iter().any(|trust| trust.project_path == directory && trust.decision == TrustDecision::Trusted)
+    }
+
+    /// Admits one load of a package's host code, or says why not, and records the attempt so a crash
+    /// can be put down to it.
+    pub fn host_code_begin(
+        &mut self,
+        generation: EngineGeneration,
+        request: &HostCodeBeginRequest,
+        at: UtcTimestamp,
+    ) -> HostCodeBeginReply {
+        self.observe(at);
+        match self.admit_host_code(generation, request, at) {
+            Ok(attempt) => HostCodeBeginReply::admitted(attempt),
+            Err(reason) => HostCodeBeginReply::refused(reason),
+        }
+    }
+
+    fn admit_host_code(
+        &mut self,
+        generation: EngineGeneration,
+        request: &HostCodeBeginRequest,
+        at: UtcTimestamp,
+    ) -> Result<HostCodeAttemptId, HostCodeError> {
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let named = |package: &&RuntimePackage| {
+            package.package_id == request.package_id.as_str()
+                && key_of(package).is_some_and(|key| scope_key(&key.scope) == request.scope_key)
+        };
+        // Only code the user granted for the installed definition is in the snapshot at all.
+        let package = packages.into_iter().find(named).ok_or(HostCodeError::ConsentRequired)?;
+        let key = key_of(package).ok_or(HostCodeError::ConsentRequired)?;
+        let entry = package
+            .entries
+            .iter()
+            .find(|entry| entry.entry.get("id").and_then(Value::as_str) == Some(request.entry_id.as_str()))
+            .ok_or(HostCodeError::ConsentRequired)?;
+        let binding = entry.host_code.as_ref().ok_or(HostCodeError::ConsentRequired)?;
+        if entry.tripped || matches!(self.supervisor.quarantine_state(&key.id), QuarantineState::Tripped { .. }) {
+            return Err(HostCodeError::Quarantined);
+        }
+        if !entry.enabled {
+            return Err(HostCodeError::ConsentRequired);
+        }
+        if let RuntimeScope::Project { project_path, .. } = &package.scope
+            && (project_path != request.directory.as_str() || !self.trusts(project_path))
+        {
+            return Err(HostCodeError::ProjectUntrusted);
+        }
+        let runtime = match (binding, &request.digest) {
+            (
+                HostCodeBinding::Copy { runtime_digest, load_target, .. },
+                HostCodeDigest::Pinned { runtime_digest: asked },
+            ) if runtime_digest == asked
+                && matches!(read_raw(&Path::new(load_target).join(LOAD_SHIM)), Ok(RawReadOutcome::Bytes(_))) =>
+            {
+                *asked
+            }
+            (HostCodeBinding::Copy { .. }, _) => return Err(HostCodeError::IntegrityMismatch),
+            (HostCodeBinding::Link { .. }, HostCodeDigest::Observed { entry_digest }) => *entry_digest,
+            (HostCodeBinding::Link { .. }, HostCodeDigest::Pinned { .. }) => return Err(HostCodeError::SourceChanged),
+        };
+        let identity = json!([
+            generation.get(),
+            request.request_id.as_str(),
+            request.package_id.as_str(),
+            request.scope_key,
+            request.entry_id,
+            at.epoch_millis()
+        ]);
+        let attempt = format!("hca_{}", Sha256Digest::hash_bytes(identity.to_string().as_bytes()).to_hex());
+        let attempt = HostCodeAttemptId::new(attempt).map_err(|_| HostCodeError::RuntimeUnavailable)?;
+        let record = HostCodeAttemptRecord {
+            attempt: attempt.clone(),
+            package: key.clone(),
+            entry_id: request.entry_id.clone(),
+            directory: request.directory.clone(),
+            generation,
+            runtime: ContentDigest::new(runtime),
+            started_at: at,
+            phase: HostCodePhase::Importing,
+        };
+        self.save_quarantines(at).ok();
+        let db = self.db(at).map_err(|_| HostCodeError::TransactionFailed)?;
+        db.record_host_code_attempt_tx(&record).map_err(|_| HostCodeError::TransactionFailed)?;
+        self.attempts.insert(attempt.clone(), record);
+        let begun = BeginAttempt { attempt_id: attempt.clone(), package_id: key.id, generation, started_at: at };
+        if let Err(refused) = self.supervisor.begin_attempt(begun) {
+            self.record_phase(&attempt, HostCodePhase::PlannedStop).ok();
+            return Err(match refused {
+                SupervisorError::Quarantined => HostCodeError::Quarantined,
+                _ => HostCodeError::RuntimeUnavailable,
+            });
+        }
+        Ok(attempt)
+    }
+
+    /// Records the next phase of an attempt the engine asked for.
+    fn record_phase(&mut self, attempt: &HostCodeAttemptId, phase: HostCodePhase) -> Result<(), CustomizationError> {
+        let Some(mut record) = self.attempts.get(attempt).cloned() else { return Ok(()) };
+        record.phase = phase;
+        let at = self.last_seen;
+        self.db(at)?.record_host_code_attempt_tx(&record)?;
+        if matches!(phase, HostCodePhase::Failed | HostCodePhase::PlannedStop) {
+            self.attempts.remove(attempt);
+        } else {
+            self.attempts.insert(attempt.clone(), record);
+        }
+        Ok(())
+    }
+
+    /// How a load ended, as the engine reports it. A load that failed quarantines the package at
+    /// once; `ok` is whether the outcome was taken.
+    pub fn host_code_settle(
+        &mut self,
+        generation: EngineGeneration,
+        request: &HostCodeSettleRequest,
+        clock: &dyn ClockPort,
+    ) -> HostCodeSettleReply {
+        self.observe(clock.now_utc());
+        let attempt = &request.attempt_id;
+        if self.attempts.get(attempt).is_none_or(|record| record.generation != generation) {
+            return HostCodeSettleReply { ok: false };
+        }
+        let ok = match &request.outcome {
+            HostCodeOutcome::SetupComplete => {
+                self.supervisor.import_settled(attempt, clock).is_ok()
+                    && self.record_phase(attempt, HostCodePhase::Active).is_ok()
+            }
+            HostCodeOutcome::LoadFailed { reason, .. } => {
+                let reason = match reason {
+                    HostCodeLoadFailure::LoadFailed => HostCodeTripReason::LoadFailed,
+                    HostCodeLoadFailure::ReservedId => HostCodeTripReason::ReservedId,
+                };
+                let report =
+                    CrashReport { generation, attempt: Some(attempt.clone()), reason: TripReason::ImportCrash };
+                !self.record_crash(&report, clock, Some(reason)).is_empty() && self.unsaved.is_empty()
+            }
+        };
+        HostCodeSettleReply { ok }
+    }
+
+    /// The texts of an installed package: the catalog's when it lists this very definition.
+    fn texts(&self, package: &LedgerPackage, language: &str) -> (String, String) {
+        let listed = self.shelf.packages.iter().find(|offer| offer.definition.digest == package.manifest_digest);
+        if let Some(offer) = listed {
+            let text = offer.definition.text(language);
+            return (text.name.clone(), text.description.clone());
+        }
+        let name = self.runtime_package(&package.key).map_or(package.key.id.as_str(), |package| &package.name);
+        (name.to_owned(), String::new())
+    }
+
+    /// `none`, or the names of the secrets a package's connectors take, never their values.
+    fn authorization_word(connectors: &[ConnectorDefinition]) -> String {
+        let names: BTreeSet<&str> =
+            connectors.iter().flat_map(|connector| &connector.needs.secrets).map(String::as_str).collect();
+        if names.is_empty() {
+            return String::from("none");
+        }
+        format!("secret:{}", names.into_iter().collect::<Vec<_>>().join(","))
+    }
+
+    /// What is installed and what can be, as the engine's own tools list it for `request`.
+    pub fn hub_view(&self, request: &HubViewRequest, language: &str) -> HubViewReply {
+        let mut warnings = Vec::new();
+        if let Ledger::Unavailable(error) = &self.ledger {
+            warnings.push(format!("package ledger unreadable: {error}"));
+        }
+        if self.shelf.packages.is_empty() {
+            warnings.push(String::from("catalog unavailable: it was not refreshed since the app started"));
+        }
+        let view = self.view();
+        let reason = |code, detail: Option<&str>| Some(HubStateReason { code, detail: detail.map(str::to_owned) });
+        let installed = view.packages.iter().map(|row| {
+            let package = &row.package;
+            let elsewhere = package.project_path.as_ref().is_some_and(|path| path.as_str() != request.directory);
+            let (state, state_reason) = match row.state {
+                PackageRuntimeState::Disabled => (HubStateWord::Installed, reason(HubReasonCode::Disabled, None)),
+                _ if elsewhere => (
+                    HubStateWord::Installed,
+                    reason(HubReasonCode::NotLoaded, Some("This package applies to another project")),
+                ),
+                PackageRuntimeState::Active => (HubStateWord::Available, None),
+                PackageRuntimeState::PendingReload => {
+                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadWaiting, None))
+                }
+                PackageRuntimeState::NeedsAuth => {
+                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs authorization")))
+                }
+                PackageRuntimeState::NeedsConsent => {
+                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs the user's consent")))
+                }
+                PackageRuntimeState::Quarantined(_) => {
+                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("stopped after crashes")))
+                }
+            };
+            let (display_name, description) = self.texts(package, language);
+            let connectors = self.runtime_package(&package.key).map(connectors_of).unwrap_or_default();
+            HubViewRow {
+                id: package.key.id.as_str().to_owned(),
+                scope: Some(match package.key.scope {
+                    InstallScope::Global => HubRowScope::Global,
+                    InstallScope::Project { .. } => HubRowScope::Project,
+                }),
+                name: package.key.id.as_str().to_owned(),
+                kind: String::from("package"),
+                display_name,
+                description,
+                installed: true,
+                enabled: package.enabled,
+                state,
+                state_reason,
+                authorization: Self::authorization_word(&connectors),
+                price_note: None,
+                agent_note: None,
+            }
+        });
+        let present = |id: &PackageId| view.packages.iter().any(|row| &row.package.key.id == id);
+        let offered = view.catalog.iter().filter(|offer| !present(&offer.definition.id)).map(|offer| {
+            let text = offer.definition.text(language);
+            HubViewRow {
+                id: offer.definition.id.as_str().to_owned(),
+                scope: None,
+                name: offer.definition.id.as_str().to_owned(),
+                kind: String::from("package"),
+                display_name: text.name.clone(),
+                description: text.description.clone(),
+                installed: false,
+                enabled: false,
+                state: HubStateWord::NotInstalled,
+                state_reason: None,
+                authorization: Self::authorization_word(&offer.definition.connectors),
+                price_note: None,
+                agent_note: None,
+            }
+        });
+        let query = request.query.as_deref().map(|query| query.trim().to_lowercase()).unwrap_or_default();
+        let matches = |row: &HubViewRow| {
+            [&row.id, &row.name, &row.display_name, &row.description]
+                .into_iter()
+                .any(|text| text.to_lowercase().contains(&query))
+        };
+        let rows = installed.chain(offered).filter(matches).collect();
+        HubViewReply::View { view: HubView { directory: request.directory.clone(), rows, warnings } }
+    }
+
+    /// The state and next actions of the packages that apply at `request.directory`, in the words of
+    /// `extension-status-projection.ts`.
+    pub fn hub_status(&self, request: &HubStatusRequest, language: &str) -> HubStatusReply {
+        if let Ledger::Unavailable(error) = &self.ledger {
+            return HubStatusReply::Failed { error: format!("package ledger unreadable: {error}") };
+        }
+        let asked = |row: &&PackageView| {
+            let package = &row.package;
+            let id = request.package_id.as_deref();
+            let kind = request.kind.as_deref();
+            package.project_path.as_ref().is_none_or(|path| path.as_str() == request.directory)
+                && id.is_none_or(|id| {
+                    package.key.id.as_str() == id || package.components.iter().any(|component| component.entry_id == id)
+                })
+                && kind.is_none_or(|kind| package.components.iter().any(|component| kind_word(component.kind) == kind))
+        };
+        let view = self.view();
+        let items = view.packages.iter().filter(asked).map(|row| {
+            let (state, actions) = self.status_words(row);
+            HubStatusItem {
+                package_id: row.package.key.id.as_str().to_owned(),
+                scope_key: scope_key(&row.package.key.scope).to_owned(),
+                name: Some(self.texts(&row.package, language).0),
+                state: state.to_owned(),
+                actions: actions.iter().map(|action| (*action).to_owned()).collect(),
+                operation: String::from("idle"),
+                observation: StatusObservation::Current,
+            }
+        });
+        HubStatusReply::Items { items: items.collect() }
+    }
+
+    fn status_words(&self, row: &PackageView) -> (&'static str, &'static [&'static str]) {
+        let key = &row.package.key;
+        let authorized = !self.connections_of(key).is_empty();
+        match row.state {
+            PackageRuntimeState::Disabled => ("disabled", &["details"]),
+            PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
+            PackageRuntimeState::NeedsConsent => ("error", &["details", "retry"]),
+            PackageRuntimeState::NeedsAuth if self.unmet(key).iter().any(|(_, needs)| !needs.secrets.is_empty()) => {
+                ("needs_config", &["configure", "get_api_key"])
+            }
+            PackageRuntimeState::NeedsAuth => ("needs_auth", &["authorize"]),
+            PackageRuntimeState::PendingReload => ("unknown", &["details"]),
+            PackageRuntimeState::Active => match (row.connector.map(|facts| facts.health), authorized) {
+                (Some(ConnectorHealth::Failed), true) => ("authorized_disconnected", &["reconnect", "reauthorize"]),
+                (Some(ConnectorHealth::Failed), false) => ("error", &["reconnect", "details"]),
+                (Some(ConnectorHealth::Starting), _) => ("connecting", &["details"]),
+                (Some(ConnectorHealth::Connected), true) => ("enabled", &["reconnect", "reauthorize", "details"]),
+                (Some(ConnectorHealth::Connected), false) => ("enabled", &["reconnect", "details"]),
+                (_, true) => ("enabled", &["reauthorize", "details"]),
+                (_, false) => ("enabled", &["details"]),
+            },
+        }
+    }
+
+    /// The plan an install card shows. The wire has no shape for one yet, so a known package is told
+    /// it is unavailable rather than unknown.
+    pub fn hub_install_subject(&self, request: &HubInstallSubjectRequest) -> HubInstallSubjectReply {
+        let known = match &request.subject {
+            InstallSubjectRef::Reference(id) => {
+                self.shelf.packages.iter().any(|offer| offer.definition.id.as_str() == id)
+            }
+            InstallSubjectRef::Created(_) => true,
+        };
+        HubInstallSubjectReply::failed(if known {
+            InstallSubjectFailure::Unavailable
+        } else {
+            InstallSubjectFailure::UnknownEntry
+        })
+    }
+
+    /// Native file bindings have no place in this ledger yet; the engine is told so.
+    pub fn package_source(&self) -> NativeFileSyncReply {
+        NativeFileSyncReply::Failed {
+            code: NativeFileSyncFailure::Unavailable,
+            message: String::from("this host keeps no native file bindings"),
+        }
+    }
+}
+
+/// Keeps the durable high-water marks of verified catalog documents in the ledger, so an older
+/// publication is refused after a restart too.
+struct LedgerMarks<'a> {
+    db: &'a PackagesDb,
+    at: UtcTimestamp,
+    /// Why the ledger took no mark, in its own words.
+    refused: Mutex<Option<PackagesDbError>>,
+}
+
+impl LedgerMarks<'_> {
+    fn mark(
+        &self,
+        document: &str,
+        signed: &SignedDocument,
+        (sequence, expires): (u64, UtcTimestamp),
+        target: Option<ChannelTarget>,
+    ) -> Result<(), MutationFailure<StorageFailure>> {
+        let record = ChannelStateRecord {
+            document: document.to_owned(),
+            sequence,
+            sha256: signed.digest(),
+            expires,
+            verified_at: self.at,
+            target,
+        };
+        self.db.update_channel_state_tx(&record).map(|_| ()).map_err(|error| {
+            *lock(&self.refused) = Some(error);
+            MutationFailure::definite(StorageFailure::Other)
+        })
+    }
+}
+
+impl CatalogStorePort for LedgerMarks<'_> {
+    fn persist_trust(&self, trust: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let document: CatalogTrustV1 =
+            serde_json::from_slice(&trust.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.mark("trust", trust, (document.sequence, document.expires_at), None)
+    }
+
+    fn persist_advisories(&self, advisories: &SignedDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let document: CatalogAdvisoriesV1 =
+            serde_json::from_slice(&advisories.body).map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.mark("advisories", advisories, (document.sequence, document.expires_at), None)
+    }
+
+    fn persist_coherent_set(&self, set: &CoherentCatalogSet) -> Result<(), MutationFailure<StorageFailure>> {
+        let (snapshot, metadata) = (&set.snapshot, &set.metadata);
+        self.mark("snapshot", &set.snapshot_signed, (snapshot.sequence, snapshot.expires_at), None)?;
+        let target =
+            ChannelTarget { catalog_version: metadata.target.catalog_version.clone(), sha256: metadata.target.sha256 };
+        // Only the stable channel is ever asked for.
+        self.mark("channel:stable", &set.metadata_signed, (metadata.sequence, metadata.expires_at), Some(target))
     }
 }
 
@@ -646,6 +2222,22 @@ const fn entry_kind(kind: LedgerComponentKind) -> LedgerEntryKind {
         LedgerComponentKind::OutputStyle => LedgerEntryKind::OutputStyle,
         LedgerComponentKind::HostPlugin => LedgerEntryKind::HostPlugin,
         LedgerComponentKind::Cloud => LedgerEntryKind::Cloud,
+    }
+}
+
+/// The kernel's word for a component kind.
+const fn kind_word(kind: LedgerComponentKind) -> &'static str {
+    match kind {
+        LedgerComponentKind::Skill => "skill",
+        LedgerComponentKind::Agent => "agent",
+        LedgerComponentKind::Command => "command",
+        LedgerComponentKind::Mcp => "mcp",
+        LedgerComponentKind::Hook => "hook",
+        LedgerComponentKind::Lsp => "lsp",
+        LedgerComponentKind::Monitor => "monitor",
+        LedgerComponentKind::OutputStyle => "output-style",
+        LedgerComponentKind::HostPlugin => "opencode-plugin",
+        LedgerComponentKind::Cloud => "cloud",
     }
 }
 

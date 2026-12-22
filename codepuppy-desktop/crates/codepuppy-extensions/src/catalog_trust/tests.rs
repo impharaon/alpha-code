@@ -1,6 +1,8 @@
 //! TUF-lite: rotation through the committed trust, revoked and expired keys, expired
 //! documents, sequence rollback and same-sequence replacement, payload digest and size pins,
-//! revoked and advisory-pulled payloads, and the deny-list-before-content commit order.
+//! revoked payloads, advisories against package content, and the deny-list-before-content commit order.
+//! `the_recorded_publication_vectors_*` and `the_bundled_production_set_*` read documents alpha-web
+//! published and signed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,9 +13,27 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::encoding::format_iso_utc;
 
 const T0: i64 = 1_700_000_000_000;
 const DAY: i64 = 86_400_000;
+
+fn iso(millis: i64) -> String {
+    format_iso_utc(UtcTimestamp::from_epoch_millis(millis))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let word = chunk.iter().fold(0_u32, |word, byte| (word << 8) | u32::from(*byte)) << (8 * (3 - chunk.len()));
+        for index in 0..4 {
+            let sextet = usize::try_from((word >> (18 - 6 * index)) & 63).unwrap();
+            text.push(if index <= chunk.len() { char::from(ALPHABET[sextet]) } else { '=' });
+        }
+    }
+    text
+}
 
 /// Deterministic stand-in for Ed25519: the signature is SHA-256 over key ‖ NUL ‖ message.
 struct FakeEd25519;
@@ -40,7 +60,7 @@ struct Key {
 impl Key {
     fn named(name: &str) -> Self {
         let public = sha256(name.as_bytes()).to_hex();
-        let id = sha256(&decode_lower_hex(&public).unwrap()).to_hex();
+        let id = sha256(&ed25519_spki(&decode_lower_hex(&public).unwrap())).to_hex();
         Self { id, public }
     }
 
@@ -49,7 +69,13 @@ impl Key {
     }
 
     fn entry(&self, revoked: bool) -> Value {
-        json!({ "keyId": self.id, "publicKeyHex": self.public, "notBefore": T0 - DAY, "expiresAt": T0 + 30 * DAY, "revoked": revoked })
+        json!({
+            "keyId": self.id,
+            "publicKey": base64(&ed25519_spki(&decode_lower_hex(&self.public).unwrap())),
+            "status": if revoked { "revoked" } else { "active" },
+            "notBefore": iso(T0 - DAY),
+            "notAfter": iso(T0 + 30 * DAY),
+        })
     }
 
     fn sign(&self, value: &Value) -> SignedDocument {
@@ -108,8 +134,8 @@ fn trust_doc(sequence: u64, signer: &Key, keys: Vec<Value>, revoked: Vec<Value>)
     json!({
         "schema": "codepuppy.catalog.trust.v1",
         "sequence": sequence,
-        "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY,
+        "publishedAt": iso(T0),
+        "expires": iso(T0 + 10 * DAY),
         "keyId": signer.id,
         "keys": keys,
         "revokedTargets": revoked,
@@ -120,19 +146,23 @@ fn advisories_doc(sequence: u64, signer: &Key, records: Vec<Value>) -> Value {
     json!({
         "schema": "codepuppy.catalog.advisories.v1",
         "sequence": sequence,
-        "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY,
+        "publishedAt": iso(T0),
+        "expires": iso(T0 + 10 * DAY),
         "keyId": signer.id,
         "records": records,
     })
 }
 
-fn pulled(id: &str, digest: &Sha256Digest) -> Value {
+/// An active advisory against `package:fixture`, scoped to one content digest.
+fn pulled(id: &str, content: &Sha256Digest) -> Value {
     json!({
         "advisoryId": id,
-        "subject": { "kind": "content-digest", "digest": digest.to_prefixed() },
+        "catalogId": "package:fixture",
+        "sha256": content.to_hex(),
+        "digestDomain": "aggregate-files",
         "reason": "malicious payload",
-        "publishedAt": T0,
+        "publishedAt": iso(T0),
+        "status": "active",
     })
 }
 
@@ -141,8 +171,8 @@ fn metadata_doc(sequence: u64, signer: &Key, version: &str, payload: &[u8]) -> V
         "schema": "codepuppy.catalog.channel-metadata.v1",
         "channel": "stable",
         "sequence": sequence,
-        "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY,
+        "publishedAt": iso(T0),
+        "expires": iso(T0 + 10 * DAY),
         "keyId": signer.id,
         "target": {
             "catalogVersion": version,
@@ -159,15 +189,14 @@ fn snapshot_doc(sequence: u64, signer: &Key, pins: [(&SignedDocument, u64); 3]) 
     let [(trust, trust_seq), (adv, adv_seq), (meta, meta_seq)] = pins;
     json!({
         "schema": "codepuppy.catalog.snapshot.v1",
-        "channel": "stable",
         "sequence": sequence,
-        "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY,
+        "publishedAt": iso(T0),
+        "expires": iso(T0 + 10 * DAY),
         "keyId": signer.id,
-        "targets": {
+        "entries": {
             "trust": { "sha256": trust.digest().to_hex(), "sequence": trust_seq },
             "advisories": { "sha256": adv.digest().to_hex(), "sequence": adv_seq },
-            "channel": { "sha256": meta.digest().to_hex(), "sequence": meta_seq },
+            "stable": { "sha256": meta.digest().to_hex(), "sequence": meta_seq },
         },
     })
 }
@@ -344,7 +373,7 @@ fn an_expired_signing_key_or_document_is_rejected() {
     let mut w = world();
     let short = w.a.clone();
     let mut entry = short.entry(false);
-    entry["expiresAt"] = json!(T0 + 1_000);
+    entry["notAfter"] = json!(iso(T0 + 1_000));
     w.first.trust = short.sign(&trust_doc(1, &short, vec![entry], vec![]));
     w.clock.advance_millis(2_000);
     assert_eq!(
@@ -358,7 +387,7 @@ fn an_expired_snapshot_is_rejected() {
     let mut w = world();
     let mut candidate = w.first.candidate(true);
     let mut snapshot: Value = serde_json::from_slice(&candidate.snapshot.body).unwrap();
-    snapshot["expiresAt"] = json!(T0 - 1);
+    snapshot["expires"] = json!(iso(T0 - 1));
     candidate.snapshot = w.a.sign(&snapshot);
     assert_eq!(
         w.advance(&candidate).unwrap_err(),
@@ -442,7 +471,7 @@ fn the_payload_must_match_the_signed_digest_and_size() {
     metadata["target"]["bytes"] = json!(w.first.payload.len() + 1);
     candidate.metadata = w.a.sign(&metadata);
     let mut snapshot: Value = serde_json::from_slice(&candidate.snapshot.body).unwrap();
-    snapshot["targets"]["channel"]["sha256"] = json!(candidate.metadata.digest().to_hex());
+    snapshot["entries"]["stable"]["sha256"] = json!(candidate.metadata.digest().to_hex());
     candidate.snapshot = w.a.sign(&snapshot);
     assert!(matches!(w.advance(&candidate).unwrap_err(), CatalogTrustError::PayloadSizeMismatch { .. }));
 
@@ -456,41 +485,63 @@ fn the_payload_must_match_the_signed_digest_and_size() {
 }
 
 #[test]
-fn a_pulled_or_revoked_payload_is_rejected_and_the_deny_list_still_commits() {
-    let mut w = world().committed();
-    let mut pulling = w.next(w.first.trust.clone(), 1, &w.a.clone());
-    pulling.advisories = vec![pulled("adv-001", &sha256(&pulling.payload))];
-    assert_eq!(
-        w.advance(&pulling.candidate(false)).unwrap_err(),
-        CatalogTrustError::PayloadPulledByAdvisory { advisory_id: String::from("adv-001") }
-    );
-    assert_eq!(w.state.committed_advisories().unwrap().document.sequence, 2, "deny-list advanced");
-    assert!(w.lkg().is_ok(), "the earlier payload is not pulled");
+fn the_payload_address_is_only_known_once_every_document_that_names_it_verified() {
+    let world = world();
+    let mut candidate = world.first.candidate(true);
+    candidate.payload = SignedDocument { body: Vec::new(), signature_hex: String::new() };
+    let target = world.state.target(&candidate, &world.clock, &FakeEd25519).unwrap();
+    assert_eq!(target.sha256, Sha256Digest::hash_bytes(&world.first.payload));
+    assert_eq!(world.state.committed_trust(), None, "asking changes nothing");
 
-    // A deny-list that also pulls the committed payload withdraws the last-known-good set,
-    // even though this refresh's own content is rejected.
-    let mut pull_lkg = w.next(w.first.trust.clone(), 1, &w.a.clone());
-    pull_lkg.adv_seq = 3;
-    pull_lkg.advisories =
-        vec![pulled("adv-001", &sha256(&pulling.payload)), pulled("adv-002", &sha256(&w.first.payload))];
-    assert!(w.advance(&pull_lkg.candidate(false)).is_err());
-    assert_eq!(
-        w.lkg().unwrap_err(),
-        CatalogTrustError::PayloadPulledByAdvisory { advisory_id: String::from("adv-002") }
-    );
+    for forge in [
+        |candidate: &mut CatalogCandidate| candidate.trust.as_mut().unwrap().signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.snapshot.signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.advisories.signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.metadata.signature_hex = "00".repeat(64),
+    ] {
+        let mut forged = candidate.clone();
+        forge(&mut forged);
+        let refused = world.state.target(&forged, &world.clock, &FakeEd25519);
+        assert!(matches!(refused, Err(CatalogTrustError::SignatureInvalid { .. })), "{refused:?}");
+    }
+}
 
+#[test]
+fn a_revoked_payload_is_rejected_and_the_committed_trust_withdraws_a_cached_one() {
+    let revoking = |w: &World, sequence: u64| {
+        w.a.sign(&trust_doc(
+            sequence,
+            &w.a,
+            vec![w.a.entry(false)],
+            vec![json!({ "sha256": sha256(&w.first.payload).to_hex(), "reason": "key leak", "revokedAt": iso(T0) })],
+        ))
+    };
     let mut w = world();
-    let revoked_digest = sha256(&w.first.payload);
-    w.first.trust = w.a.sign(&trust_doc(
-        1,
-        &w.a,
-        vec![w.a.entry(false)],
-        vec![json!({ "sha256": revoked_digest.to_hex(), "reason": "key leak", "revokedAt": T0 })],
-    ));
-    assert_eq!(
-        w.advance(&w.first.candidate(true)).unwrap_err(),
-        CatalogTrustError::PayloadRevoked { digest: revoked_digest }
-    );
+    let digest = sha256(&w.first.payload);
+    w.first.trust = revoking(&w, 1);
+    assert_eq!(w.advance(&w.first.candidate(true)).unwrap_err(), CatalogTrustError::PayloadRevoked { digest });
+
+    // Trust commits before content, so a refresh whose own content fails still withdraws the cache.
+    let mut w = world().committed();
+    let mut next = w.next(revoking(&w, 2), 2, &w.a.clone());
+    next.version = String::from("2026-07-05.8");
+    assert!(w.advance(&next.candidate(true)).is_err());
+    assert_eq!(w.lkg().unwrap_err(), CatalogTrustError::PayloadRevoked { digest });
+}
+
+#[test]
+fn an_advisory_denies_the_package_it_names_and_not_the_catalog_that_lists_it() {
+    let mut w = world().committed();
+    let content = ContentDigest::new(sha256(b"pkg"));
+    let mut next = w.next(w.first.trust.clone(), 1, &w.a.clone());
+    next.advisories = vec![pulled("adv-001", content.digest())];
+    w.advance(&next.candidate(false)).unwrap();
+    let advisories = &w.state.committed_advisories().unwrap().document;
+    let fixture = PackageId::new("package:fixture").unwrap();
+    let denied = advisories.denying_package(&fixture, &content, &[]).unwrap();
+    assert_eq!(denied.advisory_id, "adv-001");
+    assert!(advisories.denying_package(&fixture, &ContentDigest::new(sha256(b"next")), &[]).is_none());
+    assert!(advisories.denying_package(&PackageId::new("package:other").unwrap(), &content, &[]).is_none());
 }
 
 #[test]
@@ -532,7 +583,7 @@ fn snapshot_pins_channel_and_schema_are_enforced() {
 
     let mut candidate = w.first.candidate(true);
     let mut snapshot: Value = serde_json::from_slice(&candidate.snapshot.body).unwrap();
-    snapshot["targets"].as_object_mut().unwrap().remove("channel");
+    snapshot["entries"].as_object_mut().unwrap().remove("stable");
     candidate.snapshot = w.a.sign(&snapshot);
     assert_eq!(
         w.advance(&candidate).unwrap_err(),
@@ -592,7 +643,8 @@ fn advisories_are_append_only() {
 
     // Withdrawing is allowed; un-withdrawing afterwards is not.
     let mut withdrawn = pulled("adv-001", &sha256(b"old"));
-    withdrawn["withdrawnAt"] = json!(T0);
+    withdrawn["status"] = json!("withdrawn");
+    withdrawn["withdrawnAt"] = json!(iso(T0));
     let mut withdraw = w.next(w.first.trust.clone(), 1, &w.a.clone());
     withdraw.advisories = vec![withdrawn];
     w.advance(&withdraw.candidate(false)).unwrap();
@@ -623,28 +675,173 @@ fn a_mismatched_key_binding_is_never_trusted() {
 }
 
 #[test]
-fn versions_order_numerically_per_segment_and_ranges_deny_packages() {
+fn versions_order_numerically_per_segment() {
     assert!(version_less("2026-07-05.9", "2026-07-05.10"));
     assert!(!version_less("2026-07-05.10", "2026-07-05.9"));
     assert!(version_less("1.2", "1.2.1"));
     assert!(!version_less("1.02", "1.2"));
     assert!(version_less("1.0-alpha", "1.0-beta"));
+}
 
-    let id = PackageId::new("claude-code:review-kit").unwrap();
-    let content = ContentDigest::new(sha256(b"pkg"));
-    let doc: CatalogAdvisoriesV1 = serde_json::from_value(json!({
-        "schema": "codepuppy.catalog.advisories.v1",
-        "sequence": 1, "publishedAt": T0, "expiresAt": T0 + DAY, "keyId": Key::named("k").id,
-        "records": [
-            { "advisoryId": "adv-range", "reason": "cve",  "publishedAt": T0,
-              "subject": { "kind": "package-versions", "packageId": id.as_str(), "range": { "introduced": "1.2.0", "fixed": "1.4.0" } } },
-            { "advisoryId": "adv-gone", "reason": "withdrawn", "publishedAt": T0, "withdrawnAt": T0,
-              "subject": { "kind": "content-digest", "digest": content.digest().to_prefixed() } },
+macro_rules! vector_file {
+    ($($name:expr),+) => {
+        concat!("../../../../../packages/ui-mac/src/main/testvectors/catalog-channels/", $($name),+)
+    };
+}
+
+macro_rules! vectors {
+    ($($name:literal),+ $(,)?) => {
+        [$(($name, include_str!(vector_file!($name)), include_str!(vector_file!($name, ".sig")))),+]
+    };
+}
+
+/// The documents alpha-web published for its readers, each with its signature; `SOURCE.md` beside
+/// them pins the revision.
+const VECTORS: [(&str, &str, &str); 16] = vectors![
+    "advisories.active-with-withdrawnAt.json",
+    "advisories.dangling-supersededby.json",
+    "advisories.duplicate-id.json",
+    "advisories.json",
+    "advisories.sha-without-domain.json",
+    "advisories.withdrawn-without-withdrawnAt.json",
+    "mixmatch.dev-as-stable.json",
+    "payload.catalog.json",
+    "snapshot.entry-missing.json",
+    "snapshot.json",
+    "snapshot.member-mismatch.json",
+    "snapshot.sequence-mismatch.json",
+    "stable.expired.json",
+    "stable.json",
+    "stable.tampered.json",
+    "trust.json",
+];
+
+fn vector(name: &str) -> SignedDocument {
+    let listed = VECTORS.iter().find(|(own, ..)| *own == name).map(|(_, body, signature)| (*body, *signature));
+    let (body, signature) = listed.unwrap_or_else(|| panic!("{name} is not a recorded vector"));
+    SignedDocument::published(body.into(), signature).unwrap()
+}
+
+/// Accepts exactly the recorded `(message, signature)` pairs under one key. It stands in for the
+/// ed25519 primitive the composition root supplies, so these tests cover the documents and the rules.
+struct Recorded {
+    key: String,
+    pairs: Vec<SignedDocument>,
+}
+
+impl SignatureVerifierPort for Recorded {
+    fn verify_ed25519(&self, public_key_hex: &str, message: &[u8], signature_hex: &str) -> bool {
+        public_key_hex == self.key
+            && self.pairs.iter().any(|pair| pair.body == message && pair.signature_hex == signature_hex)
+    }
+}
+
+fn at(text: &str) -> ManualClock {
+    ManualClock::starting_at(crate::encoding::parse_iso_utc(text).unwrap())
+}
+
+/// `vectors.json`: what each recorded document must come to when stable is requested.
+#[test]
+fn the_recorded_publication_vectors_reach_their_expected_outcomes() {
+    let index: Value = serde_json::from_str(include_str!(vector_file!("vectors.json"))).unwrap();
+    let root = TrustRoot::from_spki_base64(index["signingPublicKeySpkiDerB64"].as_str().unwrap()).unwrap();
+    assert_eq!(root.key_id.as_str(), index["keyId"].as_str().unwrap(), "a key id is the digest of the SPKI");
+    let names: Vec<&str> = index["cases"].as_array().unwrap().iter().filter_map(|case| case["file"].as_str()).collect();
+    let verifier = Recorded {
+        key: root.public_key_hex.clone(),
+        pairs: names
+            .iter()
+            .filter(|name| **name != "stable.tampered.json")
+            .map(|name| vector(name))
+            .chain([vector("payload.catalog.json")])
+            .collect(),
+    };
+    let with = |snapshot: &str, advisories: &str, metadata: &str| CatalogCandidate {
+        channel: ReleaseChannel::Stable,
+        trust: Some(vector("trust.json")),
+        snapshot: vector(snapshot),
+        advisories: vector(advisories),
+        metadata: vector(metadata),
+        payload: vector("payload.catalog.json"),
+    };
+    let clock = at("2026-07-14T00:00:00Z");
+    let verify =
+        |candidate: &CatalogCandidate| CatalogTrustState::new(vec![root.clone()]).verify(candidate, &clock, &verifier);
+
+    let set = verify(&with("snapshot.json", "advisories.json", "stable.json")).unwrap();
+    assert_eq!(set.metadata.target.catalog_version, "9.9.9");
+    assert_eq!(set.payload_digest().to_hex(), index["payload"]["sha256"].as_str().unwrap());
+
+    let pin = CatalogTrustError::SnapshotPinMismatch { document: PinnedDocument::Channel };
+    let missing = CatalogTrustError::SnapshotEntryMissing { document: PinnedDocument::Channel };
+    for (snapshot, refusal) in [
+        ("snapshot.member-mismatch.json", pin.clone()),
+        ("snapshot.sequence-mismatch.json", pin),
+        ("snapshot.entry-missing.json", missing),
+    ] {
+        assert_eq!(verify(&with(snapshot, "advisories.json", "stable.json")).unwrap_err(), refusal, "{snapshot}");
+    }
+    for (metadata, refused) in [
+        ("stable.tampered.json", CatalogTrustError::SignatureInvalid { document: CatalogDocument::Channel }),
+        (
+            "mixmatch.dev-as-stable.json",
+            CatalogTrustError::ChannelMismatch { requested: ReleaseChannel::Stable, found: ReleaseChannel::Dev },
+        ),
+    ] {
+        let candidate = with("snapshot.json", "advisories.json", metadata);
+        assert_eq!(verify(&candidate).unwrap_err(), refused, "{metadata}");
+    }
+    let expired = verify(&with("snapshot.json", "advisories.json", "stable.expired.json")).unwrap_err();
+    assert!(matches!(expired, CatalogTrustError::DocumentExpired { document: CatalogDocument::Channel, .. }));
+
+    // The R14 vectors pass the schema and fail as documents.
+    for name in names.iter().filter(|name| name.starts_with("advisories.") && **name != "advisories.json") {
+        let document: CatalogAdvisoriesV1 = parse(&vector(name).body, CatalogDocument::Advisories).unwrap();
+        assert!(advisories_form(&document), "{name}");
+        assert!(!advisories_consistent(&document), "{name}");
+        assert!(verify(&with("snapshot.json", name, "stable.json")).is_err(), "{name}");
+    }
+    let advisories: CatalogAdvisoriesV1 = parse(&vector("advisories.json").body, CatalogDocument::Advisories).unwrap();
+    assert!(advisories_consistent(&advisories));
+    let content = ContentDigest::new(sha256(b"any"));
+    let denied = |id: &str| advisories.denying_package(&PackageId::new(id).unwrap(), &content, &[]).is_some();
+    assert!(denied("skill:vector-demo"));
+    assert!(!denied("mcp:vector-mcp"), "a withdrawn notice blocks nothing");
+    let trust: CatalogTrustV1 = parse(&vector("trust.json").body, CatalogDocument::Trust).unwrap();
+    assert_eq!(trust.revoked_targets[0].sha256.to_hex(), "d".repeat(64));
+}
+
+/// `resources/catalog-v2/snapshot.json`: the set the desktop ships, signed by the production key.
+#[test]
+fn the_bundled_production_set_verifies_under_the_built_in_key() {
+    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle: Value = serde_json::from_str(bundle).unwrap();
+    let signed = |value: &Value| {
+        SignedDocument::published(value["body"].as_str().unwrap().into(), value["sig"].as_str().unwrap()).unwrap()
+    };
+    let stable = &bundle["channels"]["stable"];
+    let candidate = CatalogCandidate {
+        channel: ReleaseChannel::Stable,
+        trust: Some(signed(&bundle["trust"])),
+        snapshot: signed(&stable["snapshot"]),
+        advisories: signed(&bundle["advisories"]),
+        metadata: signed(&stable["doc"]),
+        payload: signed(&stable["payload"]),
+    };
+    let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap();
+    let verifier = Recorded {
+        key: root.public_key_hex.clone(),
+        pairs: vec![
+            candidate.trust.clone().unwrap(),
+            candidate.snapshot.clone(),
+            candidate.advisories.clone(),
+            candidate.metadata.clone(),
+            candidate.payload.clone(),
         ],
-    }))
-    .unwrap();
-    assert!(doc.denying_package(&id, "1.3.9", &ContentDigest::new(sha256(b"x"))).is_some());
-    assert!(doc.denying_package(&id, "1.4.0", &ContentDigest::new(sha256(b"x"))).is_none());
-    assert!(doc.denying_package(&id, "1.1.0", &ContentDigest::new(sha256(b"x"))).is_none());
-    assert!(doc.denying_package(&id, "2.0.0", &content).is_none(), "a withdrawn advisory denies nothing");
+    };
+    let metadata: CatalogChannelMetadataV1 = parse(&candidate.metadata.body, CatalogDocument::Channel).unwrap();
+    let clock = ManualClock::starting_at(metadata.published_at);
+    let set = CatalogTrustState::new(vec![root]).verify(&candidate, &clock, &verifier).unwrap();
+    let payload: Value = serde_json::from_slice(&set.payload.body).unwrap();
+    assert_eq!(payload["version"].as_str(), Some(set.metadata.target.catalog_version.as_str()));
 }

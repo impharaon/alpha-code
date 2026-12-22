@@ -125,9 +125,11 @@ fn ac07_account_waiting_keeps_platform_selection_and_waits_for_preference() {
     assert_eq!(snapshot.selected_recovery(), Some(ModelRecoveryAction::ShowExistingBillingEntry));
 }
 
-/// A balance nobody has read yet is not an empty one: the picker offers what a send would take.
+/// An account nobody has read the balance of yet may be able to pay: the picker offers what a send
+/// would take, until the balance is known to be negative and no plan is active. Which balance that
+/// is, the host's account facts decide.
 #[test]
-fn a_platform_model_is_offered_until_the_balance_is_known_to_be_used_up() {
+fn a_platform_model_is_offered_until_the_account_is_known_to_be_unable_to_pay() {
     let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
     models.refresh().unwrap();
     models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();

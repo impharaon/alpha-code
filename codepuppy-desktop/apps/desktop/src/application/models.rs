@@ -894,3 +894,895 @@ impl DesktopHost {
         self.core.borrow().custom.list
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codepuppy_account::{CredentialSealer, SealError};
+    use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
+    use codepuppy_contracts::entities::{ServerOwner, StagedPromptRef};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelSource, SelectedInvalidReason};
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::PromptAdmission;
+    use codepuppy_models::EngineModelsSnapshot;
+    use codepuppy_models::resolve::ModelCatalog;
+    use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_workspace::{ClearLevel, ClearSubsystem};
+    use serde_json::Value;
+
+    use super::*;
+    use crate::composition::engine::{
+        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+        LazyRegistration,
+    };
+    use crate::composition::{HostConfig, HostEnvironment, StartOrder, compose, compose_with_sealer};
+    use crate::runtime::resource_registry::DataRootKey;
+    use crate::runtime::{StartFailure, StopReport};
+    use crate::shell::WindowShell;
+
+    const EPOCH: AccountEpoch = AccountEpoch::new(1);
+    const GENERATION: EngineGeneration = EngineGeneration::new(1);
+    const API_KEY: &str = "sk-very-secret-4711";
+    const PLATFORM: &str = "codepuppy";
+    /// The engine's id of the direct provider `deepseek`.
+    const BYOK: &str = "deepseek-byok";
+
+    // ── outside the host ─────────────────────────────────────────────────────────────────────
+
+    /// A data root of its own for each test, gone with it.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new() -> Root {
+            // Unique across runs: seeded with the time and a random nonce.
+            let name = HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+            Root(std::env::temp_dir().join(format!("cp-models-{}", name.as_str())))
+        }
+
+        fn layout(&self) -> DataRootLayout {
+            DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(self.0.clone()).unwrap() }
+        }
+
+        fn document_path(&self) -> PathBuf {
+            self.0.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders))
+        }
+
+        fn catalog_path(&self) -> PathBuf {
+            self.0.join(codepuppy_storage::relative_path(LayoutKey::LiveModels))
+        }
+
+        /// The endpoints on disk, or nothing when there is no document.
+        fn stored(&self) -> Vec<Value> {
+            read(&self.document_path()).map_or_else(Vec::new, |bytes| providers(&bytes))
+        }
+
+        /// Takes everything out of the data root.
+        fn clear(&self) {
+            let composition = compose(&self.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let now = HostEnvironment::system(|_| None).clock.monotonic();
+            let mut clear = DataClearCoordinator::default();
+            let generation = clear.begin(ClearLevel::Data, now, 5_000).unwrap();
+            for subsystem in ClearSubsystem::ALL {
+                clear.report_drained(generation, subsystem, now).unwrap();
+            }
+            composition.wiper.wipe(&clear.authorize_wipe(generation).unwrap()).unwrap();
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+
+    fn read(path: &Path) -> Option<Vec<u8>> {
+        match codepuppy_storage::read_raw(path).unwrap() {
+            RawReadOutcome::Bytes(bytes) => Some(bytes),
+            RawReadOutcome::Missing => None,
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        codepuppy_storage::write_durable(path, bytes, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+    }
+
+    fn providers(document: &[u8]) -> Vec<Value> {
+        serde_json::from_slice::<Value>(document).unwrap()["providers"].as_array().unwrap().clone()
+    }
+
+    /// Stands in for the operating system's key store. Not encryption.
+    struct Reversible;
+
+    impl CredentialSealer for Reversible {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+            Ok(plaintext.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+            self.seal(sealed)
+        }
+    }
+
+    /// An engine that registers what the endpoint document says when it starts, as the real one does,
+    /// and the platform's models it is told. It admits every prompt and never ends a turn.
+    struct Engine {
+        document: PathBuf,
+        platform: Vec<EngineModelRef>,
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl Engine {
+        fn over(root: &Root, platform: &[&str]) -> Arc<Engine> {
+            Arc::new(Engine {
+                document: root.document_path(),
+                platform: platform.iter().map(|model| reference(PLATFORM, model)).collect(),
+                starts: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                sent: Mutex::default(),
+            })
+        }
+
+        fn starts(&self) -> usize {
+            self.starts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl EngineActivatorPort for Handle {
+        fn engine_owner(&self) -> ServerOwner {
+            ServerOwner::Managed
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            let instance = EngineInstanceId(self.0.starts.fetch_add(1, Ordering::SeqCst) as u64 + 1);
+            let mut models = self.0.platform.clone();
+            for entry in read(&self.0.document).map_or_else(Vec::new, |bytes| providers(&bytes)) {
+                let provider = entry["id"].as_str().unwrap();
+                let ids = entry["models"].as_array().unwrap().iter().map(|model| model.as_str().unwrap());
+                models.extend(ids.map(|model| reference(provider, model)));
+            }
+            let facts = EngineModelFacts::Ready(models);
+            let ports = Arc::new(Handle(Arc::clone(&self.0)));
+            Ok(EngineRuntimePorts {
+                instance,
+                generation: start.generation,
+                prompts: ports.clone(),
+                control: ports.clone(),
+                approvals: ports.clone(),
+                registration: Arc::new(Registered(EngineModelsSnapshot { generation: start.generation, facts })),
+                automation: ports.clone(),
+                live: ports,
+            })
+        }
+
+        fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+            self.0.stops.fetch_add(1, Ordering::SeqCst);
+            StopReport::Released
+        }
+
+        fn disconnect_engine(&self, _: EngineInstanceId) {}
+    }
+
+    struct Handle(Arc<Engine>);
+
+    struct Registered(EngineModelsSnapshot);
+
+    impl RegistrationSource for Registered {
+        fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    impl PromptTransportPort for Handle {
+        fn submit(&self, submission: &codepuppy_contracts::session::PromptSubmissionSnapshot) -> PromptAdmission {
+            let model = submission.model.as_ref().map(|model| model.provider_id.as_str().to_owned());
+            self.0.sent.lock().unwrap().push(model.unwrap_or_default());
+            PromptAdmission::Admitted
+        }
+    }
+
+    impl PromptReconcilePort for Handle {
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            ReconcileOutcome::StillUnknown
+        }
+    }
+
+    impl EngineControlPort for Handle {
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Err(ControlFailure::EngineOffline)
+        }
+    }
+
+    impl ApprovalReplyPort for Handle {
+        fn reply_once(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Err(unanswered())
+        }
+
+        fn reply_reject(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Err(unanswered())
+        }
+    }
+
+    fn unanswered<E>() -> MutationFailure<E> {
+        MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
+    }
+
+    impl codepuppy_automation::AutomationEnginePort for Handle {
+        fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
+            StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+        }
+    }
+
+    impl EngineLivePort for Handle {
+        fn next_notification(&self) -> Option<codepuppy_engine::EngineLiveNotification> {
+            None
+        }
+
+        fn history(
+            &self,
+            _: &SessionId,
+        ) -> Result<codepuppy_session::HistorySnapshot, codepuppy_engine::EngineReadError> {
+            Err(codepuppy_engine::EngineReadError::SessionNotFound)
+        }
+
+        fn pending_approvals(
+            &self,
+            _: &SessionId,
+        ) -> Result<Vec<codepuppy_engine::EngineApproval>, codepuppy_engine::EngineReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    // ── the host and its window ──────────────────────────────────────────────────────────────
+
+    fn reference(provider: &str, model: &str) -> EngineModelRef {
+        EngineModelRef { provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
+    }
+
+    fn model_key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
+        let EngineModelRef { provider_id, model_id } = reference(provider, model);
+        ModelKey { source, provider_id, model_id }
+    }
+
+    fn account(logged_in: bool, account_usable: bool, verified: bool) -> AccountFacts {
+        AccountFacts { epoch: EPOCH, logged_in, account_usable, verified }
+    }
+
+    fn config(root: &Root, account: AccountFacts, catalog: CatalogFacts) -> HostConfig {
+        let workspace = CanonicalDirectory::new(root.0.to_str().unwrap()).unwrap();
+        HostConfig { workspace: Some(workspace), account, catalog, locale: Locale::ZhCn }
+    }
+
+    /// A host whose engine starts on demand, over what `root` holds.
+    fn start(root: &Root, engine: &Arc<Engine>, account: AccountFacts, start: StartOrder) -> DesktopHost {
+        let sealed = Arc::new(Reversible);
+        let composition =
+            compose_with_sealer(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, sealed).unwrap();
+        composition.desktop_host(config(root, account, CatalogFacts::default()), environment(root, engine, start))
+    }
+
+    fn environment(root: &Root, engine: &Arc<Engine>, start: StartOrder) -> HostEnvironment {
+        let environment = HostEnvironment::system(|_| None);
+        let site = EngineSite {
+            channel: BuildChannel::Dev,
+            data_root: DataRootKey::of_path(&root.0),
+            account_epoch: EPOCH,
+            generation: GENERATION,
+        };
+        let (clock, ids) = (Arc::clone(&environment.clock), Arc::clone(&environment.ids));
+        let activator = Arc::new(Handle(Arc::clone(engine)));
+        let engine = Arc::new(LazyEngine::new(activator, site, clock, ids, Arc::clone(&environment.diagnostics)));
+        let unread = EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::NotReady };
+        HostEnvironment {
+            registration: Some(Box::new(LazyRegistration::new(Arc::clone(&engine), Box::new(Registered(unread))))),
+            prompts: Some(engine.clone()),
+            engine: Some(engine),
+            start,
+            ..environment
+        }
+    }
+
+    /// A window of `host` that shows the models page.
+    struct Page {
+        host: DesktopHost,
+        window: WindowId,
+        rt: Runtime<WindowShell>,
+        /// Everything any frame said, to look for what must never be drawn.
+        said: String,
+    }
+
+    impl Page {
+        fn open(host: &DesktopHost) -> Page {
+            let shell = host.open_window(Surface::Models);
+            let window = shell.window();
+            let mut rt = shell.headless((960.0, 4000.0), Env::new(false, 2.0));
+            rt.frame(0.0);
+            let mut page = Page { host: host.clone(), window, rt, said: String::new() };
+            page.settle();
+            page
+        }
+
+        /// Everything queued lands and the window draws it, as its poll does.
+        fn settle(&mut self) {
+            for _ in 0..3 {
+                self.host.schedule_l2_restore();
+                self.host.flush_background();
+                self.host.poll_background();
+            }
+            self.draw();
+        }
+
+        fn draw(&mut self) {
+            self.rt.invalidate();
+            self.rt.frame(1.0 / 60.0);
+            self.rt.settle_all();
+            self.rt.frame(0.0);
+            for info in self.rt.elements() {
+                for said in [info.text, info.label, info.accessible_name].into_iter().flatten() {
+                    self.said.push_str(&said);
+                    self.said.push('\n');
+                }
+            }
+            for (_, node) in self.rt.accessibility_tree().nodes {
+                self.said.push_str(&format!("{node:?}\n"));
+            }
+        }
+
+        fn shows(&self, key: &str) -> bool {
+            self.rt.find(key).is_some()
+        }
+
+        /// Clicks what is drawn as `key` and draws the next frame.
+        fn click(&mut self, key: &str) {
+            let (x, y) = self.rt.find(key).unwrap_or_else(|| panic!("{key} is not drawn"));
+            self.rt.pointer_down(x, y);
+            self.rt.pointer_up(x, y);
+            self.draw();
+        }
+
+        fn press(&mut self, key: &str) {
+            self.click(key);
+            self.settle();
+        }
+
+        /// Types `text` into `field` with the keyboard.
+        fn type_into(&mut self, field: &str, text: &str) {
+            self.click(field);
+            self.rt.key(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::NONE });
+            self.draw();
+        }
+
+        /// Writes `text` into `field` with an input method.
+        fn compose_into(&mut self, field: &str, text: &str) {
+            self.click(field);
+            self.rt.ime(Ime::Preedit(String::from("zhong"), None, Vec::new()));
+            self.rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+            self.rt.ime(Ime::Commit(text.to_owned()));
+            self.draw();
+        }
+
+        fn erase(&mut self, field: &str, count: usize) {
+            self.click(field);
+            for _ in 0..count {
+                self.rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
+            }
+            self.draw();
+        }
+
+        fn form(&self) -> Option<CustomProviderForm> {
+            self.host.core.borrow().windows.get(&self.window).unwrap().custom_provider_form.clone()
+        }
+
+        fn surface(&self) -> Surface {
+            self.host.core.borrow().windows.get(&self.window).unwrap().summary.surface
+        }
+
+        fn models(&self) -> ModelsSnapshot {
+            self.host.core.borrow().window_models(self.window)
+        }
+
+        fn draft(&self) -> String {
+            let core = self.host.core.borrow();
+            let key = core.draft_key(self.window).unwrap();
+            models_binding::draft_text(core.session.snapshot(), &key).to_owned()
+        }
+
+        /// What a send of the typed draft would do now.
+        fn check(&self) -> SendCheck {
+            models_binding::check_send(&self.models(), &self.draft())
+        }
+
+        /// Whether each endpoint of the user is switched on, in their order.
+        fn switches(&self) -> Vec<bool> {
+            let list = self.models().custom_providers.unwrap_or_default();
+            list.entries().iter().map(|entry| entry.enabled).collect()
+        }
+
+        /// Fills the open form of a new endpoint in.
+        fn fill_in(&mut self) {
+            self.type_into("models/custom-id", "my-lab");
+            self.compose_into("models/custom-name", "我的实验室");
+            self.type_into("models/custom-url", "https://lab.example.com/v1");
+            self.type_into("models/custom-model", "lab-large");
+            self.type_into("models/custom-key", API_KEY);
+        }
+    }
+
+    fn keyed(host: &DesktopHost) -> Vec<String> {
+        let keyed = host.core.borrow().keyed_providers();
+        keyed.iter().map(|provider| provider.as_str().to_owned()).collect()
+    }
+
+    // ── own endpoints ────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn t14_an_endpoint_is_added_chosen_and_edited_by_clicks_and_typing_and_survives_a_cold_start() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let nobody = account(false, false, false);
+        let lab = model_key(ModelSource::Custom, "my-lab", "lab-large");
+
+        let host = start(&root, &engine, nobody.clone(), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/custom-add");
+        page.fill_in();
+        // While the lane that writes is held up, the click is taken and the window goes on drawing.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = move || -> HostApply {
+            held.recv().ok();
+            Box::new(|_, _, _| None)
+        };
+        host.core.borrow_mut().submit_lane_work(Some(page.window), LaneName::Host, hold).unwrap();
+        page.click("models/custom-save");
+        assert!(page.form().unwrap().saving.is_some() && page.shows("models/custom-save"));
+        assert!(root.stored().is_empty() && page.switches().is_empty(), "it is no endpoint before it is on disk");
+        release.send(()).unwrap();
+        page.settle();
+
+        let stored = root.stored();
+        assert_eq!(stored.len(), 1);
+        assert_eq!((&stored[0]["id"], &stored[0]["name"]), (&"my-lab".into(), &"我的实验室".into()));
+        assert_eq!((page.form(), keyed(&host)), (None, vec![String::from("my-lab")]));
+        assert!(page.shows("models/custom-add") && page.shows("models/custom-enabled#0:edit"));
+
+        // Its model is offered because an engine was started that has it.
+        page.press("models/picker-option-custom");
+        assert_eq!(page.models().selected, Some(lab.clone()));
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        assert_eq!(page.check(), SendCheck::Ready { model: lab.engine_ref(), variant: None });
+        let mut said = std::mem::take(&mut page.said);
+        host.shutdown(std::time::Duration::from_secs(5));
+        drop((page, host));
+
+        // A new process over the same data root.
+        let host = start(&root, &engine, nobody, StartOrder::AfterFirstFrame);
+        let mut page = Page::open(&host);
+        assert_eq!(keyed(&host), ["my-lab"]);
+        page.press("models/picker");
+        page.press("models/custom-enabled#0:edit");
+        let form = page.form().unwrap();
+        assert_eq!((form.id.as_str(), form.name.as_str(), form.model.as_str()), ("my-lab", "我的实验室", "lab-large"));
+        assert_eq!(form.api_key.expose_secret(), "", "a stored key is never read back into the form");
+        page.compose_into("models/custom-name", "二号");
+        page.erase("models/custom-url", 1);
+        page.type_into("models/custom-url", "2");
+        page.press("models/custom-save");
+
+        let stored = root.stored();
+        assert_eq!(stored.len(), 1, "the edit replaced the endpoint");
+        assert_eq!(stored[0]["name"], "我的实验室二号");
+        assert!(stored[0].to_string().contains("https://lab.example.com/v2"), "{}", stored[0]);
+        assert_eq!(keyed(&host), ["my-lab"], "a blank key keeps the stored one");
+        page.press("models/picker-option-custom");
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        assert_eq!((page.models().selected, page.models().selected_invalid), (Some(lab.clone()), None));
+        assert_eq!(page.check(), SendCheck::Ready { model: lab.engine_ref(), variant: None });
+
+        // The key was typed, saved and used, and no frame, no node and no document ever held it.
+        said.push_str(&page.said);
+        assert!(said.contains("我的实验室二号") && said.contains('•'), "the frames were looked at");
+        assert!(!said.contains(API_KEY) && !said.contains("very-secret"));
+        assert!(!root.stored().iter().any(|entry| entry.to_string().contains("secret")));
+    }
+
+    #[test]
+    fn t14_an_endpoint_is_switched_and_removed_by_clicks_and_its_key_goes_with_it() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, false), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/custom-add");
+        page.fill_in();
+        page.press("models/custom-save");
+
+        page.press("models/custom-enabled#0:toggle");
+        assert_eq!((page.switches(), keyed(&host).len()), (vec![false], 1));
+        // Editing an endpoint that is off leaves it off.
+        page.press("models/custom-disabled#0:edit");
+        page.type_into("models/custom-model", ", lab-small");
+        page.press("models/custom-save");
+        assert_eq!(page.switches(), [false]);
+        assert_eq!(root.stored()[0]["models"], serde_json::json!(["lab-large", "lab-small"]));
+        page.press("models/custom-disabled#0:toggle");
+        assert_eq!(page.switches(), [true]);
+
+        page.press("models/custom-enabled#0:remove");
+        assert_eq!((root.stored().len(), keyed(&host).len()), (0, 0));
+        assert!(!page.shows("models/custom-enabled#0:edit"));
+        drop((page, host));
+        let host = start(&root, &engine, account(false, false, false), StartOrder::BeforeFirstFrame);
+        assert!(keyed(&host).is_empty(), "the key is gone from the disk too");
+    }
+
+    #[test]
+    fn t14_a_field_that_is_not_admitted_is_named_and_everything_typed_stays() {
+        use CustomProviderField::{BaseUrl, Id, Model, Name};
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, false), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/custom-add");
+        // Each step fills in what the one before was refused for.
+        let steps = [("", "", Id), ("models/custom-id", "my-lab", Name), ("models/custom-name", "Lab", BaseUrl)];
+        for (field, text, refused) in steps {
+            if !field.is_empty() {
+                page.type_into(field, text);
+            }
+            page.press("models/custom-save");
+            assert_eq!(page.form().unwrap().problem, Some(FormProblem::Refused(refused)));
+            assert!(page.shows("models/custom-problem") && read(&root.document_path()).is_none());
+        }
+        page.type_into("models/custom-url", "https://lab.example.com/v1");
+        page.press("models/custom-save");
+        assert_eq!(page.form().unwrap().problem, Some(FormProblem::Refused(Model)));
+        page.type_into("models/custom-model", "lab-large");
+        assert!(!page.shows("models/custom-problem"), "typing takes the complaint back");
+        page.press("models/custom-save");
+        assert_eq!((page.form(), root.stored().len()), (None, 1), "without a key it is saved all the same");
+
+        page.press("models/custom-add");
+        page.type_into("models/custom-id", "other");
+        page.press("models/custom-cancel");
+        assert_eq!((page.form(), root.stored().len()), (None, 1));
+    }
+
+    #[test]
+    fn t14_what_could_not_be_stored_stays_in_the_form_and_can_be_saved_again() {
+        // The document cannot be written.
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let host = start(&root, &engine, account(false, false, false), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/custom-add");
+        page.fill_in();
+        // A directory is where the document belongs.
+        write(&root.document_path().join("in-the-way"), b"");
+        page.press("models/custom-save");
+        let form = page.form().unwrap();
+        assert_eq!((form.problem, form.editing.clone()), (Some(FormProblem::NotSaved), None));
+        assert_eq!((form.id.as_str(), form.api_key.expose_secret().as_str()), ("my-lab", API_KEY));
+        assert!(keyed(&host).is_empty(), "no key without its endpoint");
+        root.clear();
+        page.press("models/custom-save");
+        assert_eq!((page.form(), root.stored().len(), keyed(&host).len()), (None, 1, 1));
+
+        // The document can, the key cannot: this build has no key store.
+        let root = Root::new();
+        let engine = Engine::over(&root, &[]);
+        let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let config = config(&root, account(false, false, false), CatalogFacts::default());
+        let host = composition.desktop_host(config, environment(&root, &engine, StartOrder::BeforeFirstFrame));
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        page.press("models/custom-add");
+        page.fill_in();
+        page.press("models/custom-save");
+        let form = page.form().unwrap();
+        assert_eq!((form.problem, root.stored().len()), (Some(FormProblem::NotSaved), 1));
+        assert_eq!(form.editing, Some(ProviderId::new("my-lab").unwrap()), "the endpoint exists by now");
+        assert_eq!(form.api_key.expose_secret(), API_KEY);
+        assert!(host.job_error(page.window).is_some() && !page.said.contains(API_KEY));
+    }
+
+    #[test]
+    fn t14_an_engine_that_works_is_replaced_only_after_its_work() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        host.apply_platform_catalog_bytes(&catalog_bytes(&["glm-5.3"])).unwrap();
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        assert_eq!(engine.starts(), 1, "it was asked which models it has");
+        page.press("models/picker-option-platform");
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        host.models_action(page.window, ModelsAction::Send).unwrap();
+        page.settle();
+        assert_eq!(*engine.sent.lock().unwrap(), [PLATFORM]);
+        assert!(!host.core.borrow().server.engine.as_ref().unwrap().running_turns().is_empty());
+
+        page.press("models/picker");
+        page.press("models/custom-add");
+        page.fill_in();
+        page.press("models/custom-save");
+        assert_eq!((page.form(), root.stored().len()), (None, 1), "the endpoint itself is saved");
+        assert_eq!((engine.starts(), engine.stops.load(Ordering::SeqCst)), (1, 0), "the turn goes on");
+        assert_eq!(
+            page.models().choices.iter().filter(|choice| choice.key.source == ModelSource::Custom).count(),
+            1,
+            "it is listed meanwhile"
+        );
+
+        // The turn is over: the next request gets an engine that has the endpoint.
+        let sessions = host.core.borrow().server.engine.as_ref().unwrap().running_turns();
+        let running = host.core.borrow().server.engine.as_ref().unwrap().running_generation().unwrap();
+        for session in sessions {
+            host.core.borrow().server.engine.as_ref().unwrap().turn_ended_in(&session, running);
+        }
+        page.press("models/picker-option-custom");
+        page.type_into(feature_models::DRAFT_KEY, "再来");
+        host.models_action(page.window, ModelsAction::Send).unwrap();
+        page.settle();
+        assert_eq!((engine.starts(), engine.stops.load(Ordering::SeqCst)), (2, 1));
+        assert_eq!(page.check(), SendCheck::Ready { model: reference("my-lab", "lab-large"), variant: None });
+    }
+
+    // ── one verdict everywhere ───────────────────────────────────────────────────────────────
+
+    /// A host with facts instead of an engine: the platform's `fable` and `opus`, and the direct
+    /// provider `deepseek` with its key.
+    fn facts_host(root: &Root, account: AccountFacts, registered: &[(&str, &str)]) -> DesktopHost {
+        use codepuppy_models::resolve::{ByokCatalogProvider, ByokModelMeta, CatalogModel};
+        let id = |model: &str| ModelId::new(model).unwrap();
+        let platform = |model: &str| CatalogModel { id: id(model), name: model.to_owned(), variants: Vec::new() };
+        let catalog = CatalogFacts {
+            platform_provider_id: Some(ProviderId::new(PLATFORM).unwrap()),
+            catalog: Some(ModelCatalog {
+                default_platform_model: Some(id("fable")),
+                platform_models: vec![platform("fable"), platform("opus")],
+                byok_providers: vec![ByokCatalogProvider {
+                    id: ProviderId::new("deepseek").unwrap(),
+                    model_meta: [(id("deepseek-chat"), ByokModelMeta::default())].into(),
+                }],
+            }),
+            configured_providers: Vec::new(),
+            local_keyed_byok_providers: vec![ProviderId::new(BYOK).unwrap()],
+        };
+        let models = registered.iter().map(|(provider, model)| reference(provider, model)).collect();
+        let facts = EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::Ready(models) };
+        let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let engine = Engine::over(root, &[]);
+        let environment = HostEnvironment {
+            registration: Some(Box::new(Registered(facts))),
+            prompts: Some(Arc::new(Handle(engine))),
+            ..HostEnvironment::system(|_| None)
+        };
+        composition.desktop_host(config(root, account, catalog), environment)
+    }
+
+    /// What the settings page offers as the model of new chats.
+    fn settings_list(page: &Page) -> Vec<String> {
+        let core = page.host.core.borrow();
+        let settings = core.settings.shared_snapshot();
+        let props = core.settings_props(core.windows.get(&page.window).unwrap(), &settings);
+        props.new_chat_options.into_iter().map(|option| option.reference).collect()
+    }
+
+    /// The picker row of `key` in `page`: whether it has one, and why it cannot be chosen.
+    fn row(page: &Page, key: &ModelKey) -> Option<Option<SelectedInvalidReason>> {
+        let rows = models_binding::picker_props(&page.models(), "").rows;
+        rows.into_iter().find(|row| &row.key == key).map(|row| row.unavailable)
+    }
+
+    #[test]
+    fn ac07_an_account_that_is_not_known_yet_refuses_nothing_by_name_anywhere() {
+        let root = Root::new();
+        let host = facts_host(&root, account(false, false, false), &[(PLATFORM, "fable"), (PLATFORM, "opus")]);
+        let mut page = Page::open(&host);
+        let fable = model_key(ModelSource::Platform, PLATFORM, "fable");
+        host.models_action(page.window, ModelsAction::Select(fable.clone())).unwrap();
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+
+        assert_eq!(row(&page, &fable), Some(None));
+        assert!(settings_list(&page).contains(&String::from("codepuppy/fable")));
+        assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+        assert_eq!((page.models().selected, page.models().selected_invalid), (Some(fable), None));
+    }
+
+    #[test]
+    fn ac07_a_keyed_model_the_engine_did_not_register_is_offered_and_blocked_by_its_own_name() {
+        let root = Root::new();
+        let host = facts_host(&root, account(true, true, true), &[(PLATFORM, "fable")]);
+        let mut page = Page::open(&host);
+        let chat = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(page.window, ModelsAction::Select(chat.clone())).unwrap();
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+
+        assert_eq!(row(&page, &chat), Some(None));
+        assert!(settings_list(&page).contains(&format!("{BYOK}/deepseek-chat")));
+        let blocked = SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered);
+        assert_eq!(page.check(), SendCheck::Blocked(blocked));
+        assert_eq!(models_binding::picker_props(&page.models(), "").send_block, Some(blocked));
+        assert_eq!(page.models().selected, Some(chat));
+    }
+
+    /// The vendored producer fixture of `GET /v1/models` with only `models` left.
+    fn catalog_bytes(models: &[&str]) -> Vec<u8> {
+        const PRODUCER: &str = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+        );
+        let mut catalog = serde_json::from_str::<Value>(PRODUCER).unwrap()["value"].take();
+        catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
+        assert_eq!(catalog["data"].as_array().unwrap().len(), models.len());
+        catalog.to_string().into_bytes()
+    }
+
+    #[test]
+    fn ac07_a_refresh_that_drops_the_chosen_model_keeps_the_choice_and_says_why_it_cannot_run() {
+        let root = Root::new();
+        let (kept, dropped) = ("deepseek-v4-flash", "deepseek-v4-pro");
+        let host = facts_host(&root, account(true, true, true), &[(PLATFORM, kept), (PLATFORM, dropped)]);
+        host.apply_platform_catalog_bytes(&catalog_bytes(&[kept, dropped])).unwrap();
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        let chosen = model_key(ModelSource::Platform, PLATFORM, dropped);
+        host.models_action(page.window, ModelsAction::Select(chosen.clone())).unwrap();
+        page.type_into(feature_models::DRAFT_KEY, "你好");
+        assert_eq!(page.check(), SendCheck::Ready { model: chosen.engine_ref(), variant: None });
+
+        host.apply_platform_catalog_bytes(&catalog_bytes(&[kept])).unwrap();
+        page.settle();
+        let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
+        assert_eq!(page.models().selected, Some(chosen.clone()));
+        assert_eq!((page.check(), page.models().executable_target), (SendCheck::Blocked(gone), None));
+        assert_eq!(models_binding::picker_props(&page.models(), "").send_block, Some(gone));
+        assert_ne!(row(&page, &chosen), Some(None), "it is not offered as if it could run");
+        assert_eq!(settings_list(&page).contains(&format!("{PLATFORM}/{dropped}")), row(&page, &chosen).is_some());
+        host.models_action(page.window, ModelsAction::Send).unwrap();
+        page.settle();
+        assert_eq!((page.draft().as_str(), page.models().selected), ("你好", Some(chosen.clone())));
+
+        // The other reasons a refresh of the account can bring; the choice stays through each of them.
+        host.apply_platform_catalog_bytes(&catalog_bytes(&[kept, dropped])).unwrap();
+        for (facts, reason) in [
+            (account(true, false, true), SelectedInvalidReason::NeedsCredit),
+            (account(false, false, true), SelectedInvalidReason::NeedsLogin),
+        ] {
+            host.account_facts_arrived(facts).unwrap();
+            assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Selected(reason)));
+            assert_eq!((page.models().selected, row(&page, &chosen)), (Some(chosen.clone()), Some(Some(reason))));
+        }
+    }
+
+    #[test]
+    fn a_blocked_send_leads_to_the_account_page_and_keeps_the_draft_and_the_choice() {
+        for (facts, reason) in [
+            (account(false, false, true), SelectedInvalidReason::NeedsLogin),
+            (account(true, false, true), SelectedInvalidReason::NeedsCredit),
+        ] {
+            for (open_picker, button) in [(false, "models/recovery"), (true, "models/picker-recovery")] {
+                let root = Root::new();
+                let host = facts_host(&root, facts.clone(), &[(PLATFORM, "fable")]);
+                let mut page = Page::open(&host);
+                let fable = model_key(ModelSource::Platform, PLATFORM, "fable");
+                host.models_action(page.window, ModelsAction::Select(fable.clone())).unwrap();
+                page.type_into(feature_models::DRAFT_KEY, "你好");
+                host.models_action(page.window, ModelsAction::Send).unwrap();
+                page.settle();
+                assert_eq!(page.check(), SendCheck::Blocked(SendBlockReason::Selected(reason)));
+                if open_picker {
+                    page.press("models/picker");
+                }
+                page.press(button);
+                assert_eq!(page.surface(), Surface::Account, "{reason:?} by {button}");
+                assert_eq!((page.draft().as_str(), page.models().selected), ("你好", Some(fable)));
+            }
+        }
+    }
+
+    // ── the platform catalog ─────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_fetched_catalog_and_the_next_cold_start_give_the_same_models() {
+        let root = Root::new();
+        let models = ["deepseek-v4-flash", "deepseek-v4-pro", "glm-5.3"];
+        let engine = Engine::over(&root, &models);
+        let known = account(true, true, true);
+        let host = start(&root, &engine, known.clone(), StartOrder::BeforeFirstFrame);
+        let mut page = Page::open(&host);
+        page.press("models/picker");
+        host.apply_platform_catalog_bytes(&catalog_bytes(&models)).unwrap();
+        page.settle();
+        let (choices, facts) = (page.models().choices, host.core.borrow().catalog.clone());
+        assert_eq!(choices.iter().filter(|choice| choice.key.source == ModelSource::Platform).count(), 3);
+        assert!(choices.iter().any(|choice| choice.traits.is_some()));
+        assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&models));
+        drop((page, host));
+
+        for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
+            let host = start(&root, &engine, known.clone(), order);
+            let mut page = Page::open(&host);
+            // A staged start publishes the sign-in it restored, and nobody is signed in on this disk.
+            host.account_facts_arrived(known.clone()).unwrap();
+            page.press("models/picker");
+            assert_eq!(host.core.borrow().catalog, facts, "{order:?}");
+            assert_eq!(page.models().choices, choices, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_no_v4_catalog_change_nothing_whether_fetched_or_kept() {
+        const V3: &str = include_str!(
+            "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/invalid/v3-shaped-catalog.json"
+        );
+        let v3 = serde_json::from_str::<Value>(V3).unwrap()["value"].to_string().into_bytes();
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let known = account(true, true, true);
+        let host = start(&root, &engine, known.clone(), StartOrder::BeforeFirstFrame);
+        host.apply_platform_catalog_bytes(&catalog_bytes(&["glm-5.3"])).unwrap();
+        host.flush_background();
+        let before = (host.core.borrow().catalog.clone(), host.models_snapshot());
+        for bytes in [v3.as_slice(), b"{}", b"", b"\xff\xfe"] {
+            let refused = Err(HostError::Models(ModelsError::Catalog(CatalogError::Invalid)));
+            assert_eq!(host.apply_platform_catalog_bytes(bytes), refused);
+            host.flush_background();
+            assert_eq!((host.core.borrow().catalog.clone(), host.models_snapshot()), before);
+            assert_eq!(read(&root.catalog_path()).unwrap(), catalog_bytes(&["glm-5.3"]));
+        }
+        drop(host);
+
+        write(&root.catalog_path(), &v3);
+        for order in [StartOrder::BeforeFirstFrame, StartOrder::AfterFirstFrame] {
+            let host = start(&root, &engine, known.clone(), order);
+            let page = Page::open(&host);
+            assert_eq!(host.core.borrow().catalog, CatalogFacts::default(), "{order:?}");
+            assert!(page.shows("models/picker"));
+        }
+        assert_eq!(read(&root.catalog_path()).unwrap(), v3, "the file is left as it is");
+    }
+
+    #[test]
+    fn a_catalog_that_arrived_is_not_replaced_by_the_kept_one_read_late() {
+        let root = Root::new();
+        write(&root.catalog_path(), &catalog_bytes(&["glm-5.3"]));
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        host.core.borrow_mut().restore_platform_catalog();
+        host.apply_platform_catalog_bytes(&catalog_bytes(&["qwen4-max"])).unwrap();
+        host.flush_background();
+        let catalog = host.core.borrow().catalog.catalog.clone().unwrap();
+        let ids: Vec<&str> = catalog.platform_models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["qwen4-max"]);
+    }
+}

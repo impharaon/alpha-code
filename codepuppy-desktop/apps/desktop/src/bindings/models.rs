@@ -370,4 +370,75 @@ mod tests {
         document.providers[0].base_url = String::from("http://localhost:11434/v1");
         assert!(matches!(custom_list_of(&document, &[]), Err(CustomListRefusal::Endpoint(_))));
     }
+
+    #[test]
+    fn a_form_changes_what_it_shows_and_nothing_else_of_a_stored_endpoint() {
+        let relay = ProviderId::new("relay").unwrap();
+        let list = custom_list_of(&stored(), &[relay.clone()]).unwrap();
+        let list = list.apply(CustomProviderEdit::SetEnabled { provider_id: relay.clone(), enabled: false }).unwrap();
+        let mut form = form_of(&list.entries()[0]);
+        assert_eq!(list_with(&list, &form), Ok((relay.clone(), list.clone())), "an untouched form changes nothing");
+        assert_eq!((form.api_key.expose_secret().as_str(), typed_key(&form)), ("", None));
+
+        form.set_text(CustomProviderField::Name, String::from(" 中继 "));
+        form.set_text(CustomProviderField::Model, String::from("vision，opus next"));
+        form.set_text(CustomProviderField::ApiKey, String::from(" sk-relay "));
+        let (provider, next) = list_with(&list, &form).unwrap();
+        let entry = next.get(&relay).unwrap();
+        assert_eq!((provider, next.entries().len(), entry.display_name.as_str()), (relay, 1, "中继"));
+        let models: Vec<_> = entry.models.iter().map(|model| (model.id.as_str(), model.image_input)).collect();
+        assert_eq!(models, [("vision", true), ("opus", false), ("next", false)]);
+        assert!(!entry.enabled && entry.has_credential, "the switch and the key are not the form's");
+        assert_eq!(typed_key(&form).unwrap().expose_secret(), "sk-relay");
+        assert!(!format!("{form:?}{:?}", document_of(&next)).contains("sk-relay"), "the key goes nowhere else");
+    }
+
+    #[test]
+    fn a_refused_form_names_the_field_that_has_to_change() {
+        use CustomProviderField::{BaseUrl, Id, Model, Name};
+        let list = custom_list_of(&stored(), &[]).unwrap();
+        let mut form = CustomProviderForm::default();
+        for (field, text) in
+            [(Id, "lab"), (Name, "Lab"), (BaseUrl, "https://lab.example.com/v1"), (Model, "large, small")]
+        {
+            form.set_text(field, text.to_owned());
+        }
+        assert_eq!(list_with(&list, &form).unwrap().1.entries().len(), 2);
+        for (field, text) in [
+            (Id, "  "),
+            (Id, "relay"),
+            (Id, "codepuppy"),
+            (Name, " "),
+            (BaseUrl, "not a url"),
+            (BaseUrl, "http://lab.example.com/v1"),
+            (Model, " , "),
+            (Model, "large large"),
+        ] {
+            let mut refused = form.clone();
+            refused.set_text(field, text.to_owned());
+            assert_eq!(list_with(&list, &refused), Err(field), "{field:?} {text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_block_the_account_page_can_lift_offers_the_way_there() {
+        use PreflightBlockReason::{ByokNotRegistered, NotReady, NothingUsable, PlatformNeedsLogin};
+        use SendBlockReason::{NoModel, Preflight, Selected};
+        use codepuppy_contracts::models::SelectedInvalidReason::{NeedsCredit, NeedsLogin, ProviderGone};
+        let mut models = ModelsSnapshot::initial(codepuppy_contracts::entities::AccountEpoch::new(1));
+        for (block, offered) in [
+            (None, None),
+            (Some(NoModel), None),
+            (Some(Selected(NeedsLogin)), Some(RecoveryLink::OpenAccount)),
+            (Some(Selected(NeedsCredit)), Some(RecoveryLink::OpenAccount)),
+            (Some(Selected(ProviderGone)), None),
+            (Some(Preflight(PlatformNeedsLogin)), Some(RecoveryLink::SignIn)),
+            (Some(Preflight(NothingUsable)), Some(RecoveryLink::SignIn)),
+            (Some(Preflight(NotReady)), None),
+            (Some(Preflight(ByokNotRegistered)), None),
+        ] {
+            models.send_block = block;
+            assert_eq!((recovery(&models), picker_props(&models, "").recovery), (offered, offered), "{block:?}");
+        }
+    }
 }

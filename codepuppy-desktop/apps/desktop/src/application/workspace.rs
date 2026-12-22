@@ -81,7 +81,8 @@ impl HostCore {
     /// Switches `window` to the chat of a link: the workspace of `directory` (the window's own
     /// when absent) and the session `session` (`None` is the new-chat slot). A directory that is
     /// not a canonical absolute path changes nothing. Leaving a workspace detaches the window from
-    /// it; the drafts it left behind stay with their own keys.
+    /// it; the drafts it left behind stay with their own keys, and the preview pane follows the
+    /// window into its new workspace.
     pub(super) fn open_chat(&mut self, window: WindowId, directory: Option<&str>, session: Option<SessionId>) -> bool {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return false };
         let (workspace, directory) = match (directory, &current) {
@@ -95,6 +96,7 @@ impl HostCore {
             (None, Some(chat)) => (chat.workspace.clone(), chat.directory.clone()),
             (None, None) => return false,
         };
+        let moved = current.as_ref().is_none_or(|chat| chat.workspace != workspace);
         if let Some(previous) = current.filter(|chat| chat.workspace != workspace) {
             // Leaving a workspace the window was attached to cannot fail for an attached window.
             let detach = WorkspaceCommand::Detach { workspace: previous.workspace, window };
@@ -104,7 +106,13 @@ impl HostCore {
             self.sync_roots();
         }
         if let Some(state) = self.windows.get_mut(&window) {
-            state.chat = Some(ChatSlot { workspace, directory, session });
+            state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
+        }
+        if moved {
+            // What the pane shows is authorised again in the workspace the window is in now; a file
+            // of the one it left is blocked by the preview domain itself.
+            let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace) };
+            self.preview(changed).ok();
         }
         true
     }

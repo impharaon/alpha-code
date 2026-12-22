@@ -271,6 +271,10 @@ impl WindowManager {
         self.windows.iter_mut()
     }
 
+    pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
+        self.windows.values()
+    }
+
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
         self.windows.values_mut()
     }

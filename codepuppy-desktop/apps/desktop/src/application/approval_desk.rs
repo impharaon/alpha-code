@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, DecisionId, PermissionFingerprint, ProjectId,
-    SessionId,
+    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
+    PermissionFingerprint, ProjectId, SessionId, WorkspaceId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
@@ -34,6 +34,15 @@ pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, co
 
 use crate::composition::local::{partition_of, persist_rules};
 
+/// Where an approval request came from: the open workspace whose call asked. "Always" is remembered
+/// for this project, whichever window's chat answers the card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalOrigin {
+    pub project: ProjectId,
+    pub workspace: WorkspaceId,
+    pub directory: CanonicalDirectory,
+}
+
 /// One approval request the engine asked for, with the facts the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingApproval {
@@ -44,6 +53,8 @@ pub struct PendingApproval {
     pub fingerprint: PermissionFingerprint,
     /// The identity the request was asked under.
     pub fence: EpochFence,
+    /// The workspace the request came from; `None` when nothing names a single one.
+    pub origin: Option<ApprovalOrigin>,
 }
 
 impl PendingApproval {
@@ -54,6 +65,7 @@ impl PendingApproval {
             fingerprint: self.fingerprint,
             fence: self.fence.clone(),
             directory_write: self.facts.target_identity.is_some(),
+            origin: self.origin.clone(),
         }
     }
 }
@@ -67,13 +79,14 @@ pub struct PresentedApproval {
     pub fingerprint: PermissionFingerprint,
     pub fence: EpochFence,
     pub directory_write: bool,
+    pub origin: Option<ApprovalOrigin>,
 }
 
 /// How the user answered a card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalChoice {
     Once,
-    /// Remembered for the project of the chat's workspace.
+    /// Remembered for the project the request came from.
     Always {
         project: ProjectId,
         workspace_key: String,
@@ -270,8 +283,15 @@ impl ApprovalDesk {
         let asked = PermissionsCommand::Asked { request: request.clone(), fingerprint, fence: fence.clone(), kind };
         self.service.handle(asked, &NoPorts, clock)?;
         self.pending.retain(|pending| pending.request != request);
-        self.pending.push(PendingApproval { request, session, facts, title, fingerprint, fence });
+        self.pending.push(PendingApproval { request, session, facts, title, fingerprint, fence, origin: None });
         Ok(())
+    }
+
+    /// Records where the pending `request` came from.
+    pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.origin = origin;
+        }
     }
 
     fn mint_decision(ids: &dyn IdMintPort) -> Result<DecisionId, ApprovalError> {

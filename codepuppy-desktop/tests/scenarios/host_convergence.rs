@@ -26,6 +26,8 @@ use codepuppy_contracts::session::PromptAdmission;
 use codepuppy_desktop::runtime::TaskSubmitError;
 use codepuppy_desktop::{DesktopHost, HostConfig, HostError, LinkOutcome, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::{Locale, ThemeChoice, approval_part_key};
 use feature_account::FeatureAction as AccountAction;
 use feature_automation::FeatureAction as AutomationAction;
@@ -173,14 +175,38 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     assert_eq!(host.presented(id).unwrap().surface, Surface::Settings);
 
     // A chat link that names a directory opens it in the window it lands in.
-    let linked = CanonicalDirectory::new("/tmp/cp-c1-linked").unwrap();
-    assert_eq!(
-        host.ingest_deep_link("codepuppy://chat?directory=%2Ftmp%2Fcp-c1-linked"),
-        Ok(LinkOutcome::Delivered(id))
-    );
+    let folders = [TempRoot::new("c1-linked", BuildChannel::Dev), TempRoot::new("c1-other", BuildChannel::Dev)];
+    let [linked, other] = folders.each_ref().map(|folder| {
+        std::fs::create_dir_all(&folder.path).unwrap();
+        CanonicalDirectory::new(std::fs::canonicalize(&folder.path).unwrap().to_str().unwrap()).unwrap()
+    });
+    std::fs::write(folders[0].path.join("notes.md"), "read from the linked folder").unwrap();
+    let link = |directory: &CanonicalDirectory| {
+        host.ingest_deep_link(&format!("codepuppy://chat?directory={}", directory.as_str().replace('/', "%2F")))
+    };
+    assert_eq!(link(&linked), Ok(LinkOutcome::Delivered(id)));
     assert_eq!(host.chat(id).map(|chat| chat.directory), Some(linked));
     host.conversation_action(id, ConversationAction::EditDraft(String::from("linked"))).unwrap();
     assert_eq!(host.draft(id), "linked");
+
+    // The preview pane is in the linked workspace too: a file of it opens and is read.
+    let open = WorkspaceAction::OpenFile { path: String::from("notes.md") };
+    host.workspace_action(id, open).unwrap();
+    host.flush_background();
+    let shown = |status: &PreviewStatus| match status {
+        PreviewStatus::Ready(ready) => match &ready.body {
+            PreviewBody::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let pane = host.preview_pane(id).unwrap();
+    assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
+
+    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
+    host.flush_background();
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
 }
 
 #[test]
@@ -374,4 +400,79 @@ fn a_worker_that_dies_inside_a_decision_is_named_and_the_card_comes_back() {
     assert_eq!(replies.sent().len(), 1, "nothing is sent again on its own");
     assert_eq!(allow(), Err(HostError::Busy(TaskSubmitError::WorkerStopped)));
     assert_eq!(pending(&host).len(), 2, "a refused press keeps the card");
+}
+
+/// Two windows show one session, each in its own project. "Always" is remembered for the project
+/// the call came from, whichever window answers its card.
+#[test]
+fn always_is_remembered_for_the_project_that_asked_whichever_window_answers() {
+    let root = TempRoot::new("c1-origin", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let mut world = World::new(clock());
+    let replies = RecordingReplies::new(&composition);
+    world.replies = Some(Arc::clone(&replies));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    let session = SessionId::new("ses_shared").unwrap();
+    let first = host.open_window(Surface::Conversation);
+    let w1 = first.window();
+    host.open_chat_session(w1, Some(session.clone())).unwrap();
+    let mut rt1 = runtime(first, false);
+    let second = host.open_window(Surface::Conversation);
+    let w2 = second.window();
+    let mut rt2 = runtime(second, false);
+    let link = "codepuppy://chat?directory=%2Ftmp%2Fcp-c1-project-b&session=ses_shared";
+    assert_eq!(host.ingest_deep_link(link), Ok(LinkOutcome::Delivered(w2)));
+    let (a, b) = (host.chat(w1).unwrap(), host.chat(w2).unwrap());
+    assert_eq!((&a.session, &b.session), (&Some(session.clone()), &Some(session.clone())));
+    let project = |directory: &CanonicalDirectory| {
+        let open = host.workspaces_snapshot().open;
+        open.into_iter().find(|open| &open.directory == directory).unwrap().project.as_str().to_owned()
+    };
+    let (project_a, project_b) = (project(&a.directory), project(&b.directory));
+    assert_ne!(project_a, project_b);
+    let rules = || std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
+    let always = approval_part_key("conversation/approval", "allow-always");
+
+    // Project A's call, answered in the window whose chat is in project B.
+    ask(&host, "apr_from_a", &session, &a.directory);
+    refresh(&mut rt2);
+    press(&mut rt2, &always);
+    assert_eq!(host.job_error(w2), None);
+    assert!(rules().contains(&project_a), "remembered for the project that asked: {}", rules());
+    assert!(!rules().contains(&project_b), "project B asked for nothing: {}", rules());
+
+    // And project B's, answered in project A's window.
+    ask(&host, "apr_from_b", &session, &b.directory);
+    refresh(&mut rt1);
+    press(&mut rt1, &always);
+    assert!(rules().contains(&project_b), "{}", rules());
+    let answered: Vec<ApprovalRequestId> = replies.sent().into_iter().map(|sent| sent.request).collect();
+    assert_eq!(answered, [request("apr_from_a"), request("apr_from_b")]);
+
+    // A call that names no folder, of a session shown in two projects, belongs to the chat that
+    // answers it: nothing else says whose it is.
+    let unnamed = ApprovalFacts { workspace_directory: None, ..shell_facts(&a.directory, "apr_unnamed") };
+    host.approval_asked(request("apr_unnamed"), session.clone(), unnamed, "apr_unnamed").unwrap();
+    refresh(&mut rt1);
+    press(&mut rt1, &always);
+    let document: serde_json::Value = serde_json::from_str(&rules()).unwrap();
+    let remembered = |project: &str| document["partitions"]["anonymous"][project].to_string();
+    assert!(remembered(&project_a).contains("cargo apr_unnamed"), "{document}");
+    assert!(!remembered(&project_b).contains("cargo apr_unnamed"), "{document}");
+
+    // Project B's workspace closes with its last window: nothing can be remembered for it any more,
+    // and it is not remembered for A instead. The call itself can still be answered.
+    ask(&host, "apr_left", &session, &b.directory);
+    refresh(&mut rt1);
+    let before = rules();
+    drop(rt2);
+    host.close_window(w2);
+    press(&mut rt1, &always);
+    assert!(host.job_error(w1).is_some(), "the refusal is named");
+    assert_eq!(rules(), before);
+    assert_eq!(pending(&host), [request("apr_left")]);
+    press(&mut rt1, &approval_part_key("conversation/approval", "allow-once"));
+    assert!(pending(&host).is_empty());
+    assert_eq!(rules(), before);
 }

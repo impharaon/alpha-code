@@ -80,11 +80,11 @@ use crate::shell::WindowShell;
 use crate::windows::{ChatSlot, CustomizationWindow, Presented, WindowManager, WindowState, WindowSummary};
 
 use self::approval_desk::{
-    ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, ControlFailure, DecisionContext, DecisionStores,
-    EngineControl, EngineControlPort, PendingApproval,
+    ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalOrigin, ApprovalReplyPort, ControlFailure, DecisionContext,
+    DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
-use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, LedgerRecovery};
+use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -283,6 +283,7 @@ impl ApprovalsView {
 struct HostViews {
     approvals: ApprovalsView,
     automation: AutomationView,
+    extensions: ExtensionsView,
 }
 
 /// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
@@ -297,6 +298,8 @@ enum HostJob {
     FenceAdvance,
     /// A window's automation change.
     Automation,
+    /// A window's change to the extensions ledger.
+    Extensions,
     /// The read of an authorised workspace file.
     PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
 }
@@ -312,6 +315,13 @@ enum HostOutcome {
     FenceAdvanced(Box<HostViews>),
     /// An automation change written to its ledger.
     Automation { result: Result<(), AutomationError>, view: AutomationView },
+    /// A change written to the extensions ledger, its runtime snapshot published; `removed` is the
+    /// entry it took off the page.
+    Extensions {
+        result: Result<(), CustomizationError>,
+        removed: Option<feature_customization::ItemRef>,
+        view: ExtensionsView,
+    },
     /// The bytes of an authorised workspace file.
     PreviewRead {
         window: WindowId,
@@ -433,9 +443,11 @@ struct ApprovalHost {
     fence_due: Option<EpochFence>,
 }
 
-/// The extensions ledger and where it opens from.
+/// The extensions ledger and where it opens from; page presses change it on the background lane.
 struct ExtensionsScope {
-    host: ExtensionsHost,
+    host: Arc<Mutex<ExtensionsHost>>,
+    /// The installed packages after the last change, for pages and readers.
+    view: ExtensionsView,
     /// Opens the ledger again after a data clear.
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
@@ -476,8 +488,8 @@ struct HostCore {
     settings: Arc<DesktopSettings>,
     /// Settings actions run on this lane, off the frame and input path.
     settings_writer: SettingsWriter,
-    /// Approval decisions, custom endpoint saves, automation changes and preview reads run on this
-    /// lane, off the frame and input path.
+    /// Approval decisions, custom endpoint saves, automation and extensions ledger changes and
+    /// preview reads run on this lane, off the frame and input path.
     tasks: SerialLane<HostOutcome, JobTicket>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
@@ -691,7 +703,12 @@ impl DesktopHost {
                 error: None,
             },
             approvals,
-            extensions: ExtensionsScope { host: extensions, source: packages_source, runtime_snapshot },
+            extensions: ExtensionsScope {
+                view: extensions.view(),
+                host: Arc::new(Mutex::new(extensions)),
+                source: packages_source,
+                runtime_snapshot,
+            },
             automation: AutomationScope { host: Arc::new(Mutex::new(automations)), view: automation_view },
             cloud,
             previews: PreviewScope {

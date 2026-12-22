@@ -53,7 +53,7 @@ impl HostCore {
         self.approvals.desk = Arc::new(Mutex::new(desk));
         self.approvals.fence_due = None;
         // Extensions: the ledger opens clean.
-        self.extensions.host = self.open_extensions(self.extensions.source.open());
+        self.reopen_extensions(self.extensions.source.open());
         // Automation and cloud read their (now empty) ledgers again.
         let view = {
             let mut host = self.automations();
@@ -164,8 +164,8 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
-        // Every queued settings, memory, policy, approval, automation and endpoint write lands
-        // before the writers count as drained.
+        // Every queued settings, memory, policy, approval, automation, extensions and endpoint
+        // write lands before the writers count as drained.
         let ready = core.settings_writer.finish();
         core.absorb(ready);
         let ready = core.app.memory.finish();
@@ -223,7 +223,7 @@ impl DesktopHost {
                 core.finish_jobs();
                 // The extensions ledger is a database the host holds open: it is closed before the
                 // wipe, so nothing of it survives or is written back, and opened clean after.
-                core.extensions.host = core.open_extensions(core.extensions.source.unopened());
+                core.reopen_extensions(core.extensions.source.unopened());
                 let removed = core.app.wiper.wipe(&authorization).is_ok();
                 core.reset_after_data_clear();
                 removed

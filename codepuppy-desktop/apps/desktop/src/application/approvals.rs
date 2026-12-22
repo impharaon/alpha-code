@@ -27,12 +27,14 @@ impl HostCore {
     pub(super) fn fence_advance(&self) -> Box<dyn FnOnce() -> HostViews + Send> {
         let fence = self.approvals.fence_due.clone().unwrap_or_else(|| self.fence());
         let (desk, automations) = (Arc::clone(&self.approvals.desk), Arc::clone(&self.automation.host));
+        let extensions = Arc::clone(&self.extensions.host);
         let clock = Arc::clone(&self.clock);
         Box::new(move || {
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             desk.fence_advanced(fence, clock.as_ref());
             let automation = automations.lock().unwrap_or_else(PoisonError::into_inner).view();
-            HostViews { approvals: ApprovalsView::of(&desk), automation }
+            let extensions = extensions.lock().unwrap_or_else(PoisonError::into_inner).view();
+            HostViews { approvals: ApprovalsView::of(&desk), automation, extensions }
         })
     }
 
@@ -48,12 +50,60 @@ impl HostCore {
             self.approvals.fence_due = None;
         }
     }
+
+    /// The open workspace a request of `session` came from: the one its facts name, else the one
+    /// every window showing the session agrees on.
+    fn approval_origin(&self, session: &SessionId, directory: Option<&CanonicalDirectory>) -> Option<ApprovalOrigin> {
+        let open = self.workspace.service.snapshot().open;
+        let from = match directory {
+            Some(directory) => open.into_iter().find(|open| &open.directory == directory),
+            None => {
+                let mut shown = self
+                    .windows
+                    .values()
+                    .filter_map(|state| state.chat.as_ref())
+                    .filter(|chat| chat.session.as_ref() == Some(session))
+                    .map(|chat| &chat.workspace);
+                let workspace = shown.next()?;
+                if shown.any(|other| other != workspace) {
+                    return None;
+                }
+                open.into_iter().find(|open| &open.id == workspace)
+            }
+        }?;
+        Some(ApprovalOrigin { project: from.project, workspace: from.id, directory: from.directory })
+    }
+
+    /// The project and workspace an "always" answer to `target` is remembered for: the ones the
+    /// request came from, as long as that workspace is open. Only a request that names none is
+    /// remembered for the chat answering it, which must be the chat of its own session.
+    fn remembered_in(
+        &self,
+        window: WindowId,
+        session: &SessionId,
+        target: &PresentedApproval,
+    ) -> Result<(ProjectId, WorkspaceId), HostError> {
+        let Some(origin) = &target.origin else {
+            let pending = self.approvals.view.pending.iter().find(|pending| pending.request == target.request);
+            if pending.ok_or(ApprovalError::Unknown)?.session != *session {
+                return Err(ApprovalError::Unknown.into());
+            }
+            let (project, workspace, _) = self.chat_project(window).ok_or(HostError::NoWorkspace)?;
+            return Ok((project, workspace));
+        };
+        let open = self.workspace.service.snapshot().open;
+        let still_open = open.iter().any(|open| open.id == origin.workspace && open.project == origin.project);
+        if !still_open {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
+        Ok((origin.project.clone(), origin.workspace.clone()))
+    }
 }
 
 impl DesktopHost {
     /// Answers the oldest approval request of the chat `window` shows and waits for the decision.
-    /// "Always" is remembered for the project of the chat's workspace, saved before the single
-    /// `once` reply. Never from a press handler: a press queues the same decision instead.
+    /// "Always" is remembered for the project the request came from, saved before the single `once`
+    /// reply. Never from a press handler: a press queues the same decision instead.
     pub fn answer_approval(
         &self,
         window: WindowId,
@@ -93,7 +143,7 @@ impl DesktopHost {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
             ApprovalAnswer::AllowAlways => {
-                let (project, workspace, _) = core.chat_project(window).ok_or(HostError::NoWorkspace)?;
+                let (project, workspace) = core.remembered_in(window, &session, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
             }
         };
@@ -164,7 +214,12 @@ impl DesktopHost {
         core.finish_jobs();
         let fence = core.fence();
         let clock = Arc::clone(&core.clock);
-        core.desk().ask(request, session, facts, title.to_owned(), fence, clock.as_ref())?;
+        let origin = core.approval_origin(&session, facts.workspace_directory.as_ref());
+        {
+            let mut desk = core.desk();
+            desk.ask(request.clone(), session, facts, title.to_owned(), fence, clock.as_ref())?;
+            desk.bind_origin(&request, origin);
+        }
         core.publish_approvals();
         core.generation += 1;
         Ok(())

@@ -257,6 +257,8 @@ pub struct ModelInbox {
     pub executions: AtomicUsize,
     unreachable_probes: AtomicUsize,
     steer_receipt_lost: std::sync::atomic::AtomicBool,
+    /// While set, every staging request waits its turn here before it is answered.
+    gate: Mutex<Option<Arc<StepGate>>>,
 }
 
 fn lost() -> MutationFailure<EngineRefusal> {
@@ -264,6 +266,13 @@ fn lost() -> MutationFailure<EngineRefusal> {
 }
 
 impl ModelInbox {
+    /// Holds every later staging request at a gate the test steps.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
     pub fn script_stage(&self, script: StageScript) {
         self.stage_script.lock().unwrap().push_back(script);
     }
@@ -299,6 +308,10 @@ impl ModelInbox {
 impl AutomationEnginePort for ModelInbox {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         self.stages.lock().unwrap().push(request.clone());
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         let script = self.stage_script.lock().unwrap().pop_front().unwrap_or(StageScript::Ok);
         self.items.lock().unwrap().entry(request.staged.message_id.clone()).or_insert(Item::Pending(request.delivery));
         match script {

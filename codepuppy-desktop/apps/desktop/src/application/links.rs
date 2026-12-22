@@ -24,8 +24,8 @@ impl HostCore {
                 let project = self.chat_project(window).map(|(project, ..)| project);
                 // A package the ledger does not hold opens the channel with nothing selected.
                 let selected = package_id.as_ref().and_then(|id| {
-                    let installed = self.extensions.host.installed().unwrap_or_default();
-                    let matching: Vec<_> = installed.into_iter().filter(|package| &package.key.id == id).collect();
+                    let installed = self.extensions.view.packages.iter().map(|row| &row.package);
+                    let matching: Vec<_> = installed.filter(|package| &package.key.id == id).collect();
                     let preferred = matching.iter().find(|package| match &package.key.scope {
                         codepuppy_contracts::entities::InstallScope::Project { project_id } => {
                             project.as_ref() == Some(project_id)

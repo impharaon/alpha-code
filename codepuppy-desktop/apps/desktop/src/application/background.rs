@@ -1,5 +1,5 @@
 //! Background lanes of the host: settings writes, memory jobs and the host lane for approvals,
-//! custom endpoint saves, automation changes and preview reads. Results are applied only when a
+//! custom endpoint saves, automation and extensions ledger changes and preview reads. Results are applied only when a
 //! window polls (or an off-frame caller waits), each under the window and fence it was asked for.
 //!
 //! One rule holds for every host lane receipt: what it says about an identity (approval requests,
@@ -155,6 +155,19 @@ impl HostCore {
                 self.automation.view = view;
                 result.err().map(HostError::from)
             }
+            HostOutcome::Extensions { result, removed, view } => {
+                let window = tag.window.and_then(|window| self.windows.get_mut(&window));
+                if let (Some(removed), Some(state)) = (removed, window)
+                    && state.customization.selected.as_ref() == Some(&removed)
+                {
+                    state.customization.selected = None;
+                }
+                if !current {
+                    return;
+                }
+                self.extensions.view = view;
+                result.err().map(HostError::from)
+            }
             HostOutcome::PreviewRead { window, request, read } => {
                 // The fence change asked for its own read; this one is awaited by no pane.
                 if current {
@@ -196,6 +209,10 @@ impl HostCore {
                 let view = self.automations().view();
                 self.automation.view = view;
             }
+            HostJob::Extensions => {
+                let view = self.extensions_host().view();
+                self.extensions.view = view;
+            }
             HostJob::PreviewRead { window, request } => {
                 // A read the pane no longer waits for is refused by the preview domain itself.
                 self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
@@ -227,9 +244,10 @@ impl HostCore {
     }
 
     pub(super) fn publish_views(&mut self, views: HostViews) {
-        let HostViews { approvals, automation } = views;
+        let HostViews { approvals, automation, extensions } = views;
         self.approvals.view = approvals;
         self.automation.view = automation;
+        self.extensions.view = extensions;
     }
 
     /// Waits for every queued background job and applies the results. Never from a press handler:
@@ -309,7 +327,7 @@ impl DesktopHost {
         self.core.borrow().app.memory.pending()
     }
 
-    /// Policy, approval, automation, custom endpoint and preview jobs queued and not yet absorbed.
+    /// Policy, approval, automation, extensions, custom endpoint and preview jobs queued and not yet absorbed.
     pub fn pending_background_jobs(&self) -> usize {
         self.core.borrow().tasks.pending()
     }

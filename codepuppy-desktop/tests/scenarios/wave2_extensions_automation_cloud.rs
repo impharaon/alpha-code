@@ -42,7 +42,7 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
-use codepuppy_desktop::{Composition, HostConfig, HostError, PlatformWriteHardening, Surface};
+use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{
     AdmissionDiagnosticCode, ArchiveEntry, ArchiveNode, PathViolation, package_content_digest,
@@ -55,6 +55,7 @@ use codepuppy_storage::packages_db::{
 };
 use codepuppy_storage::{PackagesDb, PackagesDbError, RuntimeSnapshotInputs, TxOp};
 use codepuppy_ui::{Locale, Message, Node};
+use feature_automation::FeatureAction as AutomationAction;
 use fixtures::*;
 use serde_json::{Value, json};
 use support::*;
@@ -486,6 +487,71 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.ledger_recovery(), LedgerRecovery::default());
     assert_eq!(live_entries(&published(&composition), "acme:sheets"), Some(Vec::new()));
+}
+
+/// A press in the Customization Center never waits for the ledger: the change is made behind the
+/// work queued before it, the page keeps the committed rows until it lands, and a programmatic
+/// change never overtakes it.
+#[test]
+fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
+    let root = TempRoot::new("w2-ext-lane", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let mut world = World::new(clock());
+    let inbox = Arc::new(ModelInbox::default());
+    world.inbox = Some(Arc::clone(&inbox));
+    let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
+    let host = start_host(&composition, config(), &world);
+    host.install_package(&install(&definition("office"), false, false)).unwrap();
+    host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
+    let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/installed-item");
+    let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
+    let enabled = |rt: &codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>| {
+        let page = host_of(rt).page(rt.state.window()).unwrap();
+        badge(&page, "customization/detail-status")
+    };
+
+    // An automation's prompt is on its way to the engine: the change waits behind it.
+    let gate = inbox.hold();
+    host.upsert_automation(hourly("auto-ahead")).unwrap();
+    let window = rt.state.window();
+    host.automation_action(window, AutomationAction::RunNow(AutomationId::new("auto-ahead").unwrap())).unwrap();
+    gate.wait_entered(1);
+    press_only(&mut rt, "customization/detail-enabled");
+    assert_eq!(host.pending_background_jobs(), 2, "the press only queued the change");
+    assert_eq!(state(&host), Some(PackageRuntimeState::Active), "the committed row is shown until it changes");
+    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationStatusEnabled.key()));
+    assert_ne!(live_entries(&published(&composition), "acme:office"), Some(Vec::new()));
+
+    // A programmatic install waits for it, so the ledger sees both in the order they were asked.
+    gate.open();
+    host.install_package(&install(&definition("sheets"), false, false)).unwrap();
+    assert_eq!(state(&host), Some(PackageRuntimeState::Disabled));
+    let snapshot = published(&composition);
+    assert_eq!(live_entries(&snapshot, "acme:office"), Some(Vec::new()), "the change was published as it landed");
+    assert!(live_entries(&snapshot, "acme:sheets").is_some_and(|live| !live.is_empty()));
+    refresh(&mut rt);
+    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationStatusDisabled.key()));
+
+    // An uninstall takes the entry off the page once it landed; pressing for one that is gone is
+    // refused by name.
+    press(&mut rt, "customization/detail-uninstall");
+    assert_eq!(state(&host), None);
+    assert!(element(&rt, "customization/detail-name").is_none(), "nothing is selected any more");
+    let item = feature_customization::ItemRef { id: office.id.clone(), scope: office.scope.clone() };
+    let gone = feature_customization::FeatureAction::ToggleEnabled { item, enabled: true };
+    host.customization_action(window, gone).unwrap();
+    host.flush_background();
+    assert_eq!(
+        host.job_error(window),
+        Some(HostError::Customization(CustomizationError::Domain(codepuppy_extensions::DomainError::NotInstalled)))
+    );
+    drop(rt);
+    drop(host);
+
+    // Every change was finished: the next start has nothing to republish.
+    let host = start_host(&composition, config(), &world);
+    assert_eq!(host.ledger_recovery(), LedgerRecovery::default());
 }
 
 #[test]

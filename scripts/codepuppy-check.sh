@@ -84,6 +84,7 @@ CI_STEPS=(
   "test|bun test (ext)|MIRRORED"
   "test|bun test (ui-mac)|MIRRORED"
   "seed-assets|Assert seed/vendored resources present (B7)|MIRRORED"
+  "docs-gate|G11 effective architecture decisions|MIRRORED"
   "docs-gate|Relative-link validity in changed Markdown|MIRRORED"
 )
 
@@ -266,6 +267,7 @@ static_check() {
   static_step "[5/14] contract vendor lock (contracts-consumer check:vendor)" bun run --cwd packages/codepuppy-contracts-consumer check:vendor
   static_step "[6/14] frontend design-system gate" bun scripts/assert-frontend-design-system.ts
   static_step "[7/14] seed assets present" bash scripts/assert-seed-assets.sh
+  static_step "[G11] effective architecture decisions" docs_gate_adr
   static_step "[8/14] docs gate (relative-link validity in changed Markdown)" docs_gate_links
   static_step "[12/14] context-injection inventory --check" bun packages/ext/scripts/context-injection-inventory.ts --check
   static_step "[14/14] module size ratchet" module_size_gate
@@ -561,6 +563,7 @@ fi
 echo "▶ [8/14] docs gate (relative-link validity in changed Markdown)"
 # CI 只查**这次改动过的** Markdown(detect job 收集)。本地口径同构:相对 origin/alpha 的
 # 提交 delta ∪ 未提交工作树改动,再滤成 *.md。一个都没有 ⇒ 与 CI 一样是 no-op。
+docs_gate_adr || fail=1
 docs_gate_links || fail=1
 
 echo "▶ [12/14] alpha 注入模型上下文的库存(REQ-157 #1284/#1296/#1299:ext 四处 + ui-mac 两份 instruction 文件 + ui-mac 三个 agent 的 prompt/description,每段实测字节 / 上限,与快照逐字节比对)"

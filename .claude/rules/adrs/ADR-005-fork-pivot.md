@@ -1,9 +1,12 @@
 ---
 id: ADR-005
 title: 架构 pivot — 从 submodule 隔离改为 fork + 只增不改
+kind: adr
 status: accepted
 date: 2026-06-14
-supersedes: ADR-001
+paths: [".claude/rules/adrs/ADR-005-fork-pivot.md"]
+active_clauses: {"fork":{"scope":"shared","rule":"保持原仓 fork 与上游同步，差异按现行接管和保护规则核对。"}}
+retired_clauses: {}
 ---
 
 ## 背景

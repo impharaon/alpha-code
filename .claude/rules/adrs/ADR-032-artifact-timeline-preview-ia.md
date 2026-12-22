@@ -9,8 +9,12 @@ owners:
 last_reviewed: 2026-07-21
 review_after: 2027-01-21
 related: ["alpha-work:REQ-092", "alpha-work:REQ-097"]
-superseded_by: ADR-058
+paths: [".claude/rules/adrs/ADR-032-artifact-timeline-preview-ia.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-058"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-058。
 
 > **2026-12-04 取代/修订**：[ADR-058](ADR-058-native-view-coordinator-and-rich-blocks.md)。整体替代：独立产物工作台、云产物只外开和 Office 仅提取阅读不再约束新界面。校验、下载、Quick Look 与跨 Run 能力完整承接；下文 PDF 勘误仍是历史事实。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
 

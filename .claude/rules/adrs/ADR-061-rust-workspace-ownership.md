@@ -8,6 +8,9 @@ date: 2026-12-21
 owners: [alpha-code]
 last_reviewed: 2026-12-21
 related: [ADR-004, ADR-005, ADR-029, ADR-036, ADR-037, ADR-043, ADR-044, ADR-048, ADR-059, ADR-060]
+paths: [".claude/rules/adrs/ADR-061-rust-workspace-ownership.md"]
+active_clauses: {"rust":{"scope":"native","rule":"分清桌面工程、上游 Rust 来源及引擎专用模块，核对传递依赖与实际加载方。"}}
+retired_clauses: {}
 ---
 
 # 上游 Rust 工程与引擎原生模块的隔离

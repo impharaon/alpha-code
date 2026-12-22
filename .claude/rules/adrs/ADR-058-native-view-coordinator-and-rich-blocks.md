@@ -7,8 +7,10 @@ status: accepted
 date: 2026-12-04
 owners: [owner]
 last_reviewed: 2026-12-04
-supersedes: [ADR-032]
 related: [ADR-037, ADR-048, ADR-056, ADR-057]
+paths: [".claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md"]
+active_clauses: {"preview":{"scope":"shared","rule":"预览来源唯一，协调时间线富块和产物操作。"}}
+retired_clauses: {}
 ---
 
 # 原生视图协调、单一预览源与时间线富块

@@ -8,6 +8,9 @@ date: 2026-12-21
 owners: [alpha-code]
 last_reviewed: 2026-12-21
 related: [ADR-041, ADR-052, ADR-053, ADR-055, ADR-056, ADR-057, ADR-058, ADR-059, ADR-061]
+paths: [".claude/rules/adrs/ADR-060-native-desktop-boundaries.md"]
+active_clauses: {"boundaries":{"scope":"native","rule":"唯一装配根，业务域独写，端口向内，状态按生命周期隔离，正式入口可验证。"}}
+retired_clauses: {}
 ---
 
 # 原生桌面模块边界、决定权与演进

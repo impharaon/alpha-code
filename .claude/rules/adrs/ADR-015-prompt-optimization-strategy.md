@@ -1,9 +1,13 @@
 ---
 id: ADR-015
 title: 提示词优化策略:上游底座只读 + 能力感知 identity + Tier-3 行为层(含合并验证)
+kind: adr
 status: accepted
 date: 2026-06-23
 related: [ADR-002, ADR-004, ADR-005, ADR-007, ADR-009, ADR-014]
+paths: [".claude/rules/adrs/ADR-015-prompt-optimization-strategy.md"]
+active_clauses: {"prompts":{"scope":"shared","rule":"保留上游提示底座与能力感知身份叠加，核对实际请求合并结果。"}}
+retired_clauses: {}
 ---
 
 ## 背景

@@ -7,8 +7,10 @@ status: accepted
 date: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
-supersedes: ADR-047
 related: [ADR-029, ADR-048, ADR-049, ADR-050, ADR-052]
+paths: [".claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md"]
+active_clauses: {"roots":{"scope":"shared","rule":"桌面、会话与引擎数据按渠道隔离。原生新装采用干净根，旧版本迁移步骤不自动延伸。"}}
+retired_clauses: {}
 ---
 
 # Code Puppy 数据、会话与配置独立根

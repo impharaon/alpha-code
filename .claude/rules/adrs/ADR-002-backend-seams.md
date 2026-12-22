@@ -1,9 +1,13 @@
 ---
 id: ADR-002
 title: 后端走 plugin/tool/MCP/sidecar,绝不 fork server 路由
+kind: adr
 status: accepted
 date: 2026-06-14
 related: [ADR-006]
+paths: [".claude/rules/adrs/ADR-002-backend-seams.md"]
+active_clauses: {"seams":{"scope":"shared","rule":"后端优先采用公开插件、工具、MCP 与进程接缝，例外按上游接管登记核对。"}}
+retired_clauses: {}
 ---
 
 ## 背景

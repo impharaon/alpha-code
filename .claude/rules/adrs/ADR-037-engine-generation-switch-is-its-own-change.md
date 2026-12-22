@@ -1,10 +1,14 @@
 ---
 id: ADR-037
 title: 引擎代次切换是一次独立变更 —— 独立票、独立决策、独立能力清点、独立行为闸;不得夹带在功能提交里
+kind: adr
 status: accepted
 date: 2026-07-28
 related: [ADR-029, ADR-033, ADR-035, ADR-036]
 issue: https://github.com/impharaon/alpha-code/issues/652
+paths: [".claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md"]
+active_clauses: {"switch":{"scope":"shared","rule":"生产引擎代次切换独立决策、清点能力并验证，不随其他功能切换。"}}
+retired_clauses: {}
 ---
 
 > 本 ADR 立的是一条**类级规矩**,不是一次路径选择。哪条链走哪代引擎由各自的 ADR 裁决

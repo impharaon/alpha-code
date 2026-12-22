@@ -8,6 +8,9 @@ date: 2026-12-03
 owners: [owner]
 last_reviewed: 2026-12-03
 related: [ADR-005, ADR-029, ADR-037, ADR-041, ADR-046, ADR-048]
+paths: [".claude/rules/adrs/ADR-055-cloud-native-tools-generation-switch.md"]
+active_clauses: {"cloud":{"scope":"shared","rule":"第一方云能力与外部 MCP 分工，真实请求由自有受管路径发出。"}}
+retired_clauses: {}
 ---
 
 # 桌面云能力从云 MCP 切到原生插件工具与主进程 HTTP

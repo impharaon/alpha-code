@@ -1,91 +1,77 @@
-# 决策日志(DECISIONS)— 索引
+# 决策日志与当前适用范围
 
-> 架构决策记录(ADR)索引。**每条 ADR 一个文件**,见 `.claude/rules/adrs/`。
-> 新增:在 `adrs/` 加 `ADR-0NN-<slug>.md`(必带 frontmatter:`id/title/status/date`,可选 `supersedes/superseded-by/related`),并在下表追加一行。
-> 不删除既有 ADR,只改其 `status` + 在文件内追加"撤回/修订"。`status` ∈ `accepted | trial | superseded | proposed`。
-> 跨仓决策的所有权与引用规则见 [alpha-work:ADR-003](https://github.com/impharaon/alpha-work/blob/main/governance/ADR-003-cross-repository-decision-ownership.md)，统一导航见 [Alpha 跨仓架构决策登记簿](https://github.com/impharaon/alpha-work/blob/main/governance/architecture-decision-registry.md)；本仓只维护其拥有边界的 ADR，不复制父仓或兄弟仓正文。
-
-> 新原生桌面先查[旧决策适用范围](#原生升级时如何选用旧决策)，再按具体能力查下表。
-
-| ADR | 标题 | 状态 | 日期 |
-|-----|------|------|------|
-| [ADR-001](adrs/ADR-001-opencode-submodule.md) | opencode pinned submodule 引入 | superseded → ADR-005 | 2026-06-14 |
-| [ADR-002](adrs/ADR-002-backend-seams.md) | 后端走 plugin/tool/MCP/sidecar | accepted | 2026-06-14 |
-| [ADR-003](adrs/ADR-003-frontend-appinterface.md) | 前端 B+A(AppInterface + Platform + token) | superseded → ADR-016 | 2026-06-14 |
-| [ADR-004](adrs/ADR-004-upgrade-isolation-ci.md) | 升级隔离 CI 守卫 | accepted(2026-07-03 首次 546-commit 同步实测守住,`alpha-ci.yml` guard 已上线) | 2026-06-14 |
-| [ADR-005](adrs/ADR-005-fork-pivot.md) | pivot 到 fork + 只增不改 | accepted | 2026-06-14 |
-| [ADR-006](adrs/ADR-006-runtime-worlds.md) | 两个运行时世界,ext 必须预 bundle | accepted | 2026-06-15 |
-| [ADR-007](adrs/ADR-007-brand-transform.md) | 品牌化 build-time transform | accepted | 2026-06-15 |
-| [ADR-008](adrs/ADR-008-sidebar.md) | Codex 风格左边栏(Portal + SDK + CSS 接缝) | superseded → ADR-056 | 2026-06-17 |
-| [ADR-009](adrs/ADR-009-websearch-default.md) | websearch 默认放开 + alpha.env 秘钥落点 | superseded → ADR-046 | 2026-06-18 |
-| [ADR-012](adrs/ADR-012-ui-mac-channel.md) | ui-mac 发布默认 prod 渠道,dev/beta 保留不删 | accepted | 2026-06-18 |
-| [ADR-014](adrs/ADR-014-extension-hub.md) | 定制中心:Skills/MCP/Plugins 市场 + alpha 自建套件 + 零-fork 安装(2026-07-04 v3 修订:全类型通用化 —— 账本/`.alpha`桥/免重启 dispose/密钥 file 化;O1-O4 拍板) | accepted(2026-07-05 v3 桌面真机批 PASS,REQ-016 S16;四类装卸+桥+净除全通) | 2026-06-22 |
-| [ADR-015](adrs/ADR-015-prompt-optimization-strategy.md) | 提示词优化策略:底座只读 + 能力感知 identity + Tier-3 行为层(含合并验证)(2026-07-08 修订:G6 去 opencode 化——路线A 品牌转写 hook 获批 REQ-062,路线B 受控替换底座 parked REQ-064) | accepted | 2026-06-23 |
-| [ADR-016](adrs/ADR-016-frontend-takeover.md) | 前端全面接管:alpha 自有组件重建前端 + 复用重型引擎 + 放弃前端升级隔离北极星(取代 ADR-003) | superseded → ADR-056 | 2026-06-24 |
-| [ADR-017](adrs/ADR-017-desktop-auth-deeplink.md) | 桌面授权深链:scheme 必须进 Info.plist + PKCE 落盘抗冷启动 | accepted | 2026-06-25 |
-| [ADR-018](adrs/ADR-018-req-lifecycle.md) | 历史本地需求流程；已由 `alpha-work/governance/ADR-001-github-delivery-sot.md` 取代 | superseded | 2026-07-03 |
-| [ADR-019](adrs/ADR-019-alpha-workdir.md) | `.alpha` 项目工作目录 + 环境级全局根(2026-07-19 #428 修订:`<appData>/alpha-code-state/env/{dev,prod,beta}`,共享 CAS 为兄弟目录;退休 home 根零迁移/零 dual-read) | superseded → ADR-052 | 2026-07-03 |
-| [ADR-020](adrs/ADR-020-frontend-freeze.md) | 前端冻结:packages/{app,ui} 钉 frontend-freeze-base,每日 sync 只进引擎(E 路径,REQ-013 拍板;修订 ADR-004 守卫范围)。**2026-07-21 被 ADR-034 supersede**(冻结丢弃上游前端更新 + 擦 alpha seam,与 owner「持续白嫖上游前端」诉求冲突) | superseded → ADR-034 → ADR-056 | 2026-07-03 |
-| [ADR-021](adrs/ADR-021-cloud-data-boundary.md) | 代码上云数据边界:diff-only 优先 + secrets 过滤 + 体积上限 + consent 挂钩 B16(C9,S11 T3;§2 三校验已实现 S14;§4 两挂钩点 B16 落地 S25) **2026-09-18 订正(#1365)**:§3 原称「BYOK 可整体绕开平台代理」并据此把剩余义务收到「只需告知」—— REQ-160 裁决后含 BYOK 的对话同样上传留存(`alpha-work#101` AC7),已收窄为「绕开的是模型调用与计费这一条通路」,归档与审核不因 BYOK 豁免 | accepted | 2026-07-04 |
-| [ADR-022](adrs/ADR-022-automations.md) | 自动化定时任务:本地调度器 + 只读 agent 静态权限档 + `.alpha` 落盘(REQ-021 A1;A2/A3 分期) | accepted(2026-07-05 真机批 PASS,REQ-016 S16;到点触发+readonly deny 零 ask+错过 skip) | 2026-07-04 |
-| [ADR-023](adrs/ADR-023-external-ecosystem-adaptation.md) | 外部生态适配 = 安装期转换器(不做运行时模拟)+ 插件包分发分层(npm 正源 / C 侧清单与精选资产) | accepted | 2026-07-05 |
-| [ADR-024](adrs/ADR-024-ecosystem-inheritance-default-deny.md) | 外部生态继承默认拒绝(.claude/.agents/CLAUDE.md)+ 打开项目 consent 导入门(consent = 安装期转换导入 `.alpha`,非重开继承;全局存量一次性迁移门为发布闸) | accepted | 2026-07-08 |
-| [ADR-025](adrs/ADR-025-user-workspace-alpha-dir.md) | `~/Alpha` 用户默认工作目录:可见数据主目录的目录契约与写入治理(lazy 供给 + 无项目态默认落点 + Journal/Memory/Outputs 契约 + 内置技能 `alpha-workspace`;2026-07-09 同日三残点拍板收口)。**2026-07-19 修订(ADR-031)**:§6 治理边界两条被窄修订 —— ① Memory 面允许用户显式发起的选择性云发布(其余 `~/Alpha` 仍不做同步/备份);② 「不删改用户文件」拆为「自动写入仍只追加」+「用户显式请求且指明范围可删 Memory 文件」 | accepted | 2026-07-09 |
-| [ADR-026](adrs/ADR-026-windows-platform-support.md) | Windows 平台支持:桌面扩为 macOS+Windows(撤回 NON_GOALS#6 Mac-only)+ 平台差异收敛(路径全平台同构零特例 / platform seam 单点分发 / 安全诚实降级 / 发布链分工;审计实证无硬崩点、核心 2–4 人日) | accepted | 2026-07-09 |
-| [ADR-027](adrs/ADR-027-alpha-product-kernel.md) | Alpha Product Kernel:AppInterface typed surface seam(home/newSession/session 窄叶 override)进入冻结前端,基点铸 `frontend-freeze-base-2`(ADR-029 L3 re-freeze,还原步 loud-fail 校验 seam 存活;修订 ADR-016/020) | accepted；surface seam 条款 → ADR-056 | 2026-07-12 |
-| [ADR-028](adrs/ADR-028-extension-registry-v2.md) | Extension Package & Registry v2:ManifestV2/InstallRecordV2 严格 schema + main-only 安装计划(renderer 零安装权)+ 项目作用域闭环 fail-closed(Phase 0 信任修复 / Phase 1 ManifestV2 分期;ADR-029 全 L0;REQ-100 只留窄事务钩子接缝) | superseded → ADR-052 | 2026-07-12 |
-| [ADR-029](adrs/ADR-029-upstream-sovereignty-ladder.md) | 上游主权阶梯:「零改上游」铁律不修宪,主权升级走四级枚举通道(L0 接缝 → L1 变换 → L2 补丁 loud-fail → L3 冻结接管;逐案 ADR、永不设 L4 直接编辑;既有例外归位记账) | accepted(2026-07-12 同日拍板) | 2026-07-12 |
-| [ADR-030](adrs/ADR-030-project-scope-generation-recall.md) | 收回 project-scope catalog/seed 受管安装:planner decode 后统一 policy guard fail-closed 拒(skill/agent 对称;wire 形状保留),新增安装策略与遗留可管理 kind 拆分,残留显式检测 + generation-aware 清理(journal 在场 fail-closed);项目技能能力走 `.alpha/skills` 非 generation 路径(#362 DECIDE,Codex 裁决) | accepted | 2026-07-15 |
-| [ADR-031](adrs/ADR-031-hybrid-user-memory.md) | 混合用户记忆——本地优先、选择性云发布与有界上下文 | proposed | 2026-07-19 |
-| [ADR-032](adrs/ADR-032-artifact-timeline-preview-ia.md) | 产物时间线与预览旧布局 | superseded → ADR-058 | 2026-07-21 |
-| [ADR-033](adrs/ADR-033-permission-kernel-takeover.md) | Permission 内核接管:REQ-090 #433 的 permission 引擎/契约面走 L3 冻结接管(ADR-029 §3;文件级守卫 `:(exclude)` 例外 + 生成文件整类移出;4 个 B 类连带退回 seam;放弃上游 permission 白嫖=单向门;逐文件审计 `docs/audits/2026-07-21-north-star-guard-upstream-delta.md`;#456 owner 拍板) | accepted | 2026-07-21 |
-| [ADR-034](adrs/ADR-034-frontend-rolling-pin.md) | 前端滚动 pin(B 方案):packages/{app,ui} 从「冻结钉 tag」迁到「pin + 补丁序列」持续白嫖上游前端(**supersede ADR-020**,反转 ADR-016 前提);`frontend-pin.lock` + `alpha-frontend.patch` SOT;日常 sync `apply_alpha_frontend_delta`(pin+补丁,不擦 seam/不丢上游);月更 bump 升 pin(人门禁,见 `frontend/README.md`);owner 2026-07-21 拍板 | superseded → ADR-056 | 2026-07-21 |
-| [ADR-035](adrs/ADR-035-websearch-tool-takeover.md) | web search 工具失败面接管:`packages/opencode/src/tool/{websearch,mcp-websearch}.ts` 与 `packages/core/src/tool/websearch.ts` 共**三个**源文件走 ADR-029 L3 文件级 `:(exclude)`,解锁 #489 失败诚实(禁伪成功 / 任何非 2xx LOUD / 结构化零命中与 provider error 分辨 / 传输有界);上游测试文件**不接管**(新增断言落 alpha 自有 `test/tool/alpha-websearch-failure.test.ts`,避免整文件 exclude 连带放行 `registry.ts` 的 `webSearchEnabled` 断言);云路径 `catalog.ts` / `code-mode.ts` 已 loud,**刻意不收编**,且云侧无状态透传(归 alpha-platform#105);顺带把 `scripts/alpha-check.sh` 的守卫与 `alpha-ci.yml` 恢复 1:1(此前无 exclude 表、自 ADR-033 起恒假红);放弃这两文件上游白嫖=单向门,owner 2026-07-25 拍板 | accepted | 2026-07-25 |
-| [ADR-036](adrs/ADR-036-single-engine-generation-for-session-send.md) | 会话发送保持**单一引擎代次**:会话页 composer 与时间线续钮从 v2 durable 队列(`c.v2.session.prompt`)改回 v1 `session.promptAsync`,与首页 `startChat` 同一条;档位随每条消息走 `PromptInput.agent`,v2 的 switchAgent + 权威读 + CAS 回滚账本一并退役。理由是事实而非偏好:`packages/core`(v2)**没有 MCP 运行时**、**没有 alpha ext 插件的钩子挂载点**(`tool.execute.before/after`、`experimental.chat.system.transform`),而云搜索/kill switch/prompt 接管/工厂拒绝/skill 注入整个主权层都建在 v1 钩子上;#652 实测 v2 受理 8 次 failed 8 次零成功且 UI 零投影。REQ-125 的 UI 成果(直挂 composer/审批停靠/任务卡/上下文 ring/斜杠登记)全部保留;v2 读侧(模型目录、switchModel、PermissionV2 feed)不受限。重新迁移的准入判据三条见 ADR §决策 3。owner 2026-07-28 拍板 | accepted | 2026-07-28 |
-| [ADR-037](adrs/ADR-037-engine-generation-switch-is-its-own-change.md) | **引擎代次切换是一次独立变更**(类级规矩,不裁决具体链路):把任一产品链路从一代引擎 API 改到另一代 —— **含部分链路、含「只改一个入口」、含反向退回** —— 必须独立成票、独立成 PR、独立决策(ADR)、独立验证,不得作为功能提交的附带项;切换前必须交一份**能力清点表**,逐项用 `file:line` 或可复现命令证明「新代次有没有这条链路依赖的能力」(强制六轴:凭证面/工具运行时/插件钩子挂载点/事件投影面/持久化面/审批面),**缺项的唯一合法处置是不切**;合并闸的判据只认**端到端可观测行为**(跑生产代码 + 走用户入口 + 断言渲染/落库/真实请求 + 自己先反向绕过一遍确认转红),typecheck 绿、整包全绿、对抗审计过、源码文本断言、schema 有字段、HTTP 200 一律不算;同一流程的全部入口必须同代次,**半代次迁移禁止**。每条决策附「如何检验某个 PR」。立规代价来自 #652:PR#569 把切换夹带进 UI 重构,产出「每个会话只能发第一条消息」并活了四天,期间 2526 条测试全绿且过了对抗审计 —— 逐条解剖见 [`docs/audits/2026-07-28-652-engine-generation-split-incident.md`](../../docs/audits/2026-07-28-652-engine-generation-split-incident.md) | accepted | 2026-07-28 |
-| [ADR-038](adrs/ADR-038-v1-permission-ask-deadline.md) | **v1 审批请求的应答期限**:`packages/opencode/src/permission/index.ts` 按 ADR-029 §3 进入 ADR-033 的 L3 接管集(单文件),给 `Permission.ask` 的 `Deferred.await` 加期限 —— 到点**只能失败**(`Effect.timeoutOrElse` 的 orElse 无成功分支,「到点自动放行」在类型层写不出来)、失败具名(`UnansweredError`,继承 `RejectedError` 以复用 processor 的 blocked 分支)、文案含「没有放行/是哪个请求/下一步做什么」、并广播 `permission.replied{reject}` 让呈现面收卡;默认 300s,`ALPHA_PERMISSION_ASK_TIMEOUT_MS` 可覆盖,非法值回落默认而非"无期限"。L0 接缝(plugin `permission.ask` 只能改判定)、壳侧看门狗(只在打包壳存在 + v1 reject 会连带拒绝同会话全部 pending)、L1/L2(引擎不经 vite 管道;`patch-server-version.ts` 式产物字符串替换无法 loud-fail 承载安全语义)逐条不可行证据见 ADR §2。放弃该文件上游白嫖 = 单向门。owner 2026-07-28 裁决 [#668](https://github.com/impharaon/alpha-code/issues/668) 半场 E | accepted | 2026-07-28 |
-| [ADR-039](adrs/ADR-039-model-catalog-v2-hard-cut.md) | 模型目录 ModelCatalogV2 | accepted | 2026-07-29 |
-| [ADR-040](adrs/ADR-040-extension-package-taxonomy.md) | 扩展 Bundle 与宿主代码边界 | accepted | 2026-08-03 |
-| [ADR-041](adrs/ADR-041-tool-identity-ledger.md) | 工具身份与显示快照 | accepted | 2026-08-09 |
-| [ADR-042](adrs/ADR-042-oauth-callback-brand.md) | OAuth 回环页品牌 | accepted | 2026-08-21 |
-| [ADR-043](adrs/ADR-043-alpha-owned-files-under-upstream-paths.md) | **UPSTREAM_PATHS 里的 alpha 自有文件走结构性谓词,不建逐文件清单**:一批从来不是上游的文件(引擎侧闸门测试、`tool-identity.ts` 本体、ADR-033 的两条迁移…)住在上游包目录里,落地那次是 `A` 不触发 `--diff-filter=DMR`,ADR-035/038/041 据此写下「新增文件无需 exclude」—— **那个豁免只在落地那一刻成立**,进了 `origin/alpha` 之后每一次修改都是 `M` ⇒ 守卫当场红,而 16 个成员里 6 个是 `gate-files.tsv` 在册的闸门文件(最该维护的那批恰好最难改;门红时最省事的反应是 `--no-verify`,把所有门一起关掉,`#754` 演过一遍)。owner `#1079` 拍 CHOICE=2:守卫改用**两因子合取**谓词 —— ①路径不在上游镜像 `origin/dev` 里 ∧ ②自报家门(`alpha-*` 命名 或 文件里写 `north-star:alpha-owned`)。合取是必需的:只看①会被陈旧镜像下新来的真上游文件骗过,只看②会被上游某天新增的 `alpha-*` 骗过;把 token 抄进真上游文件不管用(①否掉它)。连带把 `--no-renames` 写进判据(`--name-only` 对 `R` 只印目的路径 ⇒ 「上游文件改名成 alpha-*」两个因子全中被放行,而受害的旧路径已消失),并要求豁免**逐条打印**(静默放行与没跑的门在输出上一模一样)。镜像 ref 取不到 ⇒ 豁免整体停用 fail-closed。**不是收编**:不放弃任何白嫖面、无单向门,`UPSTREAM_EXCLUDES` 一条未动,真正的接管仍逐条走 ADR-029 §3。行为判据 = `north-star-guard.test.ts` 新增 8 条(每个因子各有反例 + 改名那条带控制组 + marker 在 4MB 文件里也读得出来),七种变异逐一实测转红。同 PR 给 ADR-041 第 72 行补带日期订正块 | accepted | 2026-08-23 |
-| [ADR-044](adrs/ADR-044-north-star-jurisdiction-is-every-upstream-package.md) | **north-star 守卫的辖区 = `packages/` 全树,例外才是清单**:守卫只盖 8 个包(`packages/{opencode,core,server,tui,sdk,protocol,schema,client}`),而 `origin/dev` 当天有 **32** 个 —— 24 个包在辖区外,其中 `app`/`ui` 由 ADR-034 roundtrip 门盖住、**其余 22 个零机制**;2026-09-06 真仓实测:往 `packages/plugin/src/index.ts`(Hooks 契约本体)与 `packages/llm/src/index.ts` 各写一行,守卫报 `✓ zero upstream package edits` 且 rc=0,而它是 `alpha` 分支保护上的必需 context。根因是数据模型 —— 枚举对**新成员默认放行**,上游每加一个包就多一个盲区且没有任何东西会变红(换一张更长的枚举只是把它推迟到第 33 个包),与 ADR-043 在文件层否掉逐文件清单同源。决策:`UPSTREAM_PATHS="packages"`,例外落两张各有理由的清单 —— `ALPHA_OWNED_PACKAGES`(ext/ui-mac/alpha-contracts-consumer,`origin/dev` 里根本没有这三条路径)与 `ROUNDTRIP_PACKAGES`(app/ui,由 ADR-034 的 pin+补丁 roundtrip 门以 tree sha 逐字节覆盖,比本门更强;本门若也盖它们,ADR-034 明写的日常 seam 变更会恒红 ⇒ `--no-verify`)。两处清单相同由 `local-gate-parity.test.ts` 判(空档即红)。`ALPHA_OWNED_PACKAGES` 另有运行期自检:声明的包若在上游镜像里存在,守卫自己红并点名那条声明 —— 辖区变成「全树减 carve-out」之后,那张清单就是这道门的软肋。行为闸 = `north-star-guard.test.ts` 新增 5 条,每条正向断言都带控制组(辖区换回 8 包 / 抹掉 carve-out),含一个守卫从没听说过的包专钉「新成员默认覆盖」;变异实测:改守卫**之前** 18 pass / 5 fail,改后 23 pass / 0 fail。不改 ADR-020/027/034 的冻结/pin 范围与定价,不动任何一条 ADR-033 收编白名单;新覆盖面里 21 个存量改动过的文件因基准是 `origin/alpha...HEAD` 而不会追溯变红,其处置各自走 ADR-029 | accepted | 2026-09-06 |
-| [ADR-045](adrs/ADR-045-memory-injection-seam.md) | **长期记忆进入对话的接缝**(#427,REQ-121 先行决策):票面争论的 v2 `SystemContextRegistry` 只服务不承载对话的 v2 runner(ADR-036 裁定会话发送只走 v1),为它接管 `location-services.ts` 换不来一个字进模型;v1 上有一条**稳定**的 L0 接缝 —— 插件 `config` 钩子按实例把绝对路径推进 `cfg.instructions[]`,`Instruction.system()` **每一步重读**该文件进 system 段(探针 `alpha-427-memory-seam-probe.test.ts` 3 条,登记进 gate-files:钩子与 Instruction 读同一份 cfg、删即失效、写回再现;退路 `experimental.chat.system.transform` 仍在仍接 `{sessionID, model}`)。决策:ui-mac 从 `Memory/*.md` 真源按项目、按数量/字节上限**同步**渲染一份 `<alphaGlobalRoot>/memory-context/<projectKey>.md`,ext 按 `input.directory` 推路径,引擎一字不改;不走 experimental 钩子作主路(NON_GOALS#4;记忆静默不进对话是功能级退化,不是品牌转写那种外观级)、不走 `chat.message`(落进历史,与「删除后不再进入」相撞)、不让 instructions 直指 Memory 目录(AC4 上限无执行点)。语义改写:v1 无 epoch,每步重读、当前集合即事实,「本次用了哪几条」的权威是 alpha 的渲染记录。守卫:探针 gate 行 + REQ-157 ext config 咽喉按目录前缀声明引用(「塞未声明的 instructions ⇒ 红」必须继续红)+ #425 从真实会话入口的 wiring test + 缺文件由 ui-mac 响亮;回退:同一份渲染文件经 experimental 钩子过渡 + `ALPHA_MEMORY_INJECT_DISABLE=1`。v2 迁移后 Memory 改为 `SystemContext.Source`,届时才面对 Registry 的上游接缝 / L2 / L3 —— 只写 proposed,owner 级 | accepted | 2026-09-17 |
-| [ADR-046](adrs/ADR-046-web-tools-two-legs-account-routing.md) | **web 工具两条腿都活着,账户信号只决定云腿在不在**(owner 2026-09-23 三条裁决,取代 ADR-009 决策 B):本地 keyless `websearch` 的在场性与账户状态**解耦**,只有 kill-switch 能关 —— `applyWebSearchSovereignty` (`ui-mac/src/main/server.ts:329`)与 `applyWebSearchDenies`(`cloud-web-search.ts:173`)里 `platformPays` 驱动的那一半去掉,云半场逐字保留;云腿在不在场仍由 `platformPays`(`ALPHA_CLOUD_MCP_URL` + **`ALPHA_MCP_TOKEN`** 密钥文件,`#1195` 换轴 —— 订正 ADR-009 写的 `ALPHA_CLOUD_TOKEN`)每次 fork 前算一次;**额度的唯一权威是 account 的逐次 `preauth`,落在调用期**(gateway 封印付费面三层 + 从 `BILLABLE_ROUTES` 全量派生的判据今天已结构性满足,零新机制),桌面**不得**持有第二份额度判据(三份近似值都不是额度、fork 白名单无额度通道、account 契约无只读额度查询);无额度时云腿 402 带稳定 `code` 原样到模型,**不新造翻译层**;云 MCP 定义订正为带 `headers.Authorization: "Bearer {file:…}"` + `oauth:false`(不是「零凭证通道走标准 OAuth」);登录态下两个 web search 工具**同时在场**,选哪条由模型自己决定(拒绝静默 failover / 桌面持额度判据 / 云侧注册期过滤 / 镜像额度规则 / 整 server 关当选路手段);如实登记两条**未修**:整 server 暗掉会连带带走该 server 全部工具(凭证缺席无条件成立;kill-switch 仅在 ext 未装载或 `{file:}` 读不到的降级态成立 —— 正常态下 `installCloudMcp` 会把兄弟工具装回来),以及**云侧没有 web fetch、本地 `webfetch` 的目的地是模型入参**故出网静态半场结构上补不了(归 `#1412`)。承接 `#1411`/`#1431`/`#1432`/`#1433`,父需求 `#1414`;**D6(`#1443`,2026-09-24 补登记,零行为改动)**:用户自己声明的第三方 web-search MCP 是 D1 的第二处落点 —— 它与本地腿读**同一个**信号,代付态从此放行(拦它护不住能力:本地 keyless `websearch` 同态在场),kill-switch 仍两个信号都置位故照旧关得掉它(覆盖面未缩小);识别仍只能看工具名,是尽力拦截不是保证;**D3 作用面(`#1448`,2026-09-24 就地修订,零行为改动)**:逃生开关的辖区是**我们自己提供的两条搜网腿**(本地 `websearch` + 云 `cloud_cloud_web_search`),原文「本地与云两侧都不得有活的 web search 执行路径」写宽了 —— 它出自 ADR-009 决策 A 第 4 条的**逃生开关**(运维应急闸,非产品能力),判决口径只看工具身份(`webSearchToolDenial` 入参无任何目的地轴),**「模型改用别的工具自己去打搜索引擎」不在辖区内**(`#1433` 实测:kill-switch 态中性驱动句下模型改用 `webfetch` 打 duckduckgo / bing 各拿回约 12 KB 结果页;显式驱动句则 0 次 `tool_calls`),按目的地识别搜索引擎是补不完的域名清单,不做 | accepted | 2026-09-23 |
-| [ADR-047](adrs/ADR-047-opencode2-engine-generation.md) | **Code Puppy 引擎整体切到 OpenCode 2**(`#1662`,草案):全部链路一次切到 OpenCode 2、不留 v1 链路;集成形状 = 真合并提交(第二父 = 最新发布在 dev 线上的父提交,今天 `33f94fce96`)、树按上游重建、主权层改挂 OpenCode 2 插件钩子;引擎宿主默认嵌在 Electron `utilityProcess`,不用上游机器级后台服务;旧接管清单不继承、逐条重判;拟取代 ADR-036。依据见 `docs/design/2026-11-08-1662-opencode2-generation-switch-baseline.md` | proposed；前端 adapter 条款由 ADR-056 替代 | 2026-11-08 |
-| [ADR-048](adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md) | **上游更新不得回退 Code Puppy 权威**(`#1662`):适用于每一次上游同步、升版本、引擎换代、前端钉版前移;三层权威 —— Code Puppy 权威(全部用户可见界面,以当前正式版为准;产品决定;一切已从上游拿回的权威)、OpenCode 权威(引擎内部,消费不替身)、OpenCode 新增能力(默认上游持有,只在交界处做最小的事);已拿回的权威只许沿 ADR-029 阶梯换接法、不许交回上游默认,上游删文件也要重新拿回,握不住停下交 owner,退役须 owner 原话;机器拦截 = 权威登记册(`#1666` 交付)+ 测试(项消失 / 机制失效 / 无反向臂即红);方案审与代码审按 `docs/runbooks/upstream-update.md` 拦截。依据 owner 2026-11-09 原话；决定 2/5 的改版授权由 ADR-056～058 与 SPEC 的 U-04 记录承接 | accepted | 2026-11-09 |
-| [ADR-049](adrs/ADR-049-project-opencode-config-behind-trust.md) | 项目配置读取信任闸门 | accepted | 2026-11-14 |
-| [ADR-050](adrs/ADR-050-secrets-output-capture.md) | 引擎发布前遮盖秘密 | accepted | 2026-11-27 |
-| [ADR-051](adrs/ADR-051-scheme-b-subprocess-sandbox.md) | **方案 B 子进程沙盒（四档会话权限）**：引擎进程不再自套 Seatbelt，改为派生地板默认套 `sandbox-exec -p` + 独立受围栏 FSUtil 工作进程；仅「全部批准（无沙盒）」会话白名单交互工具经主进程确认后不套；新增 1 处 L3（`core/src/environment/environment.ts`）并扩展 3 处既有接管（`tool.ts`/`shell.ts`/`adapter.ts`）；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
-| [ADR-052](adrs/ADR-052-plugin-package-v2-and-config-4layer.md) | **单一插件包格式 v2、单一包账本与四层配置布局**（取代 ADR-019、ADR-028）：统一插件安装记录与 V2 契约，`settings.json`/`config.jsonc`/`credentials/`/`state|cache|runtimes` 四层分置，首切 R1=1A 保留加密登录/BYOK/`codepuppy.env`/DB 备份并退役 21 套旧扩展存储；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
-| [ADR-053](adrs/ADR-053-data-sovereignty-independent-roots.md) | **数据与会话独立根主权**（取代 ADR-047 共享根后果与 R17）：按渠道独立的桌面/会话 DB/引擎配置根、一致快照一次迁移、两处最小 L3（`core/src/config/discovery.ts` 与 `core/src/plugin/internal.ts` 排除 Console）与 §9 独立保留降级边界；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
-| [ADR-054](adrs/ADR-054-mcp-2026-skills-and-tasks-seams.md) | MCP 技能与任务的接缝 | accepted | 2026-12-02 |
-| [ADR-055](adrs/ADR-055-cloud-native-tools-generation-switch.md) | **桌面云能力切到原生插件工具与主进程 HTTP**（ADR-037 独立代际切换,`#1897`）：10 个 `cloud_*` 原生工具经 `hubBridge` 交主进程 `MainCloudHttpClient`,异步任务受理即进 `CloudRunTracker` 并回流会话;退役桌面 `mcp.servers["codepuppy"]`、`CODEPUPPY_MCP_TOKEN` 与云连接器行;原生铸造见 ADR-041 修订;依据 owner U-04「本机使用 接口，外部使用 mcp 的这个钉牢」与 U-05 | accepted | 2026-12-03 |
-| [ADR-056](adrs/ADR-056-frontend-sovereignty-and-module-graph.md) | 前端唯一权威与单向模块图（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
-| [ADR-057](adrs/ADR-057-headless-design-system-and-ratchet-gate.md) | 无头设计系统与机械棘轮门禁（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
-| [ADR-058](adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) | 原生视图协调、单一预览源与时间线富块（v0.3.2 已交付，#1909–#1911） | accepted | 2026-12-04 |
-| [ADR-059](adrs/ADR-059-native-runtime-lifecycle.md) | Rust 原生桌面的轻量启动、按需加载与连接生命周期 | accepted | 2026-12-21 |
-| [ADR-060](adrs/ADR-060-native-desktop-boundaries.md) | 原生桌面模块边界、决定权与演进 | accepted | 2026-12-21 |
-| [ADR-061](adrs/ADR-061-rust-workspace-ownership.md) | 上游 Rust 工程与引擎原生模块的隔离 | accepted | 2026-12-21 |
-
-> 🔒 **编号预留**:产品所有权专项(见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2) §5)预留的 ADR-027/ADR-028 均已于 2026-07-12 按号落笔,预留清空;新 ADR 从 ADR-032 起编号。
-
-> 📦 **ADR-010/011/013(云平台内部决策)已迁至 `alpha-platform/.claude/rules/adrs/`**(2026-06-22)。本仓只保留"本地→云派发接缝"(见 [ADR-002](adrs/ADR-002-backend-seams.md));文中其余处对它们的引用视为跨项目引用。
+以 [ADR-062](adrs/ADR-062-decision-lifecycle.md) 为准。进入任务先选范围，`python3 scripts/adr.py --scope native` 只返回原生和共享条款。按需读对应正文，用 [JSON 索引](../../docs/decisions/adr-registry.json) 查来源和退役范围。使用 `python3 scripts/adr.py --check` 核对一致性。
 
 ## 原生升级时如何选用旧决策
 
-从 [ADR-060](adrs/ADR-060-native-desktop-boundaries.md) 查桌面职责，从 [ADR-059](adrs/ADR-059-native-runtime-lifecycle.md) 查运行时，从 [ADR-061](adrs/ADR-061-rust-workspace-ownership.md) 查上游与引擎边界。迁移期 [ARCHITECTURE](ARCHITECTURE.md) 的 Electron、SolidJS、Bun 和封包工具描述对应既有载体。新端继续兑现已批准的产品能力和授权边界。
+- 桌面职责查 ADR-060，生命周期查 ADR-059，Rust 工程与引擎边界查 ADR-061。平台结算、产品权限及上游保护按各自有效条款执行。旧客户端实现细节仅解释旧端，禁止将其用作原生实现前提。
+- 按适用条款查原文修订、后继、已批准规格和实际入口。只引用 active_clauses，部分生效时使用带条款键的编号，如 `ADR-019#project`。提案、仅供追溯、废弃、撤回及试验记录均不能作为常规开发约束。取代箭头表示前往下一份记录，继续追到有效依据。
+- [引擎换代规格](../../docs/specs/opencode-generation-switch/spec.md) 和 ADR-037 分别管既有批准和后续切换纪律。旧 v1 接口不决定现行代次。[交互插件规格](../../docs/specs/opencode-js-runtime-plugins/spec.md)及ADR-040#host-code 的签署范围限定受管例外。自动化隔离与磁盘数组封口继续有效。
+- 仅改私有实现无需另立决定。改变决策时在原文记录依据、保留条款、替代范围和证据，运行 `python3 scripts/adr.py --write` 同步两份派生视图。分歧只影响相关条款。原文保留原路径，[旧索引及历史注释](https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/.claude/rules/DECISIONS.md)仅供追溯。
+- 跨仓归属见 [协调仓决策登记簿](https://github.com/impharaon/alpha-work/blob/main/governance/architecture-decision-registry.md)。010、011、013 已迁至 alpha-platform，勿复用本仓编号。
 
-以下按 2026-12-21 本仓 001–059 的决策链区分效力。先查正文修订和后继的取代范围，再查受影响的入口、已批准规格和行为证据。`related`、较新的日期、单个 `superseded_by` 字段或提案标题均不能单独判定整篇失效。遇到记录分歧时只保留具体争点，不把它扩展为无关模块的前置条件。
+## 生成的决策表
 
-| 适用范围 | 当前依据 | 后续如何使用 |
-|---|---|---|
-| 整体已取代 | 001 → 005，003 → 016 → 056，008、020、034 → 056，009 → 046，018 → [alpha-work:ADR-001](https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md)，032 → 058 | 003 文件头仍为 accepted，但 [016 明确取代 003](adrs/ADR-016-frontend-takeover.md)，[056](adrs/ADR-056-frontend-sovereignty-and-module-graph.md) 继续取代旧前端接管方案。旧 AppInterface、冻结 pin、云产物只外开等条件不作为新开发门槛 |
-| 局部已取代 | 019、028 的全局根、旧格式与落盘范围由 [052](adrs/ADR-052-plugin-package-v2-and-config-4layer.md) 更新。027 的旧 surface、047 的前端通路、048 的前端条款按 056 修订。047 共享根后果由 [053](adrs/ADR-053-data-sovereignty-independent-roots.md) 更新 | 保留项目范围、来源校验、产品主权、上游能力保护及渠道隔离。不能复活旧格式、双写或已退役的前端依赖 |
-| 上游守卫 | 004 文件头 trial，旧索引记 accepted。002、004、005 的默认优先接缝结合 [029](adrs/ADR-029-upstream-sovereignty-ladder.md)、043、044、048 与[实际守卫](../../scripts/north-star-guard.sh)解释 | 旧工作流文件名及“只允许 bun.lock”的早期列举不足以判断新工程。核验现有授权和防绕行规则，不据状态冲突扩大修改权限 |
-| 引擎代次与历史接缝 | 036 的单代次要求、037 的切换纪律保留。036、038、045 中的 v1 路径仅解释相应版本。047 文件头仍为 proposed。另有[已批准的换代规格](../../docs/specs/opencode-generation-switch/spec.md)和[当前受理入口](../../packages/ui-mac/src/main/engine-session-turn.ts) | 不能按 036 把现行链路切回 v1，也不以 047 推定后续换代获准。按目标版本重新核对受理、审批期限、记忆注入及恢复。031 的提案同样不能单独增加交付要求 |
-| 扩展准入 | [040](adrs/ADR-040-extension-package-taxonomy.md)、[修订 v3 签署记录](../../docs/decisions/ADR-040-host-code-amendment.md#签署条件与签署记录)、[已批准的托管规格](../../docs/specs/opencode-js-runtime-plugins/spec.md)、[交互与自动化分流](../../packages/ext/src/plugin-fanout.ts) | 040 正文未并入修订全文，修订文件头仍是 proposed。受管交互插件按已批准规格核对显式风险同意、信任、完整性与熔断。保留磁盘数组封口与自动化隔离，不把窄例外扩大到任意第三方代码。030 的项目范围按正文 MCP 例外处理 |
-| 原则继续有效 | 055 的第一方云直连与外部 MCP 分工，056 的产品主权和单向依赖，057 的统一交互与验证，058 的单一预览来源 | [060 继承与变化](adrs/ADR-060-native-desktop-boundaries.md#继承与变化)列出 Rust 的承接范围。可替换的是 Electron、SolidJS、IPC、CSS 等载体专用机制 |
-| 载体相关 | 006、007、012、017、026、042 分别涉及构建、品牌、渠道、回调和平台 | 保留真正适用的行为、平台保护与打包要求。检查实际入口后替换载体专用机制。上游仍需的 Node、插件构建和回调能力不得因桌面改为 Rust 而被删除 |
-
-其他条款沿用各自适用范围。010、011、013 已迁往 alpha-platform。后续新增或修订决定时明确适用工程、替代的具体条款、仍保留的能力、接替依据及验证方法。对私有实现演进，更新相应设计和测试即可。
+<!-- G11 begin -->
+| 决策 | 状态 | 当前适用条款或查阅提示 | 已退出条款 → 接替依据 |
+|---|---|---|---|
+| [ADR-001](adrs/ADR-001-opencode-submodule.md) | superseded | 仅供追溯 | all → ADR-005 |
+| [ADR-002](adrs/ADR-002-backend-seams.md) | accepted | shared · `seams` 后端优先采用公开插件、工具、MCP 与进程接缝，例外按上游接管登记核对。 | — |
+| [ADR-003](adrs/ADR-003-frontend-appinterface.md) | superseded | 仅供追溯 | all → ADR-016 |
+| [ADR-004](adrs/ADR-004-upgrade-isolation-ci.md) | trial | 早期隔离方案处于试验记录，现行上游保护由 029、043、044、048 和实际守卫确定。 | — |
+| [ADR-005](adrs/ADR-005-fork-pivot.md) | accepted | shared · `fork` 保持原仓 fork 与上游同步，差异按现行接管和保护规则核对。 | — |
+| [ADR-006](adrs/ADR-006-runtime-worlds.md) | accepted | legacy · `packaging` 旧桌面的构建工具与随包 Node 运行环境分别验证。 / shared · `ext` 自有引擎扩展须预打包为自包含 ESM，不依赖运行时解析 TypeScript。 | — |
+| [ADR-007](adrs/ADR-007-brand-transform.md) | partially_superseded | shared · `brand` 产品外观和本地化由自有界面控制，保护上游源码。 | brand-transform → ADR-056 |
+| [ADR-008](adrs/ADR-008-sidebar.md) | superseded | 仅供追溯 | all → ADR-056 |
+| [ADR-009](adrs/ADR-009-websearch-default.md) | superseded | 仅供追溯 | all → ADR-046 |
+| [ADR-012](adrs/ADR-012-ui-mac-channel.md) | accepted | legacy · `channels` 旧端发行渠道、标识和隔离按随包配置核对，不能据此发布新端。 | — |
+| [ADR-014](adrs/ADR-014-extension-hub.md) | partially_superseded | shared · `hub` 定制中心统一呈现扩展，安装形态和来源准入按现行包规范。 | legacy-bridge → ADR-052 |
+| [ADR-015](adrs/ADR-015-prompt-optimization-strategy.md) | accepted | shared · `prompts` 保留上游提示底座与能力感知身份叠加，核对实际请求合并结果。 | — |
+| [ADR-016](adrs/ADR-016-frontend-takeover.md) | superseded | 仅供追溯 | all → ADR-056 |
+| [ADR-017](adrs/ADR-017-desktop-auth-deeplink.md) | accepted | shared · `callback` 桌面授权回调核对系统注册、PKCE 和请求归属。 | — |
+| [ADR-018](adrs/ADR-018-req-lifecycle.md) | superseded | 仅供追溯 | all → alpha-work:ADR-001 |
+| [ADR-019](adrs/ADR-019-alpha-workdir.md) | partially_superseded | shared · `project` 保留项目自有目录、项目范围和用户内容边界。 | global-root → ADR-052 / global-install → ADR-052 / persistence → ADR-052 |
+| [ADR-020](adrs/ADR-020-frontend-freeze.md) | superseded | 仅供追溯 | all → ADR-034 |
+| [ADR-021](adrs/ADR-021-cloud-data-boundary.md) | accepted | shared · `data` 显式云派发按项目首次同意，优先 diff，默认保护 denied_paths。序列化超过 1MB 或输入命中密钥须拒发并说明，隐式通道按原告知与退出规则。 | — |
+| [ADR-022](adrs/ADR-022-automations.md) | accepted | shared · `schedule` 本地调度和任务权限隔离，按当前账号、渠道与自动化场景恢复。 | — |
+| [ADR-023](adrs/ADR-023-external-ecosystem-adaptation.md) | accepted | shared · `import` 外部生态在安装时转换并保留来源，采用当前包格式。 | — |
+| [ADR-024](adrs/ADR-024-ecosystem-inheritance-default-deny.md) | accepted | shared · `inheritance` 默认拒绝外部生态继承，用户同意后转换导入，不恢复隐式继承。 | — |
+| [ADR-025](adrs/ADR-025-user-workspace-alpha-dir.md) | partially_superseded | shared · `workspace` 按修订维护用户可见工作目录，新会话保留未选项目语义，不能用应用数据根代替。 | global-root → ADR-052 |
+| [ADR-026](adrs/ADR-026-windows-platform-support.md) | accepted | shared · `platforms` 支持 macOS 与 Windows，各自核验系统接缝及产物。 | — |
+| [ADR-027](adrs/ADR-027-alpha-product-kernel.md) | partially_superseded | shared · `kernel` 保留内核与产品接缝的职责边界及非前端能力。 | app-interface → ADR-056 / freeze-base → ADR-056 / frontend-exports → ADR-056 / frontend-fallback → ADR-056 |
+| [ADR-028](adrs/ADR-028-extension-registry-v2.md) | partially_superseded | shared · `source` 保留来源校验、严格解码、安装事实派生和项目隔离。 | manifest → ADR-052 / receipt → ADR-052 / layout → ADR-052 / ledger-compat → ADR-052 |
+| [ADR-029](adrs/ADR-029-upstream-sovereignty-ladder.md) | accepted | shared · `upstream` 先复用上游公开接缝，按主权阶梯核对获准接管范围。 | — |
+| [ADR-030](adrs/ADR-030-project-scope-generation-recall.md) | accepted | shared · `project-install` 项目范围的受管安装按正文限制执行，保留 MCP 专项例外及遗留清理边界。 | — |
+| [ADR-031](adrs/ADR-031-hybrid-user-memory.md) | proposed | 混合记忆提案不单独新增约束，按已批准的记忆需求与适用引擎核对。 | — |
+| [ADR-032](adrs/ADR-032-artifact-timeline-preview-ia.md) | superseded | 仅供追溯 | all → ADR-058 |
+| [ADR-033](adrs/ADR-033-permission-kernel-takeover.md) | accepted | shared · `permissions` 按已登记的权限接管维护引擎权限语义与验证责任。 | — |
+| [ADR-034](adrs/ADR-034-frontend-rolling-pin.md) | superseded | 仅供追溯 | all → ADR-056 |
+| [ADR-035](adrs/ADR-035-websearch-tool-takeover.md) | accepted | shared · `search-errors` 按登记的上游工具接管范围处理搜索失败，核对实际执行副本。 | — |
+| [ADR-036](adrs/ADR-036-single-engine-generation-for-session-send.md) | partially_superseded | shared · `generation` 同一会话发送链保持单一引擎代次，历史 v1 路径只说明当时版本，生产换代另行决策。 | forced-v1 → SPEC-opencode-generation-switch |
+| [ADR-037](adrs/ADR-037-engine-generation-switch-is-its-own-change.md) | accepted | shared · `switch` 生产引擎代次切换独立决策、清点能力并验证，不随其他功能切换。 | — |
+| [ADR-038](adrs/ADR-038-v1-permission-ask-deadline.md) | accepted | v1 · `approval-deadline` 旧引擎 v1 审批期限仅对该代次的请求适用。 / engine · `deadline` 审批等待必须有期限，超时只结束原请求并按失败处理，绝不放行。 | — |
+| [ADR-039](adrs/ADR-039-model-catalog-v2-hard-cut.md) | accepted | shared · `catalog` 平台模型目录只消费当前一代 ModelCatalogV4，禁止双读。独立的 ByokCatalogV2 按自身契约解析。 | — |
+| [ADR-040](adrs/ADR-040-extension-package-taxonomy.md) | partially_superseded | shared · `host-code` 保留扩展准入和磁盘插件数组封口，受管交互插件按已批准的托管规格及签署范围核验，自动化保持隔离。 | all-host-code → SPEC-opencode-js-runtime-plugins |
+| [ADR-041](adrs/ADR-041-tool-identity-ledger.md) | accepted | shared · `tool-id` 维护工具身份与显示快照，权限判定使用规范身份。 | — |
+| [ADR-042](adrs/ADR-042-oauth-callback-brand.md) | accepted | shared · `oauth-brand` 保留授权回环页品牌与成功、失败反馈，核对当前平台回调实现。 | — |
+| [ADR-043](adrs/ADR-043-alpha-owned-files-under-upstream-paths.md) | accepted | shared · `owned-files` 以结构化规则识别上游路径中的自有文件。 | — |
+| [ADR-044](adrs/ADR-044-north-star-jurisdiction-is-every-upstream-package.md) | accepted | shared · `coverage` 保护全部上游包，仅允许明确登记的例外。 | — |
+| [ADR-045](adrs/ADR-045-memory-injection-seam.md) | accepted | v1 · `memory` v1 记忆注入接缝只适用于该代次，其他代次按对应规格验证。 / engine · `injection` 按授权及启用状态注入有界记忆，保持项目隔离，按实际代次核验注入钩子。 | — |
+| [ADR-046](adrs/ADR-046-web-tools-two-legs-account-routing.md) | partially_superseded | shared · `search` 账号决定云端能力，本地搜索不受登录态强制关闭。继承默认开放、密钥入口与存放限制及逃生开关。 | cloud-mcp → ADR-055 |
+| [ADR-047](adrs/ADR-047-opencode2-engine-generation.md) | proposed | 换代提案本身不授权切换，按已批准的换代规格执行。 | frontend-adapter → ADR-056 / shared-root → ADR-053 |
+| [ADR-048](adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md) | partially_superseded | shared · `sovereignty` 上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。 | frontend-pin → ADR-056 / frontend-patch → ADR-056 |
+| [ADR-049](adrs/ADR-049-project-opencode-config-behind-trust.md) | accepted | shared · `project-trust` 仅在信任边界内读取项目配置，按修订排除桌面退役的隐式发现。 | — |
+| [ADR-050](adrs/ADR-050-secrets-output-capture.md) | accepted | shared · `redact` 在引擎发布输出前遮盖敏感值，验证实际发布链。 | — |
+| [ADR-051](adrs/ADR-051-scheme-b-subprocess-sandbox.md) | accepted | shared · `sandbox` 按会话权限约束实际执行单元，核对各平台执行边界。 | — |
+| [ADR-052](adrs/ADR-052-plugin-package-v2-and-config-4layer.md) | accepted | shared · `package` 统一插件包、安装账本和四层配置，各数据根独占写入。 | — |
+| [ADR-053](adrs/ADR-053-data-sovereignty-independent-roots.md) | accepted | shared · `roots` 桌面、会话与引擎数据按渠道隔离。原生新装采用干净根，旧版本迁移步骤不自动延伸。 | — |
+| [ADR-054](adrs/ADR-054-mcp-2026-skills-and-tasks-seams.md) | accepted | shared · `mcp` MCP 技能按需读取并核对摘要同意，任务事件及终态可对账。 | — |
+| [ADR-055](adrs/ADR-055-cloud-native-tools-generation-switch.md) | accepted | shared · `cloud` 第一方云能力与外部 MCP 分工，真实请求由自有受管路径发出。 | — |
+| [ADR-056](adrs/ADR-056-frontend-sovereignty-and-module-graph.md) | accepted | shared · `frontend` 产品前端与单向模块图归 CodePuppy，保护上游，按当前载体实施。 | — |
+| [ADR-057](adrs/ADR-057-headless-design-system-and-ratchet-gate.md) | accepted | shared · `ui` 统一设计系统、交互语义和可验证性，旧组件库不限定原生实现。 | — |
+| [ADR-058](adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) | accepted | shared · `preview` 预览来源唯一，协调时间线富块和产物操作。 | — |
+| [ADR-059](adrs/ADR-059-native-runtime-lifecycle.md) | accepted | native · `runtime` 最小启动、按需激活、连接复用、回收、统一监督与退出排空。 | — |
+| [ADR-060](adrs/ADR-060-native-desktop-boundaries.md) | accepted | native · `boundaries` 唯一装配根，业务域独写，端口向内，状态按生命周期隔离，正式入口可验证。 | — |
+| [ADR-061](adrs/ADR-061-rust-workspace-ownership.md) | accepted | native · `rust` 分清桌面工程、上游 Rust 来源及引擎专用模块，核对传递依赖与实际加载方。 | — |
+| [ADR-062](adrs/ADR-062-decision-lifecycle.md) | accepted | shared · `governance` 按有效条款和作用域引用决策，历史用于追溯，按同一原文生成索引并检查。 | — |
+<!-- G11 end -->

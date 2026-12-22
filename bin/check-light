@@ -21,6 +21,7 @@ run_step() {
 }
 
 run_step "no literal NUL bytes (codepuppy-check [3/14])" docs_gate_nul
+run_step "G11 effective architecture decisions" docs_gate_adr
 run_step "docs gate: relative links in changed Markdown (codepuppy-check [8/14])" docs_gate_links
 run_step "docs-anchored tests (old-name registry + its R8 reader, ci.md anchor, egress disclosure)" docs_gate_anchor_tests
 

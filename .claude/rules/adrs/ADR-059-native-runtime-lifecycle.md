@@ -8,6 +8,9 @@ date: 2026-12-21
 owners: [alpha-code]
 last_reviewed: 2026-12-21
 related: [ADR-037, ADR-041, ADR-048, ADR-052, ADR-053, ADR-054, ADR-055, ADR-058]
+paths: [".claude/rules/adrs/ADR-059-native-runtime-lifecycle.md"]
+active_clauses: {"runtime":{"scope":"native","rule":"最小启动、按需激活、连接复用、回收、统一监督与退出排空。"}}
+retired_clauses: {}
 ---
 
 # Rust 原生桌面的轻量启动、按需加载与连接生命周期

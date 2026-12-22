@@ -1,0 +1,668 @@
+{
+  "version": 1,
+  "external": {
+    "alpha-work:ADR-001": "https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md",
+    "alpha-work:ADR-003": "https://github.com/impharaon/alpha-work/blob/main/governance/ADR-003-cross-repository-decision-ownership.md"
+  },
+  "transferred": {
+    "ADR-010": "alpha-platform:ADR-010",
+    "ADR-011": "alpha-platform:ADR-011",
+    "ADR-013": "alpha-platform:ADR-013"
+  },
+  "decisions": {
+    "ADR-001": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-001-opencode-submodule.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-005"
+      }
+    },
+    "ADR-002": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-002-backend-seams.md",
+      "active_clauses": {
+        "seams": {
+          "scope": "shared",
+          "rule": "后端优先采用公开插件、工具、MCP 与进程接缝，例外按上游接管登记核对。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-003": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-003-frontend-appinterface.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-016"
+      }
+    },
+    "ADR-004": {
+      "status": "trial",
+      "path": ".claude/rules/adrs/ADR-004-upgrade-isolation-ci.md",
+      "active_clauses": {},
+      "retired_clauses": {},
+      "review_note": "早期隔离方案处于试验记录，现行上游保护由 029、043、044、048 和实际守卫确定。"
+    },
+    "ADR-005": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-005-fork-pivot.md",
+      "active_clauses": {
+        "fork": {
+          "scope": "shared",
+          "rule": "保持原仓 fork 与上游同步，差异按现行接管和保护规则核对。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-006": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-006-runtime-worlds.md",
+      "active_clauses": {
+        "packaging": {
+          "scope": "legacy",
+          "rule": "旧桌面的构建工具与随包 Node 运行环境分别验证。"
+        },
+        "ext": {
+          "scope": "shared",
+          "rule": "自有引擎扩展须预打包为自包含 ESM，不依赖运行时解析 TypeScript。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-007": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-007-brand-transform.md",
+      "active_clauses": {
+        "brand": {
+          "scope": "shared",
+          "rule": "产品外观和本地化由自有界面控制，保护上游源码。"
+        }
+      },
+      "retired_clauses": {
+        "brand-transform": "ADR-056"
+      }
+    },
+    "ADR-008": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-008-sidebar.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-056"
+      }
+    },
+    "ADR-009": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-009-websearch-default.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-046"
+      }
+    },
+    "ADR-012": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-012-ui-mac-channel.md",
+      "active_clauses": {
+        "channels": {
+          "scope": "legacy",
+          "rule": "旧端发行渠道、标识和隔离按随包配置核对，不能据此发布新端。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-014": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-014-extension-hub.md",
+      "active_clauses": {
+        "hub": {
+          "scope": "shared",
+          "rule": "定制中心统一呈现扩展，安装形态和来源准入按现行包规范。"
+        }
+      },
+      "retired_clauses": {
+        "legacy-bridge": "ADR-052"
+      }
+    },
+    "ADR-015": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-015-prompt-optimization-strategy.md",
+      "active_clauses": {
+        "prompts": {
+          "scope": "shared",
+          "rule": "保留上游提示底座与能力感知身份叠加，核对实际请求合并结果。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-016": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-016-frontend-takeover.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-056"
+      }
+    },
+    "ADR-017": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-017-desktop-auth-deeplink.md",
+      "active_clauses": {
+        "callback": {
+          "scope": "shared",
+          "rule": "桌面授权回调核对系统注册、PKCE 和请求归属。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-018": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-018-req-lifecycle.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "alpha-work:ADR-001"
+      }
+    },
+    "ADR-019": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-019-alpha-workdir.md",
+      "active_clauses": {
+        "project": {
+          "scope": "shared",
+          "rule": "保留项目自有目录、项目范围和用户内容边界。"
+        }
+      },
+      "retired_clauses": {
+        "global-root": "ADR-052",
+        "global-install": "ADR-052",
+        "persistence": "ADR-052"
+      }
+    },
+    "ADR-020": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-020-frontend-freeze.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-034"
+      }
+    },
+    "ADR-021": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-021-cloud-data-boundary.md",
+      "active_clauses": {
+        "data": {
+          "scope": "shared",
+          "rule": "显式云派发按项目首次同意，优先 diff，默认保护 denied_paths。序列化超过 1MB 或输入命中密钥须拒发并说明，隐式通道按原告知与退出规则。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-022": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-022-automations.md",
+      "active_clauses": {
+        "schedule": {
+          "scope": "shared",
+          "rule": "本地调度和任务权限隔离，按当前账号、渠道与自动化场景恢复。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-023": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-023-external-ecosystem-adaptation.md",
+      "active_clauses": {
+        "import": {
+          "scope": "shared",
+          "rule": "外部生态在安装时转换并保留来源，采用当前包格式。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-024": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-024-ecosystem-inheritance-default-deny.md",
+      "active_clauses": {
+        "inheritance": {
+          "scope": "shared",
+          "rule": "默认拒绝外部生态继承，用户同意后转换导入，不恢复隐式继承。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-025": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-025-user-workspace-alpha-dir.md",
+      "active_clauses": {
+        "workspace": {
+          "scope": "shared",
+          "rule": "按修订维护用户可见工作目录，新会话保留未选项目语义，不能用应用数据根代替。"
+        }
+      },
+      "retired_clauses": {
+        "global-root": "ADR-052"
+      }
+    },
+    "ADR-026": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-026-windows-platform-support.md",
+      "active_clauses": {
+        "platforms": {
+          "scope": "shared",
+          "rule": "支持 macOS 与 Windows，各自核验系统接缝及产物。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-027": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-027-alpha-product-kernel.md",
+      "active_clauses": {
+        "kernel": {
+          "scope": "shared",
+          "rule": "保留内核与产品接缝的职责边界及非前端能力。"
+        }
+      },
+      "retired_clauses": {
+        "app-interface": "ADR-056",
+        "freeze-base": "ADR-056",
+        "frontend-exports": "ADR-056",
+        "frontend-fallback": "ADR-056"
+      }
+    },
+    "ADR-028": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-028-extension-registry-v2.md",
+      "active_clauses": {
+        "source": {
+          "scope": "shared",
+          "rule": "保留来源校验、严格解码、安装事实派生和项目隔离。"
+        }
+      },
+      "retired_clauses": {
+        "manifest": "ADR-052",
+        "receipt": "ADR-052",
+        "layout": "ADR-052",
+        "ledger-compat": "ADR-052"
+      }
+    },
+    "ADR-029": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-029-upstream-sovereignty-ladder.md",
+      "active_clauses": {
+        "upstream": {
+          "scope": "shared",
+          "rule": "先复用上游公开接缝，按主权阶梯核对获准接管范围。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-030": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-030-project-scope-generation-recall.md",
+      "active_clauses": {
+        "project-install": {
+          "scope": "shared",
+          "rule": "项目范围的受管安装按正文限制执行，保留 MCP 专项例外及遗留清理边界。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-031": {
+      "status": "proposed",
+      "path": ".claude/rules/adrs/ADR-031-hybrid-user-memory.md",
+      "active_clauses": {},
+      "retired_clauses": {},
+      "review_note": "混合记忆提案不单独新增约束，按已批准的记忆需求与适用引擎核对。"
+    },
+    "ADR-032": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-032-artifact-timeline-preview-ia.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-058"
+      }
+    },
+    "ADR-033": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-033-permission-kernel-takeover.md",
+      "active_clauses": {
+        "permissions": {
+          "scope": "shared",
+          "rule": "按已登记的权限接管维护引擎权限语义与验证责任。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-034": {
+      "status": "superseded",
+      "path": ".claude/rules/adrs/ADR-034-frontend-rolling-pin.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "all": "ADR-056"
+      }
+    },
+    "ADR-035": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-035-websearch-tool-takeover.md",
+      "active_clauses": {
+        "search-errors": {
+          "scope": "shared",
+          "rule": "按登记的上游工具接管范围处理搜索失败，核对实际执行副本。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-036": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-036-single-engine-generation-for-session-send.md",
+      "active_clauses": {
+        "generation": {
+          "scope": "shared",
+          "rule": "同一会话发送链保持单一引擎代次，历史 v1 路径只说明当时版本，生产换代另行决策。"
+        }
+      },
+      "retired_clauses": {
+        "forced-v1": "SPEC-opencode-generation-switch"
+      }
+    },
+    "ADR-037": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md",
+      "active_clauses": {
+        "switch": {
+          "scope": "shared",
+          "rule": "生产引擎代次切换独立决策、清点能力并验证，不随其他功能切换。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-038": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-038-v1-permission-ask-deadline.md",
+      "active_clauses": {
+        "approval-deadline": {
+          "scope": "v1",
+          "rule": "旧引擎 v1 审批期限仅对该代次的请求适用。"
+        },
+        "deadline": {
+          "scope": "engine",
+          "rule": "审批等待必须有期限，超时只结束原请求并按失败处理，绝不放行。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-039": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md",
+      "active_clauses": {
+        "catalog": {
+          "scope": "shared",
+          "rule": "平台模型目录只消费当前一代 ModelCatalogV4，禁止双读。独立的 ByokCatalogV2 按自身契约解析。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-040": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-040-extension-package-taxonomy.md",
+      "active_clauses": {
+        "host-code": {
+          "scope": "shared",
+          "rule": "保留扩展准入和磁盘插件数组封口，受管交互插件按已批准的托管规格及签署范围核验，自动化保持隔离。"
+        }
+      },
+      "retired_clauses": {
+        "all-host-code": "SPEC-opencode-js-runtime-plugins"
+      }
+    },
+    "ADR-041": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-041-tool-identity-ledger.md",
+      "active_clauses": {
+        "tool-id": {
+          "scope": "shared",
+          "rule": "维护工具身份与显示快照，权限判定使用规范身份。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-042": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-042-oauth-callback-brand.md",
+      "active_clauses": {
+        "oauth-brand": {
+          "scope": "shared",
+          "rule": "保留授权回环页品牌与成功、失败反馈，核对当前平台回调实现。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-043": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md",
+      "active_clauses": {
+        "owned-files": {
+          "scope": "shared",
+          "rule": "以结构化规则识别上游路径中的自有文件。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-044": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-044-north-star-jurisdiction-is-every-upstream-package.md",
+      "active_clauses": {
+        "coverage": {
+          "scope": "shared",
+          "rule": "保护全部上游包，仅允许明确登记的例外。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-045": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-045-memory-injection-seam.md",
+      "active_clauses": {
+        "memory": {
+          "scope": "v1",
+          "rule": "v1 记忆注入接缝只适用于该代次，其他代次按对应规格验证。"
+        },
+        "injection": {
+          "scope": "engine",
+          "rule": "按授权及启用状态注入有界记忆，保持项目隔离，按实际代次核验注入钩子。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-046": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md",
+      "active_clauses": {
+        "search": {
+          "scope": "shared",
+          "rule": "账号决定云端能力，本地搜索不受登录态强制关闭。继承默认开放、密钥入口与存放限制及逃生开关。"
+        }
+      },
+      "retired_clauses": {
+        "cloud-mcp": "ADR-055"
+      }
+    },
+    "ADR-047": {
+      "status": "proposed",
+      "path": ".claude/rules/adrs/ADR-047-opencode2-engine-generation.md",
+      "active_clauses": {},
+      "retired_clauses": {
+        "frontend-adapter": "ADR-056",
+        "shared-root": "ADR-053"
+      },
+      "review_note": "换代提案本身不授权切换，按已批准的换代规格执行。"
+    },
+    "ADR-048": {
+      "status": "partially_superseded",
+      "path": ".claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md",
+      "active_clauses": {
+        "sovereignty": {
+          "scope": "shared",
+          "rule": "上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。"
+        }
+      },
+      "retired_clauses": {
+        "frontend-pin": "ADR-056",
+        "frontend-patch": "ADR-056"
+      }
+    },
+    "ADR-049": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-049-project-opencode-config-behind-trust.md",
+      "active_clauses": {
+        "project-trust": {
+          "scope": "shared",
+          "rule": "仅在信任边界内读取项目配置，按修订排除桌面退役的隐式发现。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-050": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-050-secrets-output-capture.md",
+      "active_clauses": {
+        "redact": {
+          "scope": "shared",
+          "rule": "在引擎发布输出前遮盖敏感值，验证实际发布链。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-051": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md",
+      "active_clauses": {
+        "sandbox": {
+          "scope": "shared",
+          "rule": "按会话权限约束实际执行单元，核对各平台执行边界。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-052": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md",
+      "active_clauses": {
+        "package": {
+          "scope": "shared",
+          "rule": "统一插件包、安装账本和四层配置，各数据根独占写入。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-053": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md",
+      "active_clauses": {
+        "roots": {
+          "scope": "shared",
+          "rule": "桌面、会话与引擎数据按渠道隔离。原生新装采用干净根，旧版本迁移步骤不自动延伸。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-054": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-054-mcp-2026-skills-and-tasks-seams.md",
+      "active_clauses": {
+        "mcp": {
+          "scope": "shared",
+          "rule": "MCP 技能按需读取并核对摘要同意，任务事件及终态可对账。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-055": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-055-cloud-native-tools-generation-switch.md",
+      "active_clauses": {
+        "cloud": {
+          "scope": "shared",
+          "rule": "第一方云能力与外部 MCP 分工，真实请求由自有受管路径发出。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-056": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md",
+      "active_clauses": {
+        "frontend": {
+          "scope": "shared",
+          "rule": "产品前端与单向模块图归 CodePuppy，保护上游，按当前载体实施。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-057": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md",
+      "active_clauses": {
+        "ui": {
+          "scope": "shared",
+          "rule": "统一设计系统、交互语义和可验证性，旧组件库不限定原生实现。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-058": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md",
+      "active_clauses": {
+        "preview": {
+          "scope": "shared",
+          "rule": "预览来源唯一，协调时间线富块和产物操作。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-059": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-059-native-runtime-lifecycle.md",
+      "active_clauses": {
+        "runtime": {
+          "scope": "native",
+          "rule": "最小启动、按需激活、连接复用、回收、统一监督与退出排空。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-060": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-060-native-desktop-boundaries.md",
+      "active_clauses": {
+        "boundaries": {
+          "scope": "native",
+          "rule": "唯一装配根，业务域独写，端口向内，状态按生命周期隔离，正式入口可验证。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-061": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-061-rust-workspace-ownership.md",
+      "active_clauses": {
+        "rust": {
+          "scope": "native",
+          "rule": "分清桌面工程、上游 Rust 来源及引擎专用模块，核对传递依赖与实际加载方。"
+        }
+      },
+      "retired_clauses": {}
+    },
+    "ADR-062": {
+      "status": "accepted",
+      "path": ".claude/rules/adrs/ADR-062-decision-lifecycle.md",
+      "active_clauses": {
+        "governance": {
+          "scope": "shared",
+          "rule": "按有效条款和作用域引用决策，历史用于追溯，按同一原文生成索引并检查。"
+        }
+      },
+      "retired_clauses": {}
+    }
+  }
+}

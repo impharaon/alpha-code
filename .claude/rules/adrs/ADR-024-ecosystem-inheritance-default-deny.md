@@ -1,9 +1,13 @@
 ---
 id: ADR-024
 title: 外部生态继承默认拒绝(default-deny)+ 打开项目 consent 导入门(.claude/.agents/CLAUDE.md;consent = 安装期转换导入,非重开继承)
+kind: adr
 status: accepted
 date: 2026-07-08
 related: [ADR-023, ADR-015, ADR-019, ADR-021, REQ-034, REQ-060, REQ-063]
+paths: [".claude/rules/adrs/ADR-024-ecosystem-inheritance-default-deny.md"]
+active_clauses: {"inheritance":{"scope":"shared","rule":"默认拒绝外部生态继承，用户同意后转换导入，不恢复隐式继承。"}}
+retired_clauses: {}
 ---
 
 ## 背景

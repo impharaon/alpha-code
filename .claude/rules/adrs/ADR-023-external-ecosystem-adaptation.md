@@ -1,9 +1,13 @@
 ---
 id: ADR-023
 title: 外部生态适配 = 安装期转换器(不做运行时模拟)+ 插件包分发分层(npm 正源 / C 侧清单与精选资产)
+kind: adr
 status: accepted
 date: 2026-07-05
 related: [ADR-014, ADR-002, REQ-032, REQ-033, REQ-034, REQ-035]
+paths: [".claude/rules/adrs/ADR-023-external-ecosystem-adaptation.md"]
+active_clauses: {"import":{"scope":"shared","rule":"外部生态在安装时转换并保留来源，采用当前包格式。"}}
+retired_clauses: {}
 ---
 
 ## 背景
@@ -30,7 +34,7 @@ related: [ADR-014, ADR-002, REQ-032, REQ-033, REQ-034, REQ-035]
 - ✅ 分发面不重复造轮子:npm 管代码包、C 管清单与精选资产、引擎管发现加载,三层职责单一。
 - ⚠️ 转换器需跟随外部格式演进(如 Claude Code plugin manifest 变更)——但只影响**导入动作**,存量已转换产物不受影响(它们已是原生原语)。
 - ⚠️ hooks 语义映射覆盖率有限,转换器 phase 1 明确不转(诚实降级,详见 [[REQ-034]])。
-- 🔭 执行载体:[[REQ-034]](导入转换器)、[[REQ-035]](executor)均 **parked**(用户 2026-07-05:暂不开发,想清楚再启动);激活时按本 ADR 执行。
+- 🔭 执行载体:[[REQ-034]]（导入转换器）、[[REQ-035]]（executor）均 **parked**(用户 2026-07-05:暂不开发,想清楚再启动);激活时按本 ADR 执行。
 
 ## 修订(2026-07-06,REQ-046 —— catalog 作者真源收敛:C 仓唯一,A 内置改快照)
 

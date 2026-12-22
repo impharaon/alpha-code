@@ -8,6 +8,9 @@ date: 2026-12-02
 owners: [owner]
 last_reviewed: 2026-12-02
 related: [ADR-029, ADR-041, ADR-047, ADR-048, ADR-053]
+paths: [".claude/rules/adrs/ADR-054-mcp-2026-skills-and-tasks-seams.md"]
+active_clauses: {"mcp":{"scope":"shared","rule":"MCP 技能按需读取并核对摘要同意，任务事件及终态可对账。"}}
+retired_clauses: {}
 ---
 
 # Skills over MCP 与 MCP Tasks 的最小 L3 接缝

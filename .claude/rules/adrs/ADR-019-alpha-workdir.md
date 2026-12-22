@@ -1,11 +1,16 @@
 ---
 id: ADR-019
 title: ".alpha 项目工作目录:alpha harness 产物全量收敛"
-status: accepted
-superseded_by: ADR-052
+kind: adr
+status: partially_superseded
 date: 2026-07-03
 related: [ADR-002, ADR-005, ADR-006, ADR-014]
+paths: [".claude/rules/adrs/ADR-019-alpha-workdir.md"]
+active_clauses: {"project":{"scope":"shared","rule":"保留项目自有目录、项目范围和用户内容边界。"}}
+retired_clauses: {"global-root":"ADR-052","global-install":"ADR-052","persistence":"ADR-052"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · partially_superseded。仅按索引的有效条款及适用范围执行。 接替依据为 ADR-052。
 
 > **2026-11-30 局部取代：** [ADR-052](ADR-052-plugin-package-v2-and-config-4layer.md) 取代本文的全局根、全局安装物及旧桥接/配置落盘条款；项目自有目录与用户内容边界仍有效。`superseded_by` 指这些条款，历史正文保留。
 

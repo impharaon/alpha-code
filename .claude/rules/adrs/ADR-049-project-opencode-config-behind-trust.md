@@ -8,6 +8,9 @@ date: 2026-11-14
 owners: [owner]
 last_reviewed: 2026-12-07
 related: [ADR-029, ADR-040, ADR-047, ADR-048]
+paths: [".claude/rules/adrs/ADR-049-project-opencode-config-behind-trust.md"]
+active_clauses: {"project-trust":{"scope":"shared","rule":"仅在信任边界内读取项目配置，按修订排除桌面退役的隐式发现。"}}
+retired_clauses: {}
 ---
 
 # 项目 OpenCode 配置在引擎读取点按项目信任放行

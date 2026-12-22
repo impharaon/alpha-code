@@ -1,10 +1,15 @@
 ---
 id: ADR-001
 title: opencode 以 pinned submodule 引入,自有代码在其外
+kind: adr
 status: superseded
 date: 2026-06-14
-superseded-by: ADR-005
+paths: [".claude/rules/adrs/ADR-001-opencode-submodule.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-005"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-005。
 
 > ⚠️ 已被 [[ADR-005]](ADR-005-fork-pivot.md)(fork + 只增不改)取代,保留作历史。
 

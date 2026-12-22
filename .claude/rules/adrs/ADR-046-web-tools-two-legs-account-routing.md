@@ -1,12 +1,17 @@
 ---
 id: ADR-046
 title: web 工具两条腿都活着 —— 账户信号只决定云腿在不在,不决定本地腿在不在;额度只由 account 的逐次 preauth 在调用那一刻回答
-status: accepted
+kind: adr
+status: partially_superseded
 date: 2026-09-23
 amended: 2026-09-27
-supersedes: ADR-009
 related: [ADR-002, ADR-015, ADR-029, ADR-035]
+paths: [".claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md"]
+active_clauses: {"search":{"scope":"shared","rule":"账号决定云端能力，本地搜索不受登录态强制关闭。继承默认开放、密钥入口与存放限制及逃生开关。"}}
+retired_clauses: {"cloud-mcp":"ADR-055"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · 仅按有效条款执行，第一方桌面云 MCP 通路已由 ADR-055 取代。
 
 ## 背景
 

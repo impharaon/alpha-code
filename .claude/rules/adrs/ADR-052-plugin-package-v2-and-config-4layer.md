@@ -7,8 +7,10 @@ status: accepted
 date: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
-supersedes: [ADR-019, ADR-028]
 related: [ADR-040, ADR-044, ADR-047, ADR-048, ADR-050, ADR-053]
+paths: [".claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md"]
+active_clauses: {"package":{"scope":"shared","rule":"统一插件包、安装账本和四层配置，各数据根独占写入。"}}
+retired_clauses: {}
 ---
 
 # 单一插件包格式、包账本与四层配置布局

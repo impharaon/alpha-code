@@ -481,8 +481,8 @@ docs/design/system/components.md	alpha-code	1	external-anchor	GitHub 仓库名 a
 docs/design/system/contributing.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/design/system/patterns.md	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/design/system/principles.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-docs/design/system/replacing-opencode.md	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-docs/design/system/replacing-opencode.md	Alpha	2	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
+docs/design/system/replacing-opencode.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+docs/design/system/replacing-opencode.md	Alpha	1	external-anchor	GitHub Project 的现存名字 Alpha Delivery，本票冻结项目名，不是产品显示品牌
 docs/design/system/tokens.md	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/artifact-quota-reservation-recovery.md	RUNBOOK-alpha-code-artifact-quota-reservation-recovery	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 docs/runbooks/ci.md	../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md	1	historical	指向存档文件(已接受 ADR / 审计记录 / 带日期的历史设计稿)的文件名,存档不改名
@@ -931,3 +931,8 @@ scripts/native-architecture/baseline/contracts.json	alpha-web/contracts/catalog-
 scripts/native-architecture/baseline/verify_contracts.mjs	alpha-code	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/baseline/source.lock.json	impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
 scripts/native-architecture/snapshot.ts	impharaon/alpha-work/	1	external-anchor	原生架构检查引用的协调仓库和生产者契约原始路径，随来源快照逐项核对
+scripts/adr.py	alpha-work:ADR-001 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md	1	external-anchor	ADR-062 的转移到协调仓的决策编号及其原始 GitHub 地址。
+scripts/adr.py	alpha-work:ADR-003 https://github.com/impharaon/alpha-work/blob/main/governance/ADR-003-cross-repository-decision-ownership.md	1	external-anchor	ADR-062 所依赖的外仓决策归属依据。
+scripts/adr.py	alpha-platform:	1	external-anchor	ADR-062 的已迁移决策的仓库限定前缀。
+docs/design/system/replacing-opencode.md	https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/docs/design/system/replacing-opencode.md	1	external-anchor	旧客户端替换方法原始版本的固定历史链接。
+scripts/adr.py	alpha-code	1	external-anchor	GitHub 本仓限定名，防止跨仓同号 ADR 混用。

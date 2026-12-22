@@ -1353,6 +1353,7 @@ const fn first_party(tool: CloudCallTool) -> FirstPartyCloudTool {
         CloudCallTool::CloudWebFetch => FirstPartyCloudTool::WebFetch,
         CloudCallTool::CloudVision => FirstPartyCloudTool::Vision,
         CloudCallTool::CloudImageGenerate => FirstPartyCloudTool::ImageGenerate,
+        CloudCallTool::CloudVideoUnderstand => FirstPartyCloudTool::VideoUnderstand,
         CloudCallTool::CloudDecide => FirstPartyCloudTool::Decide,
         CloudCallTool::CloudAccountStatus => FirstPartyCloudTool::AccountStatus,
         CloudCallTool::CloudDispatch => FirstPartyCloudTool::Dispatch,

@@ -1155,6 +1155,7 @@ pub enum CloudCallTool {
     CloudWebFetch,
     CloudVision,
     CloudImageGenerate,
+    CloudVideoUnderstand,
     CloudDecide,
     CloudAccountStatus,
     CloudDispatch,

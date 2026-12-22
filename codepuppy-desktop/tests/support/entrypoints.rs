@@ -46,7 +46,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::host::{Ime, Runtime};
+use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
 use serde_json::{Map, Value, json};
@@ -69,6 +69,11 @@ pub const JOB_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json"
 );
 
+/// `VideoJobResultV1` as the platform's own serializer writes it.
+pub const CLIP_RESULT: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
+);
+
 pub const KEYWORDS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
 );
@@ -89,7 +94,9 @@ pub struct Asked {
     /// `POST /v1/cloud/jobs`, without the query.
     pub line: String,
     pub bearer: Option<String>,
+    /// `Null` when it is no JSON.
     pub body: Value,
+    pub bytes: Vec<u8>,
 }
 
 pub enum Reply {
@@ -131,12 +138,12 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
             _ => {}
         }
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes)?;
     let line = line.trim_end().trim_end_matches(" HTTP/1.1");
     let line = line.split('?').next().unwrap();
-    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let asked = Asked { line: line.to_owned(), bearer, body };
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let asked = Asked { line: line.to_owned(), bearer, body, bytes };
     let mut stream = stream;
     let (status, headers, body) = match answer(&asked) {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
@@ -167,6 +174,10 @@ pub struct PlatformState {
     pub asked: Vec<(String, Option<String>)>,
     /// The bodies of the billable dispatches, in order.
     pub dispatched: Vec<Value>,
+    /// The forms that brought a file along, in order: a clip to look at.
+    pub uploaded: Vec<Vec<u8>>,
+    /// The finished turns the website keeps, in order.
+    pub archived: Vec<Value>,
     /// Who the browser signs in next.
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
@@ -182,6 +193,7 @@ pub struct PlatformState {
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
     pub models: Vec<String>,
+    /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
@@ -278,6 +290,9 @@ impl Platform {
             let job = {
                 let mut state = state.lock().unwrap();
                 state.dispatched.push(asked.body.clone());
+                if asked.body.is_null() {
+                    state.uploaded.push(asked.bytes.clone());
+                }
                 let job = format!("job_{}_{}", subject, state.dispatched.len());
                 state.jobs.insert(job.clone(), json!("queued"));
                 job
@@ -315,9 +330,22 @@ impl Platform {
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /v1/models" => Reply::Json(200, state.models()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
+            "POST /api/chat-archive/turns" => {
+                let form = String::from_utf8_lossy(&asked.bytes);
+                let turn = form.split("name=\"turn\"\r\n\r\n").nth(1).unwrap().split("\r\n--").next().unwrap();
+                state.archived.push(serde_json::from_str(turn).unwrap());
+                Reply::Json(200, json!({}))
+            }
             line if line.starts_with("GET /v1/cloud/jobs/") => {
                 let job = path.rsplit('/').next().unwrap();
                 let Some(status) = state.jobs.get(job) else { return Reply::Json(404, Value::Null) };
+                if status.is_object() {
+                    let ended = json!({
+                        "schema_version": 1, "job_id": job, "status": "completed", "progress": null,
+                        "artifact_ids": [], "result": status, "error": null,
+                    });
+                    return Reply::Json(200, ended);
+                }
                 let mut known = sample(JOB_STATUS);
                 known["job_id"] = json!(job);
                 if status != "completed" {
@@ -446,6 +474,8 @@ pub struct EngineState {
     pub platform: Vec<(String, String)>,
     /// What the engine that runs now registered.
     pub models: Vec<(String, String)>,
+    /// It does not read out what was said in a session.
+    pub mute: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
     /// Its connectors by name, with the state each is in.
@@ -662,6 +692,7 @@ impl Engine {
                 chat.inbox.retain(|queued| queued["id"] != *item);
                 done()
             }
+            ("GET", ["message"]) if state.mute => refused(500, "UnknownError"),
             ("GET", ["message"]) => data(chat.messages.iter().rev().cloned().collect()),
             ("GET", ["message", message]) => {
                 let found = chat.messages.iter().find(|known| known["id"] == *message).cloned();
@@ -1056,12 +1087,31 @@ pub fn fill(rt: &mut Runtime<WindowShell>, field: &str, text: &str) {
     type_text(rt, text);
 }
 
+/// Clicks into `field` and removes what it holds.
+pub fn empty(rt: &mut Runtime<WindowShell>, field: &str) {
+    press(rt, field);
+    for _ in value(rt, field).chars() {
+        key(rt, Key::Backspace, Mods::NONE);
+    }
+    assert_eq!(value(rt, field), "");
+}
+
 /// Clicks into `field` and writes `text` with an input method, which first shows what was typed.
 pub fn compose(rt: &mut Runtime<WindowShell>, field: &str, typed: &str, text: &str) {
     press(rt, field);
     ime(rt, Ime::Preedit(typed.to_owned(), None, Vec::new()));
     ime(rt, Ime::Preedit(String::new(), None, Vec::new()));
     ime(rt, Ime::Commit(text.to_owned()));
+}
+
+/// A screen reader is told of every text field on the page, `field` among them, that it is one.
+pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
+    let fields = rt.elements().into_iter().filter(|info| info.role == "textbox").filter_map(|info| info.key);
+    let fields: Vec<String> = fields.collect();
+    assert!(fields.iter().any(|known| known == field), "{field} is no text field: {fields:?}");
+    for known in fields {
+        assert_eq!(a11y_node(rt, &known).unwrap().role(), A11yRole::TextInput, "{known}");
+    }
 }
 
 /// The message of a drawn notice or alert.

@@ -39,7 +39,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhas
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef, SessionId,
+    PreviewResourceRef,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -108,6 +108,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let opened = world.browser.opened().pop().unwrap();
     assert!(opened.contains("code_challenge_method=S256"), "{opened}");
     assert_eq!(value(&rt, "account/balance"), yuan(100_000));
+    assert_text_fields(&rt, "account/balance");
     assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
     let offered = host.models_snapshot().choices;
     assert!(offered.iter().any(|model| model.key.model_id.as_str() == "deepseek-v4-flash"), "{offered:?}");
@@ -222,6 +223,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     let mut rt = window(&host, Surface::Models);
     press(&mut rt, "models/picker");
     press(&mut rt, "models/custom-add");
+    assert_text_fields(&rt, "models/custom-id");
     fill(&mut rt, "models/custom-id", "my-lab");
     compose(&mut rt, "models/custom-name", "shi yan shi", "我的实验室");
     fill(&mut rt, "models/custom-url", "https://lab.example.test/v1");
@@ -311,6 +313,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     let host = world.start();
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_c");
+    assert_text_fields(&rt, COMPOSER);
 
     // A film: its digest is taken and its transcript asked for at once. Nobody makes one here, which
     // the chip says, and the file goes out as it is.
@@ -508,6 +511,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     assert!(element(&rt, "workspace/directory").is_none() && element(&rt, "workspace/terminal-new").is_none());
     assert!(!drawn(&rt).iter().any(|(_, text)| text.contains(data_root)), "the data root is never offered");
 
+    assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
     press(&mut rt, "workspace/choose");
     until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
@@ -915,6 +919,7 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
 
     // A window comes up and shows its report. The engine of the runs is only read, and only once.
     let mut rt = window(&host, Surface::Automations);
+    assert_text_fields(&rt, "automation/new-instructions");
     choose(&mut rt, "automation/task", "brief");
     let last_run = |rt: &Runtime<WindowShell>| badge(rt, "automation/last-run");
     assert_eq!(last_run(&rt), Some(Message::AutomationRunSucceeded.key()));
@@ -990,15 +995,6 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
 
 // ── 7. settings, and what every page owes its user ──────────────────────────────────────────
 
-/// Clicks into `field` and removes what it holds.
-fn empty(rt: &mut Runtime<WindowShell>, field: &str) {
-    press(rt, field);
-    for _ in value(rt, field).chars() {
-        key(rt, Key::Backspace, Mods::NONE);
-    }
-    assert_eq!(value(rt, field), "");
-}
-
 /// AC-04, AC-05, AC-06, AC-15: two windows change neighbouring fields at the same moment and both
 /// changes last; the two kinds of engine each keep their own copy of what the capability editor saves;
 /// and the reset of all data ends every terminal and leaves a first run.
@@ -1013,6 +1009,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let (mut rt, mut other) = (window(&host, Surface::Settings), window(&host, Surface::Settings));
     for rt in [&mut rt, &mut other] {
         press(rt, "settings/tab-appearance");
+        assert_text_fields(rt, "settings/font-sans");
     }
 
     // Both edit the same group while neither has seen the other's change.
@@ -1254,102 +1251,6 @@ fn every_failure_is_said_in_its_window_and_the_next_press_can_succeed() {
     until(&mut rt, "the turn", |_| world.engine.prompts_of("try this") == 1);
     refresh(&mut rt);
     assert_eq!((value(&rt, COMPOSER), alert(&rt)), (String::new(), false));
-    world.nothing_left_this_computer();
-}
-
-// ── HC-05: one user, one data root, from the first start to a scheduled run ─────────────────
-
-/// HC-05: an endpoint of the user's own, a package, a project, a prompt, its approval, a stop, a restart
-/// and a task that is due, in one go. What the desktop calls a thing is what the other side calls it,
-/// so each step can be followed across the restart, and a failure on the way is said where it happened.
-#[test]
-fn one_user_goes_from_the_first_start_to_a_scheduled_run() {
-    let world = World::new("g8-journey");
-    publish_catalog(&world.platform);
-    repository(&world.folder.path, &[("README.md", "# project\n")]);
-    let folder = world.directory().as_str().to_owned();
-    let host = world.compose().desktop_host(world.config(None));
-    let mut rt = window(&host, Surface::Models);
-
-    // The endpoint, and the model of it that the chat runs on. Nobody is signed in.
-    press(&mut rt, "models/picker");
-    press(&mut rt, "models/custom-add");
-    for (field, text) in [
-        ("models/custom-id", "my-lab"),
-        ("models/custom-url", "https://lab.example.test/v1"),
-        ("models/custom-model", "lab-large"),
-        ("models/custom-key", "sk-g8-journey"),
-    ] {
-        fill(&mut rt, field, text);
-    }
-    compose(&mut rt, "models/custom-name", "shi yan shi", "实验室");
-    press(&mut rt, "models/custom-save");
-    until(&mut rt, "the model of the endpoint", |rt| offers(rt, "models/picker-option-custom", "lab-large").is_some());
-    choose(&mut rt, "models/picker-option-custom", "lab-large");
-
-    // The first try at the catalog fails, which the window says; the second one brings the package.
-    go(&mut rt, Surface::Customization);
-    press(&mut rt, "customization/tab-connectors");
-    world.platform.state().offline = true;
-    press(&mut rt, "customization/refresh");
-    assert!(element(&rt, WINDOW_ERROR_KEY).is_some());
-    world.platform.state().offline = false;
-    press(&mut rt, "customization/refresh");
-    assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
-    let video = pid("package:video");
-    install_offered(&mut rt, "Audio and video", &video);
-    assert!(host.package_state(&video, &InstallScope::Global).is_some());
-
-    // The project, a prompt in it, and the permission its turn asks for.
-    go(&mut rt, Surface::Workspace);
-    fill(&mut rt, "workspace/folder-input", &folder);
-    press(&mut rt, "workspace/choose");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "README.md").is_some());
-    go(&mut rt, Surface::Conversation);
-    let session = send(&world, &mut rt, "检查这个项目");
-    {
-        let engine = world.engine.state();
-        assert_eq!(engine.chats[&session].location["directory"], json!(folder), "it works in the project");
-        assert_eq!(engine.chats[&session].model, json!({ "id": "lab-large", "providerID": "my-lab" }));
-    }
-    let chat = host.chat(id_of(&rt)).unwrap();
-    assert_eq!(chat.session.as_ref().map(SessionId::as_str), Some(session.as_str()), "both sides name the chat alike");
-    world.engine.ask(&session, "per_journey", "bash", &["cargo test"]);
-    until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
-    press(&mut rt, &card("allow-once"));
-    let decisions: Vec<String> = world.engine.answers_to("per_journey").into_iter().map(|(said, _)| said).collect();
-    assert_eq!(decisions, ["once"], "the answer names the request it is for");
-    world.engine.say(&session, "发现一处问题");
-    until(&mut rt, "the answer", |rt| shows(rt, "发现一处问题"));
-    press(&mut rt, "conversation/stop");
-    until(&mut rt, "the stop", |rt| node(rt, "conversation/stop").is_none());
-    assert!(!world.engine.is_running(&session));
-    host.upsert_automation(hourly(&world, "patrol", "巡检项目")).unwrap();
-    host.shutdown(PATIENCE);
-    drop((rt, host));
-
-    // An hour later the application starts again: everything is where it was, the chat is read back
-    // from the engine and not sent again, and the task that is due runs under its own id.
-    world.clock.advance_millis(3_600_000);
-    let host = world.start();
-    let mut rt = window(&host, Surface::Conversation);
-    assert!(host.package_state(&video, &InstallScope::Global).is_some());
-    host.ingest_deep_link(&format!("codepuppy://chat?session={session}")).unwrap();
-    until(&mut rt, "the chat", |rt| shows(rt, "检查这个项目") && shows(rt, "发现一处问题"));
-    until(&mut rt, "the task", |rt| world.engine.prompts_of("巡检项目") == 1 && !runs_of(host_of(rt)).is_empty());
-    let run = runs_of(&host)[0].clone();
-    let posted = world.engine.state().posted.last().unwrap().clone();
-    assert_eq!(posted["metadata"]["codepuppyAutomationRunId"], json!(run.run_id.as_str()));
-    assert_eq!(world.engine.session_of("巡检项目"), run.staged.session_id.as_str());
-    until(&mut rt, "its turn", |_| world.engine.is_running(run.staged.session_id.as_str()));
-    world.engine.say(run.staged.session_id.as_str(), "一切正常");
-    world.engine.end_turn(run.staged.session_id.as_str());
-    keep_going(&world, &host, "the end of the run", |host| has_ended(host, 0));
-    go(&mut rt, Surface::Automations);
-    choose(&mut rt, "automation/task", "patrol");
-    assert_eq!(badge(&rt, "automation/last-run"), Some(Message::AutomationRunSucceeded.key()));
-    assert_eq!((world.engine.prompts_of("检查这个项目"), runs_of(&host).len()), (1, 1), "nothing ran twice");
-    assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
     world.nothing_left_this_computer();
 }
 

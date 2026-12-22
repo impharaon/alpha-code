@@ -58,6 +58,14 @@ pub struct AutomationHost {
     recovered: Vec<RecoveredRun>,
 }
 
+/// A copy of the automation state for reading: pages and snapshots read it while a change may be
+/// running on the host's background worker, so drawing never waits for the ledger.
+#[derive(Clone, Debug)]
+pub struct AutomationView {
+    service: Result<AutomationService, DomainError>,
+    recovered: Vec<RecoveredRun>,
+}
+
 impl AutomationHost {
     /// Reads the ledger and, with an engine connected, reconciles every unfinished run read-only.
     /// An unreadable ledger is reported and never replaced.
@@ -74,6 +82,18 @@ impl AutomationHost {
             host.recovered = service.recover_on_startup(&ctx);
         }
         host
+    }
+
+    /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
+    /// and nothing is written.
+    pub fn reload(&mut self) {
+        self.service = AutomationService::load(self.storage.as_ref());
+        self.recovered.clear();
+    }
+
+    /// A copy of the current state for readers.
+    pub fn view(&self) -> AutomationView {
+        AutomationView { service: self.service.clone(), recovered: self.recovered.clone() }
     }
 
     /// Unfinished runs the start reconciled, with what each became.
@@ -165,6 +185,27 @@ impl AutomationHost {
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
         self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx))
+    }
+
+    /// The report of a finished run, to open read-only; reopening never runs anything again.
+    pub fn open_report(&self, run: &AutomationRunId) -> Result<PreviewResourceRef, AutomationError> {
+        self.view().open_report(run)
+    }
+
+    /// The automations page, with `selected` chosen.
+    pub fn props(&self, selected: Option<&AutomationId>, locale: Locale) -> ViewProps {
+        self.view().props(selected, locale)
+    }
+}
+
+impl AutomationView {
+    /// Unfinished runs the start reconciled, with what each became.
+    pub fn recovered(&self) -> &[RecoveredRun] {
+        &self.recovered
+    }
+
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.service.as_ref().ok().map(AutomationService::snapshot)
     }
 
     /// The report of a finished run, to open read-only; reopening never runs anything again.

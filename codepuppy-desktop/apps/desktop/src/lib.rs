@@ -12,6 +12,7 @@ pub mod bindings {
     pub mod automation;
     pub mod conversation;
     pub mod customization;
+    pub mod host_worker;
     pub mod local;
     pub mod memory_worker;
     pub mod models;

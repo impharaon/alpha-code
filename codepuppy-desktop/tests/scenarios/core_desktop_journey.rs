@@ -3,9 +3,12 @@
 //! sign-in; the catalog and a custom endpoint chosen in the picker; a prompt with a video whose
 //! transcript is prefetched and bound into the send; a non-modal approval bar that leaves the
 //! timeline, the tabs and the composer usable before it is answered, then a remembered decision
-//! saved before the single `once` reply; a streamed answer with a verified first-party tool card
+//! saved before the single `once` reply, and a write outside the workspace granted as its real
+//! folder; a first send that starts the chat's session, retried cleanly after a definite refusal;
+//! a streamed answer with a verified first-party tool card
 //! and a downgraded third-party claim (#587); stop, a dropped stream and a snapshot-first
-//! reconnect that never resends and keeps the new draft; the workspace diff and file preview; an
+//! reconnect that never resends and keeps the new draft; a long history scrolled back, kept across a
+//! page switch and returned to its newest message; the workspace diff and file preview; an
 //! HTML artifact hidden under a modal and restored; and an account switch that withdraws the
 //! earlier account's artifact and every pending approval.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -24,13 +27,12 @@ use std::sync::Arc;
 use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
     A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalToolId, CloudJobId, MessageId, PartId,
-    PreviewResourceRef, RiskClassification, SessionId, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
-    WebSurfaceProfile,
+    PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId, WebSurfaceProfile,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::primitives::Sha256Digest;
-use codepuppy_contracts::session::PromptPartSnapshotV1;
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, SendFailure};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::bindings::conversation::EngineControl;
 use codepuppy_desktop::bindings::workspace::WorkspaceFacts;
@@ -48,7 +50,7 @@ use codepuppy_session::{AttachmentRef, MediaKind, PrefetchKey, TranscriptPrefetc
 use codepuppy_storage::PolicyDocument;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, approval_part_key};
-use feature_conversation::COMPOSER;
+use feature_conversation::{COMPOSER, TimelineScroll};
 use feature_workspace::{ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, UnifiedDiffHunkView};
 use fixtures::*;
 use support::*;
@@ -109,6 +111,21 @@ fn shell_facts(directory: codepuppy_contracts::entities::CanonicalDirectory) -> 
         binding_evidence_digest: None,
         workspace_directory: Some(directory),
         target_identity: None,
+    }
+}
+
+/// A file tool's write into `target`, a directory outside the workspace, shown with the identity
+/// the directory has now.
+fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, target: &str) -> ApprovalFacts {
+    ApprovalFacts {
+        canonical_tool_id: id(CanonicalToolId::new("builtin:write")),
+        origin: ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Write,
+        normalized_resources: vec![format!("{target}/notes.md")],
+        binding_evidence_digest: None,
+        workspace_directory: Some(workspace),
+        target_identity: Some(codepuppy_desktop::bindings::local::identify_directory(target).unwrap()),
     }
 }
 
@@ -193,12 +210,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     let custom = model_key(ModelSource::Custom, "lab", "qwen");
     assert_eq!(host_of(&rt).models_snapshot().executable_target.as_ref(), Some(&custom));
 
-    // The chat opens a session of the workspace.
+    // A new chat: the window composes in the workspace's new-chat slot; no session exists yet.
     let host = host_of(&rt);
-    let session = id(SessionId::new("ses_t22"));
-    host.open_chat_session(window, Some(session.clone())).unwrap();
     let chat = host.chat(window).unwrap();
-    assert_eq!(chat.session.as_ref(), Some(&session));
+    assert_eq!(chat.session, None, "a new chat has no session before its first send");
     host.set_surface(window, Surface::Conversation);
     refresh(&mut rt);
 
@@ -235,11 +250,26 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
 
     press(&mut rt, COMPOSER);
     type_text(&mut rt, PROMPT);
+    // The engine refuses the first attempt outright: nothing was admitted, no session is bound
+    // and the draft stays as it was.
+    let refused = PromptAdmission::Rejected { failure: SendFailure::Definite { error: DefiniteSendError::Conflict } };
+    transport.admissions.lock().unwrap().push_back(refused);
+    press(&mut rt, "conversation/send");
+    assert_eq!(transport.submitted().len(), 1);
+    assert_eq!(host_of(&rt).chat(window).unwrap().session, None, "a refused send starts no chat");
+    assert_eq!(host_of(&rt).draft(window), PROMPT, "a refused send keeps the draft");
+    // The retry sends the same prompt cleanly, and the session its first admitted send started
+    // becomes the chat the window shows.
+    refresh(&mut rt);
     press(&mut rt, "conversation/send");
     let submitted = transport.submitted();
-    assert_eq!(submitted.len(), 1);
-    let sent = &submitted[0];
-    assert_eq!((sent.text.as_str(), sent.session_id.as_ref()), (PROMPT, Some(&session)));
+    assert_eq!(submitted.len(), 2);
+    let sent = &submitted[1];
+    assert_eq!(sent.message_id, submitted[0].message_id, "the retry is the same prompt, not a second one");
+    let session = sent.session_id.clone().expect("the first send of a new chat names its session");
+    assert_eq!(sent.text, PROMPT);
+    assert_eq!(host_of(&rt).chat(window).unwrap().session.as_ref(), Some(&session), "the window shows the new session");
+    let sends = submitted.len();
     assert!(
         matches!(&sent.parts[..], [
         PromptPartSnapshotV1::File { url, .. },
@@ -378,6 +408,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert!(replies.sent().is_empty(), "nothing was answered while the user worked around the bar");
 
     press(&mut rt, &approval_part_key("conversation/approval", "allow-always"));
+    // The press never waits for the policy file, the journal or the engine: the card goes at once
+    // and the decision is written in the background.
+    assert!(host_of(&rt).pending_approvals().is_empty(), "the answered card leaves at once");
+    host_of(&rt).flush_background();
     let sent_replies = replies.sent();
     assert_eq!(sent_replies.len(), 1, "one reply for one decision");
     assert_eq!(sent_replies[0].request, request);
@@ -400,8 +434,38 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             .values()
             .all(|record| record.state != codepuppy_storage::PersistedDecisionState::AwaitingReconciliation)
     );
+    refresh(&mut rt);
     assert!(element(&rt, "conversation/approval").is_none());
     assert_eq!(host_of(&rt).draft(window), "先写一点", "answering kept the draft");
+
+    // A file write into a folder outside the workspace: the card shows the real directory with its
+    // `(device, inode)`; "always" re-checks that identity, lets the fence write there and remembers
+    // the folder as the V1 `external_directory` rule for it and everything below.
+    let outside = TempRoot::new("t22-outside", BuildChannel::Dev);
+    std::fs::create_dir_all(&outside.path).unwrap();
+    let target = std::fs::canonicalize(&outside.path).unwrap().to_string_lossy().into_owned();
+    let write_request = id(ApprovalRequestId::new("apr_t22_dir"));
+    host_of(&rt)
+        .approval_asked(
+            write_request.clone(),
+            session.clone(),
+            write_facts(chat.directory.clone(), &target),
+            "写入目录",
+        )
+        .unwrap();
+    refresh(&mut rt);
+    press(&mut rt, &approval_part_key("conversation/approval", "allow-always"));
+    host_of(&rt).flush_background();
+    let sent_replies = replies.sent();
+    assert_eq!(sent_replies.len(), 2, "{sent_replies:?}");
+    assert_eq!((&sent_replies[1].request, sent_replies[1].reply), (&write_request, Reply::Once));
+    assert!(sent_replies[1].rules_on_disk, "the folder rule was saved before the reply left");
+    let locations = std::fs::read_to_string(composition.policy.path(PolicyDocument::WriteLocations)).unwrap();
+    assert!(locations.contains(&format!("\"{target}\"")), "the fence may write there: {locations}");
+    let rules = std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
+    assert!(rules.contains("\"external_directory\""), "{rules}");
+    assert!(rules.contains(&format!("\"{target}/*\"")), "the folder and everything below it: {rules}");
+    assert!(!rules.contains("builtin:write"), "the write tool is never saved as a whole: {rules}");
 
     // AC-10: stop interrupts the running turn through the engine; the turn ends on its report.
     press(&mut rt, "conversation/stop");
@@ -451,7 +515,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     let report = host_of(&rt).session_history(session.clone(), history).unwrap();
     assert_eq!(report.user_messages, vec![user_message.clone()]);
     assert_eq!(report.applied_buffered, 1, "the interrupt newer than the snapshot is applied on top");
-    assert_eq!(transport.submitted().len(), 1, "zero duplicate sends across the reconnect");
+    assert_eq!(transport.submitted().len(), sends, "zero duplicate sends across the reconnect");
     assert_eq!(host_of(&rt).draft(window), draft, "the new draft survived the reconnect");
     assert_eq!(host_of(&rt).session_snapshot().timelines[&session].status(), &ExecutionStatus::Idle);
     refresh(&mut rt);
@@ -463,6 +527,50 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         1,
         "the admitted prompt is shown once"
     );
+
+    // A long answer: more rows than the timeline shows. The user scrolls back, switches to the
+    // settings page and returns to the same place, then goes back to the newest message.
+    let mut seq = 9;
+    for reply in 0..30 {
+        let message = id(MessageId::new(format!("msg_long_{reply:02}")));
+        for event in [
+            TimelineEvent::MessageStarted { message_id: message.clone(), role: MessageRole::Assistant, turn_id: None },
+            TimelineEvent::TextDelta {
+                message_id: message,
+                part_id: id(PartId::new(format!("prt_long_{reply:02}"))),
+                delta: format!("第{reply:02}条"),
+            },
+        ] {
+            seq += 1;
+            host_of(&rt).session_live_event(session.clone(), live(seq, event));
+        }
+    }
+    refresh(&mut rt);
+    let newest = |rt: &Runtime<codepuppy_desktop::WindowShell>| row_with(&host_of(rt).page(window).unwrap(), "第29条");
+    assert!(newest(&rt).is_some(), "the timeline follows the newest message");
+    assert!(element(&rt, "conversation/history").is_some(), "a history longer than the view can be scrolled");
+    press(&mut rt, "conversation/history-older");
+    let scrolled = host_of(&rt).page(window).unwrap();
+    assert!(row_with(&scrolled, "第29条").is_none(), "scrolling back leaves the newest message");
+    let first_shown = (0..24)
+        .find_map(|slot| match scrolled.find(&format!("conversation/item-{slot:02}:body")) {
+            Some(Node::Text { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    host_of(&rt).set_surface(window, Surface::Settings);
+    refresh(&mut rt);
+    host_of(&rt).set_surface(window, Surface::Conversation);
+    refresh(&mut rt);
+    let back = host_of(&rt).page(window).unwrap();
+    assert!(
+        matches!(back.find("conversation/item-00:body"), Some(Node::Text { text, .. }) if text == &first_shown),
+        "the place in the history outlives the page switch"
+    );
+    assert!(row_with(&back, "第29条").is_none());
+    host_of(&rt).scroll_conversation(window, TimelineScroll::Latest).unwrap();
+    refresh(&mut rt);
+    assert!(newest(&rt).is_some(), "back to the newest message");
 
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
@@ -565,5 +673,198 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     let again =
         host.preview_command(PreviewCommand::PlaceNative { window, mode: Surface::Workspace.mode(), bounds }).unwrap();
     assert!(again.effects.is_empty(), "{:?}", again.effects);
-    assert_eq!(transport.submitted().len(), 1, "nothing was resent across the account switch");
+    assert_eq!(transport.submitted().len(), sends, "nothing was resent across the account switch");
+}
+
+/// A custom endpoint for `id`, serving one model.
+fn endpoint(id: &str, base_url: &str) -> codepuppy_models::custom_providers::CustomProviderEntryV1 {
+    use codepuppy_contracts::models::{ModelId, ProviderId};
+    codepuppy_models::custom_providers::CustomProviderEntryV1 {
+        provider_id: ProviderId::new(id).unwrap(),
+        display_name: format!("{id} endpoint"),
+        protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+        base_url: base_url.to_owned(),
+        models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+            id: ModelId::new("m1").unwrap(),
+            image_input: false,
+        }],
+        enabled: true,
+        has_credential: false,
+    }
+}
+
+#[test]
+fn custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_variant_is_sent() {
+    use codepuppy_contracts::models::{ModelId, ProviderId, ReasoningVariantId};
+    use codepuppy_models::custom_providers::CustomProviderEdit;
+    use feature_models::PickerAction;
+    let root = TempRoot::new("t22-custom", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let mut world = World::new(clock());
+    world.prompts = Some(transport.clone() as Arc<dyn codepuppy_session::Ports>);
+    let high = ReasoningVariantId::new("high").unwrap();
+    let mut config = HostConfig { locale: Locale::ZhCn, ..config(Locale::ZhCn) };
+    if let Some(catalog) = config.catalog.catalog.as_mut() {
+        catalog.platform_models[0].variants = vec![ReasoningVariantId::new("low").unwrap(), high.clone()];
+    }
+    let host = start_host(&composition, config.clone(), &world);
+    let document = composition.custom_providers.path().to_path_buf();
+    assert!(!document.exists(), "nothing is written before the user adds an endpoint");
+
+    // Adding an endpoint writes the document; the models domain takes the list once it is saved.
+    host.edit_custom_providers(CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"))).unwrap();
+    host.edit_custom_providers(CustomProviderEdit::Add(endpoint("beta", "https://beta.example.test/v1"))).unwrap();
+    let saved = std::fs::read_to_string(&document).unwrap();
+    assert!(saved.contains("\"acme\"") && saved.contains("https://api.acme.test/v1"), "{saved}");
+    let listed = host.models_snapshot().custom_providers.unwrap();
+    assert!(listed.contains(&ProviderId::new("acme").unwrap()) && listed.contains(&ProviderId::new("beta").unwrap()));
+    // An endpoint on this machine is refused and writes nothing.
+    let refused = host.edit_custom_providers(CustomProviderEdit::Add(endpoint("local", "https://127.0.0.1:8443/v1")));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&document).unwrap(), saved);
+
+    // Removing one from the picker is saved in the background; the press does not wait for it.
+    let window = host.open_window(Surface::Models).window();
+    host.picker_action(window, PickerAction::RemoveCustomProvider(ProviderId::new("beta").unwrap())).unwrap();
+    host.flush_background();
+    let saved = std::fs::read_to_string(&document).unwrap();
+    assert!(saved.contains("\"acme\"") && !saved.contains("\"beta\""), "{saved}");
+    drop(host);
+
+    // The next start reads the saved endpoints into the picker.
+    let host = start_host(&composition, config, &world);
+    let listed = host.models_snapshot().custom_providers.unwrap();
+    let ids: Vec<&str> = listed.entries().iter().map(|entry| entry.provider_id.as_str()).collect();
+    assert_eq!(ids, ["acme"]);
+    assert_eq!(listed.entries()[0].models[0].id, ModelId::new("m1").unwrap());
+
+    // The reasoning variant chosen in the picker goes with the send.
+    let shell = host.open_window(Surface::Conversation);
+    let window = shell.window();
+    let mut rt = runtime(shell, false);
+    host_of(&rt).picker_action(window, PickerAction::SelectVariant(Some(high.clone()))).unwrap();
+    assert_eq!(host_of(&rt).models_snapshot().variant.as_ref(), Some(&high));
+    refresh(&mut rt);
+    press(&mut rt, COMPOSER);
+    type_text(&mut rt, "用高推理档位回答");
+    press(&mut rt, "conversation/send");
+    let submitted = transport.submitted();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0].variant.as_ref(), Some(&high), "the validated variant is sent");
+
+    // Links open the page they name in the ready window, with what they name selected.
+    let host = host_of(&rt);
+    let delivered = codepuppy_desktop::LinkOutcome::Delivered(window);
+    assert_eq!(host.ingest_deep_link("codepuppy://extensions?tab=packages").unwrap(), delivered);
+    assert_eq!(host.window(window).unwrap().surface, Surface::Customization);
+    let (channel, selected) = host.customization_choice(window).unwrap();
+    assert_eq!((channel, selected), (feature_customization::CustomizationChannel::Packages, None));
+    assert_eq!(host.ingest_deep_link("codepuppy://automations?id=auto_brief").unwrap(), delivered);
+    assert_eq!(host.window(window).unwrap().surface, Surface::Automations);
+    assert_eq!(host.selected_automation(window).map(|id| id.as_str().to_owned()).as_deref(), Some("auto_brief"));
+    assert_eq!(host.ingest_deep_link("codepuppy://chat?prompt=%E7%BB%A7%E7%BB%AD").unwrap(), delivered);
+    assert_eq!(host.window(window).unwrap().surface, Surface::Conversation, "a chat link opens the chat");
+    assert_eq!(host.draft(window), "继续");
+}
+
+#[test]
+fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_written_back() {
+    use codepuppy_models::custom_providers::CustomProviderEdit;
+    use codepuppy_workspace::{ClearLevel, ClearPhase, ClearSubsystem};
+    let root = TempRoot::new("t22-clear", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let transport = ScriptedTransport::new(Vec::new(), Vec::new());
+    let mut world = World::new(clock());
+    world.prompts = Some(transport.clone() as Arc<dyn codepuppy_session::Ports>);
+    world.replies = Some(RecordingReplies::new(&composition));
+    let host = start_host(&composition, config(Locale::ZhCn), &world);
+    let shell = host.open_window(Surface::Conversation);
+    let window = shell.window();
+    let mut rt = runtime(shell, false);
+
+    // Before the clear: a saved endpoint, a started chat with a typed draft and a waiting approval.
+    host_of(&rt).edit_custom_providers(CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"))).unwrap();
+    press(&mut rt, COMPOSER);
+    type_text(&mut rt, "第一条");
+    press(&mut rt, "conversation/send");
+    let host = host_of(&rt);
+    let session = host.chat(window).unwrap().session.expect("the first send started a session");
+    let chat = host.chat(window).unwrap();
+    host.approval_asked(id(ApprovalRequestId::new("apr_clear")), session, shell_facts(chat.directory), "运行命令")
+        .unwrap();
+    press(&mut rt, COMPOSER);
+    type_text(&mut rt, "没发出去的草稿");
+    let host = host_of(&rt);
+    assert_eq!(host.pending_approvals().len(), 1);
+    assert!(host.models_snapshot().custom_providers.is_some());
+
+    let generation = host.begin_clear(ClearLevel::Data, 5_000).unwrap();
+    host.report_clear(generation, ClearSubsystem::EngineSidecars, true).unwrap();
+    host.report_clear(generation, ClearSubsystem::PackageStore, true).unwrap();
+    let done = host.complete_clear(generation).unwrap();
+    assert!(matches!(done, ClearPhase::Completed { level: ClearLevel::Data, .. }), "{done:?}");
+    host.flush_background();
+
+    // Every domain starts again from the empty data root.
+    assert!(host.pending_approvals().is_empty() && host.permissions_snapshot().receipts.is_empty());
+    assert_eq!(host.models_snapshot().custom_providers, None, "no endpoint survives the clear");
+    assert_eq!(host.chat(window).unwrap().session, None, "the window is back on a new chat");
+    let sessions = host.session_snapshot();
+    assert!(sessions.drafts.is_empty() && sessions.timelines.is_empty() && sessions.submissions.is_empty());
+    assert_eq!(host.draft(window), "");
+    assert!(host.automation_snapshot().is_none_or(|snapshot| snapshot.runs.is_empty()));
+    assert_eq!(host.pending_background_jobs(), 0);
+    refresh(&mut rt);
+    host_of(&rt).flush_background();
+    assert_eq!(std::fs::read_dir(&root.path).unwrap().count(), 0, "nothing held before the clear is written back");
+}
+
+#[test]
+fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_once_it_was_swapped() {
+    let root = TempRoot::new("t22-local-read", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let workspace_root = TempRoot::new("t22-local-workspace", BuildChannel::Dev);
+    std::fs::create_dir_all(workspace_root.path.join("src")).unwrap();
+    let text = "pub fn report() -> Csv {}\n".repeat(4_000);
+    std::fs::write(workspace_root.path.join("src/report.rs"), &text).unwrap();
+    let real = std::fs::canonicalize(&workspace_root.path).unwrap().to_string_lossy().into_owned();
+    let directory = codepuppy_contracts::entities::CanonicalDirectory::new(real).unwrap();
+    // No preview adapter is given: the production authority confines reads to the open workspace.
+    let world = World::new(clock());
+    let config = HostConfig { workspace: directory, ..config(Locale::ZhCn) };
+    let host = start_host(&composition, config, &world);
+    let window = host.open_window(Surface::Workspace).window();
+    let chat = host.chat(window).unwrap();
+    let file = PreviewResourceRef::WorkspaceFile {
+        workspace_id: chat.workspace.clone(),
+        relative_path: "src/report.rs".into(),
+    };
+
+    host.open_preview(window, file.clone()).unwrap();
+    assert!(
+        !host.take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
+        "the host reads the file itself; no read is left for another adapter"
+    );
+    host.flush_background();
+    let pane = host.preview_pane(window).unwrap();
+    assert!(
+        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if shown == &text)),
+        "{:?}",
+        pane.status
+    );
+
+    // The file is replaced by a folder of the same name: opening it again reads nothing.
+    std::fs::remove_file(workspace_root.path.join("src/report.rs")).unwrap();
+    std::fs::create_dir(workspace_root.path.join("src/report.rs")).unwrap();
+    let opened = host.open_preview(window, file);
+    host.flush_background();
+    let pane = host.preview_pane(window).unwrap();
+    assert!(
+        opened.is_err() || !matches!(pane.status, PreviewStatus::Ready(_)),
+        "a swapped file shows nothing: {opened:?} {:?}",
+        pane.status
+    );
 }

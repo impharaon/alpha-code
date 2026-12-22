@@ -35,9 +35,10 @@ use codepuppy_storage::{
     PolicyJsonStores,
 };
 
+use codepuppy_session::ScrollAnchor;
 use feature_conversation::{
     AttachmentChipView, ChipStatus, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
-    SubmissionState, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
+    SubmissionState, TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
 };
 
 /// One engine control the session domain or the page asked for.
@@ -647,6 +648,54 @@ fn timeline_items(session: &SessionSnapshot, id: &SessionId) -> Vec<TimelineItem
         }
     }
     items
+}
+
+/// Nominal height of one virtual timeline row. The session domain keeps a pinned position as a
+/// message and a pixel offset from its top; the page moves by whole rows, so a row inside a message
+/// is kept as that many rows of this height above the viewport.
+pub const TIMELINE_ROW_PX: i32 = 24;
+
+/// Index of the first page row of each message, in timeline order (one row per part).
+fn first_rows(
+    session: &SessionSnapshot,
+    id: &SessionId,
+) -> Vec<(codepuppy_contracts::entities::MessageId, usize, usize)> {
+    let Some(timeline) = session.timeline(id) else { return Vec::new() };
+    let mut first = 0;
+    timeline
+        .messages()
+        .iter()
+        .map(|message| {
+            let row = (message.id.clone(), first, message.parts.len());
+            first += message.parts.len();
+            row
+        })
+        .collect()
+}
+
+/// Where the page starts for the anchor the session domain keeps for one window. A pinned message
+/// that left the timeline follows the tail again.
+pub fn page_anchor(session: &SessionSnapshot, id: &SessionId, anchor: &ScrollAnchor) -> TimelineAnchor {
+    let ScrollAnchor::PinnedMessage { message_id, offset_px } = anchor else { return TimelineAnchor::FollowTail };
+    let Some((_, first, parts)) = first_rows(session, id).into_iter().find(|(message, ..)| message == message_id)
+    else {
+        return TimelineAnchor::FollowTail;
+    };
+    let rows = usize::try_from(offset_px.saturating_neg() / TIMELINE_ROW_PX).unwrap_or(0);
+    TimelineAnchor::Pinned { item: first + rows.min(parts.saturating_sub(1)) }
+}
+
+/// The anchor the session domain keeps for a page position: the message of the first row in view
+/// and how many rows of it are above the viewport.
+pub fn session_anchor(session: &SessionSnapshot, id: &SessionId, anchor: TimelineAnchor) -> ScrollAnchor {
+    let TimelineAnchor::Pinned { item } = anchor else { return ScrollAnchor::FollowTail };
+    first_rows(session, id).into_iter().find(|(_, first, parts)| item >= *first && item < first + parts).map_or(
+        ScrollAnchor::FollowTail,
+        |(message_id, first, _)| {
+            let rows = i32::try_from(item - first).unwrap_or(i32::MAX / TIMELINE_ROW_PX);
+            ScrollAnchor::PinnedMessage { message_id, offset_px: -(rows.saturating_mul(TIMELINE_ROW_PX)) }
+        },
+    )
 }
 
 /// The conversation page of the chat `key` composes in.

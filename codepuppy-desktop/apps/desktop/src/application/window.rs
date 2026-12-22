@@ -27,9 +27,9 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let window = core.ids.mint_window_id();
         let summary = WindowSummary { surface, theme, locale, picker_open: false };
-        // A new window composes in the workspace that was chosen (on the command line, or by a link);
-        // without one it starts with no chat and a chat action says that no workspace is open. The
-        // data root is never a workspace.
+        // A new window composes in the workspace named on the command line; without one it starts
+        // with no chat (a chat link can still open one in it) and a chat action says that no
+        // workspace is open. The data root is never a workspace.
         let chosen = core.workspace.default_directory.clone();
         let chat = chosen
             .and_then(|directory| core.attach(directory.as_str(), window))
@@ -46,23 +46,14 @@ impl DesktopHost {
         WindowShell::new(self.clone(), window)
     }
 
-    /// Closes `window`: it gives back the leases it held (and no other window's), detaches from its
-    /// workspace and every draft it composed is discarded.
+    /// Closes `window`: the workspace domain takes back the leases it held (and no other
+    /// window's) as it detaches, and every draft it composed is discarded.
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
-        let leases = core.windows.remove(window);
+        core.windows.remove(window);
         core.app.deep_links.window_gone(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
-        for held in leases {
-            let release = WorkspaceCommand::ReleaseLease {
-                workspace: held.workspace,
-                lease: held.lease.lease_id,
-                generation: held.lease.generation,
-            };
-            // A lease its workspace already released has nothing left to release.
-            core.workspace.service.handle(release).ok();
-        }
         // Detaching a closed window from every workspace cannot fail.
         if let Ok(outcome) = core.workspace.service.handle(WorkspaceCommand::CloseWindow { window }) {
             core.forget_released(&outcome.released);

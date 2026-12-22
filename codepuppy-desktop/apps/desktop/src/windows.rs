@@ -242,10 +242,11 @@ impl WindowManager {
         self.windows.insert(window, state);
     }
 
-    /// Closes `window` and hands back the leases it held, and only those.
-    pub(crate) fn remove(&mut self, window: WindowId) -> Vec<HeldLease> {
+    /// Closes `window` and forgets the leases it held; the workspace domain releases those leases
+    /// (and only those) when the window detaches.
+    pub(crate) fn remove(&mut self, window: WindowId) {
         self.windows.remove(&window);
-        self.leases.take_owned_by(&LeaseOwner::Window { id: window })
+        self.leases.take_owned_by(&LeaseOwner::Window { id: window });
     }
 
     pub(crate) fn get(&self, window: &WindowId) -> Option<&WindowState> {

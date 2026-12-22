@@ -10,17 +10,20 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::LinkedCloudJob;
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, LinkedCloudJob, OverlapPolicy};
 use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{CloudJobId, EnginePurpose};
+use codepuppy_contracts::entities::{AutomationId, CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
 
-use self::automation_host::ScheduleNeed;
+use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed};
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
+
+/// Characters of its instructions a new automation is named after.
+const NAME_CHARS: usize = 40;
 
 /// How long one turn waits for an engine that starts, before the engine lane goes on.
 const ENGINE_TURN: Duration = Duration::from_millis(100);
@@ -236,11 +239,65 @@ impl HostCore {
                 let asked = ReportAsked { window, engine: Arc::clone(&engine), session, report };
                 self.read_report_step(asked, Box::new(move || demand.map(|demand| EngineStep::ask(engine, demand))))
             }
-            _ => {
-                self.preview(codepuppy_preview::Command::Open { window, resource: report })?;
-                Ok(())
-            }
+            _ => self.show_report(window, report),
         }
+    }
+
+    /// Opens `report` in the preview pane of `window` and goes to the page that has the pane. A window
+    /// that went elsewhere while the report was read stays there.
+    fn show_report(&mut self, window: WindowId, report: PreviewResourceRef) -> Result<(), HostError> {
+        self.preview(codepuppy_preview::Command::Open { window, resource: report })?;
+        if self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Automations) {
+            self.switch_surface(window, Surface::Workspace);
+        }
+        Ok(())
+    }
+
+    /// Makes an automation that does `instructions` on the schedule at `index` of those on offer. They
+    /// are the message `window` wrote, so the message is gone once they are on their way.
+    fn create_automation(&mut self, window: WindowId, instructions: String, index: usize) -> Result<(), HostError> {
+        let unknown = AutomationError::Domain(codepuppy_automation::DomainError::InvalidSchedule);
+        let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
+        // An unreadable ledger takes no further automation.
+        self.automation.view.readable()?;
+        let minted = self.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
+        let id = minted.map_err(|_| HostError::RandomSource)?;
+        let written_in = self.draft_key(window);
+        let task = AutomationTask {
+            id: id.clone(),
+            name: instructions.trim().lines().next().unwrap_or_default().chars().take(NAME_CHARS).collect(),
+            prompt: instructions.clone(),
+            enabled: true,
+            schedule,
+            overlap: OverlapPolicy::default(),
+            catch_up: CatchUpPolicy::default(),
+            anchor: self.clock.now_utc(),
+            next_due: None,
+            queued: None,
+        };
+        let draft = written_in.clone();
+        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
+            // One that could not be written is part of the state all the same, and written with the next
+            // change.
+            let tasks = core.automation.view.snapshot().map(|state| state.tasks).unwrap_or_default();
+            if tasks.iter().any(|task| task.id == id) {
+                if let Some(state) = core.windows.get_mut(&window) {
+                    state.automation = Some(id);
+                }
+            } else if let Some(key) = draft.filter(|key| core.message_written(key).is_empty()) {
+                // What was not taken goes back to where it was written.
+                core.session.apply(codepuppy_session::Command::EditDraft { key, text: instructions }).ok();
+            }
+            result.err().map(HostError::from)
+        };
+        let change =
+            |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.upsert(task, ids, clock);
+        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
+        self.automation_job(job, None)?;
+        if let Some(key) = written_in {
+            self.session.apply(codepuppy_session::Command::EditDraft { key, text: String::new() })?;
+        }
+        Ok(())
     }
 
     /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
@@ -275,7 +332,7 @@ impl HostCore {
                 let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
                 // Without its text the pane says that the report cannot be shown.
                 core.automation.reports.extend(text.map(|text| (report.clone(), text)));
-                core.preview(codepuppy_preview::Command::Open { window, resource: report }).err()
+                core.show_report(window, report).err()
             })
         })?;
         Ok(())
@@ -376,7 +433,24 @@ impl HostCore {
 
     pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
         let followed = |job: &CloudJobId| self.cloud_job_followed(job);
-        automation_binding::props(&self.automation.view, state.automation.as_ref(), followed, state.summary.locale)
+        let view = &self.automation.view;
+        let new = self.new_automation(state);
+        automation_binding::props(view, state.automation.as_ref(), new, followed, state.summary.locale)
+    }
+
+    /// The automation the window of `state` is about to make: the message it writes, on the schedule
+    /// it chose. A window without a chat writes none.
+    fn new_automation(&self, state: &WindowState) -> NewAutomation {
+        let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
+        let window = self.windows.ids().into_iter().find(is_shown);
+        let draft = window.and_then(|window| self.draft_key(window));
+        let written = draft.map_or("", |key| self.message_written(&key));
+        let schedule = window.map_or(0, |window| self.automation.view.chosen_schedule(window));
+        NewAutomation { instructions: written.to_owned(), schedule }
+    }
+
+    fn message_written(&self, key: &DraftKey) -> &str {
+        self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
     }
 }
 
@@ -428,6 +502,17 @@ impl DesktopHost {
                 core.automation_engine_job(job, ask)
             }
             AutomationAction::OpenRunReport(run) => core.open_run_report(window, &run),
+            AutomationAction::WriteInstructions => {
+                core.switch_surface(window, Surface::Conversation);
+                Ok(())
+            }
+            AutomationAction::ChooseSchedule(index) => {
+                core.automation.view.choose_schedule(window, index);
+                Ok(())
+            }
+            AutomationAction::Create { instructions, schedule } => {
+                core.create_automation(window, instructions, schedule)
+            }
         }
     }
 
@@ -525,7 +610,7 @@ mod tests {
     use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-    use codepuppy_ui::host::{Env, Runtime};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER};
     use super::*;
@@ -928,6 +1013,7 @@ mod tests {
             environment.ids = self.ids.clone();
             environment.start = StartOrder::AfterFirstFrame;
             environment.cloud_transport = Some(self.cloud.clone());
+            environment.workspace_fs = Some(Arc::new(codepuppy_platform::PlatformWorkspaceFs));
             let site = EngineSite {
                 channel: BuildChannel::Dev,
                 data_root,
@@ -1076,6 +1162,13 @@ mod tests {
     fn drawn(rt: &mut Runtime<crate::WindowShell>, key: &str) -> Option<String> {
         redraw(rt);
         rt.elements().into_iter().find(|element| element.key.as_deref() == Some(key)).and_then(|element| element.text)
+    }
+
+    /// Clicks into the text field `field` and types `text` on the keyboard.
+    fn type_into(rt: &mut Runtime<crate::WindowShell>, field: &str, text: &str) {
+        press(rt, field);
+        rt.key(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::NONE });
+        redraw(rt);
     }
 
     /// The badge `key` of the page of `window`.
@@ -1421,6 +1514,65 @@ mod tests {
         }
     }
 
+    // ── the first automation ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_first_automation_is_made_by_clicks_and_typing_and_runs_when_it_is_due() {
+        let world = World::new("made-by-hand");
+        let folder = std::env::temp_dir().join("cp-automation-made-by-hand-project");
+        let file = folder.join("README.md");
+        codepuppy_storage::write_durable(
+            &file,
+            b"a project",
+            codepuppy_contracts::storage::Confidentiality::Ordinary,
+            &crate::PlatformWriteHardening,
+        )
+        .unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks, []);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks, [], "without instructions there is no task");
+
+        // The instructions are the message the window writes, in the folder it has open.
+        host.set_surface(window, Surface::Workspace);
+        type_into(&mut rt, "workspace/folder-input", folder.to_str().unwrap());
+        press(&mut rt, "workspace/open-folder");
+        drive(&host, "the folder", |host| host.chat(window).is_some());
+        host.set_surface(window, Surface::Automations);
+        press(&mut rt, "automation/new-write");
+        assert_eq!(host.window(window).unwrap().surface, Surface::Conversation);
+        type_into(&mut rt, feature_conversation::COMPOSER, "summarise ");
+        for event in [Ime::Preedit(String::from("jin tian"), None, Vec::new()), Ime::Commit(String::from("今天的进展"))]
+        {
+            rt.ime(event);
+            redraw(&mut rt);
+        }
+        host.set_surface(window, Surface::Automations);
+
+        // The second schedule on offer is the daily one.
+        press(&mut rt, "automation/new-schedule-choice#1");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
+        let tasks = host.automation_snapshot().unwrap().tasks;
+        assert_eq!((tasks.len(), tasks[0].prompt.as_str()), (1, "summarise 今天的进展"));
+        assert_eq!((tasks[0].name.as_str(), tasks[0].enabled), ("summarise 今天的进展", true));
+        assert_eq!(tasks[0].schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(host.selected_automation(window), Some(tasks[0].id.clone()), "the page shows the new task");
+        assert_eq!(drawn(&mut rt, "automation/name").as_deref(), Some("summarise 今天的进展"));
+        assert_eq!(host.draft(window), "", "the message became the task");
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+
+        world.clock.advance_millis(24 * HOUR);
+        drive(&host, "its run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+        assert_eq!(only_run(&host).automation, tasks[0].id);
+    }
+
     // ── cloud jobs and reports ──────────────────────────────────────────────────────────────
 
     fn job(name: &str) -> CloudJobId {
@@ -1469,11 +1621,12 @@ mod tests {
 
             rest(&host);
             let before = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
-            for _ in 0..2 {
-                press(&mut rt, "automation/view-report");
+            for button in ["automation/view-report", "automation/view-report", "automation/run-0-report"] {
+                host.set_surface(window, Surface::Automations);
+                press(&mut rt, button);
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
+                assert_eq!(host.window(window).unwrap().surface, Surface::Workspace, "{button} shows the report");
             }
-            press(&mut rt, "automation/run-0-report");
             rest(&host);
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
             assert_eq!(after, before, "a report is read, never made again");

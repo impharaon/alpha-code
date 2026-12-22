@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::classify_attachment;
@@ -52,6 +53,9 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            if matches!(turn, TurnChange::Ended(_)) {
+                self.archive_turns(&session);
+            }
         }
         // No press waits for these; the control log says what became of them.
         self.drain_session_effects(None).ok();
@@ -71,7 +75,10 @@ impl HostCore {
         let timeline = self.session.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => self.follow_turn(&session, TurnChange::Ended(generation)),
+            Some(ExecutionStatus::Idle) => {
+                self.follow_turn(&session, TurnChange::Ended(generation));
+                self.archive_turns(&session);
+            }
             _ => {}
         }
         self.drain_session_effects(None).ok();
@@ -91,6 +98,21 @@ impl HostCore {
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
     /// off this thread; `window` is told at once when nobody can take it, and later when it failed.
     pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
+        // No engine makes transcripts: the cloud does, for the host.
+        let made_here = match &control {
+            EngineControl::StartTranscript { key, kind, url } if self.makes_transcripts() => {
+                Some(self.start_transcript(key, *kind, url))
+            }
+            EngineControl::CancelTranscript { key, job } if self.makes_transcripts() => {
+                self.cancel_transcript(key, job.clone());
+                Some(Ok(()))
+            }
+            _ => None,
+        };
+        if let Some(result) = made_here {
+            self.keep_control(control, result);
+            return Ok(result?);
+        }
         if let Some(engine) = self.server.engine.clone() {
             let asked = control.clone();
             let queued = self.submit_job(window, HostJob::Control(control.clone()), move || {
@@ -259,13 +281,15 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet. The engine holds it:
-    /// one that does not run is started for it, off the frame.
+    /// Asks for the history of `session` when this host shows nothing of it yet, or could not read it
+    /// before. The engine holds it: one that does not run is started for it, off the frame. `window`
+    /// is told when it cannot be read.
     pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
-        let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot());
+        let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
+            && !self.server.news.is_awaited(session);
         let Some(engine) = self.server.engine.clone().filter(|_| !shown) else { return Ok(()) };
         if self.engine_reachable() {
-            self.server.news.read_again(session.clone());
+            self.read_for(window, session.clone());
             return Ok(());
         }
         let asked = session.clone();
@@ -275,7 +299,7 @@ impl HostCore {
             let started = started.map(|held| drop(EngineHold::new(engine, held)));
             Box::new(move |core, tag, _| match started {
                 Ok(()) => {
-                    core.server.news.read_again(asked);
+                    core.read_for(window, asked);
                     // Takes over the engine that started, and reads what is due from it.
                     core.follow_engine();
                     None
@@ -295,6 +319,20 @@ impl HostCore {
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        if let Some(card) = props.approval.as_mut()
+            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
+        {
+            // It is allowed for the session at most, which the card says next to the button.
+            let catalog = codepuppy_ui::I18nCatalog::new(self.locale);
+            let [always, session] =
+                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+            card.allow_always = true;
+            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+        }
+        if props.approval.is_none() {
+            // What the engine waits for comes first.
+            props.approval = self.upload_card(window).map(|(_, card)| card);
+        }
         props.attachment_input.clone_from(&state.attachment_input);
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
@@ -356,6 +394,8 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                // Whether or not an engine still answers.
+                core.stop_computer_use();
                 core.control_ready()?;
                 core.mark(StartupMilestone::InputReady);
                 core.generation += 1;
@@ -386,6 +426,10 @@ impl DesktopHost {
                 return self.core.borrow_mut().remove_attachment(window, index);
             }
         };
+        if matches!(models_action, ModelsAction::Send | ModelsAction::SendWith(_)) {
+            let core = self.core.borrow();
+            core.draft_key(window).map_or(Ok(()), |key| core.draft_passes(&key))?;
+        }
         self.models_action(window, models_action)
     }
 

@@ -416,6 +416,8 @@ impl CloudJobService {
         match command {
             Command::AccountChanged(epoch) => {
                 self.fence(epoch, ctx.storage);
+                // Also what an earlier change left in memory only.
+                self.flush(ctx.storage).ok();
             }
             Command::JobSettled { job } => {
                 self.settle_job(&job, ctx)?;
@@ -480,7 +482,8 @@ impl CloudJobService {
         self.settle_answer(&request, answer, ctx)
     }
 
-    /// Looks up a kept run read-only. Never sends the request.
+    /// Looks up a kept run read-only. Never sends the request. Where the cloud answers no such lookup
+    /// the run stays as it is.
     pub fn reconcile(&self, request_id: &RequestId, ctx: &CloudContext<'_>) -> Result<DispatchOutcome, DomainError> {
         let _claim = self.claim(request_id)?;
         let (epoch, run) = self.current_run(request_id, ctx)?;
@@ -489,6 +492,15 @@ impl CloudJobService {
             PendingState::PreCommitted | PendingState::Unconfirmed { .. } | PendingState::NotReceived
         ) {
             return Err(DomainError::InvalidState);
+        }
+        if !ctx.transport.looks_up_requests() {
+            let request_id = request_id.clone();
+            return Ok(match run.state {
+                PendingState::NotReceived => DispatchOutcome::NotReceived { request_id },
+                PendingState::Unconfirmed { cause } => DispatchOutcome::Unconfirmed { request_id, cause },
+                // The application ended while the request was on its way.
+                _ => DispatchOutcome::Unconfirmed { request_id, cause: AmbiguousCause::Transport },
+            });
         }
         let finding = ctx.transport.reconcile_by_request_id(epoch, request_id);
         self.apply_finding(request_id, epoch, finding, ctx)
@@ -527,7 +539,8 @@ impl CloudJobService {
         let epoch = ctx.account.current_epoch();
         let frozen = self.fence(epoch, ctx.storage);
         let mut report = RecoveryReport { frozen, ..RecoveryReport::default() };
-        for request_id in self.unknown(epoch) {
+        let unknown = if ctx.transport.looks_up_requests() { self.unknown(epoch) } else { Vec::new() };
+        for request_id in unknown {
             // One a caller works on right now is settled by that caller.
             let Ok(_claim) = self.claim(&request_id) else { continue };
             let finding = ctx.transport.reconcile_by_request_id(epoch, &request_id);
@@ -589,7 +602,7 @@ impl CloudJobService {
         };
         self.settle_job(&status.job, ctx)?;
         if let Some((source, transcript)) = transcript {
-            self.video().keep(run.epoch, source, transcript);
+            self.video().keep(run.epoch, source, run.body_digest, transcript);
         }
         let mut ledger = self.ledger();
         ledger.recent.push_back(RunActivity::of(&run, RunPhase::Job(status.phase)));
@@ -651,11 +664,23 @@ impl CloudJobService {
     }
 
     /// The account is `current` now: runs, transcripts and keywords of every other one are closed
-    /// off. Returns how many runs were frozen.
-    fn fence(&self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> usize {
-        let frozen = self.ledger().freeze(current);
+    /// off, in memory only, so this waits for no disk. Returns how many runs were frozen; with any,
+    /// the ledger is to be saved ([`Self::flush`]). Until it is, the next start freezes them again.
+    pub fn account_changed(&self, current: AccountEpoch) -> usize {
+        let frozen = {
+            let mut ledger = self.ledger();
+            let frozen = ledger.freeze(current);
+            ledger.unsaved |= frozen > 0;
+            frozen
+        };
         self.video().account_changed(current);
         self.keywords().account_changed(current);
+        frozen
+    }
+
+    /// [`Self::account_changed`], saved at once.
+    fn fence(&self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> usize {
+        let frozen = self.account_changed(current);
         if frozen > 0 {
             self.persist_best_effort(storage);
         }
@@ -717,7 +742,11 @@ impl CloudJobService {
                     // A free read: nothing was charged and there is nothing to look up.
                     return Ok(DispatchOutcome::Unconfirmed { request_id, cause });
                 }
-                let finding = ctx.transport.reconcile_by_request_id(request.epoch(), &request_id);
+                let finding = if ctx.transport.looks_up_requests() {
+                    ctx.transport.reconcile_by_request_id(request.epoch(), &request_id)
+                } else {
+                    ReconcileFinding::Unreachable { cause }
+                };
                 self.apply_finding(&request_id, request.epoch(), finding, ctx)
             }
         }

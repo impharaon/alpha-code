@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope;
 use crate::limits::CheckedLimits;
-use crate::video_archive::VideoSource;
+use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
 /// A first-party cloud tool. Serialised as its model-visible tool name.
@@ -312,12 +312,18 @@ pub struct CloudToolCall {
     pub job: Option<CloudJobId>,
     /// The video a video understanding call is about; its digest is one of `uploads`.
     pub video: Option<VideoSource>,
+    /// The clip a model asks about, as it named it. It is not sent: the host reads the file and
+    /// [`Self::with_clip`] puts it into the call.
+    pub clip: Option<ClipRequest>,
     /// The wall-clock budget a dispatched job asks for.
     pub wall_clock_s: Option<u64>,
     /// The project the user explicitly dispatches a task of; its first dispatch needs consent.
     pub project: Option<ProjectId>,
     /// The kind of work an account status call asks the admission of.
     pub task: Option<String>,
+    /// Where in the session's project the caller wants the generated image. It is not sent: the host
+    /// checks it before the call leaves, and writes the file.
+    pub save_to: Option<String>,
 }
 
 impl CloudToolCall {
@@ -329,9 +335,11 @@ impl CloudToolCall {
             uploads: Vec::new(),
             job: None,
             video: None,
+            clip: None,
             wall_clock_s: None,
             project: None,
             task: None,
+            save_to: None,
         }
     }
 
@@ -348,7 +356,8 @@ impl CloudToolCall {
         let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
         let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
-        job_ok && video_ok && dispatch_ok && task_ok
+        let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
+        job_ok && video_ok && dispatch_ok && task_ok && save_ok
     }
 }
 

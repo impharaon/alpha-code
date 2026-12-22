@@ -51,6 +51,9 @@ impl HostCore {
     /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
     /// Without one the desk is current, so its cards are brought up to date.
     pub(super) fn submit_due_fence(&mut self) {
+        // Every poll begins here, before it hears what became of the prompts on their way.
+        self.note_sends();
+        self.follow_transcripts();
         if self.approvals.fence_due.is_none() {
             return self.follow_desk();
         }
@@ -102,9 +105,31 @@ impl HostCore {
         Ok((session, target))
     }
 
+    /// The video whose upload the card on screen in `window` asks about. A page that showed no such
+    /// card, or asked about another file, answers nothing.
+    fn presented_upload(&self, window: WindowId) -> Option<PrefetchKey> {
+        let state = self.windows.get(&window)?;
+        let (key, card) = self.upload_card(window)?;
+        let shown = match &state.presented {
+            Some(presented) => match presented.page.find("conversation/approval") {
+                Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
+                    (title, scope_detail) == (&card.title, &card.scope_detail)
+                }
+                _ => false,
+            },
+            None => self.approvals.view.shown_in(state).is_none(),
+        };
+        shown.then_some(key)
+    }
+
     /// Collapses the approval card `window` shows, or shows what it collapsed again when it shows
-    /// none. Every request keeps waiting for its answer, and other windows keep their cards.
+    /// none. Every request keeps waiting for its answer, and other windows keep their cards. A video
+    /// that waits only for this answer is sent as it is instead.
     pub(super) fn collapse_approval(&mut self, window: WindowId) -> Result<(), HostError> {
+        if let Some(video) = self.presented_upload(window) {
+            self.answer_upload(&video, false);
+            return Ok(());
+        }
         let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
         let view = &self.approvals.view;
         state.collapsed_approvals.retain(|request| view.pending.iter().any(|pending| &pending.request == request));
@@ -117,6 +142,34 @@ impl HostCore {
         }
         self.generation += 1;
         Ok(())
+    }
+
+    /// Whether `target` asks to use the computer.
+    fn asks_for_computer(&self, target: &PresentedApproval) -> bool {
+        self.approvals.view.pending.iter().any(|pending| {
+            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
+        })
+    }
+
+    /// Ends everything the user allowed computer use, at once: there is one screen, so stopping one
+    /// chat stops the driver for all of them. An answer that is still on its way may allow it again,
+    /// so the desk is told once more after that one.
+    pub(super) fn stop_computer_use(&mut self) {
+        if let Ok(desk) = self.approvals.desk.try_lock() {
+            desk.computer_use().stop();
+        }
+        if self.tasks.pending() > 0 {
+            self.server.news.computer_stopped();
+            self.tell_desk();
+        }
+    }
+
+    /// The project whose task `target` asks to run in the cloud. Letting that through is the user's
+    /// consent for the project (ADR-021#data).
+    fn dispatched_project(&self, target: &PresentedApproval) -> Option<ProjectId> {
+        let asked = self.approvals.view.pending.iter().find(|pending| pending.request == target.request)?;
+        let dispatches = asked.facts.canonical_tool_id.as_str() == "plugin:codepuppy-cloud:cloud_dispatch";
+        target.origin.as_ref().filter(|_| dispatches).map(|origin| origin.project.clone())
     }
 
     /// Queues the decision `choice` about `target` on the background lane.
@@ -133,6 +186,8 @@ impl HostCore {
         let protected = Arc::clone(&self.approvals.protected);
         let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
         let request = target.request.clone();
+        let (cloud, epoch) = (Arc::clone(&self.cloud), target.fence.account_epoch);
+        let agreed = self.dispatched_project(&target).filter(|_| choice != ApprovalChoice::Deny);
         self.submit_job(window, HostJob::Approval, move || {
             let protected = protected();
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
@@ -145,6 +200,9 @@ impl HostCore {
                 protected: &protected,
             };
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            if let (Ok(_), Some(project)) = (&result, agreed) {
+                cloud.allow_project(epoch, project);
+            }
             HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
         })?;
         // Accepted: the card goes at once and the lane's view replaces this one when the decision
@@ -247,12 +305,19 @@ impl DesktopHost {
     /// chat. A card that has gone decides nothing.
     pub(super) fn submit_approval(&self, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
+        if let Some(video) = core.presented_upload(window) {
+            core.mark(StartupMilestone::InputReady);
+            core.answer_upload(&video, answer != ApprovalAnswer::Deny);
+            return Ok(());
+        }
         let (session, target) = core.presented_card(window)?;
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
             // A held connection belongs to no project: its site is allowed wherever the user works.
             ApprovalAnswer::AllowAlways if target.asker == ApprovalAsker::Egress => ApprovalChoice::AlwaysEverywhere,
+            // The computer is never anybody's for good.
+            ApprovalAnswer::AllowAlways if core.asks_for_computer(&target) => ApprovalChoice::Session,
             ApprovalAnswer::AllowAlways => {
                 let (project, workspace) = core.remembered_in(window, &session, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
@@ -268,10 +333,7 @@ impl DesktopHost {
     pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         let (_, target) = core.presented_card(window)?;
-        let computer_use = |pending: &&PendingApproval| {
-            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
-        };
-        if core.approvals.view.pending.iter().find(computer_use).is_none() {
+        if !core.asks_for_computer(&target) {
             return Err(ApprovalError::Unknown.into());
         }
         core.submit_decision(Some(window), target, ApprovalChoice::Session)
@@ -285,7 +347,9 @@ impl DesktopHost {
         if state.summary.surface != Surface::Conversation {
             return None;
         }
-        core.approvals.view.shown_in(state)?;
+        if core.approvals.view.shown_in(state).is_none() {
+            core.upload_card(window)?;
+        }
         Some(handle_approval_escape(focused == Some(feature_conversation::COMPOSER)))
     }
 

@@ -152,6 +152,56 @@ fn an_upload_that_changed_since_it_was_agreed_to_is_refused() {
 }
 
 #[test]
+fn a_model_asks_about_a_clip_it_names_by_its_path() {
+    let call = |input: Value| {
+        CloudToolCall::from_model_input(FirstPartyCloudTool::VideoUnderstand, &serde_json::to_vec(&input).unwrap())
+    };
+    let source = json!({ "kind": "path", "path": "clips/a.mp4" });
+    let asked = call(json!({ "source": source, "question": "谁先说话", "model": "gemini" })).unwrap();
+    let body: Value = serde_json::from_slice(&asked.body).unwrap();
+    // Where the clip lies on this computer is the host's to read, and never leaves it.
+    assert_eq!(body, json!({ "schema_version": 1, "question": "谁先说话", "model": "gemini" }));
+    for refused in [
+        json!({ "source": source }),
+        json!({ "source": source, "question": "" }),
+        json!({ "question": "q" }),
+        json!({ "source": { "kind": "id", "id": "src_1" }, "question": "q" }),
+        json!({ "source": source, "question": "q", "range": { "startMs": 2, "endMs": 1 } }),
+    ] {
+        assert_eq!(call(refused.clone()).unwrap_err().code, "invalid-input", "{refused}");
+    }
+}
+
+#[test]
+fn a_clip_is_uploaded_whole_and_a_part_of_it_is_asked_about_in_words() {
+    use codepuppy_contracts::primitives::Sha256Digest;
+    let asked = |range: Value| {
+        let mut input = json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": "q" });
+        input["range"] = range;
+        CloudToolCall::from_model_input(FirstPartyCloudTool::VideoUnderstand, &serde_json::to_vec(&input).unwrap())
+            .unwrap()
+    };
+    let clip = b"clip";
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), Sha256Digest::hash_bytes(clip));
+    for (range, question) in
+        [(json!(null), "q"), (json!({ "startMs": 5, "endMs": 40 }), "Only from 5 ms to 40 ms of the video: q")]
+    {
+        let call = asked(range).with_clip(clip, 40).unwrap();
+        let planned = plan(&call, &consents).unwrap();
+        let body: Value = serde_json::from_slice(planned.body()).unwrap();
+        let whole = json!({ "start_ms": 0, "end_ms": 40 });
+        assert_eq!(body, json!({ "schema_version": 1, "question": question, "source_range": whole }));
+        assert_eq!(planned.uploads(), [UploadIntent { digest: Sha256Digest::hash_bytes(clip), byte_size: 4 }]);
+        assert_eq!(plan(&call, &UploadConsentLedger::new()), Err(DomainError::UploadConsentMissing));
+    }
+    let beyond = asked(json!({ "startMs": 5, "endMs": 41 })).with_clip(clip, 40);
+    assert_eq!(beyond.unwrap_err().code, "invalid-input");
+    let unread = asked(json!(null));
+    assert_eq!(plan(&unread, &consents), Err(DomainError::InvalidCall), "without its clip it does not leave");
+}
+
+#[test]
 fn model_input_becomes_the_call_of_its_tool() {
     let call = |tool, input: Value| CloudToolCall::from_model_input(tool, &serde_json::to_vec(&input).unwrap());
     let code = |tool, input| call(tool, input).unwrap_err().code;
@@ -174,8 +224,12 @@ fn model_input_becomes_the_call_of_its_tool() {
 
     let image = call(FirstPartyCloudTool::ImageGenerate, json!({ "prompt": "a cat", "extra": 1 })).unwrap();
     assert_eq!(image.body, br#"{"prompt":"a cat"}"#);
-    let saved = json!({ "prompt": "a cat", "output_path": "cat.png" });
-    assert_eq!(code(FirstPartyCloudTool::ImageGenerate, saved), "output-path-unavailable");
+    // Where the image is saved is the host's to check; the cloud is not told.
+    let saved =
+        call(FirstPartyCloudTool::ImageGenerate, json!({ "prompt": "a cat", "output_path": "cat.png" })).unwrap();
+    assert_eq!(saved.body, br#"{"prompt":"a cat"}"#);
+    let unnamed = json!({ "prompt": "a cat", "output_path": 7 });
+    assert_eq!(code(FirstPartyCloudTool::ImageGenerate, unnamed), "invalid-input");
     let as_task = json!({ "kind": "image-generation" });
     assert_eq!(code(FirstPartyCloudTool::Dispatch, as_task), "image_generation_is_sync");
     let mut long = task();

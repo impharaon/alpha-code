@@ -18,13 +18,18 @@
 //! `X-Request-Id` (the desktop baseline's correlation header) and, on mutating routes,
 //! `Idempotency-Key` with the domain's key.
 
+pub mod attachment;
+pub mod clip;
+pub mod output;
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_account::{EndpointKey, EndpointSet};
 use codepuppy_cloud::{
-    CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod, ReconcileFinding,
+    ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
+    ReconcileFinding,
 };
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
@@ -350,6 +355,10 @@ impl CloudTransportPort for PlatformCloudTransport {
         }
     }
 
+    fn looks_up_requests(&self) -> bool {
+        self.routes.reconcile.is_some()
+    }
+
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
         let unreachable = ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         let Some(reconcile) = &self.routes.reconcile else { return unreachable };
@@ -369,6 +378,30 @@ impl CloudTransportPort for PlatformCloudTransport {
                 _ => ReconcileFinding::Unreachable { cause: AmbiguousCause::ServerError },
             },
             Err(failure) => ReconcileFinding::Unreachable { cause: ambiguity(failure) },
+        }
+    }
+
+    /// The descriptor names a path only, so the credential goes to the account's own cloud endpoint
+    /// and nowhere else.
+    fn artifact(
+        &self,
+        artifact: &ArtifactRef,
+        bearer: Redacted<String>,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
+        let endpoints = self.endpoints.endpoints(None).ok_or_else(incompatible)?;
+        let url = format!("{}{}", endpoints.get(EndpointKey::Cloud).as_str(), artifact.content_path());
+        let url = HttpUrl::parse(&url).map_err(|_| incompatible())?;
+        let request = HttpRequest::new(HttpVerb::Get, url, self.timeout).bearer(bearer).map_err(|_| incompatible())?;
+        match self.http.exchange(&request) {
+            Ok(response) => match classify(CloudRoute::JobStatus, &response, artifact.id())? {
+                CloudAnswer::Body(bytes) => Ok(bytes),
+                CloudAnswer::Accepted { .. } => Err(incompatible()),
+            },
+            Err(TransportFailure::NotPermitted) => Err(incompatible()),
+            Err(failure) => {
+                Err(MutationFailure::Ambiguous { correlation_id: artifact.id().to_owned(), cause: ambiguity(failure) })
+            }
         }
     }
 }

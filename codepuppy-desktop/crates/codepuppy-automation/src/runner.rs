@@ -255,6 +255,16 @@ pub struct RecoveredRun {
     pub phase: RunPhase,
 }
 
+/// What a probe just said about a staged item. The ledger's `Staged` is no such answer: it also stays
+/// when nobody answered, and the switch to `steer` may have taken by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// The engine still has it waiting as `queue`.
+    Queued,
+    /// It is past that, gone, or nobody answered.
+    Other,
+}
+
 /// What one tick did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
@@ -469,13 +479,17 @@ impl AutomationService {
         Ok(BeginOutcome::Started { run_id, phase })
     }
 
-    /// Phase 2 for a run left staged (after recovery, or when the switch did not take yet).
+    /// Phase 2 for a run left staged (after recovery, or when the switch did not take yet). The item
+    /// is looked up first: an earlier switch may have taken although its receipt never arrived.
     pub fn advance(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
         let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
         if run.phase != RunPhase::Staged {
             return Err(DomainError::InvalidState);
         }
-        self.steer(run_id, ctx);
+        let staged = run.staged.clone();
+        if self.look_up(run_id, &staged, &BTreeSet::new(), ctx) == Standing::Queued {
+            self.steer(run_id, ctx);
+        }
         Ok(self.phase_of(run_id))
     }
 
@@ -521,21 +535,27 @@ impl AutomationService {
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
     /// Nothing is staged, steered or cancelled here.
     pub fn recover_on_startup(&mut self, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
-        self.look_up_unfinished(&BTreeSet::new(), ctx)
+        self.look_up_unfinished(&BTreeSet::new(), ctx).into_iter().map(|(run, _)| run).collect()
     }
 
     /// Looks up every unfinished run by its original ids and records where it stands. A run whose
-    /// item still waits as `queue` gets the one step it lacks, the switch to `steer`; nothing is
-    /// ever staged here. A cloud job in `abandoned` is not waited for any more.
+    /// item the engine says still waits as `queue` gets the one step it lacks, the switch to `steer`;
+    /// a run nobody answered for stays as recorded and gets nothing. Nothing is ever staged here. A
+    /// cloud job in `abandoned` is not waited for any more.
     pub fn follow(&mut self, abandoned: &BTreeSet<CloudJobId>, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
         // A state that still cannot be written stays marked as unsaved.
         self.flush(ctx).ok();
-        let mut followed = self.look_up_unfinished(abandoned, ctx);
-        for run in followed.iter_mut().filter(|run| run.phase == RunPhase::Staged) {
-            self.steer(&run.run_id, ctx);
-            run.phase = self.phase_of(&run.run_id);
-        }
-        followed
+        let looked_up = self.look_up_unfinished(abandoned, ctx);
+        looked_up
+            .into_iter()
+            .map(|(mut run, standing)| {
+                if standing == Standing::Queued {
+                    self.steer(&run.run_id, ctx);
+                    run.phase = self.phase_of(&run.run_id);
+                }
+                run
+            })
+            .collect()
     }
 
     /// Records what the cloud reported about a job the run of `session` started. A job that ended
@@ -560,12 +580,12 @@ impl AutomationService {
         Ok(true)
     }
 
-    /// Probes every unfinished run, read-only.
+    /// Probes every unfinished run, read-only, and says what this probe found of each.
     fn look_up_unfinished(
         &mut self,
         abandoned: &BTreeSet<CloudJobId>,
         ctx: &AutomationContext<'_>,
-    ) -> Vec<RecoveredRun> {
+    ) -> Vec<(RecoveredRun, Standing)> {
         let open: Vec<(AutomationRunId, StagedPromptRef)> = self
             .document
             .runs
@@ -575,11 +595,24 @@ impl AutomationService {
             .collect();
         open.into_iter()
             .map(|(run_id, staged)| {
-                let probe = ctx.engine.probe(&staged);
-                self.apply_probe(&run_id, probe, abandoned, ctx);
-                RecoveredRun { phase: self.phase_of(&run_id), run_id }
+                let standing = self.look_up(&run_id, &staged, abandoned, ctx);
+                (RecoveredRun { phase: self.phase_of(&run_id), run_id }, standing)
             })
             .collect()
+    }
+
+    /// Probes one run, read-only, and records what the engine holds.
+    fn look_up(
+        &mut self,
+        run_id: &AutomationRunId,
+        staged: &StagedPromptRef,
+        abandoned: &BTreeSet<CloudJobId>,
+        ctx: &AutomationContext<'_>,
+    ) -> Standing {
+        let probe = ctx.engine.probe(staged);
+        let queued = probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue });
+        self.apply_probe(run_id, probe, abandoned, ctx);
+        if queued { Standing::Queued } else { Standing::Other }
     }
 
     /// The stored report of a finished run. Reads the ledger only; it takes no engine port and

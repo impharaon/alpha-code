@@ -539,6 +539,47 @@ fn following_completes_a_run_a_crash_left_staged_with_one_execution() {
 }
 
 #[test]
+fn a_staged_run_is_only_steered_again_when_the_engine_says_it_still_waits() {
+    // `took`: the first switch took effect and its receipt was lost; otherwise it never arrived.
+    for took in [true, false] {
+        let harness = Harness::at(START);
+        let ctx = harness.ctx();
+        let none = BTreeSet::new();
+        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+        if took {
+            harness.engine.lose_next_steer_receipt();
+        } else {
+            harness.engine.ignore_next_steer();
+        }
+        harness.engine.unreachable_for(1);
+        let begun = service.begin(&slot("auto_brief", START), &ctx).unwrap();
+        let run_id = started(&begun).0.clone();
+        assert_eq!(started(&begun).1, &RunPhase::Staged);
+        let (stages, steers, cancels, _) = harness.engine.calls();
+        assert_eq!((stages, steers, cancels), (1, 1, 0));
+
+        // Nobody knows whether the switch took, however often the engine does not answer.
+        harness.engine.unreachable_for(4);
+        for _ in 0..3 {
+            assert_eq!(service.follow(&none, &ctx)[0].phase, RunPhase::Staged, "nothing new is known");
+        }
+        assert_eq!(service.advance(&run_id, &ctx).unwrap(), RunPhase::Staged);
+        let (stages_after, steers_after, cancels_after, _) = harness.engine.calls();
+        assert_eq!(
+            (stages_after, steers_after, cancels_after),
+            (stages, steers, cancels),
+            "0 writes without an answer"
+        );
+
+        // The engine answers: only an item it still has queued is switched.
+        let phase = service.follow(&none, &ctx)[0].phase.clone();
+        assert!(matches!(phase, RunPhase::Running { turn_id: Some(_), .. }), "{phase:?}");
+        assert_eq!(harness.engine.calls().1, if took { steers } else { steers + 1 });
+        assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+    }
+}
+
+#[test]
 fn what_is_due_is_known_before_an_engine_is_asked_for() {
     let harness = Harness::at(START);
     let ctx = harness.ctx();

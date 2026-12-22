@@ -144,6 +144,14 @@ impl HostCore {
         Ok(())
     }
 
+    /// The project whose task `target` asks to run in the cloud. Letting that through is the user's
+    /// consent for the project (ADR-021#data).
+    fn dispatched_project(&self, target: &PresentedApproval) -> Option<ProjectId> {
+        let asked = self.approvals.view.pending.iter().find(|pending| pending.request == target.request)?;
+        let dispatches = asked.facts.canonical_tool_id.as_str() == "plugin:codepuppy-cloud:cloud_dispatch";
+        target.origin.as_ref().filter(|_| dispatches).map(|origin| origin.project.clone())
+    }
+
     /// Queues the decision `choice` about `target` on the background lane.
     fn submit_decision(
         &mut self,
@@ -158,6 +166,8 @@ impl HostCore {
         let protected = Arc::clone(&self.approvals.protected);
         let (clock, ids) = (Arc::clone(&self.clock), Arc::clone(&self.ids));
         let request = target.request.clone();
+        let (cloud, epoch) = (Arc::clone(&self.cloud), target.fence.account_epoch);
+        let agreed = self.dispatched_project(&target).filter(|_| choice != ApprovalChoice::Deny);
         self.submit_job(window, HostJob::Approval, move || {
             let protected = protected();
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
@@ -170,6 +180,9 @@ impl HostCore {
                 protected: &protected,
             };
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            if let (Ok(_), Some(project)) = (&result, agreed) {
+                cloud.allow_project(epoch, project);
+            }
             HostOutcome::Approval { result, view: Box::new(ApprovalsView::of(&desk)) }
         })?;
         // Accepted: the card goes at once and the lane's view replaces this one when the decision

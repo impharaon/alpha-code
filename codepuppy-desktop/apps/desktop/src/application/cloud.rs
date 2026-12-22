@@ -562,6 +562,11 @@ impl CloudHost {
         held.due.retain(|turn| turn.epoch == epoch);
     }
 
+    /// The user agreed to send tasks of `project` to the cloud under the account `epoch`.
+    pub(super) fn allow_project(&self, epoch: AccountEpoch, project: ProjectId) {
+        self.held().consents.grant_project(epoch, project);
+    }
+
     /// Whether the runs are still to be read from disk.
     fn is_unread(&self) -> bool {
         self.held().service.is_none()
@@ -1336,8 +1341,7 @@ impl DesktopHost {
     pub fn grant_project_consent(&self, project: ProjectId) {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
-        let epoch = core.account.published_epoch;
-        core.cloud.held().consents.grant_project(epoch, project);
+        core.cloud.allow_project(core.account.published_epoch, project);
     }
 }
 

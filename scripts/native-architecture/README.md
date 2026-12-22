@@ -12,8 +12,9 @@
 | G4 依赖与健壮性检查 | 六层 23 包 DAG、单向 `engine -> [platform, storage]` 适配复用、`Cargo.lock` 传递闭包禁止 UI/Feature 带入 `opencode-kit/runtime/platform/rune-theme-opencode` 且禁止 `codepuppy-contracts` 带入 I/O 库、全部 23 个桌面成员（六层）的传递闭包禁止引擎专用库 `opencode-ai` 并报出最短依赖路径、Rune Git URL/rev 同源 Pin、非 `platform` 禁 `#[cfg(target_os)]`、非适配层禁 `std/tokio::{fs,net,process}` 与生产 `unsafe/unwrap/expect/panic!`、领域与契约层禁环境时钟与主目录直读 | Cargo 实际解析、条件组合、重导出、宏、间接调用、双端构建与虚拟时钟确定性回归 |
 | G4 工程来源（ADR-061） | `codepuppy-desktop` 之外的每个 `Cargo.toml` 按（路径，包名）与固定上游 `pins.opencode` 的清单逐项核对：未知清单、上游路径改名、上游包名换路径、逃出工作区的桌面成员、注册前的 `codepuppy-engine-native` 均失败并点名清单与包。清单见 [upstream-rust-inventory.json](upstream-rust-inventory.json) | 上游保护规则与实际加载方 |
 | G5 公开接口与职责边界 | 业务域导出 `Snapshot/Command/DomainError/Ports` 且不互引，[端口目标](baseline/module-standards.json)由使用方定义，其他任何包（含整个 `apps/desktop/src` 与适配器）不另立同名 trait 或声明同一端口方法的 trait；bindings 只翻译快照、记录与动作：对 `codepuppy-storage` 只可引用纯记录类型（枚举、字段全公开的结构体），不得引用存储句柄与读写函数，也不得直接调用写端口；功能只暴露 `ViewProps/FeatureAction/view(&ViewProps) -> Node` 单一入口，公开子模块里的其他页面函数同样算另立入口；应用生产代码不按开发批次（`Wave*`）组织 | 宏展开、动态分派与业务重复 |
+| G11 决策引用（[ADR-062#governance](../../.claude/rules/adrs/ADR-062-decision-lifecycle.md)） | `codepuppy-desktop` 的 `.rs`、`.toml`、`.md`、本目录和 T06/T07 探针记录中的每处决策编号都须对原生范围有效：按 [登记表](../../docs/decisions/adr-registry.json) 拒绝已取代、提案、试验、已退役条款和未登记的外部编号。部分生效的决策要带条款键，其他范围的条款要写明范围，例如 `engine:ADR-045#injection`。判定与 `scripts/adr.py` 相同，测试逐条款比对两者结论 | 引用的条款是否真能支持所述约束 |
 
-原生检查针对自有 `codepuppy-desktop`。工作区之外的 `Cargo.toml` 不再按目录前缀放行，只有与固定上游清单完全一致的（路径，包名）才能通过。G1–G5 随 `bun scripts/native-architecture/check.ts` 默认一并执行。静态检查只识别声明、锁文件闭包与源码模式，无法单独证明运行路径均合规；后续样板与迁移任务仍须提交真实运行正反证据。
+原生检查针对自有 `codepuppy-desktop`。工作区之外的 `Cargo.toml` 不再按目录前缀放行，只有与固定上游清单完全一致的（路径，包名）才能通过。G1–G5 与 G11 随 `bun scripts/native-architecture/check.ts` 默认一并执行。静态检查只识别声明、锁文件闭包与源码模式，无法单独证明运行路径均合规；后续样板与迁移任务仍须提交真实运行正反证据。
 
 ## 影响范围查询
 

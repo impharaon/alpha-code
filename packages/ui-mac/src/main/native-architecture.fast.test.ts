@@ -15,6 +15,12 @@ import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rus
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
 import {
+  checkG11Native,
+  collectG11Violations,
+  readDecisionRegistry,
+  readG11Files,
+} from "../../../../scripts/native-architecture/g11"
+import {
   analyzeModule,
   analyzePort,
   buildWorkspaceModel,
@@ -1228,4 +1234,102 @@ test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port que
   expect(output.symbol).toBe(SETTINGS_PORT)
   expect(output.revision.snapshot).toBe(lock.commit)
   expect(output.tests.length).toBeGreaterThan(0)
+})
+
+const decisionRegistry = readDecisionRegistry(repoRoot)
+const CITING_FILES = [
+  "codepuppy-desktop/crates/codepuppy-cloud/src/tools.rs",
+  "codepuppy-desktop/Cargo.toml",
+  "scripts/native-architecture/rules.ts",
+  "scripts/native-architecture/README.md",
+  "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
+  "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
+]
+
+test.if(hasRealWorkspace)("G11: native sources, gate scripts and probe evidence cite only decisions in force", () => {
+  const files = readG11Files(repoRoot)
+  for (const file of CITING_FILES) expect(files.has(file), file).toBe(true)
+  expect(checkG11Native(files, decisionRegistry).cited).toBeGreaterThan(0)
+
+  for (const [citation, problem] of [
+    ["ADR-003", "ADR-003: superseded"],
+    ["ADR-020", "ADR-020: superseded"],
+    ["ADR-031", "ADR-031: proposed"],
+    ["ADR-004", "ADR-004: trial"],
+    ["ADR-048", "ADR-048: partially_superseded"],
+    ["ADR-025", "ADR-025: partially_superseded"],
+    ["ADR-040#all-host-code", "ADR-040#all-host-code: retired, check SPEC-opencode-js-runtime-plugins"],
+    ["ADR-019#global-root", "ADR-019#global-root: retired, check ADR-052"],
+    ["ADR-012#channels", "ADR-012#channels: no active clause for native"],
+    ["ADR-045#memory", "ADR-045#memory: no active clause for native"],
+    ["ADR-045", "ADR-045: no active clause for native"],
+    ["engine:ADR-045#memory", "ADR-045#memory: no active clause for engine"],
+    ["ADR-059#boundaries", "ADR-059#boundaries: no active clause for native"],
+    ["ADR-999", "ADR-999: unknown decision"],
+    ["alpha-work:ADR-005", "unverified external reference alpha-work:ADR-005"],
+    // Numbers after the first one are citations too, and so is everything between the ends of a range.
+    ["ADR-059/031", "ADR-031: proposed"],
+    ["ADR-056、020", "ADR-020: superseded"],
+    ["ADR-033～035", "ADR-034: superseded"],
+    ["ADR-058-056", "invalid ADR range ending in 056"],
+    // A link counts once only when its label and target agree.
+    ["[ADR-048#sovereignty](adrs/ADR-020-frontend-freeze.md)", "ADR-020: superseded"],
+  ] as const) {
+    for (const file of CITING_FILES) {
+      const cited = new Map([[file, files.get(file) + "\nRequired by " + citation + ".\n"]])
+      const line = files.get(file)!.split("\n").length + 1
+      expect(() => checkG11Native(cited, decisionRegistry), citation).toThrow(`${file}:${line}: ${problem}`)
+    }
+  }
+})
+
+test("G11: citations of clauses in force pass, whatever scope they name", () => {
+  for (const citation of [
+    "ADR-059#runtime",
+    "ADR-059",
+    "ADR-048#sovereignty",
+    "ADR-055#cloud",
+    "engine:ADR-045#injection",
+    "v1:ADR-045#memory",
+    "legacy:ADR-012#channels",
+    "alpha-code:ADR-060",
+    "alpha-work:ADR-003",
+    "ADR-056～058",
+    "ADR-059/060、061",
+    "[ADR-019#project](../.claude/rules/adrs/ADR-019-alpha-workdir.md)",
+    "no decision at all",
+  ]) {
+    expect(collectG11Violations(new Map([["probe.rs", "//! " + citation]]), decisionRegistry).violations, citation).toEqual([])
+  }
+})
+
+test("G11: the native check and scripts/adr.py give one verdict for every clause of the registry", () => {
+  const refs = Object.entries(decisionRegistry.decisions).flatMap(([ident, decision]) =>
+    [ident, ...[...Object.keys(decision.active_clauses), ...Object.keys(decision.retired_clauses), "absent"].map(key => ident + "#" + key)])
+  const lines = [
+    ...refs.flatMap(ref => ["", "alpha-code:", "alpha-work:", ...decisionRegistry.scopes.map(name => name + ":")].map(owner => owner + ref)),
+    ...Object.keys(decisionRegistry.external),
+    ...["～", "~", "–", "—", "-", "、", "/", ",", "，", " / ", ";", " "].flatMap(separator =>
+      ["ADR-056" + separator + "058", "ADR-033" + separator + "035", "ADR-058" + separator + "056", "ADR-059" + separator + "20261222"]),
+    "ADR-059, 060、020", "ADR-5", "ADR-010", "adr-059", "ADR-059#Runtime", "ADR-0590", "Engine:ADR-045#injection", "xADR-003",
+    "ADR-040#host-code/031", "[ADR-019#project](ADR-019-alpha-workdir.md#x)", "[ADR-019#project](ADR-020-frontend-freeze.md)",
+    "[ADR-019](ADR-019-alpha-workdir.md)",
+  ]
+  const verdicts = spawnSync("python3", ["-B", "-c", `import json, sys
+sys.path.insert(0, "scripts")
+import adr
+items = json.loads(adr.REGISTRY.read_text(encoding="utf-8"))["decisions"]
+def accepts(line):
+    try:
+        adr.check_refs(items, line, "probe", "native")
+        return True
+    except ValueError:
+        return False
+print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
+    { cwd: repoRoot, encoding: "utf8", input: JSON.stringify(lines) })
+  expect(verdicts.status, verdicts.stderr).toBe(0)
+  const native = lines.map(line => collectG11Violations(new Map([["probe", line]]), decisionRegistry).violations.length === 0)
+  const python = JSON.parse(verdicts.stdout) as boolean[]
+  expect(lines.filter((_, index) => native[index] !== python[index])).toEqual([])
+  expect(new Set(native).size).toBe(2)
 })

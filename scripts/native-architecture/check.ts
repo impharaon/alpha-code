@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { checkFoundation } from "./foundation"
+import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
@@ -50,9 +51,11 @@ if (files.size) {
   checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
+const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
 console.log("G1–G4 policy", commit, files.size
   ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
   : "no native sources or manifests yet. Native acceptance is unverified.")
 console.log("G4 upstream", inventory.source + "@" + inventory.revision, inventory.manifests.length, "manifests,",
   upstream.crossVerified ? "re-derived from the pinned git tree" : "committed inventory (pinned commit not fetched)")
 if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")
+console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")

@@ -55,7 +55,7 @@ review_after: 2026-10-14
 > reconcile **整次不写盘**(loud,`bailedOut` 带咽喉理由,`~/.opencode` 也不清理)—— 因为「写完之后
 > 没多出元素」在那种输入上证不出来。坏文件原样留给用户,不被改写。
 >
-> 权威见 `.claude/rules/adrs/ADR-040-extension-package-taxonomy.md` §决策三。
+> 权威见 `docs/decisions/ADR-040-extension-package-taxonomy.md` §决策三。
 
 ## 1. 写方所有权(单一账本真源)
 

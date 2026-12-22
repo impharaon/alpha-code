@@ -62,7 +62,7 @@ API-key 臂(P0.4)、账本差分(R5)、生产 R6/`ap#378` 部署、AC10「恰好
 
 **结论先说(首轮):矩阵不是 5/5。** 逐格结果在 §4;三条最重要的:
 
-1. **应用今天一个云工具也够不着** —— 云 MCP 自 [ADR-009](../../../.claude/rules/adrs/ADR-009-websearch-default.md) 2026-08-03 就地修订起走标准
+1. **应用今天一个云工具也够不着** —— 云 MCP 自 [ADR-009](../../../docs/decisions/ADR-009-websearch-default.md) 2026-08-03 就地修订起走标准
    MCP OAuth,而本机该 server 停在 `needs_auth`(从未拿到 `mcp_access` 令牌),且每次
    sidecar 重生都会重新发起、重新失败。见 P0.5 / §5.1。
 2. **回落凭证形态下 3/5 结构性 403** —— 用应用自己持有的 `purpose=cloud.dispatch`
@@ -180,7 +180,7 @@ bun docs/verification/2026-08-20-721-cloud-mcp-capability/probe.ts --paid
 | 4 | 公共授权咽喉:唯一 `requiredAction`,未知工具/缺 action/缺 capability 默认拒绝 | **PASS(带一条措辞分歧)** | A-*(六个工具各自的判决与注册表一致)· N-cloud_schedule_*(-32602,零副作用)· N-ORDER。分歧见 §5.5 |
 | 5 | 内部 hop 按 #171 trust table 取证 | **NOT-PRODUCIBLE(本仓)** | E1:Worker 内部 hop 从客户端结构上观测不到,判据归 alpha-platform#171 / #54 |
 | 6 | 外部 bearer / API key 不被原样转发到下游、结果或日志 | **部分 PASS** | L1:桌面端全部日志目录零命中 JWT / `Bearer …` / `sk-*`(扫描 34 个文件)。下游转发那一半 = E1,归平台仓 |
-| 7 | 长任务:dispatch 可超过登录令牌寿命;刷新/重连后 status/await/artifacts 继续工作 | **FAIL** | R3:同一凭证派得出、读不回 —— 后续读取在本凭证形态下**结构上不可能**,与令牌寿命无关。另记 L2:sidecar 每约 10 分钟随密钥同步重生(6 次/50 分钟),云作业在平台侧不受影响,本地在途回合会被打断([ADR-036](../../../.claude/rules/adrs/ADR-036-single-engine-generation-for-session-send.md) 后果,另有窄票) |
+| 7 | 长任务:dispatch 可超过登录令牌寿命;刷新/重连后 status/await/artifacts 继续工作 | **FAIL** | R3:同一凭证派得出、读不回 —— 后续读取在本凭证形态下**结构上不可能**,与令牌寿命无关。另记 L2:sidecar 每约 10 分钟随密钥同步重生(6 次/50 分钟),云作业在平台侧不受影响,本地在途回合会被打断([ADR-036](../../../docs/decisions/ADR-036-single-engine-generation-for-session-send.md) 后果,另有窄票) |
 | 8 | web search:真实结果、provider 前 reserve、同一 reservation 幂等 settle/cancel、失败不双扣 | **PASS(真实结果)/ BLOCKED(账务)/ NOT-PRODUCIBLE(失败矩阵)** | R1 真实结果;R5 账本差分取不到(§5.3);E2/E3 需要注入 provider 故障与观察 Queue 重放,归 alpha-platform#105 / #90 / #103 / #104 |
 | 9 | dispatch 计费复核;status/await/artifacts/schedule CRUD 无未声明直接费 | **BLOCKED** | R5 同上。注册表侧的 `billingPolicy` 已记录在 §4.1,但「实际没扣钱」需要账本 |
 | 10 | 错误投影:401 / 402 / 403 / 429 / 其它 4xx / 5xx 可区分 | **部分 PASS** | 401(T1–T4)、403(A-*)、400(T8 batch → `batch_not_supported`)三档实测可辨且带稳定码。402/429/5xx 本轮未产生(账户有余额、未触发限流、上游健康)。**一条实测缺口见 R6 / §5.4** |
@@ -204,7 +204,7 @@ bun docs/verification/2026-08-20-721-cloud-mcp-capability/probe.ts --paid
 事实(全部只读观测):
 
 - `packages/ui-mac/src/main/cloud-sidecar-config.ts` 的 `materializeCloudMcpConfig()`
-  **只声明 OAuth 客户端,没有任何凭证通道** —— 静态 bearer 随 [ADR-009](../../../.claude/rules/adrs/ADR-009-websearch-default.md) 2026-08-03
+  **只声明 OAuth 客户端,没有任何凭证通道** —— 静态 bearer 随 [ADR-009](../../../docs/decisions/ADR-009-websearch-default.md) 2026-08-03
   就地修订一起删掉了。
 - 引擎的 OAuth store `~/.local/share/opencode/mcp-auth.json` 里,`cloud` 条目只有
   `codeVerifier` 与 `oauthState`,**没有 `tokens`**。
@@ -213,7 +213,7 @@ bun docs/verification/2026-08-20-721-cloud-mcp-capability/probe.ts --paid
 
 ⇒ **今天这台机器上,应用自己调不动任何一个云工具**;矩阵第 2 行因此连「以应用的真实凭证
 逐项调用」都没能开始。完成授权需要用户在扩展中心走 `needs_auth` → 浏览器授权
-([ADR-009](../../../.claude/rules/adrs/ADR-009-websearch-default.md) 顶部就地修订段明写:此时轮换 `ALPHA_CLOUD_TOKEN` 没有用)。
+([ADR-009](../../../docs/decisions/ADR-009-websearch-default.md) 顶部就地修订段明写:此时轮换 `ALPHA_CLOUD_TOKEN` 没有用)。
 
 **建议开窄票(CODE/VERIFY 二选一,由 owner 判)**:云 MCP 的 OAuth 授权在桌面端从未完成,
 且失败是静默的 —— 全部日志目录里 `oauth` / `needs_auth` 零命中,`utility.log` 只有一行行

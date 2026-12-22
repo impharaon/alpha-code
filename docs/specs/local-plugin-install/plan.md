@@ -1621,7 +1621,7 @@ R22 收口：`affected-tests --list` scope line 为 **all tests: scripts/gate-fi
 - **main 应答范围**：交回本次来源与全部关闭 / 已移除绑定（键是绝对路径＋kind＋entry＋target），闸门与 ext 的继承技能过滤都用这一份；sync 只增绑定、从不改已有状态或删除绑定。
 - **升级清点**：没有新增目录消费者或 Markdown 解码调用，`codepuppy-project-gate-upgrade.test.ts` 的计数不变（5 pass），因此计划里的同提交更新不需要。
 - **真引擎例的宿主**：沿 `project-config-view.engine.cases.ts`（scenario 层，nightly；表行 9→11），但另起一台带钩子与继承开关的引擎（闸门安装是进程级，前面用例的宿主不带钩子）；harness `codepuppyEngine` 加 `nativeSources?: boolean`，假 main 端口对 `codepuppy.package.source` 调生产 `syncNativeSourcesV2`。
-- **超出初始列表的文件**：`packages/ui-mac/src/main/env.d.ts`（虚拟模块的 startEngine 声明）、`test-component/codepuppy-engine.ts`（harness 钩子与假 main 作答）、`engine-cases.scenario.test.ts`（表行条数）、`.claude/rules/adrs/ADR-049-…`（同一接管的增量记录）。
+- **超出初始列表的文件**：`packages/ui-mac/src/main/env.d.ts`（虚拟模块的 startEngine 声明）、`test-component/codepuppy-engine.ts`（harness 钩子与假 main 作答）、`engine-cases.scenario.test.ts`（表行条数）、`docs/decisions/ADR-049-…`（同一接管的增量记录）。
 
 ### 6a 收口证据（2026-11-27，Claude Opus 5.5）
 
@@ -1852,7 +1852,7 @@ R22 收口：`affected-tests --list` scope line 为 **all tests: scripts/gate-fi
 | `packages/ext/src/plugin.ts` | 记录 `applyPromptTakeover` 实际注入的 agent 与字节，交给样式模块；样式 hook 注册在请求组装之后，源正文逐字发出。 |
 | `packages/ext/src/plugin-package-invocation.ts` | S-11：已启用包的 `defaults.agent` 在 setup 的 agent transform 里调 `editor.default`（尾巴不调，用户 `default_agent` 照常胜出），多包按 ext-store 键序，后者胜；该 agent 投影为 `mode:"all"`。主会话以包 agent 为助手时，沿同一 `prepared`/`bind` 注入正文、preload 与调用期规则；子会话仍用原 task scope。 |
 | `packages/ext/src/context-injection.ts` 与 inventory snapshot | 登记 Code Puppy 为 `output-style` 命令写的描述模板。 |
-| `docs/architecture/codepuppy-authority-registry.json`、`scripts/north-star-guard.sh`、`.claude/rules/adrs/ADR-047-opencode2-engine-generation.md`、`docs/architecture/modules.md` | 登记 plugin-output-style（新 L3，只接管 model-request.ts 的 fallback 标记）和 plugin-default-settings（L0，无接管）；UPSTREAM_EXCLUDES 精确加该单文件；ADR-047 追加一段 S-10/S-11；模块图加新 ext 模块一行。 |
+| `docs/architecture/codepuppy-authority-registry.json`、`scripts/north-star-guard.sh`、`docs/decisions/ADR-047-opencode2-engine-generation.md`、`docs/architecture/modules.md` | 登记 plugin-output-style（新 L3，只接管 model-request.ts 的 fallback 标记）和 plugin-default-settings（L0，无接管）；UPSTREAM_EXCLUDES 精确加该单文件；ADR-047 追加一段 S-10/S-11；模块图加新 ext 模块一行。 |
 | 测试：`src/shared/host-extension-package-contract/plugin-conversion.test.ts`、`packages/ext/src/plugin-host.test.ts`，`scripts/gate-files.tsv` 的精确条数 | 用例都加在原模块文件里，条数按机械同步改。 |
 
 ### 顺序

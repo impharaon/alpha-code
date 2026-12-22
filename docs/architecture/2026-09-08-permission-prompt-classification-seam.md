@@ -28,7 +28,7 @@ review_after: 2026-12-08
 **唯一「每一次授权提示都必经」的接缝是 `Permission.ask` 本身**
 (`packages/opencode/src/permission/index.ts:158`)—— 它是 v1 侧 `PermissionV1.Request` 的
 **唯一构造点**(`:182`)与 `permission.asked` 的**唯一发布点**(`:195`,全仓 grep 实测)。
-它已由 [ADR-038](../../.claude/rules/adrs/ADR-038-v1-permission-ask-deadline.md) 收编进 `UPSTREAM_EXCLUDES`,改它 **north-star 零成本、零新 ADR**(§4 实测)。
+它已由 [ADR-038](../../docs/decisions/ADR-038-v1-permission-ask-deadline.md) 收编进 `UPSTREAM_EXCLUDES`,改它 **north-star 零成本、零新 ADR**(§4 实测)。
 
 **v2 那一条通道呢?** 2026-09-09 补测(§9):**今天的桌面产品到不了它** —— 产品源码零 v2 会话发送、
 零 v2 审批建单,而共享渲染层那个运行时代次开关对 alpha 自己的引擎实测判 `v1`。所以 AC1 的「每个」
@@ -277,8 +277,8 @@ $ # 再往 11 个候选文件各加一行之后
 
 **控制组成立**:同一次同时被改动的 `session/tools.ts`、`tool/code-mode.ts`、`session/prompt.ts`、
 `tool/websearch.ts`、`permission/index.ts`、`plugin/index.ts` **没有被点名** —— 它们已在
-`UPSTREAM_EXCLUDES` 里([ADR-033](../../.claude/rules/adrs/ADR-033-permission-kernel-takeover.md) / [ADR-035](../../.claude/rules/adrs/ADR-035-websearch-tool-takeover.md) / [ADR-038](../../.claude/rules/adrs/ADR-038-v1-permission-ask-deadline.md) / [ADR-041](../../.claude/rules/adrs/ADR-041-tool-identity-ledger.md) 逐条收编)。
-`codepuppy-tool-policy-gate.ts` 走 [ADR-043](../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md) 谓词豁免,并被守卫**逐条打印**出来。
+`UPSTREAM_EXCLUDES` 里([ADR-033](../../docs/decisions/ADR-033-permission-kernel-takeover.md) / [ADR-035](../../docs/decisions/ADR-035-websearch-tool-takeover.md) / [ADR-038](../../docs/decisions/ADR-038-v1-permission-ask-deadline.md) / [ADR-041](../../docs/decisions/ADR-041-tool-identity-ledger.md) 逐条收编)。
+`codepuppy-tool-policy-gate.ts` 走 [ADR-043](../../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md) 谓词豁免,并被守卫**逐条打印**出来。
 
 | 候选接缝 | 每次授权提示必经? | 看得见目的地/载荷? | north-star 代价 |
 | --- | --- | --- | --- |
@@ -293,7 +293,7 @@ $ # 再往 11 个候选文件各加一行之后
 它是被 `OPENCODE_CONFIG_CONTENT` 注进引擎的**插件包**,方向是 ext → 引擎,引擎 import 不了它
 (这正是 `#1296`/`#1299` 采用「零依赖内容模块,ext 去 import」而不是反过来的原因)。
 ⇒ **票面「边界」一节写的「`packages/ext/src` 新增分类模块 + 接进 `permission.ask`」两半都要改**:
-分类模块要落在引擎 import 得到、且 north-star 自动豁免的地方 —— 按 [ADR-043](../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md),
+分类模块要落在引擎 import 得到、且 north-star 自动豁免的地方 —— 按 [ADR-043](../../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md),
 `packages/opencode/src/permission/alpha-*.ts` 是零仪式的那条路(与 `codepuppy-tool-policy.ts`、
 `codepuppy-managed-policy.ts` 同址同族)。
 

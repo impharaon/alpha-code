@@ -18,7 +18,7 @@ related_rules: [POSITIONING, GOALS, NON_GOALS, ARCHITECTURE, ADR-002, ADR-003, A
 
 > **状态**:v2(经 `/app:design-arch` Round1/Round2 多轮对抗后最终设计方案)
 > **日期**:2026-06-22
-> **配套决策**:[[ADR-014]](../../.claude/rules/adrs/ADR-014-extension-hub.md)
+> **配套决策**:[[ADR-014]](../../docs/decisions/ADR-014-extension-hub.md)
 > **演进记录**:初稿见 [extension-hub.md](extension-hub.md)(A 步草案);本文为权威设计(v2 瘦身后)
 > **北极星对账**:全程**只新增文件** + 写**用户/alpha 自有 config** + 走 **SDK**,零改 upstream → 冲突文件数 = 0 不破
 

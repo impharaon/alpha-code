@@ -11,7 +11,7 @@ review_after: 2027-02-08
 # alpha-code#1662 能力清点表(ADR-037 决策 3)
 
 本表是 [方案基线](2026-11-08-1662-opencode2-generation-switch-baseline.md) 的附件,对应票面 AC2。
-规矩来自 [ADR-037](../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md) 决策 3:
+规矩来自 [ADR-037](../../docs/decisions/ADR-037-engine-generation-switch-is-its-own-change.md) 决策 3:
 每格写「我们今天用的」(`origin/alpha` = `e56ae0c036` 的 `file:line`)→「OpenCode 2 里对应在哪」
 (只读检出 `/Users/tide/app/wt/opencode2-ref` = `upstream/dev` `adb0053d09` 的 `file:line`,下文写作 `v2:`)
 → 状态 → 处置。

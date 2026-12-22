@@ -24,7 +24,7 @@ last_reviewed: 2026-12-06
 
 - **性质**：0.3.2 正式包真机 QA 后的结构性修复，Wave 3，由总跟踪 `impharaon/alpha-work#303` 授权。产品可见行为的权威是已批规格，不另立规格。链接钉在 `4f8b08fdb0e7`：
   - [SPEC-desktop-ux-standardization v1](https://github.com/impharaon/alpha-code/blob/4f8b08fdb0e7/docs/specs/desktop-ux-standardization/spec.md)：AC-01（控件一致、四态可分、键盘可操作、禁用原因可读）、AC-02（四模块切换时左栏与主区一致）、AC-03（离开对话再回来，草稿、阅读位置、终端原样）、AC-05、AC-07（同一预览位置阅读）、AC-10（活动入口：取消结果真实、能回到来源）、AC-11（账户页额度与账单）、AC-12（缓存回收）、AC-13（搜索直达、关闭后可继续原工作）。frontmatter 的 `spec` 指向它。
-  - 架构：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)（四层单向、四级状态、隐藏的对话区保活）、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)（无头组件、唯一令牌源、机械棘轮门）、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md)（唯一预览、原生视图协调）。
+  - 架构：[ADR-056](../../../docs/decisions/ADR-056-frontend-sovereignty-and-module-graph.md)（四层单向、四级状态、隐藏的对话区保活）、[ADR-057](../../../docs/decisions/ADR-057-headless-design-system-and-ratchet-gate.md)（无头组件、唯一令牌源、机械棘轮门）、[ADR-058](../../../docs/decisions/ADR-058-native-view-coordinator-and-rich-blocks.md)（唯一预览、原生视图协调）。
   - 同期冻结设计：[DESIGN-v033-core-reliability](../v033-core-reliability/design.md)（Wave 0，已合入）、[DESIGN-v033-plugins-preview-office](../v033-plugins-preview-office/design.md)（Wave 1 + Wave 2，已冻结、未合入）。本设计不改它们的任何契约；碰到同一文件时，以它们合入后的代码为基底（§8）。
 - **覆盖票**（22 张；W3-A / W3-B 见 §8）：
 

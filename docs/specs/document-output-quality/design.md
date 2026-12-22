@@ -880,7 +880,7 @@ r6 待 owner 定：无。r6 不加用户步骤或限制：用户模板沿用宿�
 | 公式缓存合并保真、受影响且可重建透视表的刷新，以及图表新鲜度 | 小探针只证明上游迷你图保存边界；缓存合并器、保存前 rebuild 接线、图表缓存同步、LO 对各公式行为尚未实现；Excel 创建/重刷的不可重建透视表明确进入 diagnostics/remaining，不承诺已刷新 | 本票 R10/R11，不能把这部分写成已验证事实 |
 | 平台默认模型完成质量、自检实际发现问题与中文字体单段一致 | 原强模型 pilot 与配置可行性不等于默认模型和正式包；字体实值锁/四份产物尚待构建 | 已授权的小额模型测量决定 AC-01..03 是否修订；本票按原 AC 实施验证，不在设计任务执行 |
 | 固定文件的自有 release/HK 上线、真实国内续传 | 本次只读官方元数据，没有发布或实网下载 LO | §8 既有生产者；消费契约已冻结，不重开机制 |
-| ADR-014 决策 5 与新规格冲突 | `.claude/rules/adrs/ADR-014-extension-hub.md:22` 仍写旧的禁止再分发和重量理由 | 精确修订受保护条款须随批准输入交实施；无相邻规则清理 |
+| ADR-014 决策 5 与新规格冲突 | `docs/decisions/ADR-014-extension-hub.md:22` 仍写旧的禁止再分发和重量理由 | 精确修订受保护条款须随批准输入交实施；无相邻规则清理 |
 | r5：sandbox-exec 下的结论等同于生产 addon 围栏；真实引擎中 verify/render/recalc 都能成功 | F-21 只用了 sandbox-exec 加 pilot 副本，两者是同一份 SBPL；生产环境由 addon `sandbox_init` 装在 sidecar 上，子进程继承（F-19），两者等价属于推断 | §4.11 证明 1–3，由实施交付 |
 | r5：不带 `.app` 的运行时在正式下载（可能带 quarantine）与 Gatekeeper 下能照常执行；放在 Spotlight 索引的位置也不会被登记 | 探针副本来自 pilot，没有下载 quarantine；位置在 `/private/var/folders`，不是 Spotlight 索引的 `~/Library/Application Support`；`codesign` 通过只说明签名有效，不说明可执行。后者按构造推断：那里不存在可供登记的 `.app` 包 | §4.11 证明 5 按规定的观察条件在正式包下执行；若失败按 §5 平台缺口处理，不让用户关闭保护 |
 | r5 R1：默认 profile 拒绝行覆盖用户实际使用的 LibreOffice | 已验证的只有 TDF 发布版的默认 profile（bootstraprc `$SYSUSERCONFIG/LibreOffice/4`），并假设 home 路径不经符号链接。用户用 `-env:UserInstallation` 自定义的 profile、LibreOfficeDev 等其它构建的 profile 不在覆盖面内；App Store 沙盒版编译期关闭管道（`officeipcthread.cxx:671`），不受影响 | 对其它构建，`userInstallations` 是类型化的列表，需要时增加一项即可，不改契约；本轮不推测它们的路径。代码审查 R1（Codex gpt-6.1-sol xhigh，`7358658f18`，编排器采纳）：撤回「home 不经符号链接」的假设——LibreOffice 推算前解析软链，计划器改为按已存在前缀取真实路径（R1-1，真实样本为 HOME 经 `/tmp` 与 HOME 本身是软链两种，见 plan.md r5）；同一确切名字另加 `file-write-unlink` 拒绝，围栏内进程删不掉用户 LibreOffice 的活管道文件（R1-2，否则用户下次启动会另起实例） |

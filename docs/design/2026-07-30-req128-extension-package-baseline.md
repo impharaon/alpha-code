@@ -32,7 +32,7 @@ review_after: 2026-10-30
 
 > **⛔ 2026-08-03 owner 裁决（ADR-040）：本基线里所有 OpenCode Plugin 相关的内容整体作废。**
 >
-> 权威：[`ADR-040 扩展安装唯一形态是 Bundle`](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)。
+> 权威：[`ADR-040 扩展安装唯一形态是 Bundle`](../../docs/decisions/ADR-040-extension-package-taxonomy.md)。
 > **任何扩展安装都不得写入引擎的 `plugin[]`**；外部插件（Claude Code / OpenAI Codex）的正确落点是
 > **Bundle + 发布端适配器**，不是给每个 provider 加 profile。
 > 已执行的回滚：`alpha-code#825`（PR #831 行为层封死）、PR #833（合同层摘 profile，profile 集合回到

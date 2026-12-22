@@ -7,7 +7,7 @@ await $`bun ./scripts/build-fence-addon.ts`
 await $`bun ./scripts/build-package-manager-helper.ts`
 
 // Bundle @codepuppy/ext to self-contained ESM so the embedded Node server can load it
-// without resolving raw TS at runtime (see .claude/rules/DECISIONS.md ADR-006).
+// without resolving raw TS at runtime (see docs/decisions/DECISIONS.md ADR-006).
 await $`cd ../ext && bun run build`
 
 // `#1667`(#1662 L5,清点表 H2):与 prebuild 同一个 OpenCode 2 引擎包(上游 Node 构建配置 + engine/engine-embed.ts)。

@@ -19,7 +19,7 @@ last_reviewed: 2026-11-30
 
 - [impharaon/alpha-work:INT-upstream-upgrade-readiness I-45 @df6c891](https://github.com/impharaon/alpha-work/blob/df6c891263a267b0ceee0d0e9d38059a32e758ef/docs/intents/INT-upstream-upgrade-readiness.md#意图点)，owner U-21 批准数据、配置与存储独立方向。
 - 技术依据：[DESIGN-data-sovereignty-migration-i45](../../design/data-sovereignty-migration-i45.md)，输入基线 [@81f1ba64c6 §10](https://github.com/impharaon/alpha-code/blob/81f1ba64c6bc3195b99e4d8bed8126e69da123b0/docs/design/data-sovereignty-migration-i45.md#10-裁决与交接)。owner 2026-11-30 原话：**「全部按照你的推荐。」** 记录明确批准取代 ADR-047/R17、两处最小 L3，以及 §9 凭据引用改写后的降级代价；不等于批准本规格。
-- 长期决定：[ADR-053](../../../.claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md)。四层布局由 [S11 规格](../plugin-package-v2-and-config-4layer/spec.md)及其[设计](../plugin-package-v2-and-config-4layer/design.md)拥有。
+- 长期决定：[ADR-053](../../../docs/decisions/ADR-053-data-sovereignty-independent-roots.md)。四层布局由 [S11 规格](../plugin-package-v2-and-config-4layer/spec.md)及其[设计](../plugin-package-v2-and-config-4layer/design.md)拥有。
 
 ## 用户与范围
 

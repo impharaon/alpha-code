@@ -12,7 +12,7 @@ review_after: 2027-01-16
 
 # Contributing to design
 
-> 2026-12-04：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) 是现行前端架构权威；[统一规格 draft v0](../../specs/desktop-ux-standardization/spec.md) 与 Claude Opus 并行样张一起审批。下述 incumbent 优化要求不禁止 owner 已授权的绿地布局；旧 patterns/replacing-opencode 的 seam-only 描述不能覆盖新 ADR。
+> 2026-12-04：[ADR-056](../../../docs/decisions/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../docs/decisions/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../docs/decisions/ADR-058-native-view-coordinator-and-rich-blocks.md) 是现行前端架构权威；[统一规格 draft v0](../../specs/desktop-ux-standardization/spec.md) 与 Claude Opus 并行样张一起审批。下述 incumbent 优化要求不禁止 owner 已授权的绿地布局；旧 patterns/replacing-opencode 的 seam-only 描述不能覆盖新 ADR。
 
 Two rules are mandatory. They exist so design is always an informed **edit** of a
 known surface, produced with the right tool — never a blind, from-scratch redraw.

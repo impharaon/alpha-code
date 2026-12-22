@@ -11,6 +11,24 @@ review_after: 2027-05-09
 
 # Code Puppy 模块地图
 
+## 原生桌面职责与成功信号
+
+从[工作区](../../codepuppy-desktop/Cargo.toml)定位模块，按[依赖和属主](../../scripts/native-architecture/baseline/architecture.json)、[契约](../../scripts/native-architecture/baseline/contracts.json)和[公开入口](../../scripts/native-architecture/baseline/module-standards.json)查细节。局部目标从职责和可观察结果得出，不另设每包目标文件。下表描述分工，是否实际接通须看入口证据。
+
+| 入口 | 按什么边界修改和验证 |
+|---|---|
+| [桌面宿主](../../codepuppy-desktop/apps/desktop/src) | bootstrap 启动，composition 唯一装配，windows、navigation、commands、shell 管窗口与命令。bindings 转换动作，application 协调用例，runtime 监督任务与资源。追踪取消和释放 |
+| [功能页面](../../codepuppy-desktop/features) 与 [UI](../../codepuppy-desktop/crates/codepuppy-ui) | 通用控件与各产品入口分开。验证从界面动作到快照更新，包括不可用原因 |
+| [设置](../../codepuppy-desktop/crates/codepuppy-settings) 与 [存储](../../codepuppy-desktop/crates/codepuppy-storage) | 前者决定合并与写入，后者处理本地介质。验证保存、重开和失败恢复 |
+| [会话](../../codepuppy-desktop/crates/codepuppy-session) 与 [引擎](../../codepuppy-desktop/crates/codepuppy-engine) | 前者处理草稿、准入及消息投影，后者适配 OpenCode。验证发送、取消与对账 |
+| [其他领域和平台](../../codepuppy-desktop/crates) | account、models、cloud 管身份、目录和云操作。permissions、extensions、automation 管审批、扩展和调度。workspace、preview 管工作区与预览。platform 对接系统与外部网络。contracts 管共享无 I/O 类型。验证各自端口的输入、失败和回收 |
+
+按需执行 `bun scripts/native-architecture/impact.ts --module codepuppy-session --compact`。改变端口时检查调用与实现，跟踪未解析项。跨域判断回到[权威登记](codepuppy-authority-registry.json)和[工程约束](constraints.md)。
+
+## 同仓包与旧端实现参考
+
+以下 Electron、TypeScript、IPC 组织仅解释对应包，不能据此约束原生内部实现。
+
 同仓包一栏列出当前包清单里的依赖声明。具体运行路径见[架构概览](overview.md)；
 已从当前树移除的模块保留固定提交的历史入口。
 新增依赖须符合[架构约束](constraints.md)和[上游边界](upstream-integration.md)。
@@ -122,7 +140,7 @@ S-04 在 core 配置读取及技能 watcher/重扫的发布链选取文件修订
 
 `packages/util/src/codepuppy-execution.ts` 持有执行来源、不可伪造句柄、调用作用域和每个 Location 的档位判定入口。Core 的 Tool/Shell 与 Promise 适配器只向无命名空间的七个内置交互工具传递来源；内部 hooks 与其它工具清空来源。`packages/ext/src/policy/execution.ts` 绑定步骤与子代理的驱动档位，主进程 `network-egress-activity.ts` 独立核验根会话声明和无人值守身份。
 
-macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts`，所有子进程与 PTY 默认经过 `sandbox-exec -p`，profile 仅在内存/匿名管道传递。Environment 与构建期 FSUtil 替换统一选择原始实现或 `execution-file-client.ts` / `execution-file-worker.ts` 的内核沙盒文件端口；直接文件调用归属登记在 `scripts/execution-file-sites.tsv`。`server.ts` 重新规划、试编译范围后推送修订，新文件工作进程就绪才确认；旧进程保持原范围并继续运行。无沙盒命令仅恢复本次调用的用户代理环境，进程内联网工具仍使用现有策略代理。非 macOS 保留四档 agent 权限，未安装系统围栏与代理围栏。依据：[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)、[已批准设计](../design/safety-4tier-scheme-b.md)。
+macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts`，所有子进程与 PTY 默认经过 `sandbox-exec -p`，profile 仅在内存/匿名管道传递。Environment 与构建期 FSUtil 替换统一选择原始实现或 `execution-file-client.ts` / `execution-file-worker.ts` 的内核沙盒文件端口；直接文件调用归属登记在 `scripts/execution-file-sites.tsv`。`server.ts` 重新规划、试编译范围后推送修订，新文件工作进程就绪才确认；旧进程保持原范围并继续运行。无沙盒命令仅恢复本次调用的用户代理环境，进程内联网工具仍使用现有策略代理。非 macOS 保留四档 agent 权限，未安装系统围栏与代理围栏。依据：[ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)、[已批准设计](../design/safety-4tier-scheme-b.md)。
 
 桌面四层路径由 `packages/ui-mac/src/main/user-data-layout.ts` 的纯函数 `layoutPaths` 唯一派生；文件写入边界 `layer-file.ts` 复用原子文件原语并收紧到目录 `0700`、文件 `0600`。`codepuppy-secret-files.ts` 的 `credentialLayout` 分开 C1 拒读写清单和凭据表来源，旧来源根与迁移快照只参与保护，不进入凭据表。包级凭据按精确路径供扩展读取，不能代入 MCP 配置。
 
@@ -145,4 +163,4 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 
 `renderer/extensions/runtime-plugins.tsx` 复用现有 Dialog、Button 和通知样式，消费 main 的风险预览、运行状态与恢复动作；`extension-hub.tsx` 连接来源安装与原生启用，会话工作区挂载隔离通知。自动化历史仍使用专用自动化连接，不回落到交互实例。[批准组件与落地入口](../design/current/customization-center/components.md)；[运行验证与边界](../verification/opencode-js-runtime-plugins.md)。
 
-`packages/ui-mac/src/renderer/` 按 [ADR-056](../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md) 的四层单向图演进：`design-system/` → `services/`（只经 preload 转发 IPC，不持状态，不读 stores）+ `stores/`（window 级状态，可用 services）→ `features/` → `shell/`；方向由 `scripts/assert-frontend-design-system.ts` 判。其余目录（`codepuppy-ui/`、`sidebar/`、`extensions/` 等）是过渡实现，读的已是自有 stores/services 与原生 `@opencode/client`；冻结前端包、引擎适配器与 pin + 补丁已删除（`#1911`），迁移进度见 [桌面界面统一计划](../specs/desktop-ux-standardization/plan.md)。主窗口内原生视图（右栏预览、MCP 应用视图）的显隐与坐标只由 [`main/native-view-coordinator.ts`](../../packages/ui-mac/src/main/native-view-coordinator.ts) 决定：renderer 经 [`stores/native-view.ts`](../../packages/ui-mac/src/renderer/stores/native-view.ts) 认领唯一位置并上报模式与强模态，契约在 [`shared/native-view.ts`](../../packages/ui-mac/src/shared/native-view.ts)；独立外开的 HTML 预览窗口不受它管。
+`packages/ui-mac/src/renderer/` 按 [ADR-056](../../docs/decisions/ADR-056-frontend-sovereignty-and-module-graph.md) 的四层单向图演进：`design-system/` → `services/`（只经 preload 转发 IPC，不持状态，不读 stores）+ `stores/`（window 级状态，可用 services）→ `features/` → `shell/`；方向由 `scripts/assert-frontend-design-system.ts` 判。其余目录（`codepuppy-ui/`、`sidebar/`、`extensions/` 等）是过渡实现，读的已是自有 stores/services 与原生 `@opencode/client`；冻结前端包、引擎适配器与 pin + 补丁已删除（`#1911`），迁移进度见 [桌面界面统一计划](../specs/desktop-ux-standardization/plan.md)。主窗口内原生视图（右栏预览、MCP 应用视图）的显隐与坐标只由 [`main/native-view-coordinator.ts`](../../packages/ui-mac/src/main/native-view-coordinator.ts) 决定：renderer 经 [`stores/native-view.ts`](../../packages/ui-mac/src/renderer/stores/native-view.ts) 认领唯一位置并上报模式与强模态，契约在 [`shared/native-view.ts`](../../packages/ui-mac/src/shared/native-view.ts)；独立外开的 HTML 预览窗口不受它管。

@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from adr import GUIDES
+from adr import ENTRIES, GUIDES
 
 source = Path(__file__).resolve().parents[1]
 
@@ -33,14 +33,22 @@ def exercise(root):
         finally:
             path.write_text(before)
 
-    for folder in (".claude/rules", "docs/decisions"):
+    for folder in ("docs/decisions",):
         shutil.copytree(source / folder, root / folder)
     for spec in [*map(Path, GUIDES), *(p.relative_to(source) for p in (source / "docs/specs").glob("*/spec.md"))]:
         (root / spec).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / spec, root / spec)
-    for name in ("AGENTS.md", "CLAUDE.md"):
+    for name in ENTRIES:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, root / name)
     cli("--check")
+    native = json.loads(cli("--scope", "native"))
+    engine = json.loads(cli("--scope", "engine"))
+    union = json.loads(cli("--scope", "native", "--scope", "engine"))
+    if union != {**native, **engine} or not (native.keys() - engine.keys() and engine.keys() - native.keys()):
+        raise RuntimeError("scoped clauses must form a lossless union")
+    cli("--scope", "native", "--scope", "engine", "--require", "ADR-038#deadline")
+    cli("--scope", "engine", "--scope", "native", "--require", "ADR-019#global-root", reject="retired")
     for ident in ("ADR-003", "ADR-020", "ADR-031", "ADR-004", "ADR-047", "ADR-019",
                   "ADR-019#global-root", "ADR-038", "ADR-999"):
         cli("--scope", "native", "--require", ident, reject=ident)
@@ -74,18 +82,28 @@ def exercise(root):
            lambda s: s.replace("status: approved", "status: draft"), "SPEC-opencode-js-runtime-plugins")
     mutate(agents, lambda s: s+"\nRequire ADR-003.\n", "ADR-003")
     mutate(root / "CLAUDE.md", lambda s: s+"\n必须执行 ADR-028#receipt。\n", "ADR-028#receipt")
-    rules = root / ".claude/rules"
-    mutate(rules / "NON_GOALS.md", lambda s: s+"\nFollow [old](adrs/ADR-020-frontend-freeze.md).\n", "ADR-020")
+    rules = root / "docs/decisions"
+    mutate(root / "CLAUDE.md", lambda _: "# No import", "CLAUDE.md")
+    mutate(root / "codepuppy-desktop/features/AGENTS.md", lambda s: s+"\nUse ADR-020.\n", "ADR-020")
+    mutate(root / "codepuppy-desktop/AGENTS.md", lambda _: "x", "codepuppy-desktop/AGENTS.md")
+    mutate(root / "docs/architecture/constraints.md", lambda s: s+"\nUse ADR-020.\n", "ADR-020")
+    duplicate = root / ".claude/rules/adrs/ADR-003-old.md"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text("archived copy")
+    cli("--check", reject="ADR-003-old.md")
+    duplicate.unlink()
+    mutate(rules / "ADR-040-host-code-amendment.md", lambda s: s.replace("status: proposed", "status: accepted"), "ADR-040")
+    mutate(root / "GOALS.md", lambda s: s+"\nFollow [old](adrs/ADR-020-frontend-freeze.md).\n", "ADR-020")
     mutate(agents, lambda s: s.replace("scripts/adr.py", "missing"), "AGENTS.md")
     mutate(rules / "DECISIONS.md", lambda s: s.replace("partially_superseded", "accepted"), "DECISIONS.md")
     mutate(root / "docs/decisions/adr-registry.json", lambda _: "{}", "adr-registry.json")
-    old = next((rules / "adrs").glob("ADR-003-*.md"))
+    old = next(rules.glob("ADR-003-*.md"))
     mutate(old, lambda s: s.replace(':"ADR-016"', ':"ADR-003"'), "cycle", "--write")
     mutate(old, lambda s: s.replace(':"ADR-016"', ':"ADR-999"'), "ADR-999", "--write")
     mutate(old, lambda s: s.replace(':"ADR-016"', ':"ADR-031"'), "ADR-031", "--write")
     mutate(old, lambda s: s.replace("status: superseded", "status: accepted"), "ADR-003", "--write")
-    mutate(old, lambda s: s.replace("paths:", "old_paths:"), "ADR-003", "--write")
-    partial = next((rules / "adrs").glob("ADR-019-*.md"))
+    mutate(old, lambda s: s.replace('kind: adr', 'kind: adr\npaths: []'), "ADR-003", "--write")
+    partial = next(rules.glob("ADR-019-*.md"))
     mutate(partial, lambda s: s.replace('"global-root":', '"project":'), "ADR-019", "--write")
     # A legitimate historical explanation may mention a retired predecessor.
     old.write_text(old.read_text()+"\n历史依据 ADR-003。\n")

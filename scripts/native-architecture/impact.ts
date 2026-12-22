@@ -686,6 +686,18 @@ function argument(args: string[], name: string) {
   return idx === -1 ? undefined : args[idx + 1]
 }
 
+function compactPort(result: PortImpact, workspace: string | undefined) {
+  const { query, symbol, revision, definition, consumer, provider, contracts, tests, difference, fallback } = result
+  return {
+    query, symbol, revision,
+    definition: definition && { package: definition.package, at: definition.at, definesMember: definition.definesMember },
+    consumer, provider, contracts, difference, fallback,
+    composition: result.composition, implementers: result.implementers,
+    tests: [...new Set(tests.map(test => test.command))],
+    fullQuery: ["bun", "scripts/native-architecture/impact.ts", "--port", query, ...(workspace ? ["--workspace", workspace] : [])],
+  }
+}
+
 if (import.meta.main) {
   const args = Bun.argv.slice(2)
   const inputs = await loadInputs()
@@ -697,9 +709,11 @@ if (import.meta.main) {
   const port = argument(args, "--port")
   const module = argument(args, "--module")
   const diff = argument(args, "--diff")
-  assert(port || module || diff, "Usage: bun scripts/native-architecture/impact.ts --port <crate>::<Trait>[::<method>] | --module <crate> | --diff <git-ref> [--workspace <dir>]")
+  assert(port || module || diff, "Usage: bun scripts/native-architecture/impact.ts --port <crate>::<Trait>[::<method>] | --module <crate> | --diff <git-ref> [--workspace <dir>] [--compact]")
   const result = port ? analyzePort(model, port)
     : module ? analyzeModule(model, module)
     : classifyChange(readRevisionSources(repoRoot, diff!, workspaceRel), model.files, inputs)
-  console.log(JSON.stringify({ cargoMetadata, ...result }, null, 2))
+  const compact = args.includes("--compact")
+  const output = compact && "symbol" in result ? compactPort(result, argument(args, "--workspace")) : result
+  console.log(JSON.stringify({ cargoMetadata, ...output }, null, compact ? undefined : 2))
 }

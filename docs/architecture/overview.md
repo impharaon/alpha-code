@@ -48,6 +48,6 @@ placed in tracked documentation.
 - Frontend route and non-route composition:
   [`frontend-surfaces.md`](frontend-surfaces.md).
 - Upstream ownership and synchronization: [`upstream-integration.md`](upstream-integration.md).
-- Durable decisions: `.claude/rules/adrs/` indexed by
-  [`.claude/rules/DECISIONS.md`](../../.claude/rules/DECISIONS.md).
+- Durable decisions: `docs/decisions/` indexed by
+  [`docs/decisions/DECISIONS.md`](../../docs/decisions/DECISIONS.md).
 - Active delivery: GitHub Issues and Alpha Delivery.

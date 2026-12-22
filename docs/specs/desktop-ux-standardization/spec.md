@@ -20,7 +20,7 @@ last_reviewed: 2026-12-04
 - [impharaon/alpha-work:INT-desktop-ux-standardization I-01～I-14](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/INT-desktop-ux-standardization.md)，[U-03 / U-04 / U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)，2026-12-04 owner 批准完整规格、样张与 `v0.3.2` 全量实施。
 - [impharaon/alpha-work:INT-frontend-authority-architecture I-01～I-04 / U-01](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)，2026-11-30 批准前端唯一权威及结构化重构。
 - [讨论 P-01～P-04 与三模型审查收据](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/discussions/INT-desktop-ux-standardization.md)，继承其中已核的底座先行、设置保存与产物保留结论。
-- 架构决定：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md)。技术边界见 [设计文档](design.md)。
+- 架构决定：[ADR-056](../../../docs/decisions/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../docs/decisions/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../docs/decisions/ADR-058-native-view-coordinator-and-rich-blocks.md)。技术边界见 [设计文档](design.md)。
 
 ## 用户与范围
 

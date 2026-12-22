@@ -118,7 +118,7 @@ gate run
   任何一次不在白名单里的合法上游改动,都会让这道门在**每个 PR** 上恒红(`#754` 那一类)。
   行为判据(造真的上游改动、跑守卫本体、断言它真的点名)在
   `packages/ui-mac/src/main/north-star-guard.test.ts`。
-- **UPSTREAM_PATHS 里住着的 alpha 自有文件,由一条结构性谓词识别**([`ADR-043`](../../.claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md),`#1085`)。
+- **UPSTREAM_PATHS 里住着的 alpha 自有文件,由一条结构性谓词识别**([`ADR-043`](../../docs/decisions/ADR-043-alpha-owned-files-under-upstream-paths.md),`#1085`)。
   一批**从来不是上游的**文件必须住在上游包目录里(引擎侧闸门测试要 import 被测模块、
   `packages/schema/src/tool-identity.ts` 是 `ToolAliasLedger` 本体、ADR-033 收编带进来两条迁移)。
   它们落地那一次是 `A`、不触发 `--diff-filter=DMR`;**但只有那一次** —— 进了 `origin/alpha` 之后

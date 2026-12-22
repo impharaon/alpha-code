@@ -14,9 +14,9 @@ review_after: 2027-02-08
 第一到第四节;验证计划(ADR-037 决策 4)、撤回方案(AC5)、待 owner 裁决、方案疑点在第五到第八节。附件:
 
 - [能力清点表](2026-11-08-1662-opencode2-capability-inventory.md)(AC2,ADR-037 决策 3);
-- 新 ADR 草案 [ADR-047](../../.claude/rules/adrs/ADR-047-opencode2-engine-generation.md)(`status: proposed`,取代 ADR-036)。
+- 新 ADR 草案 [ADR-047](../../docs/decisions/ADR-047-opencode2-engine-generation.md)(`status: proposed`,取代 ADR-036)。
 
-管辖本票的既有裁决:[ADR-037](../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md)
+管辖本票的既有裁决:[ADR-037](../../docs/decisions/ADR-037-engine-generation-switch-is-its-own-change.md)
 (独立票 / 独立 PR / 独立 ADR / 能力清点 / 端到端判据 / 禁止半代次)、ADR-005(fork + 只增不改)、
 ADR-029(主权阶梯 L0–L3)、ADR-034(前端 pin + SOT 补丁)、ADR-041 / ADR-043 / ADR-044(接管与 alpha 自有文件判定)、
 [upstream-integration.md](../architecture/upstream-integration.md)、[ci.md](../runbooks/ci.md) §4 第 3 条(受审上游集成 = 真合并提交)。

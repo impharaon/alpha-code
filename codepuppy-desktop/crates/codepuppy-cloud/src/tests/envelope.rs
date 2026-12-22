@@ -173,6 +173,35 @@ fn a_model_asks_about_a_clip_it_names_by_its_path() {
 }
 
 #[test]
+fn a_clip_is_uploaded_whole_and_a_part_of_it_is_asked_about_in_words() {
+    use codepuppy_contracts::primitives::Sha256Digest;
+    let asked = |range: Value| {
+        let mut input = json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": "q" });
+        input["range"] = range;
+        CloudToolCall::from_model_input(FirstPartyCloudTool::VideoUnderstand, &serde_json::to_vec(&input).unwrap())
+            .unwrap()
+    };
+    let clip = b"clip";
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), Sha256Digest::hash_bytes(clip));
+    for (range, question) in
+        [(json!(null), "q"), (json!({ "startMs": 5, "endMs": 40 }), "Only from 5 ms to 40 ms of the video: q")]
+    {
+        let call = asked(range).with_clip(clip, 40).unwrap();
+        let planned = plan(&call, &consents).unwrap();
+        let body: Value = serde_json::from_slice(planned.body()).unwrap();
+        let whole = json!({ "start_ms": 0, "end_ms": 40 });
+        assert_eq!(body, json!({ "schema_version": 1, "question": question, "source_range": whole }));
+        assert_eq!(planned.uploads(), [UploadIntent { digest: Sha256Digest::hash_bytes(clip), byte_size: 4 }]);
+        assert_eq!(plan(&call, &UploadConsentLedger::new()), Err(DomainError::UploadConsentMissing));
+    }
+    let beyond = asked(json!({ "startMs": 5, "endMs": 41 })).with_clip(clip, 40);
+    assert_eq!(beyond.unwrap_err().code, "invalid-input");
+    let unread = asked(json!(null));
+    assert_eq!(plan(&unread, &consents), Err(DomainError::InvalidCall), "without its clip it does not leave");
+}
+
+#[test]
 fn model_input_becomes_the_call_of_its_tool() {
     let call = |tool, input: Value| CloudToolCall::from_model_input(tool, &serde_json::to_vec(&input).unwrap());
     let code = |tool, input| call(tool, input).unwrap_err().code;

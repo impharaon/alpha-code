@@ -73,6 +73,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
         generation: EngineGeneration::new(1),
         account_epoch: AccountEpoch::new(2),
         bootstrap,
+        egress_credential: None,
         package_manager_environment: PackageManagerEnvironment::default(),
         credentials: credentials("first-key"),
         fence_required: false,

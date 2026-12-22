@@ -6,6 +6,7 @@ pub mod clock;
 pub mod credentials;
 pub mod crypto;
 pub mod data_root;
+mod ed25519;
 pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
@@ -30,6 +31,7 @@ pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
     xdg_environment,
 };
+pub use ed25519::Ed25519Verifier;
 pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,

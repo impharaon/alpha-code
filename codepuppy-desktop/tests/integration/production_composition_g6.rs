@@ -22,11 +22,12 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, DiscoveredEndpoints, Edition, ProcessEndpointOverrides};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
@@ -38,10 +39,11 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
-use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
-use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
+use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
@@ -60,7 +62,10 @@ use codepuppy_engine::{
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, directory_identity, host_target};
+use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
+use codepuppy_platform::{
+    EgressProxyHost, EgressTarget, HostTarget, ProxyFence, PtySessionSpec, PtySize, directory_identity, host_target,
+};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
@@ -68,7 +73,7 @@ use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::WorkspaceFsPorts;
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::ApprovalAnswer;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use fixtures::endpoint;
@@ -812,7 +817,7 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         let lines = spec.seatbelt_profile.as_ref()?.lines().filter(|line| line.contains("allow network-outbound"));
         Some(lines.map(str::to_owned).collect())
     };
-    let mut ports = Vec::new();
+    let (mut ports, mut credentials) = (Vec::new(), Vec::new());
     for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
         let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
@@ -828,8 +833,10 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         }
         assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
         ports.push(port);
+        credentials.push(spec.egress_credential.expect("the engine is given what its proxy asks for"));
     }
     assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
+    assert_ne!(credentials[0], credentials[1], "and a credential of its own");
     let interactive = egress.proxy(EnginePurpose::Interactive);
     assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
 
@@ -840,6 +847,167 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
     assert_eq!(late.code.as_str(), "engine-start-superseded");
     assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+}
+
+/// Every destination is the server of the test: nothing leaves this computer.
+struct ToTestServer {
+    upstream: TcpListener,
+    dialled: Mutex<Vec<String>>,
+}
+
+impl EgressDialer for ToTestServer {
+    fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        self.dialled.lock().unwrap().push(target.authority());
+        TcpStream::connect(self.upstream.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+/// The proxy of Production knows the engine it was opened for by the credential that engine was
+/// started with, for as long as the account is the same. The engine reaches what the user or the
+/// application set up without a question; everything else waits for a card.
+#[test]
+fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest() {
+    let (root, outside) = (TempRoot::new("g6-way-out", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let process_endpoints = ProcessEndpointOverrides {
+        platform: Some("https://platform.example.test".into()),
+        ..ProcessEndpointOverrides::default()
+    };
+    let seams = HostSeams { egress_listener: Some(desk), process_endpoints, ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let custom = json!({ "v": 1, "providers": [
+        { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
+          "models": ["m"] },
+    ] });
+    let notes = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "notes", "transport": "streamable-http",
+        "url": ["https://notes.example.test/mcp"] });
+    let snapshot = json!({ "v": 1, "packages": [{ "entries": [{ "entry": notes }] }] });
+    let write = |path: &Path, document: &Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, document.to_string()).unwrap();
+    };
+    let composition = composed.composition.clone();
+    write(composition.custom_providers.path(), &custom);
+    let host = composed.desktop_host(outside.config());
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    // The host publishes what its ledger holds as it restores; this is a connector installed since.
+    write(composition.runtime_snapshot.path(), &snapshot);
+    host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
+
+    let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+    let way_out = |epoch: AccountEpoch| {
+        let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
+        egress.way_out(&EngineStart { purpose, account_epoch: epoch, generation, cancel }).unwrap().unwrap()
+    };
+    let connect = |out: &WayOut, authority: &str| {
+        let mut client = TcpStream::connect(("127.0.0.1", out.port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let bearer = out.credential.expose_secret();
+        write!(
+            client,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n"
+        )
+        .unwrap();
+        client
+    };
+    let status = |client: &mut TcpStream| {
+        let mut head = [0; 12];
+        client.read_exact(&mut head).unwrap_or_else(|error| panic!("{error} after {:?}", dialer.dialled));
+        String::from_utf8(head.to_vec()).unwrap()
+    };
+    let engine = way_out(host.account_snapshot().unwrap().epoch);
+    let set_up =
+        ["registry.npmjs.org:443", "platform.example.test:443", "relay.example.test:8443", "notes.example.test:443"];
+    for authority in set_up {
+        assert_eq!(status(&mut connect(&engine, authority)), "HTTP/1.1 200", "{authority}");
+    }
+    assert_eq!(*dialer.dialled.lock().unwrap(), set_up);
+    host.poll_background();
+    assert!(host.pending_approvals().is_empty(), "nobody was asked about what was set up");
+
+    // The same hosts on another port were not set up, nor was anything else.
+    let mut held = connect(&engine, "relay.example.test:443");
+    poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
+    assert_eq!(dialer.dialled.lock().unwrap().len(), set_up.len(), "nothing is dialled before the answer");
+    refresh(&mut rt);
+    host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)).unwrap();
+    assert_eq!(status(&mut held), "HTTP/1.1 200");
+
+    let guessed = WayOut { credential: Redacted::new("0".repeat(64)), ..engine.clone() };
+    assert_eq!(status(&mut connect(&guessed, set_up[0])), "HTTP/1.1 407");
+    egress.account_changed(AccountEpoch::new(9));
+    assert_eq!(status(&mut connect(&engine, set_up[0])), "HTTP/1.1 407", "its account is gone");
+}
+
+/// The terminal of Production is a real shell in the folder it was opened in: it writes there, and it
+/// leaves this computer through the policy proxy. Where the system can fence it, it does not write in
+/// the data root and cannot read the credentials there. A data clear ends it and the next one opens.
+#[test]
+fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_a_clear() {
+    let (root, outside) = (TempRoot::new("g6-terminal", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hangs_up = upstream.try_clone().unwrap();
+    std::thread::spawn(move || while hangs_up.accept().is_ok() {});
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let seams = HostSeams { egress_listener: Some(desk), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let pty = composed.environment.pty.clone().expect("Production runs terminals");
+    let layout = &composed.composition.layout;
+    let secret = layout.path(LayoutKey::Credentials).join("kept.json");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, "seen=secret.").unwrap();
+
+    let run = |lease: u64, script: &str| -> String {
+        let lease = ResourceLease {
+            lease_id: LeaseId::new(lease),
+            owner: LeaseOwner::Application,
+            generation: LeaseGeneration::new(1),
+        };
+        let spec = PtySessionSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            working_dir: outside.folder.path.clone(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            size: PtySize { columns: 200, rows: 24 },
+        };
+        let session = pty.open(&lease, &spec).unwrap();
+        let (mut text, until) = (String::new(), Instant::now() + Duration::from_secs(20));
+        while !text.contains("done=1.") {
+            assert!(Instant::now() < until, "{text}");
+            for chunk in pty.take_output(session).unwrap() {
+                text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        text
+    };
+    let stray = layout.root().join("stray");
+    let text = run(
+        1,
+        &format!(
+            "echo here > note; echo there > '{}'; cat '{}'; curl -sS -m 10 https://registry.npmjs.org/; echo done=1.; sleep 60",
+            stray.display(),
+            secret.display(),
+        ),
+    );
+    assert_eq!(std::fs::read_to_string(outside.folder.path.join("note")).unwrap(), "here\n", "{text}");
+    if cfg!(target_os = "macos") {
+        assert!(!stray.exists() && !text.contains("seen=secret."), "{text}");
+    }
+    assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
+
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    run(2, "echo done=1.");
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
 }
 
 /// An engine calls models as the account it is started for, and as no other: its platform route and

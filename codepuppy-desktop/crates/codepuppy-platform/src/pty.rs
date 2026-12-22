@@ -111,9 +111,9 @@ pub trait PtySupervisor: Send + Sync {
     /// the calling thread, which may be the one that draws.
     fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError>;
 
-    /// Ends every session, those still ending after a release included, for the end of the
-    /// application. Waits until `deadline` at most and returns how many may still have a process
-    /// running then.
+    /// Ends every session, those still starting or ending included. Waits until `deadline` at most and
+    /// returns how many may still have a process running then. Nothing opens while the ones it met end;
+    /// what is opened later is a session like any other, as after a data clear.
     fn shutdown(&self, deadline: Instant) -> usize;
 }
 
@@ -139,10 +139,20 @@ const DROP_TIMEOUT: Duration = Duration::from_secs(3);
 const BOOT: &str = r#"trap - HUP INT QUIT TERM TSTP TTIN TTOU; unset SCRIPT OLDPWD
 /bin/stty rows "$1" cols "$2" 2>/dev/null; shift 2; exec "$@""#;
 
-/// The fence a session in this directory starts under, decided anew for every session: the folders
-/// the user granted may have changed since the last one. `None` says that no fence of this system
-/// applies; it is the caller's decision and never a fallback of the supervisor.
-pub type SessionFence = dyn Fn(&Path) -> Result<Option<CompiledSeatbeltProfile>, PtyError> + Send + Sync;
+/// What a session in one directory runs under.
+#[derive(Clone, Default)]
+pub struct SessionTerms {
+    /// `None` says that no fence of this system applies; it is the caller's decision and never a
+    /// fallback of the supervisor.
+    pub fence: Option<CompiledSeatbeltProfile>,
+    /// Variables beside those of the session's own spec: its way to the network, whose values are
+    /// secrets.
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// Decides the terms of a session in this directory, anew for every session: the folders the user
+/// granted may have changed since the last one.
+pub type SessionFence = dyn Fn(&Path) -> Result<SessionTerms, PtyError> + Send + Sync;
 
 /// The user's interactive shell in `working_dir`. The desktop's environment may hold credentials of
 /// its own, so only what a shell needs passes; the user's profile sets the rest.
@@ -524,8 +534,23 @@ struct Sessions {
     ending: usize,
     /// Sessions that were ended without confirming that nothing of them runs.
     unconfirmed: usize,
-    /// Set by a shutdown: nothing opens any more, and what is still ending is killed by then.
+    /// Set by a shutdown until all it met has ended: nothing opens, and what still ends is killed by
+    /// then.
     closed: Option<Instant>,
+}
+
+impl Sessions {
+    /// Sessions that are starting or ending.
+    fn busy(&self) -> usize {
+        self.opening.len() + self.ending
+    }
+
+    /// Lets sessions open again once a shutdown has nothing left to end.
+    fn settle(&mut self) {
+        if self.busy() == 0 {
+            self.closed = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -550,6 +575,7 @@ impl Shared {
             let mut sessions = locked(&shared.sessions);
             sessions.ending -= 1;
             sessions.unconfirmed += usize::from(!ended);
+            sessions.settle();
             drop(sessions);
             shared.changed.notify_all();
         };
@@ -557,6 +583,7 @@ impl Shared {
             // The session went with the thread that could not start, which killed its leader only.
             sessions.ending -= 1;
             sessions.unconfirmed += 1;
+            sessions.settle();
         }
     }
 }
@@ -580,9 +607,7 @@ impl std::fmt::Debug for SystemPtySupervisor {
 impl SystemPtySupervisor {
     /// A supervisor whose sessions each start under what `fence` decides for their directory
     /// (ADR-051#sandbox: a terminal never lifts the fence by itself).
-    pub fn new(
-        fence: impl Fn(&Path) -> Result<Option<CompiledSeatbeltProfile>, PtyError> + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(fence: impl Fn(&Path) -> Result<SessionTerms, PtyError> + Send + Sync + 'static) -> Self {
         Self { fence: Box::new(fence), shared: Arc::default() }
     }
 
@@ -591,8 +616,10 @@ impl SystemPtySupervisor {
     }
 
     fn start(&self, spec: &PtySessionSpec) -> Result<Session, PtyError> {
-        let fence = (self.fence)(&spec.working_dir)?;
-        Session::start(spec, fence.as_ref()).map_err(|error| PtyError::Spawn(error.kind()))
+        let SessionTerms { fence, env } = (self.fence)(&spec.working_dir)?;
+        let env = spec.env.iter().cloned().chain(env).collect();
+        let spec = PtySessionSpec { env, ..spec.clone() };
+        Session::start(&spec, fence.as_ref()).map_err(|error| PtyError::Spawn(error.kind()))
     }
 }
 
@@ -624,6 +651,7 @@ impl PtySupervisor for SystemPtySupervisor {
                 Err(PtyError::Spawn(io::ErrorKind::Interrupted))
             }
         };
+        sessions.settle();
         drop(sessions);
         self.shared.changed.notify_all();
         opened
@@ -694,9 +722,10 @@ impl PtySupervisor for SystemPtySupervisor {
             self.shared.end(&mut sessions, session, SHUTDOWN_GRACE);
         }
         loop {
-            let busy = sessions.opening.len() + sessions.ending;
+            let busy = sessions.busy();
             let left = deadline.saturating_duration_since(Instant::now());
             if busy == 0 || left.is_zero() {
+                sessions.settle();
                 return busy + sessions.unconfirmed;
             }
             let waited = self.shared.changed.wait_timeout(sessions, left);
@@ -806,7 +835,7 @@ mod tests {
         }
 
         fn supervisor() -> SystemPtySupervisor {
-            SystemPtySupervisor::new(|_| Ok(None))
+            SystemPtySupervisor::new(|_| Ok(SessionTerms::default()))
         }
 
         fn shell(args: &[&str]) -> PtySessionSpec {
@@ -933,8 +962,6 @@ mod tests {
 
             assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
             assert!(!runs(shell_two) && !runs(job_two), "a shutdown reports none left only when none is");
-            let late = terminals.open(&lease(3), &shell(&[]));
-            assert_eq!(late, Err(PtyError::Spawn(io::ErrorKind::Interrupted)));
         }
 
         #[test]
@@ -994,7 +1021,7 @@ mod tests {
             let terminals = Arc::new(SystemPtySupervisor::new(move |_| {
                 arrived.lock().unwrap().send(()).unwrap();
                 wait.lock().unwrap().recv().unwrap();
-                Ok(None)
+                Ok(SessionTerms::default())
             }));
             let opener = Arc::clone(&terminals);
             let opening = thread::spawn(move || opener.open(&lease(1), &shell(&[])));
@@ -1003,6 +1030,33 @@ mod tests {
             let_go.send(()).unwrap();
             assert_eq!(opening.join().unwrap(), Err(PtyError::Spawn(io::ErrorKind::Interrupted)));
             assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+        }
+
+        #[test]
+        fn a_shutdown_ends_what_starts_meanwhile_and_terminals_open_again_afterwards() {
+            let (arrived, at_the_fence) = channel();
+            let (let_go, wait) = channel::<()>();
+            let (arrived, wait) = (Mutex::new(arrived), Mutex::new(wait));
+            let terminals = Arc::new(SystemPtySupervisor::new(move |_| {
+                arrived.lock().unwrap().send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+                Ok(SessionTerms::default())
+            }));
+            let opener = Arc::clone(&terminals);
+            let opening = thread::spawn(move || opener.open(&lease(1), &shell(&[])));
+            at_the_fence.recv().unwrap();
+            assert_eq!(terminals.shutdown(Instant::now()), 1, "one still starts");
+            let interrupted = Err(PtyError::Spawn(io::ErrorKind::Interrupted));
+            assert_eq!(terminals.open(&lease(2), &shell(&[])), interrupted, "nothing joins what is being ended");
+            let_go.send(()).unwrap();
+            assert_eq!(opening.join().unwrap(), interrupted);
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+
+            let_go.send(()).unwrap();
+            let session = terminals.open(&lease(3), &shell(&["-c", "echo again=1.; sleep 60"])).unwrap();
+            read_until(&terminals, session, &mut 0, |text| text.contains("again=1."));
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+            assert_eq!(terminals.take_output(session), Err(PtyError::UnknownSession));
         }
 
         #[test]
@@ -1040,13 +1094,15 @@ mod tests {
                     loopback_egress_proxy_port: None,
                     unix_sockets: Vec::new(),
                 };
-                compile_seatbelt_profile(&spec).map(Some).map_err(|_| PtyError::Spawn(io::ErrorKind::InvalidInput))
+                let fence = compile_seatbelt_profile(&spec);
+                let fence = fence.map_err(|_| PtyError::Spawn(io::ErrorKind::InvalidInput))?;
+                Ok(SessionTerms { fence: Some(fence), env: vec![("WAY_OUT".into(), "proxy".into())] })
             });
-            let write = format!("echo a > note; echo b > '{}'; echo done=1.", outside_file.display());
+            let write = format!("echo $WAY_OUT > note; echo b > '{}'; echo done=1.", outside_file.display());
             let spec = PtySessionSpec { working_dir: inside.clone(), ..shell(&["-c", &write]) };
             let session = terminals.open(&lease(1), &spec).unwrap();
             let text = read_until(&terminals, session, &mut 0, |text| text.contains("done=1."));
-            assert_eq!(std::fs::read_to_string(inside.join("note")).unwrap(), "a\n", "{text}");
+            assert_eq!(std::fs::read_to_string(inside.join("note")).unwrap(), "proxy\n", "{text}");
             assert!(!outside_file.exists(), "{text}");
             assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
             std::fs::remove_dir_all(&base).unwrap();

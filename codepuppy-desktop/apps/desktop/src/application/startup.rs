@@ -385,9 +385,13 @@ impl DesktopHost {
             .engine
             .as_ref()
             .map_or_else(ShutdownReport::default, |engine| engine.registry().shutdown_and_drain(left));
-        let terminals = core.workspace.pty.as_ref().map_or(0, |pty| pty.shutdown(deadline));
+        let terminals = core.workspace.pty.clone();
+        let end_terminals = || terminals.as_ref().map_or(0, |pty| pty.shutdown(deadline));
+        end_terminals();
         core.finish_lanes(deadline);
         core.stop_lanes(deadline);
+        // A lane may have opened one that was asked for before.
+        let terminals = end_terminals();
         ShutdownReport {
             owned_children_remaining: engines.owned_children_remaining + terminals,
             // Asked again: what landed while another lane was waited for is confirmed too.

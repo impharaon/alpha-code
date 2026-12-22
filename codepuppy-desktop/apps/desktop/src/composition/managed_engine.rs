@@ -38,8 +38,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::byok_adapter;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
-    xdg_environment,
+    HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
@@ -49,7 +48,7 @@ use super::egress::EngineEgress;
 use super::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
-use super::local::granted_write_locations;
+use super::local::data_root_fence;
 use super::{CompositionError, PlatformWriteHardening};
 use crate::runtime::{StartFailure, StopReport};
 
@@ -68,10 +67,6 @@ const STANDALONE_CONFIG: &str = ".config/opencode";
 /// what stands before the id of a custom endpoint. A built-in provider has its own name.
 const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
 const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
-
-/// The system's temporary folders, which the engine and the tools it runs write (rows W11 and W12
-/// of `packages/ui-mac/src/main/process-fence-profile.ts`).
-const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
 // ── the installation ─────────────────────────────────────────────────────────────────────────
 
@@ -363,25 +358,13 @@ impl ManagedEngineActivator {
     /// and the credential files are out of reach (ADR-051#sandbox). `proxy_port` is the one way to
     /// the network.
     fn fence_profile(&self, prepared: &Prepared, proxy_port: Option<u16>) -> Result<String, StartFailure> {
-        let refused = |_| StartFailure::clean("engine-fence-refused");
-        let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
-        let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().map_err(refused)?;
-        writable_roots.push(prepared.workspace.clone());
-        writable_roots.extend(granted_write_locations(&self.policy));
-        let credentials = self.layout.path(LayoutKey::Credentials);
-        let credentials = credentials.strip_prefix(self.layout.root()).unwrap_or(credentials);
-        let credentials = text(&Path::new(prepared.data_root.as_str()).join(credentials))?;
-        let spec = FencePolicySpec {
-            writable_roots,
-            engine_storage: prepared.storage.clone(),
-            scratch: prepared.scratch.clone(),
-            protected: Vec::new(),
-            desktop_data_root: Some(prepared.data_root.clone()),
-            credential_stores: vec![FenceTarget::Subtree(credentials)],
-            loopback_egress_proxy_port: proxy_port,
-            unix_sockets: Vec::new(),
-        };
-        let profile = compile_seatbelt_profile(&spec).map_err(|_| StartFailure::clean("engine-fence-refused"))?;
+        let refused = || StartFailure::clean("engine-fence-refused");
+        let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
+        let mut spec = data_root_fence(&self.layout, &self.policy, data_root, scratch).ok_or_else(refused)?;
+        spec.writable_roots.push(prepared.workspace.clone());
+        spec.engine_storage.clone_from(&prepared.storage);
+        spec.loopback_egress_proxy_port = proxy_port;
+        let profile = compile_seatbelt_profile(&spec).map_err(|_| refused())?;
         Ok(profile.text)
     }
 
@@ -473,10 +456,11 @@ impl ManagedEngineActivator {
             return Err(StartFailure::clean("engine-not-installed"));
         }
         let prepared = self.prepare(start.purpose)?;
-        let proxy_port = match self.egress.get() {
-            Some(egress) => egress.port_for(start)?,
+        let way_out = match self.egress.get() {
+            Some(egress) => egress.way_out(start)?,
             None => None,
         };
+        let proxy_port = way_out.as_ref().map(|way_out| way_out.port);
         let (seatbelt_profile, fence_runtime) = if host_target() == HostTarget::MacOs {
             let runtime = FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new())
                 .map_err(|_| StartFailure::clean("engine-fence-refused"))?;
@@ -493,6 +477,7 @@ impl ManagedEngineActivator {
             generation: start.generation,
             account_epoch: start.account_epoch,
             bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port, &models)?,
+            egress_credential: way_out.map(|way_out| way_out.credential),
             package_manager_environment: PackageManagerEnvironment::default(),
             credentials: self.credentials(models)?,
             fence_required: true,

@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 
+use codepuppy_platform::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES, proxy_variables};
 use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
 
 use super::{ManagedEngineSpec, ManagedNodeRuntime};
@@ -42,10 +43,6 @@ const PASSED: &[&str] = &[
 /// Without these Node, `cmd.exe` and their children do not run on Windows.
 const PASSED_ON_WINDOWS: &[&str] = &["SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "windir"];
 
-const PROXIES: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
-const DIRECT: &[&str] = &["NO_PROXY", "no_proxy"];
-const LOOPBACK: &str = "127.0.0.1,localhost,::1";
-
 /// The environment of the engine process; `ambient` reads this process's own.
 fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let windows = host_target() == HostTarget::Windows;
@@ -67,17 +64,17 @@ fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString
     // Loopback is never proxied: the engine's own port is there.
     if let Some(port) = spec.bootstrap.egress_proxy_port {
         // The policy proxy is the only way out, so the user's exceptions do not apply either.
-        all.extend(PROXIES.iter().map(|name| (*name, format!("http://127.0.0.1:{port}").into())));
-        all.extend(DIRECT.iter().map(|name| (*name, LOOPBACK.into())));
+        let proxied = proxy_variables(port, spec.egress_credential.as_ref());
+        all.extend(proxied.into_iter().map(|(name, value)| (name, value.into())));
     } else {
-        all.extend(PROXIES.iter().filter_map(|name| ambient(name).map(|value| (*name, value))));
-        for name in DIRECT {
+        all.extend(PROXY_VARIABLES.iter().filter_map(|name| ambient(name).map(|value| (*name, value))));
+        for name in NO_PROXY_VARIABLES {
             let mut value = ambient(name).filter(|value| !value.is_empty()).map_or_else(OsString::new, |mut value| {
                 value.push(",");
                 value
             });
-            value.push(LOOPBACK);
-            all.push((*name, value));
+            value.push(LOOPBACK_HOSTS);
+            all.push((name, value));
         }
     }
     if let ManagedNodeRuntime::ElectronAsNode(_) = spec.runtime {
@@ -152,12 +149,29 @@ mod tests {
         spec.bootstrap.egress_proxy_port = Some(47011);
         spec.runtime = ManagedNodeRuntime::ElectronAsNode("/app/Electron".into());
         let all = variables(&spec, |name| Some(format!("ambient {name}").into()));
-        for name in PROXIES {
+        for name in PROXY_VARIABLES {
             assert_eq!(read(&all, name).as_deref(), Some("http://127.0.0.1:47011"), "{name}");
         }
-        for name in DIRECT {
-            assert_eq!(read(&all, name).as_deref(), Some(LOOPBACK), "{name}");
+        for name in NO_PROXY_VARIABLES {
+            assert_eq!(read(&all, name).as_deref(), Some(LOOPBACK_HOSTS), "{name}");
         }
         assert_eq!(read(&all, "ELECTRON_RUN_AS_NODE").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn the_engine_shows_the_policy_proxy_its_own_credential_and_nothing_prints_it() {
+        let mut spec = spec("/u");
+        spec.bootstrap.egress_proxy_port = Some(47011);
+        spec.egress_credential = Some(codepuppy_contracts::primitives::Redacted::new("5e55".repeat(16)));
+        let all = variables(&spec, |_| None);
+        for name in PROXY_VARIABLES {
+            let expected = format!("http://cp:{}@127.0.0.1:47011", "5e55".repeat(16));
+            assert_eq!(read(&all, name), Some(expected), "{name}");
+        }
+        for name in NO_PROXY_VARIABLES {
+            assert_eq!(read(&all, name).as_deref(), Some(LOOPBACK_HOSTS), "{name}");
+        }
+        let printed = format!("{spec:?} {:?}", process(&spec, "bridge"));
+        assert!(!printed.contains("5e55"), "{printed}");
     }
 }

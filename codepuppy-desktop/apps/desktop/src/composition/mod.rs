@@ -51,6 +51,7 @@ pub mod local;
 pub mod managed_engine;
 pub mod production;
 pub mod profiles;
+mod terminals;
 pub mod uploads;
 
 use self::account_link::{AccountLink, CatalogFeedPort};
@@ -266,6 +267,7 @@ impl Composition {
         let preview_reader = preview_reader.or_else(|| {
             preview_authority.is_none().then(|| Arc::new(workspace_file_reader()) as Arc<dyn PreviewReadPort>)
         });
+        let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -314,6 +316,9 @@ impl Composition {
         };
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
+        if let Some(desk) = egress_desk {
+            host.serve_egress(desk);
+        }
         host
     }
 }

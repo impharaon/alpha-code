@@ -596,6 +596,26 @@ pub enum ProxyBindError {
     SecretSource,
 }
 
+// ── the variables of a process that leaves through a proxy ───────────────────────────────────
+
+/// The variables programs read their proxy from.
+pub const PROXY_VARIABLES: [&str; 6] =
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
+/// The variables that name what is reached without one.
+pub const NO_PROXY_VARIABLES: [&str; 2] = ["NO_PROXY", "no_proxy"];
+/// This computer itself, which is never proxied.
+pub const LOOPBACK_HOSTS: &str = "127.0.0.1,localhost,::1";
+/// The proxy knows a caller by the credential alone.
+const PROXY_USER: &str = "cp";
+
+/// The variables that send a process and everything it starts through the loopback proxy on `port`
+/// and nowhere else. Every client that reads them shows `credential` as Basic.
+pub fn proxy_variables(port: u16, credential: Option<&Redacted<String>>) -> Vec<(&'static str, String)> {
+    let shown = credential.map_or_else(String::new, |token| format!("{PROXY_USER}:{}@", token.expose_secret()));
+    let proxied = PROXY_VARIABLES.iter().map(|name| (*name, format!("http://{shown}127.0.0.1:{port}")));
+    proxied.chain(NO_PROXY_VARIABLES.iter().map(|name| (*name, LOOPBACK_HOSTS.to_owned()))).collect()
+}
+
 /// Context the egress policy sees for one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EgressRequestContext {

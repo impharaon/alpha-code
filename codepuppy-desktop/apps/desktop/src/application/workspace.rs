@@ -1377,7 +1377,7 @@ mod tests {
         }
         let (folder, elsewhere) = (Folder::new("terminals", &[]), Folder::new("terminals-elsewhere", &[]));
         let host = real_host(Some(&folder), |environment| {
-            let shells = PlainShells(codepuppy_platform::pty::SystemPtySupervisor::new(|_| Ok(None)));
+            let shells = PlainShells(codepuppy_platform::pty::SystemPtySupervisor::new(|_| Ok(Default::default())));
             environment.pty = Some(Arc::new(shells));
         });
         let open = || {

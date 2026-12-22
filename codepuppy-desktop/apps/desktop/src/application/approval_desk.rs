@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
@@ -56,7 +56,7 @@ use codepuppy_storage::{
 pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
-use crate::composition::egress::{EgressListener, NotListening};
+use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
 use crate::composition::local::{partition_of, persist_rules};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -981,6 +981,8 @@ pub struct EgressDesk {
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdMintPort>,
     dialer: Arc<dyn EgressDialer>,
+    /// Where the application itself sends its engines.
+    known: OnceLock<Arc<dyn KnownDestinations>>,
     limits: EgressServerLimits,
     /// Names the passes of this run in the pass log.
     run: [u8; 16],
@@ -1081,12 +1083,18 @@ impl EgressDesk {
             clock,
             ids,
             dialer,
+            known: OnceLock::new(),
             limits: EgressServerLimits::default(),
             run,
             state: Mutex::default(),
             changed: Condvar::new(),
             writing: Mutex::default(),
         })
+    }
+
+    /// Lets the connections to what `known` names through without a question. The first one stays.
+    pub fn send_engines_to(&self, known: Arc<dyn KnownDestinations>) {
+        self.known.set(known).ok();
     }
 
     /// The connections that wait for the user now, oldest first.
@@ -1286,6 +1294,10 @@ impl EgressDesk {
 }
 
 impl EgressListener for EgressDesk {
+    fn desk(&self) -> Option<Arc<EgressDesk>> {
+        self.own.upgrade()
+    }
+
     fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
         {
             // Sites that cannot be read allow nothing: their connections are asked about.
@@ -1320,8 +1332,11 @@ impl EgressDecisionPort for EgressGate {
         let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
             return denied(EgressDenyReason::Unregistered);
         };
-        let mut state = lock(&desk.state);
-        state.judge(self.proxy, context.fence, &destination)
+        let decision = lock(&desk.state).judge(self.proxy, context.fence, &destination);
+        // What is known is looked up in documents, so not under the lock.
+        let open = matches!(decision, EgressDecision::NeedsApproval { .. } | EgressDecision::AllowPublic);
+        let known = || desk.known.get().is_some_and(|known| known.knows(&destination));
+        if open && known() { EgressDecision::Allow } else { decision }
     }
 
     fn await_decision(

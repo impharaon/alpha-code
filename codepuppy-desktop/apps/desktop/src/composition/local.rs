@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, WorkspaceId};
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
@@ -24,7 +25,9 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
 };
-use codepuppy_platform::{PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor};
+use codepuppy_platform::{
+    FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
+};
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_storage::{PolicyDocument, PolicyJsonStores};
 use codepuppy_workspace::{
@@ -224,9 +227,41 @@ fn add_write_location(
     })
 }
 
+/// The system's temporary folders, which the engine, a shell and the tools they run write (rows W11
+/// and W12 of `packages/ui-mac/src/main/process-fence-profile.ts`).
+const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
+
+/// The fence everything that works for the user in this data root starts from: it writes `scratch`,
+/// the temporary folders and what the user granted. The data root, whose real folder is
+/// `data_root`, stays read-only and its credential files are out of reach (ADR-051#sandbox). There
+/// is no way to the network in it yet.
+pub(super) fn data_root_fence(
+    layout: &ResolvedDataLayout,
+    policy: &PolicyJsonStores,
+    data_root: CanonicalDirectory,
+    scratch: CanonicalDirectory,
+) -> Option<FencePolicySpec> {
+    let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
+    let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
+    writable_roots.extend(granted_write_locations(policy));
+    let credentials = layout.path(LayoutKey::Credentials);
+    let credentials = credentials.strip_prefix(layout.root()).unwrap_or(credentials);
+    let credentials = Path::new(data_root.as_str()).join(credentials).to_str()?.to_owned();
+    Some(FencePolicySpec {
+        writable_roots,
+        engine_storage: Vec::new(),
+        scratch,
+        protected: Vec::new(),
+        desktop_data_root: Some(data_root),
+        credential_stores: vec![FenceTarget::Subtree(credentials)],
+        loopback_egress_proxy_port: None,
+        unix_sockets: Vec::new(),
+    })
+}
+
 /// The directories the fence truth lets the engine write, each only while its path still is the real
 /// directory it named. A truth that cannot be read grants nothing.
-pub(super) fn granted_write_locations(stores: &PolicyJsonStores) -> Vec<CanonicalDirectory> {
+fn granted_write_locations(stores: &PolicyJsonStores) -> Vec<CanonicalDirectory> {
     let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::WriteLocations) else { return Vec::new() };
     let truth = serde_json::from_slice::<WritableLocations>(&bytes).ok();
     let entries = truth.filter(|truth| truth.v == WRITE_LOCATIONS_VERSION).map(|truth| truth.entries);

@@ -25,6 +25,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerConnectionKey, ServerEndpoint, ServerOwner,
 };
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::{RuntimeEvent, RuntimeState, step_runtime_state};
 use codepuppy_platform::crypto::mint_token;
 use codepuppy_platform::{ManagedChild, OsSecretSource, StopOutcome, host_target};
@@ -101,6 +102,9 @@ pub struct ManagedEngineSpec {
     pub account_epoch: AccountEpoch,
     /// The host's decisions for this engine. The supervisor fills in `sidecar_generation`.
     pub bootstrap: BootstrapInput,
+    /// What the engine and the tools it runs show the proxy of `bootstrap`; `None` when it asks for
+    /// nothing. It is no part of the bootstrap, which the engine publishes to its extensions.
+    pub egress_credential: Option<Redacted<String>>,
     pub package_manager_environment: PackageManagerEnvironment,
     pub credentials: CredentialsTable,
     /// The permissions owner decided this engine must run fenced.

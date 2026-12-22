@@ -10,6 +10,7 @@ use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
 
 use super::*;
 use crate::FeatureAction;
+use crate::form::{CustomProviderField, FormProblem};
 
 fn key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
     ModelKey { source, provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
@@ -52,6 +53,19 @@ fn props() -> PickerProps {
         send_block: None,
         recovery: None,
         custom_providers: vec![custom("lab", "实验室网关", true), custom("home-lab", "家里的节点", false)],
+        form: None,
+    }
+}
+
+/// The form as it opens for the stored endpoint `lab`.
+fn editing_lab() -> CustomProviderForm {
+    CustomProviderForm {
+        editing: Some(ProviderId::new("lab").unwrap()),
+        id: String::from("lab"),
+        name: String::from("实验室网关"),
+        base_url: String::from("https://lab.example.com/v1"),
+        model: String::from("qwen3-coder, glm-5"),
+        ..CustomProviderForm::default()
     }
 }
 
@@ -88,6 +102,12 @@ fn every_state_validates_and_every_key_resolves_in_both_locales() {
         PickerProps { readiness: Readiness::Loading, rows: Vec::new(), selected: None, ..props() },
         PickerProps { query: String::from("没有这个模型"), ..props() },
         PickerProps { variant_choices: Vec::new(), variant: None, custom_providers: Vec::new(), ..props() },
+        PickerProps { form: Some(CustomProviderForm::default()), ..props() },
+        PickerProps { form: Some(editing_lab()), ..props() },
+        PickerProps {
+            form: Some(CustomProviderForm { problem: Some(FormProblem::NotSaved), ..editing_lab() }),
+            ..props()
+        },
     ];
     for state in &states {
         let tree = view_picker(state);
@@ -234,7 +254,7 @@ fn a_blocked_send_names_the_reason_and_offers_the_domain_recovery() {
 }
 
 #[test]
-fn custom_endpoints_can_be_added_toggled_and_removed() {
+fn custom_endpoints_can_be_added_edited_toggled_and_removed() {
     let props = props();
     let tree = view_picker(&props);
     assert!(
@@ -246,17 +266,16 @@ fn custom_endpoints_can_be_added_toggled_and_removed() {
     let choose = |listbox, index| picker_intent_action(&props, UiIntent::Choose { listbox, index });
     let lab = ProviderId::new("lab").unwrap();
     let home = ProviderId::new("home-lab").unwrap();
-    assert_eq!(
-        choose("models/custom-enabled", 0),
-        Some(PickerAction::ToggleCustomProvider { provider_id: lab.clone(), enabled: false })
-    );
-    assert_eq!(choose("models/custom-enabled", 1), Some(PickerAction::RemoveCustomProvider(lab)));
-    assert_eq!(
-        choose("models/custom-disabled", 0),
-        Some(PickerAction::ToggleCustomProvider { provider_id: home.clone(), enabled: true })
-    );
-    assert_eq!(choose("models/custom-disabled", 1), Some(PickerAction::RemoveCustomProvider(home)));
-    assert_eq!(choose("models/custom-disabled", 2), None);
+    for (list, provider_id, enabled) in [("models/custom-enabled", lab, true), ("models/custom-disabled", home, false)]
+    {
+        assert_eq!(choose(list, 0), Some(PickerAction::EditCustomProvider(provider_id.clone())));
+        assert_eq!(
+            choose(list, 1),
+            Some(PickerAction::ToggleCustomProvider { provider_id: provider_id.clone(), enabled: !enabled })
+        );
+        assert_eq!(choose(list, 2), Some(PickerAction::RemoveCustomProvider(provider_id)));
+        assert_eq!(choose(list, 3), None, "one endpoint, three buttons");
+    }
     assert_eq!(
         picker_intent_action(&props, UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND)),
         Some(PickerAction::AddCustomProvider)
@@ -368,6 +387,11 @@ fn the_rendered_picker_exposes_aria_roles_and_its_presses_map_to_actions() {
         picker_intent_action(&props, intent),
         Some(PickerAction::RemoveCustomProvider(ProviderId::new("lab").unwrap()))
     );
+    let intent = press(&mut rt, "models/custom-enabled#0:edit").unwrap();
+    assert_eq!(
+        picker_intent_action(&props, intent),
+        Some(PickerAction::EditCustomProvider(ProviderId::new("lab").unwrap()))
+    );
     let intent = press(&mut rt, "models/custom-disabled#0:toggle").unwrap();
     assert_eq!(
         picker_intent_action(&props, intent),
@@ -397,6 +421,7 @@ fn page() -> crate::ViewProps {
         preedit: None,
         followup: codepuppy_contracts::session::PromptDelivery::Queue,
         notice: None,
+        recovery: None,
         picker: Some(props()),
     }
 }
@@ -412,9 +437,13 @@ fn every_picker_press_arrives_through_the_page_entry_as_a_picker_action() {
         (UiIntent::Choose { listbox: "models/variant", index: 0 }, PickerAction::SelectVariant(None)),
         (
             UiIntent::Choose { listbox: "models/custom-enabled", index: 0 },
+            PickerAction::EditCustomProvider(lab.clone()),
+        ),
+        (
+            UiIntent::Choose { listbox: "models/custom-enabled", index: 1 },
             PickerAction::ToggleCustomProvider { provider_id: lab.clone(), enabled: false },
         ),
-        (UiIntent::Choose { listbox: "models/custom-enabled", index: 1 }, PickerAction::RemoveCustomProvider(lab)),
+        (UiIntent::Choose { listbox: "models/custom-enabled", index: 2 }, PickerAction::RemoveCustomProvider(lab)),
         (UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND), PickerAction::AddCustomProvider),
     ];
     let closed = crate::ViewProps { picker_open: false, ..page() };
@@ -442,6 +471,136 @@ fn an_open_picker_leaves_the_page_controls_their_own_actions() {
         ("another page's list", UiIntent::Choose { listbox: "settings/followup", index: 0 }),
     ] {
         assert_eq!(crate::intent_action(&page(), intent), None, "{what}");
+    }
+}
+
+#[test]
+fn the_custom_endpoint_form_keeps_each_field_and_never_prints_the_key() {
+    let mut form = CustomProviderForm::default();
+    let mut labels = BTreeSet::new();
+    for field in CustomProviderField::ALL {
+        assert_eq!(CustomProviderField::from_key(field.key()), Some(field));
+        assert!(labels.insert(field.label().key()), "{field:?} shares a label");
+        form.set_text(field, format!("typed {}", field.key()));
+    }
+    for field in CustomProviderField::ALL {
+        assert_eq!(form.text(field), format!("typed {}", field.key()), "{field:?}");
+    }
+    assert_eq!(CustomProviderField::from_key(SEARCH_KEY), None);
+    let printed = format!("{form:?}");
+    assert!(printed.contains("typed models/custom-url") && !printed.contains("typed models/custom-key"), "{printed}");
+}
+
+/// Every text a node of the tree carries, as the renderer reads it.
+fn drawn_text(props: &PickerProps) -> String {
+    format!("{:?}", view_picker(props))
+}
+
+#[test]
+fn the_open_form_draws_every_field_and_shows_a_key_only_as_dots() {
+    let mut form = CustomProviderForm::default();
+    form.set_text(CustomProviderField::Name, String::from("公司网关"));
+    form.set_text(CustomProviderField::ApiKey, String::from("sk-秘密1"));
+    let open = PickerProps { form: Some(form), ..props() };
+    let tree = view_picker(&open);
+    for field in CustomProviderField::ALL {
+        assert!(
+            matches!(tree.find(field.key()), Some(Node::Textbox { message, .. }) if *message == field.label().key()),
+            "{field:?} takes typing"
+        );
+    }
+    assert!(matches!(tree.find("models/custom-name"), Some(Node::Textbox { value, .. }) if value == "公司网关"));
+    assert!(matches!(tree.find("models/custom-key"), Some(Node::Textbox { value, .. }) if value == "••••••"));
+    assert!(!drawn_text(&open).contains("sk-") && !drawn_text(&open).contains("秘密"));
+    assert!(tree.find("models/custom-add").is_none(), "the form is what adding opened");
+    assert!(matches!(tree.find("models/custom-form"), Some(Node::Section { title_message: "models.custom.add", .. })));
+
+    // The endpoint that is edited keeps its id; its stored key is not shown in any form.
+    let mut form = editing_lab();
+    form.set_text(CustomProviderField::Id, String::from("other"));
+    assert_eq!(form.id, "lab");
+    let tree = view_picker(&PickerProps { form: Some(form), ..props() });
+    assert!(
+        matches!(tree.find("models/custom-id"), Some(Node::TextInput { editable: false, value, .. }) if value == "lab")
+    );
+    assert!(matches!(tree.find("models/custom-key"), Some(Node::Textbox { value, .. }) if value.is_empty()));
+    assert!(matches!(tree.find("models/custom-form"), Some(Node::Section { title_message: "models.custom.edit", .. })));
+}
+
+#[test]
+fn the_forms_controls_ask_for_its_own_actions_only_while_it_is_open() {
+    let form = editing_lab();
+    let presses = [
+        (UiIntent::Command("models.custom.save"), PickerAction::SaveCustomProvider),
+        (UiIntent::Command("models.custom.cancel"), PickerAction::CancelCustomProvider),
+        (
+            UiIntent::Choose { listbox: "models/custom-protocol", index: 1 },
+            PickerAction::SetCustomProviderProtocol(EndpointProtocol::Anthropic),
+        ),
+    ];
+    let open = PickerProps { form: Some(form.clone()), ..props() };
+    for (intent, action) in presses {
+        assert_eq!(picker_intent_action(&open, intent), Some(action), "{intent:?}");
+        assert_eq!(picker_intent_action(&props(), intent), None, "no form is open: {intent:?}");
+    }
+    // The save on its way is not asked for twice; it can still be left.
+    let saving = PickerProps { form: Some(CustomProviderForm { saving: Some(1), ..form.clone() }), ..props() };
+    let save = UiIntent::Command("models.custom.save");
+    assert_eq!(picker_intent_action(&saving, save), None);
+    assert!(matches!(view_picker(&saving).find("models/custom-save"), Some(Node::Button { enabled: false, .. })));
+    assert!(matches!(view_picker(&saving).find("models/custom-cancel"), Some(Node::Button { enabled: true, .. })));
+    // A change of the text is a new one to save.
+    let mut changed = CustomProviderForm { saving: Some(1), ..form };
+    changed.set_protocol(EndpointProtocol::Anthropic);
+    assert_eq!(changed.saving, None);
+    let changed = PickerProps { form: Some(changed), ..props() };
+    assert_eq!(picker_intent_action(&changed, save), Some(PickerAction::SaveCustomProvider));
+    let tree = view_picker(&changed);
+    let Some(Node::Tabs { tabs, .. }) = tree.find("models/custom-protocol") else { panic!("no protocol choice") };
+    assert_eq!(tabs.iter().map(|tab| tab.selected).collect::<Vec<_>>(), [false, true]);
+}
+
+#[test]
+fn a_refused_field_is_named_right_after_it_until_the_text_changes() {
+    for field in CustomProviderField::ALL {
+        let mut form =
+            CustomProviderForm { problem: Some(FormProblem::Refused(field)), ..CustomProviderForm::default() };
+        let tree = view_form(&form);
+        let Node::Section { children, .. } = &tree else { panic!("the form is a section") };
+        let at = children.iter().position(|node| matches!(node, Node::Alert { .. })).unwrap();
+        assert!(
+            matches!(children.get(at - 1), Some(Node::Textbox { key, .. }) if *key == field.key()),
+            "{field:?}: {:?}",
+            children.get(at - 1)
+        );
+        form.set_text(field, String::from("x"));
+        assert!(view_form(&form).find("models/custom-problem").is_none(), "{field:?}");
+    }
+}
+
+#[test]
+fn a_blocked_send_offers_its_recovery_once_whether_or_not_the_picker_is_open() {
+    let reason = SendBlockReason::Selected(SelectedInvalidReason::NeedsCredit);
+    let open = crate::ViewProps {
+        notice: Some(crate::SendNotice::Blocked(reason)),
+        recovery: Some(RecoveryLink::OpenAccount),
+        picker: Some(PickerProps { send_block: Some(reason), recovery: Some(RecoveryLink::OpenAccount), ..props() }),
+        ..page()
+    };
+    let tree = crate::view(&open);
+    assert_eq!(tree.validate(), Ok(()));
+    assert!(tree.find("models/picker-recovery").is_some() && tree.find("models/recovery").is_none());
+    let closed = crate::ViewProps { picker_open: false, picker: None, ..open.clone() };
+    assert!(matches!(
+        crate::view(&closed).find("models/recovery"),
+        Some(Node::Button { command: "account.open", enabled: true, .. })
+    ));
+    for quiet in [
+        crate::ViewProps { recovery: None, ..closed.clone() },
+        crate::ViewProps { notice: None, ..closed.clone() },
+        crate::ViewProps { notice: Some(crate::SendNotice::EngineOffline), ..closed },
+    ] {
+        assert!(crate::view(&quiet).find("models/recovery").is_none(), "{:?}", quiet.notice);
     }
 }
 

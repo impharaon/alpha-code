@@ -4,7 +4,7 @@
 //!
 //! - [`video`]: resumes in-flight video understanding jobs after a restart, looks up unconfirmed
 //!   requests by request id instead of sending new ones, and caches finished transcripts per
-//!   account epoch by source content digest, so the same footage is not paid for twice.
+//!   account epoch by source content digest and question, so no answer is paid for twice.
 //! - [`archive`]: the per-account, per-session monotonic upload cursor and the archive upload,
 //!   which uses the archive credential and never the platform one.
 //! - [`moderation`]: the synced keyword list, matched exactly as the server matches it, and the
@@ -18,7 +18,7 @@ pub mod video;
 pub mod wallet;
 
 pub use archive::{
-    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
+    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass, ArchiveTurnOutcome,
     ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn, CursorStep, classify_archive_response,
 };
 pub use moderation::{
@@ -26,7 +26,8 @@ pub use moderation::{
     ModerationRefresh, ModerationVerdict, classify_content, decode_keywords_response, match_keywords,
 };
 pub use video::{
-    ResumableVideoJob, SourceRange, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, decode_video_result,
+    ClipRequest, MAX_CLIP_BYTES, ResumableVideoJob, SourceRange, VideoAnswer, VideoCloudRecovery, VideoPlan,
+    VideoSource, VideoTranscript, decode_video_result,
 };
 pub use wallet::{
     LedgerAmount, LedgerCursor, LedgerDomain, LedgerKind, LedgerPage, LedgerTransaction, WalletSessionGrant,

@@ -193,6 +193,19 @@ pub enum Command {
         attachment: AttachmentRef,
         content: Option<Sha256Digest>,
     },
+    /// Adds a file to a draft while its content is still being read. [`Command::AttachmentRead`]
+    /// ends the reading.
+    AttachUnread {
+        key: DraftKey,
+        attachment: AttachmentRef,
+    },
+    /// The file of an attachment added by [`Command::AttachUnread`] was read. The digest of an audio
+    /// or video file starts its transcript. Nothing happens when no draft waits for it any more.
+    AttachmentRead {
+        key: DraftKey,
+        url: String,
+        content: Option<Sha256Digest>,
+    },
     /// Removes a file from a draft; a prefetch nothing holds any more is cancelled.
     RemoveDraftAttachment {
         key: DraftKey,

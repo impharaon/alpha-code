@@ -1,0 +1,134 @@
+//! The catalog payload (`codepuppy.plugin-catalog.v2`) behind a verified channel document: which
+//! packages this app can install and where each one's files are.
+//!
+//! The rules are `decodePluginCatalogV2` of the kernel (`packages/codepuppy-kernel/src/plugin-catalog.ts`):
+//! one malformed package refuses the catalog, while a package that needs a newer app is left out by
+//! name without being interpreted.
+
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::primitives::Sha256Digest;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::admission::InstallRefusal;
+use crate::definition::PackageDefinition;
+use crate::package_validator::KERNEL_REVISION;
+
+const CATALOG_SCHEMA: &str = "codepuppy.plugin-catalog.v2";
+
+/// Why a verified payload is not a catalog this app reads.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CatalogRefusal {
+    #[error("the catalog payload does not have the published shape")]
+    SchemaInvalid,
+    #[error("the payload is not the catalog version its channel document names")]
+    VersionMismatch,
+    #[error("the catalog lists a package twice")]
+    DuplicatePackage(PackageId),
+    #[error("a catalog package cannot be read")]
+    Package { id: PackageId, refusal: InstallRefusal },
+}
+
+/// Where a package's ZIP is and what it must be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayloadRef {
+    pub url: String,
+    pub sha256: Sha256Digest,
+    pub bytes: u64,
+}
+
+/// One package this app can install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogPackage {
+    pub definition: PackageDefinition,
+    /// `None` for a package without files to fetch.
+    pub payload: Option<PayloadRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginCatalog {
+    pub version: String,
+    /// Installable packages in catalog order.
+    pub packages: Vec<CatalogPackage>,
+    /// Packages written for a newer app.
+    pub needs_newer_app: Vec<PackageId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CatalogWire {
+    schema: String,
+    version: String,
+    generated_at: String,
+    kernel_revision: u32,
+    packages: Vec<EnvelopeWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct EnvelopeWire {
+    id: PackageId,
+    min_kernel_revision: u32,
+    manifest: Value,
+    #[serde(default)]
+    payload_url: Option<String>,
+    #[serde(default)]
+    payload_sha256: Option<String>,
+    #[serde(default)]
+    payload_bytes: Option<u64>,
+}
+
+impl PluginCatalog {
+    /// Reads the payload of a verified set, which must be the catalog `version` its channel names.
+    pub fn read(payload: &[u8], version: &str) -> Result<Self, CatalogRefusal> {
+        let wire: CatalogWire = serde_json::from_slice(payload).map_err(|_| CatalogRefusal::SchemaInvalid)?;
+        if wire.schema != CATALOG_SCHEMA || wire.generated_at.is_empty() || wire.kernel_revision == 0 {
+            return Err(CatalogRefusal::SchemaInvalid);
+        }
+        if wire.version != version {
+            return Err(CatalogRefusal::VersionMismatch);
+        }
+        let mut catalog = Self { version: wire.version, ..Self::default() };
+        let mut seen = BTreeSet::new();
+        for envelope in wire.packages {
+            if !seen.insert(envelope.id.clone()) {
+                return Err(CatalogRefusal::DuplicatePackage(envelope.id));
+            }
+            if envelope.min_kernel_revision > KERNEL_REVISION {
+                catalog.needs_newer_app.push(envelope.id);
+                continue;
+            }
+            let id = envelope.id.clone();
+            catalog.packages.push(package(envelope).map_err(|refusal| CatalogRefusal::Package { id, refusal })?);
+        }
+        Ok(catalog)
+    }
+}
+
+fn package(envelope: EnvelopeWire) -> Result<CatalogPackage, InstallRefusal> {
+    let unreadable = InstallRefusal::Unreadable;
+    let definition = PackageDefinition::read(&envelope.manifest)?;
+    if definition.id != envelope.id {
+        return Err(InstallRefusal::Contradicts("packageId"));
+    }
+    let revision = envelope.manifest.pointer("/requires/kernelRevision").and_then(Value::as_u64);
+    if revision.is_none_or(|revision| revision > u64::from(envelope.min_kernel_revision)) {
+        return Err(InstallRefusal::Contradicts("minKernelRevision"));
+    }
+    let payload = match (envelope.payload_url, envelope.payload_sha256, envelope.payload_bytes) {
+        (None, None, None) => None,
+        (Some(url), Some(sha256), Some(bytes)) => Some(PayloadRef {
+            url,
+            sha256: Sha256Digest::parse_prefixed(&sha256).map_err(|_| unreadable("payloadSha256"))?,
+            bytes,
+        }),
+        _ => return Err(unreadable("payload")),
+    };
+    Ok(CatalogPackage { definition, payload })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

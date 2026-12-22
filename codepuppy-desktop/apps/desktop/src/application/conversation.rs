@@ -1,9 +1,47 @@
 //! Conversation use cases: the timeline, stop and steer, engine events and attachments.
 
+use std::path::{Path, PathBuf};
+
+use codepuppy_permissions::fingerprint::ApprovalAction;
+use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
+use codepuppy_platform::release_manifest::observe_file;
+use codepuppy_session::classify_attachment;
 use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_ui::Message;
 
 use super::engine_use::TurnChange;
 use super::*;
+use crate::composition::engine::{EngineDemand, EngineHold};
+
+/// A press on "attach" whose file is being read.
+#[derive(Clone)]
+struct ReadingFile {
+    window: WindowId,
+    key: DraftKey,
+    url: String,
+    /// What the user typed, for the field to show again when the file cannot be read.
+    typed: String,
+    /// The press put the file into the draft; it was not there before.
+    added: bool,
+}
+
+/// Reads the file at `path`: a digest for an audio or video file, nothing more for any other file or
+/// a folder. An error when there is nothing at `path` that can be read.
+fn read_attachment(path: &Path, media: bool) -> Result<Option<Sha256Digest>, ContainmentError> {
+    if directory_identity(path).is_ok() {
+        return Ok(None);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(ContainmentError::Missing) };
+    match resolve_contained_file(parent, Path::new(name)) {
+        // A link to a file in another folder is that file.
+        Ok(_) | Err(ContainmentError::Outside) => {}
+        Err(error) => return Err(error),
+    }
+    if !media {
+        return Ok(None);
+    }
+    Ok(Some(observe_file(path)?.digest))
+}
 
 impl HostCore {
     /// Applies one event of the engine's live stream.
@@ -15,6 +53,9 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            if matches!(turn, TurnChange::Ended(_)) {
+                self.archive_turns(&session);
+            }
         }
         // No press waits for these; the control log says what became of them.
         self.drain_session_effects(None).ok();
@@ -34,7 +75,10 @@ impl HostCore {
         let timeline = self.session.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => self.follow_turn(&session, TurnChange::Ended(generation)),
+            Some(ExecutionStatus::Idle) => {
+                self.follow_turn(&session, TurnChange::Ended(generation));
+                self.archive_turns(&session);
+            }
             _ => {}
         }
         self.drain_session_effects(None).ok();
@@ -54,6 +98,21 @@ impl HostCore {
     /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
     /// off this thread; `window` is told at once when nobody can take it, and later when it failed.
     pub(super) fn send_control(&mut self, window: Option<WindowId>, control: EngineControl) -> Result<(), HostError> {
+        // No engine makes transcripts: the cloud does, for the host.
+        let made_here = match &control {
+            EngineControl::StartTranscript { key, kind, url } if self.makes_transcripts() => {
+                Some(self.start_transcript(key, *kind, url))
+            }
+            EngineControl::CancelTranscript { key, job } if self.makes_transcripts() => {
+                self.cancel_transcript(key, job.clone());
+                Some(Ok(()))
+            }
+            _ => None,
+        };
+        if let Some(result) = made_here {
+            self.keep_control(control, result);
+            return Ok(result?);
+        }
         if let Some(engine) = self.server.engine.clone() {
             let asked = control.clone();
             let queued = self.submit_job(window, HostJob::Control(control.clone()), move || {
@@ -62,7 +121,7 @@ impl HostCore {
             });
             // Nothing reached the engine.
             return queued.map_err(|busy| {
-                self.server.controls.push((control, Err(ControlFailure::EngineOffline)));
+                self.keep_control(control, Err(ControlFailure::EngineOffline));
                 busy.into()
             });
         }
@@ -70,8 +129,19 @@ impl HostCore {
             Some(engine) => engine.control(&control),
             None => Err(ControlFailure::EngineOffline),
         };
-        self.server.controls.push((control, result));
+        self.keep_control(control, result);
         Ok(result?)
+    }
+
+    /// Keeps the outcome of `control`. A transcript nobody makes has failed: its file is sent as it is.
+    fn keep_control(&mut self, control: EngineControl, result: Result<(), ControlFailure>) {
+        if let (EngineControl::StartTranscript { key, .. }, Err(failure)) = (&control, result) {
+            let state = TranscriptPrefetchState::Failed { reason: failure.to_string() };
+            // Progress of a transcript no draft holds any more changes nothing.
+            self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
+            self.generation += 1;
+        }
+        self.server.controls.push((control, result));
     }
 
     /// Keeps how `control` ended. A turn or a queued item that was not changed is shown as the
@@ -92,8 +162,11 @@ impl HostCore {
         {
             self.server.news.read_again(session.clone());
         }
-        self.server.controls.push((control, result));
-        result.err().map(HostError::from)
+        // The attachment itself says that it has no transcript; it can be sent all the same.
+        let of_transcript =
+            matches!(control, EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. });
+        self.keep_control(control, result);
+        result.err().filter(|_| !of_transcript).map(HostError::from)
     }
 
     /// Whether the engine can be asked about a running turn now. The session domain asks once per
@@ -108,12 +181,159 @@ impl HostCore {
         Ok(())
     }
 
+    /// Attaches the file whose path `window` typed, seen from its chat's folder. Its chip shows at
+    /// once; the file is read off the frame, and the digest of an audio or video file starts its
+    /// transcript (#233).
+    fn attach_typed_file(&mut self, window: WindowId) -> Result<(), HostError> {
+        let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        let folder = state.chat.as_ref().map(|chat| chat.directory.as_str()).ok_or(HostError::NoWorkspace)?;
+        let path: PathBuf = Path::new(folder).join(state.attachment_input.trim());
+        let typed = std::mem::take(&mut state.attachment_input);
+        let attachment = conversation_binding::file_attachment(&path);
+        let name = attachment.filename.as_deref().unwrap_or_default();
+        let media = classify_attachment(name, &attachment.mime).media().is_some();
+        let url = attachment.url.clone();
+        let draft = self.session.snapshot().drafts.get(&key);
+        let added = !draft.is_some_and(|draft| draft.attachments.iter().any(|held| held.url == url));
+        let reading = ReadingFile { window, key: key.clone(), url, typed, added };
+        self.generation += 1;
+        self.session.apply(codepuppy_session::Command::AttachUnread { key, attachment })?;
+
+        let (asked, unread) = (reading.clone(), reading.clone());
+        let abandoned = move |core: &mut HostCore, _: &ReceiptTag| {
+            core.attachment_refused(&unread);
+        };
+        let work = move || -> HostApply {
+            let read = read_attachment(&path, media);
+            Box::new(move |core, tag, _| {
+                core.attachment_read(tag, &asked, read);
+                None
+            })
+        };
+        self.submit_lane_work_or(Some(window), LaneName::Folder, abandoned, work).map_err(|busy| {
+            self.attachment_refused(&reading);
+            busy.into()
+        })
+    }
+
+    /// The file of an attachment was read. A file that cannot be read leaves the draft, and its
+    /// path is back in the field.
+    fn attachment_read(
+        &mut self,
+        tag: &ReceiptTag,
+        file: &ReadingFile,
+        read: Result<Option<Sha256Digest>, ContainmentError>,
+    ) {
+        match read {
+            Ok(content) => {
+                let (key, url) = (file.key.clone(), file.url.clone());
+                // Ending the read of a file no draft holds any more changes nothing.
+                self.session.apply(codepuppy_session::Command::AttachmentRead { key, url, content }).ok();
+                // The chip says when nobody makes its transcript.
+                self.drain_session_effects(None).ok();
+            }
+            Err(_) => {
+                let same_account = tag.fence.account_epoch == self.fence().account_epoch;
+                if self.attachment_refused(file)
+                    && same_account
+                    && let Some(state) = self.windows.get_mut(&file.window)
+                {
+                    state.job_error = Some(HostError::OperationRefused(Message::AutomationRunFailed));
+                }
+            }
+        }
+    }
+
+    /// Takes back a press on "attach": the draft and the field are as they were before it. Nothing
+    /// is left to take back once the draft was sent or the file removed.
+    fn attachment_refused(&mut self, file: &ReadingFile) -> bool {
+        use codepuppy_session::Command as SessionCommand;
+        let Some(key) = self.session.snapshot().media.reading_draft(&file.key, &file.url) else { return false };
+        let url = file.url.clone();
+        let undone = if file.added {
+            SessionCommand::RemoveDraftAttachment { key, url }
+        } else {
+            SessionCommand::AttachmentRead { key, url, content: None }
+        };
+        // Neither can fail.
+        self.session.apply(undone).ok();
+        self.drain_session_effects(None).ok();
+        if let Some(state) = self.windows.get_mut(&file.window)
+            && state.attachment_input.is_empty()
+        {
+            state.attachment_input.clone_from(&file.typed);
+        }
+        true
+    }
+
+    /// Takes the attachment at `index` off `window`'s draft. A transcript nothing else needs ends.
+    fn remove_attachment(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
+        let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
+        let draft = self.session.snapshot().drafts.get(&key);
+        let Some(url) = draft.and_then(|draft| draft.attachments.get(index)).map(|held| held.url.clone()) else {
+            return Ok(());
+        };
+        self.generation += 1;
+        self.session.apply(codepuppy_session::Command::RemoveDraftAttachment { key, url })?;
+        // The file is off the draft either way; a cancel that found no engine has nothing to end.
+        self.drain_session_effects(None).ok();
+        Ok(())
+    }
+
+    /// Asks for the history of `session` when this host shows nothing of it yet, or could not read it
+    /// before. The engine holds it: one that does not run is started for it, off the frame. `window`
+    /// is told when it cannot be read.
+    pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
+        let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
+            && !self.server.news.is_awaited(session);
+        let Some(engine) = self.server.engine.clone().filter(|_| !shown) else { return Ok(()) };
+        if self.engine_reachable() {
+            self.read_for(window, session.clone());
+            return Ok(());
+        }
+        let asked = session.clone();
+        let work = move || -> HostApply {
+            let owner = LeaseOwner::Session { id: asked.clone() };
+            let started = engine.request_blocking(owner, EngineDemand::user("conversation.open"));
+            let started = started.map(|held| drop(EngineHold::new(engine, held)));
+            Box::new(move |core, tag, _| match started {
+                Ok(()) => {
+                    core.read_for(window, asked);
+                    // Takes over the engine that started, and reads what is due from it.
+                    core.follow_engine();
+                    None
+                }
+                Err(_) => {
+                    let same_account = tag.fence.account_epoch == core.fence().account_epoch;
+                    same_account.then(|| ControlFailure::EngineOffline.into())
+                }
+            })
+        };
+        Ok(self.submit_lane_work(Some(window), LaneName::Engine, work)?)
+    }
+
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let key = self.draft_key(window);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = session.and_then(|session| self.approvals.view.first_for(session));
+        let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        if let Some(card) = props.approval.as_mut()
+            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
+        {
+            // It is allowed for the session at most, which the card says next to the button.
+            let catalog = codepuppy_ui::I18nCatalog::new(self.locale);
+            let [always, session] =
+                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+            card.allow_always = true;
+            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+        }
+        if props.approval.is_none() {
+            // What the engine waits for comes first.
+            props.approval = self.upload_card(window).map(|(_, card)| card);
+        }
+        props.attachment_input.clone_from(&state.attachment_input);
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
@@ -174,6 +394,8 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                // Whether or not an engine still answers.
+                core.stop_computer_use();
                 core.control_ready()?;
                 core.mark(StartupMilestone::InputReady);
                 core.generation += 1;
@@ -199,6 +421,10 @@ impl DesktopHost {
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
             ConversationAction::AnswerApproval(answer) => return self.submit_approval(window, answer),
+            ConversationAction::Attach => return self.core.borrow_mut().attach_typed_file(window),
+            ConversationAction::RemoveAttachment(index) => {
+                return self.core.borrow_mut().remove_attachment(window, index);
+            }
         };
         self.models_action(window, models_action)
     }
@@ -208,13 +434,15 @@ impl DesktopHost {
         self.core.borrow().server.controls.clone()
     }
 
-    /// Switches `window` to `session` in its current workspace (`None` is the new-chat slot).
+    /// Switches `window` to `session` in its current workspace (`None` is the new-chat slot). A
+    /// session this host shows nothing of yet is read from the engine in the background; an error
+    /// says that this could not be asked for, with the window in the session all the same.
     pub fn open_chat_session(&self, window: WindowId, session: Option<SessionId>) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let chat = core.windows.get(&window).and_then(|state| state.chat.clone()).ok_or(HostError::NoWorkspace)?;
-        core.enter_chat(window, chat.workspace, chat.directory, session);
+        core.enter_chat(window, chat.workspace, chat.directory, session.clone());
         core.generation += 1;
-        Ok(())
+        session.map_or(Ok(()), |session| core.open_history(window, &session))
     }
 
     /// One event of the engine's live stream for `session`.

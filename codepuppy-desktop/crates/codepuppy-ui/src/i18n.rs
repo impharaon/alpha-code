@@ -156,6 +156,17 @@ messages! {
     ModelsCustomDisabled = "models.custom.disabled" { zh: "已停用的自定义节点", en: "Disabled custom endpoints" }
     ModelsCustomRemove = "models.custom.remove" { zh: "删除", en: "Remove" }
     ModelsCustomAdd = "models.custom.add" { zh: "添加自定义节点", en: "Add custom endpoint" }
+    ModelsCustomEdit = "models.custom.edit" { zh: "编辑", en: "Edit" }
+    ModelsCustomSave = "models.custom.save" { zh: "保存节点", en: "Save endpoint" }
+    ModelsCustomCancel = "models.custom.cancel" { zh: "取消", en: "Cancel" }
+    ModelsCustomIdLabel = "models.custom.id.label" { zh: "节点标识", en: "Endpoint ID" }
+    ModelsCustomNameLabel = "models.custom.name.label" { zh: "显示名称", en: "Display name" }
+    ModelsCustomProtocolLabel = "models.custom.protocol.label" { zh: "兼容方式", en: "Compatibility" }
+    ModelsCustomProtocolOpenAi = "models.custom.protocol.openai" { zh: "OpenAI 兼容", en: "OpenAI compatible" }
+    ModelsCustomProtocolAnthropic = "models.custom.protocol.anthropic" { zh: "Anthropic 兼容", en: "Anthropic compatible" }
+    ModelsCustomUrlLabel = "models.custom.url.label" { zh: "接口地址", en: "Base URL" }
+    ModelsCustomModelLabel = "models.custom.model.label" { zh: "模型标识", en: "Model ID" }
+    ModelsCustomKeyLabel = "models.custom.key.label" { zh: "访问密钥", en: "API key" }
 
     // ── settings ────────────────────────────────────────────────────────────────────────
     SettingsTitle = "settings.title" { zh: "设置", en: "Settings" }
@@ -301,9 +312,21 @@ messages! {
     SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
     SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
     SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
+    SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
+    SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsCapabilityLabel = "settings.capability.label" {
+        zh: "引擎与扩展能力配置",
+        en: "Engine and capability configuration"
+    }
+    SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
+    WorkspaceClose = "workspace.close" { zh: "关闭工作目录", en: "Close folder" }
+    WorkspacePathLabel = "workspace.path.label" { zh: "工作目录路径", en: "Workspace folder path" }
+    WorkspaceOpenPath = "workspace.open-path" { zh: "打开目录", en: "Open folder" }
+    WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
+    WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
@@ -374,6 +397,14 @@ messages! {
         en: "Your sign-in has expired. Sign in again."
     }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
+    AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
+    AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
+    AccountWalletUnavailable = "account.wallet.unavailable" {
+        zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
+        en: "Built-in wallet view is unavailable; open your account in the browser."
+    }
+    AccountCloudTasksLabel = "account.cloud-tasks.label" { zh: "云端任务", en: "Cloud tasks" }
+    AccountCloudEmpty = "account.cloud-tasks.empty" { zh: "暂无运行中的云端任务", en: "No active cloud tasks" }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
@@ -409,7 +440,10 @@ messages! {
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
     CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationConsentAllow = "customization.consent.allow" { zh: "同意并继续安装", en: "Allow and install" }
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
+    CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
+    CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
     CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
 
     // ── automation ──────────────────────────────────────────────────────────────────────
@@ -425,6 +459,7 @@ messages! {
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
     AutomationRunCancelled = "automation.run.cancelled" { zh: "已取消", en: "Cancelled" }
     AutomationRunBlocked = "automation.run.blocked" { zh: "未通过审核", en: "Did not pass content review" }
+    AutomationCloudProgress = "automation.cloud.progress" { zh: "云端执行进度", en: "Cloud task progress" }
     AutomationEnabledLabel = "automation.enabled.label" { zh: "启用任务", en: "Enable task" }
     AutomationViewReport = "automation.view-report" { zh: "查看报告", en: "View report" }
     AutomationReportNoRerun = "automation.report.no-rerun" {
@@ -498,6 +533,8 @@ messages! {
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
+    ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
+    ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
     ConversationTranscriptReady = "conversation.transcript.ready" { zh: "文字稿已就绪", en: "Transcript ready" }
@@ -894,6 +931,51 @@ mod tests {
         assert_eq!(en.text(Message::AutomationEnabledLabel), "Enable task");
         // Moderation is its own outcome, never the generic failure wording.
         assert_ne!(zh.text(Message::AutomationRunBlocked), zh.text(Message::AutomationRunFailed));
+    }
+
+    #[test]
+    fn real_entry_point_messages_carry_the_agreed_text() {
+        let zh = I18nCatalog::new(Locale::ZhCn);
+        let en = I18nCatalog::new(Locale::EnUs);
+        for (message, chinese, english) in [
+            (Message::AccountWalletOpen, "打开钱包", "Open wallet"),
+            (Message::AccountRefresh, "刷新账户状态", "Refresh account"),
+            (Message::AccountCloudTasksLabel, "云端任务", "Cloud tasks"),
+            (Message::AccountCloudEmpty, "暂无运行中的云端任务", "No active cloud tasks"),
+            (
+                Message::AccountWalletUnavailable,
+                "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
+                "Built-in wallet view is unavailable; open your account in the browser.",
+            ),
+            (Message::ModelsCustomEdit, "编辑", "Edit"),
+            (Message::ModelsCustomSave, "保存节点", "Save endpoint"),
+            (Message::ModelsCustomCancel, "取消", "Cancel"),
+            (Message::ModelsCustomIdLabel, "节点标识", "Endpoint ID"),
+            (Message::ModelsCustomNameLabel, "显示名称", "Display name"),
+            (Message::ModelsCustomProtocolLabel, "兼容方式", "Compatibility"),
+            (Message::ModelsCustomProtocolOpenAi, "OpenAI 兼容", "OpenAI compatible"),
+            (Message::ModelsCustomProtocolAnthropic, "Anthropic 兼容", "Anthropic compatible"),
+            (Message::ModelsCustomUrlLabel, "接口地址", "Base URL"),
+            (Message::ModelsCustomModelLabel, "模型标识", "Model ID"),
+            (Message::ModelsCustomKeyLabel, "访问密钥", "API key"),
+            (Message::ConversationAttach, "添加附件", "Add attachment"),
+            (Message::ConversationRemoveAttachment, "移除附件", "Remove attachment"),
+            (Message::WorkspaceClose, "关闭工作目录", "Close folder"),
+            (Message::WorkspacePathLabel, "工作目录路径", "Workspace folder path"),
+            (Message::WorkspaceOpenPath, "打开目录", "Open folder"),
+            (Message::WorkspaceFolderExpand, "展开目录", "Expand folder"),
+            (Message::WorkspaceFolderCollapse, "收起目录", "Collapse folder"),
+            (Message::CustomizationConsentAllow, "同意并继续安装", "Allow and install"),
+            (Message::CustomizationConnectorHealthy, "连接正常", "Connection healthy"),
+            (Message::CustomizationConnectorFailed, "连接失败", "Connection failed"),
+            (Message::AutomationCloudProgress, "云端执行进度", "Cloud task progress"),
+            (Message::SettingsClearCredentials, "清除登录凭据", "Clear sign-in credentials"),
+            (Message::SettingsClearData, "重置本地应用数据", "Reset local app data"),
+            (Message::SettingsCapabilityLabel, "引擎与扩展能力配置", "Engine and capability configuration"),
+            (Message::SettingsCapabilityApply, "保存能力配置", "Save capability configuration"),
+        ] {
+            assert_eq!((zh.text(message), en.text(message)), (chinese, english), "{message:?}");
+        }
     }
 
     #[test]

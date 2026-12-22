@@ -97,6 +97,25 @@ fn changing_or_revoking_a_rule_returns_exactly_the_leases_to_tear_down() {
 }
 
 #[test]
+fn an_approval_covers_its_destination_until_the_host_is_withdrawn() {
+    let clock = clock();
+    let mut policy = EgressPolicy::new(fence(1), [site("example.com", None, RuleEffect::Allow)], PASS_MILLIS).unwrap();
+    admitted(&mut policy, 1, &to("example.com", 443), &clock);
+    assert!(!policy.is_approved(&to("example.com", 443)), "a remembered site is a rule, not an approval");
+    policy.approve_once(lease(2), &to("once.test", 443), decision("dec_2"), &fence(1), &clock).unwrap();
+    policy.approve_once(lease(3), &to("example.com", 9000), decision("dec_3"), &fence(1), &clock).unwrap();
+    assert!(policy.is_approved(&to("once.test", 443)));
+    assert!(!policy.is_approved(&to("once.test", 80)), "another port was never shown");
+
+    let mut ended = policy.withdraw_host("Example.com").unwrap();
+    ended.sort();
+    assert_eq!(ended, [lease(1), lease(3)], "the rule and the approvals of the host, nothing else");
+    assert!(policy.rules().is_empty() && policy.is_approved(&to("once.test", 443)));
+    policy.advance_fence(fence(2));
+    assert!(!policy.is_approved(&to("once.test", 443)), "an approval ends with its identity");
+}
+
+#[test]
 fn passes_expire_on_the_clock_and_release_on_close() {
     let clock = clock();
     let mut policy = EgressPolicy::new(fence(1), [site("example.com", None, RuleEffect::Allow)], PASS_MILLIS).unwrap();
@@ -205,6 +224,9 @@ fn revocation_is_immediate_and_grants_never_survive_a_restart() {
     let session = ComputerUseGrantKind::Session { lifetime_millis: MAX_COMPUTER_USE_SESSION_MILLIS };
     granted(&mut policy, 1, session, &clock);
     granted(&mut policy, 2, ComputerUseGrantKind::Once, &clock);
+    granted(&mut policy, 8, session, &clock);
+    assert!(policy.revoke(lease(8)) && !policy.revoke(lease(8)));
+    assert_eq!(policy.authorize(lease(8), &fence(1), &clock), Err(ComputerUseError::NoGrant));
     assert_eq!(policy.revoke_all_computer_use(), [lease(1), lease(2)]);
     assert_eq!(policy.authorize(lease(1), &fence(1), &clock), Err(ComputerUseError::NoGrant));
 

@@ -9,8 +9,10 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
 
+pub mod form;
 pub mod picker;
 
+pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, CustomProviderRow, PickerAction, PickerProps, PickerRow, RecoveryLink, SEARCH_KEY,
     SearchEdit, edit_search, matches_query,
@@ -20,6 +22,8 @@ pub use picker::{
 pub const DRAFT_KEY: &str = "models/draft";
 
 const PICKER_KEY: &str = "models/picker";
+/// The recovery next to a blocked send, while no open picker offers it.
+const RECOVERY_KEY: &str = "models/recovery";
 const LIST_KEYS: [(ModelSource, &str, &str); 3] = [
     (ModelSource::Platform, "models/list-platform", "models/option-platform"),
     (ModelSource::Byok, "models/list-byok", "models/option-byok"),
@@ -69,6 +73,8 @@ pub struct ViewProps {
     /// The follow-up delivery `mod+enter` and the main send button use (settings domain).
     pub followup: PromptDelivery,
     pub notice: Option<SendNotice>,
+    /// What gets a blocked send going again, as the models domain decided it.
+    pub recovery: Option<RecoveryLink>,
     /// The searchable picker (T14) drawn in place of the plain source lists while the picker is
     /// open; `None` draws the plain lists.
     pub picker: Option<PickerProps>,
@@ -119,13 +125,15 @@ fn notice_node(notice: SendNotice) -> Node {
 }
 
 /// The composer page. While the picker is open it shows the searchable picker when one is given,
-/// right under the control that opened it, and the plain source lists otherwise.
+/// right under the control that opened it, and the plain source lists otherwise. The picker opens
+/// before the engine said which models it has: opening it is what asks, and a custom endpoint can be
+/// added without an answer.
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![Node::Button {
         key: PICKER_KEY,
         message: Message::ModelsPickerOpen.key(),
         command: Command::ModelPickerToggle.id_str(),
-        enabled: props.readiness == Readiness::Ready,
+        enabled: true,
     }];
     if let Some(picker) = drawn_picker(props) {
         children.push(picker::view_picker(picker));
@@ -187,6 +195,10 @@ pub fn view(props: &ViewProps) -> Node {
     children.push(Node::Notice { key: "models/followup", message: Message::status_followup(props.followup).key() });
     if let Some(notice) = props.notice {
         children.push(notice_node(notice));
+        // An open picker already offers it next to the same reason.
+        if let (SendNotice::Blocked(_), None, Some(link)) = (notice, drawn_picker(props), props.recovery) {
+            children.push(picker::recovery_node(RECOVERY_KEY, link));
+        }
         if matches!(notice, SendNotice::Unconfirmed(_)) {
             children.push(Node::Button {
                 key: "models/reconcile",
@@ -258,17 +270,20 @@ mod tests {
             preedit: None,
             followup: PromptDelivery::Queue,
             notice: Some(SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered))),
+            recovery: None,
             picker: None,
         }
     }
 
     #[test]
-    fn picker_is_disabled_until_facts_are_ready() {
-        let loading = ViewProps { readiness: Readiness::Loading, picker_open: false, ..props() };
-        let tree = view(&loading);
-        assert_eq!(tree.validate(), Ok(()));
-        assert!(matches!(tree.find("models/picker"), Some(Node::Button { enabled: false, .. })));
-        assert!(tree.find("models/list-byok").is_none());
+    fn the_picker_opens_before_the_engine_said_which_models_it_has() {
+        for readiness in [Readiness::Loading, Readiness::Ready] {
+            let closed = ViewProps { readiness, picker_open: false, ..props() };
+            let tree = view(&closed);
+            assert_eq!(tree.validate(), Ok(()));
+            assert!(matches!(tree.find("models/picker"), Some(Node::Button { enabled: true, .. })), "{readiness:?}");
+            assert!(tree.find("models/list-byok").is_none());
+        }
     }
 
     #[test]

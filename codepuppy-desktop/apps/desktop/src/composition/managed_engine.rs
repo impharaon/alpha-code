@@ -34,12 +34,13 @@ use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
     EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
     ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
-    SidecarHost, SidecarInbound, StartError, StartedEngine, prepare_engine_directory, resolve_engine_storage,
+    SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine, prepare_engine_directory,
+    resolve_engine_storage,
 };
+use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::byok_adapter;
 use codepuppy_platform::{
-    FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
-    xdg_environment,
+    HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
@@ -49,8 +50,11 @@ use super::egress::EngineEgress;
 use super::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
-use super::local::granted_write_locations;
+use super::local::data_root_fence;
+use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
+use crate::application::approval_desk::WriteFence;
+use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
@@ -68,10 +72,6 @@ const STANDALONE_CONFIG: &str = ".config/opencode";
 /// what stands before the id of a custom endpoint. A built-in provider has its own name.
 const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
 const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
-
-/// The system's temporary folders, which the engine and the tools it runs write (rows W11 and W12
-/// of `packages/ui-mac/src/main/process-fence-profile.ts`).
-const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
 // ── the installation ─────────────────────────────────────────────────────────────────────────
 
@@ -135,13 +135,63 @@ impl ManagedEngineConfig {
 
 // ── the host's side of a running engine ──────────────────────────────────────────────────────
 
-/// Answers what a running engine asks its host. The services behind these questions (extensions,
-/// cloud tools, host code, pinned files) have no provider for a managed engine yet: each is told so
-/// in its own words at once, so the engine never waits for an answer that will not come, and
-/// nothing is reported as done.
-#[derive(Default)]
+/// Answers what a running engine asks its host: the host's own state through [`SidecarAnswers`], the
+/// pinned files from the installation. A question nobody can answer (before the host took over, or
+/// once it is gone) is told so in its own words at once, so the engine never waits for an answer
+/// that will not come, and nothing is reported as done.
 struct EngineDesk {
     watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
+    /// The host's answers, once the composition handed them over.
+    answers: OnceLock<SidecarAnswers>,
+    /// What each engine that may ask was started with.
+    engines: Mutex<HashMap<EngineGeneration, AskingEngine>>,
+    pinned: PinnedFiles,
+}
+
+/// One question on its way, with everything its answer needs.
+struct Question {
+    /// The host's answers and their leave to answer this question; `None` before the host took over
+    /// and while its data root is cleared.
+    answers: Option<(SidecarAnswers, AdmittedAnswer)>,
+    engine: Option<AskingEngine>,
+    pinned: PinnedFiles,
+    message: SidecarInbound,
+    reply: SidecarReply,
+}
+
+impl Question {
+    fn answer(self) {
+        let known = match (&self.message, &self.answers, &self.engine) {
+            (SidecarInbound::PinnedFile(asked), ..) => Some(HostReply::PinnedFile(self.pinned.deliver(&asked.file_id))),
+            (asked, Some((answers, admitted)), Some(engine)) => answers.answer_admitted(admitted, engine, asked),
+            _ => None,
+        };
+        self.send(known);
+    }
+
+    /// Tells the engine what is known, or that nobody can answer.
+    fn send(self, known: Option<HostReply>) {
+        if let Some(answer) = known.or_else(|| not_served(&self.message)) {
+            // An engine that ended meanwhile needs no answer.
+            self.reply.send(&answer).ok();
+        }
+    }
+}
+
+/// Runs `work` with `given` on a thread of its own; hands `given` back when there is none to have.
+fn aside<T: Send + 'static>(given: T, work: impl FnOnce(T) + Send + 'static) -> Result<(), T> {
+    let handed = Arc::new(Mutex::new(Some(given)));
+    let taken = Arc::clone(&handed);
+    let run = move || {
+        let given = lock(&taken).take();
+        if let Some(given) = given {
+            work(given);
+        }
+    };
+    match thread::Builder::new().name(String::from("codepuppy-engine-answer")).spawn(run) {
+        Ok(_) => Ok(()),
+        Err(_) => lock(&handed).take().map_or(Ok(()), Err),
+    }
 }
 
 const NOT_SERVED: &str = "this host does not serve the request";
@@ -192,11 +242,34 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
     })
 }
 
+impl EngineDesk {
+    /// The host's answers, with the leave to give one now. It is taken on the thread that was asked, so
+    /// a data clear knows of every answer from the moment its question arrived.
+    fn admitted(&self) -> Option<(SidecarAnswers, AdmittedAnswer)> {
+        let answers = self.answers.get()?;
+        Some((answers.clone(), answers.admit()?))
+    }
+
+    /// The engine of `generation` broke. Whether a package it had loaded is to blame is the host's to
+    /// find out.
+    fn broke(&self, generation: EngineGeneration, reason: TripReason) {
+        lock(&self.engines).remove(&generation);
+        if let Some(admitted) = self.admitted() {
+            aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
+                .ok();
+        }
+    }
+}
+
 impl SidecarHost for EngineDesk {
+    /// The thread that reads the engine's pipe only takes the question: an answer may need the disk
+    /// or the cloud.
     fn receive(&self, call: SidecarCall) {
-        if let (Some(reply), Some(answer)) = (call.reply, not_served(&call.message)) {
-            // An engine that ended meanwhile needs no answer.
-            reply.send(&answer).ok();
+        let SidecarCall { generation, message, reply: Some(reply) } = call else { return };
+        let engine = lock(&self.engines).get(&generation).cloned();
+        let (answers, pinned) = (self.admitted(), self.pinned.clone());
+        if let Err(question) = aside(Question { answers, engine, pinned, message, reply }, Question::answer) {
+            question.send(None);
         }
     }
 
@@ -205,6 +278,7 @@ impl SidecarHost for EngineDesk {
         if let Some(watcher) = watcher {
             watcher.engine_lost(lost.report.generation);
         }
+        self.broke(lost.report.generation, TripReason::SidecarUnexpectedExit);
     }
 }
 
@@ -235,12 +309,16 @@ struct Running {
     purpose: EnginePurpose,
     generation: EngineGeneration,
     account_epoch: AccountEpoch,
+    /// What it was started with. The keys of the providers are part of what it loaded then.
+    started_with: ModelsGiven,
+    /// What it was handed last.
     given: ModelsGiven,
     /// The credential tables it was handed since its start.
     revision: u64,
 }
 
 /// What an engine was given to call models with, told apart without keeping a credential.
+#[derive(Clone, PartialEq, Eq)]
 struct ModelsGiven {
     /// The platform's endpoint and which credential goes with it.
     platform: Option<(EndpointUrl, Sha256Digest)>,
@@ -261,6 +339,14 @@ impl ModelsGiven {
         });
         Self { platform, provider_keys: provider_keys.finalize() }
     }
+}
+
+/// What an engine is started with, and what its host keeps to know it by.
+struct Plan {
+    spec: ManagedEngineSpec,
+    given: ModelsGiven,
+    /// `None` where this system has no fence.
+    fence: Option<WriteFence>,
 }
 
 /// The directories one engine works in, as they really are.
@@ -294,6 +380,16 @@ const fn failure_code(cause: &StartError) -> &'static str {
     }
 }
 
+/// How a start that broke counts against what the engine was loading; `None` for a start that did not
+/// happen or that the engine gave up by itself, for a reason it names.
+const fn broken_by(cause: &StartError) -> Option<TripReason> {
+    match cause {
+        StartError::Exited => Some(TripReason::SidecarUnexpectedExit),
+        StartError::TimedOut => Some(TripReason::HandshakeTimeout),
+        _ => None,
+    }
+}
+
 impl ManagedEngineActivator {
     /// The activator of the installation the data root carries.
     pub fn bundled(layout: &DataRootLayout, roots: &EngineStorageRoots) -> Result<Self, CompositionError> {
@@ -308,7 +404,15 @@ impl ManagedEngineActivator {
         config: ManagedEngineConfig,
     ) -> Result<Self, CompositionError> {
         let layout = resolve_data_layout(layout)?;
-        let desk = Arc::new(EngineDesk::default());
+        let desk = Arc::new(EngineDesk {
+            watcher: Mutex::default(),
+            answers: OnceLock::new(),
+            engines: Mutex::default(),
+            pinned: PinnedFiles::new(
+                config.install.entry.with_file_name(PINNED_FILES_MANIFEST),
+                layout.path(LayoutKey::PinnedFiles).to_path_buf(),
+            ),
+        });
         let supervisor = ManagedEngineSupervisor::new(
             Arc::new(EngineConnections::new()),
             Arc::clone(&desk) as Arc<dyn SidecarHost>,
@@ -361,28 +465,23 @@ impl ManagedEngineActivator {
     /// The Seatbelt profile of an engine: it writes its own storage, its scratch folder, the user's
     /// working folder and the folders the user granted. The rest of the data root stays read-only
     /// and the credential files are out of reach (ADR-051#sandbox). `proxy_port` is the one way to
-    /// the network.
-    fn fence_profile(&self, prepared: &Prepared, proxy_port: Option<u16>) -> Result<String, StartFailure> {
-        let refused = |_| StartFailure::clean("engine-fence-refused");
-        let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
-        let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().map_err(refused)?;
-        writable_roots.push(prepared.workspace.clone());
-        writable_roots.extend(granted_write_locations(&self.policy));
-        let credentials = self.layout.path(LayoutKey::Credentials);
-        let credentials = credentials.strip_prefix(self.layout.root()).unwrap_or(credentials);
-        let credentials = text(&Path::new(prepared.data_root.as_str()).join(credentials))?;
-        let spec = FencePolicySpec {
-            writable_roots,
-            engine_storage: prepared.storage.clone(),
-            scratch: prepared.scratch.clone(),
-            protected: Vec::new(),
-            desktop_data_root: Some(prepared.data_root.clone()),
-            credential_stores: vec![FenceTarget::Subtree(credentials)],
-            loopback_egress_proxy_port: proxy_port,
-            unix_sockets: Vec::new(),
-        };
-        let profile = compile_seatbelt_profile(&spec).map_err(|_| StartFailure::clean("engine-fence-refused"))?;
-        Ok(profile.text)
+    /// the network. With it comes what the engine is told of where it may write.
+    fn fence_profile(
+        &self,
+        prepared: &Prepared,
+        proxy_port: Option<u16>,
+    ) -> Result<(String, WriteFence), StartFailure> {
+        let refused = || StartFailure::clean("engine-fence-refused");
+        let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
+        let mut spec = data_root_fence(&self.layout, &self.policy, data_root, scratch).ok_or_else(refused)?;
+        spec.writable_roots.push(prepared.workspace.clone());
+        spec.engine_storage.clone_from(&prepared.storage);
+        spec.loopback_egress_proxy_port = proxy_port;
+        let profile = compile_seatbelt_profile(&spec).map_err(|_| refused())?;
+        let own = spec.engine_storage.into_iter().chain([spec.scratch]);
+        // The fence of a running engine never changes.
+        let fence = WriteFence { revision: 0, writable: spec.writable_roots.into_iter().chain(own).collect() };
+        Ok((profile.text, fence))
     }
 
     /// Where the engine names the credential `name`. Nothing is stored there: the values travel in
@@ -457,7 +556,7 @@ impl ManagedEngineActivator {
     /// Everything the engine for `start` is started with. The engine never runs without its fence
     /// where there is one, and is told of the same proxy port that fence lets it reach.
     pub fn spec(&self, start: &EngineStart) -> Result<ManagedEngineSpec, StartFailure> {
-        self.plan(start).map(|(spec, _)| spec)
+        self.plan(start).map(|plan| plan.spec)
     }
 
     /// What the engine of `epoch` calls models with. An engine is never started for an account that
@@ -467,23 +566,25 @@ impl ManagedEngineActivator {
         account.model_access(epoch).ok_or_else(|| StartFailure::clean("engine-account-changed"))
     }
 
-    fn plan(&self, start: &EngineStart) -> Result<(ManagedEngineSpec, ModelsGiven), StartFailure> {
+    fn plan(&self, start: &EngineStart) -> Result<Plan, StartFailure> {
         let install = &self.config.install;
         if !install.is_materialized() {
             return Err(StartFailure::clean("engine-not-installed"));
         }
         let prepared = self.prepare(start.purpose)?;
-        let proxy_port = match self.egress.get() {
-            Some(egress) => egress.port_for(start)?,
+        let way_out = match self.egress.get() {
+            Some(egress) => egress.way_out(start)?,
             None => None,
         };
-        let (seatbelt_profile, fence_runtime) = if host_target() == HostTarget::MacOs {
+        let proxy_port = way_out.as_ref().map(|way_out| way_out.port);
+        let (fenced, fence_runtime) = if host_target() == HostTarget::MacOs {
             let runtime = FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new())
                 .map_err(|_| StartFailure::clean("engine-fence-refused"))?;
             (Some(self.fence_profile(&prepared, proxy_port)?), Some(runtime))
         } else {
             (None, None)
         };
+        let (seatbelt_profile, fence) = fenced.unzip();
         let models = self.models_of(start.account_epoch)?;
         let given = ModelsGiven::of(&models);
         let spec = ManagedEngineSpec {
@@ -493,6 +594,7 @@ impl ManagedEngineActivator {
             generation: start.generation,
             account_epoch: start.account_epoch,
             bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port, &models)?,
+            egress_credential: way_out.map(|way_out| way_out.credential),
             package_manager_environment: PackageManagerEnvironment::default(),
             credentials: self.credentials(models)?,
             fence_required: true,
@@ -503,7 +605,7 @@ impl ManagedEngineActivator {
             limits: self.config.limits,
             home: prepared.home,
         };
-        Ok((spec, given))
+        Ok(Plan { spec, given, fence })
     }
 
     /// Hands `models` to the running `engine`, which takes them for its next call.
@@ -533,7 +635,12 @@ impl ManagedEngineActivator {
         });
         let code = match ended {
             Ok(Ok(started)) => return Ok(started),
-            Ok(Err(failure)) => failure_code(&failure.cause),
+            Ok(Err(failure)) => {
+                if let Some(reason) = broken_by(&failure.cause) {
+                    self.desk.broke(start.generation, reason);
+                }
+                failure_code(&failure.cause)
+            }
             Err(_) => "engine-start-broke",
         };
         // The supervisor ended the process; one it could not confirm gone is said to be left.
@@ -547,6 +654,8 @@ impl ManagedEngineActivator {
 struct LiveConnection {
     connection: EngineConnectionHandle,
     events: Option<EngineEventStream>,
+    /// It was given the extension, without which its sidecar does not report ready.
+    extension: bool,
 }
 
 impl EngineLivePort for LiveConnection {
@@ -561,6 +670,14 @@ impl EngineLivePort for LiveConnection {
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         self.connection.fetch_pending_approvals(session)
     }
+
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        Some(&self.connection)
+    }
+
+    fn extension_active(&self) -> bool {
+        self.extension
+    }
 }
 
 impl EngineActivatorPort for ManagedEngineActivator {
@@ -569,20 +686,29 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
-        let (spec, given) = self.plan(start)?;
+        let Plan { spec, given, fence } = self.plan(start)?;
         // Preparing it took a while.
         self.models_of(start.account_epoch)?;
-        let StartedEngine { connection, events, .. } = self.start_unless_cancelled(&spec, start)?;
+        // It asks its host while it starts already.
+        let engine = AskingEngine { generation: start.generation, account_epoch: start.account_epoch, fence };
+        lock(&self.desk.engines).insert(start.generation, engine);
+        let started = self.start_unless_cancelled(&spec, start);
+        let StartedEngine { connection, events, .. } = started.inspect_err(|_| {
+            lock(&self.desk.engines).remove(&start.generation);
+        })?;
         // Automation runs are looked up, never followed: a queue nobody reads would only fill up.
         let events = (start.purpose == EnginePurpose::Interactive).then_some(events);
-        let live = Arc::new(LiveConnection { connection: connection.clone(), events });
+        let extension = spec.bootstrap.paths.ext.is_some();
+        let live = Arc::new(LiveConnection { connection: connection.clone(), events, extension });
         let connection = Arc::new(connection);
         let registration =
             LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
                 .with_models_file(&self.layout);
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         let EngineStart { purpose, generation, account_epoch, .. } = *start;
-        lock(&self.running).insert(instance, Running { purpose, generation, account_epoch, given, revision: 0 });
+        let started_with = given.clone();
+        let running = Running { purpose, generation, account_epoch, started_with, given, revision: 0 };
+        lock(&self.running).insert(instance, running);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -603,6 +729,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let stopped = self.supervisor.stop_generation(purpose, generation, within);
         if stopped.is_none_or(|report| report.is_released()) {
             lock(&self.running).remove(&instance);
+            lock(&self.desk.engines).remove(&generation);
             StopReport::Released
         } else {
             StopReport::Unconfirmed
@@ -618,6 +745,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         *lock(&self.desk.watcher) = Some(watcher);
     }
 
+    fn answer_with(&self, answers: SidecarAnswers) {
+        self.desk.answers.set(answers).ok();
+    }
+
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         // The composition hands them over once.
         self.egress.set(egress).ok();
@@ -627,25 +758,30 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.account.set(account).ok();
     }
 
-    /// The engine reads its credentials again for every call, and its endpoint and which providers
-    /// have a key only as it starts.
+    /// The engine reads the platform's credential for every call. The keys of the providers it reads
+    /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
+    /// reach the folders it opens from then on, and the others only in an engine started anew. Its
+    /// endpoint it reads as it starts.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         let mut running = lock(&self.running);
         let Some(engine) = running.get_mut(&instance) else { return true };
         let Ok(models) = self.models_of(engine.account_epoch) else { return false };
         let now = ModelsGiven::of(&models);
-        if now.provider_keys != engine.given.provider_keys {
-            return false;
-        }
+        let same_keys = now.provider_keys == engine.started_with.provider_keys;
         match (&engine.given.platform, &now.platform) {
-            // An expired credential is replaced once it was renewed.
-            (_, None) => return true,
-            (Some(given), Some(now)) if given == now => return true,
+            // An expired credential is replaced once it was renewed; the turn that runs keeps it.
+            (Some(_), None) => return same_keys,
             (Some((given, _)), Some((now, _))) if given == now => {}
+            (None, None) => {}
+            // What goes with one endpoint is never handed to an engine that calls another.
             _ => return false,
         }
-        let handed = self.hand_over(engine, models);
-        engine.given = now;
-        handed
+        if now != engine.given {
+            if !self.hand_over(engine, models) {
+                return false;
+            }
+            engine.given = now;
+        }
+        same_keys
     }
 }

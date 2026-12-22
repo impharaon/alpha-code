@@ -111,23 +111,40 @@ fn the_curl_configuration_carries_every_secret_and_escapes_it() {
             .bearer(Redacted::new(TOKEN.to_owned()))
             .unwrap()
             .body(b"{\"text\":\"a \\\"quote\\\"\nline\"}".to_vec());
-    let config = curl_config(&request).unwrap();
+    let config = curl_config(&request, None).unwrap();
     assert!(config.contains("url = \"https://cloud.example.dev/v1/cloud/jobs\"\n"));
     assert!(config.contains(&format!("header = \"Authorization: Bearer {TOKEN}\"\n")));
     assert!(config.contains("header = \"Idempotency-Key: cp-abc\"\n"));
     assert!(config.contains("data-raw = \"{\\\"text\\\":\\\"a \\\\\\\"quote\\\\\\\"\\nline\\\"}\"\n"));
     assert!(config.contains("proto = \"=https\"\n"));
     assert!(config.contains("max-time = \"2.500\"\n"));
-    let binary = request.clone().body(vec![0xff, 0xfe]);
-    assert_eq!(curl_config(&binary), Err(TransportFailure::NotPermitted));
-    let control = request.body(b"\x01".to_vec());
-    assert_eq!(curl_config(&control), Err(TransportFailure::NotPermitted));
+}
+
+/// What the configuration cannot carry goes into a file nobody else can read, which does not
+/// outlive the exchange.
+#[test]
+fn a_body_curl_cannot_be_told_inline_travels_in_a_private_file() {
+    let request = HttpRequest::new(HttpVerb::Post, url("https://cloud.example.dev/v1"), Duration::from_secs(1));
+    for body in [vec![0xff, 0xfe], b"\x01".to_vec(), vec![b'a'; CURL_INLINE_BODY_MAX + 1]] {
+        let request = request.clone().body(body.clone());
+        assert_eq!(inline_body(&body), None);
+        assert_eq!(curl_config(&request, None), Err(TransportFailure::NotPermitted), "never sent without its body");
+        let file = BodyFile::create(&body).unwrap();
+        let path = file.0.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_ne!(crate::hardening::owner_only_effective(&path).unwrap(), Some(false));
+        let config = curl_config(&request, Some(&file)).unwrap();
+        assert!(config.contains("data-binary = \"@") && !config.contains("data-raw"), "{config}");
+        drop(file);
+        assert!(!path.exists());
+    }
 }
 
 #[test]
 fn curl_is_never_told_to_follow_a_redirect() {
     for verb in [HttpVerb::Get, HttpVerb::Post] {
-        let config = curl_config(&HttpRequest::new(verb, url("https://h.dev/v1/x"), Duration::from_secs(1))).unwrap();
+        let config =
+            curl_config(&HttpRequest::new(verb, url("https://h.dev/v1/x"), Duration::from_secs(1)), None).unwrap();
         let options: Vec<&str> = config.lines().map(|line| line.split([' ', '=']).next().unwrap()).collect();
         for followed in ["location", "location-trusted", "L", "-L", "--location", "follow", "max-redirs"] {
             assert!(!options.contains(&followed), "{verb:?}: {followed} in {options:?}");

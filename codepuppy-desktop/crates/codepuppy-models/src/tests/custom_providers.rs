@@ -16,7 +16,7 @@ use crate::custom_providers::{
 use crate::service::{AccountFacts, CatalogFacts, ModelsService};
 use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
 
-fn entry(id: &str, models: &[&str]) -> CustomProviderEntryV1 {
+pub(super) fn entry(id: &str, models: &[&str]) -> CustomProviderEntryV1 {
     CustomProviderEntryV1 {
         provider_id: pid(id),
         display_name: format!("{id} endpoint"),

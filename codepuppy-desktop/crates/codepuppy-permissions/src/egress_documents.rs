@@ -1,0 +1,434 @@
+//! The two egress documents of the desktop data root, in the format V1 writes.
+//!
+//! **Sites** (`EgressSitesDocument` in `network-egress-wire.ts`): the destinations the user allowed for
+//! good, one [`EgressGrantRecord`] each. **Passes** (`EgressPass`): one line for every connection that
+//! nobody authorised by name and that a session policy let through.
+//!
+//! Both are read strictly. A document this build cannot read is an error and never an empty list, so
+//! its owner never writes over it.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+
+use crate::egress_cua::{EgressDestination, EgressSiteRule, normalize_egress_host};
+use crate::rules::{RuleEffect, SavedAt};
+
+/// The only supported version of the sites document.
+pub const EGRESS_SITES_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EgressDocumentError {
+    #[error("the egress document cannot be read")]
+    Unreadable,
+    #[error("this host cannot be remembered as a site")]
+    InvalidSite,
+}
+
+/// How a site names its hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressSiteKind {
+    /// A registrable domain; V1 lets it cover its subdomains.
+    Domain,
+    /// Exactly this host.
+    Host,
+}
+
+/// One remembered site.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "SiteWire")]
+pub struct EgressSite {
+    kind: EgressSiteKind,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteWire {
+    kind: EgressSiteKind,
+    value: String,
+}
+
+impl TryFrom<SiteWire> for EgressSite {
+    type Error = EgressDocumentError;
+
+    fn try_from(wire: SiteWire) -> Result<Self, Self::Error> {
+        Self::new(wire.kind, &wire.value)
+    }
+}
+
+impl EgressSite {
+    /// A site of a host as it is compared: lower case, no port. An IPv6 address has no spelling the
+    /// document accepts.
+    pub fn new(kind: EgressSiteKind, host: &str) -> Result<Self, EgressDocumentError> {
+        let normal = normalize_egress_host(host).map_err(|_| EgressDocumentError::InvalidSite)?;
+        if normal != host || normal.contains(':') {
+            return Err(EgressDocumentError::InvalidSite);
+        }
+        Ok(Self { kind, value: normal })
+    }
+
+    pub const fn kind(&self) -> EgressSiteKind {
+        self.kind
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    /// The rule this site admits connections by, on every port. A domain admits its own name only:
+    /// which subdomains belong to the same owner takes the public suffix list, and without it a
+    /// remembered `amazonaws.com` would admit everybody's bucket. Its subdomains are asked about.
+    pub fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
+        EgressSiteRule::new(&self.value, None, RuleEffect::Allow).map_err(|_| EgressDocumentError::InvalidSite)
+    }
+}
+
+/// A site and when the user allowed it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressGrantRecord {
+    pub site: EgressSite,
+    pub at: SavedAt,
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.mmm]Z`, the only time these documents hold.
+fn utc_time(at: &SavedAt) -> bool {
+    let text = at.as_str().as_bytes();
+    let separators = text.get(10) == Some(&b'T') && matches!(text.get(19), Some(b'.' | b'Z'));
+    text.first().is_some_and(u8::is_ascii_digit) && separators && text.len() <= 24 && text.last() == Some(&b'Z')
+}
+
+/// The remembered sites.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EgressSitesDocument {
+    sites: Vec<EgressGrantRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SitesWire {
+    v: u32,
+    sites: Vec<EgressGrantRecord>,
+}
+
+impl EgressSitesDocument {
+    pub fn decode(bytes: &[u8]) -> Result<Self, EgressDocumentError> {
+        let wire: SitesWire = serde_json::from_slice(bytes).map_err(|_| EgressDocumentError::Unreadable)?;
+        let mut seen = BTreeSet::new();
+        let sound = wire.sites.iter().all(|record| utc_time(&record.at) && seen.insert(&record.site));
+        if wire.v != EGRESS_SITES_VERSION || !sound {
+            return Err(EgressDocumentError::Unreadable);
+        }
+        Ok(Self { sites: wire.sites })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, EgressDocumentError> {
+        let wire = SitesWire { v: EGRESS_SITES_VERSION, sites: self.sites.clone() };
+        let mut bytes = serde_json::to_vec(&wire).map_err(|_| EgressDocumentError::Unreadable)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    pub fn sites(&self) -> &[EgressGrantRecord] {
+        &self.sites
+    }
+
+    /// Remembers `site`; allowing it again only renews its time.
+    pub fn remember(&mut self, site: EgressSite, at: SavedAt) {
+        self.forget(&site);
+        self.sites.push(EgressGrantRecord { site, at });
+    }
+
+    /// Whether `site` was remembered.
+    pub fn forget(&mut self, site: &EgressSite) -> bool {
+        let before = self.sites.len();
+        self.sites.retain(|record| record.site != *site);
+        self.sites.len() < before
+    }
+}
+
+/// The permission mode of a session that let a connection through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressPassTier {
+    Allow,
+    Unsandboxed,
+}
+
+/// One session of one engine generation, in its directory.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressSessionRef {
+    pub generation: u64,
+    #[serde(rename = "sessionID")]
+    pub session: SessionId,
+    pub directory: CanonicalDirectory,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressPassSession {
+    pub session: EgressSessionRef,
+    pub tier: EgressPassTier,
+}
+
+/// Why connections nobody authorised by name pass now: every session at work runs in a mode that lets
+/// them through.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EgressPassBasis {
+    sessions: Vec<EgressPassSession>,
+    tier_revision: u64,
+}
+
+impl EgressPassBasis {
+    /// `None` without a session: then nothing vouches for the connection.
+    pub fn new(sessions: Vec<EgressPassSession>, tier_revision: u64) -> Option<Self> {
+        (!sessions.is_empty()).then_some(Self { sessions, tier_revision })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum PassEvent {
+    #[serde(rename = "egress.policy-pass")]
+    PolicyPass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PassGround {
+    AllowAll,
+}
+
+/// Which of the sessions opened a connection cannot be told from the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+enum PassAttribution {
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "DestinationWire")]
+struct PassDestination {
+    host: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DestinationWire {
+    host: String,
+    port: u16,
+}
+
+impl TryFrom<DestinationWire> for PassDestination {
+    type Error = EgressDocumentError;
+
+    fn try_from(wire: DestinationWire) -> Result<Self, Self::Error> {
+        EgressDestination::new(&wire.host, wire.port).map_err(|_| EgressDocumentError::Unreadable)?;
+        Ok(Self { host: wire.host, port: wire.port })
+    }
+}
+
+/// The audit record of one connection a policy let through.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressPassRecord {
+    event: PassEvent,
+    id: String,
+    at: SavedAt,
+    destination: PassDestination,
+    basis: PassGround,
+    attribution: PassAttribution,
+    sessions: Vec<EgressPassSession>,
+    tier_revision: u64,
+}
+
+/// `<uuid>:<n>`: the run and the number of the connection in it.
+fn pass_id(text: &str) -> bool {
+    let Some((run, number)) = text.split_once(':') else { return false };
+    let groups: Vec<&str> = run.split('-').collect();
+    let lengths = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12]);
+    let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    lengths
+        && groups.iter().all(|group| group.bytes().all(hex))
+        && !number.is_empty()
+        && !number.starts_with('0')
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+impl EgressPassRecord {
+    /// The record of connection `number` of the run `run`, sixteen bytes that name it.
+    pub fn new(
+        run: [u8; 16],
+        number: u64,
+        at: SavedAt,
+        destination: &EgressDestination,
+        basis: &EgressPassBasis,
+    ) -> Self {
+        let hex: String = run.iter().map(|byte| format!("{byte:02x}")).collect();
+        let part = |from: usize, to: usize| hex.get(from..to).unwrap_or_default();
+        let run = [part(0, 8), part(8, 12), part(12, 16), part(16, 20), part(20, 32)].join("-");
+        Self {
+            event: PassEvent::PolicyPass,
+            id: format!("{run}:{number}"),
+            at,
+            destination: PassDestination { host: destination.host().to_owned(), port: destination.port() },
+            basis: PassGround::AllowAll,
+            attribution: PassAttribution::Unknown,
+            sessions: basis.sessions.clone(),
+            tier_revision: basis.tier_revision,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn host(&self) -> &str {
+        &self.destination.host
+    }
+
+    pub const fn port(&self) -> u16 {
+        self.destination.port
+    }
+
+    fn sound(&self) -> bool {
+        pass_id(&self.id) && utc_time(&self.at) && !self.sessions.is_empty()
+    }
+}
+
+/// The passes a log holds. An unfinished last line is what a crash left of a write: it is dropped, and
+/// everything before it stands.
+pub fn read_passes(log: &[u8]) -> Result<Vec<EgressPassRecord>, EgressDocumentError> {
+    let complete = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let lines = log.get(..complete).unwrap_or_default().split_inclusive(|byte| *byte == b'\n');
+    lines
+        .map(|line| serde_json::from_slice::<EgressPassRecord>(line).ok().filter(EgressPassRecord::sound))
+        .collect::<Option<_>>()
+        .ok_or(EgressDocumentError::Unreadable)
+}
+
+/// The log with `records` added; those it holds already are not added again.
+pub fn append_passes(log: &[u8], records: &[EgressPassRecord]) -> Result<Vec<u8>, EgressDocumentError> {
+    let known: BTreeSet<String> = read_passes(log)?.into_iter().map(|record| record.id).collect();
+    let complete = log.iter().rposition(|byte| *byte == b'\n').map_or(0, |end| end + 1);
+    let mut bytes = log.get(..complete).unwrap_or_default().to_vec();
+    for record in records.iter().filter(|record| !known.contains(&record.id)) {
+        serde_json::to_writer(&mut bytes, record).map_err(|_| EgressDocumentError::Unreadable)?;
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const AT: &str = "2026-12-22T09:11:45.120Z";
+
+    fn at(text: &str) -> SavedAt {
+        SavedAt::parse(text).unwrap()
+    }
+
+    fn host(value: &str) -> EgressSite {
+        EgressSite::new(EgressSiteKind::Host, value).unwrap()
+    }
+
+    #[test]
+    fn remembered_sites_read_and_write_as_v1_does() {
+        let v1 = concat!(
+            r#"{"v":1,"sites":[{"site":{"kind":"domain","value":"example.com"},"at":"2026-09-24T01:02:03.004Z"},"#,
+            r#"{"site":{"kind":"host","value":"203.0.113.9"},"at":"2026-09-24T01:02:03Z"}]}"#,
+            "\n"
+        );
+        let mut document = EgressSitesDocument::decode(v1.as_bytes()).unwrap();
+        assert_eq!(document.encode().unwrap(), v1.as_bytes());
+        document.remember(host("api.example.org"), at(AT));
+        document.remember(host("203.0.113.9"), at(AT));
+        let order: Vec<&str> = document.sites().iter().map(|record| record.site.value()).collect();
+        assert_eq!(order, ["example.com", "api.example.org", "203.0.113.9"], "allowed again, saved once");
+        assert!(document.forget(&host("api.example.org")) && !document.forget(&host("api.example.org")));
+        assert!(!document.forget(&host("example.com")), "a host is not the domain of the same name");
+    }
+
+    #[test]
+    fn an_unsound_sites_document_is_an_error_and_not_an_empty_list() {
+        let entry = r#"{"site":{"kind":"host","value":"a.dev"},"at":"2026-09-24T01:02:03Z"}"#;
+        for bad in [
+            String::new(),
+            String::from("[]"),
+            format!(r#"{{"v":2,"sites":[{entry}]}}"#),
+            format!(r#"{{"v":1,"sites":[{entry}],"x":1}}"#),
+            format!(r#"{{"v":1,"sites":[{entry},{entry}]}}"#),
+            format!(r#"{{"v":1,"sites":[{}]}}"#, entry.replace("03Z", "03+08:00")),
+            format!(r#"{{"v":1,"sites":[{}]}}"#, entry.replace("T01:02:03Z", "")),
+            format!(r#"{{"v":1,"sites":[{}]}}"#, entry.replace("a.dev", "*.dev")),
+            format!(r#"{{"v":1,"sites":[{}]}}"#, entry.replace("a.dev", "A.dev")),
+            format!(r#"{{"v":1,"sites":[{}]}}"#, entry.replace("a.dev", "::1")),
+        ] {
+            assert_eq!(EgressSitesDocument::decode(bad.as_bytes()), Err(EgressDocumentError::Unreadable), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_remembered_site_admits_its_own_name_on_every_port_and_no_other() {
+        let rule = EgressSite::new(EgressSiteKind::Domain, "amazonaws.com").unwrap().rule().unwrap();
+        assert_eq!((rule.host(), rule.port(), rule.effect), ("amazonaws.com", None, RuleEffect::Allow));
+    }
+
+    fn basis() -> EgressPassBasis {
+        let session = EgressSessionRef {
+            generation: 3,
+            session: SessionId::new("ses_000000000001").unwrap(),
+            directory: CanonicalDirectory::new("/work/repo").unwrap(),
+        };
+        EgressPassBasis::new(vec![EgressPassSession { session, tier: EgressPassTier::Allow }], 7).unwrap()
+    }
+
+    fn pass(number: u64) -> EgressPassRecord {
+        let destination = EgressDestination::new("example.com", 443).unwrap();
+        EgressPassRecord::new([0xab; 16], number, at(AT), &destination, &basis())
+    }
+
+    #[test]
+    fn a_pass_is_one_line_as_v1_writes_it() {
+        let log = append_passes(b"", &[pass(1)]).unwrap();
+        let line = concat!(
+            r#"{"event":"egress.policy-pass","id":"abababab-abab-abab-abab-abababababab:1","at":"2026-12-22T09:11:45.120Z","#,
+            r#""destination":{"host":"example.com","port":443},"basis":"allow-all","attribution":{"kind":"unknown"},"#,
+            r#""sessions":[{"session":{"generation":3,"sessionID":"ses_000000000001","directory":"/work/repo"},"tier":"allow"}],"#,
+            r#""tierRevision":7}"#,
+            "\n"
+        );
+        assert_eq!(String::from_utf8(log.clone()).unwrap(), line);
+        assert_eq!(read_passes(&log).unwrap(), [pass(1)]);
+        assert!(EgressPassBasis::new(Vec::new(), 7).is_none(), "nothing vouches without a session");
+    }
+
+    #[test]
+    fn an_unfinished_last_line_is_repaired_and_a_broken_record_never_overwritten() {
+        let mut log = append_passes(b"", &[pass(1), pass(2)]).unwrap();
+        let whole = log.clone();
+        log.extend_from_slice(br#"{"event":"egress.pol"#);
+        assert_eq!(read_passes(&log).unwrap().len(), 2);
+        let repaired = append_passes(&log, &[pass(2), pass(3)]).unwrap();
+        assert_eq!(read_passes(&repaired).unwrap(), [pass(1), pass(2), pass(3)], "a known pass is not added again");
+        assert!(repaired.starts_with(&whole));
+
+        let line = String::from_utf8(append_passes(b"", &[pass(1)]).unwrap()).unwrap();
+        for broken in [
+            String::from("{}\n"),
+            line.replace("\"port\":443", "\"port\":0"),
+            line.replace(":1\"", ":01\""),
+            line.replace("\"tierRevision\"", "\"other\""),
+            line.replace("\"tier\":\"allow\"", "\"tier\":\"ask\""),
+        ] {
+            assert_eq!(append_passes(broken.as_bytes(), &[pass(9)]), Err(EgressDocumentError::Unreadable), "{broken}");
+        }
+    }
+}

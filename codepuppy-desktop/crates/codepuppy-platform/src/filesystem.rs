@@ -1,14 +1,22 @@
-//! File-system adapters of three domain needs: the workspace's real-path resolution
-//! ([`WorkspaceFsPorts`]), the preview's bounded read of a granted workspace file
-//! ([`PreviewReadPort`]) and the permission domain's re-stat of a directory-write target.
+//! File-system adapters of the workspace, preview and permission domains: the workspace's real-path
+//! resolution ([`WorkspaceFsPorts`]), its bounded file tree ([`list_tree`]) and git changes
+//! ([`WorkspaceGit`]), the preview's bounded read of a granted workspace file ([`PreviewReadPort`]),
+//! the read of a file pinned to a prompt ([`read_pinned_file`]) and the permission domain's re-stat
+//! of a directory-write target. All of them wait for the disk: none belongs on the thread that draws.
 //!
-//! Every read follows symlinks and changes nothing. A preview read re-resolves the granted file
+//! Every read follows symlinks and changes nothing, and nothing outside the workspace's real
+//! directory is listed, read, staged or reverted. A preview read re-resolves the granted file
 //! when it opens it: the authorised root must still be the real directory it was, the file must
 //! still resolve to the authorised path below it, and the file opened must be the one resolved. A
 //! symlink or rename swapped in at any point after authorisation reads nothing.
 
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitStatus;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::storage::StorageFailure;
@@ -19,6 +27,8 @@ use codepuppy_workspace::WorkspaceFsPorts;
 use crate::fs_identity::{
     ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
 };
+use crate::process::{ManagedChild, ProcessSpec};
+use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
 pub const DEFAULT_PREVIEW_CHUNK_BYTES: usize = 64 * 1024;
@@ -156,6 +166,507 @@ impl PreviewReadPort for PlatformPreviewReader {
             chunks.push(chunk);
         }
     }
+}
+
+/// Entries of one folder that are listed until more are asked for, and how many each further batch
+/// holds; the rest is counted.
+pub const FOLDER_ENTRIES: usize = 2_000;
+/// Rows of one tree over all its expanded folders, first and with each further batch.
+pub const TREE_ROWS: usize = 20_000;
+/// Names no tree shows: version control's own storage and what the Finder leaves behind.
+const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TreeRowKind {
+    Folder,
+    File,
+    /// Stands for `count` entries of the folder that are not listed. A larger limit lists more of
+    /// them, unless all that is left are names the contracts cannot carry.
+    Omitted {
+        count: usize,
+        more: bool,
+    },
+}
+
+/// One row of a workspace's file tree, in display order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeRow {
+    /// Workspace-relative, `/` between names on every system.
+    pub path: String,
+    pub name: String,
+    pub depth: u16,
+    pub kind: TreeRowKind,
+}
+
+/// `relative` as names below a root; `None` when it could lead anywhere else.
+fn contained_names(relative: &str) -> Option<PathBuf> {
+    let path = Path::new(relative);
+    path.components().all(|component| matches!(component, Component::Normal(_))).then(|| path.to_path_buf())
+}
+
+/// The real directory of `relative` below the workspace `root`; the root itself for an empty path.
+fn contained_folder(root: &CanonicalDirectory, relative: &str) -> Result<PathBuf, ContainmentError> {
+    let root = Path::new(root.as_str());
+    // A root that now leads elsewhere is not the workspace that was opened.
+    if canonical_path(root)? != root {
+        return Err(ContainmentError::Outside);
+    }
+    let folder = canonical_path(&root.join(contained_names(relative).ok_or(ContainmentError::Outside)?))?;
+    if !folder.starts_with(root) {
+        return Err(ContainmentError::Outside);
+    }
+    Ok(folder)
+}
+
+/// The first entries of one folder, folders first.
+#[derive(Default)]
+struct FolderEntries {
+    listed: Vec<(String, TreeRowKind)>,
+    /// Entries past the limit.
+    beyond: usize,
+    /// Entries whose name the contracts cannot carry, so that they could not be opened either.
+    unnamed: usize,
+}
+
+/// Every name is read, so the entries come in the same order whatever `limit` is, and no more than
+/// `limit` of them are kept.
+fn folder_entries(root: &CanonicalDirectory, relative: &str, limit: usize) -> Result<FolderEntries, ContainmentError> {
+    let folder = contained_folder(root, relative)?;
+    let mut found = FolderEntries::default();
+    // Ordered as they are listed, the last one on top.
+    let mut first = BinaryHeap::new();
+    for entry in std::fs::read_dir(&folder)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            found.unnamed += 1;
+            continue;
+        };
+        if HIDDEN_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        // A link to a folder opens like one only while it stays inside the workspace.
+        let inside =
+            || canonical_path(&entry.path()).is_ok_and(|real| real.starts_with(root.as_str()) && real.is_dir());
+        let is_folder = kind.is_dir() || (kind.is_symlink() && inside());
+        first.push((!is_folder, name.to_lowercase(), name));
+        if first.len() > limit {
+            first.pop();
+            found.beyond += 1;
+        }
+    }
+    let listed = |(is_file, _, name)| (name, if is_file { TreeRowKind::File } else { TreeRowKind::Folder });
+    found.listed = first.into_sorted_vec().into_iter().map(listed).collect();
+    Ok(found)
+}
+
+/// The file tree of the workspace `root` with the folders in `expanded` open. An expanded folder
+/// that has gone, cannot be read or leads out of the workspace shows as a folder without entries;
+/// only the root itself has to be readable.
+pub fn list_tree(root: &CanonicalDirectory, expanded: &BTreeSet<String>) -> Result<Vec<TreeRow>, ContainmentError> {
+    list_tree_with_limits(root, expanded, &BTreeMap::new(), TREE_ROWS)
+}
+
+/// [`list_tree`] with room for more: `folder_limits` entries of the folders it names (by their path,
+/// the root by an empty one) instead of [`FOLDER_ENTRIES`], and `tree_rows` rows over all of them.
+pub fn list_tree_with_limits(
+    root: &CanonicalDirectory,
+    expanded: &BTreeSet<String>,
+    folder_limits: &BTreeMap<String, usize>,
+    tree_rows: usize,
+) -> Result<Vec<TreeRow>, ContainmentError> {
+    let mut listing = TreeListing { root, expanded, folder_limits, tree_rows, rows: Vec::new() };
+    listing.push_folder("", 0)?;
+    Ok(listing.rows)
+}
+
+struct TreeListing<'a> {
+    root: &'a CanonicalDirectory,
+    expanded: &'a BTreeSet<String>,
+    folder_limits: &'a BTreeMap<String, usize>,
+    tree_rows: usize,
+    rows: Vec<TreeRow>,
+}
+
+impl TreeListing<'_> {
+    fn push_folder(&mut self, folder: &str, depth: u16) -> Result<(), ContainmentError> {
+        let limit = self.folder_limits.get(folder).copied().unwrap_or(FOLDER_ENTRIES);
+        let FolderEntries { listed, mut beyond, unnamed } = folder_entries(self.root, folder, limit)?;
+        // The one place a path is made: the folder's own path and the entry's name, joined once.
+        let below = |name: &str| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+        for (name, kind) in listed {
+            if self.rows.len() >= self.tree_rows {
+                beyond += 1;
+                continue;
+            }
+            let path = below(&name);
+            let opens = kind == TreeRowKind::Folder && self.expanded.contains(&path);
+            self.rows.push(TreeRow { path: path.clone(), name, depth, kind });
+            if opens {
+                self.push_folder(&path, depth.saturating_add(1)).ok();
+            }
+        }
+        let count = beyond + unnamed;
+        if count > 0 {
+            let kind = TreeRowKind::Omitted { count, more: beyond > 0 };
+            self.rows.push(TreeRow { path: below(""), name: String::new(), depth, kind });
+        }
+        Ok(())
+    }
+}
+
+/// The bytes of the regular file `relative` of the workspace `root`, as a prompt that names it with
+/// `@` delivers them. More than `ceiling` bytes are refused, never cut.
+pub fn read_pinned_file(root: &CanonicalDirectory, relative: &str, ceiling: u64) -> Result<Vec<u8>, PreviewReadError> {
+    let names = contained_names(relative).ok_or(PreviewReadError::NotContained)?;
+    let base = Path::new(root.as_str());
+    let contained = resolve_contained_file(base, &names).map_err(read_refusal)?;
+    if contained.root != base {
+        return Err(PreviewReadError::NotContained);
+    }
+    let (file, _) = open_contained_file(&contained).map_err(read_refusal)?;
+    let mut bytes = Vec::new();
+    file.take(ceiling.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| PreviewReadError::Io)?;
+    if bytes.len() as u64 > ceiling { Err(PreviewReadError::TooLarge) } else { Ok(bytes) }
+}
+
+const GIT_READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Staging and reverting may run the filters the user configured (large files, for one).
+const GIT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// How long a git run past its deadline may take to end by itself.
+const GIT_STOP_GRACE: Duration = Duration::from_millis(500);
+/// Lines of one diff handed on; the rest is counted.
+const DIFF_LINES: usize = 2_000;
+const DIFF_LINE_CHARS: usize = 2_000;
+/// Bytes of new files read to count their lines, over one listing.
+const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Why git gave no answer or made no change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GitError {
+    #[error("git is not installed")]
+    Missing,
+    #[error("the workspace is not in a git repository")]
+    NoRepository,
+    #[error("the path is not inside the workspace")]
+    Outside,
+    #[error("git refused the request")]
+    Refused,
+    #[error("git did not finish in time")]
+    TimedOut,
+    #[error("the answer of git is too large")]
+    TooLarge,
+    #[error("git could not be run: {0}")]
+    Io(ErrorKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GitChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// A file whose content differs from what is staged, or that git does not know yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitChange {
+    /// Workspace-relative.
+    pub path: String,
+    pub kind: GitChangeKind,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GitLineKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHunk {
+    /// The `@@` line, or `… +N` for the lines a long diff leaves out.
+    pub header: String,
+    pub lines: Vec<(GitLineKind, String)>,
+}
+
+/// The git changes of one workspace: what the working tree holds against what is staged.
+///
+/// The user's own git runs in the workspace's directory with a named environment, so a `GIT_DIR` of
+/// the desktop's process never redirects it. Paths are literal, no external diff or text conversion
+/// the repository configures is run, and reading takes no lock on the index.
+#[derive(Clone, Debug)]
+pub struct WorkspaceGit {
+    git: PathBuf,
+    root: CanonicalDirectory,
+}
+
+impl WorkspaceGit {
+    pub fn new(root: CanonicalDirectory) -> Result<Self, GitError> {
+        Ok(Self { git: installed_git().ok_or(GitError::Missing)?, root })
+    }
+
+    /// Every changed file of the workspace, by path.
+    pub fn changes(&self) -> Result<Vec<GitChange>, GitError> {
+        self.inside_a_repository()?;
+        let compared = ["diff", "--raw", "--numstat", "-z", "--no-renames", "--relative", "--no-ext-diff"];
+        let mut found = tracked_changes(&self.read(&compared)?);
+        let listed = self.read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let mut budget = NEW_FILE_BYTES;
+        for path in records(&listed).map(str::to_owned) {
+            // A folder with a repository of its own is listed with a trailing separator.
+            if path.ends_with('/') {
+                continue;
+            }
+            let content = read_pinned_file(&self.root, &path, budget).unwrap_or_default();
+            budget = budget.saturating_sub(content.len() as u64);
+            let ends = content.iter().filter(|byte| **byte == b'\n').count();
+            let lines = ends + usize::from(content.last().is_some_and(|last| *last != b'\n'));
+            let additions = if content.contains(&0) { 0 } else { u32::try_from(lines).unwrap_or(u32::MAX) };
+            let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0 };
+            found.insert(path, change);
+        }
+        Ok(found.into_values().collect())
+    }
+
+    /// The unified diff of one changed file. A file of bytes that are not text has no hunks.
+    pub fn hunks(&self, relative: &str) -> Result<Vec<GitHunk>, GitError> {
+        let path = self.contained(relative)?;
+        self.inside_a_repository()?;
+        let known = self.read(&["ls-files", "-z", "--", &path])?;
+        let shown = ["diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
+        let (status, printed) = if known.is_empty() {
+            // Not in the index: everything in it is new. `--no-index` exits with 1 for a difference.
+            self.run(&[&shown[..], &["--no-index", "--", "/dev/null", &path]].concat(), GIT_READ_TIMEOUT)?
+        } else {
+            self.run(&[&shown[..], &["--relative", "--", &path]].concat(), GIT_READ_TIMEOUT)?
+        };
+        match status.code() {
+            Some(0 | 1) => Ok(parse_hunks(&String::from_utf8_lossy(&printed))),
+            _ => Err(GitError::Refused),
+        }
+    }
+
+    /// Stages what the working tree holds at `relative`, a deletion included.
+    pub fn stage(&self, relative: &str) -> Result<(), GitError> {
+        self.change(relative, &["add", "--"])
+    }
+
+    /// Puts back what is staged at `relative`. Git refuses a file it does not know, which is not
+    /// deleted.
+    pub fn revert(&self, relative: &str) -> Result<(), GitError> {
+        self.change(relative, &["checkout", "--"])
+    }
+
+    fn change(&self, relative: &str, command: &[&str]) -> Result<(), GitError> {
+        let path = self.contained(relative)?;
+        self.inside_a_repository()?;
+        let (status, _) = self.run(&[command, &[&path]].concat(), GIT_WRITE_TIMEOUT)?;
+        if status.success() { Ok(()) } else { Err(GitError::Refused) }
+    }
+
+    /// `relative` once it is sure to name something inside the workspace. The file may be missing or
+    /// be a link itself, both of which git handles as such; the folder it is in may not lead away.
+    fn contained(&self, relative: &str) -> Result<String, GitError> {
+        let names = contained_names(relative).filter(|names| names.as_os_str() != OsStr::new(""));
+        let names = names.ok_or(GitError::Outside)?;
+        let own_storage = |name: &OsStr| name.eq_ignore_ascii_case(".git");
+        if names.iter().any(own_storage) {
+            return Err(GitError::Outside);
+        }
+        let mut folder = names.parent();
+        while let Some(parent) = folder {
+            match contained_folder(&self.root, &parent.to_string_lossy()) {
+                Ok(_) => return Ok(relative.to_owned()),
+                // The folder was deleted with the file.
+                Err(ContainmentError::Missing) if parent != Path::new("") => folder = parent.parent(),
+                Err(ContainmentError::Io(kind)) => return Err(GitError::Io(kind)),
+                Err(_) => return Err(GitError::Outside),
+            }
+        }
+        Err(GitError::Outside)
+    }
+
+    fn inside_a_repository(&self) -> Result<(), GitError> {
+        let (status, printed) = self.run(&["rev-parse", "--is-inside-work-tree"], GIT_READ_TIMEOUT)?;
+        if status.success() && printed.starts_with(b"true") { Ok(()) } else { Err(GitError::NoRepository) }
+    }
+
+    fn read(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let (status, printed) = self.run(args, GIT_READ_TIMEOUT)?;
+        if status.success() { Ok(printed) } else { Err(GitError::Refused) }
+    }
+
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<(ExitStatus, Vec<u8>), GitError> {
+        const PASSED: &[&str] = &[
+            "HOME",
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "SYSTEMROOT",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PATHEXT",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+        ];
+        let base = ProcessSpec::new(&self.git, self.root.as_str())
+            .inherit_env(PASSED)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        let options = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"];
+        let spec = options.iter().chain(args).fold(base, |spec, arg| spec.arg(*arg));
+        let failed = |error: std::io::Error| GitError::Io(error.kind());
+        let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
+        drop(child.take_stdin());
+        let answer = child.take_stdout().map(|pipe| thread::spawn(move || read_at_most(pipe, GIT_OUTPUT_BYTES)));
+        // Read so that git never waits for it, and shown nowhere.
+        let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_status().map_err(failed)? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    child.stop(GIT_STOP_GRACE);
+                    return Err(GitError::TimedOut);
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        if let Some(complaint) = complaint {
+            complaint.join().ok();
+        }
+        let (printed, whole) = answer.and_then(|answer| answer.join().ok()).unwrap_or_default();
+        if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+    }
+}
+
+/// Reads `pipe` to its end and keeps the first `cap` bytes; `true` when those are all.
+fn read_at_most(mut pipe: impl Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut whole = true;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return (kept, whole),
+            Ok(read) => {
+                let room = read.min(cap - kept.len());
+                kept.extend_from_slice(&chunk[..room]);
+                whole &= room == read;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return (kept, false),
+        }
+    }
+}
+
+/// The git the user installed. On macOS `/usr/bin/git` only offers to install the developer tools
+/// when there are none, so the tools themselves are looked for.
+fn installed_git() -> Option<PathBuf> {
+    let name = if host_target() == HostTarget::Windows { "git.exe" } else { "git" };
+    let known: &[&str] = match host_target() {
+        HostTarget::MacOs => &[
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/var/db/xcode_select_link/usr/bin",
+            "/Library/Developer/CommandLineTools/usr/bin",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin",
+        ],
+        HostTarget::Windows => &["C:\\Program Files\\Git\\cmd"],
+        HostTarget::Linux | HostTarget::Other => &["/usr/bin", "/usr/local/bin"],
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let offers_an_install = |folder: &PathBuf| host_target() == HostTarget::MacOs && folder == Path::new("/usr/bin");
+    std::env::split_paths(&path)
+        .filter(|folder| folder.is_absolute() && !offers_an_install(folder))
+        .chain(known.iter().map(PathBuf::from))
+        .map(|folder| folder.join(name))
+        .find(|git| git.is_file())
+}
+
+/// The records of a `-z` listing; one that is not UTF-8 names no path the contracts can carry.
+fn records(printed: &[u8]) -> impl Iterator<Item = &str> {
+    printed
+        .split(|byte| *byte == 0)
+        .filter_map(|record| std::str::from_utf8(record).ok())
+        .filter(|text| !text.is_empty())
+}
+
+/// The files of `git diff --raw --numstat -z --no-renames`: `:mode mode id id STATUS`, then the
+/// path, for each file and after those `added TAB deleted TAB path` (`-` for bytes that are no text).
+fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
+    let mut found: BTreeMap<String, GitChange> = BTreeMap::new();
+    let mut records = records(printed);
+    while let Some(record) = records.next() {
+        if let Some(raw) = record.strip_prefix(':') {
+            let Some(path) = records.next() else { break };
+            let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
+                Some('A') => GitChangeKind::Added,
+                Some('D') => GitChangeKind::Deleted,
+                _ => GitChangeKind::Modified,
+            };
+            let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0 };
+            // A conflicted file is reported a second time.
+            found.entry(path.to_owned()).or_insert(change);
+        } else {
+            let mut fields = record.splitn(3, '\t');
+            let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
+            let (additions, deletions) = (count(), count());
+            if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
+                (change.additions, change.deletions) = (additions, deletions);
+            }
+        }
+    }
+    found
+}
+
+/// The hunks of the unified diff of one file.
+fn parse_hunks(printed: &str) -> Vec<GitHunk> {
+    let mut hunks: Vec<GitHunk> = Vec::new();
+    let (mut kept, mut omitted) = (0, 0usize);
+    for line in printed.split_terminator('\n') {
+        if line.starts_with("@@") {
+            if kept < DIFF_LINES {
+                hunks.push(GitHunk { header: line.to_owned(), lines: Vec::new() });
+            }
+            continue;
+        }
+        let Some(hunk) = hunks.last_mut() else { continue };
+        let (kind, text) = match line.chars().next() {
+            Some('+') => (GitLineKind::Added, &line[1..]),
+            Some('-') => (GitLineKind::Removed, &line[1..]),
+            Some(' ') => (GitLineKind::Context, &line[1..]),
+            None => (GitLineKind::Context, ""),
+            // "\ No newline at end of file"
+            Some(_) => continue,
+        };
+        if kept >= DIFF_LINES {
+            omitted += 1;
+            continue;
+        }
+        kept += 1;
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let shown = match text.char_indices().nth(DIFF_LINE_CHARS) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text.to_owned(),
+        };
+        hunk.lines.push((kind, shown));
+    }
+    if omitted > 0 {
+        hunks.push(GitHunk { header: format!("… +{omitted}"), lines: Vec::new() });
+    }
+    hunks
 }
 
 #[cfg(test)]

@@ -11,10 +11,13 @@
 //! 5xx keeps the last one. Each installed list is versioned by a monotonic revision and the
 //! SHA-256 of its canonical form.
 
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest};
 use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
+use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
+use crate::tools::{CloudRequestPlanner, CloudRoute, RequestSpec};
 
 /// One enabled keyword.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,6 +100,8 @@ pub enum ModerationRefresh {
 pub struct ModerationKeywordStore {
     snapshot: Option<ModerationKeywordsSnapshot>,
     revisions: u64,
+    /// The account the list was read for.
+    owner: Option<AccountEpoch>,
 }
 
 impl ModerationKeywordStore {
@@ -117,6 +122,14 @@ impl ModerationKeywordStore {
         self.revisions = self.revisions.saturating_add(1);
         self.snapshot = Some(ModerationKeywordsSnapshot { revision: self.revisions, digest, keywords });
         ModerationRefresh::Updated
+    }
+
+    /// The account changed to `epoch`: a list read for another one is dropped.
+    pub fn account_changed(&mut self, epoch: AccountEpoch) {
+        if self.owner.is_some_and(|owner| owner != epoch) {
+            self.snapshot = None;
+            self.owner = None;
+        }
     }
 
     /// The archive credential was refused: the list no longer belongs to this identity.
@@ -172,5 +185,64 @@ pub fn classify_content(
             category_code: Some(hit.category_code),
         },
         None => ModerationVerdict::Clear,
+    }
+}
+
+impl CloudJobService {
+    /// Reads the keyword list of the current account. A refused credential drops the held list;
+    /// no answer keeps it. An answer that arrives after the account changed is discarded.
+    pub fn sync_keywords(
+        &self,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<ModerationRefresh, DomainError> {
+        let epoch = ctx.account.current_epoch();
+        let request = planner.plan(RequestSpec {
+            epoch,
+            request_id: ctx.ids.mint_request_id()?,
+            route: CloudRoute::ArchiveKeywords,
+            auth: CloudAuthMode::ArchiveAccess,
+            tool: None,
+            job: None,
+            query: Vec::new(),
+            body: Vec::new(),
+            uploads: Vec::new(),
+        })?;
+        let answer = ctx.transport.send(&request);
+        if ctx.account.current_epoch() != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        match answer {
+            Ok(CloudAnswer::Body(body)) => {
+                let keywords = decode_keywords_response(&body)?;
+                let mut store = self.keywords();
+                store.owner = Some(epoch);
+                Ok(store.install(keywords))
+            }
+            Ok(CloudAnswer::Accepted { .. }) => Err(DomainError::ContractIncompatible),
+            Err(MutationFailure::Definite { error }) => {
+                if error == CloudFailure::Unauthorized {
+                    self.keywords().on_unauthorized();
+                }
+                Err(DomainError::Refused(error))
+            }
+            Err(MutationFailure::Ambiguous { .. }) => Ok(self.keywords().on_unavailable()),
+        }
+    }
+
+    /// Checks a turn of `epoch`'s account against the list read for it. Without one nothing is
+    /// blocked.
+    pub fn moderate(&self, epoch: AccountEpoch, text: &str, provider_finish: Option<&str>) -> ModerationVerdict {
+        let store = self.keywords();
+        if store.owner == Some(epoch) {
+            classify_content(text, provider_finish, &store)
+        } else {
+            classify_content(text, provider_finish, &ModerationKeywordStore::new())
+        }
+    }
+
+    /// The list held now.
+    pub fn moderation_keywords(&self) -> Option<ModerationKeywordsSnapshot> {
+        self.keywords().snapshot().cloned()
     }
 }

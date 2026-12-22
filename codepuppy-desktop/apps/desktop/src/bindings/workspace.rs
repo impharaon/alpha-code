@@ -1,8 +1,14 @@
 //! Workspace binding: the workspace page and its preview pane. The workspace and preview domains
 //! own the files, leases and panes; this binding only projects them.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::ResourceLease;
+use codepuppy_platform::filesystem::{GitChange, GitChangeKind, GitHunk, GitLineKind, TreeRow, TreeRowKind};
+use feature_workspace::{
+    ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, FileNodeKind, FileTreeItemView, UnifiedDiffHunkView,
+};
 
 use crate::application::WorkspaceFacts;
 use crate::windows::WorkspaceWindow;
@@ -20,6 +26,21 @@ const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_worksp
         ContentKind::OfficeDocument { format: OfficeFormat::Pdf } => PreviewFormat::Office(OfficeKindView::Pdf),
         ContentKind::SandboxedHtml | ContentKind::RichBlock { .. } => PreviewFormat::HtmlSandbox,
         ContentKind::McpInteractiveApp => PreviewFormat::McpApp,
+    }
+}
+
+fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_workspace::PreviewBodyView {
+    use codepuppy_preview::OfficeAdvisory;
+    let page = |page: &codepuppy_preview::RenderedPage| feature_workspace::DocumentPageView {
+        title: page.title.clone(),
+        text: page.text.clone(),
+    };
+    let is_cut = |advisory: &OfficeAdvisory| {
+        matches!(advisory, OfficeAdvisory::PagesTruncated { .. } | OfficeAdvisory::TextOmitted)
+    };
+    feature_workspace::PreviewBodyView::Document {
+        pages: rendition.pages.iter().map(page).collect(),
+        more: rendition.advisories.iter().any(is_cut),
     }
 }
 
@@ -45,7 +66,14 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
             }),
             body: match &ready.body {
                 PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
-                PreviewBody::Image | PreviewBody::Office(_) => PreviewBodyView::Canvas,
+                PreviewBody::Office(rendition) => document_body(rendition),
+                PreviewBody::Image(image) => PreviewBodyView::Image(feature_workspace::ImageView {
+                    media_type: image.media_type,
+                    size: image.size,
+                    bytes: ready.content.map(|content| content.byte_len).unwrap_or_default(),
+                    words: image.words.clone(),
+                    more: image.truncated,
+                }),
                 PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
             },
         },
@@ -57,12 +85,74 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
     PreviewPaneView { can_back: pane.can_go_back(), can_forward: pane.can_go_forward(), state }
 }
 
+/// The rows a listing found, as the page holds them. Which folders are open is each window's own
+/// choice, made by [`visible_files`].
+pub fn tree_items(rows: Vec<TreeRow>) -> Vec<FileTreeItemView> {
+    let item = |row: TreeRow| {
+        let (name, kind) = match row.kind {
+            TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
+            TreeRowKind::File => (row.name, FileNodeKind::File),
+            TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
+        };
+        FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected: false }
+    };
+    rows.into_iter().map(item).collect()
+}
+
+/// The rows a window that opened `expanded` sees: a listing also holds what other windows opened.
+fn visible_files(files: &[FileTreeItemView], expanded: &BTreeSet<String>) -> Vec<FileTreeItemView> {
+    let mut visible = Vec::new();
+    // Depth of the closed folder whose content is being passed over.
+    let mut closed: Option<u16> = None;
+    for item in files {
+        if closed.is_some_and(|depth| item.depth > depth) {
+            continue;
+        }
+        closed = None;
+        let mut item = item.clone();
+        if let FileNodeKind::Folder { expanded: open } = &mut item.kind {
+            *open = expanded.contains(&item.path);
+            closed = (!*open).then_some(item.depth);
+        }
+        visible.push(item);
+    }
+    visible
+}
+
+pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
+    let item = |change: GitChange| ChangedFileView {
+        path: change.path,
+        kind: match change.kind {
+            GitChangeKind::Added => ChangeKind::Added,
+            GitChangeKind::Modified => ChangeKind::Modified,
+            GitChangeKind::Deleted => ChangeKind::Deleted,
+        },
+        additions: change.additions,
+        deletions: change.deletions,
+    };
+    changes.into_iter().map(item).collect()
+}
+
+pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
+    let line = |(kind, text): (GitLineKind, String)| DiffLineView {
+        kind: match kind {
+            GitLineKind::Context => DiffLineKind::Context,
+            GitLineKind::Added => DiffLineKind::Added,
+            GitLineKind::Removed => DiffLineKind::Removed,
+        },
+        text,
+    };
+    let hunk =
+        |hunk: GitHunk| UnifiedDiffHunkView { header: hunk.header, lines: hunk.lines.into_iter().map(line).collect() };
+    hunks.into_iter().map(hunk).collect()
+}
+
 /// What the workspace page reads besides the window's own choices.
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceSources<'a> {
-    /// What the engine adapter reported about the workspace's files and changes.
+    /// What was read of the workspace's files and changes.
     pub facts: Option<&'a WorkspaceFacts>,
-    /// The workspace's terminal leases.
+    /// The terminal leases the window may use.
     pub terminals: &'a [ResourceLease],
     /// Leases whose terminal a PTY backend confirmed is running.
     pub running: &'a std::collections::BTreeSet<codepuppy_contracts::primitives::LeaseId>,
@@ -82,7 +172,7 @@ pub fn page_props(
     props.selected_file.clone_from(&window.selected_file);
     props.selected_change.clone_from(&window.selected_change);
     if let Some(facts) = facts {
-        props.files.clone_from(&facts.files);
+        props.files = visible_files(&facts.files, &window.expanded_folders);
         props.changes.clone_from(&facts.changes);
         if let Some(change) = &window.selected_change {
             props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
@@ -97,7 +187,9 @@ pub fn page_props(
             running: running.contains(&lease.lease_id),
         })
         .collect();
-    props.selected_terminal = window.selected_terminal.or_else(|| terminals.first().map(|lease| lease.lease_id));
+    let leases = || terminals.iter().map(|lease| lease.lease_id);
+    let chosen = window.selected_terminal.filter(|chosen| leases().any(|lease| lease == *chosen));
+    props.selected_terminal = chosen.or_else(|| leases().next());
     props.preview = preview_pane(pane);
     props
 }
@@ -105,8 +197,6 @@ pub fn page_props(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
 
     use super::*;
@@ -125,5 +215,32 @@ mod tests {
         let shown: Vec<(u64, bool)> =
             props.terminals.iter().map(|tab| (tab.lease.lease_id.get(), tab.running)).collect();
         assert_eq!(shown, [(1, false), (2, true)], "a lease no backend took is not a live shell");
+    }
+
+    #[test]
+    fn each_window_sees_the_folders_it_opened_itself() {
+        let row = |path: &str, depth, kind| TreeRow {
+            path: path.to_owned(),
+            name: path.rsplit('/').next().unwrap().to_owned(),
+            depth,
+            kind,
+        };
+        let files = tree_items(vec![
+            row("docs", 0, TreeRowKind::Folder),
+            row("docs/a.md", 1, TreeRowKind::File),
+            row("src", 0, TreeRowKind::Folder),
+            row("src/src", 1, TreeRowKind::Folder),
+            row("src/src/main.rs", 2, TreeRowKind::File),
+            row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
+            row("README.md", 0, TreeRowKind::File),
+        ]);
+        let seen = |expanded: &[&str]| -> Vec<String> {
+            let expanded = expanded.iter().map(|path| (*path).to_owned()).collect();
+            visible_files(&files, &expanded).into_iter().map(|item| item.path).collect()
+        };
+        assert_eq!(seen(&[]), ["docs", "src", "README.md"]);
+        assert_eq!(seen(&["src", "src/src"]), ["docs", "src", "src/src", "src/src/main.rs", "src/", "README.md"]);
+        assert_eq!(seen(&["src/src", "docs"]), ["docs", "docs/a.md", "src", "README.md"]);
+        assert_eq!(files[5].name, "… +3");
     }
 }

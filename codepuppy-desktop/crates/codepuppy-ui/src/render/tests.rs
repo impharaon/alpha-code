@@ -25,20 +25,21 @@ const BAR: &str = "approval/bar";
 struct Page {
     node: Node,
     locale: Locale,
+    font_size: u32,
     intents: Vec<UiIntent>,
     escapes: Vec<ApprovalEscapeOutcome>,
 }
 
 impl Page {
     fn new(node: Node) -> Page {
-        Page { node, locale: Locale::ZhCn, intents: Vec::new(), escapes: Vec::new() }
+        Page { node, locale: Locale::ZhCn, font_size: 14, intents: Vec::new(), escapes: Vec::new() }
     }
 }
 
 /// Renders the page and wires Escape the way the conversation surface does: through
 /// [`handle_approval_escape`], with the composer as the focus-return target.
 fn page_view(page: &Page, cx: &mut Cx<Page>) -> El {
-    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), page.font_size);
     let catalog = I18nCatalog::new(page.locale);
     col()
         .key("page/root")
@@ -310,6 +311,48 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
 }
 
 #[test]
+fn a_text_box_is_published_as_a_text_input_that_holds_the_focus_of_its_field() {
+    const SEARCH: &str = "conversation/search";
+    const OPENS_WITH: &str = "settings/open-files-with";
+    let input = |key, value: &str, editable| Node::TextInput {
+        key,
+        label_message: "settings.open-files-with",
+        value: value.to_owned(),
+        placeholder_message: "settings.open-files-with.default",
+        editable,
+    };
+    let tree = Node::Column {
+        key: "page/fields",
+        children: vec![
+            Node::Textbox {
+                key: COMPOSER,
+                message: "conversation.composer.label",
+                value: String::from("第一行\n第二行"),
+                preedit: Some(String::from("ni")),
+            },
+            input(SEARCH, "", true),
+            input(OPENS_WITH, "", false),
+        ],
+    };
+    let mut rt = runtime(Page::new(tree));
+    let label = I18nCatalog::new(Locale::ZhCn).text_or_key("conversation.composer.label").to_owned();
+    let composer = a11y(&rt, COMPOSER);
+    assert_eq!((composer.role(), composer.label()), (A11yRole::TextInput, Some(label.as_str())));
+    assert_eq!(composer.value(), Some("第一行\n第二行"), "the open composition is not yet part of the text");
+    for (key, read_only) in [(COMPOSER, false), (SEARCH, false), (OPENS_WITH, true)] {
+        let node = a11y(&rt, key);
+        assert_eq!((node.role(), node.is_read_only()), (A11yRole::TextInput, read_only), "{key}");
+        // Keyboard focus and the reader's focus are on the same field.
+        tab_to(&mut rt, key);
+        let tree = rt.accessibility_tree();
+        let node_of = |id| tree.nodes.iter().find(|(known, _)| *known == id).map(|(_, node)| node).unwrap();
+        let focused = node_of(tree.focus);
+        let read = focused.active_descendant().map_or(focused, node_of);
+        assert_eq!((read.author_id(), read.role()), (Some(key), A11yRole::TextInput), "{key}");
+    }
+}
+
+#[test]
 fn virtual_list_rows_announce_their_place_in_the_whole_list() {
     let rt = runtime(Page::new(conversation(RiskClassification::Mid, true)));
     let list = a11y(&rt, TIMELINE);
@@ -507,4 +550,151 @@ fn a_text_box_in_a_row_takes_the_width_its_neighbours_leave() {
     assert!(field[2] > VIEWPORT.0 / 2.0, "the text box takes what is left: {field:?}");
     press_at(&mut rt, "settings/font-size-increase");
     assert_eq!(rt.state.intents, [UiIntent::Command("sample.go")]);
+}
+
+#[test]
+fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
+    let button =
+        |key, message: Message| Node::Button { key, message: message.key(), command: "sample.go", enabled: true };
+    // Names the user or a server chose are as long as they are, at the usual font size too.
+    let long = "一个名字很长的模型或文件 / a-model-or-file-with-a-rather-long-name ".repeat(4);
+    let tree = Node::Column {
+        key: "page/all",
+        children: vec![
+            conversation(RiskClassification::High, true),
+            Node::Tabs {
+                key: "page/tabs",
+                label_message: Message::NavWorkspace.key(),
+                tabs: vec![
+                    Choice::text("page/tab-long", long.clone(), true, true),
+                    Choice::text("page/tab-short", "短", false, true),
+                ],
+            },
+            Node::Row {
+                key: "page/badges",
+                children: vec![
+                    Node::Badge { key: "page/badge-long", tone: Tone::Info, label: ChoiceLabel::Text(long.clone()) },
+                    Node::Badge { key: "page/badge", tone: Tone::Info, label: ChoiceLabel::Text(String::from("短")) },
+                ],
+            },
+            Node::Listbox {
+                key: "page/list",
+                message: Message::ModelsListLabel.key(),
+                choices: vec![Choice::text("page/option", long, true, true)],
+            },
+            Node::Switch {
+                key: "page/switch",
+                message: Message::SettingsAutoSaveLabel.key(),
+                on: true,
+                command: "sample.go",
+            },
+            Node::Row {
+                key: "settings/font-size-row",
+                children: vec![
+                    button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+                    Node::TextInput {
+                        key: "settings/font-size",
+                        label_message: Message::SettingsFontSizeLabel.key(),
+                        value: String::from("72"),
+                        placeholder_message: Message::SettingsFontSizeRange.key(),
+                        editable: true,
+                    },
+                    button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+                ],
+            },
+            Node::ActionList {
+                key: "settings/memory-candidates",
+                label_message: Message::SettingsMemoryCandidates.key(),
+                buttons: vec![
+                    ActionListButton { part: "confirm", message: Message::SettingsMemoryCandidateConfirm.key() },
+                    ActionListButton { part: "dismiss", message: Message::SettingsMemoryCandidateDismiss.key() },
+                ],
+                entries: vec![String::from("提交前先跑测试，再核对每一项改动"), "用两个空格缩进；".repeat(24)],
+                enabled: true,
+            },
+        ],
+    };
+    for locale in Locale::ALL {
+        for font_size in [8, 14, 28, 72] {
+            let mut page = Page::new(tree.clone());
+            page.locale = locale;
+            page.font_size = font_size;
+            let rt = runtime(page);
+            let mut outside = Vec::new();
+            for info in rt.elements() {
+                let [x, _, width, _] = info.rect;
+                if x < -0.5 || x + width > VIEWPORT.0 + 0.5 {
+                    outside.push((info.role, info.key, info.text, x, x + width));
+                }
+            }
+            assert!(outside.is_empty(), "{locale:?} at {font_size}: {outside:?}");
+            // The field between the two buttons keeps room for what is typed.
+            let field = element(&rt, "settings/font-size").rect;
+            let typed = element(&rt, &preview_text_key("settings/font-size")).rect;
+            assert!(
+                typed[0] + typed[2] <= field[0] + field[2] + 0.5,
+                "{locale:?} at {font_size}: {typed:?} in {field:?}"
+            );
+        }
+    }
+}
+
+/// A page whose tab `selected` is chosen, with that tab's own button and an open or closed list
+/// under it, all at the same place.
+fn tabbed(selected: usize, open: bool) -> Node {
+    let mut tabs = tabs();
+    for (index, tab) in tabs.iter_mut().enumerate() {
+        tab.selected = index == selected;
+    }
+    let (key, command) = [("page/files", "files.go"), ("page/diff", "diff.go")][selected];
+    let mut children = vec![Node::Tabs { key: TABS, label_message: Message::NavWorkspace.key(), tabs }];
+    if open {
+        let choices = vec![Choice::text("page/choice", "甲", false, true)];
+        children.push(Node::Listbox { key: "page/list", message: Message::ModelsListLabel.key(), choices });
+    } else {
+        children.push(Node::Button { key, message: Message::WorkspacePreviewLabel.key(), command, enabled: true });
+    }
+    Node::Column { key: "page/root", children }
+}
+
+#[test]
+fn a_page_behind_another_tab_or_a_closed_list_takes_no_press_and_no_focus() {
+    let show = |rt: &mut Runtime<Page>, node: Node| {
+        rt.state.node = node;
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    };
+    let mut rt = runtime(Page::new(tabbed(0, false)));
+    let (x, y) = rt.find("page/files").unwrap();
+
+    // A press that began on a control of a page that is gone when it ends runs neither page.
+    rt.pointer_down(x, y);
+    show(&mut rt, tabbed(1, false));
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.intents.is_empty(), "{:?}", rt.state.intents);
+
+    // The page that shows takes the next press at the same place, and the hidden one nothing.
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.intents, [UiIntent::Command("diff.go")]);
+    assert!(rt.find("page/files").is_none());
+    assert!(rt.accessibility_tree().nodes.iter().all(|(_, node)| node.author_id() != Some("page/files")));
+
+    // An open list takes presses; closed, it leaves its place to what is under it.
+    show(&mut rt, tabbed(1, true));
+    press_at(&mut rt, "page/choice");
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Choose { listbox: "page/list", index: 0 }));
+    tab_to(&mut rt, "page/choice");
+    show(&mut rt, tabbed(1, false));
+    assert_ne!(focused(&rt).as_deref(), Some("page/choice"), "a closed list keeps no focus");
+    press_at(&mut rt, "page/diff");
+    assert_eq!(rt.state.intents.last(), Some(&UiIntent::Command("diff.go")));
+    for _ in 0..8 {
+        key(&mut rt, Key::Tab);
+        assert_ne!(focused(&rt).as_deref(), Some("page/choice"));
+    }
 }

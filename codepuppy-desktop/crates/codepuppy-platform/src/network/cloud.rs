@@ -18,13 +18,18 @@
 //! `X-Request-Id` (the desktop baseline's correlation header) and, on mutating routes,
 //! `Idempotency-Key` with the domain's key.
 
+pub mod attachment;
+pub mod clip;
+pub mod output;
+
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_account::{EndpointKey, EndpointSet};
 use codepuppy_cloud::{
-    CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod, ReconcileFinding,
+    ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
+    ReconcileFinding,
 };
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
@@ -32,7 +37,8 @@ use serde_json::Value;
 
 use crate::network::account::EndpointSource;
 use crate::network::http::{HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, TransportFailure};
-use crate::network::percent_encode;
+use crate::network::upload::{self, UploadBody, UploadSourcePort};
+use crate::network::{ambiguity, percent_encode};
 
 /// Default deadline of one cloud request.
 pub const DEFAULT_CLOUD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -129,12 +135,15 @@ impl CloudRouteTable {
 
     /// The routes the desktop baseline sends (`packages/ui-mac/src/main/cloud-native-tools.ts`
     /// with `CODEPUPPY_PATHS` of `src/shared/codepuppy-config.ts`): the five synchronous tools on
-    /// the platform gateway, account status and the jobs API on the cloud endpoint. Video
-    /// understanding, the chat archive, the wallet ticket, the ledger and the reconciliation
-    /// lookup are not in that baseline and stay unmapped until their contract is added.
+    /// the platform gateway, account status and the jobs API on the cloud endpoint, and the chat
+    /// archive on the website. Video understanding is a job whose clip travels with its envelope;
+    /// the gateway's `/v1/tools/video` serves its own jobs only. The wallet session belongs to the
+    /// account gateway. The ledger page and the reconciliation lookup stay unmapped: the cloud has
+    /// no read of a job by its request id, and an address it does not know would pass for one that
+    /// says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 9] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 12] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -144,6 +153,9 @@ impl CloudRouteTable {
             (CloudRoute::JobDispatch, EndpointKey::Cloud, "/v1/cloud/jobs"),
             (CloudRoute::JobStatus, EndpointKey::Cloud, "/v1/cloud/jobs/{job}"),
             (CloudRoute::JobCancel, EndpointKey::Cloud, "/v1/cloud/jobs/{job}/cancel"),
+            (CloudRoute::VideoUnderstand, EndpointKey::Cloud, "/v1/cloud/jobs"),
+            (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),
+            (CloudRoute::ArchiveKeywords, EndpointKey::Web, "/api/chat-archive/keywords"),
         ];
         for (route, base, template) in entries {
             if let Ok(path) = CloudPath::parse(template) {
@@ -184,6 +196,7 @@ pub struct PlatformCloudTransport {
     endpoints: Arc<dyn EndpointSource>,
     credentials: Arc<dyn CloudCredentialPort>,
     routes: CloudRouteTable,
+    uploads: Arc<dyn UploadSourcePort>,
     timeout: Duration,
 }
 
@@ -209,8 +222,9 @@ impl PlatformCloudTransport {
         endpoints: Arc<dyn EndpointSource>,
         credentials: Arc<dyn CloudCredentialPort>,
         routes: CloudRouteTable,
+        uploads: Arc<dyn UploadSourcePort>,
     ) -> Self {
-        Self { http, endpoints, credentials, routes, timeout: DEFAULT_CLOUD_TIMEOUT }
+        Self { http, endpoints, credentials, routes, uploads, timeout: DEFAULT_CLOUD_TIMEOUT }
     }
 
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -218,14 +232,14 @@ impl PlatformCloudTransport {
         self
     }
 
-    /// The URL and authenticated request of `target`. Without endpoints or a valid URL the route
+    /// The URL and authenticated request of `target`, with the credential it carries. Without endpoints or a valid URL the route
     /// does not match its contract; without a credential of the request's epoch it is unauthorised.
     fn build(
         &self,
         target: &Target<'_>,
         verb: HttpVerb,
         query: &[(&'static str, String)],
-    ) -> Result<HttpRequest, CloudFailure> {
+    ) -> Result<(HttpRequest, Redacted<String>), CloudFailure> {
         let endpoints: EndpointSet = self.endpoints.endpoints(None).ok_or(CloudFailure::ContractIncompatible)?;
         let path = target
             .endpoint
@@ -247,7 +261,8 @@ impl PlatformCloudTransport {
         HttpRequest::new(verb, url, self.timeout)
             .header("Accept", "application/json")
             .and_then(|request| request.header("X-Request-Id", target.request_id.as_str()))
-            .and_then(|request| request.bearer(bearer))
+            .and_then(|request| request.bearer(bearer.clone()))
+            .map(|request| (request, bearer))
             .map_err(|_| CloudFailure::ContractIncompatible)
     }
 }
@@ -262,24 +277,16 @@ fn job_of(body: &[u8]) -> Option<CloudJobId> {
     CloudJobId::new(value.get("job_id")?.as_str()?).ok()
 }
 
+/// The refusal code of an answer: the gateway's tools write `error.code`, its jobs `code` next to
+/// a sentence, the website a code as `error`.
 fn error_code(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    let code = value.get("error")?.get("code")?.as_str()?;
+    let error = value.get("error");
+    let code = value.get("code").or_else(|| error?.get("code")).or(error)?.as_str()?;
     let usable = !code.is_empty()
         && code.len() <= MAX_ERROR_CODE_BYTES
         && code.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'));
     usable.then(|| code.to_owned())
-}
-
-const fn ambiguity(failure: TransportFailure) -> AmbiguousCause {
-    match failure {
-        TransportFailure::Timeout => AmbiguousCause::Timeout,
-        TransportFailure::ResponseTooLarge => AmbiguousCause::ServerError,
-        TransportFailure::Unreachable
-        | TransportFailure::ConnectionLost
-        | TransportFailure::TlsOrProtocol
-        | TransportFailure::NotPermitted => AmbiguousCause::Transport,
-    }
 }
 
 /// Classifies a cloud response for the ledger.
@@ -326,17 +333,18 @@ impl CloudTransportPort for PlatformCloudTransport {
             job: request.job(),
             request_id: request.request_id(),
         };
-        let mut http = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
+        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
+        let (mut http, bearer) = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
         if let Some(key) = request.idempotency_key() {
-            http = http
-                .header("Idempotency-Key", key.as_str())
-                .map_err(|_| MutationFailure::definite(CloudFailure::ContractIncompatible))?;
+            http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
         }
         if verb == HttpVerb::Post {
-            http = http
-                .header("Content-Type", "application/json")
-                .map_err(|_| MutationFailure::definite(CloudFailure::ContractIncompatible))?
-                .body(request.body().to_vec());
+            let body = if upload::uploads(request.route()) {
+                upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
+            } else {
+                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
+            };
+            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
         }
         match self.http.exchange(&http) {
             Ok(response) => classify(request.route(), &response, correlation),
@@ -345,6 +353,10 @@ impl CloudTransportPort for PlatformCloudTransport {
                 Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) })
             }
         }
+    }
+
+    fn looks_up_requests(&self) -> bool {
+        self.routes.reconcile.is_some()
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
@@ -358,7 +370,7 @@ impl CloudTransportPort for PlatformCloudTransport {
             job: None,
             request_id: request,
         };
-        let Ok(http) = self.build(&target, HttpVerb::Get, &[]) else { return unreachable };
+        let Ok((http, _)) = self.build(&target, HttpVerb::Get, &[]) else { return unreachable };
         match self.http.exchange(&http) {
             Ok(response) => match response.status {
                 200..=299 => ReconcileFinding::Received { job: job_of(&response.body) },
@@ -366,6 +378,30 @@ impl CloudTransportPort for PlatformCloudTransport {
                 _ => ReconcileFinding::Unreachable { cause: AmbiguousCause::ServerError },
             },
             Err(failure) => ReconcileFinding::Unreachable { cause: ambiguity(failure) },
+        }
+    }
+
+    /// The descriptor names a path only, so the credential goes to the account's own cloud endpoint
+    /// and nowhere else.
+    fn artifact(
+        &self,
+        artifact: &ArtifactRef,
+        bearer: Redacted<String>,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
+        let endpoints = self.endpoints.endpoints(None).ok_or_else(incompatible)?;
+        let url = format!("{}{}", endpoints.get(EndpointKey::Cloud).as_str(), artifact.content_path());
+        let url = HttpUrl::parse(&url).map_err(|_| incompatible())?;
+        let request = HttpRequest::new(HttpVerb::Get, url, self.timeout).bearer(bearer).map_err(|_| incompatible())?;
+        match self.http.exchange(&request) {
+            Ok(response) => match classify(CloudRoute::JobStatus, &response, artifact.id())? {
+                CloudAnswer::Body(bytes) => Ok(bytes),
+                CloudAnswer::Accepted { .. } => Err(incompatible()),
+            },
+            Err(TransportFailure::NotPermitted) => Err(incompatible()),
+            Err(failure) => {
+                Err(MutationFailure::Ambiguous { correlation_id: artifact.id().to_owned(), cause: ambiguity(failure) })
+            }
         }
     }
 }

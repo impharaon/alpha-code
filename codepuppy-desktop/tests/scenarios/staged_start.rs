@@ -370,9 +370,14 @@ fn a_callback_of_a_cold_start_waits_for_the_stored_challenge_it_answers() {
     assert_eq!(host.window(window).unwrap().theme, ThemeChoice::Dark);
     gate.open();
     poll_until(&host, "the sign-in", |host| published_account(host).as_deref() == Some(SUBJECT));
+    host.flush_background();
     let sent = outside.http.sent();
-    assert_eq!(sent.len(), 1, "one code, one exchange");
-    assert!(sent[0].url.ends_with("/auth/token") && !sent[0].bearer, "{sent:?}");
+    let (exchanges, after): (Vec<_>, Vec<_>) = sent.iter().partition(|one| one.url.ends_with("/auth/token"));
+    assert_eq!(exchanges.len(), 1, "one code, one exchange: {sent:?}");
+    assert!(!exchanges[0].bearer && sent[0].url == exchanges[0].url, "the exchange comes first: {sent:?}");
+    // What follows is the signed-in account's own status, asked for once.
+    assert_eq!(after.len(), 1, "{sent:?}");
+    assert!(after[0].bearer && after[0].url.ends_with("/v1/cloud/account-status"), "{sent:?}");
 }
 
 #[test]

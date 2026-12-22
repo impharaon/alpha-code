@@ -11,7 +11,7 @@ use crate::commands::Command;
 use crate::i18n::{I18nCatalog, Message};
 use crate::theme::{DesktopTheme, Tone, risk_tone};
 use crate::widgets::{
-    BannerRole, action_button, composer_box, info_banner, status_badge, switch_control, text_preview_box,
+    BannerRole, action_button, composer_box, control_label, info_banner, status_badge, switch_control, text_preview_box,
 };
 use crate::{Choice, ChoiceLabel, Node, Role};
 
@@ -79,6 +79,14 @@ pub fn option_key(choices: &[Choice], index: usize) -> String {
     if shared { format!("{}#{index}", choice.key) } else { choice.key.to_owned() }
 }
 
+/// Narrowest text box, in body font sizes, that still shares a [`Node::Row`] line.
+const TEXT_BOX_EMS: f32 = 8.0;
+
+/// The choice Tab enters a list at: the chosen one, when it can be picked.
+fn entry_index(choices: &[Choice]) -> Option<usize> {
+    choices.iter().position(|choice| choice.selected && choice.enabled)
+}
+
 /// Renders `node`; presses call `dispatch` with the intent.
 pub fn render_node<S, F>(node: &Node, context: RenderContext<'_>, dispatch: F) -> El
 where
@@ -130,21 +138,39 @@ where
             })
         }
         Node::Listbox { key, message, choices } => {
-            col().key(*key).role(Role::Listbox.aria()).label(say(message)).w_full().gap(theme.space(1)).children(
-                choices.iter().enumerate().map(|(index, choice)| {
-                    let label = choice_text(choice, context.catalog);
-                    listbox_option(key, &option_key(choices, index), index, choice, label, theme, dispatch)
-                }),
-            )
+            // One Tab stop, entered on the chosen option. Arrows, Home and End move between the
+            // options that can be picked; Return or Space picks the focused one.
+            let list = col()
+                .key(*key)
+                .role(Role::Listbox.aria())
+                .label(say(message))
+                .focus_group()
+                .focus_group_axis(FocusGroupAxis::Vertical)
+                .w_full()
+                .gap(theme.space(1));
+            let list = match entry_index(choices) {
+                Some(index) => list.focus_group_active(option_key(choices, index)),
+                None => list,
+            };
+            list.children(choices.iter().enumerate().map(|(index, choice)| {
+                let label = choice_text(choice, context.catalog);
+                listbox_option(key, &option_key(choices, index), index, choice, label, theme, dispatch)
+            }))
         }
         Node::Textbox { key, message, value, preedit } => {
-            composer_box(key, say(message), value, preedit.as_deref(), "", theme)
+            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", theme)
         }
         Node::Row { key, children } => {
-            row().key(*key).w_full().items_center().gap(theme.space(2)).children(children.iter().map(|child| {
+            // What does not fit beside its neighbours, at a large font size say, goes on the next line.
+            let line = row().key(*key).w_full().flex_wrap().items_center().gap(theme.space(2));
+            line.children(children.iter().map(|child| {
                 let drawn = render_with(child, context, dispatch);
                 // A text box takes the width its neighbours leave, instead of pushing them out.
-                if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) { drawn.shrink() } else { drawn }
+                if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) {
+                    drawn.grow(1.0).flex_basis(type_scale.body * TEXT_BOX_EMS)
+                } else {
+                    drawn
+                }
             }))
         }
         Node::Section { key, title_message, children } => col()
@@ -170,8 +196,9 @@ where
                 .focus_group()
                 .focus_group_axis(FocusGroupAxis::Horizontal)
                 .focus_group_wrap(true)
+                .flex_wrap()
                 .gap(theme.space(1));
-            let list = match tabs.iter().position(|tab| tab.selected && tab.enabled) {
+            let list = match entry_index(tabs) {
                 Some(index) => list.focus_group_active(option_key(tabs, index)),
                 None => list,
             };
@@ -189,7 +216,7 @@ where
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
-                composer_box(key, say(label_message), value, None, say(placeholder_message), theme)
+                composer_box::<S>(key, say(label_message), value, None, say(placeholder_message), theme)
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }
@@ -212,6 +239,7 @@ where
                         .key(action_list_key(key, entry, "text"))
                         .font(type_scale.regular(type_scale.body))
                         .color(palette.text_primary.color())
+                        .shrink()
                         .wrap()
                         .a11y_hidden();
                     row()
@@ -220,6 +248,7 @@ where
                         .label(shown.clone())
                         .position_in_set(entry.saturating_add(1), count)
                         .w_full()
+                        .flex_wrap()
                         .items_center()
                         .gap(theme.space(2))
                         .child(line)
@@ -294,7 +323,7 @@ where
             dispatch(state, UiIntent::Command(command));
         })
     };
-    let mut actions = row().key(approval_part_key(key, "actions")).gap(theme.space(2)).child(button(
+    let mut actions = row().key(approval_part_key(key, "actions")).flex_wrap().gap(theme.space(2)).child(button(
         "allow-once",
         Message::ApprovalAllowOnce,
         commands.allow_once,
@@ -364,7 +393,8 @@ where
         .padding(theme.space(2))
         .radius(theme.radius())
         .fill(fill.color())
-        .child(text(label).font(style).color(ink.color()).a11y_hidden());
+        .max_w_full()
+        .child(control_label(&label, style, ink));
     if tab.enabled {
         let dispatch = Rc::clone(dispatch);
         item.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox: tablist, index }))
@@ -405,7 +435,7 @@ where
         .padding(theme.space(2))
         .radius(theme.radius())
         .fill(fill.color())
-        .child(text(label).font(type_scale.regular(type_scale.body)).color(ink.color()).a11y_hidden());
+        .child(control_label(&label, type_scale.regular(type_scale.body), ink));
     if choice.enabled {
         let dispatch = Rc::clone(dispatch);
         option.on_press(move |state: &mut S| dispatch(state, UiIntent::Choose { listbox, index }))

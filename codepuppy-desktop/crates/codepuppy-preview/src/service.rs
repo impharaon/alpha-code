@@ -7,11 +7,13 @@
 //! command, before any later answer could be shown.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResourceRef, WindowId, WorkspaceId};
-use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::content::{Carrier, ContentKind, classify};
+use crate::image::ImageSummary;
 use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache, RenderedPage,
@@ -30,7 +32,8 @@ pub const MAX_TEXT_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 enum Stage {
     Fetching {
         verifier: IntegrityVerifier,
-        text: Vec<u8>,
+        /// What is shown of a text, or every byte of another kind.
+        kept: Vec<u8>,
         truncated: bool,
     },
     Converting {
@@ -56,9 +59,21 @@ struct Pane {
     cursor: Option<usize>,
     status: PreviewStatus,
     load: Option<Load>,
+    /// The verified bytes behind a ready document or image, or a document being converted. They go
+    /// in the command that takes the entry off the pane.
+    document: Option<(Sha256Digest, Arc<[u8]>)>,
 }
 
 impl Pane {
+    /// Digest of the bytes a view or a converter may still ask for.
+    fn document_digest(&self) -> Option<Sha256Digest> {
+        match (&self.status, &self.load) {
+            (PreviewStatus::Ready(ready), _) => ready.content.map(|content| content.digest),
+            (_, Some(Load { stage: Stage::Converting { content, .. }, .. })) => Some(content.digest),
+            _ => None,
+        }
+    }
+
     fn current(&self) -> Option<&PreviewResourceRef> {
         self.cursor.and_then(|cursor| self.history.get(cursor)).map(|entry| &entry.resource)
     }
@@ -122,6 +137,13 @@ impl PreviewService {
         })
     }
 
+    /// The bytes with `digest` that some pane shows now, for the adapter that draws or converts them.
+    /// They passed every recorded check; an entry that was refused, replaced or closed has none.
+    pub fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+        let kept = self.panes.values().filter_map(|pane| pane.document.as_ref());
+        kept.into_iter().find(|(known, _)| known == digest).map(|(_, bytes)| Arc::clone(bytes))
+    }
+
     /// Number of finished Office renditions kept for reuse.
     pub fn cached_renditions(&self) -> usize {
         self.office_cache.len()
@@ -151,6 +173,11 @@ impl PreviewService {
         let result = self.dispatch(command, ports, &mut out);
         for (window, before) in before {
             self.reconcile_native(window, &before, &mut out);
+            if let Some(pane) = self.panes.get_mut(&window)
+                && pane.document.as_ref().map(|(digest, _)| *digest) != pane.document_digest()
+            {
+                pane.document = None;
+            }
         }
         result.map(|()| out)
     }
@@ -352,7 +379,7 @@ impl PreviewService {
         let progress = verifier.progress();
         if let Some(pane) = self.panes.get_mut(&window) {
             pane.status = PreviewStatus::Loading { request, kind, progress };
-            let stage = Stage::Fetching { verifier, text: Vec::new(), truncated: false };
+            let stage = Stage::Fetching { verifier, kept: Vec::new(), truncated: false };
             pane.load = Some(Load { request, resource, kind, stage });
             out.effects.push(Effect::Fetch { window, request, grant: read });
         }
@@ -363,13 +390,12 @@ impl PreviewService {
         let Some(load) = pane.load.as_mut().filter(|load| load.request == request) else { return };
         let kind = load.kind;
         let accepted = match &mut load.stage {
-            Stage::Fetching { verifier, text, truncated } => verifier.accept(index, bytes).map(|()| {
-                if kind.is_text() {
-                    let room = MAX_TEXT_PREVIEW_BYTES.saturating_sub(text.len());
-                    let (shown, rest) = bytes.split_at(bytes.len().min(room));
-                    text.extend_from_slice(shown);
-                    *truncated |= !rest.is_empty();
-                }
+            Stage::Fetching { verifier, kept, truncated } => verifier.accept(index, bytes).map(|()| {
+                // The verifier takes no more than its ceiling, which bounds every other kind.
+                let limit = if kind.is_text() { MAX_TEXT_PREVIEW_BYTES } else { usize::MAX };
+                let (shown, rest) = bytes.split_at(bytes.len().min(limit.saturating_sub(kept.len())));
+                kept.extend_from_slice(shown);
+                *truncated |= !rest.is_empty();
                 verifier.progress()
             }),
             Stage::Converting { .. } => Err(DomainError::IntegrityMismatch),
@@ -387,7 +413,7 @@ impl PreviewService {
     fn fetch_finished(&mut self, window: WindowId, request: PreviewRequestId, out: &mut Outcome) {
         let Some(load) = self.take_load(window, request) else { return };
         let Load { resource, kind, stage, .. } = load;
-        let Stage::Fetching { verifier, text, truncated } = stage else {
+        let Stage::Fetching { verifier, kept, truncated } = stage else {
             self.set_status(window, PreviewStatus::IntegrityMismatch);
             return;
         };
@@ -398,13 +424,24 @@ impl PreviewService {
                 return;
             }
         };
+        let (mut text, mut image) = (Vec::new(), ImageSummary::default());
+        if kind.is_text() {
+            text = kept;
+        } else {
+            if kind == ContentKind::ImageMedia {
+                image = ImageSummary::of(&kept);
+            }
+            if let Some(pane) = self.panes.get_mut(&window) {
+                pane.document = Some((content.digest, Arc::from(kept)));
+            }
+        }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
         let status = match kind.carrier() {
             Carrier::Native if kind.is_text() => match decode_text(text, truncated) {
                 Some(text) => ready(PreviewBody::Text { text, truncated }),
                 None => PreviewStatus::Unsupported,
             },
-            Carrier::Native => ready(PreviewBody::Image),
+            Carrier::Native => ready(PreviewBody::Image(image)),
             Carrier::Web(profile) => {
                 ready(PreviewBody::Web { profile, target: NativeTarget::Document { resource, digest: content.digest } })
             }
@@ -443,7 +480,7 @@ impl PreviewService {
         &mut self,
         window: WindowId,
         request: PreviewRequestId,
-        source_digest: &codepuppy_contracts::primitives::Sha256Digest,
+        source_digest: &Sha256Digest,
         pages: Vec<RenderedPage>,
         advisories: Vec<OfficeAdvisory>,
         finished: bool,
@@ -600,8 +637,9 @@ fn authorise(
         (PreviewResourceRef::WorkspaceFile { .. }, ReadPlan::Bytes { .. }) => {
             grant.location.as_ref().is_some_and(|location| lies_within(&location.root, &location.real_path))
         }
+        // A part of a message is a rich block or, like the report of a run, a text of its own.
         (PreviewResourceRef::RunArtifact { .. }, ReadPlan::Bytes { .. })
-        | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. }) => true,
+        | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. } | ReadPlan::Bytes { .. }) => true,
         (PreviewResourceRef::McpAppView { view_id }, ReadPlan::McpApp { view_id: granted }) => view_id == granted,
         _ => false,
     };

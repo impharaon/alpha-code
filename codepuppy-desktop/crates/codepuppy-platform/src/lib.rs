@@ -6,6 +6,7 @@ pub mod clock;
 pub mod credentials;
 pub mod crypto;
 pub mod data_root;
+mod ed25519;
 pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
@@ -13,6 +14,7 @@ pub mod hardening;
 pub mod network;
 pub mod process;
 pub mod proxy;
+pub mod pty;
 pub mod release_manifest;
 pub mod signature;
 mod subprocess;
@@ -29,23 +31,25 @@ pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
     xdg_environment,
 };
+pub use ed25519::Ed25519Verifier;
 pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
 pub use filesystem::{DEFAULT_PREVIEW_CHUNK_BYTES, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory};
 pub use fs_identity::{
-    ContainedFile, ContainmentError, DirectoryIdentity, contained_file, directory_identity, resolve_contained_file,
+    ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
+    resolve_contained_file,
 };
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
 pub use network::{
-    BrowserError, BrowserOpener, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable, CurlHttpsClient,
-    EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient,
-    PlatformAccountGateway, PlatformCloudTransport, ReconcileEndpoint, SignInClient, SystemBrowserOpener,
-    SystemHttpClient, TransportFailure,
+    BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
+    CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
+    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
+    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort,
 };
 pub use process::{
     ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
@@ -54,6 +58,7 @@ pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
     PluginMcpConnector, ProxyFence, parse_request_head,
 };
+pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };

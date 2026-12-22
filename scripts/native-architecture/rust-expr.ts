@@ -166,25 +166,31 @@ export class RustReader {
     }
     return items
   }
+  /** One pattern, or a range from or to it: `0..KB`, `KB..=MB`, `..=KB`, `MB..`. */
   private onePattern(): Pattern {
+    const first = this.pair(".", ".") ? undefined : this.boundPattern()
+    if (!this.pair(".", ".")) return first!
+    this.idx += 2
+    const isClosed = this.is("=") && this.peek()!.offset === this.tokens[this.idx - 1]!.offset! + 1
+    if (isClosed) this.idx += 1
+    const isLast = this.done() || this.word("if") || ["=", "|", ",", ")", "]", "}"].some(next => this.is(next))
+    if (!isLast) this.boundPattern()
+    // `..` by itself stands for the rest of a tuple or a slice; a range takes some values and leaves others.
+    return !first && isLast && !isClosed ? { kind: "any" } : { kind: "literal", text: "range" }
+  }
+  private boundPattern(): Pattern {
     while (this.is("&") || this.word("mut") || this.word("ref") || this.word("box")) this.idx += 1
     if (this.eat("(")) return { kind: "tuple", items: this.patterns(")") }
     if (this.eat("[")) return { kind: "tuple", items: this.patterns("]") }
-    if (this.is(".") && this.is(".", 1)) {
-      this.idx += 2
-      this.eat("=")
-      if (this.peek() && !this.is(",") && !this.is(")") && !this.is("]") && !this.is("}")) this.onePattern()
-      return { kind: "any" }
-    }
     const tok = this.peek()
-    if (!tok || ["=", "|", ",", ")", "]"].some(next => this.is(next)) || this.word("if")) return { kind: "literal", text: "char" }
+    if (!tok || this.pair(".", ".") || ["=", "|", ",", ")", "]"].some(next => this.is(next)) || this.word("if")) return { kind: "literal", text: "char" }
     if (tok.kind === "string") {
       this.idx += 1
       return { kind: "literal", text: JSON.stringify(tok.value) }
     }
     if (this.is("-") || /^\d/.test(tok.value)) {
       let text = ""
-      while (this.peek() && !this.is(",") && !this.is(")") && !this.is("|") && !this.is("=") && !this.is("}") && !this.is("]") && !this.word("if")) {
+      while (this.peek() && !this.pair(".", ".") && !this.is(",") && !this.is(")") && !this.is("|") && !this.is("=") && !this.is("}") && !this.is("]") && !this.word("if")) {
         text += this.peek()!.value
         this.idx += 1
       }

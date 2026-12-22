@@ -671,9 +671,32 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(refusing.lines(), ["POST /api/session"]);
 }
 
+/// What the engine still runs of `ses_1`: the session, and the background jobs it lists for it and its
+/// subagents.
+#[derive(Clone, Copy, Default)]
+struct StillRuns {
+    session: bool,
+    job: bool,
+}
+
 /// Answers lookups of `msg_1` from its place: queued with a delivery, or in `messages` (oldest first).
-fn holding(queued: Option<&'static str>, messages: Vec<Value>) -> impl Fn(&Request) -> Reply + Send + Sync {
+fn holding(
+    queued: Option<&'static str>,
+    messages: Vec<Value>,
+    runs: StillRuns,
+) -> impl Fn(&Request) -> Reply + Send + Sync {
     move |request| match request.target.split('?').next().unwrap() {
+        "/api/session/active" => {
+            let active = if runs.session { json!({ "ses_1": { "type": "running" } }) } else { json!({}) };
+            Reply::Json(200, json!({ "data": active }))
+        }
+        "/api/experimental/job" => {
+            assert_eq!(request.target, "/api/experimental/job?sessionID=ses_1&status=running&descendants=true");
+            // `Job.Shell` of `packages/schema/src/job.ts`.
+            let job = json!({ "kind": "shell", "id": "job_1", "sessionID": "ses_1", "status": "running",
+                "time": { "started": 1 }, "shellID": "sh_1", "command": "bun run build" });
+            Reply::Json(200, json!({ "data": if runs.job { vec![job] } else { Vec::new() } }))
+        }
         "/api/session/ses_1/message/msg_1" => {
             let known = messages.iter().find(|message| message["id"] == "msg_1");
             known.map_or_else(|| error(404, "MessageNotFoundError"), |message| ok(message.clone()))
@@ -696,7 +719,9 @@ fn prompt_message() -> Value {
 
 #[test]
 fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
-    let probe = |queued, messages| external(&LoopbackServer::start(holding(queued, messages))).probe(&staged());
+    let probe = |queued, messages| {
+        external(&LoopbackServer::start(holding(queued, messages, StillRuns::default()))).probe(&staged())
+    };
     let turn = TurnId::new("msg_1").unwrap();
     assert_eq!(probe(Some("queue"), Vec::new()), StagedProbe::Pending { delivery: PromptDelivery::Queue });
     assert_eq!(probe(Some("steer"), Vec::new()), StagedProbe::Pending { delivery: PromptDelivery::Steer });
@@ -740,6 +765,71 @@ fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
 }
 
 #[test]
+fn a_run_ends_with_what_it_left_in_the_background_and_not_at_its_first_idle_mark() {
+    let answer = |id: &str| json!({ "id": id, "type": "assistant", "content": [{ "type": "text", "text": id }] });
+    let idle = |id: &str, outcome: &str| json!({ "id": id, "type": "idle", "outcome": outcome });
+    let person = |id: &str| json!({ "id": id, "type": "user", "text": "and then?" });
+    let probe = |tail: Vec<Value>, runs| {
+        let messages = [prompt_message()].into_iter().chain(tail).collect();
+        external(&LoopbackServer::start(holding(None, messages, runs))).probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let running = StagedProbe::Running { turn: turn.clone() };
+    let completed = |message: &str| StagedProbe::Finished {
+        turn: turn.clone(),
+        outcome: TurnOutcome::Completed {
+            report: PreviewResourceRef::RichBlock {
+                message_id: MessageId::new(message).unwrap(),
+                part_id: PartId::new(format!("{message}:text:0")).unwrap(),
+            },
+        },
+    };
+    let (quiet, job) = (StillRuns::default(), StillRuns { session: false, job: true });
+    let woken = StillRuns { session: true, job: false };
+
+    // The build runs in the background, then its end wakes the session, which reports and rests.
+    let mut messages = vec![answer("msg_2"), idle("msg_3", "succeeded")];
+    assert_eq!(probe(messages.clone(), job), running, "the turn is over, the build is not");
+    assert_eq!(probe(messages.clone(), woken), running, "what the build found is still to be told");
+    assert_eq!(probe(messages.clone(), quiet), completed("msg_2"));
+    messages.push(json!({ "id": "msg_4", "type": "synthetic", "text": "the build ended" }));
+    messages.extend([answer("msg_5"), idle("msg_6", "succeeded")]);
+    assert_eq!(probe(messages.clone(), quiet), completed("msg_5"), "the report is the last word of the run");
+    let failed = [messages.clone(), vec![answer("msg_7"), idle("msg_8", "failed")]].concat();
+    let ended = StagedProbe::Finished { turn: turn.clone(), outcome: TurnOutcome::Failed };
+    assert_eq!(probe(failed, quiet), ended);
+
+    // What a person asks for afterwards is a turn of its own; the engine's own note to go on is not.
+    let asked = [messages.clone(), vec![person("msg_7"), answer("msg_8")]].concat();
+    assert_eq!(probe(asked, woken), completed("msg_5"));
+    let mut note = person("msg_7");
+    note["metadata"] = json!({ "codepuppyContinue": true });
+    let went_on = [messages, vec![note, answer("msg_8"), idle("msg_9", "succeeded")]].concat();
+    assert_eq!(probe(went_on, quiet), completed("msg_8"));
+    // Steered before its first idle mark, the turn took that along.
+    assert_eq!(probe(vec![person("msg_2"), answer("msg_3"), idle("msg_4", "succeeded")], quiet), completed("msg_3"));
+
+    // An engine that does not say what it runs says nothing about the end of the run either.
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/experimental/job" => Reply::Drop,
+        _ => holding(None, vec![prompt_message(), idle("msg_2", "succeeded")], StillRuns::default())(request),
+    });
+    assert_eq!(external(&server).probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+}
+
+#[test]
+fn a_stopped_run_waits_for_nothing_it_left_in_the_background() {
+    let idle = json!({ "id": "msg_2", "type": "idle", "outcome": "interrupted" });
+    let job = StillRuns { session: false, job: true };
+    let server = LoopbackServer::start(holding(None, vec![prompt_message(), idle], job));
+    let engine = external(&server);
+    assert!(matches!(engine.probe(&staged()), StagedProbe::Running { .. }));
+    assert_eq!(engine.cancel(&staged()), Ok(()));
+    let turn = TurnId::new("msg_1").unwrap();
+    assert_eq!(engine.probe(&staged()), StagedProbe::Finished { turn, outcome: TurnOutcome::Cancelled });
+}
+
+#[test]
 fn steering_an_item_that_is_no_longer_queued_is_a_conflict() {
     let steer = |reply: fn(&Request) -> Reply| {
         let server = LoopbackServer::start(reply);
@@ -760,7 +850,7 @@ fn steering_an_item_that_is_no_longer_queued_is_a_conflict() {
 #[test]
 fn cancelling_withdraws_a_waiting_run_and_interrupts_a_running_one() {
     let cancel = |queued, messages| {
-        let server = LoopbackServer::start(holding(queued, messages));
+        let server = LoopbackServer::start(holding(queued, messages, StillRuns::default()));
         let result = external(&server).cancel(&staged());
         let writes: BTreeSet<_> = server.lines().into_iter().filter(|line| !line.starts_with("GET ")).collect();
         (result, writes)

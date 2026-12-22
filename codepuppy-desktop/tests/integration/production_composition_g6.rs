@@ -22,13 +22,16 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use codepuppy_account::{Command as AccountCommand, DiscoveredEndpoints, Edition, ProcessEndpointOverrides};
+use codepuppy_account::{
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
+};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
@@ -36,12 +39,15 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
     EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
-use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease, Sha256Digest};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
-use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
+use codepuppy_contracts::telemetry::StartupMilestone;
+use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
@@ -54,24 +60,32 @@ use codepuppy_desktop::{
     ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
     production_host,
 };
+use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
-    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedEngineSpec,
-    ManagedLimits, ManagedNodeRuntime,
+    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, HostReply, ManagedEngineSpec,
+    ManagedLimits, ManagedNodeRuntime, SidecarInbound,
 };
+use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, directory_identity, host_target};
+use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
+use codepuppy_platform::{
+    EgressProxyHost, EgressTarget, HostTarget, ProxyFence, PtySessionSpec, PtySize, directory_identity, host_target,
+};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
+use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
-use codepuppy_workspace::WorkspaceFsPorts;
+use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::ApprovalAnswer;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use fixtures::endpoint;
-use packages::{definition, install, pid};
+use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -243,6 +257,15 @@ fn conversation_send(run: &Run) -> Acquired {
 fn conversation_approval(run: &Run) -> Acquired {
     let host = &run.host;
     let session = SessionId::new("ses_g6").unwrap();
+    // A chat this host shows already: opening it reads nothing, so only the answer needs the engine.
+    let history = HistorySnapshot {
+        generation: EngineGeneration::new(1),
+        seq: EventSeq::new(1),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+    };
+    host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
     let directory = host.chat(run.window).ok_or("no chat")?.directory;
     let facts = ApprovalFacts {
@@ -257,6 +280,8 @@ fn conversation_approval(run: &Run) -> Acquired {
     };
     let request = ApprovalRequestId::new("apr_g6").unwrap();
     host.approval_asked(request.clone(), session, facts, "cargo test").map_err(failed("no card"))?;
+    host.flush_background();
+    ensure(run.outside.engine.start_count() == 0, "the engine ran before the answer needed it")?;
     // The user answers the card the window shows.
     run.redraw();
     let decided = host.answer_approval(run.window, ApprovalAnswer::AllowAlways);
@@ -708,6 +733,9 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
         assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
         assert_eq!(processes_of(&entry), 1);
+        let reached = |milestone| host.timeline().elapsed_nanos(milestone).is_some();
+        poll_until(&host, "the engine on the start's timeline", |_| reached(StartupMilestone::EngineHttpReady));
+        assert!(!reached(StartupMilestone::ExtensionActivated), "this installation has no extension");
 
         // What the engine says about it: one stream, one prompt, and only for who has its password.
         let process = activator.process(EnginePurpose::Interactive).unwrap();
@@ -741,6 +769,363 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
         assert!(!left.status.success(), "a process of the engine's group is left");
     }
+}
+
+/// The server that speaks the engine's protocol, where it asks its host `questions` before it says
+/// that it is ready, and prints every answer.
+fn asking_engine(questions: &Value) -> String {
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
+    assert_eq!(script.matches(ready).count(), 1);
+    let asks = format!(
+        r#"const asked = {questions}
+        const answers = Promise.withResolvers()
+        waiting.push({{ left: asked.length, received: [], answers }})
+        asked.forEach((message) => port.postMessage(message))
+        answers.promise.then(({{ received }}) => {{
+          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          {ready}
+        }})"#
+    );
+    script.replace(ready, &asks)
+}
+
+/// A real engine process asks its host while it starts, when the host's own thread waits for that very
+/// engine. Every answer comes from what the host really holds: the ledger, the fence, the account, the
+/// cloud and the files on disk. The host learns from the end of the process what broke it.
+#[test]
+fn a_starting_engine_is_answered_from_what_production_holds() {
+    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let root = TempRoot::new("g6-asks", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let workspace = folder.join("home").join("code-puppy");
+    let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
+    let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
+    let of = |kind: &str, id: u32, mut body: Value| {
+        body["type"] = json!(kind);
+        body["id"] = json!(id);
+        body
+    };
+    let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
+    let questions = json!([
+        of("project-config-view", 1, json!({ "directory": folder })),
+        of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
+        of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
+            { "absolute": inside, "directory": workspace },
+            { "absolute": elsewhere, "directory": elsewhere.parent() },
+        ] })),
+        of("codepuppy.hub.view.request", 4, json!({ "directory": folder })),
+        of("codepuppy.hub.status.request", 5, json!({ "directory": folder })),
+        of("codepuppy.hub.install-subject.request", 6, json!({ "ref": "catalog:nothing-like-it", "directory": folder })),
+        of("codepuppy.cloud.access.get", 7, json!({})),
+        of("codepuppy.cloud.call", 8, json!({ "tool": "cloud_web_search", "input": { "query": "q" }, "call": {
+            "directory": folder, "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1",
+        } })),
+        of("codepuppy.package.source", 9, json!({ "operation": "sync", "directory": folder, "sources": [] })),
+        ensure(10, "model/any/kept"),
+        ensure(11, "model/any/changed"),
+        ensure(12, "model/any/absent"),
+        ensure(13, "model/any/unheard-of"),
+        {
+            "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
+            "entryId": PLUGIN_ENTRY, "directory": folder,
+            "digest": { "kind": "pinned", "runtimeDigest": prefixed(&runtime_digest) },
+        },
+    ]);
+    let entry = folder.join("engine.mjs");
+    std::fs::write(&entry, asking_engine(&questions)).unwrap();
+    std::fs::create_dir_all(folder.join("ext")).unwrap();
+    std::fs::write(folder.join("ext/server.js"), "").unwrap();
+
+    // What the installation pins, and what of it was delivered.
+    let pinned = |name: &str| {
+        json!({
+            "id": format!("model/any/{name}"), "family": "model", "target": "any", "version": "1",
+            "originUrl": format!("https://files.example.test/releases/{name}%20file.bin"),
+            "sha256": Sha256Digest::hash_bytes(b"model").to_hex(), "bytes": 5,
+        })
+    };
+    let manifest = json!({ "schemaVersion": 1, "files": [pinned("kept"), pinned("changed"), pinned("absent")] });
+    std::fs::write(folder.join("pinned-files.json"), manifest.to_string()).unwrap();
+    for (name, bytes) in [("kept", "model"), ("changed", "MODEL")] {
+        let kept = root.compose().layout.path(LayoutKey::PinnedFiles).join("model/any").join(name);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join(format!("{name} file.bin")), bytes).unwrap();
+    }
+
+    let install_of = EngineInstall {
+        runtime,
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: Some(folder.join("ext")),
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config =
+        ManagedEngineConfig { install: install_of, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.install_package(&install(&guard, false, true)).unwrap();
+    // The runtime of that package, where the published snapshot has the engine load it from.
+    let published = std::fs::read(root.compose().runtime_snapshot.path()).unwrap();
+    let published: Value = serde_json::from_slice(&published).unwrap();
+    let load_target = Path::new(published["packages"][0]["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
+    std::fs::create_dir_all(load_target).unwrap();
+    std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
+    sign_in(&host, &outside, window, SUBJECT);
+    outside.http.answer(200, &json!({ "results": [{ "title": "found" }] }));
+
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    // Nothing is polled: the thread of the host only waits for the engine it started.
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let output = process.output();
+    let told: Vec<Value> = output
+        .iter()
+        .filter_map(|line| line.strip_prefix("told "))
+        .map(|reply| serde_json::from_str(reply).unwrap_or_else(|error| panic!("{error}: {reply}")))
+        .collect();
+    assert_eq!(told.len(), questions.as_array().unwrap().len(), "{output:?}");
+    let answer = |id: u32| told.iter().find(|reply| reply["id"] == id).unwrap_or_else(|| panic!("{id}: {told:?}"));
+    // Only macOS has a fence an answer could be read from.
+    let fenced = cfg!(target_os = "macos");
+    assert_eq!((&answer(1)["directory"], &answer(1)["trusted"]), (&json!(folder), &json!(false)));
+    assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
+    let outcomes: Vec<&Value> =
+        answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
+    assert_eq!(outcomes, if fenced { ["writable", "needs-approval"] } else { ["no-fence", "no-fence"] });
+    assert_eq!(answer(4)["view"]["rows"][0]["id"], guard["id"], "{}", answer(4));
+    assert_eq!(answer(5)["items"][0]["packageId"], guard["id"], "{}", answer(5));
+    assert_eq!(answer(6)["code"], "unknown_entry", "{}", answer(6));
+    assert_eq!(answer(7)["state"], "ready");
+    assert_eq!(answer(8)["output"], json!({ "results": [{ "title": "found" }] }), "{}", answer(8));
+    assert_eq!(answer(9)["message"], "this host keeps no native file bindings");
+    let checked =
+        json!({ "logicalKey": "model/any/kept", "sha256": Sha256Digest::hash_bytes(b"model"), "sizeBytes": 5 });
+    assert_eq!(answer(10)["record"], checked, "{}", answer(10));
+    for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
+        assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
+    }
+    let begun = told.iter().find(|reply| reply["type"] == "host-code.begin.reply").unwrap();
+    assert_eq!((&begun["requestId"], &begun["result"]["ok"]), (&json!("begin-1"), &json!(true)), "{begun}");
+    let last = outside.http.sent().pop().unwrap();
+    assert!(last.bearer && last.url.contains("web"), "the search left with the account's credential: {last:?}");
+
+    let reached = |milestone| host.timeline().elapsed_nanos(milestone);
+    poll_until(&host, "the start on the timeline", |_| reached(StartupMilestone::ExtensionActivated).is_some());
+    assert!(reached(StartupMilestone::EngineHttpReady) <= reached(StartupMilestone::ExtensionActivated));
+
+    // The engine dies with that package half loaded: it is not loaded again before the user says so.
+    let key = (pid("acme:guard"), InstallScope::Global);
+    assert!(!matches!(host.package_state(&key.0, &key.1), Some(PackageRuntimeState::Quarantined(_))));
+    let killed = Command::new("/bin/kill").args(["-9", &process.pid().to_string()]).status().unwrap();
+    assert!(killed.success());
+    poll_until(&host, "the quarantine", |host| {
+        matches!(host.package_state(&key.0, &key.1), Some(PackageRuntimeState::Quarantined(_)))
+    });
+    let report = host.shutdown(Duration::from_secs(20));
+    assert_eq!(report.owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
+/// The server that speaks the engine's protocol, where the turn of a prompt "take your time" ends once
+/// the file `go` is there. It prints the last letters of every key it is started with or handed later.
+fn patient_engine(go: &Path) -> String {
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let mut script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let go = go.to_str().unwrap();
+    for (from, to) in [
+        (
+            "import * as http from \"node:http\"\n",
+            "import * as http from \"node:http\"\nimport { existsSync } from \"node:fs\"\n",
+        ),
+        ("map((entry) => entry.value))", "map((entry) => entry.value.slice(-5)))"),
+        (
+            "  const answer = `msg_answer_${session.messages.length}`\n",
+            &format!(
+                r#"  if (item.payload.text === "take your time" && !existsSync({go:?})) {{
+    publish("session.execution.started", {{ sessionID: session.id }}, session)
+    const look = setInterval(() => {{
+      if (!existsSync({go:?})) return
+      clearInterval(look)
+      finish(session)
+    }}, 5)
+    return
+  }}
+  finish(session)
+}}
+
+function finish(session) {{
+  const answer = `msg_answer_${{session.messages.length}}`
+"#
+            ),
+        ),
+    ] {
+        assert_eq!(script.matches(from).count(), 1, "{from}");
+        script = script.replace(from, to);
+    }
+    script
+}
+
+/// A window changes the key its provider is called with and sends, while the turn of another window
+/// runs. The running engine is handed the key at once, but what it already loaded keeps the earlier one:
+/// the turn ends where it runs, and then the prompt goes to an engine that knows only the new key.
+#[test]
+fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
+    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let (root, outside) = (TempRoot::new("g6-rotate", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let (entry, go) = (folder.join("engine.mjs"), folder.join("go"));
+    std::fs::write(&entry, patient_engine(&go)).unwrap();
+    let install = EngineInstall {
+        runtime,
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let store = |key: &str| {
+        let (provider, api_key) = (ProviderId::new(BYOK).unwrap(), Redacted::new(key.to_owned()));
+        host.account_service().unwrap().apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+        host.account_changed();
+    };
+    let process = || activator.process(EnginePurpose::Interactive).unwrap();
+    let keys = || -> Vec<String> {
+        process()
+            .output()
+            .iter()
+            .filter_map(|line| line.strip_prefix("keys"))
+            .map(|keys| keys.trim().to_owned())
+            .collect()
+    };
+    let turn = |host: &DesktopHost, window: WindowId| {
+        let session = host.draft_key(window).and_then(|key| key.session)?;
+        let snapshot = host.session_snapshot();
+        let timeline = snapshot.timeline(&session)?;
+        Some((timeline.generation()?, timeline.status().clone()))
+    };
+
+    store("sk-one-first");
+    for window in [first, second] {
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(window, ModelsAction::Select(model)).unwrap();
+    }
+    press_send(&host, first, "take your time");
+    let running = |host: &DesktopHost| turn(host, first).filter(|(_, status)| *status != ExecutionStatus::Idle);
+    poll_until(&host, "the turn", |host| running(host).is_some() && host.draft(first).is_empty());
+    let (earlier, pid) = (running(&host).unwrap().0, process().pid());
+    assert_eq!(keys(), ["first"]);
+
+    store("sk-two-later");
+    press_send(&host, second, "hello engine");
+    poll_until(&host, "the key in the running engine", |_| keys() == ["first", "later"]);
+    for _ in 0..50 {
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!((running(&host).map(|(at, _)| at), process().pid()), (Some(earlier), pid), "the turn goes on");
+    assert_eq!(host.draft(second), "hello engine", "nothing of it was sent yet");
+    assert_eq!(processes_of(&entry), 1);
+
+    std::fs::write(&go, "").unwrap();
+    let ended = Some((earlier, ExecutionStatus::Idle));
+    poll_until(&host, "the end of the first turn where it ran", |host| turn(host, first) == ended);
+    poll_until(&host, "the turn of the second window", |host| {
+        turn(host, second).is_some_and(|(at, status)| at > earlier && status == ExecutionStatus::Idle)
+    });
+    assert_eq!((host.draft(second).as_str(), keys()), ("", vec![String::from("later")]));
+    assert_ne!(process().pid(), pid);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
+/// A cloud dispatch the engine of the current account asks the host for.
+fn dispatch_for(host: &DesktopHost) -> (AskingEngine, SidecarInbound) {
+    let id = || String::from("id");
+    let call = CloudCallContext {
+        directory: id(),
+        session_id: String::from("ses_1"),
+        agent: id(),
+        call_id: id(),
+        message_id: id(),
+    };
+    let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
+    let account_epoch = host.account_snapshot().unwrap().epoch;
+    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
+    (engine, SidecarInbound::CloudCall(CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input }))
+}
+
+/// The engine asked the cloud, which has not answered, and the user clears the data root. The answer
+/// belongs to a run of before the clear: the clear waits for it and removes what it recorded, and one
+/// that does not come in time stops the clear with everything still there.
+#[test]
+fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_root() {
+    let (root, outside) = (TempRoot::new("g6-late", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    // What the sign-in reads by itself is over.
+    host.flush_background();
+    let pending_runs = root.compose().cloud_state.path(CloudStateFile::PendingRuns);
+    let recorded = || std::fs::read_to_string(&pending_runs).unwrap_or_default().contains("request");
+
+    std::thread::scope(|scope| {
+        let ask = |answers: SidecarAnswers, (engine, asked)| scope.spawn(move || answers.answer(&engine, &asked));
+        let cloud = outside.http.hold();
+        outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_1", "status": "queued" }));
+        let late = ask(host.sidecar_answers(), dispatch_for(&host));
+        cloud.wait_entered(1);
+        assert!(recorded(), "a dispatch is recorded before it leaves");
+
+        // A caller that does not wait long enough is told so, and nothing went.
+        assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            host.poll_background();
+            assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
+            assert!(recorded(), "nothing goes while an answer may still be written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Whoever asks now is not served: its engine ends with the clear.
+        let (engine, asked) = dispatch_for(&host);
+        assert!(host.sidecar_answers().answer(&engine, &asked).is_none());
+        assert_eq!(cloud.entered(), 1, "and nothing left for it");
+
+        cloud.open();
+        assert!(matches!(late.join().unwrap(), Some(HostReply::CloudCall(_))));
+        assert_eq!(cloud.overstayed(), 0);
+        poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    });
+    host.flush_background();
+    assert!(!recorded(), "{:?}", std::fs::read_to_string(&pending_runs));
+    assert_eq!(host.cloud_snapshot().map(|runs| runs.pending.len()), Some(0));
+
+    // The host answers again, for the account that signs in next.
+    let (engine, asked) = dispatch_for(&host);
+    assert!(matches!(host.sidecar_answers().answer(&engine, &asked), Some(HostReply::CloudCall(_))));
 }
 
 /// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.
@@ -800,7 +1185,7 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         let lines = spec.seatbelt_profile.as_ref()?.lines().filter(|line| line.contains("allow network-outbound"));
         Some(lines.map(str::to_owned).collect())
     };
-    let mut ports = Vec::new();
+    let (mut ports, mut credentials) = (Vec::new(), Vec::new());
     for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
         let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
@@ -816,8 +1201,10 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         }
         assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
         ports.push(port);
+        credentials.push(spec.egress_credential.expect("the engine is given what its proxy asks for"));
     }
     assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
+    assert_ne!(credentials[0], credentials[1], "and a credential of its own");
     let interactive = egress.proxy(EnginePurpose::Interactive);
     assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
 
@@ -828,6 +1215,290 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
     assert_eq!(late.code.as_str(), "engine-start-superseded");
     assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+}
+
+/// Every destination is the server of the test: nothing leaves this computer.
+struct ToTestServer {
+    upstream: TcpListener,
+    dialled: Mutex<Vec<String>>,
+}
+
+impl EgressDialer for ToTestServer {
+    fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        self.dialled.lock().unwrap().push(target.authority());
+        TcpStream::connect(self.upstream.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+/// Asks the proxy of `out` for `authority`.
+fn connect(out: &WayOut, authority: &str) -> TcpStream {
+    let mut client = TcpStream::connect(("127.0.0.1", out.port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let bearer = out.credential.expose_secret();
+    write!(client, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n")
+        .unwrap();
+    client
+}
+
+/// The first line the proxy answers `client`, up to its status.
+fn proxied(client: &mut TcpStream, dialer: &ToTestServer) -> String {
+    let mut head = [0; 12];
+    client.read_exact(&mut head).unwrap_or_else(|error| panic!("{error} after {:?}", dialer.dialled));
+    String::from_utf8(head.to_vec()).unwrap()
+}
+
+/// The proxy of Production knows the engine it was opened for by the credential that engine was
+/// started with, for as long as the account is the same. The engine reaches what the user or the
+/// application set up without a question; everything else waits for a card.
+#[test]
+fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest() {
+    let (root, outside) = (TempRoot::new("g6-way-out", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let process_endpoints = ProcessEndpointOverrides {
+        platform: Some("https://platform.example.test".into()),
+        ..ProcessEndpointOverrides::default()
+    };
+    let seams = HostSeams { egress_listener: Some(desk), process_endpoints, ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let custom = json!({ "v": 1, "providers": [
+        { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
+          "models": ["m"] },
+    ] });
+    let notes = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "notes", "transport": "streamable-http",
+        "url": ["https://notes.example.test/mcp"] });
+    let snapshot = json!({ "v": 1, "packages": [{ "entries": [{ "entry": notes }] }] });
+    let write = |path: &Path, document: &Value| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, document.to_string()).unwrap();
+    };
+    let composition = composed.composition.clone();
+    write(composition.custom_providers.path(), &custom);
+    let host = composed.desktop_host(outside.config());
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    // The host publishes what its ledger holds as it restores; this is a connector installed since.
+    write(composition.runtime_snapshot.path(), &snapshot);
+    host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
+
+    let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+    let way_out = |epoch: AccountEpoch| {
+        let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
+        egress.way_out(&EngineStart { purpose, account_epoch: epoch, generation, cancel }).unwrap().unwrap()
+    };
+    let status = |client: &mut TcpStream| proxied(client, &dialer);
+    let engine = way_out(host.account_snapshot().unwrap().epoch);
+    let set_up =
+        ["registry.npmjs.org:443", "platform.example.test:443", "relay.example.test:8443", "notes.example.test:443"];
+    for authority in set_up {
+        assert_eq!(status(&mut connect(&engine, authority)), "HTTP/1.1 200", "{authority}");
+    }
+    assert_eq!(*dialer.dialled.lock().unwrap(), set_up);
+    host.poll_background();
+    assert!(host.pending_approvals().is_empty(), "nobody was asked about what was set up");
+
+    // The same hosts on another port were not set up, nor was anything else.
+    let mut held = connect(&engine, "relay.example.test:443");
+    poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
+    assert_eq!(dialer.dialled.lock().unwrap().len(), set_up.len(), "nothing is dialled before the answer");
+    refresh(&mut rt);
+    host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)).unwrap();
+    assert_eq!(status(&mut held), "HTTP/1.1 200");
+
+    let guessed = WayOut { credential: Redacted::new("0".repeat(64)), ..engine.clone() };
+    assert_eq!(status(&mut connect(&guessed, set_up[0])), "HTTP/1.1 407");
+    egress.account_changed(AccountEpoch::new(9));
+    assert_eq!(status(&mut connect(&engine, set_up[0])), "HTTP/1.1 407", "its account is gone");
+}
+
+/// What the user allowed the engines and the terminals to reach is part of what a data clear takes. The
+/// proxies outlive it: the next connection to the same place is held for a card of its own.
+#[test]
+fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
+    const ALWAYS: &str = "docs.example.test:443";
+    const ONCE: &str = "files.example.test:443";
+    let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let seams = HostSeams { egress_listener: Some(desk.clone()), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    // How the engine of the current account and the terminals leave now. The conversation is opened
+    // first: it is read from an engine, and an engine that starts has a way out of its own.
+    let ways_out = || {
+        host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
+        poll_until(&host, "the conversation", |host| host.pending_background_jobs() == 0);
+        let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+        let account_epoch = host.account_snapshot().unwrap().epoch;
+        let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
+        let engine = egress.way_out(&EngineStart { purpose, account_epoch, generation, cancel }).unwrap().unwrap();
+        (engine, egress.terminals_way_out().unwrap().unwrap())
+    };
+    // Connects, answers the one card that asks about it and returns what the proxy says then.
+    let mut asked = |out: &WayOut, authority: &str, answer: ApprovalAnswer| {
+        let mut held = connect(out, authority);
+        poll_until(&host, "the card of the held connection", |host| {
+            host.pending_approvals().iter().any(|card| card.title == authority)
+        });
+        refresh(&mut rt);
+        host.conversation_action(window, ConversationAction::AnswerApproval(answer)).unwrap();
+        proxied(&mut held, &dialer)
+    };
+    let (engine, terminal) = ways_out();
+    assert_eq!(asked(&engine, ALWAYS, ApprovalAnswer::AllowAlways), "HTTP/1.1 200");
+    assert_eq!(asked(&terminal, ONCE, ApprovalAnswer::AllowOnce), "HTTP/1.1 200");
+    for (out, authority) in [(&engine, ALWAYS), (&terminal, ALWAYS), (&terminal, ONCE)] {
+        assert_eq!(proxied(&mut connect(out, authority), &dialer), "HTTP/1.1 200", "{authority} is not asked twice");
+    }
+    let dialled = dialer.dialled.lock().unwrap().len();
+
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    assert_eq!(desk.sites().unwrap(), []);
+    for earlier in [&engine, &terminal] {
+        assert_eq!(proxied(&mut connect(earlier, ALWAYS), &dialer), "HTTP/1.1 407", "it is known no more");
+    }
+    let (engine, terminal) = ways_out();
+    assert_eq!(asked(&engine, ALWAYS, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(asked(&terminal, ALWAYS, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(asked(&terminal, ONCE, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(dialer.dialled.lock().unwrap().len(), dialled, "nothing left on an answer of before the clear");
+}
+
+/// A data clear pressed in a window empties the data root and reads every domain again without the
+/// thread that draws the windows ever touching the disk.
+#[test]
+fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
+    let (root, outside) = (TempRoot::new("g6-clear", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let host = outside.start(&root);
+    let (window, rt) = open_drawn(&host, Surface::Settings);
+    let rt = RefCell::new(rt);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    // A database, a document, and what the account brought along.
+    let guard = host_code("guard");
+    host.install_package(&install(&guard, false, true)).unwrap();
+    host.settings_action(window, SettingsAction::SetFontSize(17)).unwrap();
+    host.flush_background();
+    let entries = || std::fs::read_dir(&root.path).map_or(0, Iterator::count);
+    assert!(entries() > 2 && host.package_state(&pid("acme:guard"), &InstallScope::Global).is_some());
+    let on_frame = || host.runtime_diagnostics().frame().blocking_io();
+    let before = on_frame();
+
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    poll_until(&host, "the clear", |host| {
+        rt.borrow_mut().frame(0.0);
+        matches!(host.clear_phase(), ClearPhase::Completed { .. })
+    });
+    poll_until(&host, "what the pages read again", |host| host.pending_background_jobs() == 0);
+    assert_eq!(on_frame(), before, "the thread that draws did none of it");
+    assert_eq!(entries(), 0);
+    assert_eq!(host.package_state(&pid("acme:guard"), &InstallScope::Global), None);
+    assert!(host.settings_snapshot().ui.is_none_or(|ui| ui.value.appearance.font_size != 17));
+    assert_eq!(account_of(&host), None);
+}
+
+/// The terminal of Production is a real shell in the folder it was opened in: it writes there, and it
+/// leaves this computer through the policy proxy. Where the system can fence it, it does not write in
+/// the data root and cannot read the credentials there. A data clear ends it and the next one opens.
+#[test]
+fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_a_clear() {
+    let (root, outside) = (TempRoot::new("g6-terminal", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hangs_up = upstream.try_clone().unwrap();
+    std::thread::spawn(move || while hangs_up.accept().is_ok() {});
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let seams = HostSeams { egress_listener: Some(desk), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let pty = composed.environment.pty.clone().expect("Production runs terminals");
+    let layout = &composed.composition.layout;
+    let secret = layout.path(LayoutKey::Credentials).join("kept.json");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, "seen=secret.").unwrap();
+
+    let run = |lease: u64, script: &str| -> String {
+        let lease = ResourceLease {
+            lease_id: LeaseId::new(lease),
+            owner: LeaseOwner::Application,
+            generation: LeaseGeneration::new(1),
+        };
+        let spec = PtySessionSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            working_dir: outside.folder.path.clone(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            size: PtySize { columns: 200, rows: 24 },
+        };
+        let session = pty.open(&lease, &spec).unwrap();
+        let (mut text, until) = (String::new(), Instant::now() + Duration::from_secs(20));
+        while !text.contains("done=1.") {
+            assert!(Instant::now() < until, "{text}");
+            for chunk in pty.take_output(session).unwrap() {
+                text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        text
+    };
+    let stray = layout.root().join("stray");
+    let text = run(
+        1,
+        &format!(
+            "echo here > note; echo there > '{}'; cat '{}'; curl -sS -m 10 https://registry.npmjs.org/; echo done=1.; sleep 60",
+            stray.display(),
+            secret.display(),
+        ),
+    );
+    assert_eq!(std::fs::read_to_string(outside.folder.path.join("note")).unwrap(), "here\n", "{text}");
+    if cfg!(target_os = "macos") {
+        assert!(!stray.exists() && !text.contains("seen=secret."), "{text}");
+    }
+    assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
+
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    run(2, "echo done=1.");
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+}
+
+/// The Customization Center of Production asks the published catalog when the user does and not
+/// before, and signs in to connectors on the engine: without one it says so.
+#[test]
+fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+    let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams()).unwrap();
+    let services = composed.environment.customization.clone().expect("Production serves the Customization Center");
+    assert!(services.authorizer.is_some() && services.launcher.is_some());
+    let host = composed.desktop_host(outside.config());
+    assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
+    let (window, _rt) = open_drawn(&host, Surface::Customization);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent(), []);
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let web = HostEnvironment::registry().unwrap();
+    let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
+    let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
+    assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    let unreachable = HostError::OperationRefused(Message::CustomizationConnectorFailed);
+    assert_eq!(host.job_error(window), Some(unreachable), "the network is down, and the page says it");
 }
 
 /// An engine calls models as the account it is started for, and as no other: its platform route and

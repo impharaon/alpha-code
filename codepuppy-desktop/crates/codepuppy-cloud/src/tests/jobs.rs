@@ -38,7 +38,7 @@ impl Fixture {
 fn an_ambiguous_billable_dispatch_is_reconciled_by_request_id_without_a_second_post() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(ambiguous(AmbiguousCause::Timeout));
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_7")) });
 
@@ -57,7 +57,7 @@ fn an_ambiguous_billable_dispatch_is_reconciled_by_request_id_without_a_second_p
 fn the_run_is_on_disk_before_the_request_leaves() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
     service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     let at_send = h.transport.ledger_at_send.lock().unwrap()[0].clone().unwrap();
@@ -71,7 +71,7 @@ fn the_run_is_on_disk_before_the_request_leaves() {
 fn a_ledger_that_cannot_be_written_sends_nothing() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
     let outcome = service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx());
     assert_eq!(outcome, Err(DomainError::Storage(StorageFailure::StorageFull)));
@@ -89,7 +89,7 @@ fn a_ledger_that_cannot_be_written_sends_nothing() {
 fn an_unreachable_lookup_keeps_the_run_and_a_later_lookup_settles_it_without_resending() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(ambiguous(AmbiguousCause::Transport));
     h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport });
     let first = service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
@@ -112,7 +112,7 @@ fn an_unreachable_lookup_keeps_the_run_and_a_later_lookup_settles_it_without_res
 fn a_request_the_cloud_never_received_is_resent_only_on_request_with_the_same_key() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(ambiguous(AmbiguousCause::ServerError));
     h.transport.find(ReconcileFinding::NotReceived);
     let call = dispatch_call();
@@ -146,7 +146,7 @@ fn a_request_the_cloud_never_received_is_resent_only_on_request_with_the_same_ke
 fn an_account_change_in_flight_never_attaches_the_old_job_to_the_new_account() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.switch_account_during_next_send();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_old") }));
 
@@ -172,7 +172,7 @@ fn an_account_change_in_flight_never_attaches_the_old_job_to_the_new_account() {
 fn an_account_change_during_the_lookup_freezes_the_run() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(ambiguous(AmbiguousCause::Timeout));
     h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
     service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
@@ -191,7 +191,7 @@ fn an_account_change_during_the_lookup_freezes_the_run() {
 fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut before_crash = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let before_crash = CloudJobService::load(h.storage.as_ref()).unwrap();
     // The first call crashes between the ledger write and the answer: simulate by an
     // unreachable lookup, then a second call under the same account.
     h.transport.answer(ambiguous(AmbiguousCause::Transport));
@@ -199,7 +199,7 @@ fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts()
     before_crash.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     let kept = h.transport.sent(0).request_id().clone();
 
-    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     assert_eq!(restarted.runs(), before_crash.runs(), "the ledger survives a restart");
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_9")) });
     let report = restarted.recover_on_startup(&h.ctx());
@@ -208,7 +208,7 @@ fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts()
     assert_eq!(h.transport.send_count(), 1, "recovery never resends");
 
     h.account.switch_to(3);
-    let mut next_account = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let next_account = CloudJobService::load(h.storage.as_ref()).unwrap();
     let report = next_account.recover_on_startup(&h.ctx());
     assert_eq!(report.frozen, 1);
     assert!(report.reconciled.is_empty(), "another account's runs are not looked up");
@@ -220,7 +220,7 @@ fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts()
 fn definite_refusals_and_synchronous_answers_leave_the_ledger() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Err(MutationFailure::definite(CloudFailure::PaymentRequired)));
     let refused = service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     assert!(matches!(refused, DispatchOutcome::Refused { failure: CloudFailure::PaymentRequired, .. }));
@@ -244,7 +244,7 @@ fn definite_refusals_and_synchronous_answers_leave_the_ledger() {
 fn free_reads_are_not_ledgered_or_looked_up() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(ambiguous(AmbiguousCause::Timeout));
     let mut status = CloudToolCall::new(FirstPartyCloudTool::Status, Vec::new());
     status.job = Some(job("job_1"));
@@ -259,7 +259,7 @@ fn free_reads_are_not_ledgered_or_looked_up() {
 fn settling_an_accepted_job_removes_it_and_an_unreadable_ledger_is_left_untouched() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_5") }));
     service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     assert!(service.authorize_artifacts(&job("job_5"), &h.ctx()).is_ok());
@@ -276,7 +276,7 @@ fn settling_an_accepted_job_removes_it_and_an_unreadable_ledger_is_left_untouche
 fn a_save_that_fails_after_the_answer_keeps_the_outcome_and_marks_the_ledger_unsaved() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_6") }));
     // The pre-commit write succeeds; the write after the answer fails.
     let call = dispatch_call();
@@ -312,7 +312,7 @@ fn a_save_that_fails_after_the_answer_keeps_the_outcome_and_marks_the_ledger_uns
 fn a_restarted_counter_never_reuses_a_ledgered_request_id_or_rebinds_its_job() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
-    let mut before_restart = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let before_restart = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
     before_restart.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     let first = h.transport.sent(0).request_id().clone();
@@ -320,7 +320,7 @@ fn a_restarted_counter_never_reuses_a_ledgered_request_id_or_rebinds_its_job() {
     // The process restarts and its identifier counter starts over, as SequentialIdMint does.
     let restarted_ids = codepuppy_contracts::ports::SequentialIdMint::default();
     let ctx = crate::jobs::CloudContext { ids: &restarted_ids, ..h.ctx() };
-    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_8") }));
     let outcome = restarted.dispatch(&dispatch_call(), &fixture.planner(), &ctx).unwrap();
 
@@ -368,7 +368,7 @@ fn a_source_that_only_repeats_a_ledgered_request_id_is_refused_before_anything_i
     let h = Harness::new(1);
     let fixture = Fixture::new();
     let ctx = crate::jobs::CloudContext { ids: &StuckIds, ..h.ctx() };
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_7") }));
     service.dispatch(&dispatch_call(), &fixture.planner(), &ctx).unwrap();
     let ledger = h.storage.get(CloudStateFile::PendingRuns);
@@ -414,7 +414,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         ..PendingRunsDocument::default()
     };
     h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
-    let mut service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_8")) });
 
     let report = service.recover_on_startup(&h.ctx());

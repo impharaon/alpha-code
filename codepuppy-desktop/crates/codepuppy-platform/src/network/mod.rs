@@ -1,19 +1,25 @@
 //! External networking: one HTTP exchange ([`http`]), the browser launcher ([`browser`]), and the
-//! two domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
-//! cloud domain's direct HTTP transport ([`cloud`]). URLs and paths are this layer's; the domains
-//! name routes and editions only.
+//! domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
+//! cloud domain's direct HTTP transport ([`cloud`]) with its file uploads ([`upload`]), and
+//! the platform's model catalog ([`catalog`]). URLs and
+//! paths are this layer's; the domains name routes and editions only.
 
 pub mod account;
 pub mod browser;
+pub mod catalog;
 pub mod cloud;
 pub mod http;
 #[cfg(test)]
 pub(crate) mod test_server;
+pub mod upload;
+
+use codepuppy_contracts::primitives::AmbiguousCause;
 
 pub use account::{
     DEFAULT_EXCHANGE_TIMEOUT, EndpointSource, PlatformAccountGateway, SignInClient, decode_token_response,
 };
 pub use browser::{BrowserError, BrowserOpener, SystemBrowserOpener, check_browser_url};
+pub use catalog::{CatalogFetchError, DEFAULT_CATALOG_TIMEOUT, PlatformModelCatalog};
 pub use cloud::{
     CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable, DEFAULT_CLOUD_TIMEOUT, PlatformCloudTransport,
     ReconcileEndpoint, RouteError,
@@ -22,6 +28,19 @@ pub use http::{
     CurlHttpsClient, DEFAULT_RESPONSE_CAP, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
     LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
 };
+pub use upload::UploadSourcePort;
+
+/// Why the outcome of a request that may have reached the server is not known.
+pub(crate) const fn ambiguity(failure: TransportFailure) -> AmbiguousCause {
+    match failure {
+        TransportFailure::Timeout => AmbiguousCause::Timeout,
+        TransportFailure::ResponseTooLarge => AmbiguousCause::ServerError,
+        TransportFailure::Unreachable
+        | TransportFailure::ConnectionLost
+        | TransportFailure::TlsOrProtocol
+        | TransportFailure::NotPermitted => AmbiguousCause::Transport,
+    }
+}
 
 /// Percent-encodes everything outside RFC 3986's unreserved set, for a query value or a path
 /// segment.

@@ -586,7 +586,11 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         host_of(&rt).take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
         "the report is read"
     );
+    // The window went to the page with the preview pane; the report is reopened from the automations.
+    assert_eq!(host_of(&rt).window(rt.state.window()).unwrap().surface, Surface::Workspace);
+    press(&mut rt, Surface::Automations.tab_key());
     press(&mut rt, "automation/run-0-report");
+    press(&mut rt, Surface::Automations.tab_key());
     assert_eq!(inbox.mutations(), mutations, "reopening a report dispatches nothing");
     assert_eq!(inbox.execution_count(), 1);
     assert!(element(&rt, "automation/report-note").is_some());

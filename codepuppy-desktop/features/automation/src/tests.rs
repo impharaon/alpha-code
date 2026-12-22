@@ -1,7 +1,7 @@
 //! Automation page states rendered headlessly, and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, Tone, UiIntent, render_node};
 
@@ -46,6 +46,27 @@ fn props(last_run: Option<RunView>) -> ViewProps {
         automations: vec![task("每日简报", true, last_run), task("周报", false, None)],
         selected: None,
         history: every_state_history(),
+        cloud_jobs: Vec::new(),
+        new_task: Some(new_task("", "")),
+    }
+}
+
+fn new_task(typed: &str, message: &str) -> NewTaskView {
+    let schedules = vec![String::from("每小时"), String::from("每天")];
+    NewTaskView { typed: typed.to_owned(), message: message.to_owned(), schedules, schedule: 0 }
+}
+
+fn cloud_job(value: &str, steps: Option<(u32, u32)>, badge: Option<RunBadge>) -> CloudJobRowView {
+    CloudJobRowView { job: CloudJobId::new(value).unwrap(), steps, badge }
+}
+
+fn empty() -> ViewProps {
+    ViewProps {
+        automations: Vec::new(),
+        selected: None,
+        history: Vec::new(),
+        cloud_jobs: Vec::new(),
+        new_task: Some(new_task("", "")),
     }
 }
 
@@ -99,7 +120,10 @@ fn every_state_validates_and_resolves_in_both_locales() {
     many.history = (0..HISTORY_ROWS + 5)
         .map(|index| history_row(&format!("run_{index}"), RunBadge::Failed, &format!("#{index}")))
         .collect();
-    let mut cases = vec![ViewProps { automations: Vec::new(), selected: None, history: Vec::new() }, many];
+    many.cloud_jobs = (0..CLOUD_ROWS + 5)
+        .map(|index| cloud_job(&format!("job_{index}"), Some((index as u32, 200)), Some(RunBadge::Running)))
+        .collect();
+    let mut cases = vec![empty(), many];
     cases.extend(RunBadge::ALL.into_iter().map(|badge| props(Some(run("run_last", badge)))));
     cases.push(ViewProps { history: Vec::new(), ..props(None) });
     for props in cases {
@@ -113,13 +137,53 @@ fn every_state_validates_and_resolves_in_both_locales() {
 
 #[test]
 fn an_empty_page_says_so() {
-    let props = ViewProps { automations: Vec::new(), selected: None, history: Vec::new() };
+    let props = empty();
     let rt = runtime(&props, Locale::ZhCn);
     assert_eq!(element(&rt, "automation/title").text.as_deref(), Some("自动化"));
     let empty = element(&rt, "automation/empty");
     assert_eq!((empty.role, empty.label.as_deref()), ("status", Some("还没有自动化任务")));
     assert!(rt.find("automation/run-now").is_none());
     assert_eq!(intent_action(&props, UiIntent::Command("automation.run-now")), None);
+}
+
+#[test]
+fn a_new_task_takes_what_is_typed_or_the_message_and_a_schedule_and_is_only_made_with_both() {
+    // Without any instructions there is nothing to make, only a way to write them.
+    let blank = ViewProps { new_task: Some(new_task("  ", " ")), ..empty() };
+    let mut rt = runtime(&blank, Locale::ZhCn);
+    assert!(element(&rt, "automation/new-create").disabled);
+    assert_eq!(press(&mut rt, "automation/new-create"), None);
+    assert_eq!(intent_action(&blank, UiIntent::Command(CREATE_COMMAND)), None);
+    let write = press(&mut rt, "automation/new-write").unwrap();
+    assert_eq!(intent_action(&blank, write), Some(FeatureAction::WriteInstructions));
+
+    // What is typed here comes before the message of the chat, which shows while it is what counts.
+    let running = props(Some(run("run_last", RunBadge::Running)));
+    for (page, typed, message, shown) in
+        [(running, "写一份晨报", "别的话", None), (empty(), " ", "写一份晨报", Some("写一份晨报"))]
+    {
+        let written = ViewProps { new_task: Some(new_task(typed, message)), ..page };
+        assert!(matches!(
+            view(&written).find(INSTRUCTIONS_INPUT_KEY),
+            Some(Node::TextInput { value, editable: true, .. }) if value == typed
+        ));
+        let mut rt = runtime(&written, Locale::ZhCn);
+        let message = rt.find("automation/new-message").and_then(|_| element(&rt, "automation/new-message").text);
+        assert_eq!(message.as_deref(), shown);
+        let list = element(&rt, "automation/new-schedule");
+        assert_eq!((list.role, list.label.as_deref()), ("listbox", Some("运行时间")));
+        let daily = press(&mut rt, "automation/new-schedule-choice#1").unwrap();
+        assert_eq!(intent_action(&written, daily), Some(FeatureAction::ChooseSchedule(1)));
+        let create = press(&mut rt, "automation/new-create").unwrap();
+        let made = FeatureAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
+        assert_eq!(intent_action(&written, create), Some(made));
+    }
+
+    // While the tasks cannot be read, none can be added to them.
+    let unread = ViewProps { new_task: None, ..empty() };
+    assert!(runtime(&unread, Locale::ZhCn).find("automation/new-create").is_none());
+    assert_eq!(intent_action(&unread, UiIntent::Command(CREATE_COMMAND)), None);
+    assert_eq!(intent_action(&unread, UiIntent::Choose { listbox: "automation/new-schedule", index: 0 }), None);
 }
 
 #[test]
@@ -291,6 +355,35 @@ fn the_history_draws_every_run_the_domain_keeps() {
         intent_action(&props, UiIntent::Command("automation.run-99.view-report")),
         Some(FeatureAction::OpenRunReport(AutomationRunId::new(format!("run_{last}")).unwrap()))
     );
+}
+
+#[test]
+fn the_cloud_jobs_of_the_last_run_show_their_progress_and_their_end() {
+    let last = |badge| props(Some(run("run_last", badge)));
+    assert!(runtime(&last(RunBadge::Succeeded), Locale::ZhCn).find("automation/cloud").is_none(), "none was started");
+
+    for (state, label, tone) in [
+        (RunBadge::Pending, "等待运行", Tone::Neutral),
+        (RunBadge::Running, "运行中", Tone::Info),
+        (RunBadge::Succeeded, "已完成", Tone::Success),
+        (RunBadge::Failed, "失败", Tone::Danger),
+        (RunBadge::Cancelled, "已取消", Tone::Neutral),
+    ] {
+        let jobs = vec![cloud_job("job_8", Some((3, 5)), Some(state)), cloud_job("job_7", None, None)];
+        let props = ViewProps { cloud_jobs: jobs, ..last(RunBadge::Running) };
+        let rt = runtime(&props, Locale::ZhCn);
+        let group = element(&rt, "automation/cloud");
+        assert_eq!((group.role, group.label.as_deref()), ("group", Some("云端执行进度")));
+        assert_eq!(element(&rt, "automation/cloud-0-job").text.as_deref(), Some("job_8 · 3/5"));
+        let status = element(&rt, "automation/cloud-0-status");
+        assert_eq!((status.role, status.label.as_deref()), ("status", Some(label)));
+        assert_eq!(tone_of(&view(&props), "automation/cloud-0-status"), tone, "{state:?}");
+        // The run's own state is not the job's.
+        assert_eq!(element(&rt, "automation/last-run").label.as_deref(), Some("运行中"));
+        // A job nothing is known of any more is named without a state.
+        assert_eq!(element(&rt, "automation/cloud-1-job").text.as_deref(), Some("job_7"));
+        assert!(rt.find("automation/cloud-1-status").is_none());
+    }
 }
 
 #[test]

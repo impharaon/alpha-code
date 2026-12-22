@@ -1,28 +1,44 @@
 //! Automations page: the list of automation tasks and, for the one selected, its schedule, its
-//! last run, the on/off switch, the run-now, cancel and open-report intents, and its run history.
+//! last run, the on/off switch, the run-now, cancel and open-report intents, the cloud jobs its last
+//! run started and its run history. Below them the user makes a new task from what they type there,
+//! or from the message the window writes while they typed nothing, and one of the schedules on offer.
 //!
 //! Opening a report is read-only: it names a finished run whose report the automation domain
 //! already holds, and never starts the task again. The page renders what it is given and decides
 //! nothing about schedules or runs.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 const TASKS_KEY: &str = "automation/tasks";
 /// Every task in the list shares this choice key; the renderer numbers the rows.
 const TASK_CHOICE_KEY: &str = "automation/task";
 const HISTORY_KEY: &str = "automation/history";
+const CLOUD_KEY: &str = "automation/cloud";
+const NEW_KEY: &str = "automation/new";
+/// Accessibility key of the field the instructions of a new task are typed into; the shell routes
+/// typed text to it while focused.
+pub const INSTRUCTIONS_INPUT_KEY: &str = "automation/new-instructions";
+const NEW_SCHEDULE_KEY: &str = "automation/new-schedule";
+/// Every schedule on offer shares this choice key; the renderer numbers the rows.
+const NEW_SCHEDULE_CHOICE_KEY: &str = "automation/new-schedule-choice";
 /// Command id of the selected task's on/off switch.
 pub const ENABLED_COMMAND: &str = "automation.enabled.toggle";
 /// Command id of the button that cancels the selected task's active run.
 pub const CANCEL_RUN_COMMAND: &str = "automation.cancel-run";
+/// Command id of the button that goes to where the instructions of a new task are written.
+pub const WRITE_COMMAND: &str = "automation.new.write";
+/// Command id of the button that makes the new task.
+pub const CREATE_COMMAND: &str = "automation.new.create";
 /// Command id of the button that opens the report of the selected task's last run.
 pub const VIEW_REPORT_COMMAND: &str = "automation.view-report";
 
 /// History rows the page draws: the number of finished runs the automation domain keeps per
 /// task, so every kept run has a row.
 pub const HISTORY_ROWS: usize = 100;
+/// Cloud jobs of one run the page draws.
+pub const CLOUD_ROWS: usize = 100;
 
 /// Where a run stands, as the page shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +133,46 @@ pub struct RunHistoryRowView {
     pub label: String,
 }
 
+/// One cloud job of the selected task's last run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudJobRowView {
+    pub job: CloudJobId,
+    /// Steps done and steps in all, once the cloud said.
+    pub steps: Option<(u32, u32)>,
+    /// `None` when nothing is known any more of a job that had not ended.
+    pub badge: Option<RunBadge>,
+}
+
+/// The task the user is about to make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTaskView {
+    /// What the window typed into the field here.
+    pub typed: String,
+    /// The message the window writes in its chat: what the task is told to do while nothing is typed
+    /// here.
+    pub message: String,
+    /// The schedules on offer, worded in the page's locale by the caller.
+    pub schedules: Vec<String>,
+    /// Index of the chosen one.
+    pub schedule: usize,
+}
+
+impl NewTaskView {
+    fn uses_message(&self) -> bool {
+        self.typed.trim().is_empty() && !self.message.trim().is_empty()
+    }
+
+    /// What the task is told to do.
+    fn instructions(&self) -> &str {
+        if self.uses_message() { &self.message } else { &self.typed }
+    }
+
+    /// The task can be made: it has something to do and a schedule.
+    fn is_complete(&self) -> bool {
+        !self.instructions().trim().is_empty() && self.schedule < self.schedules.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub automations: Vec<AutomationRowView>,
@@ -124,6 +180,10 @@ pub struct ViewProps {
     pub selected: Option<AutomationId>,
     /// Runs of the selected task, newest first.
     pub history: Vec<RunHistoryRowView>,
+    /// The cloud jobs the selected task's last run started, newest first.
+    pub cloud_jobs: Vec<CloudJobRowView>,
+    /// The task that can be made here; `None` while the tasks cannot be read.
+    pub new_task: Option<NewTaskView>,
 }
 
 impl ViewProps {
@@ -148,6 +208,15 @@ pub enum FeatureAction {
     CancelRun(AutomationRunId),
     /// Show the stored report of a finished run; starts nothing.
     OpenRunReport(AutomationRunId),
+    /// Go to where the instructions of a new task are written.
+    WriteInstructions,
+    /// Choose the schedule at this index of those on offer for the new task.
+    ChooseSchedule(usize),
+    /// Make the task shown: these instructions on the schedule at this index.
+    Create {
+        instructions: String,
+        schedule: usize,
+    },
 }
 
 /// The keys and command of one history row.
@@ -159,7 +228,14 @@ struct HistorySlot {
     report_command: &'static str,
 }
 
-macro_rules! history_slots {
+/// The keys of one cloud job row.
+struct CloudSlot {
+    row: &'static str,
+    job: &'static str,
+    status: &'static str,
+}
+
+macro_rules! row_slots {
     ($($n:literal)*) => {
         const HISTORY_SLOTS: [HistorySlot; HISTORY_ROWS] = [$(HistorySlot {
             row: concat!("automation/run-", $n),
@@ -168,10 +244,15 @@ macro_rules! history_slots {
             report: concat!("automation/run-", $n, "-report"),
             report_command: concat!("automation.run-", $n, ".view-report"),
         },)*];
+        const CLOUD_SLOTS: [CloudSlot; CLOUD_ROWS] = [$(CloudSlot {
+            row: concat!("automation/cloud-", $n),
+            job: concat!("automation/cloud-", $n, "-job"),
+            status: concat!("automation/cloud-", $n, "-status"),
+        },)*];
     };
 }
 
-history_slots!(
+row_slots!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34
     35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66
     67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98
@@ -246,6 +327,22 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
     ]
 }
 
+/// The cloud jobs of the last run: which they are, how far each is and how each ended.
+fn cloud_jobs(rows: &[CloudJobRowView]) -> Node {
+    let children = rows
+        .iter()
+        .zip(CLOUD_SLOTS.iter())
+        .map(|(row, slot)| {
+            let job = row.job.as_str();
+            let text = row.steps.map_or_else(|| job.to_owned(), |(done, all)| format!("{job} · {done}/{all}"));
+            let mut children = vec![Node::Text { key: slot.job, text }];
+            children.extend(row.badge.map(|state| badge(slot.status, state)));
+            Node::Row { key: slot.row, children }
+        })
+        .collect();
+    Node::Section { key: CLOUD_KEY, title_message: Message::AutomationCloudProgress.key(), children }
+}
+
 fn history(rows: &[RunHistoryRowView]) -> Vec<Node> {
     let items = rows
         .iter()
@@ -271,6 +368,39 @@ fn history(rows: &[RunHistoryRowView]) -> Vec<Node> {
     ]
 }
 
+/// The task that is about to be made: what it is told to do, when it runs and the button that makes it.
+fn new_task(new: &NewTaskView) -> Node {
+    let schedules =
+        new.schedules.iter().enumerate().map(|(index, schedule)| {
+            Choice::text(NEW_SCHEDULE_CHOICE_KEY, schedule.clone(), index == new.schedule, true)
+        });
+    let mut children = vec![Node::TextInput {
+        key: INSTRUCTIONS_INPUT_KEY,
+        label_message: Message::ConversationComposerLabel.key(),
+        value: new.typed.clone(),
+        placeholder_message: Message::ConversationComposerPlaceholder.key(),
+        editable: true,
+    }];
+    if new.uses_message() {
+        children.push(Node::Text { key: "automation/new-message", text: new.message.clone() });
+    }
+    children.extend([
+        Node::Listbox {
+            key: NEW_SCHEDULE_KEY,
+            message: Message::AutomationScheduleLabel.key(),
+            choices: schedules.collect(),
+        },
+        Node::Row {
+            key: "automation/new-actions",
+            children: vec![
+                button("automation/new-write", Message::ConversationComposerLabel, WRITE_COMMAND, true),
+                button("automation/new-create", Message::AutomationEnabledLabel, CREATE_COMMAND, new.is_complete()),
+            ],
+        },
+    ]);
+    Node::Section { key: NEW_KEY, title_message: Message::AutomationListLabel.key(), children }
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![Node::Heading { key: "automation/title", message: Message::NavAutomations.key() }];
     let selected = props.selected_index();
@@ -279,11 +409,15 @@ pub fn view(props: &ViewProps) -> Node {
         Some(row) => {
             children.push(task_list(props, selected));
             children.extend(detail(row));
+            if !props.cloud_jobs.is_empty() {
+                children.push(cloud_jobs(&props.cloud_jobs));
+            }
             if !props.history.is_empty() {
                 children.extend(history(&props.history));
             }
         }
     }
+    children.extend(props.new_task.as_ref().map(new_task));
     Node::Column { key: "automation/root", children }
 }
 
@@ -293,6 +427,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     match intent {
         UiIntent::Choose { listbox: TASKS_KEY, index } => {
             props.automations.get(index).map(|row| FeatureAction::Select(row.id.clone()))
+        }
+        UiIntent::Choose { listbox: NEW_SCHEDULE_KEY, index } => {
+            let offered = props.new_task.as_ref().is_some_and(|new| index < new.schedules.len());
+            offered.then_some(FeatureAction::ChooseSchedule(index))
+        }
+        UiIntent::Command(WRITE_COMMAND) => props.new_task.as_ref().map(|_| FeatureAction::WriteInstructions),
+        UiIntent::Command(CREATE_COMMAND) => {
+            let new = props.new_task.as_ref().filter(|new| new.is_complete())?;
+            Some(FeatureAction::Create { instructions: new.instructions().to_owned(), schedule: new.schedule })
         }
         UiIntent::Command(id) => {
             let row = props.selected_row()?;

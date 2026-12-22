@@ -6,7 +6,8 @@ use codepuppy_contracts::entities::ApprovalRequestId;
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 
 use crate::DomainError;
-use crate::fingerprint::ApprovalFacts;
+use crate::egress_documents::{EgressSite, EgressSiteKind};
+use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::rules::{SavedAt, persistable_rules_for_call};
 
 /// The engine's approval replies. A persistent scope never reaches the engine as `always`.
@@ -17,9 +18,12 @@ pub trait ApprovalReplyPort: Send + Sync {
 }
 
 /// Whether "always" can be remembered for these facts: a shell command saved as its exact command
-/// line, or a directory write saved as its folder. Anything else is never widened to a whole tool,
-/// so the card does not offer it.
+/// line, a directory write saved as its folder, or a held connection saved as its site. Anything else
+/// is never widened to a whole tool, so the card does not offer it.
 pub fn can_remember(facts: &ApprovalFacts) -> bool {
+    if let ApprovalAction::NetworkTunnel { destination } = &facts.action {
+        return EgressSite::new(EgressSiteKind::Host, destination.host()).is_ok();
+    }
     facts.target_identity.is_some()
         || persistable_rules_for_call(facts, SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0))).is_ok()
 }
@@ -40,5 +44,11 @@ mod tests {
         assert!(!can_remember(&mcp_facts(3)), "a connector tool is never remembered as a whole");
         let empty = facts(ApprovalAction::Shell { program: String::from("  ") }, &[]);
         assert!(!can_remember(&empty), "no command line, nothing to save");
+        let tunnel = |host| {
+            let destination = crate::egress_cua::EgressDestination::new(host, 443).unwrap();
+            facts(ApprovalAction::NetworkTunnel { destination }, &[])
+        };
+        assert!(can_remember(&tunnel("example.com")), "saved as its site");
+        assert!(!can_remember(&tunnel("2606:4700::1111")), "the sites document has no spelling for it");
     }
 }

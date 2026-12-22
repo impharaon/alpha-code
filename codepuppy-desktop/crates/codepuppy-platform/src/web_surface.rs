@@ -9,12 +9,13 @@
 //! [`NativeWebViewBackend`], which performs mechanics and decides nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId, OcclusionState, WebSurfaceProfile};
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::entities::{AccountEpoch, McpAppViewId, OcclusionState, WebSurfaceProfile, WindowId};
+use codepuppy_contracts::primitives::{EpochFence, Redacted, Sha256Digest};
+use codepuppy_preview::{NativeTarget, NativeView};
 
-use crate::crypto::constant_time_eq;
+use crate::crypto::{constant_time_eq, decode_hex, encode_hex};
 use crate::proxy::{EgressHost, parse_authority, parse_host};
 
 /// Request to open an isolated web surface.
@@ -773,9 +774,115 @@ impl<B: NativeWebViewBackend> WebSurfaceCarrier for ManagedWebSurfaceCarrier<B> 
     }
 }
 
+/// Host of every document URL of the HTML preview scheme.
+const DOCUMENT_HOST: &str = "document";
+
+/// The URL a preview sandbox loads the verified document with `digest` from.
+pub fn preview_document_url(digest: &Sha256Digest) -> String {
+    format!("{HTML_PREVIEW_SCHEME}://{DOCUMENT_HOST}/{}", encode_hex(digest.as_bytes()))
+}
+
+/// The document `url` asks for, for the backend that answers the scheme: it serves exactly the bytes
+/// the preview domain still holds under this digest and nothing else.
+pub fn preview_document_digest(url: &str) -> Option<Sha256Digest> {
+    let named = url.strip_prefix(HTML_PREVIEW_SCHEME)?.strip_prefix("://")?.strip_prefix(DOCUMENT_HOST)?;
+    let digest: [u8; 32] = decode_hex(named.strip_prefix('/')?)?.try_into().ok()?;
+    let digest = Sha256Digest::from_bytes(digest);
+    (preview_document_url(&digest) == url).then_some(digest)
+}
+
+#[derive(Clone, Debug)]
+struct ShownPreview {
+    handle: WebSurfaceHandle,
+    target: NativeTarget,
+    fence: EpochFence,
+}
+
+/// Holds each window's native preview view to what the preview domain says about it: at most one view
+/// per window, showing the placed target under the identity it was authorised for. A view that is only
+/// covered stays loaded, detached from its window, and comes back with its focus; one whose entry was
+/// refused, replaced or closed is destroyed.
+#[derive(Debug)]
+pub struct PreviewSurfaces<B> {
+    carrier: Arc<ManagedWebSurfaceCarrier<B>>,
+    shown: Mutex<BTreeMap<WindowId, ShownPreview>>,
+}
+
+impl<B: NativeWebViewBackend> PreviewSurfaces<B> {
+    pub fn new(carrier: Arc<ManagedWebSurfaceCarrier<B>>) -> Self {
+        Self { carrier, shown: Mutex::default() }
+    }
+
+    /// Brings the view of `window` to `view`, the domain's word after a command that told to show or
+    /// hide it. Asking again changes nothing. `binding` names the proxy and origins of an MCP
+    /// application view; without one the view is not opened.
+    pub fn follow(
+        &self,
+        window: WindowId,
+        view: &NativeView,
+        binding: impl FnOnce(&McpAppViewId) -> Option<McpAppBinding>,
+    ) -> Result<Option<WebSurfaceHandle>, WebSurfaceError> {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let wanted = view.placement.as_ref();
+        let stays =
+            |old: &ShownPreview| wanted.is_some_and(|wanted| wanted.target == old.target && wanted.fence == old.fence);
+        if shown.get(&window).is_some_and(|old| !stays(old))
+            && let Some(old) = shown.remove(&window)
+        {
+            self.carrier.close(old.handle)?;
+        }
+        let Some(wanted) = wanted else { return Ok(None) };
+        let handle = match shown.get(&window) {
+            Some(open) => open.handle,
+            None if !view.is_visible() => return Ok(None),
+            None => {
+                let (target, fence) = (wanted.target.clone(), wanted.fence.clone());
+                let handle = self.open(&target, &fence, binding)?;
+                shown.insert(window, ShownPreview { handle, target, fence });
+                handle
+            }
+        };
+        let bounds = view.is_visible().then_some(SurfaceBounds {
+            x: wanted.bounds.x,
+            y: wanted.bounds.y,
+            width: wanted.bounds.width,
+            height: wanted.bounds.height,
+        });
+        self.carrier.set_bounds(handle, bounds)?;
+        Ok(Some(handle))
+    }
+
+    fn open(
+        &self,
+        target: &NativeTarget,
+        fence: &EpochFence,
+        binding: impl FnOnce(&McpAppViewId) -> Option<McpAppBinding>,
+    ) -> Result<WebSurfaceHandle, WebSurfaceError> {
+        let (spec, url) = match target {
+            NativeTarget::Document { digest, .. } => (SurfaceSpec::HtmlPreviewSandbox, preview_document_url(digest)),
+            NativeTarget::McpApp { view_id } => {
+                let bound = binding(view_id).filter(|bound| bound.view == *view_id);
+                let bound = bound.ok_or(WebSurfaceError::InvalidMcpBinding)?;
+                let url = format!("{MCP_APP_SCHEME}://shell-{}/", bound.origin_id);
+                (SurfaceSpec::McpAppSandbox(bound), url)
+            }
+        };
+        let handle = self.carrier.open_surface(&spec, fence.account_epoch)?;
+        if let Err(error) = self.carrier.navigate(handle, &url) {
+            // A view without its document is not left behind; why it has none is what matters.
+            self.carrier.close(handle).ok();
+            return Err(error);
+        }
+        Ok(handle)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_contracts::entities::{EngineGeneration, MessageId, PartId, PreviewResourceRef, SurfaceMode};
+    use codepuppy_preview::{ActiveNativePlacement, NativeBounds};
+
     use super::*;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1174,5 +1281,123 @@ mod tests {
         assert_eq!(carrier.placement(a), Some(SurfacePlacement::Detached));
         carrier.close(b).unwrap();
         assert_eq!(carrier.close(b), Err(WebSurfaceError::AlreadyClosed));
+    }
+
+    fn placed(target: NativeTarget, epoch: u64, occlusion: OcclusionState) -> NativeView {
+        let profile = match &target {
+            NativeTarget::Document { .. } => WebSurfaceProfile::HtmlPreviewSandbox,
+            NativeTarget::McpApp { .. } => WebSurfaceProfile::McpAppSandbox,
+        };
+        let fence = EpochFence {
+            account_epoch: AccountEpoch::new(epoch),
+            engine_generation: EngineGeneration::new(1),
+            workspace_id: None,
+        };
+        let bounds = NativeBounds { x: 640, y: 48, width: 480, height: 600 };
+        let placement = ActiveNativePlacement { profile, target, mode: SurfaceMode::Chat, bounds, fence };
+        NativeView { placement: Some(placement), occlusion }
+    }
+
+    fn document(bytes: &[u8]) -> NativeTarget {
+        let resource = PreviewResourceRef::RichBlock {
+            message_id: MessageId::new("msg_1").unwrap(),
+            part_id: PartId::new("prt_1").unwrap(),
+        };
+        NativeTarget::Document { resource, digest: crate::crypto::sha256(bytes) }
+    }
+
+    const NOTHING: NativeView = NativeView { placement: None, occlusion: OcclusionState::Visible };
+    const FULL: SurfaceBounds = SurfaceBounds { x: 640, y: 48, width: 480, height: 600 };
+
+    #[test]
+    fn a_covered_preview_is_detached_and_comes_back_with_its_focus_without_loading_again() {
+        let carrier = Arc::new(carrier());
+        let surfaces = PreviewSurfaces::new(Arc::clone(&carrier));
+        let (one, two) = (WindowId::new(1), WindowId::new(2));
+        let follow = |window, view: &NativeView| surfaces.follow(window, view, |_| None);
+        let shown = |bytes| placed(document(bytes), 1, OcclusionState::Visible);
+        let first = follow(one, &shown(b"one")).unwrap().unwrap();
+        let second = follow(two, &shown(b"two")).unwrap().unwrap();
+        carrier.focus(first).unwrap();
+        carrier.backend().take();
+
+        for occlusion in [OcclusionState::Occluded, OcclusionState::Hidden] {
+            follow(one, &placed(document(b"one"), 1, occlusion)).unwrap();
+            follow(one, &placed(document(b"one"), 1, occlusion)).unwrap();
+            assert_eq!(carrier.backend().take(), [Call::Place(first, SurfacePlacement::Detached)]);
+            assert_eq!(
+                carrier.placement(second),
+                Some(SurfacePlacement::Attached { bounds: FULL, focused: false }),
+                "what covers one window leaves the other window's view alone"
+            );
+            follow(one, &shown(b"one")).unwrap();
+            let back = SurfacePlacement::Attached { bounds: FULL, focused: true };
+            assert_eq!(carrier.backend().take(), [Call::Place(first, back)]);
+        }
+    }
+
+    #[test]
+    fn a_preview_that_is_revoked_or_replaced_is_destroyed_and_never_shown_under_a_new_account() {
+        let carrier = Arc::new(carrier());
+        let surfaces = PreviewSurfaces::new(Arc::clone(&carrier));
+        let window = WindowId::new(1);
+        let follow = |view: &NativeView| surfaces.follow(window, view, |_| None);
+        assert_eq!(follow(&placed(document(b"a"), 1, OcclusionState::Occluded)), Ok(None), "nothing to cover yet");
+        let first = follow(&placed(document(b"a"), 1, OcclusionState::Visible)).unwrap().unwrap();
+        let second = follow(&placed(document(b"b"), 1, OcclusionState::Visible)).unwrap().unwrap();
+        let calls = carrier.backend().take();
+        let destroyed = calls.iter().position(|call| *call == Call::Destroy(first)).unwrap();
+        let created = calls.iter().position(|call| matches!(call, Call::Create(handle, _) if *handle == second));
+        assert!(destroyed < created.unwrap(), "the old view goes before the new one comes: {calls:?}");
+
+        assert_eq!(follow(&NOTHING), Ok(None));
+        assert_eq!(carrier.backend().take(), [Call::Destroy(second)]);
+        assert_eq!(follow(&NOTHING), Ok(None));
+        assert!(carrier.backend().take().is_empty());
+
+        let old = follow(&placed(document(b"a"), 1, OcclusionState::Visible)).unwrap().unwrap();
+        carrier.on_account_epoch_changed(AccountEpoch::new(2));
+        carrier.backend().take();
+        let new = follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().unwrap();
+        assert_ne!(new, old, "the same document under another account is another view");
+        assert_eq!(carrier.backend().take()[0], Call::Destroy(old));
+        let stale = follow(&placed(document(b"b"), 1, OcclusionState::Visible));
+        assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch));
+        assert!(follow(&placed(document(b"a"), 2, OcclusionState::Visible)).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_mcp_application_is_shown_once_and_only_with_its_own_proxy() {
+        let carrier = Arc::new(carrier());
+        let surfaces = PreviewSurfaces::new(Arc::clone(&carrier));
+        let (one, two) = (WindowId::new(1), WindowId::new(2));
+        let view = |name: &str| {
+            let view_id = McpAppViewId::new(name).unwrap();
+            placed(NativeTarget::McpApp { view_id }, 1, OcclusionState::Visible)
+        };
+        let refused = [None, Some(binding("other", "b", TOKEN))];
+        for bound in refused {
+            assert_eq!(surfaces.follow(one, &view("app"), |_| bound), Err(WebSurfaceError::InvalidMcpBinding));
+        }
+        assert!(carrier.backend().take().is_empty(), "no view exists without its proxy");
+        let handle = surfaces.follow(one, &view("app"), |_| Some(binding("app", "a", TOKEN))).unwrap().unwrap();
+        assert!(matches!(carrier.policy(handle).unwrap().network, NetworkAccess::LoopbackProxy { port: 47011, .. }));
+        assert!(carrier.backend().take().contains(&Call::Load(handle, String::from("codepuppy-mcp-app://shell-a/"))));
+        let again = surfaces.follow(two, &view("app"), |_| Some(binding("app", "a", TOKEN)));
+        assert_eq!(again, Err(WebSurfaceError::McpBindingInUse), "one application view is live in one place");
+    }
+
+    #[test]
+    fn a_document_url_names_exactly_one_digest() {
+        let digest = crate::crypto::sha256(b"document");
+        let url = preview_document_url(&digest);
+        assert_eq!(preview_document_digest(&url), Some(digest));
+        let mut wrong =
+            vec![format!("{url}/"), format!("{url}?x"), url.to_uppercase(), url[..url.len() - 2].to_owned()];
+        wrong.push(url.replace("document", "elsewhere"));
+        wrong.push(format!("file:///{}", encode_hex(digest.as_bytes())));
+        for wrong in wrong {
+            assert_eq!(preview_document_digest(&wrong), None, "{wrong}");
+        }
     }
 }

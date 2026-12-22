@@ -5,6 +5,12 @@
 //! * [`package_validator`]: `PluginPackageV2` admission (T08).
 //! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
+//! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
+//!   published catalog and of a package's ZIP payload.
+//! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
+//! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
+//! * [`conversion`]: what must hold of an external plugin converted into a package (T08).
+//! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
 //! * [`governance`]: the one projection of each package's runtime state (AC-14).
 //!
@@ -13,9 +19,17 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+pub mod archive;
+pub mod catalog;
 pub mod catalog_trust;
+pub mod connection;
+pub mod conversion;
+pub mod definition;
+pub mod encoding;
 pub mod governance;
+pub mod host_code;
 pub mod package_validator;
+pub mod probe;
 mod sha256;
 pub mod supervisor;
 

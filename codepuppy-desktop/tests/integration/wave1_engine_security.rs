@@ -4,14 +4,27 @@
 //! (`sidecar-stop-drains`); a fenced macOS engine never starts without a compiled Seatbelt
 //! profile; an untrusted project never receives executable definitions; a package whose bytes
 //! do not match its digest is refused; a rolled-back catalog is refused; host code that keeps
-//! crashing is quarantined, and a sleep is never judged as a stall.
+//! crashing is quarantined, and a sleep is never judged as a stall. A file is attached from the
+//! composer and read off the frame, and a chat opened again shows its history. Two windows answer
+//! one approval and only the first answer takes effect; a connection of the engine waits at the
+//! loopback proxy for the same cards, and what was allowed ends the moment it is taken back. The
+//! engine runs the connectors and keeps their sign-ins.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod engine_connectors;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
 
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ComponentKind, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ReleaseChannel,
-    SigningKeyId,
 };
 use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
@@ -24,9 +37,10 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
 use codepuppy_extensions::catalog_trust::{
-    CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
+    BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
     SignatureVerifierPort, SignedDocument, TrustRoot,
 };
+use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::package_validator::{
     AdmissionDiagnosticCode, AdmissionRequest, ArchiveEntry, ArchiveNode, ComponentDecl, Distribution, Ownership,
     PluginPackageV2, ScopeKind, SupportTier, package_content_digest, validate_package,
@@ -306,24 +320,14 @@ impl SignatureVerifierPort for FakeEd25519 {
     }
 }
 
-#[derive(Clone)]
-struct Key {
-    id: String,
-    public: String,
+fn iso(millis: i64) -> String {
+    format_iso_utc(UtcTimestamp::from_epoch_millis(millis))
 }
 
-impl Key {
-    fn named(name: &str) -> Self {
-        let public = Sha256Digest::hash_bytes(name.as_bytes()).to_hex();
-        let raw = Sha256Digest::parse_hex(&public).unwrap();
-        let id = Sha256Digest::hash_bytes(raw.as_bytes()).to_hex();
-        Self { id, public }
-    }
-
-    fn sign(&self, value: &Value) -> SignedDocument {
-        let body = serde_json::to_vec(value).unwrap();
-        SignedDocument { signature_hex: signature(&self.public, &body), body }
-    }
+/// Signs `value` as the published catalog key would, for [`FakeEd25519`].
+fn sign(root: &TrustRoot, value: &Value) -> SignedDocument {
+    let body = serde_json::to_vec(value).unwrap();
+    SignedDocument { signature_hex: signature(&root.public_key_hex, &body), body }
 }
 
 #[derive(Default)]
@@ -343,63 +347,79 @@ impl CatalogStorePort for AcceptingStore {
     }
 }
 
-fn publication(key: &Key, trust: &SignedDocument, sequence: u64, version: &str) -> CatalogCandidate {
+/// One publication in the format alpha-web signs (`packages/ui-mac/src/main/catalog-channels.ts`).
+fn publication(root: &TrustRoot, trust: &SignedDocument, sequence: u64, version: &str) -> CatalogCandidate {
     let payload = format!("{{\"catalog\":\"{version}\"}}").into_bytes();
-    let advisories = key.sign(&json!({
-        "schema": "codepuppy.catalog.advisories.v1", "sequence": sequence, "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY, "keyId": key.id, "records": [],
-    }));
-    let metadata = key.sign(&json!({
-        "schema": "codepuppy.catalog.channel-metadata.v1", "channel": "stable", "sequence": sequence,
-        "publishedAt": T0, "expiresAt": T0 + 10 * DAY, "keyId": key.id,
-        "target": {
-            "catalogVersion": version, "sha256": Sha256Digest::hash_bytes(&payload).to_hex(), "bytes": payload.len(),
-            "url": "https://catalog.example/stable.json", "sigUrl": "https://catalog.example/stable.json.sig",
-        },
-    }));
-    let snapshot = key.sign(&json!({
-        "schema": "codepuppy.catalog.snapshot.v1", "channel": "stable", "sequence": sequence, "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY, "keyId": key.id,
-        "targets": {
-            "trust": { "sha256": trust.digest().to_hex(), "sequence": 1 },
-            "advisories": { "sha256": advisories.digest().to_hex(), "sequence": sequence },
-            "channel": { "sha256": metadata.digest().to_hex(), "sequence": sequence },
-        },
-    }));
+    let (published, expires) = (iso(T0), iso(T0 + 10 * DAY));
+    let advisories = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.advisories.v1", "sequence": sequence, "publishedAt": published,
+            "expires": expires, "keyId": root.key_id.as_str(), "records": [],
+        }),
+    );
+    let metadata = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.channel-metadata.v1", "channel": "stable", "sequence": sequence,
+            "publishedAt": published, "expires": expires, "keyId": root.key_id.as_str(),
+            "target": {
+                "catalogVersion": version, "sha256": Sha256Digest::hash_bytes(&payload).to_hex(), "bytes": payload.len(),
+                "url": "https://catalog.example/stable.json", "sigUrl": "https://catalog.example/stable.json.sig",
+            },
+        }),
+    );
+    let snapshot = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.snapshot.v1", "sequence": sequence, "publishedAt": published,
+            "expires": expires, "keyId": root.key_id.as_str(),
+            "entries": {
+                "trust": { "sha256": trust.digest().to_hex(), "sequence": 1 },
+                "advisories": { "sha256": advisories.digest().to_hex(), "sequence": sequence },
+                "stable": { "sha256": metadata.digest().to_hex(), "sequence": sequence },
+            },
+        }),
+    );
     CatalogCandidate {
         channel: ReleaseChannel::Stable,
         trust: Some(trust.clone()),
         snapshot,
         advisories,
         metadata,
-        payload: SignedDocument { signature_hex: signature(&key.public, &payload), body: payload },
+        payload: SignedDocument { signature_hex: signature(&root.public_key_hex, &payload), body: payload },
     }
 }
 
 #[test]
 fn a_signed_catalog_that_rolls_back_is_refused_and_the_last_known_good_stays() {
-    let key = Key::named("catalog-key");
-    let trust = key.sign(&json!({
-        "schema": "codepuppy.catalog.trust.v1", "sequence": 1, "publishedAt": T0, "expiresAt": T0 + 10 * DAY,
-        "keyId": key.id,
-        "keys": [{ "keyId": key.id, "publicKeyHex": key.public, "notBefore": T0 - DAY, "expiresAt": T0 + 30 * DAY, "revoked": false }],
-        "revokedTargets": [],
-    }));
-    let root = TrustRoot { key_id: SigningKeyId::new(key.id.clone()).unwrap(), public_key_hex: key.public.clone() };
-    let mut state = CatalogTrustState::new(vec![root]);
+    let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap();
+    let trust = sign(
+        &root,
+        &json!({
+            "schema": "codepuppy.catalog.trust.v1", "sequence": 1, "publishedAt": iso(T0), "expires": iso(T0 + 10 * DAY),
+            "keyId": root.key_id.as_str(),
+            "keys": [{
+                "keyId": root.key_id.as_str(), "publicKey": BUILTIN_CATALOG_KEY, "status": "active",
+                "notBefore": iso(T0 - DAY), "notAfter": iso(T0 + 30 * DAY),
+            }],
+            "revokedTargets": [],
+        }),
+    );
+    let mut state = CatalogTrustState::new(vec![root.clone()]);
     let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(T0));
     let store = AcceptingStore;
 
-    let newer = publication(&key, &trust, 2, "2026-07-05.9");
+    let newer = publication(&root, &trust, 2, "2026-07-05.9");
     let committed = state.advance(&newer, &clock, &FakeEd25519, &store).unwrap();
-    let rollback = publication(&key, &trust, 1, "2026-07-01.1");
+    let rollback = publication(&root, &trust, 1, "2026-07-01.1");
     let refused = state.advance(&rollback, &clock, &FakeEd25519, &store).unwrap_err();
     assert!(matches!(refused, CatalogTrustError::RollbackDetected { committed: 2, candidate: 1, .. }), "{refused:?}");
     let lkg = state.last_known_good(ReleaseChannel::Stable, &clock, &FakeEd25519).unwrap();
     assert_eq!(lkg.payload_digest(), committed.payload_digest(), "the committed catalog stays in force");
 
     // A forged signature never gets as far as the sequence check.
-    let mut forged = publication(&key, &trust, 3, "2026-07-06.1");
+    let mut forged = publication(&root, &trust, 3, "2026-07-06.1");
     forged.snapshot.signature_hex = "0".repeat(64);
     assert!(state.advance(&forged, &clock, &FakeEd25519, &store).is_err());
 }
@@ -467,4 +487,806 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
             .any(|event| matches!(event, SupervisorEvent::GenerationFailed { reason: TripReason::HeartbeatStall, .. })),
         "{stalled:?}"
     );
+}
+
+/// The conversation page over a real data root: files, history and approvals as a window has them.
+mod conversation {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use codepuppy_contracts::entities::{MessageId, PartId, SessionId, WindowId};
+    use codepuppy_contracts::layout::BuildChannel;
+    use codepuppy_contracts::models::ModelSource;
+    use codepuppy_contracts::primitives::Sha256Digest;
+    use codepuppy_contracts::session::PromptPartSnapshotV1;
+    use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+    use codepuppy_session::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, TextPart,
+    };
+    use codepuppy_session::{ControlFailure, EngineControl, MediaKind, PrefetchKey, TranscriptPrefetchState};
+    use codepuppy_ui::host::Runtime;
+    use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, UiIntent, action_list_key};
+    use feature_conversation::{ATTACH, ATTACH_COMMAND, ATTACHED_FILES, ATTACHMENT_INPUT, FeatureAction};
+    use feature_models::PickerAction;
+
+    use crate::fixtures::sealed_composition;
+    use crate::production::{CountingEngine, Outside, poll_until};
+    use crate::support::*;
+    use crate::wave2::{RecordingControls, World, start_host};
+
+    fn badge(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
+        match host.page(window).unwrap().find(key) {
+            Some(Node::Badge { label: ChoiceLabel::Text(text), .. }) => Some(text.clone()),
+            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some((*message).to_owned()),
+            _ => None,
+        }
+    }
+
+    fn typed(host: &DesktopHost, window: WindowId) -> String {
+        match host.page(window).unwrap().find(ATTACHMENT_INPUT) {
+            Some(Node::TextInput { value, .. }) => value.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+        press(rt, ATTACHMENT_INPUT);
+        type_text(rt, path.to_str().unwrap());
+        press(rt, ATTACH);
+    }
+
+    fn file(folder: &TempRoot, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = folder.path.join(name);
+        write(&path, bytes);
+        path
+    }
+
+    #[test]
+    fn a_video_attached_from_the_composer_is_read_off_the_frame_and_its_transcript_goes_out_with_the_first_prompt() {
+        let (root, folder) =
+            (TempRoot::new("c5-attach", BuildChannel::Dev), TempRoot::new("c5-files", BuildChannel::Dev));
+        let composition = sealed_composition(&root);
+        write_engine_models(&composition, &[(BYOK, "deepseek-chat")]);
+        let mut world = World::new(clock());
+        let (controls, prompts) = (Arc::new(RecordingControls::default()), ScriptedTransport::new(vec![], vec![]));
+        world.controls = Some(Arc::clone(&controls));
+        world.prompts = Some(prompts.clone());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.picker_action(window, PickerAction::Select(model)).unwrap();
+        let workspace = host.chat(window).unwrap().workspace;
+
+        // The press shows the file at once and reads nothing itself.
+        let bytes = b"a recording of a meeting".repeat(9_000);
+        let video = file(&folder, "会议 1.mp4", &bytes);
+        press(&mut rt, ATTACHMENT_INPUT);
+        type_text(&mut rt, video.to_str().unwrap());
+        host.conversation_intent(window, UiIntent::Command(ATTACH_COMMAND)).unwrap();
+        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("会议 1.mp4"));
+        let reading = Some(Message::ConversationAttachmentLoading.key());
+        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), reading);
+        assert_eq!((typed(&host, window).as_str(), host.pending_background_jobs()), ("", 1));
+        assert!(controls.sent().is_empty(), "the digest is not known yet");
+
+        host.flush_background();
+        let key = PrefetchKey { workspace, digest: Sha256Digest::hash_bytes(&bytes) };
+        let sent = controls.sent();
+        let [EngineControl::StartTranscript { key: started, kind: MediaKind::Video, url }] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(started, &key, "the transcript is addressed by the content of the file");
+        assert!(url.starts_with("file:///") && url.ends_with("/%E4%BC%9A%E8%AE%AE%201.mp4"), "{url}");
+
+        // A document needs no transcript, and a file taken off again is not sent.
+        attach(&mut rt, &file(&folder, "notes.txt", b"plain"));
+        attach(&mut rt, &file(&folder, "wrong.txt", b"oops"));
+        press(&mut rt, &action_list_key(ATTACHED_FILES, 2, "remove"));
+        assert_eq!(controls.sent().len(), 1);
+
+        let summary = String::from("三项需求");
+        host.transcript_progress(key, TranscriptPrefetchState::Ready { transcript_summary: summary, segment_count: 2 })
+            .unwrap();
+        host.conversation_action(window, FeatureAction::EditDraft(String::from("summarise"))).unwrap();
+        refresh(&mut rt);
+        press(&mut rt, "conversation/send");
+        let submitted = prompts.submitted();
+        assert_eq!(submitted.len(), 1);
+        let [
+            PromptPartSnapshotV1::File { url: first, .. },
+            PromptPartSnapshotV1::Text { text },
+            PromptPartSnapshotV1::File { filename, .. },
+        ] = submitted[0].parts.as_slice()
+        else {
+            panic!("{:?}", submitted[0].parts)
+        };
+        assert_eq!(first, url);
+        assert!(text.contains("三项需求"), "bound right after its file: {text}");
+        assert_eq!(filename.as_deref(), Some("notes.txt"));
+        assert!(host.page(window).unwrap().find(ATTACHED_FILES).is_none(), "the draft left with its files");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_gives_its_path_back_and_one_without_a_transcript_is_still_sent() {
+        let (root, folder) =
+            (TempRoot::new("c5-unread", BuildChannel::Dev), TempRoot::new("c5-gone", BuildChannel::Dev));
+        let composition = sealed_composition(&root);
+        let mut world = World::new(clock());
+        let controls = Arc::new(RecordingControls::default());
+        world.controls = Some(Arc::clone(&controls));
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+
+        let missing = folder.path.join("gone.mp3");
+        attach(&mut rt, &missing);
+        assert_eq!(badge(&host, window, "conversation/chip-0"), None, "nothing unreadable stays on the draft");
+        assert_eq!(typed(&host, window), missing.to_str().unwrap());
+        assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::AutomationRunFailed)));
+        assert!(host.presented(window).unwrap().status.find("app/window-error").is_some(), "the window says so");
+
+        // The same path works once the file is there; the engine makes no transcript of it.
+        write(&missing, b"sound");
+        controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
+        press(&mut rt, ATTACH);
+        assert_eq!(host.job_error(window), None);
+        let failed = Some(Message::ConversationTranscriptFailed.key());
+        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), failed);
+        let key = host.draft_key(window).unwrap();
+        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 1, "the file itself is still sent");
+
+        // A folder is attached like a file.
+        attach(&mut rt, &folder.path);
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 2);
+    }
+
+    fn history(generation: codepuppy_contracts::entities::EngineGeneration, text: &str) -> HistorySnapshot {
+        let part = HistoryPart {
+            id: PartId::new("prt_1").unwrap(),
+            payload: PartPayload::Text(TextPart { text: text.to_owned() }),
+        };
+        HistorySnapshot {
+            generation,
+            seq: EventSeq::new(4),
+            messages: vec![HistoryMessage {
+                id: MessageId::new("msg_1").unwrap(),
+                role: MessageRole::User,
+                turn_id: None,
+                parts: vec![part],
+            }],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_chat_opened_again_reads_its_history_once_and_starts_the_engine_that_holds_it() {
+        let root = TempRoot::new("c5-reopen", BuildChannel::Dev);
+        write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
+        let outside = Outside::new(CountingEngine::managed());
+        let host = outside.start(&root);
+        let mut rt = runtime(host.open_window(Surface::Conversation), false);
+        let window = rt.state.window();
+        poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+        let live = Arc::clone(&outside.engine.live);
+        let session = |name: &str| SessionId::new(name).unwrap();
+        let (old, other) = (session("ses_old"), session("ses_other"));
+
+        // An engine that does not come up is named, and opening the chat again asks again.
+        outside.engine.fail_next_start("no-engine");
+        host.open_chat_session(window, Some(old.clone())).unwrap();
+        host.flush_background();
+        assert_eq!(host.job_error(window), Some(HostError::Control(ControlFailure::EngineOffline)));
+
+        // The generation the next start runs under is the one its history is of.
+        let starts = outside.engine.hold_starts();
+        host.open_chat_session(window, Some(old.clone())).unwrap();
+        starts.wait_entered(1);
+        let generation = outside.engine.starts.lock().unwrap().last().unwrap().generation;
+        live.histories.lock().unwrap().insert(old.clone(), history(generation, "what we said"));
+        live.histories.lock().unwrap().insert(other.clone(), history(generation, "another chat"));
+        starts.open();
+        poll_until(&host, "the history", |host| host.session_snapshot().timeline(&old).is_some());
+        refresh(&mut rt);
+        assert!(rendered(&rt).iter().any(|drawn| drawn.text.as_deref() == Some("what we said")));
+
+        // The running engine is asked for the next chat; one that is shown already is not read again.
+        for chat in [&other, &old] {
+            host.open_chat_session(window, Some(chat.clone())).unwrap();
+            host.poll_background();
+            host.flush_background();
+        }
+        assert_eq!(*live.read.lock().unwrap(), [old.clone(), other.clone()]);
+        assert!(host.session_snapshot().timeline(&other).is_some());
+        host.open_chat_session(window, None).unwrap();
+        host.flush_background();
+        assert_eq!(live.read.lock().unwrap().len(), 2, "a new chat has no history");
+        assert_eq!(outside.engine.start_count(), 2);
+
+        // A path is seen from the folder of the chat.
+        file(&outside.folder, "brief.txt", b"plain");
+        refresh(&mut rt);
+        attach(&mut rt, Path::new("brief.txt"));
+        assert_eq!((host.job_error(window), typed(&host, window)), (None, String::new()));
+        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("brief.txt"));
+    }
+}
+
+/// Approvals as windows answer them, and the connections of the engine that wait for them.
+mod approvals {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use codepuppy_account::Edition;
+    use codepuppy_contracts::entities::{
+        AccountEpoch, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, EngineGeneration,
+        SessionId, ToolOrigin,
+    };
+    use codepuppy_contracts::layout::BuildChannel;
+    use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_desktop::application::AskingEngine;
+    use codepuppy_desktop::application::approval_desk::{ApprovalError, EgressDesk, WriteFence};
+    use codepuppy_desktop::composition::egress::EgressListener;
+    use codepuppy_desktop::{Composition, DesktopHost, HostError, Surface, WindowShell};
+    use codepuppy_engine::sidecar_wire::{
+        DirectoryAccess, DirectoryAccessTarget, WorkspaceWriteProbe, WriteProbeOutcome, WriteScopeOutcome,
+        WriteScopeReply, WriteScopeRequest, WriteScopeResult,
+    };
+    use codepuppy_engine::{HostReply, SidecarInbound};
+    use codepuppy_permissions::DomainError;
+    use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
+    use codepuppy_permissions::egress_documents::{
+        EgressPassBasis, EgressPassRecord, EgressPassSession, EgressPassTier, EgressSessionRef, read_passes,
+    };
+    use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+    use codepuppy_platform::proxy::{
+        DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
+    };
+    use codepuppy_storage::PolicyDocument;
+    use codepuppy_ui::host::Runtime;
+    use codepuppy_ui::{Locale, approval_part_key};
+    use feature_account::FeatureAction as AccountAction;
+    use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
+
+    use crate::fixtures::{CountingSecrets, browser_sign_in, grant, sealed_composition, signed_out_config};
+    use crate::production::poll_until;
+    use crate::support::*;
+    use crate::wave2::{RecordingReplies, Reply, World, start_host};
+
+    fn card(part: &str) -> String {
+        approval_part_key("conversation/approval", part)
+    }
+
+    fn drawn(rt: &Runtime<WindowShell>) -> Option<String> {
+        text_of(rt, &card("title"))
+    }
+
+    fn request(name: &str) -> ApprovalRequestId {
+        ApprovalRequestId::new(name).unwrap()
+    }
+
+    fn session(name: &str) -> SessionId {
+        SessionId::new(name).unwrap()
+    }
+
+    fn facts(directory: Option<CanonicalDirectory>, tool: &str, action: ApprovalAction, line: &str) -> ApprovalFacts {
+        ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new(tool).unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action,
+            normalized_resources: line.split(' ').map(str::to_owned).collect(),
+            binding_evidence_digest: None,
+            workspace_directory: directory,
+            target_identity: None,
+        }
+    }
+
+    /// The engine asks to run `line` in the chat of `rt`, named `name` on the card.
+    fn ask(rt: &Runtime<WindowShell>, name: &str, line: &str) {
+        let (host, window) = (host_of(rt), rt.state.window());
+        let chat = host.chat(window).unwrap();
+        let shell = ApprovalAction::Shell { program: String::from("cargo") };
+        let facts = facts(Some(chat.directory), "builtin:shell", shell, line);
+        host.approval_asked(request(name), chat.session.unwrap(), facts, name).unwrap();
+    }
+
+    fn chat(host: &DesktopHost, name: &str) -> Runtime<WindowShell> {
+        let rt = runtime(host.open_window(Surface::Conversation), false);
+        host.open_chat_session(rt.state.window(), Some(session(name))).unwrap();
+        rt
+    }
+
+    /// Answers the card `rt` drew last, whatever became of it since. A press on it goes this way as
+    /// long as the button is there; Rune drops it once the window was drawn again without the card.
+    fn answer_drawn(rt: &Runtime<WindowShell>, answer: ApprovalAnswer) -> Result<(), HostError> {
+        host_of(rt).conversation_action(rt.state.window(), FeatureAction::AnswerApproval(answer))
+    }
+
+    fn pending(host: &DesktopHost) -> Vec<ApprovalRequestId> {
+        host.pending_approvals().into_iter().map(|pending| pending.request).collect()
+    }
+
+    const GONE: Option<HostError> = Some(HostError::Approval(ApprovalError::Unknown));
+
+    #[test]
+    fn two_windows_answer_one_request_and_only_the_first_answer_takes_effect() {
+        let root = TempRoot::new("c5-race", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let mut world = World::new(clock());
+        let replies = RecordingReplies::new(&composition);
+        world.replies = Some(Arc::clone(&replies));
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let (mut rt1, mut rt2) = (chat(&host, "ses_race"), chat(&host, "ses_race"));
+        let (w1, w2) = (rt1.state.window(), rt2.state.window());
+
+        // Both windows show the card, and it holds nothing else up: the second one keeps typing.
+        ask(&rt1, "apr_first", "cargo build");
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some("apr_first"), Some("apr_first")));
+        press(&mut rt2, COMPOSER);
+        type_text(&mut rt2, "meanwhile");
+        assert_eq!(host.draft(w2), "meanwhile");
+        tab_to(&mut rt2, Surface::Settings.tab_key());
+
+        // Opposite answers before either is settled: "always" is being sent when "deny" is pressed.
+        let gate = replies.hold();
+        press_only(&mut rt1, &card("allow-always"));
+        gate.wait_entered(1);
+        assert_eq!(drawn(&rt2).as_deref(), Some("apr_first"));
+        answer_drawn(&rt2, ApprovalAnswer::Deny).unwrap();
+        gate.open();
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        let sent = || replies.sent().into_iter().map(|sent| (sent.request, sent.reply)).collect::<Vec<_>>();
+        assert_eq!(sent(), [(request("apr_first"), Reply::Once)], "one reply for the request");
+        assert!(replies.sent()[0].rules_on_disk, "the rule was saved before the engine was told");
+        assert_eq!((host.job_error(w1), host.job_error(w2)), (None, GONE), "the later answer is told so");
+        assert_eq!((drawn(&rt1), drawn(&rt2), pending(&host)), (None, None, vec![]));
+        let receipts = host.permissions_snapshot().receipts;
+        assert_eq!(receipts.len(), 1);
+        assert!(
+            matches!(receipts[0].scope, ApprovalScope::Project { .. })
+                && receipts[0].request_id == request("apr_first")
+        );
+        let rules = composition.policy.path(PolicyDocument::CapabilityRules);
+        let saved = std::fs::read_to_string(rules).unwrap();
+        assert!(saved.contains("cargo build") && !saved.contains("deny"), "{saved}");
+
+        // The other way round the refusal wins, and "always" remembers nothing.
+        ask(&rt1, "apr_second", "cargo publish");
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        press_only(&mut rt2, &card("deny"));
+        answer_drawn(&rt1, ApprovalAnswer::AllowAlways).unwrap();
+        refresh(&mut rt1);
+        assert_eq!(sent()[1..], [(request("apr_second"), Reply::Reject)]);
+        assert_eq!((host.job_error(w1), host.permissions_snapshot().receipts.len()), (GONE, 1));
+        assert_eq!(std::fs::read_to_string(rules).unwrap(), saved, "the policy is the first decision's");
+
+        // The same call asked again is a request of its own: a press on the old card, which one window
+        // still draws, does not reach it.
+        ask(&rt1, "apr_third", "cargo test");
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        press(&mut rt1, &card("allow-once"));
+        ask(&rt1, "apr_fourth", "cargo test");
+        assert_eq!(drawn(&rt2).as_deref(), Some("apr_third"));
+        answer_drawn(&rt2, ApprovalAnswer::AllowOnce).unwrap();
+        refresh(&mut rt2);
+        assert_eq!(host.job_error(w2), GONE);
+        assert_eq!(sent()[2..], [(request("apr_third"), Reply::Once)]);
+        assert_eq!((pending(&host), drawn(&rt2).as_deref()), (vec![request("apr_fourth")], Some("apr_fourth")));
+    }
+
+    #[test]
+    fn a_card_of_an_earlier_identity_goes_at_once_and_answers_nothing() {
+        let root = TempRoot::new("c5-identity", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let mut world = World::new(clock());
+        let replies = RecordingReplies::new(&composition);
+        world.replies = Some(Arc::clone(&replies));
+        let host = start_host(&composition, signed_out_config(), &world);
+        let mut account = runtime(host.open_window(Surface::Account), false);
+        world.gateway.will_grant(grant("a", Edition::Cn, None));
+        browser_sign_in(&mut account, &world.gateway, "account/sign-in", "code-a");
+        let epoch = host.account_snapshot().unwrap().epoch;
+        let (mut rt1, mut rt2) = (chat(&host, "ses_identity"), chat(&host, "ses_identity"));
+        ask(&rt1, "apr_old", "cargo build");
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+
+        host.account_action(account.state.window(), AccountAction::SignOut { epoch }).unwrap();
+        assert!(pending(&host).is_empty(), "before anything else ran");
+        for rt in [&mut rt1, &mut rt2] {
+            assert_eq!(drawn(rt).as_deref(), Some("apr_old"), "the window still draws the old card");
+            let stale = HostError::Approval(ApprovalError::Permissions(DomainError::StaleFence));
+            assert_eq!(answer_drawn(rt, ApprovalAnswer::AllowAlways), Err(stale));
+            press(rt, &card("allow-always"));
+            assert_eq!(drawn(rt), None);
+        }
+        assert!(replies.sent().is_empty() && host.permissions_snapshot().receipts.is_empty());
+        assert!(!composition.policy.path(PolicyDocument::CapabilityRules).exists());
+    }
+
+    /// Every destination is the server of the test: nothing leaves this computer.
+    struct ToTestServer {
+        port: u16,
+        dialled: Mutex<Vec<(String, DialScope)>>,
+    }
+
+    impl EgressDialer for ToTestServer {
+        fn dial(&self, target: &EgressTarget, scope: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+            self.dialled.lock().unwrap().push((target.authority(), scope));
+            TcpStream::connect(("127.0.0.1", self.port)).map_err(|_| DialFailure::Unreachable)
+        }
+    }
+
+    const NOW: ProxyFence =
+        ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+
+    /// The proxy of an engine, served on a port of this computer over the documents of a data root.
+    struct Engine {
+        desk: Arc<EgressDesk>,
+        proxy: Arc<EgressProxyHost>,
+        dialer: Arc<ToTestServer>,
+        upstream: TcpListener,
+        lease: MintedLease,
+        port: u16,
+    }
+
+    impl Engine {
+        fn new(composition: &Composition, clock: Arc<ManualClock>) -> Self {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = upstream.local_addr().unwrap().port();
+            let dialer = Arc::new(ToTestServer { port, dialled: Mutex::default() });
+            let (ids, dial) = (Arc::new(SequentialIdMint::default()), Arc::clone(&dialer));
+            let desk = EgressDesk::new(composition.policy.clone(), clock, ids, dial, [1; 16]);
+            let proxy = Arc::new(EgressProxyHost::new(Box::new(CountingSecrets::default()), NOW));
+            let port = desk.listen(&proxy, NOW).unwrap();
+            let lease = proxy.mint_engine_lease(NOW).unwrap();
+            Self { desk, proxy, dialer, upstream, lease, port }
+        }
+
+        fn connect(&self, authority: &str) -> TcpStream {
+            self.connect_as(authority, self.lease.proxy_authorization().expose_secret())
+        }
+
+        fn connect_as(&self, authority: &str, bearer: &str) -> TcpStream {
+            let mut client = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let head =
+                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: {bearer}\r\n\r\n");
+            client.write_all(head.as_bytes()).unwrap();
+            client
+        }
+
+        /// The far end of the tunnel `client` was given, once both directions carried bytes.
+        fn tunnelled(&self, client: &mut TcpStream) -> TcpStream {
+            assert!(answer(client).starts_with("HTTP/1.1 200 "));
+            let (mut far, _) = self.upstream.accept().unwrap();
+            far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut bytes = [0; 4];
+            client.write_all(b"ping").unwrap();
+            far.read_exact(&mut bytes).unwrap();
+            far.write_all(&bytes).unwrap();
+            client.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"ping");
+            far
+        }
+
+        fn dialled(&self) -> Vec<String> {
+            self.dialer.dialled.lock().unwrap().iter().map(|(authority, _)| authority.clone()).collect()
+        }
+    }
+
+    /// The head of the proxy's answer.
+    fn answer(client: &mut TcpStream) -> String {
+        let (mut head, mut byte) = (Vec::new(), [0; 1]);
+        while !head.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    /// The whole answer of a refused connection.
+    fn refusal(mut client: TcpStream) -> String {
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    fn closed(client: &mut TcpStream) -> bool {
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        match client.read(&mut [0; 16]) {
+            Ok(count) => count == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        }
+    }
+
+    const SITE: &str = "docs.example.com:443";
+
+    #[test]
+    fn a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does() {
+        let root = TempRoot::new("c5-egress", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let engine = Engine::new(&composition, world.clock.clone());
+        host.serve_egress(Arc::clone(&engine.desk));
+        let (mut rt1, mut rt2) = (chat(&host, "ses_one"), chat(&host, "ses_two"));
+
+        // Nothing but a public destination of the engine's own bearer gets as far as a card.
+        for authority in ["127.0.0.1:443", "10.0.0.1:443", "169.254.169.254:80", "localhost:443", "[::1]:443"] {
+            assert!(refusal(engine.connect(authority)).starts_with("HTTP/1.1 403 "), "{authority}");
+        }
+        assert!(refusal(engine.connect_as(SITE, "Bearer guessed")).starts_with("HTTP/1.1 407 "));
+        host.poll_background();
+        assert!(pending(&host).is_empty() && engine.dialled().is_empty());
+
+        // The connection is held; both chats are asked, and the first answer decides.
+        let mut client = engine.connect(SITE);
+        poll_until(&host, "the card of the held connection", |host| pending(host).len() == 2);
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some(SITE), Some(SITE)));
+        assert!(engine.dialled().is_empty(), "nothing is dialled before the user answered");
+        press_only(&mut rt1, &card("allow-always"));
+        answer_drawn(&rt2, ApprovalAnswer::Deny).unwrap();
+        let mut far = engine.tunnelled(&mut client);
+        refresh(&mut rt1);
+        refresh(&mut rt2);
+        assert_eq!((host.job_error(rt1.state.window()), host.job_error(rt2.state.window())), (None, GONE));
+        assert_eq!((drawn(&rt1), drawn(&rt2)), (None, None));
+        let sites = engine.desk.sites().unwrap();
+        assert_eq!(sites.iter().map(|record| record.site.value()).collect::<Vec<_>>(), ["docs.example.com"]);
+        assert!(!composition.policy.path(PolicyDocument::CapabilityRules).exists(), "it is no tool's rule");
+
+        // Taking the site back closes what is open under it and asks again.
+        engine.desk.forget_site(&sites[0].site).unwrap();
+        assert!(closed(&mut client) && closed(&mut far));
+        let mut client = engine.connect(SITE);
+        poll_until(&host, "the next card", |host| pending(host).len() == 2);
+        refresh(&mut rt2);
+        press(&mut rt2, &card("allow-once"));
+        let mut far = engine.tunnelled(&mut client);
+
+        // Another identity ends the open tunnel and the connection that still waits, with its cards.
+        let waiting = engine.connect("other.example.com:443");
+        poll_until(&host, "the card of the waiting connection", |host| pending(host).len() == 2);
+        refresh(&mut rt1);
+        engine.proxy.advance_fence(ProxyFence { engine_generation: EngineGeneration::new(2), ..NOW });
+        assert!(closed(&mut client) && closed(&mut far));
+        answer_drawn(&rt1, ApprovalAnswer::AllowAlways).unwrap();
+        refresh(&mut rt1);
+        assert_eq!(host.job_error(rt1.state.window()), GONE);
+        assert!(!refusal(waiting).contains(" 200 "));
+        assert!(pending(&host).is_empty() && engine.desk.sites().unwrap().is_empty());
+        assert_eq!(engine.dialled(), [SITE, SITE]);
+    }
+
+    #[test]
+    fn a_connection_nobody_answers_is_refused_and_its_card_allows_nothing_afterwards() {
+        let root = TempRoot::new("c5-deadline", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let engine = Engine::new(&composition, world.clock.clone());
+        host.serve_egress(Arc::clone(&engine.desk));
+        let mut rt = chat(&host, "ses_late");
+        let client = engine.connect(SITE);
+        poll_until(&host, "the card of the held connection", |host| !pending(host).is_empty());
+        refresh(&mut rt);
+        assert_eq!(drawn(&rt).as_deref(), Some(SITE));
+
+        world.clock.advance_millis(45_000);
+        answer_drawn(&rt, ApprovalAnswer::AllowAlways).unwrap();
+        refresh(&mut rt);
+        let refused = refusal(client);
+        assert!(
+            refused.starts_with("HTTP/1.1 403 ") && refused.contains("nobody decided before the approval deadline"),
+            "{refused}"
+        );
+        assert_eq!((host.job_error(rt.state.window()), drawn(&rt)), (GONE, None));
+        assert!(engine.dialled().is_empty() && engine.desk.sites().unwrap().is_empty());
+        assert!(host.permissions_snapshot().receipts.is_empty());
+    }
+
+    fn names(engine: &Engine) -> Vec<String> {
+        engine.desk.sites().unwrap().iter().map(|record| record.site.value().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_site_is_saved_before_its_connection_passes_and_admits_it_after_a_restart() {
+        let root = TempRoot::new("c5-sites", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let path = composition.policy.path(PolicyDocument::EgressSites);
+        write(path, b"{broken");
+        let engine = Engine::new(&composition, world.clock.clone());
+        host.serve_egress(Arc::clone(&engine.desk));
+        let mut rt = chat(&host, "ses_sites");
+        let window = rt.state.window();
+
+        // Sites that cannot be read are not written over, and what cannot be saved is not let through.
+        let mut client = engine.connect(SITE);
+        poll_until(&host, "the card of the held connection", |host| !pending(host).is_empty());
+        refresh(&mut rt);
+        press(&mut rt, &card("allow-always"));
+        let unsaved = HostError::Approval(ApprovalError::Permissions(DomainError::SaveFailed));
+        assert_eq!((host.job_error(window), drawn(&rt).as_deref()), (Some(unsaved), Some(SITE)));
+        assert_eq!(std::fs::read(path).unwrap(), b"{broken");
+        assert!(engine.dialled().is_empty() && engine.desk.held().len() == 1);
+
+        std::fs::remove_file(path).unwrap();
+        press(&mut rt, &card("allow-always"));
+        engine.tunnelled(&mut client);
+        let saved = concat!(
+            r#"{"v":1,"sites":[{"site":{"kind":"host","value":"docs.example.com"},"at":"2025-12-06T05:46:40.000Z"}]}"#,
+            "\n"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+
+        // Another start of the application asks about nothing it was allowed, and about anything else.
+        let restarted = Engine::new(&composition, world.clock.clone());
+        host.serve_egress(Arc::clone(&restarted.desk));
+        let mut again = restarted.connect("docs.example.com:8443");
+        let mut far = restarted.tunnelled(&mut again);
+        let mut below = restarted.connect("www.docs.example.com:443");
+        poll_until(&host, "the card of the name below", |host| !pending(host).is_empty());
+        refresh(&mut rt);
+        press(&mut rt, &card("allow-once"));
+        let mut other = restarted.tunnelled(&mut below);
+        assert_eq!(names(&restarted), ["docs.example.com"], "allowed once is not remembered");
+
+        // Taken back, the site loses its connection and the others keep theirs.
+        let site = restarted.desk.sites().unwrap()[0].site.clone();
+        restarted.desk.forget_site(&site).unwrap();
+        assert!(closed(&mut again) && closed(&mut far));
+        below.write_all(b"more").unwrap();
+        other.read_exact(&mut [0; 4]).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"v\":1,\"sites\":[]}\n");
+    }
+
+    #[test]
+    fn a_connection_the_permission_mode_lets_through_is_recorded_without_a_card() {
+        let root = TempRoot::new("c5-passes", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let engine = Engine::new(&composition, world.clock.clone());
+        let log = composition.policy.path(PolicyDocument::EgressPasses);
+        let work = EgressSessionRef { generation: 1, session: session("ses_mode"), directory: workspace() };
+        let basis = EgressPassBasis::new(vec![EgressPassSession { session: work, tier: EgressPassTier::Allow }], 4);
+        engine.desk.set_pass_basis(basis);
+
+        // A log that cannot be read is left alone and holds no connection up; what it misses is
+        // written once it can be.
+        write(log, b"broken\n");
+        engine.tunnelled(&mut engine.connect("one.example.com:443"));
+        assert_eq!(std::fs::read(log).unwrap(), b"broken\n");
+        std::fs::remove_file(log).unwrap();
+        engine.tunnelled(&mut engine.connect("two.example.com:443"));
+        let passes = read_passes(&std::fs::read(log).unwrap()).unwrap();
+        assert_eq!(
+            passes.iter().map(EgressPassRecord::host).collect::<Vec<_>>(),
+            ["one.example.com", "two.example.com"]
+        );
+        let scopes: Vec<DialScope> = engine.dialer.dialled.lock().unwrap().iter().map(|(_, scope)| *scope).collect();
+        assert_eq!(scopes, [DialScope::PublicOnly; 2], "nobody named them, so only public addresses are reached");
+        assert!(engine.desk.held().is_empty());
+
+        // Without the mode the user is asked again.
+        engine.desk.set_pass_basis(None);
+        let _client = engine.connect("two.example.com:443");
+        for _ in 0..500 {
+            if !engine.desk.held().is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the connection was not held");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_engine_learns_what_its_fence_makes_of_the_real_path() {
+        let (root, home) = (TempRoot::new("c5-writes", BuildChannel::Dev), TempRoot::new("c5-home", BuildChannel::Dev));
+        let composition = sealed_composition(&root);
+        for folder in ["work/src", "work/.git/hooks", "other"] {
+            std::fs::create_dir_all(home.path.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(root.path.join("state")).unwrap();
+        write(&home.path.join("work/file.txt"), b"x");
+        std::os::unix::fs::symlink(&root.path, home.path.join("work/link")).unwrap();
+        let host = start_host(&composition, config(Locale::ZhCn), &World::new(clock()));
+        let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap().to_str().unwrap().to_owned();
+        let (work, other) = (real(&home.path.join("work")), real(&home.path.join("other")));
+        let (data, around) = (real(&root.path), real(root.path.parent().unwrap()));
+        let work_dir = CanonicalDirectory::new(work.clone()).unwrap();
+        let fence = WriteFence { revision: 3, writable: vec![work_dir.clone()] };
+        let ask = |asked: SidecarInbound, fence: Option<&WriteFence>| {
+            let (generation, account_epoch) = (EngineGeneration::new(1), AccountEpoch::new(1));
+            let engine = AskingEngine { generation, account_epoch, fence: fence.cloned() };
+            host.sidecar_answers().answer(&engine, &asked).unwrap()
+        };
+        let probe = |path: &str, fence| {
+            let probe = WorkspaceWriteProbe { directory: work_dir.clone(), target_path: path.to_owned() };
+            match ask(SidecarInbound::WriteProbe(probe), fence) {
+                HostReply::WriteProbe(reply) => reply.outcome,
+                other => panic!("{other:?}"),
+            }
+        };
+        let scope = |path: &str, fence| {
+            let directory = path.rsplit_once('/').unwrap().0.to_owned();
+            let targets = vec![DirectoryAccessTarget { absolute: path.to_owned(), directory }];
+            let request = WriteScopeRequest { access: DirectoryAccess::Write, targets };
+            match ask(SidecarInbound::WriteScope(request), fence) {
+                HostReply::WriteScope(WriteScopeReply {
+                    result: WriteScopeResult::Resolved { revision, mut targets },
+                }) => (revision, targets.remove(0)),
+                other => panic!("{other:?}"),
+            }
+        };
+        use {WriteProbeOutcome as Probe, WriteScopeOutcome as Scope};
+        for (path, probed, scoped) in [
+            (format!("{work}/file.txt"), Probe::Writable, Scope::Writable),
+            (format!("{work}/new/deep/file.txt"), Probe::Writable, Scope::Writable),
+            (format!("{work}/src/../../other/new.txt"), Probe::Denied, Scope::NeedsApproval),
+            (format!("{work}/.git/hooks/pre-commit"), Probe::Denied, Scope::Protected),
+            (format!("{work}/link/state/x.json"), Probe::Denied, Scope::Protected),
+            (format!("{data}/state/x.json"), Probe::Denied, Scope::Protected),
+            (format!("{around}/new.txt"), Probe::Denied, Scope::Ineligible),
+            (format!("{work}/file.txt/below"), Probe::Unknown, Scope::Ineligible),
+        ] {
+            assert_eq!(probe(&path, Some(&fence)), probed, "{path}");
+            let (revision, target) = scope(&path, Some(&fence));
+            assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
+        }
+        // The folder an approval would open is the real one.
+        assert_eq!(scope(&format!("{work}/src/../../other/new.txt"), Some(&fence)).1.real_directory, other);
+        let unfenced = format!("{work}/file.txt");
+        assert_eq!((probe(&unfenced, None), scope(&unfenced, None).1.outcome), (Probe::Unknown, Scope::NoFence));
+    }
+
+    #[test]
+    fn computer_use_allowed_for_a_chat_answers_its_later_requests_until_it_is_stopped() {
+        let root = TempRoot::new("c5-computer", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let mut world = World::new(clock());
+        let replies = RecordingReplies::new(&composition);
+        world.replies = Some(Arc::clone(&replies));
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let mut rt = chat(&host, "ses_computer");
+        let (window, chat) = (rt.state.window(), session("ses_computer"));
+        let ask = |name: &str| {
+            let action = ApprovalAction::ComputerUse { class: ComputerUseClass::Act };
+            let facts = facts(None, "builtin:computer", action, "click");
+            host.approval_asked(request(name), chat.clone(), facts, name).unwrap();
+        };
+        let driver = host.computer_use();
+
+        ask("apr_click");
+        refresh(&mut rt);
+        host.allow_computer_use_session(window).unwrap();
+        host.flush_background();
+        assert_eq!(driver.authorize(&chat, world.clock.as_ref()), Ok(()));
+        ask("apr_again");
+        host.poll_background();
+        host.flush_background();
+        assert!(pending(&host).is_empty() && replies.sent().len() == 2, "allowed for the chat already");
+
+        assert_eq!(driver.stop(), 1);
+        assert_eq!(driver.authorize(&chat, world.clock.as_ref()), Err(ComputerUseError::NoGrant));
+        ask("apr_after");
+        host.poll_background();
+        host.flush_background();
+        assert_eq!((pending(&host), replies.sent().len()), (vec![request("apr_after")], 2), "the user is asked");
+    }
 }

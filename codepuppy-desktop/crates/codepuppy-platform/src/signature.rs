@@ -27,6 +27,11 @@ pub fn ed25519_spki_der(raw: &[u8; ED25519_PUBLIC_KEY_BYTES]) -> Vec<u8> {
     der
 }
 
+/// The key an SPKI DER encoding holds; `None` for one of another algorithm or shape.
+pub(crate) fn raw_ed25519_key(spki_der: &[u8]) -> Option<[u8; ED25519_PUBLIC_KEY_BYTES]> {
+    spki_der.strip_prefix(&ED25519_SPKI_PREFIX)?.try_into().ok()
+}
+
 /// The extension catalog's verifier over the release manifest's ed25519 primitive.
 pub struct CatalogSignatureVerifier {
     primitive: Arc<dyn ManifestSignatureVerifier>,

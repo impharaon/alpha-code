@@ -1,0 +1,1358 @@
+//! The Production desktop behind real headless windows, with everything outside it on this computer.
+//! [`Platform`] answers for the website, the cloud and the published catalog, [`Engine`] speaks the
+//! engine's own HTTP protocol and event stream, and [`ToUpstream`] is where every egress tunnel ends. A
+//! request to anywhere else is refused, which [`World::nothing_left_this_computer`] shows.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
+use codepuppy_automation::{RunPhase, RunRecord};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
+    ServerOwner, SessionId, WindowId,
+};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
+use codepuppy_desktop::composition::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
+use codepuppy_desktop::runtime::{StartFailure, StopReport};
+use codepuppy_desktop::{
+    ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, PlatformWriteHardening, Surface,
+    WindowShell, compose_for_profile,
+};
+use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, JsonDocument};
+use codepuppy_engine::{
+    ConnectionIdentity, ConnectionSpec, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    EngineLiveNotification, EngineReadError, HostReply, LiveEngineRegistrationSource, SidecarInbound,
+};
+use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
+use codepuppy_platform::{
+    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, SystemHttpClient, TransportFailure,
+};
+use codepuppy_session::HistorySnapshot;
+use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
+use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
+use feature_conversation::COMPOSER;
+use serde_json::{Map, Value, json};
+
+use crate::fixtures::CountingSecrets;
+use crate::packages::repo;
+use crate::production::{CountingKeys, RecordingBrowser, account_of, poll_until};
+use crate::support::*;
+
+/// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
+pub const NOW: i64 = 1_797_912_000_000;
+
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+pub const ACCOUNT_STATUS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
+
+pub const JOB_STATUS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json"
+);
+
+/// `VideoJobResultV1` as the platform's own serializer writes it.
+pub const CLIP_RESULT: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
+);
+
+pub const KEYWORDS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
+);
+
+pub const MODEL_CATALOG: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+
+/// The value of a recorded contract sample.
+pub fn sample(fixture: &str) -> Value {
+    serde_json::from_str::<Value>(fixture).unwrap()["value"].take()
+}
+
+// ── servers on this computer ────────────────────────────────────────────────────────────────
+
+/// One request a server of the test received.
+pub struct Asked {
+    /// `POST /v1/cloud/jobs`, without the query.
+    pub line: String,
+    pub bearer: Option<String>,
+    /// `Null` when it is no JSON.
+    pub body: Value,
+    pub bytes: Vec<u8>,
+}
+
+pub enum Reply {
+    Json(u16, Value),
+    Raw(u16, Vec<(&'static str, String)>, Vec<u8>),
+    /// The connection ends without an answer.
+    Lost,
+    /// Server-sent events until the sender is gone.
+    Events(Receiver<String>),
+}
+
+/// Serves `answer` on a loopback port, each connection on a thread of its own. Returns its address.
+pub fn serve(answer: impl Fn(&Asked) -> Reply + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let answer = Arc::new(answer);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let answer = Arc::clone(&answer);
+            // A client that is gone ends its own connection only.
+            thread::spawn(move || exchange(&stream, answer.as_ref()).ok());
+        }
+    });
+    url
+}
+
+pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    // A client that is closed before its whole request is written asks nothing.
+    if line.trim().is_empty() {
+        return Ok(());
+    }
+    let (mut length, mut bearer) = (0, None);
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            return Ok(());
+        }
+        let Some((name, value)) = header.trim_end().split_once(':') else { break };
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => length = value.trim().parse().unwrap_or(0),
+            "authorization" => bearer = value.trim().strip_prefix("Bearer ").map(str::to_owned),
+            _ => {}
+        }
+    }
+    let mut bytes = vec![0; length];
+    reader.read_exact(&mut bytes)?;
+    let line = line.trim_end().trim_end_matches(" HTTP/1.1");
+    let line = line.split('?').next().unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let asked = Asked { line: line.to_owned(), bearer, body, bytes };
+    let mut stream = stream;
+    let (status, headers, body) = match answer(&asked) {
+        Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
+        Reply::Json(status, body) => (status, Vec::new(), body.to_string().into_bytes()),
+        Reply::Raw(status, headers, body) => (status, headers, body),
+        Reply::Lost => return Ok(()),
+        Reply::Events(events) => {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?;
+            for event in events {
+                write!(stream, "data: {event}\n\n")?;
+            }
+            return Ok(());
+        }
+    };
+    write!(stream, "HTTP/1.1 {status} Said\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())?;
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.write_all(&body)
+}
+
+// ── the platform ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct PlatformState {
+    /// Every request in order: its line, and whose credential it carried.
+    pub asked: Vec<(String, Option<String>)>,
+    /// The bodies of the billable dispatches, in order.
+    pub dispatched: Vec<Value>,
+    /// The forms that brought a file along, in order: a clip to look at.
+    pub uploaded: Vec<Vec<u8>>,
+    /// The finished turns the website keeps, in order.
+    pub archived: Vec<Value>,
+    /// Who the browser signs in next.
+    pub signing_in: String,
+    /// Tokens issued so far; the last token of a subject is the one in force.
+    pub issued: usize,
+    /// Tokens the platform does not take any more, although they have not expired.
+    pub expired: BTreeSet<String>,
+    /// How many refused requests have to be in flight before the first one is told.
+    pub refuse_together: Option<Arc<StepGate>>,
+    /// While set, a dispatch waits here before it is answered.
+    pub dispatches: Option<Arc<StepGate>>,
+    pub wallets: BTreeMap<String, i64>,
+    /// Who has neither a plan nor credit.
+    pub without_credit: BTreeSet<String>,
+    /// The models the platform offers now, by their ids in the recorded catalog.
+    pub models: Vec<String>,
+    /// The state of each job by its name, or the result of one that has ended with it.
+    pub jobs: BTreeMap<String, Value>,
+    /// Files of the published catalog by their path below `/catalog/`.
+    pub catalog: BTreeMap<String, Vec<u8>>,
+    /// Every connection ends without an answer.
+    pub offline: bool,
+}
+
+/// The website, the model gateway, the cloud and the published catalog.
+pub struct Platform {
+    pub url: String,
+    pub state: Arc<Mutex<PlatformState>>,
+}
+
+/// Whose token `token` is: the test's own names travel in the unsigned claims.
+pub fn subject_of(token: &str) -> String {
+    token.rsplit_once("sig:").map(|(_, named)| named.split(':').next().unwrap().to_owned()).unwrap_or_default()
+}
+
+/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
+pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    let payload = json!({
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
+        "purpose": purpose, "edition": "intl",
+    });
+    let head = base64url(b"{\"alg\":\"EdDSA\"}");
+    format!("{head}.{}.sig:{subject}:{serial}", base64url(payload.to_string().as_bytes()))
+}
+
+impl PlatformState {
+    pub fn grant(&mut self, subject: &str) -> Value {
+        self.issued += 1;
+        let serial = self.issued;
+        let token = |scope: &PlatformPurposeScope| {
+            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+        };
+        let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
+        json!({
+            "platform_access_tokens": tokens,
+            "archive_access_token": format!("archive.sig:{subject}:{serial}"),
+            "refresh_token": format!("refresh.sig:{subject}:{serial}"),
+            "email": format!("{subject}@example.test"),
+        })
+    }
+
+    pub fn models(&self) -> Value {
+        let mut catalog = sample(MODEL_CATALOG);
+        let offered = |model: &Value| self.models.iter().any(|id| model["id"] == json!(id));
+        catalog["data"].as_array_mut().unwrap().retain(offered);
+        catalog
+    }
+}
+
+impl Platform {
+    pub fn start() -> Platform {
+        let state = PlatformState {
+            models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
+            ..PlatformState::default()
+        };
+        let state = Arc::new(Mutex::new(state));
+        let held = Arc::clone(&state);
+        Platform { url: serve(move |asked| Self::answer(&held, asked)), state }
+    }
+
+    pub fn answer(state: &Mutex<PlatformState>, asked: &Asked) -> Reply {
+        let subject = asked.bearer.as_deref().map(subject_of);
+        let (refused, dispatches) = {
+            let mut state = state.lock().unwrap();
+            state.asked.push((asked.line.clone(), subject.clone()));
+            if state.offline {
+                return Reply::Lost;
+            }
+            let refused = asked.bearer.as_ref().is_some_and(|token| state.expired.contains(token));
+            (refused.then(|| state.refuse_together.clone()), state.dispatches.clone())
+        };
+        if let Some(together) = refused {
+            if let Some(gate) = together {
+                gate.pass();
+            }
+            return Reply::Json(401, json!({ "error": "expired" }));
+        }
+        let subject = subject.unwrap_or_default();
+        let path = asked.line.split_once(' ').unwrap().1;
+        if let Some(file) = path.strip_prefix("/catalog/") {
+            let file = state.lock().unwrap().catalog.get(file).cloned();
+            return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
+        }
+        if path.starts_with("/connector/") {
+            // It serves who signed in, and only the engine holds that credential.
+            return Reply::Json(401, Value::Null);
+        }
+        if asked.line == "POST /v1/cloud/jobs" {
+            // Decided before the wait: it is the account that asked, whoever is signed in by then.
+            let job = {
+                let mut state = state.lock().unwrap();
+                state.dispatched.push(asked.body.clone());
+                if asked.body.is_null() {
+                    state.uploaded.push(asked.bytes.clone());
+                }
+                let job = format!("job_{}_{}", subject, state.dispatched.len());
+                state.jobs.insert(job.clone(), json!("queued"));
+                job
+            };
+            if let Some(gate) = dispatches {
+                gate.pass();
+            }
+            return Reply::Json(202, json!({ "schema_version": 1, "job_id": job, "status": "queued" }));
+        }
+        let mut state = state.lock().unwrap();
+        match asked.line.as_str() {
+            "POST /auth/token" if asked.body["grant_type"] == "refresh_token" => {
+                let subject = subject_of(asked.body["refresh_token"].as_str().unwrap());
+                Reply::Json(200, state.grant(&subject))
+            }
+            "POST /auth/token" => {
+                let subject = state.signing_in.clone();
+                Reply::Json(200, state.grant(&subject))
+            }
+            "POST /api/auth/desktop-session" => {
+                let cookie = ("Set-Cookie", String::from("alpha_session=ticket; Path=/; HttpOnly"));
+                Reply::Raw(200, vec![cookie], json!({ "expiresAt": NOW + 600_000 }).to_string().into_bytes())
+            }
+            "GET /v1/cloud/account-status" => {
+                let mut status = sample(ACCOUNT_STATUS);
+                let fen = state.wallets.get(&subject).copied().unwrap_or(100_000);
+                status["account"]["wallet"] = json!({ "balance_fen": fen, "available_fen": fen });
+                if state.without_credit.contains(&subject) {
+                    status["account"]["plan"] = json!({ "status": "none", "tier": "free" });
+                    status["account"]["wallet"] = json!({ "balance_fen": -1, "available_fen": -1 });
+                    status["account"]["admission"] = json!({ "ok": false });
+                }
+                Reply::Json(200, status)
+            }
+            "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "GET /v1/models" => Reply::Json(200, state.models()),
+            "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
+            "POST /api/chat-archive/turns" => {
+                let form = String::from_utf8_lossy(&asked.bytes);
+                let turn = form.split("name=\"turn\"\r\n\r\n").nth(1).unwrap().split("\r\n--").next().unwrap();
+                state.archived.push(serde_json::from_str(turn).unwrap());
+                Reply::Json(200, json!({}))
+            }
+            line if line.starts_with("GET /v1/cloud/jobs/") => {
+                let job = path.rsplit('/').next().unwrap();
+                let Some(status) = state.jobs.get(job) else { return Reply::Json(404, Value::Null) };
+                if status.is_object() {
+                    let ended = json!({
+                        "schema_version": 1, "job_id": job, "status": "completed", "progress": null,
+                        "artifact_ids": [], "result": status, "error": null,
+                    });
+                    return Reply::Json(200, ended);
+                }
+                let mut known = sample(JOB_STATUS);
+                known["job_id"] = json!(job);
+                if status != "completed" {
+                    known["status"] = status.clone();
+                    known["progress"] = json!({ "phase": "review" });
+                    known["artifact_ids"] = json!([]);
+                    known["artifacts"] = json!([]);
+                    known["result"] = Value::Null;
+                }
+                Reply::Json(200, known)
+            }
+            _ => Reply::Json(404, json!({ "error": "no such route" })),
+        }
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, PlatformState> {
+        self.state.lock().unwrap()
+    }
+
+    /// How often `line` was asked for.
+    pub fn count(&self, line: &str) -> usize {
+        self.state().asked.iter().filter(|(asked, _)| asked == line).count()
+    }
+
+    /// Whose credentials the requests for `line` carried.
+    pub fn askers(&self, line: &str) -> Vec<String> {
+        let state = self.state();
+        state.asked.iter().filter(|(asked, _)| asked == line).filter_map(|(_, whose)| whose.clone()).collect()
+    }
+}
+
+/// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
+/// catalog, and the server of the published connector.
+pub const ELSEWHERE: [(&str, &str); 2] =
+    [("https://codepuppy.cn/catalog/", "/catalog/"), ("https://mcp.supabase.com/", "/connector/")];
+
+/// The network of Production: its own client, except that this computer is all there is.
+pub struct ThisComputer {
+    pub client: SystemHttpClient,
+    pub platform: String,
+    /// Addresses elsewhere that were asked for.
+    pub refused: Mutex<Vec<String>>,
+}
+
+impl HttpExchangePort for ThisComputer {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        let url = request.url();
+        if url.is_loopback() && !url.is_https() {
+            return self.client.exchange(request);
+        }
+        let here =
+            |(from, to): &(&str, &str)| Some(format!("{}{to}{}", self.platform, url.as_str().strip_prefix(from)?));
+        let Some(local) = ELSEWHERE.iter().find_map(here) else {
+            self.refused.lock().unwrap().push(url.as_str().to_owned());
+            return Err(TransportFailure::Unreachable);
+        };
+        let local = HttpUrl::parse(&local).unwrap();
+        self.client.exchange(&HttpRequest::new(request.verb(), local, request.timeout()))
+    }
+}
+
+/// Where every tunnel out of this computer ends instead: a server that sends back what it is told.
+pub struct ToUpstream {
+    pub upstream: TcpListener,
+    pub dialled: Mutex<Vec<String>>,
+}
+
+impl ToUpstream {
+    pub fn start() -> Arc<ToUpstream> {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let serving = upstream.try_clone().unwrap();
+        thread::spawn(move || {
+            for stream in serving.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut back = stream.try_clone().unwrap();
+                    std::io::copy(&mut &stream, &mut back).ok();
+                });
+            }
+        });
+        Arc::new(ToUpstream { upstream, dialled: Mutex::default() })
+    }
+}
+
+impl EgressDialer for ToUpstream {
+    fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+        self.dialled.lock().unwrap().push(target.authority());
+        TcpStream::connect(self.upstream.local_addr().unwrap()).map_err(|_| DialFailure::Unreachable)
+    }
+}
+
+// ── the engine ──────────────────────────────────────────────────────────────────────────────
+
+/// One session as the engine keeps it.
+#[derive(Default)]
+pub struct Chat {
+    pub location: Value,
+    pub model: Value,
+    pub inbox: Vec<Value>,
+    pub messages: Vec<Value>,
+    pub running: bool,
+}
+
+#[derive(Default)]
+pub struct EngineState {
+    pub starts: Vec<EngineStart>,
+    /// The connections of the engines that run; dropping them closes them.
+    pub open: BTreeMap<EngineInstanceId, EngineConnections>,
+    /// Every request in order, without its query.
+    pub served: Vec<String>,
+    /// `(session, message, text)` of every prompt that was posted, repeats included.
+    pub prompts: Vec<(String, String, String)>,
+    /// The bodies of the prompts, as they came.
+    pub posted: Vec<Value>,
+    pub chats: BTreeMap<String, Chat>,
+    /// Permission requests that wait for an answer.
+    pub asking: Vec<Value>,
+    /// Every answer to one, in order: the request, the decision, and the capability rules on disk at
+    /// the moment it arrived.
+    pub decided: Vec<(String, String, String)>,
+    pub rules: PathBuf,
+    /// How every start leaves this computer, as Production gives it to its own engine.
+    pub ways: Vec<WayOut>,
+    pub streams: Vec<Sender<String>>,
+    pub minted: usize,
+    /// What the platform offers through the engine, as `(provider, model)`.
+    pub platform: Vec<(String, String)>,
+    /// What the engine that runs now registered.
+    pub models: Vec<(String, String)>,
+    /// It does not read out what was said in a session.
+    pub mute: bool,
+    /// The answer to the next prompt is lost on its way, after the engine took it.
+    pub lose_next_answer: bool,
+    /// Its connectors by name, with the state each is in.
+    pub connectors: BTreeMap<String, &'static str>,
+    /// Those of them that are a process on this computer: there is no service to sign in with.
+    pub local: BTreeSet<String>,
+    /// The engine does not come up.
+    pub broken: bool,
+}
+
+/// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
+/// test when a turn says something, asks for a permission or ends. Its sessions outlive a start.
+pub struct Engine {
+    pub url: String,
+    /// The user's own endpoints, which an engine registers as it starts.
+    pub endpoints: PathBuf,
+    pub state: Arc<Mutex<EngineState>>,
+    /// What the host that runs now handed over.
+    pub egress: Mutex<Option<Arc<EngineEgress>>>,
+    pub watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
+}
+
+impl EngineState {
+    pub fn mint(&mut self, prefix: &str) -> String {
+        self.minted += 1;
+        format!("{prefix}_{}", self.minted)
+    }
+
+    pub fn publish(&mut self, kind: &str, data: &Value, session: &str) {
+        let mut event = json!({ "id": self.mint("evt"), "type": kind, "created": NOW, "data": data });
+        if let Some(chat) = self.chats.get(session) {
+            event["location"] = chat.location.clone();
+        }
+        self.streams.retain(|stream| stream.send(event.to_string()).is_ok());
+    }
+
+    /// The prompt `item` becomes a message, and its turn runs until the test ends it.
+    pub fn deliver(&mut self, session: &str, item: &Value) {
+        let chat = self.chats.get_mut(session).unwrap();
+        chat.inbox.retain(|queued| queued["id"] != item["id"]);
+        let payload = &item["payload"];
+        chat.messages.push(json!({
+            "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
+            "metadata": payload["metadata"], "files": payload["files"],
+        }));
+        chat.running = true;
+        self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
+        self.publish("session.execution.started", &json!({ "sessionID": session }), session);
+    }
+
+    pub fn end_turn(&mut self, session: &str, outcome: &str) {
+        let idle =
+            json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
+        let chat = self.chats.get_mut(session).unwrap();
+        chat.messages.push(idle);
+        chat.running = false;
+        self.asking.retain(|asked| asked["sessionID"] != session);
+        self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
+    }
+}
+
+impl Engine {
+    pub fn start(data_root: &Path) -> Arc<Engine> {
+        let document = |key| data_root.join(codepuppy_storage::relative_path(key));
+        let platform = ["deepseek-v4-flash", "deepseek-v4-pro"].map(|model| (PLATFORM.to_owned(), model.to_owned()));
+        let rules = document(LayoutKey::PolicyCapabilityRules);
+        let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
+        let state = Arc::new(Mutex::new(state));
+        let held = Arc::clone(&state);
+        let url = serve(move |asked| Self::answer(&mut held.lock().unwrap(), asked));
+        let endpoints = document(LayoutKey::CustomProviders);
+        Arc::new(Engine { url, endpoints, state, egress: Mutex::default(), watcher: Mutex::default() })
+    }
+
+    pub fn answer(state: &mut EngineState, asked: &Asked) -> Reply {
+        state.served.push(asked.line.clone());
+        let refused = |status, tag: &str| Reply::Json(status, json!({ "_tag": tag, "message": "said by the engine" }));
+        let data = |value: Value| Reply::Json(200, json!({ "data": value }));
+        let Some((method, path)) = asked.line.split_once(' ') else { return refused(400, "InvalidRequestError") };
+        let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).skip(1).collect();
+        match (method, path.as_slice()) {
+            ("GET", ["info"]) => Reply::Json(200, json!({ "version": "2.2.5", "channel": "latest" })),
+            ("GET", ["event"]) => {
+                let (stream, events) = channel();
+                let hello = json!({ "id": state.mint("evt"), "type": "server.connected", "data": {} });
+                stream.send(hello.to_string()).unwrap();
+                state.streams.push(stream);
+                Reply::Events(events)
+            }
+            ("GET", ["model"]) => {
+                let row = |(provider, id): &(String, String)| json!({ "id": id, "providerID": provider });
+                data(state.models.iter().map(row).collect())
+            }
+            ("GET", ["experimental", "job"]) => data(json!([])),
+            ("GET", ["session", "active"]) => {
+                let running = state.chats.iter().filter(|(_, chat)| chat.running);
+                data(running.map(|(id, _)| (id.clone(), json!({}))).collect::<Map<_, _>>().into())
+            }
+            ("POST", ["session"]) => {
+                let id = asked.body["id"].as_str().unwrap();
+                let chat = state.chats.entry(id.to_owned()).or_default();
+                if chat.location.is_null() {
+                    chat.location = asked.body["location"].clone();
+                }
+                data(json!({ "id": id, "location": chat.location }))
+            }
+            ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
+            ("GET", ["mcp"]) => {
+                let row = |(name, status): (&String, &&str)| {
+                    let mut listed = json!({ "name": name, "status": { "status": status } });
+                    if !state.local.contains(name) {
+                        listed["integrationID"] = json!(name);
+                    }
+                    listed
+                };
+                data(state.connectors.iter().map(row).collect())
+            }
+            ("PUT", ["experimental", "mcp", name]) => {
+                state.connectors.insert((*name).to_owned(), "needs_auth");
+                Reply::Json(204, Value::Null)
+            }
+            ("POST", ["experimental", "mcp", name, "connect"]) => {
+                if let Some(status) = state.connectors.get_mut(*name).filter(|status| **status != "needs_auth") {
+                    *status = "connected";
+                }
+                Reply::Json(204, Value::Null)
+            }
+            ("POST", ["experimental", "mcp", name, "disconnect"]) => {
+                state.connectors.insert((*name).to_owned(), "disabled");
+                Reply::Json(204, Value::Null)
+            }
+            ("GET", ["integration", id]) => data(json!({ "id": id, "methods": [{ "type": "oauth", "id": "oauth" }] })),
+            ("POST", ["integration", id, "connect", "oauth"]) => {
+                data(json!({ "attemptID": "con_1", "url": format!("https://{id}.example.test/authorize?state=s") }))
+            }
+            ("GET", ["integration", id, "connect", "oauth", _]) => {
+                // The user agreed on the page: the engine holds the token from now on.
+                state.connectors.insert((*id).to_owned(), "disabled");
+                data(json!({ "status": "complete" }))
+            }
+            (_, ["session", id, rest @ ..]) => {
+                if !state.chats.contains_key(*id) {
+                    return refused(404, "SessionNotFoundError");
+                }
+                Self::in_session(state, method, id, rest, asked)
+            }
+            _ => refused(404, "RouteNotFound"),
+        }
+    }
+
+    pub fn in_session(state: &mut EngineState, method: &str, id: &str, rest: &[&str], asked: &Asked) -> Reply {
+        let refused = |status, tag: &str| Reply::Json(status, json!({ "_tag": tag, "message": "said by the engine" }));
+        let data = |value: Value| Reply::Json(200, json!({ "data": value }));
+        let done = || Reply::Json(204, Value::Null);
+        let chat = state.chats.get_mut(id).unwrap();
+        match (method, rest) {
+            ("GET", []) => {
+                let mut info = json!({ "id": id, "location": chat.location });
+                if !chat.model.is_null() {
+                    info["model"] = chat.model.clone();
+                }
+                data(info)
+            }
+            ("POST", ["model"]) => {
+                chat.model = asked.body["model"].clone();
+                done()
+            }
+            ("POST", ["agent"]) => done(),
+            ("POST", ["prompt"]) => {
+                let (message, text) = (asked.body["id"].as_str().unwrap(), asked.body["text"].as_str().unwrap());
+                state.prompts.push((id.to_owned(), message.to_owned(), text.to_owned()));
+                state.posted.push(asked.body.clone());
+                let mut payload = json!({ "text": text });
+                for field in ["metadata", "files"] {
+                    if !asked.body[field].is_null() {
+                        payload[field] = asked.body[field].clone();
+                    }
+                }
+                let item = json!({
+                    "id": message, "sessionID": id, "time": { "created": NOW }, "type": "user",
+                    "payload": payload, "delivery": asked.body["delivery"],
+                });
+                let known = chat.inbox.iter().chain(&chat.messages).any(|known| known["id"] == message);
+                if !known {
+                    let waits = asked.body["resume"] == json!(false) || chat.running;
+                    chat.inbox.push(item.clone());
+                    let queued = json!({ "sessionID": id, "inboxID": message, "item": item });
+                    state.publish("session.inbox.enqueued", &queued, id);
+                    if !waits {
+                        state.deliver(id, &item);
+                    }
+                }
+                if std::mem::take(&mut state.lose_next_answer) { Reply::Lost } else { data(item) }
+            }
+            ("POST", ["interrupt"]) => {
+                if chat.running {
+                    state.end_turn(id, "interrupted");
+                }
+                done()
+            }
+            ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
+            ("PATCH", ["inbox", item]) => {
+                let Some(queued) = chat.inbox.iter_mut().find(|queued| queued["id"] == *item) else {
+                    return refused(409, "ConflictError");
+                };
+                queued["delivery"] = asked.body["delivery"].clone();
+                if asked.body["delivery"] == "steer" {
+                    let queued = queued.clone();
+                    state.deliver(id, &queued);
+                }
+                done()
+            }
+            ("DELETE", ["inbox", item]) => {
+                chat.inbox.retain(|queued| queued["id"] != *item);
+                done()
+            }
+            ("GET", ["message"]) if state.mute => refused(500, "UnknownError"),
+            ("GET", ["message"]) => data(chat.messages.iter().rev().cloned().collect()),
+            ("GET", ["message", message]) => {
+                let found = chat.messages.iter().find(|known| known["id"] == *message).cloned();
+                found.map_or_else(|| refused(404, "MessageNotFoundError"), data)
+            }
+            ("GET", ["permission"]) => {
+                data(state.asking.iter().filter(|asked| asked["sessionID"] == id).cloned().collect())
+            }
+            ("POST", ["permission", request, "reply"]) => {
+                let Some(at) = state.asking.iter().position(|asked| asked["id"] == *request) else {
+                    return refused(404, "PermissionNotFoundError");
+                };
+                state.asking.remove(at);
+                let decision = asked.body["decision"].as_str().unwrap().to_owned();
+                let rules = std::fs::read_to_string(&state.rules).unwrap_or_default();
+                state.decided.push(((*request).to_owned(), decision, rules));
+                state.publish("permission.replied", &json!({ "sessionID": id, "requestID": request }), id);
+                done()
+            }
+            _ => refused(404, "RouteNotFound"),
+        }
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, EngineState> {
+        self.state.lock().unwrap()
+    }
+
+    /// The engine has the connector `name`, a process on this computer, and it is switched off.
+    pub fn offers_local(&self, name: &str) {
+        let mut state = self.state();
+        state.local.insert(name.to_owned());
+        state.connectors.insert(name.to_owned(), "disabled");
+    }
+
+    /// How often the engine was asked for `line`.
+    pub fn asked(&self, line: &str) -> usize {
+        self.state().served.iter().filter(|served| *served == line).count()
+    }
+
+    /// The models of the endpoints the user stored.
+    pub fn own_models(&self) -> Vec<(String, String)> {
+        let Ok(document) = std::fs::read(&self.endpoints) else { return Vec::new() };
+        let document: Value = serde_json::from_slice(&document).unwrap();
+        let of = |provider: &Value| {
+            let id = provider["id"].as_str().unwrap().to_owned();
+            let models = provider["models"].as_array().unwrap().clone();
+            models.into_iter().map(move |model| (id.clone(), model.as_str().unwrap().to_owned()))
+        };
+        document["providers"].as_array().unwrap().iter().flat_map(of).collect()
+    }
+
+    /// The assistant of `session` says `text`.
+    pub fn say(&self, session: &str, text: &str) -> String {
+        let mut state = self.state();
+        let message = state.mint("msg_answer");
+        let said = json!({
+            "id": message, "type": "assistant", "time": { "created": NOW },
+            "content": [{ "type": "text", "text": text }],
+        });
+        state.chats.get_mut(session).unwrap().messages.push(said);
+        let of = |more: Value| {
+            let mut data = json!({ "sessionID": session, "assistantMessageID": message, "ordinal": 0 });
+            data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            data
+        };
+        state.publish("session.step.started", &of(json!({})), session);
+        state.publish("session.text.delta", &of(json!({ "delta": text })), session);
+        state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        message
+    }
+
+    /// The turn of `session` waits until somebody answers `request`.
+    pub fn ask(&self, session: &str, request: &str, action: &str, resources: &[&str]) {
+        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
+        let mut state = self.state();
+        state.asking.push(asked.clone());
+        state.publish("permission.asked", &asked, session);
+    }
+
+    pub fn end_turn(&self, session: &str) {
+        self.state().end_turn(session, "succeeded");
+    }
+
+    /// Breaks every event stream, as a sleeping computer or a dying connection does.
+    pub fn cut_streams(&self) {
+        self.state().streams.clear();
+    }
+
+    /// Prompts with `text` that were posted, repeats included.
+    pub fn prompts_of(&self, text: &str) -> usize {
+        self.state().prompts.iter().filter(|(_, _, sent)| sent == text).count()
+    }
+
+    /// The session that got the prompt `text`.
+    pub fn session_of(&self, text: &str) -> String {
+        let state = self.state();
+        let sent = state.prompts.iter().find(|(_, _, sent)| sent == text);
+        sent.unwrap_or_else(|| panic!("nobody sent {text:?}: {:?}", state.prompts)).0.clone()
+    }
+
+    /// The answers to `request`: the decision, and the rules on disk when it came.
+    pub fn answers_to(&self, request: &str) -> Vec<(String, String)> {
+        let state = self.state();
+        let of = state.decided.iter().filter(|(asked, ..)| asked == request);
+        of.map(|(_, decision, rules)| (decision.clone(), rules.clone())).collect()
+    }
+
+    pub fn is_running(&self, session: &str) -> bool {
+        self.state().chats[session].running
+    }
+
+    /// The engine of the windows ends by itself, as a crashed process does. Its sessions are on disk.
+    pub fn crash(&self) {
+        let (instance, generation) = {
+            let mut state = self.state();
+            state.asking.clear();
+            state.chats.values_mut().for_each(|chat| chat.running = false);
+            let of_windows = |(_, start): &(usize, &EngineStart)| start.purpose == EnginePurpose::Interactive;
+            let (at, start) = state.starts.iter().enumerate().rfind(of_windows).unwrap();
+            (EngineInstanceId(at as u64 + 1), start.generation)
+        };
+        self.disconnect_engine(instance);
+        let watcher = self.watcher.lock().unwrap().clone();
+        watcher.unwrap().engine_lost(generation);
+    }
+
+    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
+        self.state().starts.iter().filter(|start| start.purpose == purpose).count()
+    }
+}
+
+/// What a running engine says by itself. Automation runs are looked up, never followed.
+pub struct Live {
+    pub connection: EngineConnectionHandle,
+    pub events: Option<EngineEventStream>,
+}
+
+impl EngineLivePort for Live {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.connection.fetch_history_snapshot(session)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        self.connection.fetch_pending_approvals(session)
+    }
+
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        Some(&self.connection)
+    }
+}
+
+impl EngineActivatorPort for Engine {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        let key = ServerConnectionKey {
+            endpoint: ServerEndpoint::new(self.url.clone()).unwrap(),
+            owner: ServerOwner::Managed,
+            generation: start.generation,
+        };
+        let identity = ConnectionIdentity { key, account_epoch: start.account_epoch, purpose: start.purpose };
+        if self.state().broken {
+            return Err(StartFailure::clean("engine-exited"));
+        }
+        let refused = |_| StartFailure::clean("engine-connection-refused");
+        let egress = self.egress.lock().unwrap().clone();
+        let out = egress.map(|egress| egress.way_out(start)).transpose()?.flatten();
+        // A host counts its engine generations from the start again, so each start has a set of its own.
+        let connections = EngineConnections::new();
+        let handle = connections.open(ConnectionSpec::new(identity, None)).map_err(refused)?;
+        handle.handshake().map_err(|_| StartFailure::clean("engine-not-answering"))?;
+        let own = self.own_models();
+        {
+            let mut state = self.state();
+            state.models = state.platform.iter().cloned().chain(own).collect();
+        }
+        let events = (start.purpose == EnginePurpose::Interactive).then(|| handle.subscribe());
+        if events.is_some() && !handle.subscription().wait_connected(PATIENCE) {
+            return Err(StartFailure::clean("engine-stream-refused"));
+        }
+        let port = Arc::new(handle.clone());
+        let mut state = self.state();
+        state.starts.push(start.clone());
+        state.ways.extend(out);
+        let instance = EngineInstanceId(state.starts.len() as u64);
+        state.open.insert(instance, connections);
+        Ok(EngineRuntimePorts {
+            instance,
+            generation: start.generation,
+            prompts: port.clone(),
+            control: port.clone(),
+            approvals: port.clone(),
+            registration: Arc::new(LiveEngineRegistrationSource::new(handle.clone(), None)),
+            automation: port,
+            live: Arc::new(Live { connection: handle, events }),
+        })
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, _: u32) -> StopReport {
+        self.disconnect_engine(instance);
+        StopReport::Released
+    }
+
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        // Closed without the lock: the engine may still have to answer.
+        let connections = self.state().open.remove(&instance);
+        drop(connections);
+    }
+
+    fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+        *self.watcher.lock().unwrap() = Some(watcher);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        *self.egress.lock().unwrap() = Some(egress);
+    }
+}
+
+// ── the desktop over them ───────────────────────────────────────────────────────────────────
+
+/// Everything outside one data root, and that data root. It outlives a restart of the host.
+pub struct World {
+    pub root: TempRoot,
+    /// The folder the user works in.
+    pub folder: TempRoot,
+    pub platform: Platform,
+    pub engine: Arc<Engine>,
+    pub network: Arc<ThisComputer>,
+    pub upstream: Arc<ToUpstream>,
+    pub browser: Arc<RecordingBrowser>,
+    pub keys: Arc<CountingKeys>,
+    pub clock: Arc<ManualClock>,
+    pub ids: Arc<SequentialIdMint>,
+}
+
+impl World {
+    pub fn new(name: &str) -> World {
+        let folder = TempRoot::new(&format!("{name}-folder"), BuildChannel::Dev);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let platform = Platform::start();
+        let network = ThisComputer {
+            client: SystemHttpClient::default(),
+            platform: platform.url.clone(),
+            refused: Mutex::default(),
+        };
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        World {
+            engine: Engine::start(&root.path),
+            root,
+            folder,
+            platform,
+            network: Arc::new(network),
+            upstream: ToUpstream::start(),
+            browser: Arc::default(),
+            keys: Arc::default(),
+            clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
+            ids: Arc::default(),
+        }
+    }
+
+    pub fn directory(&self) -> CanonicalDirectory {
+        let folder = std::fs::canonicalize(&self.folder.path).unwrap();
+        CanonicalDirectory::new(folder.to_str().unwrap().replace('\\', "/")).unwrap()
+    }
+
+    /// What the binary starts with, in English.
+    pub fn config(&self, workspace: Option<CanonicalDirectory>) -> HostConfig {
+        let account =
+            AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
+        HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::EnUs }
+    }
+
+    pub fn compose(&self) -> ComposedHost {
+        self.compose_with(self.engine.clone())
+    }
+
+    /// The same with another engine.
+    pub fn compose_with(&self, engine: Arc<dyn EngineActivatorPort>) -> ComposedHost {
+        let service = || Some(self.platform.url.clone());
+        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let desk =
+            EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
+        let seams = HostSeams {
+            clock,
+            ids,
+            secrets: Arc::new(CountingSecrets::default()),
+            key_store: self.keys.clone(),
+            http: self.network.clone(),
+            browser: self.browser.clone(),
+            engine: Some(engine),
+            egress_listener: Some(desk),
+            process_endpoints: ProcessEndpointOverrides {
+                web: service(),
+                platform: service(),
+                account: service(),
+                cloud: service(),
+                ..ProcessEndpointOverrides::default()
+            },
+        };
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap()
+    }
+
+    /// The Production host as the application starts it in the user's folder.
+    pub fn start(&self) -> DesktopHost {
+        self.compose().desktop_host(self.config(Some(self.directory())))
+    }
+
+    /// Nothing asked for an address outside this computer.
+    pub fn nothing_left_this_computer(&self) {
+        assert_eq!(*self.network.refused.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// What the user agreed to, as `packages.db` has it now: the packages with their grants, and the
+    /// sign-ins of their connectors.
+    pub fn agreed(&self) -> String {
+        let composed = self.root.compose();
+        let ledger = PackagesDb::open_existing(&composed.layout, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
+        let inputs = RuntimeSnapshotInputs {
+            plugin_data: &composed.engine_storage.interactive.data_home,
+            platform: None,
+            trust_prompt_version: 1,
+            unavailable_entries: &HashSet::new(),
+        };
+        format!("{:?} {:?}", ledger.runtime_snapshot(&inputs).unwrap().packages, ledger.connections().unwrap())
+    }
+}
+
+/// The window `rt` just opened, once what the start brings back is there.
+pub fn opened(mut rt: Runtime<WindowShell>) -> Runtime<WindowShell> {
+    rt.frame(0.0);
+    poll_until(host_of(&rt), "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    refresh(&mut rt);
+    rt
+}
+
+pub fn id_of(rt: &Runtime<WindowShell>) -> WindowId {
+    rt.state.window()
+}
+
+/// Draws `rt` as its own polls do until `done`.
+#[track_caller]
+pub fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(rt) {
+        let said = host_of(rt).job_error(id_of(rt));
+        assert!(Instant::now() < deadline, "{what} did not happen; the window says {said:?}");
+        host_of(rt).poll_background();
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        thread::sleep(Duration::from_millis(2));
+    }
+    rt.frame(0.0);
+}
+
+/// The node behind a drawn control.
+pub fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
+    host_of(rt).page(id_of(rt)).unwrap().find(key).cloned()
+}
+
+pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
+    match node(rt, key)? {
+        Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
+        _ => None,
+    }
+}
+
+/// What a text field holds.
+pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
+    match node(rt, key) {
+        Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+/// Shows `surface` in the window by its tab.
+pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
+    press(rt, surface.tab_key());
+    assert_eq!(host_of(rt).window(id_of(rt)).unwrap().surface, surface);
+}
+
+/// Clicks into `field` and types `text` with the keyboard.
+pub fn fill(rt: &mut Runtime<WindowShell>, field: &str, text: &str) {
+    press(rt, field);
+    type_text(rt, text);
+}
+
+/// Clicks into `field` and removes what it holds.
+pub fn empty(rt: &mut Runtime<WindowShell>, field: &str) {
+    press(rt, field);
+    for _ in value(rt, field).chars() {
+        key(rt, Key::Backspace, Mods::NONE);
+    }
+    assert_eq!(value(rt, field), "");
+}
+
+/// Clicks into `field` and writes `text` with an input method, which first shows what was typed.
+pub fn compose(rt: &mut Runtime<WindowShell>, field: &str, typed: &str, text: &str) {
+    press(rt, field);
+    ime(rt, Ime::Preedit(typed.to_owned(), None, Vec::new()));
+    ime(rt, Ime::Preedit(String::new(), None, Vec::new()));
+    ime(rt, Ime::Commit(text.to_owned()));
+}
+
+/// A screen reader is told of every text field on the page, `field` among them, that it is one.
+pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
+    let fields = rt.elements().into_iter().filter(|info| info.role == "textbox").filter_map(|info| info.key);
+    let fields: Vec<String> = fields.collect();
+    assert!(fields.iter().any(|known| known == field), "{field} is no text field: {fields:?}");
+    for known in fields {
+        assert_eq!(a11y_node(rt, &known).unwrap().role(), A11yRole::TextInput, "{known}");
+    }
+}
+
+/// The message of a drawn notice or alert.
+pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
+    match node(rt, key)? {
+        Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        _ => None,
+    }
+}
+
+/// Every key on screen with its text.
+pub fn drawn(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    rt.elements().into_iter().filter_map(|info| Some((info.key?, info.text?))).collect()
+}
+
+/// The option of the list `key` that shows `text`.
+pub fn offers(rt: &Runtime<WindowShell>, key: &str, text: &str) -> Option<String> {
+    let option = rt.elements().into_iter().find(|info| {
+        let named = info.key.as_deref().is_some_and(|known| known.split('#').next() == Some(key));
+        named && [&info.text, &info.label, &info.accessible_name].into_iter().flatten().any(|said| said == text)
+    });
+    option.and_then(|info| info.key)
+}
+
+/// Presses the option of the list `key` that shows `text`.
+pub fn choose(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+    let option = offers(rt, key, text).unwrap_or_else(|| panic!("{key} does not offer {text}: {:?}", drawn(rt)));
+    press(rt, &option);
+}
+
+/// Signs `subject` in through `button`: the press opens the browser, the operating system hands the
+/// callback link back, and the page shows the account.
+pub fn sign_in(world: &World, rt: &mut Runtime<WindowShell>, button: &str, subject: &str) {
+    world.platform.state().signing_in = subject.to_owned();
+    let opened = world.browser.opened().len();
+    press(rt, button);
+    assert_eq!(world.browser.opened().len(), opened + 1, "{button} opens the authorize page");
+    let link = format!("codepuppy://auth/callback?state={}&code=code-{subject}", world.browser.last_state());
+    assert_eq!(host_of(rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn);
+    until(rt, "the sign-in", |rt| {
+        account_of(host_of(rt)).as_deref() == Some(subject) && host_of(rt).pending_background_jobs() == 0
+    });
+    refresh(rt);
+}
+
+/// A connection of an engine to `authority` through the proxy it was given.
+pub fn connect(out: &WayOut, authority: &str) -> TcpStream {
+    let mut client = TcpStream::connect(("127.0.0.1", out.port)).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let bearer = out.credential.expose_secret();
+    write!(client, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n")
+        .unwrap();
+    client
+}
+
+/// What the proxy says to a connection: the status line up to its code.
+pub fn proxy_status(client: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head[..12]).into_owned()
+}
+
+/// Whether an open tunnel still carries bytes both ways.
+pub fn carries(client: &mut TcpStream) -> bool {
+    let mut back = [0; 4];
+    client.write_all(b"ping").is_ok() && client.read_exact(&mut back).is_ok() && &back == b"ping"
+}
+
+/// A cloud tool the engine of the account `epoch` calls in `session`, answered by the host.
+pub fn cloud_tool(
+    answers: &SidecarAnswers,
+    epoch: AccountEpoch,
+    session: &str,
+    tool: CloudCallTool,
+    input: &str,
+) -> CloudCallReply {
+    let id = || String::from("id");
+    let call = CloudCallContext {
+        directory: id(),
+        session_id: session.to_owned(),
+        agent: id(),
+        call_id: id(),
+        message_id: id(),
+    };
+    let input = JsonDocument::from_json_text(input).unwrap();
+    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch: epoch, fence: None };
+    match answers.answer(&engine, &SidecarInbound::CloudCall(CloudCallRequest { call, tool, input })) {
+        Some(HostReply::CloudCall(reply)) => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+// ── 1. account ──────────────────────────────────────────────────────────────────────────────
+
+pub fn yuan(fen: i64) -> String {
+    use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor};
+    codepuppy_ui::format_money(&MoneyMinor::new(fen, CurrencyCode::parse("CNY").unwrap()))
+}
+
+// ── 3. conversation and approvals ───────────────────────────────────────────────────────────
+
+/// Signs `subject` in, picks a platform model and shows the chat: what a user does before the first
+/// prompt.
+pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) {
+    go(rt, Surface::Account);
+    sign_in(world, rt, "account/sign-in", subject);
+    go(rt, Surface::Models);
+    press(rt, "models/picker");
+    until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
+    choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
+    assert_eq!(host_of(rt).models_snapshot().send_block, None);
+    go(rt, Surface::Conversation);
+}
+
+/// Whether a row of the timeline on screen reads `text`.
+pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
+    rt.elements().into_iter().any(|info| {
+        info.key.is_some_and(|key| key.starts_with("conversation/item-")) && info.text.as_deref() == Some(text)
+    })
+}
+
+/// Types `text` in the chat, sends it and waits until its turn runs. Returns its session.
+pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String {
+    fill(rt, COMPOSER, text);
+    press(rt, "conversation/send");
+    until(rt, "the turn", |rt| world.engine.prompts_of(text) > 0 && node(rt, "conversation/stop").is_some());
+    world.engine.session_of(text)
+}
+
+/// Waits until the host has taken in that the stream [`Engine::cut_streams`] broke is back. From then on
+/// its chats catch up once more and can be stopped only when they have. The engine says that its models
+/// changed, which no history repeats: whoever reads them again has heard of the new stream before.
+pub fn follows_the_new_stream(world: &World, rt: &mut Runtime<WindowShell>) {
+    until(rt, "the new stream", |_| !world.engine.state().streams.is_empty());
+    let read = || world.engine.asked("GET /api/model");
+    let before = read();
+    world.engine.state().publish("model.updated", &json!({}), "");
+    until(rt, "the models of the new stream", |_| read() > before);
+}
+
+/// The key of `part` of the approval card.
+pub fn card(part: &str) -> String {
+    approval_part_key("conversation/approval", part)
+}
+
+// ── 4. workspace and preview ────────────────────────────────────────────────────────────────
+
+/// Files with everything staged, which is what later changes are compared with.
+pub fn repository(folder: &Path, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        let file = folder.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    for step in [["init", "-q"], ["add", "-A"]] {
+        assert!(Command::new("git").args(step).current_dir(folder).status().unwrap().success());
+    }
+}
+
+// ── 5. customization ────────────────────────────────────────────────────────────────────────
+
+pub const SEED: &str = "packages/ui-mac/resources/catalog-v2";
+
+/// The catalog this build ships, as it is published: the documents with their real signatures and the
+/// packages it has the ZIP of. Its payload.
+pub fn publish_catalog(platform: &Platform) -> Value {
+    let read = |file: &str| std::fs::read(repo().join(SEED).join(file)).unwrap();
+    let bundle: Value = serde_json::from_slice(&read("snapshot.json")).unwrap();
+    let stable = &bundle["channels"]["stable"];
+    let channel: Value = serde_json::from_str(stable["doc"]["body"].as_str().unwrap()).unwrap();
+    let payload: Value = serde_json::from_str(stable["payload"]["body"].as_str().unwrap()).unwrap();
+    let below = |url: &Value| url.as_str().unwrap().strip_prefix("https://codepuppy.cn/catalog/").unwrap().to_owned();
+    let mut state = platform.state();
+    let documents = [
+        ("v2/channels/trust.json".to_owned(), &bundle["trust"]),
+        ("v2/channels/advisories.json".to_owned(), &bundle["advisories"]),
+        ("v2/channels/stable.json".to_owned(), &stable["doc"]),
+        ("v2/channels/snapshot.json".to_owned(), &stable["snapshot"]),
+        (below(&channel["target"]["url"]), &stable["payload"]),
+    ];
+    for (path, signed) in documents {
+        state.catalog.insert(format!("{path}.sig"), signed["sig"].as_str().unwrap().into());
+        state.catalog.insert(path, signed["body"].as_str().unwrap().into());
+    }
+    for package in payload["packages"].as_array().unwrap() {
+        let address = below(&package["payloadUrl"]);
+        let (folder, digest) = address.trim_start_matches("v2/packages/").split_once('/').unwrap();
+        if let Ok(zip) = std::fs::read(repo().join(format!("{SEED}/packages/{folder}-{digest}"))) {
+            state.catalog.insert(address, zip);
+        }
+    }
+    payload
+}
+
+/// The entries of the action list `key` on screen.
+pub fn entries(rt: &Runtime<WindowShell>, key: &str) -> Vec<String> {
+    match node(rt, key) {
+        Some(Node::ActionList { entries, .. }) => entries,
+        _ => Vec::new(),
+    }
+}
+
+/// Installs the package the catalog on screen offers as `name`, and selects it.
+pub fn install_offered(rt: &mut Runtime<WindowShell>, name: &str, id: &PackageId) {
+    let offered = entries(rt, "customization/catalog");
+    let at = offered.iter().position(|offer| offer == name).unwrap_or_else(|| panic!("{name}: {offered:?}"));
+    press(rt, &action_list_key("customization/catalog", at, "install"));
+    choose(rt, "customization/installed-item", id.as_str());
+}
+
+// ── 6. automation ───────────────────────────────────────────────────────────────────────────
+
+/// The runs the ledger knows, oldest first.
+pub fn runs_of(host: &DesktopHost) -> Vec<RunRecord> {
+    host.automation_snapshot().expect("the ledger can be read").runs
+}
+
+/// Keeps the schedule going without a window until `done`, as the application's own loop does.
+#[track_caller]
+pub fn keep_going(world: &World, host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done(host) {
+        assert!(Instant::now() < deadline, "{what} did not happen: {:?}", runs_of(host));
+        host.poll_background();
+        host.on_system_wake();
+        world.clock.advance_millis(100);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Whether the run `at` in the ledger is over and has a report.
+pub fn has_ended(host: &DesktopHost, at: usize) -> bool {
+    matches!(runs_of(host).get(at), Some(RunRecord { phase: RunPhase::Succeeded { .. }, .. }))
+}

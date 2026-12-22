@@ -12,9 +12,15 @@
 //! reference: an admitted item is followed, an absent one is reported, and nothing is staged
 //! again. After a restart, [`AutomationService::recover_on_startup`] does the same probes and no
 //! engine writes. Opening a report reads the ledger only.
+//!
+//! From then on [`AutomationService::follow`] looks the unfinished runs up until each has ended.
+//! A run whose turn completed while a cloud job it started has not ended is not done: that the
+//! cloud accepted a job is no result.
+
+use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, IdError, PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
+    AutomationId, AutomationRunId, CloudJobId, IdError, PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -65,6 +71,69 @@ pub struct AutomationTask {
     pub next_due: Option<UtcTimestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued: Option<QueuedSlot>,
+}
+
+impl AutomationTask {
+    const fn schedule_state(&self) -> ScheduleState<'_> {
+        ScheduleState {
+            automation: &self.id,
+            enabled: self.enabled,
+            spec: self.schedule,
+            overlap: self.overlap,
+            catch_up: self.catch_up,
+            anchor: self.anchor,
+            next_due: self.next_due,
+        }
+    }
+}
+
+/// What the next [`AutomationService::tick`] has to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DueWork {
+    /// No slot has come.
+    Nothing,
+    /// Slots have passed, and none of them starts a run (missed, or a run is active).
+    Passed,
+    /// A run starts.
+    Start,
+}
+
+/// Where a cloud job stands, in the words of the cloud's public job status. A job the cloud only
+/// accepted is `Queued`; `Cancelling` is not `Cancelled` yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloudJobState {
+    Queued,
+    Running,
+    Blocked,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl CloudJobState {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// How many of a cloud job's steps are done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudJobSteps {
+    pub completed: u32,
+    pub total: u32,
+}
+
+/// A cloud job a run started, as the cloud last reported it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedCloudJob {
+    pub job: CloudJobId,
+    pub state: CloudJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<CloudJobSteps>,
 }
 
 /// Why a run failed.
@@ -134,6 +203,25 @@ pub struct RunRecord {
     pub phase: RunPhase,
     pub started_at: UtcTimestamp,
     pub updated_at: UtcTimestamp,
+    /// The cloud jobs it started, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_jobs: Vec<LinkedCloudJob>,
+}
+
+impl RunRecord {
+    /// Whether a cloud job of this run has not ended. One in `abandoned` is not waited for.
+    fn waits_for_cloud(&self, abandoned: &BTreeSet<CloudJobId>) -> bool {
+        self.cloud_jobs.iter().any(|linked| !linked.state.is_terminal() && !abandoned.contains(&linked.job))
+    }
+
+    /// The phase of a run whose turn is over and whose cloud jobs are not.
+    fn waiting_for_cloud(&self, turn: Option<TurnId>) -> RunPhase {
+        let known = match &self.phase {
+            RunPhase::Running { turn_id, .. } => turn_id.clone(),
+            _ => None,
+        };
+        RunPhase::Running { session_id: self.staged.session_id.clone(), turn_id: turn.or(known) }
+    }
 }
 
 /// The automation state file.
@@ -165,6 +253,16 @@ pub enum BeginOutcome {
 pub struct RecoveredRun {
     pub run_id: AutomationRunId,
     pub phase: RunPhase,
+}
+
+/// What a probe just said about a staged item. The ledger's `Staged` is no such answer: it also stays
+/// when nobody answered, and the switch to `steer` may have taken by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    /// The engine still has it waiting as `queue`.
+    Queued,
+    /// It is past that, gone, or nobody answered.
+    Other,
 }
 
 /// What one tick did.
@@ -223,6 +321,42 @@ impl AutomationService {
             (true, false) => Busy::Running,
             (true, true) => Busy::RunningWithQueued,
         }
+    }
+
+    /// Whether a run has not ended.
+    pub fn has_unfinished(&self) -> bool {
+        self.document.runs.iter().any(|run| !run.phase.is_terminal())
+    }
+
+    /// The cloud jobs unfinished runs wait for.
+    pub fn awaited_cloud_jobs(&self) -> impl Iterator<Item = &CloudJobId> {
+        let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
+        unfinished
+            .flat_map(|run| &run.cloud_jobs)
+            .filter(|linked| !linked.state.is_terminal())
+            .map(|linked| &linked.job)
+    }
+
+    /// What a tick at `now` has to do. Changes nothing.
+    pub fn due_at(&self, now: UtcTimestamp) -> DueWork {
+        let mut due = DueWork::Nothing;
+        for task in &self.document.tasks {
+            if task.queued.is_none() && task.next_due.is_none_or(|next| next > now) {
+                continue;
+            }
+            let busy = self.busy(&task.id);
+            if task.queued.is_some() && busy == Busy::Idle {
+                return DueWork::Start;
+            }
+            match evaluate(&task.schedule_state(), now, busy).action {
+                DueAction::Fire(_) => return DueWork::Start,
+                DueAction::Wait => {}
+                DueAction::Queue(_) | DueAction::SkipOverlap { .. } | DueAction::SkipMissed { .. } => {
+                    due = DueWork::Passed;
+                }
+            }
+        }
+        due
     }
 
     pub fn apply(&mut self, command: Command, ctx: &AutomationContext<'_>) -> Result<Snapshot, DomainError> {
@@ -315,6 +449,7 @@ impl AutomationService {
             phase: RunPhase::PendingStage,
             started_at: now,
             updated_at: now,
+            cloud_jobs: Vec::new(),
         });
         if let Err(error) = self.persist(ctx) {
             self.document.runs.pop();
@@ -334,7 +469,7 @@ impl AutomationService {
             }
             Err(MutationFailure::Ambiguous { .. }) => {
                 let probe = ctx.engine.probe(&request.staged);
-                self.apply_probe(&run_id, probe, ctx);
+                self.apply_probe(&run_id, probe, &BTreeSet::new(), ctx);
             }
         }
         if self.run(&run_id).is_some_and(|run| run.phase == RunPhase::Staged) {
@@ -344,17 +479,22 @@ impl AutomationService {
         Ok(BeginOutcome::Started { run_id, phase })
     }
 
-    /// Phase 2 for a run left staged (after recovery, or when the switch did not take yet).
+    /// Phase 2 for a run left staged (after recovery, or when the switch did not take yet). The item
+    /// is looked up first: an earlier switch may have taken although its receipt never arrived.
     pub fn advance(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
         let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
         if run.phase != RunPhase::Staged {
             return Err(DomainError::InvalidState);
         }
-        self.steer(run_id, ctx);
+        let staged = run.staged.clone();
+        if self.look_up(run_id, &staged, &BTreeSet::new(), ctx) == Standing::Queued {
+            self.steer(run_id, ctx);
+        }
         Ok(self.phase_of(run_id))
     }
 
-    /// Records the end of a run's turn.
+    /// Records the end of a run's turn. A completed turn does not end the run while a cloud job it
+    /// started has not ended.
     pub fn settle(
         &mut self,
         run_id: &AutomationRunId,
@@ -365,22 +505,29 @@ impl AutomationService {
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
-        self.set_phase(run_id, RunPhase::settled(outcome), ctx);
+        let waits = matches!(outcome, TurnOutcome::Completed { .. }) && run.waits_for_cloud(&BTreeSet::new());
+        let phase = if waits { run.waiting_for_cloud(None) } else { RunPhase::settled(outcome) };
+        self.set_phase(run_id, phase, ctx);
         Ok(self.phase_of(run_id))
     }
 
-    /// Stops a run: withdraws the staged item or stops its turn, then reads where it stands.
+    /// Stops a run: withdraws the staged item or stops its turn, then reads where it stands. A run
+    /// that only waits for its cloud jobs stops waiting; the jobs keep their own state.
     pub fn cancel(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
         let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
         let staged = run.staged.clone();
+        let waits = run.waits_for_cloud(&BTreeSet::new());
         // The receipt does not decide; the probe does.
         let _ = ctx.engine.cancel(&staged);
         match ctx.engine.probe(&staged) {
             StagedProbe::Absent => self.set_phase(run_id, RunPhase::Cancelled, ctx),
-            probe => self.apply_probe(run_id, probe, ctx),
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. } if waits => {
+                self.set_phase(run_id, RunPhase::Cancelled, ctx);
+            }
+            probe => self.apply_probe(run_id, probe, &BTreeSet::new(), ctx),
         }
         Ok(self.phase_of(run_id))
     }
@@ -388,6 +535,57 @@ impl AutomationService {
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
     /// Nothing is staged, steered or cancelled here.
     pub fn recover_on_startup(&mut self, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
+        self.look_up_unfinished(&BTreeSet::new(), ctx).into_iter().map(|(run, _)| run).collect()
+    }
+
+    /// Looks up every unfinished run by its original ids and records where it stands. A run whose
+    /// item the engine says still waits as `queue` gets the one step it lacks, the switch to `steer`;
+    /// a run nobody answered for stays as recorded and gets nothing. Nothing is ever staged here. A
+    /// cloud job in `abandoned` is not waited for any more.
+    pub fn follow(&mut self, abandoned: &BTreeSet<CloudJobId>, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
+        // A state that still cannot be written stays marked as unsaved.
+        self.flush(ctx).ok();
+        let looked_up = self.look_up_unfinished(abandoned, ctx);
+        looked_up
+            .into_iter()
+            .map(|(mut run, standing)| {
+                if standing == Standing::Queued {
+                    self.steer(&run.run_id, ctx);
+                    run.phase = self.phase_of(&run.run_id);
+                }
+                run
+            })
+            .collect()
+    }
+
+    /// Records what the cloud reported about a job the run of `session` started. A job that ended
+    /// stays as it ended, whatever arrives late. Returns whether anything changed; a session no run
+    /// has changes nothing.
+    pub fn record_cloud_job(
+        &mut self,
+        session: &SessionId,
+        report: LinkedCloudJob,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<bool, DomainError> {
+        let Some(run) = self.document.runs.iter_mut().find(|run| &run.staged.session_id == session) else {
+            return Ok(false);
+        };
+        match run.cloud_jobs.iter_mut().find(|linked| linked.job == report.job) {
+            Some(linked) if linked.state.is_terminal() || *linked == report => return Ok(false),
+            Some(linked) => *linked = report,
+            None => run.cloud_jobs.push(report),
+        }
+        run.updated_at = ctx.clock.now_utc();
+        self.persist(ctx)?;
+        Ok(true)
+    }
+
+    /// Probes every unfinished run, read-only, and says what this probe found of each.
+    fn look_up_unfinished(
+        &mut self,
+        abandoned: &BTreeSet<CloudJobId>,
+        ctx: &AutomationContext<'_>,
+    ) -> Vec<(RecoveredRun, Standing)> {
         let open: Vec<(AutomationRunId, StagedPromptRef)> = self
             .document
             .runs
@@ -397,11 +595,24 @@ impl AutomationService {
             .collect();
         open.into_iter()
             .map(|(run_id, staged)| {
-                let probe = ctx.engine.probe(&staged);
-                self.apply_probe(&run_id, probe, ctx);
-                RecoveredRun { phase: self.phase_of(&run_id), run_id }
+                let standing = self.look_up(&run_id, &staged, abandoned, ctx);
+                (RecoveredRun { phase: self.phase_of(&run_id), run_id }, standing)
             })
             .collect()
+    }
+
+    /// Probes one run, read-only, and records what the engine holds.
+    fn look_up(
+        &mut self,
+        run_id: &AutomationRunId,
+        staged: &StagedPromptRef,
+        abandoned: &BTreeSet<CloudJobId>,
+        ctx: &AutomationContext<'_>,
+    ) -> Standing {
+        let probe = ctx.engine.probe(staged);
+        let queued = probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue });
+        self.apply_probe(run_id, probe, abandoned, ctx);
+        if queued { Standing::Queued } else { Standing::Other }
     }
 
     /// The stored report of a finished run. Reads the ledger only; it takes no engine port and
@@ -462,17 +673,8 @@ impl AutomationService {
     ) -> Result<(), DomainError> {
         let busy = self.busy(id);
         let Some(task) = self.task(id) else { return Ok(()) };
-        let state = ScheduleState {
-            automation: &task.id,
-            enabled: task.enabled,
-            spec: task.schedule,
-            overlap: task.overlap,
-            catch_up: task.catch_up,
-            anchor: task.anchor,
-            next_due: task.next_due,
-        };
         let previous_due = task.next_due;
-        let decision = evaluate(&state, now, busy);
+        let decision = evaluate(&task.schedule_state(), now, busy);
         if let Some(task) = self.task_mut(id) {
             task.next_due = decision.next_due;
         }
@@ -519,10 +721,16 @@ impl AutomationService {
             let _ = ctx.engine.steer(&staged);
             probe = ctx.engine.probe(&staged);
         }
-        self.apply_probe(run_id, probe, ctx);
+        self.apply_probe(run_id, probe, &BTreeSet::new(), ctx);
     }
 
-    fn apply_probe(&mut self, run_id: &AutomationRunId, probe: StagedProbe, ctx: &AutomationContext<'_>) {
+    fn apply_probe(
+        &mut self,
+        run_id: &AutomationRunId,
+        probe: StagedProbe,
+        abandoned: &BTreeSet<CloudJobId>,
+        ctx: &AutomationContext<'_>,
+    ) {
         let Some(run) = self.run(run_id) else { return };
         let session_id = run.staged.session_id.clone();
         let next = match (probe, &run.phase) {
@@ -537,6 +745,11 @@ impl AutomationService {
                 RunPhase::Running { session_id, turn_id: None }
             }
             (StagedProbe::Running { turn }, _) => RunPhase::Running { session_id, turn_id: Some(turn) },
+            (StagedProbe::Finished { turn, outcome: TurnOutcome::Completed { .. } }, _)
+                if run.waits_for_cloud(abandoned) =>
+            {
+                run.waiting_for_cloud(Some(turn))
+            }
             (StagedProbe::Finished { outcome, .. }, _) => RunPhase::settled(outcome),
         };
         if run.phase != next {

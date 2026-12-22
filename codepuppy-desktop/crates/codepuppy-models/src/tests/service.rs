@@ -148,6 +148,33 @@ fn a_platform_model_is_offered_until_the_account_is_known_to_be_unable_to_pay() 
     assert_eq!(offered(snapshot), (false, Some(SelectedInvalidReason::NeedsLogin)));
 }
 
+/// The picker rows, the kept selection and the send say the same while the account is on its way.
+#[test]
+fn ac07_a_pending_account_refuses_nothing_in_the_rows_the_selection_or_the_send() {
+    let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    let sonnet = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
+    let verdicts = |snapshot: &Snapshot| {
+        let row = snapshot.choices.iter().find(|choice| choice.key == sonnet).unwrap().unavailable;
+        (row, snapshot.selected_invalid, snapshot.send_block)
+    };
+    let waiting = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+    // No facts of this epoch at all, then the start before the stored sign-in was read.
+    assert_eq!(verdicts(models.apply(Command::Select(sonnet.clone())).unwrap()), (None, None, waiting));
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
+    assert_eq!(verdicts(snapshot), (None, None, waiting), "nobody is asked to sign in yet");
+    // Signed in with a balance nobody read yet.
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, false))).unwrap();
+    assert_eq!(verdicts(snapshot), (None, None, None));
+    // Known: every reader names the same reason.
+    for (signed_in, reason) in [(true, SelectedInvalidReason::NeedsCredit), (false, SelectedInvalidReason::NeedsLogin)]
+    {
+        let snapshot = models.apply(Command::AccountFactsArrived(account(1, signed_in, false, true))).unwrap();
+        assert_eq!(verdicts(snapshot), (Some(reason), Some(reason), Some(SendBlockReason::Selected(reason))));
+    }
+}
+
 #[test]
 fn ac07_configured_byok_with_unready_engine_keeps_selection_and_reports_not_ready() {
     let (mut models, source) =

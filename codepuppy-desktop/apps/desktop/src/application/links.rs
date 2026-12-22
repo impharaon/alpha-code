@@ -1,8 +1,15 @@
-//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window.
+//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window. The
+//! way from a page to the account page is a link inside the desktop.
 
 use super::*;
 
 impl HostCore {
+    /// Shows the Code Puppy account page in `window`: where a membership or a wallet balance is topped
+    /// up, whichever page said that one is missing. Nothing outside the desktop is opened.
+    pub(super) fn open_account(&mut self, window: WindowId) {
+        self.switch_surface(window, Surface::Account);
+    }
+
     /// Opens the page a delivered link asks for in `window`. The folder of a chat link is looked up
     /// on this thread; one that is not a canonical absolute path changes nothing.
     pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute) -> LinkOutcome {
@@ -36,6 +43,11 @@ impl HostCore {
                 };
                 let Some((workspace, directory)) = folder.or_else(own) else { return LinkOutcome::Refused(window) };
                 self.enter_chat(window, workspace, directory, session_id.clone());
+                // A chat of an earlier start is still with the engine only.
+                let read = session_id.as_ref().map_or(Ok(()), |session| self.open_history(window, session));
+                if let (Err(error), Some(state)) = (read, self.windows.get_mut(&window)) {
+                    state.job_error = Some(error);
+                }
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
                     models_binding::append_draft(&mut self.session, &key, prompt).ok();

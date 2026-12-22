@@ -19,29 +19,37 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::proxy::DirectDialer;
 use codepuppy_platform::web_surface::{
     BackendFailure, ManagedWebSurfaceCarrier, NativeWebViewBackend, PartitionSpec, SurfacePlacement, SurfacePolicy,
     WebOrigin, WebSurfaceHandle,
 };
 use codepuppy_platform::{
-    BrowserError, BrowserOpener, CloudRouteTable, EgressProxyHost, HttpExchangePort, HttpRequest, HttpResponse,
-    HttpUrl, KeyStoreLabel, MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway,
-    PlatformCloudTransport, PlatformCredentialSealer, PlatformWorkspaceFs, ProxyFence, SecretSource, SignInClient,
-    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
+    BrowserError, BrowserOpener, CatalogSignatureVerifier, CloudRouteTable, Ed25519Verifier, EgressProxyHost,
+    HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, MasterKey, MasterKeyStore, OsMasterKeyStore,
+    OsSecretSource, PlatformAccountGateway, PlatformCloudTransport, PlatformCredentialSealer, PlatformModelCatalog,
+    PlatformWorkspaceFs, ProxyFence, PtySupervisor, SecretSource, SignInClient, SystemBrowserOpener, SystemClock,
+    SystemHttpClient, TransportFailure,
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_session::EngineControlPort;
-use codepuppy_storage::{CredentialSealer, SealError, SettingsFileStore, resolve_data_layout};
+use codepuppy_storage::{CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, resolve_data_layout};
 use codepuppy_workspace::WorkspaceFsPorts;
 
-use super::account_link::{AccountLink, SignInEndpoints};
-use super::egress::{EgressListener, EngineEgress};
+use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
+use super::connectors::{EngineConnectorLauncher, EngineConnectors};
+use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
+use super::terminals::terminals;
+use super::uploads::UploadShelf;
 use super::{
-    AccountEpochSink, Composition, CompositionError, HostEnvironment, StartOrder, boot_id_mint, compose_with_sealer,
+    AccountEpochSink, Composition, CompositionError, HostEnvironment, PlatformWriteHardening, StartOrder,
+    WalletPagePort, boot_id_mint, compose_with_sealer,
 };
+use crate::application::approval_desk::EgressDesk;
+use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
 use crate::bindings::account::{AccountGateway, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
@@ -80,17 +88,24 @@ impl HostSeams {
         read_variable: impl Fn(&str) -> Option<String>,
     ) -> Result<HostSeams, CompositionError> {
         let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
-        let sealed_key = resolve_data_layout(layout)?.path(LayoutKey::Credentials).to_path_buf();
+        let ids: Arc<dyn IdMintPort> = Arc::new(boot_id_mint(clock.as_ref()));
+        let resolved = resolve_data_layout(layout)?;
+        let sealed_key = resolved.path(LayoutKey::Credentials).to_path_buf();
+        // Names this run in the pass log. Without a random source no engine gets a way out, so there
+        // is nothing to name.
+        let mut run = [0_u8; 16];
+        OsSecretSource.fill(&mut run).ok();
+        let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
+        let egress = EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(DirectDialer), run);
         Ok(HostSeams {
-            ids: Arc::new(boot_id_mint(clock.as_ref())),
+            ids,
             clock,
             secrets: Arc::new(OsSecretSource),
             key_store: Arc::new(OsMasterKeyStore::for_host(None, Some(sealed_key))),
             http: Arc::new(SystemHttpClient::default()),
             browser: Arc::new(SystemBrowserOpener::default()),
             engine: Some(engine),
-            // The platform crate has no listener for its proxy yet.
-            egress_listener: None,
+            egress_listener: Some(egress),
             process_endpoints: process_endpoints(read_variable),
         })
     }
@@ -238,7 +253,14 @@ pub struct ProductionPorts {
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub account_link: Arc<AccountLink>,
     pub web_surfaces: Arc<dyn AccountEpochSink>,
+    pub wallet_page: Arc<dyn WalletPagePort>,
+    pub catalog_feed: Arc<dyn CatalogFeedPort>,
+    pub uploads: Arc<UploadShelf>,
     pub egress: Arc<EngineEgress>,
+    /// Runs the terminals of every window.
+    pub pty: Arc<dyn PtySupervisor>,
+    /// The published catalog, and the engine that runs connectors and signs in to them.
+    pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
     pub account_gateway: Option<Wired<dyn AccountGateway>>,
     pub credential_sealer: Option<Wired<dyn CredentialSealer>>,
@@ -342,6 +364,9 @@ impl HostEnvironment {
             process_endpoints: ports.process_endpoints,
             tier: EnvironmentTier::Prod,
             web_surfaces: Some(ports.web_surfaces),
+            wallet_page: Some(ports.wallet_page),
+            catalog_feed: Some(ports.catalog_feed),
+            uploads: ports.uploads,
             egress: Some(ports.egress),
             registration: ports
                 .registration
@@ -358,6 +383,8 @@ impl HostEnvironment {
                 let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
                 Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
             }),
+            pty: Some(ports.pty),
+            customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,
@@ -410,17 +437,26 @@ pub fn production_ports(
     let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, egress_listener, process_endpoints } =
         seams;
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
-    let browser = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
+    let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
-    let gateway = PlatformAccountGateway::new(Arc::clone(&http), browser, sign_in, sign_in_client());
+    let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
-    let cloud = PlatformCloudTransport::new(http, link.clone(), link.clone(), routes);
+    let uploads = Arc::new(UploadShelf::default());
+    let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
+    let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
     let proxy = || {
         let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
         Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
     };
     let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
+    if let Some(desk) = egress.desk() {
+        desk.send_engines_to(Arc::new(EngineDestinations {
+            account: Arc::clone(&link),
+            custom_providers: composition.custom_providers.clone(),
+            extensions: composition.runtime_snapshot.clone(),
+        }));
+    }
     let engine = engine.map(|activator| {
         activator.leave_through(Arc::clone(&egress));
         activator.call_models_as(Arc::clone(&link));
@@ -442,9 +478,23 @@ pub fn production_ports(
         let scheduled = engine.automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
         Wired::<dyn AutomationEnginePort>::of(Arc::new(scheduled))
     });
-    // Wallet pages come from the locked registry's own web origin and from nowhere else.
-    let wallet = HostEnvironment::registry()
-        .and_then(|registry| WebOrigin::parse(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str()).ok());
+    // Wallet pages and the plugin catalog come from the locked registry's own web origin and from
+    // nowhere else.
+    let web = HostEnvironment::registry()
+        .and_then(|registry| Some(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str().to_owned()));
+    let wallet = web.as_deref().and_then(|origin| WebOrigin::parse(origin).ok());
+    let connectors = engine
+        .clone()
+        .map(|engine| Arc::new(EngineConnectors::new(engine, browser, composition.runtime_snapshot.clone())));
+    let customization = CustomizationServices {
+        http,
+        catalog: web.and_then(|origin| {
+            CatalogSource::published(&origin, Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier))))
+        }),
+        authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
+        launcher: connectors
+            .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
+    };
     let web_surfaces = ManagedWebSurfaceCarrier::new(NoNativeWebViews, wallet, FIRST_EPOCH);
     ProductionPorts {
         clock,
@@ -452,9 +502,14 @@ pub fn production_ports(
         secrets,
         process_endpoints,
         diagnostics,
-        account_link: link,
         web_surfaces: Arc::new(web_surfaces),
+        wallet_page: Arc::new(gateway.clone()),
+        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
+        account_link: link,
+        uploads,
+        pty: Arc::new(terminals(composition.layout.clone(), composition.policy.clone(), Arc::clone(&egress))),
         egress,
+        customization,
         settings: composition.settings.clone(),
         account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
         credential_sealer,

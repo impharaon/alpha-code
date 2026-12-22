@@ -1,6 +1,7 @@
 //! Two-phase admission of automation runs. The staged prompt is found again by its minted message
-//! id: in the inbox while it waits, as a message once the engine took it, and its turn is over at
-//! the first idle mark after it.
+//! id: in the inbox while it waits, as a message once the engine took it. Its turn is over at an idle
+//! mark after it, once nothing the turn left in the background can wake the session again: each such
+//! wake goes on with the same turn and ends it with an idle mark of its own.
 
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
 use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, StagedPromptRef, TurnId};
@@ -11,12 +12,14 @@ use serde_json::{Value, json};
 use super::{Effect, Located, PromptRefusal, SessionRefusal};
 use crate::client::{ExchangeFailure, NotSentReason};
 use crate::connection::EngineConnectionHandle;
-use crate::connection::history::{EngineReadError, read_messages};
+use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
 use crate::session_shapes::{delivery_name, delivery_of, text};
 
 /// Marks a prompt as the start of an automation run; the desktop's session list and the engine's
 /// extension read it (docs/specs/desktop-execution-feedback/design.md).
 const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
+/// Marks a prompt the engine sent itself to go on.
+const CONTINUE_METADATA_KEY: &str = "codepuppyContinue";
 /// Messages read per page when a turn is looked for; an automation's own turn is recent.
 const PAGE: &str = "50";
 const MAX_PAGES: usize = 1_000;
@@ -72,12 +75,35 @@ fn report_of(answer: &Value) -> Option<PreviewResourceRef> {
     })
 }
 
-/// The turn `message` opened, from its messages newest first; `None` when they do not reach it.
-fn turn_probe(newest_first: &[Value], message: &MessageId) -> Option<StagedProbe> {
+/// What of a session can still go on with a turn that has an idle mark.
+#[derive(Clone, Copy)]
+struct AtWork {
+    /// Work it left in the background runs.
+    background: bool,
+    /// The engine runs the session now, or is about to.
+    session: bool,
+}
+
+/// Whether a message is what a person sent. The engine's own note to go on is none.
+fn from_a_person(message: &Value) -> bool {
+    let own = message.get("metadata").and_then(|metadata| metadata.get(CONTINUE_METADATA_KEY));
+    text(message, "type") == Some("user") && own.and_then(Value::as_bool) != Some(true)
+}
+
+/// The turn `message` opened, from its messages newest first; `None` when they do not reach it. It
+/// goes to the next thing a person sent and ended the way its last idle mark says. A person who
+/// steered it before its first one is part of it.
+fn turn_probe(newest_first: &[Value], message: &MessageId, at_work: AtWork) -> Option<StagedProbe> {
     let opened = newest_first.iter().position(|entry| text(entry, "id") == Some(message.as_str()))?;
     let after = || newest_first.iter().take(opened).rev();
     let turn = TurnId::new(message.as_str()).ok()?;
-    let Some(ended) = after().position(|entry| text(entry, "type") == Some("idle")) else {
+    let is_idle = |entry: &Value| text(entry, "type") == Some("idle");
+    let next = after().position(from_a_person);
+    let own = next.unwrap_or(opened);
+    let last = after().take(own).enumerate().rfind(|(_, entry)| is_idle(entry)).map(|(at, _)| at);
+    // What runs in a session a person went on with may be the later turn.
+    let goes_on = at_work.background || (at_work.session && next.is_none());
+    let Some(ended) = last.or_else(|| after().position(is_idle)).filter(|_| !goes_on) else {
         return Some(StagedProbe::Running { turn });
     };
     let idle = after().nth(ended)?;
@@ -102,14 +128,22 @@ fn turn_probe(newest_first: &[Value], message: &MessageId) -> Option<StagedProbe
 }
 
 impl EngineConnectionHandle {
-    /// Where the turn of a delivered prompt stands.
+    /// Where the turn of a delivered prompt stands. What runs is read before the messages: work that
+    /// ends in the background wakes the session before it leaves the list of running jobs, and a
+    /// session that has come to rest wrote its idle mark before. A stopped run waits for neither.
     fn read_turn(&self, staged: &StagedPromptRef) -> Result<StagedProbe, EngineReadError> {
+        let session = &staged.session_id;
+        let at_work = if self.was_stopped(&staged.message_id) {
+            AtWork { background: false, session: read_active(self, session)? }
+        } else {
+            AtWork { background: read_background(self, session)?, session: read_active(self, session)? }
+        };
         let mut messages = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
-            let (page, next) = read_messages(self, &staged.session_id, PAGE, cursor.as_deref())?;
+            let (page, next) = read_messages(self, session, PAGE, cursor.as_deref())?;
             messages.extend(page);
-            if let Some(probe) = turn_probe(&messages, &staged.message_id) {
+            if let Some(probe) = turn_probe(&messages, &staged.message_id, at_work) {
                 return Ok(probe);
             }
             cursor = next;
@@ -159,6 +193,7 @@ impl AutomationEnginePort for EngineConnectionHandle {
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
         let message = &staged.message_id;
         settle(self.cancel_item(&staged.session_id, message.as_str()), message)?;
+        self.run_was_stopped(message);
         // The engine accepts withdrawing an item it already took, so what is left decides.
         match self.probe(staged) {
             StagedProbe::Absent | StagedProbe::Finished { .. } => Ok(()),

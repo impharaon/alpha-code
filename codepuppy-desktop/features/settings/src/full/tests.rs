@@ -75,12 +75,19 @@ fn props(section: SettingsSectionTab) -> ViewProps {
             text: String::from("偏好简洁的中文回答"),
             candidates: Vec::new(),
         },
+        capability: Some(CapabilityDocumentView {
+            status: CapabilityDocumentStatus::Edited,
+            text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
+        }),
+        clearing: false,
+        needs_credit: true,
         theme: ThemeChoice::Dark,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
         new_chat_options: vec![ModelOption {
             reference: String::from("deepseek-byok/deepseek-chat"),
             name: String::from("deepseek-chat"),
+            unavailable: None,
         }],
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
         shortcuts,
@@ -191,7 +198,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
                     SettingsTextField::Font(FontSlot::Sans) => Some("appearance.sans"),
                     SettingsTextField::Font(FontSlot::Mono) => Some("appearance.mono"),
                     SettingsTextField::Font(FontSlot::Terminal) => Some("appearance.terminal"),
-                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory => None,
+                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory | SettingsTextField::Capability => None,
                 })
                 .collect();
             changed.sort_unstable();
@@ -205,6 +212,10 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::DismissMemoryCandidate(_)
         | A::SetEndpoint(..)
         | A::ResetEndpoints
+        | A::SaveCapability(_)
+        | A::OpenAccount
+        | A::ClearCredentials
+        | A::ClearData
         | A::Repair => return None,
     };
     Some(vec![field])
@@ -233,20 +244,45 @@ fn intents(node: &Node, out: &mut Vec<(UiIntent, bool)>) {
 struct Window {
     node: Node,
     locale: Locale,
+    font_size: u32,
     intents: Vec<UiIntent>,
 }
 
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
-    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), window.font_size);
     let catalog = I18nCatalog::new(window.locale);
     render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
         w.intents.push(intent);
     })
 }
 
+#[test]
+fn the_default_model_that_cannot_be_used_says_why_and_stays_choosable() {
+    use codepuppy_contracts::models::SelectedInvalidReason as Reason;
+
+    let badge = |unavailable| {
+        let mut props = props_for(SettingsSectionTab::Models);
+        props.new_chat_options[0].unavailable = unavailable;
+        props.settings.as_mut().unwrap().models.new_chat = props.new_chat_options[0].reference.clone();
+        assert!(intent_action(&props, UiIntent::Choose { listbox: NEW_CHAT_KEY, index: 1 }).is_some());
+        match view(&props).find(NEW_CHAT_UNAVAILABLE_KEY) {
+            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some(*message),
+            _ => None,
+        }
+    };
+    assert_eq!(badge(None), None);
+    for reason in [Reason::NeedsLogin, Reason::NeedsCredit, Reason::ProviderGone] {
+        assert_eq!(badge(Some(reason)), Some(Message::selected_invalid(reason).key()));
+    }
+}
+
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
-    let mut rt =
-        Runtime::new(Window { node, locale, intents: Vec::new() }, window_view, (960.0, 2400.0), Env::new(false, 2.0));
+    runtime_at(node, locale, 14)
+}
+
+fn runtime_at(node: Node, locale: Locale, font_size: u32) -> Runtime<Window> {
+    let window = Window { node, locale, font_size, intents: Vec::new() };
+    let mut rt = Runtime::new(window, window_view, (960.0, 2400.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt
 }
@@ -629,6 +665,13 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
+        // The clears and the capability document do not depend on the preferences.
+        assert!(matches!(tree.find("settings/clear-data"), Some(Node::Button { enabled: true, .. })));
+        assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
+        props.section = SettingsSectionTab::Permissions;
+        let tree = view(&props);
+        assert!(tree.find("settings/auto-approve").is_none());
+        assert!(tree.find("settings/capability-text").is_some());
         props.section = SettingsSectionTab::Appearance;
         let tree = view(&props);
         assert!(tree.find("settings/theme").is_some(), "the window theme stays available");
@@ -757,4 +800,134 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
     );
     assert_eq!(SettingsTextField::from_key("settings/keybind-theme"), None, "a shortcut row is read-only");
     assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}
+
+#[test]
+fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
+    let mut props = props(SettingsSectionTab::General);
+    for (key, command, action) in [
+        ("settings/clear-credentials", "settings.clear.credentials", FeatureAction::ClearCredentials),
+        ("settings/clear-data", "settings.clear.data", FeatureAction::ClearData),
+    ] {
+        props.clearing = false;
+        let Some(Node::Button { command: raised, enabled: true, .. }) = view(&props).find(key).cloned() else {
+            panic!("{key} is no enabled button")
+        };
+        assert_eq!((raised, intent_action(&props, UiIntent::Command(raised))), (command, Some(action)));
+        props.clearing = true;
+        assert!(matches!(view(&props).find(key), Some(Node::Button { enabled: false, .. })), "{key}");
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
+    }
+    let mut rt = runtime(view(&ViewProps { clearing: false, ..props }), Locale::ZhCn);
+    let named = |key| element(&rt, key).label;
+    assert_eq!(named("settings/clear-credentials").as_deref(), Some("清除登录凭据"));
+    assert_eq!(named("settings/clear-data").as_deref(), Some("重置本地应用数据"));
+    let (x, y) = rt.find("settings/clear-data").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.intents, [UiIntent::Command("settings.clear.data")]);
+}
+
+#[test]
+fn a_model_without_credit_is_explained_and_leads_to_the_code_puppy_account() {
+    let mut props = props(SettingsSectionTab::Models);
+    // The reason and the way out do not depend on the preferences being readable.
+    for settings in [props.settings.clone(), None] {
+        props.settings = settings;
+        let tree = view(&props);
+        let Some(Node::Alert { message, .. }) = tree.find("settings/models-needs-credit") else { panic!("no reason") };
+        assert!(I18nCatalog::new(Locale::ZhCn).text_or_key(message).contains("Code Puppy 账户"));
+        let Some(Node::Button { command, enabled: true, .. }) = tree.find("settings/models-open-account") else {
+            panic!("no way to the account")
+        };
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), Some(FeatureAction::OpenAccount));
+    }
+    props.needs_credit = false;
+    assert!(view(&props).find("settings/models-needs-credit").is_none());
+    assert_eq!(intent_action(&props, UiIntent::Command("account.open")), None);
+}
+
+#[test]
+fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_read() {
+    use CapabilityDocumentStatus as Status;
+    let mut props = props(SettingsSectionTab::Permissions);
+    let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.capability.apply"));
+    let typed = props.capability.clone().unwrap().text;
+    for (status, editable, saves) in [
+        (Status::Stored, true, false),
+        (Status::Edited, true, true),
+        (Status::Saving, false, false),
+        (Status::Unavailable, false, false),
+    ] {
+        props.capability.as_mut().unwrap().status = status;
+        assert_eq!(props.editable(SettingsTextField::Capability), editable, "{status:?}");
+        assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
+        let tree = view(&props);
+        let unavailable = tree.find("settings/capability-unavailable").is_some();
+        assert_eq!(unavailable, status == Status::Unavailable, "{status:?}");
+        assert!(
+            matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
+        );
+    }
+    assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
+    // A page without an editor offers none.
+    props.capability = None;
+    assert!(view(&props).find("settings/capability-text").is_none());
+    assert_eq!((save(&props), props.editable(SettingsTextField::Capability)), (None, false));
+}
+
+#[test]
+fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
+    for tab in SettingsSectionTab::ALL {
+        let mut props = props(tab);
+        props.memory.candidates = vec![MemoryCandidateView {
+            id: String::from("mem_a"),
+            text: String::from("提交前先跑测试，再核对每一项改动，最后写清楚为什么要改"),
+        }];
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            for font_size in [8, 14, 72] {
+                let rt = runtime_at(view(&props), locale, font_size);
+                let outside: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|info| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > 960.5)
+                    .map(|info| (info.role, info.key, info.text, info.rect))
+                    .collect();
+                assert!(outside.is_empty(), "{tab:?} {locale:?} at {font_size}: {outside:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_section_that_is_not_shown_is_neither_drawn_nor_read_nor_reached_by_keyboard() {
+    let controls = |tab| {
+        let rt = runtime(view(&props(tab)), Locale::ZhCn);
+        let shown = rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role) && info.role != "tab");
+        shown.filter_map(|info| info.key).collect::<std::collections::BTreeSet<_>>()
+    };
+    for tab in SettingsSectionTab::ALL {
+        let own = controls(tab);
+        let mut rt = runtime(view(&props(tab)), Locale::ZhCn);
+        let mut focused = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+            rt.frame(1.0 / 60.0);
+            focused.extend(rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key));
+        }
+        let read = rt.accessibility_tree();
+        for other in SettingsSectionTab::ALL.into_iter().filter(|other| *other != tab) {
+            for hidden in controls(other).difference(&own) {
+                assert!(rt.find(hidden).is_none(), "{tab:?} draws {hidden} of {other:?}");
+                assert!(!focused.contains(hidden), "{tab:?} focuses {hidden} of {other:?}");
+                let said = read.nodes.iter().any(|(_, node)| node.author_id() == Some(hidden.as_str()));
+                assert!(!said, "{tab:?} reads {hidden} of {other:?}");
+            }
+        }
+        // Every section can be used without a pointer.
+        assert!(focused.iter().any(|key| own.contains(key)), "{tab:?} has no control Tab reaches: {focused:?}");
+    }
 }

@@ -23,7 +23,9 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
-use codepuppy_platform::{OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_platform::{
+    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
+};
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
@@ -40,20 +42,26 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::DesktopHost;
-use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
+use crate::application::extensions_host::CustomizationServices;
+use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod connectors;
 pub mod egress;
 pub mod engine;
 pub mod local;
 pub mod managed_engine;
+mod pinned_files;
 pub mod production;
 pub mod profiles;
+mod terminals;
+pub mod uploads;
 
-use self::account_link::AccountLink;
+use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
@@ -238,6 +246,9 @@ impl Composition {
             process_endpoints,
             tier,
             web_surfaces,
+            wallet_page,
+            catalog_feed,
+            uploads,
             egress,
             registration,
             settings,
@@ -248,6 +259,8 @@ impl Composition {
             preview_authority,
             engine,
             workspace_fs,
+            pty,
+            customization,
             preview_reader,
             account_link,
             diagnostics,
@@ -258,6 +271,8 @@ impl Composition {
         let preview_reader = preview_reader.or_else(|| {
             preview_authority.is_none().then(|| Arc::new(workspace_file_reader()) as Arc<dyn PreviewReadPort>)
         });
+        let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
+        let engines = engine.clone();
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -276,6 +291,9 @@ impl Composition {
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
             web_surfaces,
+            wallet_page,
+            catalog_feed,
+            uploads,
             egress,
             engine_generation,
             engine_control,
@@ -288,6 +306,7 @@ impl Composition {
             preview_reader,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
+            pty,
             account_link,
             diagnostics,
             start,
@@ -300,7 +319,19 @@ impl Composition {
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
         };
-        DesktopHost::assemble(parts, config)
+        let host = DesktopHost::assemble(parts, config);
+        host.connect_capability_editor(self.capability_service());
+        if let Some(engines) = engines {
+            engines.answer_with(host.sidecar_answers());
+        }
+        if let Some(desk) = egress_desk {
+            host.serve_egress(desk);
+        }
+        if let Some(services) = customization {
+            // Refused only by a lane that is full, and no lane of a new host is.
+            host.connect_customization(services).ok();
+        }
+        host
     }
 }
 
@@ -313,6 +344,18 @@ pub trait AccountEpochSink: Send + Sync {
 impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
         self.on_account_epoch_changed(epoch)
+    }
+}
+
+/// Shows the wallet page of the signed-in account's website.
+pub trait WalletPagePort: Send + Sync {
+    /// Opens it in the user's browser. Never called from a frame.
+    fn open_wallet_page(&self) -> Result<(), GatewayError>;
+}
+
+impl WalletPagePort for PlatformAccountGateway {
+    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+        Self::open_wallet_page(self)
     }
 }
 
@@ -345,6 +388,12 @@ pub struct HostEnvironment {
     pub tier: EnvironmentTier,
     /// The web surface carrier whose wallet sessions belong to one account epoch.
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    /// Shows the wallet; `None` says that it is not available.
+    pub wallet_page: Option<Arc<dyn WalletPagePort>>,
+    /// Where the platform's model catalog comes from; `None` leaves the one of the last run.
+    pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    /// The files being uploaded, where the cloud transport looks for them.
+    pub uploads: Arc<UploadShelf>,
     /// The engines' egress proxies, fenced by account epoch and engine generation.
     pub egress: Option<Arc<EngineEgress>>,
     /// Registration facts standing in for this data root's engine models file (an engine replay);
@@ -371,6 +420,11 @@ pub struct HostEnvironment {
     pub engine: Option<Arc<LazyEngine>>,
     /// How a chosen directory becomes a workspace; `None` takes its spelling as it is.
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
+    /// What runs terminals; `None` leaves every terminal not running.
+    pub pty: Option<Arc<dyn PtySupervisor>>,
+    /// What the Customization Center needs from outside this process; `None` refuses what needs it
+    /// by name.
+    pub customization: Option<CustomizationServices>,
     /// Reads the bytes of what the preview authority granted; `None` reads the host's own workspace
     /// files and leaves the grants of an injected authority to its adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
@@ -395,6 +449,9 @@ impl HostEnvironment {
             process_endpoints: process_endpoints(read_variable),
             tier: EnvironmentTier::Prod,
             web_surfaces: None,
+            wallet_page: None,
+            catalog_feed: None,
+            uploads: Arc::default(),
             egress: None,
             registration: None,
             settings: None,
@@ -405,6 +462,8 @@ impl HostEnvironment {
             preview_authority: None,
             engine: None,
             workspace_fs: None,
+            pty: None,
+            customization: None,
             preview_reader: None,
             account_link: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
@@ -450,6 +509,9 @@ pub(crate) struct HostParts {
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    pub wallet_page: Option<Arc<dyn WalletPagePort>>,
+    pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    pub uploads: Arc<UploadShelf>,
     pub egress: Option<Arc<EngineEgress>>,
     pub engine_generation: EngineGeneration,
     pub engine_control: Option<Arc<dyn EngineControlPort>>,
@@ -466,6 +528,7 @@ pub(crate) struct HostParts {
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
+    pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,

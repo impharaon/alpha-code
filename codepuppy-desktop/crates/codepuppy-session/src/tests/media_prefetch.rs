@@ -197,3 +197,62 @@ fn a_definite_refusal_does_not_count_as_sent_so_removal_still_cancels() {
         [SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x05), job_id: None })]
     );
 }
+
+fn start(byte: u8, attachment: &AttachmentRef, kind: MediaKind) -> SessionEffect {
+    let url = attachment.url.clone();
+    SessionEffect::Prefetch(PrefetchEffect::Start { key: prefetch(byte), kind, url })
+}
+
+#[test]
+fn a_file_is_on_the_draft_while_it_is_read_and_its_digest_starts_the_transcript_where_the_draft_is_by_then() {
+    let mut sessions = SessionService::new();
+    let slot = key(1, None);
+    let read = |content| Command::AttachmentRead { key: key(1, None), url: video().url, content };
+    sessions.apply(Command::AttachUnread { key: slot.clone(), attachment: video() }).unwrap();
+    assert_eq!(sessions.snapshot().drafts[&slot].attachments, [video()], "it is attached before it was read");
+    assert!(sessions.snapshot().media.is_reading(&slot, &video().url));
+    assert!(sessions.take_effects().is_empty());
+
+    // The new chat becomes a session meanwhile: what was attached since moves along.
+    let session = codepuppy_contracts::entities::SessionId::new("ses_1").unwrap();
+    let bound = key(1, Some("ses_1"));
+    sessions.bind_submissions(&slot, &session);
+    assert!(!sessions.snapshot().drafts.contains_key(&slot));
+    sessions.apply(read(Some(digest(0x06)))).unwrap();
+    assert_eq!(sessions.take_effects(), [start(0x06, &video(), MediaKind::Video)]);
+    assert!(!sessions.snapshot().media.is_reading(&bound, &video().url));
+    assert!(sessions.snapshot().media.held_by(&bound, &video().url).is_some());
+
+    // A file taken off the draft before it was read starts nothing.
+    sessions.apply(Command::RemoveDraftAttachment { key: bound.clone(), url: video().url }).unwrap();
+    sessions.take_effects();
+    sessions.apply(Command::AttachUnread { key: slot.clone(), attachment: video() }).unwrap();
+    sessions.apply(Command::RemoveDraftAttachment { key: slot, url: video().url }).unwrap();
+    sessions.apply(read(Some(digest(0x07)))).unwrap();
+    assert!(sessions.take_effects().is_empty() && sessions.snapshot().media.entries().next().is_none());
+}
+
+#[test]
+fn a_transcript_under_way_follows_its_draft_into_the_session_a_new_chat_became() {
+    let mut sessions = SessionService::new();
+    let slot = key(1, None);
+    attach(&mut sessions, &slot, audio(), 0x08);
+    sessions.take_effects();
+    sessions.bind_submissions(&slot, &codepuppy_contracts::entities::SessionId::new("ses_1").unwrap());
+    sessions.apply(Command::DiscardDraft { key: slot }).unwrap();
+    assert!(sessions.take_effects().is_empty(), "the transcript is not cancelled");
+    assert!(sessions.snapshot().media.held_by(&key(1, Some("ses_1")), &audio().url).is_some());
+}
+
+#[test]
+fn a_file_attached_again_with_other_content_lets_go_of_its_earlier_transcript() {
+    let mut sessions = SessionService::new();
+    let a = key(1, Some("ses_1"));
+    attach(&mut sessions, &a, video(), 0x09);
+    sessions.take_effects();
+    attach(&mut sessions, &a, video(), 0x0a);
+    let cancelled = SessionEffect::Prefetch(PrefetchEffect::Cancel { key: prefetch(0x09), job_id: None });
+    assert_eq!(sessions.take_effects(), [cancelled, start(0x0a, &video(), MediaKind::Video)]);
+    let (held, _) = sessions.snapshot().media.held_by(&a, &video().url).unwrap();
+    assert_eq!(held, &prefetch(0x0a), "the transcript bound to the send is of the file as it is now");
+}

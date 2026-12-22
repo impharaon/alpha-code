@@ -14,12 +14,13 @@ use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId, ReasoningVariantId,
 };
+use codepuppy_contracts::primitives::LeaseGeneration;
 
-use crate::catalog_wire::ModelTraitsIndex;
-use crate::custom_providers::{CustomProviderError, CustomProvidersV1};
+use crate::catalog_wire::{ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, model_traits_index};
+use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
-    ModelCatalog, ModelResolveCtx, PreflightCtx, check_selected_model, model_choices, model_variants,
-    preflight_block_reason, resolve_default_model, send_verdict,
+    ModelCatalog, ModelResolveCtx, PreflightCtx, model_choices, model_variants, preflight_block_reason,
+    resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
@@ -35,6 +36,14 @@ pub struct AccountFacts {
     pub verified: bool,
 }
 
+impl AccountFacts {
+    /// Whether it is known if someone is signed in. Signed out and not verified is the start, before
+    /// the stored sign-in was read.
+    const fn sign_in_known(&self) -> bool {
+        self.logged_in || self.verified
+    }
+}
+
 /// Catalog and key facts merged on the input side.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogFacts {
@@ -46,6 +55,24 @@ pub struct CatalogFacts {
     pub local_keyed_byok_providers: Vec<ProviderId>,
 }
 
+impl CatalogFacts {
+    /// These facts with `platform` as the platform catalog, whether it was just fetched or read back.
+    /// Everything else stays: a platform catalog names neither the default model (its pricing basis is
+    /// not one, #679) nor a direct provider or its key.
+    pub fn with_platform(&self, platform: &PlatformCatalogV4) -> CatalogFacts {
+        let current = self.catalog.clone().unwrap_or_default();
+        let assembled = assemble_model_catalog(current.default_platform_model, Some(platform), None);
+        CatalogFacts {
+            platform_provider_id: self
+                .platform_provider_id
+                .clone()
+                .or_else(|| ProviderId::new(PLATFORM_PROVIDER_ID).ok()),
+            catalog: Some(ModelCatalog { byok_providers: current.byok_providers, ..assembled }),
+            ..self.clone()
+        }
+    }
+}
+
 /// Owns the models state for one application instance.
 pub struct ModelsService {
     source: Box<dyn RegistrationSource>,
@@ -55,6 +82,8 @@ pub struct ModelsService {
     traits: ModelTraitsIndex,
     custom: Option<CustomProvidersV1>,
     requested_variant: Option<ReasoningVariantId>,
+    /// The engine that had read the endpoint list before the user last changed what an endpoint is.
+    outdated_engine: Option<LeaseGeneration>,
     snapshot: Snapshot,
 }
 
@@ -68,12 +97,24 @@ impl ModelsService {
             traits: ModelTraitsIndex::default(),
             custom: None,
             requested_variant: None,
+            outdated_engine: None,
             snapshot: Snapshot::initial(account_epoch),
         }
     }
 
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// A changed endpoint list was saved while `engine`, if any, had started: an engine reads the list
+    /// when it starts, so this one goes on with the endpoints as they were.
+    pub const fn endpoints_saved_after(&mut self, engine: Option<LeaseGeneration>) {
+        self.outdated_engine = engine;
+    }
+
+    /// The engine that does not know the custom endpoints as they are now. A later one does.
+    pub const fn outdated_engine(&self) -> Option<LeaseGeneration> {
+        self.outdated_engine
     }
 
     /// The current facts resolved for one explicit choice and requested variant, read-only. Windows
@@ -88,12 +129,7 @@ impl ModelsService {
         let reference = selected.map(ModelKey::engine_ref);
         let platform = self.catalog.platform_provider_id.as_ref();
         let custom = self.custom.as_ref();
-        let verified = account.is_some_and(|account| account.verified);
-        let selected_invalid = reference.as_ref().and_then(|reference| {
-            // A platform selection is suspended only on a verified account value.
-            let unverified_platform = Some(&reference.provider_id) == platform && !verified;
-            if unverified_platform { None } else { check_selected_model(reference, &ctx).err() }
-        });
+        let selected_invalid = reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err());
         let (default, preflight) = match account {
             // Nothing account-dependent is decided before the facts of this epoch arrive.
             None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
@@ -101,6 +137,15 @@ impl ModelsService {
                 let default = resolve_default_model(&ctx);
                 let target = reference.clone().or_else(|| default_ref(&default));
                 let preflight = preflight_block_reason(target.as_ref(), &self.preflight_ctx(account));
+                let preflight = preflight.map(|reason| match reason {
+                    // Nobody is asked to sign in while the stored sign-in is still being read.
+                    PreflightBlockReason::PlatformNeedsLogin | PreflightBlockReason::NothingUsable
+                        if !account.sign_in_known() =>
+                    {
+                        PreflightBlockReason::NotReady
+                    }
+                    reason => reason,
+                });
                 (default, preflight)
             }
         };
@@ -166,6 +211,10 @@ impl ModelsService {
                 self.account = Some(facts);
             }
             Command::CatalogChanged(catalog) => self.catalog = catalog,
+            Command::PlatformCatalogArrived(platform) => {
+                self.catalog = self.catalog.with_platform(&platform);
+                self.traits.platform = model_traits_index(Some(&platform), None).platform;
+            }
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
             Command::SelectVariant(variant) => self.requested_variant = variant,
             Command::ModelTraitsChanged(traits) => self.traits = traits,

@@ -1,20 +1,68 @@
 //! Frame projection: what one window draws now, recorded as what it showed.
 
 use super::*;
+use crate::windows::PresentedWorkspace;
+
+/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only
+/// what became of a prompt that left; the models page has a notice of its own for this.
+fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
+    let stopped = (state.summary.surface == Surface::Conversation).then(|| models::stopped_send(state, models))??;
+    match stopped {
+        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
+        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+        SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+    }
+}
 
 impl HostCore {
-    /// The page of `window`; `models` is its own resolution ([`HostCore::window_models`]).
-    pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot, models: &ModelsSnapshot) -> Option<Node> {
+    /// The page of `window` and, of the workspace page, what it is drawn from; `models` is its own
+    /// resolution ([`HostCore::window_models`]).
+    fn page(
+        &self,
+        window: WindowId,
+        settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
+    ) -> Option<(Node, Option<PresentedWorkspace>)> {
         let state = self.windows.get(&window)?;
-        Some(match state.summary.surface {
+        let mut workspace = None;
+        let mut page = match state.summary.surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
             Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
-            Surface::Workspace => feature_workspace::view(&self.workspace_page_props(window, state)),
+            Surface::Workspace => {
+                let props = self.workspace_page_props(window, state);
+                let page = feature_workspace::view(&props);
+                let shown = state.chat.as_ref().map(|chat| chat.workspace.clone());
+                workspace = Some(PresentedWorkspace { workspace: shown, props });
+                page
+            }
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
             Surface::Settings => feature_settings::view(&self.settings_props(state, settings)),
             Surface::Account => feature_account::view(&self.account_props(settings)),
-        })
+        };
+        if let Some((field, preedit)) = &state.page_composing {
+            show_composition(&mut page, field, preedit);
+        }
+        Some((page, workspace))
+    }
+}
+
+/// Shows the input method's open composition after the text of the editable field keyed `field`.
+fn show_composition(node: &mut Node, field: &str, composition: &str) {
+    match node {
+        Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
+            children.iter_mut().for_each(|child| show_composition(child, field, composition));
+        }
+        Node::Textbox { key, preedit, .. } if *key == field => *preedit = Some(composition.to_owned()),
+        Node::TextInput { key, label_message, value, editable: true, .. } if *key == field => {
+            *node = Node::Textbox {
+                key,
+                message: label_message,
+                value: std::mem::take(value),
+                preedit: Some(composition.to_owned()),
+            };
+        }
+        _ => {}
     }
 }
 
@@ -23,7 +71,7 @@ impl DesktopHost {
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.page(window, &settings, &core.window_models(window))
+        core.page(window, &settings, &core.window_models(window)).map(|(page, _)| page)
     }
 }
 
@@ -66,19 +114,18 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let failure = core.windows.get(&window).and_then(|state| state.job_error.as_ref());
         let models = core.window_models(window);
-        let status = status_binding::view(&status_binding::summary(&models, &settings), failure);
-        let page = core.page(window, &settings, &models);
+        let state = core.windows.get(&window);
+        let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
+        let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
+        let (page, workspace) = core.page(window, &settings, &models).unzip();
         let generation = core.generation;
         let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);
         let published_epoch = core.account.published_epoch;
         let approval = core
             .windows
             .get(&window)
-            .and_then(|state| state.chat.as_ref())
-            .and_then(|chat| chat.session.as_ref())
-            .and_then(|session| core.approvals.view.first_for(session))
+            .and_then(|state| core.approvals.view.shown_in(state))
             .map(PendingApproval::presented);
         let Some(state) = core.windows.get_mut(&window) else {
             let theme = DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size);
@@ -99,6 +146,7 @@ impl DesktopHost {
             page: page.clone(),
             status: status.clone(),
             approval,
+            workspace: workspace.flatten().map(Arc::new),
         });
         state.rendered_generation = generation;
         Frame::Open(Box::new(OpenFrame { summary, theme, page, status, account_epoch }))

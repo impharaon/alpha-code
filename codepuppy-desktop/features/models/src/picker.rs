@@ -14,6 +14,7 @@ use codepuppy_ui::{
 };
 
 use crate::Readiness;
+use crate::form::{CustomProviderForm, EndpointProtocol, form_intent_action, view_form};
 
 /// Accessibility key of the search field; the shell routes typed text to it while focused and
 /// turns each edit into [`PickerAction::SetSearchQuery`] with [`edit_search`].
@@ -62,9 +63,35 @@ const GROUPS: [Group; 3] = [
     },
 ];
 
-/// The two per-endpoint buttons of a custom endpoint list: toggle, then remove.
-const TOGGLE_PART: &str = "toggle";
-const REMOVE_PART: &str = "remove";
+/// A button every endpoint of the custom endpoint lists has.
+#[derive(Clone, Copy)]
+enum RowButton {
+    Edit,
+    Toggle,
+    Remove,
+}
+
+impl RowButton {
+    /// In the order they are drawn, which is how a press names them.
+    const ALL: [RowButton; 3] = [Self::Edit, Self::Toggle, Self::Remove];
+
+    const fn part(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Toggle => "toggle",
+            Self::Remove => "remove",
+        }
+    }
+
+    const fn message(self, enabled: bool) -> Message {
+        match self {
+            Self::Edit => Message::ModelsCustomEdit,
+            Self::Toggle if enabled => Message::CustomizationDisable,
+            Self::Toggle => Message::CustomizationEnable,
+            Self::Remove => Message::ModelsCustomRemove,
+        }
+    }
+}
 
 /// One model as the models domain decided it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +141,8 @@ pub struct PickerProps {
     pub send_block: Option<SendBlockReason>,
     pub recovery: Option<RecoveryLink>,
     pub custom_providers: Vec<CustomProviderRow>,
+    /// The custom endpoint the window is adding or editing.
+    pub form: Option<CustomProviderForm>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +151,14 @@ pub enum PickerAction {
     /// `None` asks for the model's default level.
     SelectVariant(Option<ReasoningVariantId>),
     SetSearchQuery(String),
+    /// Opens the form for a new endpoint.
     AddCustomProvider,
+    /// Opens the form with what is stored of this endpoint.
+    EditCustomProvider(ProviderId),
+    SetCustomProviderProtocol(EndpointProtocol),
+    SaveCustomProvider,
+    /// Closes the form and forgets what was typed into it.
+    CancelCustomProvider,
     ToggleCustomProvider {
         provider_id: ProviderId,
         enabled: bool,
@@ -209,53 +245,45 @@ fn variant_node(props: &PickerProps) -> Node {
     Node::Tabs { key: VARIANT_KEY, label_message: Message::ModelsVariantLabel.key(), tabs }
 }
 
-fn recovery_node(link: RecoveryLink) -> Node {
+/// The button of `link`, keyed `key`. The shell opens the account page for either command.
+pub(crate) const fn recovery_node(key: &'static str, link: RecoveryLink) -> Node {
     let command = match link {
         RecoveryLink::SignIn => Command::AccountSignIn,
         RecoveryLink::OpenAccount => Command::SurfaceAccount,
     };
-    Node::Button { key: RECOVERY_KEY, message: command.label().key(), command: command.id_str(), enabled: true }
+    Node::Button { key, message: command.label().key(), command: command.id_str(), enabled: true }
 }
 
-fn custom_list(key: &'static str, label: Message, toggle: Message, rows: Vec<String>) -> Node {
-    Node::ActionList {
+/// The endpoints that are switched on, or the ones that are not; `None` without any.
+fn custom_list(props: &PickerProps, enabled: bool) -> Option<Node> {
+    let entries: Vec<String> = custom_rows(props, enabled).map(|row| row.display_name.clone()).collect();
+    let (key, label) = if enabled {
+        (CUSTOM_ENABLED_KEY, Message::ModelsCustomEnabled)
+    } else {
+        (CUSTOM_DISABLED_KEY, Message::ModelsCustomDisabled)
+    };
+    let button = |button: RowButton| ActionListButton { part: button.part(), message: button.message(enabled).key() };
+    (!entries.is_empty()).then(|| Node::ActionList {
         key,
         label_message: label.key(),
-        buttons: vec![
-            ActionListButton { part: TOGGLE_PART, message: toggle.key() },
-            ActionListButton { part: REMOVE_PART, message: Message::ModelsCustomRemove.key() },
-        ],
-        entries: rows,
+        buttons: RowButton::ALL.into_iter().map(button).collect(),
+        entries,
         enabled: true,
-    }
+    })
 }
 
 fn custom_section(props: &PickerProps) -> Node {
-    let mut children = Vec::new();
-    let enabled: Vec<String> = custom_rows(props, true).map(|row| row.display_name.clone()).collect();
-    if !enabled.is_empty() {
-        children.push(custom_list(
-            CUSTOM_ENABLED_KEY,
-            Message::ModelsCustomEnabled,
-            Message::CustomizationDisable,
-            enabled,
-        ));
-    }
-    let disabled: Vec<String> = custom_rows(props, false).map(|row| row.display_name.clone()).collect();
-    if !disabled.is_empty() {
-        children.push(custom_list(
-            CUSTOM_DISABLED_KEY,
-            Message::ModelsCustomDisabled,
-            Message::CustomizationEnable,
-            disabled,
-        ));
-    }
-    children.push(Node::Button {
-        key: CUSTOM_ADD_KEY,
-        message: Message::ModelsCustomAdd.key(),
-        command: ADD_CUSTOM_PROVIDER_COMMAND,
-        enabled: true,
-    });
+    let mut children: Vec<Node> = [true, false].into_iter().filter_map(|enabled| custom_list(props, enabled)).collect();
+    // The open form takes the place of the button that opens one.
+    children.push(props.form.as_ref().map_or(
+        Node::Button {
+            key: CUSTOM_ADD_KEY,
+            message: Message::ModelsCustomAdd.key(),
+            command: ADD_CUSTOM_PROVIDER_COMMAND,
+            enabled: true,
+        },
+        view_form,
+    ));
     Node::Section { key: CUSTOM_SECTION_KEY, title_message: Message::ModelsSourceCustom.key(), children }
 }
 
@@ -300,7 +328,7 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
     if let Some(reason) = props.send_block {
         children.push(Node::Alert { key: BLOCKED_KEY, message: Message::send_block(reason).key() });
         if let Some(link) = props.recovery {
-            children.push(recovery_node(link));
+            children.push(recovery_node(RECOVERY_KEY, link));
         }
     }
     children.push(custom_section(props));
@@ -311,6 +339,9 @@ pub(crate) fn view_picker(props: &PickerProps) -> Node {
 /// (the recovery button's sign-in and account commands are the shell's). Callers outside this
 /// feature reach it through [`crate::intent_action`], as [`crate::FeatureAction::Picker`].
 pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Option<PickerAction> {
+    if let Some(action) = props.form.as_ref().and_then(|form| form_intent_action(form, intent)) {
+        return Some(action);
+    }
     match intent {
         UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::AddCustomProvider),
         UiIntent::Command(_) => None,
@@ -322,12 +353,12 @@ pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Opt
         },
         UiIntent::Choose { listbox, index } if listbox == CUSTOM_ENABLED_KEY || listbox == CUSTOM_DISABLED_KEY => {
             let enabled = listbox == CUSTOM_ENABLED_KEY;
-            let row = custom_rows(props, enabled).nth(index / 2)?;
+            let row = custom_rows(props, enabled).nth(index / RowButton::ALL.len())?;
             let provider_id = row.provider_id.clone();
-            Some(if index % 2 == 0 {
-                PickerAction::ToggleCustomProvider { provider_id, enabled: !enabled }
-            } else {
-                PickerAction::RemoveCustomProvider(provider_id)
+            RowButton::ALL.get(index % RowButton::ALL.len()).map(|button| match button {
+                RowButton::Edit => PickerAction::EditCustomProvider(provider_id),
+                RowButton::Toggle => PickerAction::ToggleCustomProvider { provider_id, enabled: !enabled },
+                RowButton::Remove => PickerAction::RemoveCustomProvider(provider_id),
             })
         }
         UiIntent::Choose { listbox, index } => {

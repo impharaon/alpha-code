@@ -208,6 +208,10 @@ impl EngineRequest {
         Self { body: Some(body.to_string().into_bytes()), ..Self::new("POST", segments) }
     }
 
+    pub fn put(segments: &[&str], body: &serde_json::Value) -> Self {
+        Self { body: Some(body.to_string().into_bytes()), ..Self::new("PUT", segments) }
+    }
+
     pub fn patch(segments: &[&str], body: &serde_json::Value) -> Self {
         Self { body: Some(body.to_string().into_bytes()), ..Self::new("PATCH", segments) }
     }

@@ -314,3 +314,65 @@ fn waiting_approvals_are_read_with_the_sessions_directory() {
     assert_eq!(handle.fetch_pending_approvals(&session("ses_2")), Ok(Vec::new()));
     assert_eq!(handle.fetch_pending_approvals(&session("ses_3")), Err(EngineReadError::SessionNotFound));
 }
+
+/// Answers and paths as `packages/protocol/src/groups/{mcp,integration,debug}.ts` declare them.
+#[test]
+fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
+    let (polls, switched_off) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let disconnects = Arc::clone(&switched_off);
+    let server = LoopbackServer::start(move |request| {
+        let server =
+            |state: &str| json!({ "name": "notes", "status": { "status": state, "error": "said by the engine" } });
+        let line = request.line();
+        let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((&line, ""));
+        match (path, folder) {
+            ("GET /api/debug/location", _) => Reply::Json(200, json!([{ "directory": "/a" }, { "directory": "/b b" }])),
+            ("GET /api/mcp", "%2Fa") => Reply::Json(200, json!({ "data": [server("disabled")] })),
+            ("GET /api/mcp", "%2Fb%20b") => {
+                let mut owned = server("needs_auth");
+                owned["integrationID"] = json!("mcp_1");
+                Reply::Json(200, json!({ "data": [{ "name": "other", "status": { "status": "connected" } }, owned] }))
+            }
+            ("POST /api/experimental/mcp/notes/connect", "%2Fb%20b") => Reply::Json(204, Value::Null),
+            ("POST /api/experimental/mcp/notes/disconnect", "%2Fa") => {
+                disconnects.fetch_add(1, Ordering::SeqCst);
+                Reply::Json(204, Value::Null)
+            }
+            ("GET /api/integration/mcp_1", "%2Fb%20b") => Reply::Json(
+                200,
+                json!({ "data": { "id": "mcp_1", "methods": [{ "type": "key" }, { "type": "oauth", "id": "m1" }] } }),
+            ),
+            ("POST /api/integration/mcp_1/connect/oauth", "%2Fb%20b")
+                if request.json() == json!({ "methodID": "m1" }) =>
+            {
+                let attempt = json!({ "attemptID": "con_1", "url": "https://sign.in/?state=s", "mode": "auto" });
+                Reply::Json(200, json!({ "data": attempt }))
+            }
+            ("GET /api/integration/mcp_1/connect/oauth/con_1", "%2Fb%20b") => {
+                let state = ["pending", "complete"][polls.fetch_add(1, Ordering::SeqCst)];
+                Reply::Json(200, json!({ "data": { "status": state } }))
+            }
+            ("DELETE /api/integration/mcp_1/connect/oauth/con_1", "%2Fb%20b") => Reply::Json(204, Value::Null),
+            _ => error(404, "NotFound"),
+        }
+    });
+    let connections = EngineConnections::new();
+    let engine = connections.open(external(&server, 1)).unwrap();
+    assert_eq!(engine.connector("absent", Some(&CanonicalDirectory::new("/a").unwrap())), Ok(None));
+    let here = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
+    assert_eq!(here.state, ConnectorState::Disabled);
+    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused), "nothing to sign in to");
+    engine.disconnect_connector(&here).unwrap();
+    assert_eq!(switched_off.load(Ordering::SeqCst), 1, "in the folder it was found in");
+
+    let found = engine.connector("notes", None).unwrap().expect("a folder of this engine has it");
+    assert_eq!(found.state, ConnectorState::NeedsAuth);
+    engine.connect_connector(&found).unwrap();
+    assert_eq!(engine.disconnect_connector(&found), Err(EngineReadError::Refused), "that would be a sign-out");
+    let sign_in = engine.start_sign_in(&found).unwrap();
+    assert_eq!(sign_in.page, "https://sign.in/?state=s");
+    assert!(!format!("{sign_in:?}").contains("state=s"));
+    assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Pending));
+    assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
+    engine.cancel_sign_in(&sign_in).unwrap();
+}

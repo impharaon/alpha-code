@@ -180,3 +180,246 @@ fn workspace_paths_and_directory_targets_resolve_through_symlinks() {
     assert_eq!(restat_directory(scratch.path().join("missing").to_str().unwrap()), Err(DirectoryStatFailure::Missing));
     assert_eq!(restat_directory("relative"), Err(DirectoryStatFailure::Unreadable));
 }
+
+fn root(scratch: &Scratch) -> CanonicalDirectory {
+    CanonicalDirectory::new(scratch.path().to_str().unwrap()).unwrap()
+}
+
+fn put(scratch: &Scratch, relative: &str, content: &str) {
+    let file = scratch.path().join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, content).unwrap();
+}
+
+/// The rows as `depth path`, a folder with a trailing `/`.
+fn tree(scratch: &Scratch, expanded: &[&str]) -> Vec<String> {
+    let expanded = expanded.iter().map(|path| (*path).to_owned()).collect();
+    let rows = list_tree(&root(scratch), &expanded).unwrap();
+    let row = |row: TreeRow| match row.kind {
+        TreeRowKind::Folder => format!("{} {}/", row.depth, row.path),
+        TreeRowKind::File => format!("{} {}", row.depth, row.path),
+        TreeRowKind::Omitted { count, .. } => format!("{} … +{count}", row.depth),
+    };
+    rows.into_iter().map(row).collect()
+}
+
+#[test]
+fn a_nested_folder_of_the_same_name_is_listed_under_its_own_path_once() {
+    let scratch = Scratch::new("tree");
+    put(&scratch, "src/src/main.rs", "");
+    put(&scratch, "src/B.rs", "");
+    put(&scratch, "src/a.rs", "");
+    put(&scratch, "README.md", "");
+    put(&scratch, ".git/config", "");
+    put(&scratch, ".env", "");
+    assert_eq!(tree(&scratch, &[]), ["0 src/", "0 .env", "0 README.md"]);
+    // `src/src/src` was what a doubled join asked for (#1942); a folder that is not there adds nothing.
+    let expanded = ["src", "src/src", "src/src/src", "gone"];
+    let expected = ["0 src/", "1 src/src/", "2 src/src/main.rs", "1 src/a.rs", "1 src/B.rs", "0 .env", "0 README.md"];
+    assert_eq!(tree(&scratch, &expanded), expected);
+    // A folder inside a closed one stays out of sight.
+    assert_eq!(tree(&scratch, &["src/src"]), ["0 src/", "0 .env", "0 README.md"]);
+}
+
+#[test]
+fn a_long_folder_is_cut_and_says_how_much_is_missing() {
+    let scratch = Scratch::new("long");
+    for index in 0..FOLDER_ENTRIES + 3 {
+        std::fs::write(scratch.path().join(format!("{index:05}")), b"").unwrap();
+    }
+    let rows = list_tree(&root(&scratch), &BTreeSet::new()).unwrap();
+    assert_eq!(rows.len(), FOLDER_ENTRIES + 1);
+    assert_eq!(rows.last().unwrap().kind, TreeRowKind::Omitted { count: 3, more: true });
+}
+
+#[test]
+fn larger_limits_list_the_rest_in_the_same_order_until_nothing_is_left_out() {
+    let scratch = Scratch::new("batches");
+    for index in 0..7 {
+        put(&scratch, &format!("many/{index}"), "");
+    }
+    put(&scratch, "last", "");
+    let expanded = BTreeSet::from([String::from("many")]);
+    let listed = |folder: usize, rows: usize| {
+        let limits = BTreeMap::from([(String::from("many"), folder)]);
+        let rows = list_tree_with_limits(&root(&scratch), &expanded, &limits, rows).unwrap();
+        let shown = |row: TreeRow| match row.kind {
+            TreeRowKind::Omitted { count, more: true } => format!("{}+{count}", row.path),
+            _ => row.path,
+        };
+        rows.into_iter().map(shown).collect::<Vec<_>>()
+    };
+    // Cut by the folder's own limit.
+    assert_eq!(listed(2, 100), ["many", "many/0", "many/1", "many/+5", "last"]);
+    assert_eq!(listed(4, 100), ["many", "many/0", "many/1", "many/2", "many/3", "many/+3", "last"]);
+    // Cut by the rows of the whole tree: every folder says what it lacks.
+    assert_eq!(listed(7, 3), ["many", "many/0", "many/1", "many/+5", "+1"]);
+    let whole = listed(7, 9);
+    assert_eq!((whole.len(), whole.last().unwrap().as_str()), (9, "last"));
+    assert_eq!(listed(usize::MAX, usize::MAX), whole);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_workspace_is_never_followed() {
+    let (scratch, outside) = (Scratch::new("links"), Scratch::new("links-outside"));
+    put(&scratch, "real/inside.txt", "inside");
+    put(&outside, "secret.txt", "secret");
+    let link = |target: &Path, name: &str| std::os::unix::fs::symlink(target, scratch.path().join(name)).unwrap();
+    link(&scratch.path().join("real"), "alias");
+    link(outside.path(), "away");
+    link(&outside.path().join("secret.txt"), "note");
+    let expected = ["0 alias/", "1 alias/inside.txt", "0 real/", "0 away", "0 note"];
+    assert_eq!(tree(&scratch, &["alias", "away"]), expected);
+
+    let read = |path: &str| read_pinned_file(&root(&scratch), path, 1024);
+    assert_eq!(read("alias/inside.txt").unwrap(), b"inside");
+    for path in ["note", "away/secret.txt", "../secret.txt", "/etc/hosts", "real/../../x", ""] {
+        assert_eq!(read(path), Err(PreviewReadError::NotContained), "{path}");
+    }
+    // The workspace's own directory replaced by a link is another directory.
+    let moved = CanonicalDirectory::new(scratch.path().join("away").to_str().unwrap()).unwrap();
+    assert_eq!(list_tree(&moved, &BTreeSet::new()), Err(ContainmentError::Outside));
+    assert_eq!(read_pinned_file(&moved, "secret.txt", 1024), Err(PreviewReadError::NotContained));
+}
+
+#[test]
+fn a_pinned_file_is_delivered_whole_or_not_at_all() {
+    let scratch = Scratch::new("pinned");
+    put(&scratch, "docs/note.md", "12345");
+    let read = |path: &str, ceiling| read_pinned_file(&root(&scratch), path, ceiling);
+    assert_eq!(read("docs/note.md", 5).unwrap(), b"12345");
+    assert_eq!(read("docs/note.md", 4), Err(PreviewReadError::TooLarge));
+    assert_eq!(read("docs", 5), Err(PreviewReadError::NotAFile));
+    assert_eq!(read("docs/gone.md", 5), Err(PreviewReadError::NotFound));
+}
+
+/// A repository with one commit of `files`, made by the git under test.
+fn repository(tag: &str, files: &[(&str, &str)]) -> (Scratch, WorkspaceGit) {
+    let scratch = Scratch::new(tag);
+    for (path, content) in files {
+        put(&scratch, path, content);
+    }
+    let git = WorkspaceGit::new(root(&scratch)).unwrap();
+    let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false"];
+    for args in [&["init", "-q"][..], &["add", "-A"], &[&identity[..], &["commit", "-qm", "first"]].concat()] {
+        assert!(git.run(args, GIT_WRITE_TIMEOUT).unwrap().0.success(), "{args:?}");
+    }
+    (scratch, git)
+}
+
+fn listed(git: &WorkspaceGit) -> Vec<(String, GitChangeKind, u32, u32)> {
+    let changes = git.changes().unwrap().into_iter();
+    changes.map(|change| (change.path, change.kind, change.additions, change.deletions)).collect()
+}
+
+#[test]
+fn changes_are_listed_shown_staged_and_reverted_one_file_at_a_time() {
+    use GitChangeKind::{Added, Deleted, Modified};
+    let files = [("src/lib.rs", "one\ntwo\nthree\n"), ("old.txt", "old\n"), ("报告 [1].md", "甲\n"), ("1.md", "x\n")];
+    let (scratch, git) = repository("changes", &files);
+    assert_eq!(listed(&git), []);
+
+    put(&scratch, "src/lib.rs", "one\n2\nthree\nfour\n");
+    put(&scratch, "报告 [1].md", "乙\n");
+    put(&scratch, "new/file.txt", "a\nb");
+    std::fs::remove_file(scratch.path().join("old.txt")).unwrap();
+    let all = [
+        ("new/file.txt", Added, 2, 0),
+        ("old.txt", Deleted, 0, 1),
+        ("src/lib.rs", Modified, 2, 1),
+        ("报告 [1].md", Modified, 1, 1),
+    ]
+    .map(|(path, kind, added, deleted)| (path.to_owned(), kind, added, deleted));
+    assert_eq!(listed(&git), all);
+
+    let hunks = git.hunks("src/lib.rs").unwrap();
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].header, "@@ -1,3 +1,4 @@");
+    let lines: Vec<_> = hunks[0].lines.iter().map(|(kind, text)| (*kind, text.as_str())).collect();
+    let expected = [
+        (GitLineKind::Context, "one"),
+        (GitLineKind::Removed, "two"),
+        (GitLineKind::Added, "2"),
+        (GitLineKind::Context, "three"),
+        (GitLineKind::Added, "four"),
+    ];
+    assert_eq!(lines, expected);
+    assert_eq!(git.hunks("new/file.txt").unwrap()[0].lines.len(), 2, "a new file is shown whole");
+    assert_eq!(git.hunks("old.txt").unwrap()[0].lines, [(GitLineKind::Removed, String::from("old"))]);
+
+    // `[1]` is a name here, not a pattern that would also reach `1.md`.
+    git.revert("报告 [1].md").unwrap();
+    assert_eq!(std::fs::read_to_string(scratch.path().join("报告 [1].md")).unwrap(), "甲\n");
+    git.stage("src/lib.rs").unwrap();
+    git.stage("old.txt").unwrap();
+    assert_eq!(listed(&git), all[..1], "what is staged differs from the working tree no more");
+    // Reverting puts back what was staged, not the last commit.
+    put(&scratch, "src/lib.rs", "gone\n");
+    git.revert("src/lib.rs").unwrap();
+    assert_eq!(std::fs::read_to_string(scratch.path().join("src/lib.rs")).unwrap(), "one\n2\nthree\nfour\n");
+
+    assert_eq!(git.revert("new/file.txt"), Err(GitError::Refused));
+    assert!(scratch.path().join("new/file.txt").exists(), "reverting a new file never deletes it");
+}
+
+#[test]
+fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
+    let (scratch, git) = repository("contained", &[("inner/a.txt", "a\n"), ("b.txt", "b\n")]);
+    // The workspace is a folder of the repository: the rest of the repository is not part of it.
+    let inner = CanonicalDirectory::new(scratch.path().join("inner").to_str().unwrap()).unwrap();
+    let inner = WorkspaceGit::new(inner).unwrap();
+    put(&scratch, "inner/a.txt", "changed\n");
+    put(&scratch, "b.txt", "changed\n");
+    assert_eq!(listed(&inner), [(String::from("a.txt"), GitChangeKind::Modified, 1, 1)]);
+    for path in ["../b.txt", "/etc/hosts", ".git/config", "sub/.GIT/config", "", "."] {
+        for refused in [inner.stage(path), inner.revert(path), inner.hunks(path).map(drop)] {
+            assert_eq!(refused, Err(GitError::Outside), "{path}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(scratch.path().join("b.txt")).unwrap(), "changed\n");
+    assert_eq!(git.changes().unwrap().len(), 2);
+
+    let plain = Scratch::new("no-repository");
+    let outside = WorkspaceGit::new(root(&plain)).unwrap();
+    assert_eq!(outside.changes(), Err(GitError::NoRepository));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_behind_a_link_out_of_the_workspace_is_neither_staged_nor_reverted() {
+    let (scratch, git) = repository("linked", &[("folder/a.txt", "a\n")]);
+    let away = Scratch::new("linked-away");
+    put(&away, "a.txt", "theirs\n");
+    std::fs::remove_dir_all(scratch.path().join("folder")).unwrap();
+    std::os::unix::fs::symlink(away.path(), scratch.path().join("folder")).unwrap();
+    assert_eq!(git.stage("folder/a.txt"), Err(GitError::Outside));
+    assert_eq!(git.revert("folder/a.txt"), Err(GitError::Outside));
+    assert_eq!(std::fs::read_to_string(away.path().join("a.txt")).unwrap(), "theirs\n");
+}
+
+#[test]
+fn a_repository_cannot_make_the_desktop_run_its_commands_by_being_looked_at() {
+    let (scratch, git) = repository("commands", &[("a.txt", "a\n"), (".gitattributes", "*.txt diff=evil\n")]);
+    let mark = scratch.path().join(".git/ran");
+    let command = format!("touch '{}'; cat", mark.display());
+    for key in ["diff.external", "diff.evil.textconv", "diff.evil.command", "core.fsmonitor"] {
+        assert!(git.run(&["config", key, &command], GIT_WRITE_TIMEOUT).unwrap().0.success());
+    }
+    put(&scratch, "a.txt", "b\n");
+    assert_eq!(listed(&git).len(), 1);
+    assert_eq!(git.hunks("a.txt").unwrap().len(), 1);
+    assert!(!mark.exists());
+}
+
+#[test]
+fn a_long_diff_is_cut_and_says_how_much_is_missing() {
+    let mut diff = String::from("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1,2005 @@\n");
+    diff.extend((0..DIFF_LINES + 5).map(|_| "+line\n"));
+    diff.push_str("\\ No newline at end of file\n");
+    let hunks = parse_hunks(&diff);
+    assert_eq!(hunks[0].lines.len(), DIFF_LINES);
+    assert_eq!(hunks[1], GitHunk { header: String::from("… +5"), lines: Vec::new() });
+    let wide = format!("@@ -1 +1 @@\n+{}\n", "宽".repeat(DIFF_LINE_CHARS + 1));
+    assert_eq!(parse_hunks(&wide)[0].lines[0].1.chars().count(), DIFF_LINE_CHARS + 1);
+}

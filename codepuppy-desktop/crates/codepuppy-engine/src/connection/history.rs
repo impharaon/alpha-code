@@ -89,6 +89,19 @@ pub(crate) fn read_active(connection: &EngineConnectionHandle, session: &Session
     Ok(sessions.contains_key(session.as_str()))
 }
 
+/// Whether work the session or one of its subagents moved to the background still runs. Its end wakes
+/// the session again, so the session is not done before that (`experimental.job.list`).
+pub(crate) fn read_background(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<bool, EngineReadError> {
+    let request = EngineRequest::get(&["api", "experimental", "job"])
+        .query("sessionID", session.as_str())
+        .query("status", "running")
+        .query("descendants", "true");
+    Ok(!read_list(connection, &request)?.is_empty())
+}
+
 fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Value>, EngineReadError> {
     let mut messages = Vec::new();
     let mut cursor = None;

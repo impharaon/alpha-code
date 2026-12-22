@@ -239,3 +239,116 @@ fn a_token_response_breaking_its_contract_is_refused_whole() {
     assert_eq!(grant.identity.display_name, "138****1234");
     assert!(grant.discovery.is_none());
 }
+
+fn spent() -> Redacted<String> {
+    Redacted::new(String::from("refresh-held"))
+}
+
+/// The request is `refreshAccessToken`'s of `packages/ui-mac/src/main/codepuppy-auth.ts`.
+#[test]
+fn a_renewal_spends_the_refresh_credential_once_and_keeps_it_when_none_is_issued() {
+    let mut kept = token_body("acct_1");
+    kept.as_object_mut().unwrap().remove("refresh_token");
+    let server =
+        TestServer::start(vec![Reply::json(200, leak(token_body("acct_1"))), Reply::json(200, leak(kept.clone()))]);
+    let gateway = gateway(&server.base(), Arc::new(RecordingBrowser::default()));
+
+    let rotated = gateway.refresh(&spent()).unwrap();
+    let received = server.next_request();
+    assert_eq!(received.request_line(), "POST /auth/token HTTP/1.1");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&received.body).unwrap(),
+        json!({ "grant_type": "refresh_token", "client_id": "codepuppy", "refresh_token": "refresh-held" })
+    );
+    assert_eq!(received.header("authorization"), None);
+    let RenewalOutcome::Renewed { credentials, discovery } = rotated else { panic!("{rotated:?}") };
+    assert_eq!(credentials.refresh_token.expose_secret(), "refresh-secret");
+    assert_eq!(credentials.platform.len(), PlatformPurposeScope::ROUTE_BUNDLE.len());
+    assert!(discovery.is_some());
+
+    let RenewalOutcome::Renewed { credentials, .. } = gateway.refresh(&spent()).unwrap() else { panic!("not renewed") };
+    assert_eq!(credentials.refresh_token.expose_secret(), "refresh-held");
+    assert!(decode_token_response(kept.to_string().as_bytes()).is_none(), "a sign-in still needs one");
+}
+
+/// Only an answer that names the credential dead ends the sign-in; everything else keeps it.
+#[test]
+fn a_renewal_without_an_answer_is_never_a_refusal() {
+    let server = TestServer::start(vec![
+        Reply::json(400, r#"{"error":"invalid_grant"}"#),
+        Reply::json(401, "{}"),
+        Reply::json(429, "{}"),
+        Reply::json(503, "{}"),
+        Reply::json(200, "{}"),
+        Reply::Close,
+        Reply::Hang,
+    ]);
+    let gateway =
+        gateway(&server.base(), Arc::new(RecordingBrowser::default())).with_timeout(Duration::from_millis(400));
+    let failed = |outcome| match outcome {
+        Ok(RenewalOutcome::Failed(failure)) => failure,
+        other => panic!("{other:?}"),
+    };
+    let unconfirmed = |cause| MutationFailure::Ambiguous { correlation_id: String::from("account-renewal"), cause };
+    for expected in [
+        MutationFailure::definite(RefreshFailure::InvalidGrant),
+        MutationFailure::definite(RefreshFailure::InvalidGrant),
+        unconfirmed(AmbiguousCause::ServerError),
+        unconfirmed(AmbiguousCause::ServerError),
+        MutationFailure::definite(RefreshFailure::UnusableResponse),
+        unconfirmed(AmbiguousCause::Transport),
+        unconfirmed(AmbiguousCause::Timeout),
+    ] {
+        assert_eq!(failed(gateway.refresh(&spent())), expected);
+    }
+    let unresolved = PlatformAccountGateway::new(
+        Arc::new(crate::network::SystemHttpClient::default()),
+        Arc::new(RecordingBrowser::default()),
+        Arc::new(NoEndpoints),
+        client(),
+    );
+    assert_eq!(unresolved.refresh(&spent()), Err(GatewayError::Unavailable), "the issuer was not asked");
+}
+
+fn web_session(cookies: &str, body: &str) -> Reply {
+    let length = body.len();
+    Reply::Raw(format!("HTTP/1.1 200 OK\r\n{cookies}Content-Length: {length}\r\n\r\n{body}").into_bytes())
+}
+
+/// The answer is `POST /api/auth/desktop-session` of alpha-web.
+#[test]
+fn a_website_session_is_the_cookie_the_website_sets() {
+    let cookies =
+        "Set-Cookie: other=1; Path=/\r\nSet-Cookie: alpha_session=ticket-secret; Path=/; HttpOnly; Secure\r\n";
+    let server = TestServer::start(vec![
+        web_session(cookies, r#"{"ok":true,"expiresAt":1787116093000}"#),
+        web_session(cookies, r#"{"ok":true,"expiresAt":"2026-08-19T05:08:13.000Z"}"#),
+        web_session("", r#"{"ok":true,"expiresAt":1787116093000}"#),
+        web_session(cookies, r#"{"ok":true}"#),
+        Reply::json(401, "{}"),
+        Reply::json(500, "{}"),
+    ]);
+    let gateway = gateway(&server.base(), Arc::new(RecordingBrowser::default()));
+    for _ in 0..2 {
+        let session = gateway.wallet_session(&spent()).unwrap();
+        assert_eq!(session.ticket.expose_secret(), "ticket-secret");
+        assert_eq!(session.expires_at, UtcTimestamp::from_epoch_millis(1_787_116_093_000));
+        let received = server.next_request();
+        assert_eq!(received.request_line(), "POST /api/auth/desktop-session HTTP/1.1");
+        assert_eq!(received.body, br#"{"refresh_token":"refresh-held"}"#);
+        assert_eq!(received.header("authorization"), None, "the website refuses a request that carries one");
+    }
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused), "no cookie");
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused), "no end");
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Refused));
+    assert_eq!(gateway.wallet_session(&spent()), Err(GatewayError::Unreachable));
+}
+
+#[test]
+fn the_wallet_page_opens_in_the_browser_without_a_credential_in_its_address() {
+    let browser = Arc::new(RecordingBrowser::default());
+    gateway("http://127.0.0.1:4321", browser.clone()).open_wallet_page().unwrap();
+    assert_eq!(browser.opened.lock().unwrap().as_slice(), ["http://127.0.0.1:4321/wallet"]);
+    let failing = Arc::new(RecordingBrowser { fail: true, ..RecordingBrowser::default() });
+    assert_eq!(gateway("http://127.0.0.1:4321", failing).open_wallet_page(), Err(GatewayError::BrowserFailed));
+}

@@ -3,9 +3,15 @@
 //! A sign-in reads the key store, opens the browser and asks the token endpoint, so in a staged
 //! start every change of the sign-in runs on the account lane, in the order it was asked for and
 //! after the stored sign-in was restored. Without one it runs where it was asked.
+//!
+//! What a signed-in account has in the cloud (membership, balance, tasks) and its wallet session are
+//! asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 
+use codepuppy_account::AuthState;
 use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_ui::Message;
 
+use super::background::HostApply;
 use super::*;
 
 /// A change of the sign-in.
@@ -146,7 +152,64 @@ impl HostCore {
             account.edition = account_binding::choice_of(edition);
         }
         self.publish_account();
+        if outcome == Some(LinkOutcome::SignedIn { stored: false }) {
+            // The account works until the application ends; the user hears that it was not kept.
+            // The link belongs to no window, so the newest one says it.
+            let window = self.windows.ids().last().copied();
+            if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
+                state.job_error = Some(HostError::OperationRefused(Message::SettingsErrorWriteFailed));
+            }
+        }
+        if snapshot.auth_state == AuthState::SignedIn {
+            // The pending runs come first: they were waiting for the account.
+            self.restore_cloud();
+            // Without a cloud connection the balance stays unknown, and the page says so.
+            self.read_account_status(None).ok();
+        }
         Ok(outcome)
+    }
+
+    /// Reads the account's status and cloud tasks again, for a press of `window`.
+    fn refresh_account(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.require_sign_in()?;
+        let unavailable = |_| HostError::OperationRefused(Message::AccountBalanceUnknown);
+        self.read_account_status(Some(window)).map_err(unavailable)?;
+        self.follow_account_cloud(Some(window))
+    }
+
+    fn require_sign_in(&self) -> Result<(), HostError> {
+        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+        match account.service.snapshot().auth_state {
+            AuthState::SignedIn => Ok(()),
+            AuthState::ReauthRequired => Err(HostError::OperationRefused(Message::AccountReauthRequired)),
+            AuthState::SignedOut => Err(HostError::Account(AccountError::NotSignedIn)),
+        }
+    }
+
+    /// Shows the wallet of the signed-in account in the user's browser, for a press of `window`. The
+    /// website is asked for a session first: it knows whether this sign-in is still good, and a page
+    /// opens only for the account that was pressed for. This build shows no page that could carry the
+    /// session, so it is dropped and the website asks for its own sign-in. Whatever is missing shows in
+    /// the window.
+    fn open_wallet(&mut self, window: WindowId) -> Result<(), HostError> {
+        self.require_sign_in()?;
+        let AccountSeams { service, gateway, .. } = self.account_seams()?;
+        let unavailable = || HostError::OperationRefused(Message::AccountWalletUnavailable);
+        let page = self.account.wallet_page.clone().ok_or_else(unavailable)?;
+        let epoch = self.account.published_epoch;
+        self.submit_lane_work(Some(window), LaneName::Cloud, move || -> HostApply {
+            let shown = match service.wallet_session(gateway.as_ref(), epoch) {
+                Ok(_) => page.open_wallet_page().map_err(|_| unavailable()),
+                // Nobody waits for the wallet of an account that is gone.
+                Err(AccountError::StaleEpoch) => Ok(()),
+                Err(AccountError::Gateway(GatewayError::Refused)) => {
+                    Err(HostError::OperationRefused(Message::AccountReauthRequired))
+                }
+                Err(_) => Err(unavailable()),
+            };
+            Box::new(move |_, _, _| shown.err())
+        })?;
+        Ok(())
     }
 
     pub(super) fn account_props(&self, settings: &SettingsSnapshot) -> feature_account::ViewProps {
@@ -154,13 +217,15 @@ impl HostCore {
         match &self.account.host {
             Some(account) => {
                 let route = self.resolve(settings).ok().map(|selection| selection.route_mode);
-                account_binding::props(
+                let props = account_binding::props(
                     &account.service.snapshot(),
                     account.edition,
                     route,
                     account.pending_nonce.as_deref(),
                     manual,
-                )
+                );
+                let cloud_runs = account_binding::cloud_runs(&self.cloud_activity());
+                feature_account::ViewProps { cloud_runs, ..props }
             }
             None => account_binding::props(
                 &AccountSnapshot::signed_out(self.account.published_epoch),
@@ -204,8 +269,7 @@ impl HostCore {
             if let Some(engine) = &self.server.engine {
                 engine.account_changed(snapshot.epoch);
             }
-            // An upload consent belongs to the account that gave it.
-            self.cloud.consents.retain_epoch(snapshot.epoch);
+            self.cloud.retain_consents(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
             // Runs not read yet are fenced when they are.
             self.fence_cloud(snapshot.epoch);
@@ -317,7 +381,11 @@ impl DesktopHost {
                 AccountAction::SignOut { .. } => AccountAction::SignOut { epoch: shown },
                 AccountAction::SwitchAccount { .. } => AccountAction::SwitchAccount { epoch: shown },
                 AccountAction::Reauthenticate { .. } => AccountAction::Reauthenticate { epoch: shown },
-                other => other,
+                AccountAction::RefreshAccount { .. } => AccountAction::RefreshAccount { epoch: shown },
+                AccountAction::OpenWallet { .. } => AccountAction::OpenWallet { epoch: shown },
+                other @ (AccountAction::ChooseEdition(_) | AccountAction::SignIn(_) | AccountAction::CancelSignIn) => {
+                    other
+                }
             })
         };
         match action {
@@ -350,10 +418,14 @@ impl DesktopHost {
                 AccountAction::SignOut { epoch: shown }
                 | AccountAction::SwitchAccount { epoch: shown }
                 | AccountAction::Reauthenticate { epoch: shown }
+                | AccountAction::RefreshAccount { epoch: shown }
+                | AccountAction::OpenWallet { epoch: shown }
                     if shown != epoch =>
                 {
                     return Ok(());
                 }
+                AccountAction::RefreshAccount { .. } => return core.refresh_account(window),
+                AccountAction::OpenWallet { .. } => return core.open_wallet(window),
                 AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
                 AccountAction::SwitchAccount { .. } | AccountAction::Reauthenticate { .. } => {
                     AccountChange::Start(account.edition)

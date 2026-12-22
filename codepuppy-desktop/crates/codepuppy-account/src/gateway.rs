@@ -1,12 +1,12 @@
 //! The account domain's needs from the outside world for the browser sign-in (PKCE, ADR-017):
-//! a gateway that opens the authorize page and exchanges the code, and the encoding the
-//! challenge and nonce use. `codepuppy-platform` implements the gateway; the composition root
+//! a gateway that opens the authorize page, exchanges the code and renews what it was given, and
+//! the encoding the challenge and nonce use. `codepuppy-platform` implements the gateway; the composition root
 //! injects it. The domain defines its purpose and its errors.
 
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 
 use crate::environments::Edition;
-use crate::service::{PkceExchange, SignInGrant};
+use crate::service::{PkceExchange, RenewalOutcome, SignInGrant};
 
 /// Length of the random PKCE verifier before encoding (43 base64url characters).
 pub const VERIFIER_BYTES: usize = 32;
@@ -26,12 +26,30 @@ pub enum GatewayError {
     Unreachable,
 }
 
-/// The network half of the browser sign-in: open the authorize page, then exchange the code.
+/// The website session the wallet page is opened with: the `alpha_session` cookie of
+/// `POST /api/auth/desktop-session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletSession {
+    pub ticket: Redacted<String>,
+    pub expires_at: UtcTimestamp,
+}
+
+/// The network half of the account: open the authorize page, exchange the code, renew later.
 pub trait AccountGateway: Send + Sync {
     /// Opens the authorize page of `edition` for the pending sign-in.
     fn open_authorize(&self, edition: Edition, state_nonce: &str, code_challenge: &str) -> Result<(), GatewayError>;
     /// Exchanges a consumed callback for the account's credentials.
     fn exchange(&self, exchange: &PkceExchange) -> Result<SignInGrant, GatewayError>;
+    /// Asks the issuer once for new credentials. `Err` means it was not asked. Called by
+    /// [`crate::AccountService::renew`] alone, which makes sure that one refresh credential is
+    /// never spent twice at the same time.
+    fn refresh(&self, _refresh_token: &Redacted<String>) -> Result<RenewalOutcome, GatewayError> {
+        Err(GatewayError::Unavailable)
+    }
+    /// Exchanges the sign-in for a website session of the same account.
+    fn wallet_session(&self, _refresh_token: &Redacted<String>) -> Result<WalletSession, GatewayError> {
+        Err(GatewayError::Unavailable)
+    }
 }
 
 /// A build without the sign-in network connection: every sign-in is refused by name.

@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::session::PromptDelivery;
+use rune::rune_a11y::Role as A11yRole;
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, col};
 
 use super::*;
@@ -529,4 +530,293 @@ fn a_page_taller_than_the_window_scrolls_between_the_tabs_and_the_status_strip()
     turn(&mut rt);
     assert_eq!(rt.state, "nav/settings");
     assert!(rect(&rt, "page/row-0")[1] >= page[1]);
+}
+
+/// One turn of the runtime after an input: the handlers' change is on screen and at rest.
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+fn type_key(rt: &mut Runtime<Shell>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::NONE });
+    settle(rt);
+}
+
+fn focused(rt: &Runtime<Shell>) -> Option<String> {
+    rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key)
+}
+
+/// Moves focus to `target` with Tab and gives back every stop on the way, `target` included.
+fn tab_to(rt: &mut Runtime<Shell>, target: &str) -> Vec<String> {
+    let mut stops = Vec::new();
+    for _ in 0..64 {
+        type_key(rt, Key::Tab);
+        stops.extend(focused(rt));
+        if stops.last().is_some_and(|stop| stop == target) {
+            return stops;
+        }
+    }
+    panic!("{target} is not reachable with Tab: {stops:?}")
+}
+
+fn page_runtime(shell: Shell, viewport: (f32, f32)) -> Runtime<Shell> {
+    let mut rt = Runtime::new(shell, page_view, viewport, Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn right(info: &ElementInfo) -> f32 {
+    info.rect[0] + info.rect[2]
+}
+
+fn bottom(info: &ElementInfo) -> f32 {
+    info.rect[1] + info.rect[3]
+}
+
+/// Whether `inner` lies inside `outer`, to the rounding of a device pixel.
+fn lies_in(inner: &ElementInfo, outer: &ElementInfo) -> bool {
+    inner.rect[0] >= outer.rect[0] - 0.5
+        && inner.rect[1] >= outer.rect[1] - 0.5
+        && right(inner) <= right(outer) + 0.5
+        && bottom(inner) <= bottom(outer) + 0.5
+}
+
+#[test]
+fn arrow_keys_move_between_the_navigation_tabs_and_only_a_press_opens_one() {
+    let mut rt = runtime(Shell::new(), false);
+    tab_to(&mut rt, "nav/conversation");
+    type_key(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("nav/models"));
+    assert_eq!(rt.state.surface, Surface::Conversation, "moving over a tab opens nothing");
+    type_key(&mut rt, Key::End);
+    assert_eq!(focused(&rt).as_deref(), Some("nav/settings"));
+    type_key(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("nav/conversation"), "the end wraps to the start");
+    type_key(&mut rt, Key::Left);
+    type_key(&mut rt, Key::Left);
+    assert_eq!(focused(&rt).as_deref(), Some("nav/models"));
+    type_key(&mut rt, Key::Text(String::from(" ")));
+    assert_eq!(rt.state.surface, Surface::Models);
+    // Shortcuts pressed on a tab stay the window's.
+    rt.key(KeyEvent { key: Key::Command(','), mods: Mods::CMD });
+    settle(&mut rt);
+    assert_eq!(rt.state.surface, Surface::Settings);
+}
+
+#[test]
+fn a_listbox_is_one_tab_stop_whose_options_move_with_arrows_and_are_picked_by_a_press() {
+    let choice = |key, label, selected, enabled| Choice::text(key, label, selected, enabled);
+    let mut shell = Shell::new();
+    shell.node = Some(Node::Column {
+        key: "page/root",
+        children: vec![
+            Node::Listbox {
+                key: "models/list",
+                message: "models.list.label",
+                choices: vec![
+                    choice("models/first", "甲", false, true),
+                    choice("models/second", "乙", true, true),
+                    choice("models/third", "丙", false, false),
+                    choice("models/fourth", "丁", false, true),
+                ],
+            },
+            Node::Button {
+                key: "models/picker",
+                message: "models.picker.open",
+                command: "models.picker.toggle",
+                enabled: true,
+            },
+        ],
+    });
+    let mut rt = page_runtime(shell, VIEWPORT);
+    // Tab enters at the chosen option and leaves the whole list with the next press.
+    assert_eq!(tab_to(&mut rt, "models/picker"), ["models/second", "models/picker"]);
+    tab_to(&mut rt, "models/second");
+    type_key(&mut rt, Key::Down);
+    assert_eq!(focused(&rt).as_deref(), Some("models/fourth"), "an option that cannot be picked is passed over");
+    type_key(&mut rt, Key::Home);
+    assert_eq!(focused(&rt).as_deref(), Some("models/first"));
+    assert!(rt.state.intents.is_empty(), "moving picks nothing: {:?}", rt.state.intents);
+    type_key(&mut rt, Key::Enter);
+    type_key(&mut rt, Key::End);
+    type_key(&mut rt, Key::Text(String::from(" ")));
+    let pick = |index| UiIntent::Choose { listbox: "models/list", index };
+    assert_eq!(rt.state.intents, [pick(0), pick(3)]);
+}
+
+#[test]
+fn a_banner_and_a_field_say_their_text_once_to_a_screen_reader() {
+    let rt = runtime(Shell::new(), false);
+    let tree = rt.accessibility_tree();
+    let said = |words: &str| {
+        let holds = |text: Option<&str>| text.is_some_and(|text| text.contains(words));
+        // The lines of a text input are how its text is walked; no platform names them as a thing of their own.
+        let named = tree.nodes.iter().filter(|(_, node)| node.role() != A11yRole::TextRun);
+        named.filter(|(_, node)| holds(node.label()) || holds(node.value())).count()
+    };
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    assert_eq!(said(catalog.text(Message::ConversationReconciling)), 1, "the banner's title is its name");
+    assert_eq!(said(catalog.text(Message::ModelsPreflightNotReady)), 1, "its detail is read as its content");
+    assert_eq!(said("这是一段中文草稿"), 1);
+    let models = catalog.text(Message::NavModels);
+    let named = tree.nodes.iter().filter(|(_, node)| node.label() == Some(models) || node.value() == Some(models));
+    assert_eq!(named.count(), 1, "a tab is read by its name alone");
+}
+
+/// What an input method composes for a long Chinese sentence before it is committed.
+const COMPOSITION: &str = "zhe shi yi duan hen chang de zhong wen shu ru guo cheng, hai mei you xuan ding hou xuan ci";
+
+#[test]
+fn a_chinese_composition_shows_inside_the_field_and_leaves_no_trace_when_cancelled() {
+    const FIELD: &str = "conversation/composer";
+    let field = |value: &str, preedit: Option<&str>| Node::Textbox {
+        key: FIELD,
+        message: "conversation.composer.label",
+        value: value.to_owned(),
+        preedit: preedit.map(str::to_owned),
+    };
+    for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+        let palette = if choice == ThemeChoice::Dark { Palette::DARK } else { Palette::LIGHT };
+        for font_size in [8, 14, 24, 72] {
+            let case = format!("{choice:?} at {font_size}");
+            let mut shell = Shell::new();
+            shell.choice = choice;
+            shell.font_size = font_size;
+            shell.node = Some(field("你好，", None));
+            let mut rt = page_runtime(shell, VIEWPORT);
+            let accessible_value = |rt: &Runtime<Shell>| {
+                let tree = rt.accessibility_tree();
+                let node = tree.nodes.iter().map(|(_, node)| node).find(|node| node.author_id() == Some(FIELD));
+                node.and_then(|node| node.value().map(str::to_owned))
+            };
+            let shown = |rt: &Runtime<Shell>| element(rt, &preview_text_key(FIELD)).text;
+            let before = element(&rt, FIELD).rect;
+
+            for composition in ["ni", COMPOSITION] {
+                rt.state.node = Some(field("你好，", Some(composition)));
+                rt.invalidate();
+                settle(&mut rt);
+                let frame = element(&rt, FIELD);
+                let composed = element(&rt, &preedit_text_key(FIELD));
+                assert_eq!(composed.text.as_deref(), Some(composition), "{case}");
+                assert_eq!(composed.text_color, Some(palette.accent.color()), "{case}");
+                assert_eq!(composed.text_style.as_ref().map(|style| style.size), Some(font_size as f32), "{case}");
+                assert!(lies_in(&composed, &frame), "{case}: {:?} outside {:?}", composed.rect, frame.rect);
+                let caret = element(&rt, &caret_key(FIELD));
+                assert!(lies_in(&caret, &frame), "{case}: caret {:?} outside {:?}", caret.rect, frame.rect);
+                assert_eq!(shown(&rt).as_deref(), Some("你好，"), "{case}");
+                assert_eq!(
+                    accessible_value(&rt).as_deref(),
+                    Some("你好，"),
+                    "{case}: only committed text is the value"
+                );
+            }
+
+            // Cancelled: the field is what it was. Committed: the text is the value.
+            rt.state.node = Some(field("你好，", None));
+            rt.invalidate();
+            settle(&mut rt);
+            assert!(rt.find(&preedit_text_key(FIELD)).is_none(), "{case}");
+            assert_eq!(element(&rt, FIELD).rect, before, "{case}");
+            rt.state.node = Some(field("你好，世界", None));
+            rt.invalidate();
+            settle(&mut rt);
+            assert_eq!(shown(&rt).as_deref(), Some("你好，世界"), "{case}");
+            assert_eq!(accessible_value(&rt).as_deref(), Some("你好，世界"), "{case}");
+            assert_eq!(element(&rt, &preview_text_key(FIELD)).text_color, Some(palette.text_primary.color()), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_long_draft_wraps_inside_its_field_with_its_caret() {
+    const FIELD: &str = "conversation/composer";
+    for font_size in [8, 14, 72] {
+        for preedit in [None, Some("ni"), Some(COMPOSITION)] {
+            let mut shell = Shell::new();
+            shell.font_size = font_size;
+            shell.node = Some(Node::Textbox {
+                key: FIELD,
+                message: "conversation.composer.label",
+                value: "帮我重构这个函数，并补上测试；".repeat(12),
+                preedit: preedit.map(str::to_owned),
+            });
+            let rt = page_runtime(shell, VIEWPORT);
+            let frame = element(&rt, FIELD);
+            assert!(right(&frame) <= VIEWPORT.0 + 0.5, "{font_size}: {:?}", frame.rect);
+            let preedit_key = preedit.map(|_| preedit_text_key(FIELD));
+            for key in [Some(preview_text_key(FIELD)), preedit_key, Some(caret_key(FIELD))].into_iter().flatten() {
+                let part = element(&rt, &key);
+                assert!(lies_in(&part, &frame), "{font_size} {preedit:?}: {key} {:?} in {:?}", part.rect, frame.rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_navigation_tab_can_be_reached_and_leaves_the_page_its_room_at_every_font_size() {
+    const WINDOW: (f32, f32) = (960.0, 720.0);
+    const TABS: [(&str, Message); 7] = [
+        ("nav/conversation", Message::NavConversation),
+        ("nav/models", Message::NavModels),
+        ("nav/workspace", Message::NavWorkspace),
+        ("nav/customization", Message::NavCustomization),
+        ("nav/automations", Message::NavAutomations),
+        ("nav/account", Message::NavAccount),
+        ("nav/settings", Message::NavSettings),
+    ];
+    fn view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
+        let theme = DesktopTheme::for_env(shell.choice, cx.env(), shell.font_size);
+        let catalog = I18nCatalog::new(shell.locale);
+        let tabs = TABS.map(|(key, label)| NavTab { key, label: catalog.text(label), selected: key == "nav/settings" });
+        let body = action_button("page/control", "72", true, false, &theme, |_: &mut Shell| {});
+        app_frame("tabs", &tabs, |_: &mut Shell, _| {}, body, Some(text("status").key("page/status")), &theme)
+    }
+    for locale in Locale::ALL {
+        for font_size in [8, 14, 28, 72] {
+            let case = format!("{locale:?} at {font_size}");
+            let mut shell = Shell::new();
+            shell.locale = locale;
+            shell.font_size = font_size;
+            let mut rt = Runtime::new(shell, view, WINDOW, Env::new(false, 2.0));
+            rt.frame(0.0);
+            let nav = element(&rt, NAV_KEY);
+            let on_show = |rt: &Runtime<Shell>, key: &str| {
+                let tab = element(rt, key);
+                tab.rect[0] >= -0.5 && right(&tab) <= WINDOW.0 + 0.5
+            };
+            // The keyboard brings each tab into view, and at the usual font size all show at once.
+            for (key, _) in TABS {
+                assert!(font_size > 14 || on_show(&rt, key), "{case}: {key}");
+                type_key(&mut rt, Key::Tab);
+                assert_eq!(focused(&rt).as_deref(), Some(key), "{case}");
+                assert!(on_show(&rt, key), "{case}: {key} {:?}", element(&rt, key).rect);
+            }
+            for (key, _) in TABS.iter().rev().skip(1) {
+                type_key(&mut rt, Key::Left);
+                assert_eq!(focused(&rt).as_deref(), Some(*key), "{case}");
+                assert!(on_show(&rt, key), "{case}: {key} {:?}", element(&rt, key).rect);
+            }
+            // So do a trackpad swiped sideways and the wheel of a mouse.
+            let (x, y) = (WINDOW.0 / 2.0, nav.rect[1] + nav.rect[3] / 2.0);
+            let mut notch = rune::WheelEvent::new(0.0, -80.0).at(x, y);
+            notch.precise = false;
+            notch.notch = true;
+            for (input, turn) in [("trackpad", rune::WheelEvent::new(-80.0, 0.0).at(x, y)), ("wheel", notch)] {
+                tab_to(&mut rt, "nav/conversation");
+                rt.frame(1.0); // a pause ends the gesture before
+                for _ in 0..60 {
+                    rt.wheel_event(turn);
+                    settle(&mut rt);
+                }
+                assert!(on_show(&rt, "nav/settings"), "{case}: {input} does not reach the last tab");
+            }
+            let page = element(&rt, BODY_KEY);
+            assert!(right(&nav) <= WINDOW.0 + 0.5 && bottom(&nav) <= page.rect[1] + 0.5, "{case}: {:?}", nav.rect);
+            assert!(page.rect[3] >= WINDOW.1 / 2.0, "{case}: no room for the page: {:?}", page.rect);
+            assert!(bottom(&element(&rt, "page/status")) <= WINDOW.1 + 0.5, "{case}");
+        }
+    }
 }

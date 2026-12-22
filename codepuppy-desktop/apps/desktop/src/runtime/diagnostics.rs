@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use codepuppy_contracts::entities::RequestId;
+use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::runtime::{
     ActivationReason, ActivationRecord, RuntimeEvent, RuntimeState, StartupPhase, TransitionGuard,
 };
@@ -150,6 +151,7 @@ struct Entries {
     spans: VecDeque<CorrelationSpan>,
     transitions: BTreeSet<TransitionName>,
     stops: BTreeMap<StopReason, u64>,
+    milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
 }
 
 /// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
@@ -180,6 +182,16 @@ impl RuntimeDiagnostics {
     /// The latest phase reached; [`StartupPhase::L0`] until something says otherwise.
     pub fn phase(&self) -> StartupPhase {
         self.lock().phase.unwrap_or(StartupPhase::L0)
+    }
+
+    /// `milestone` was reached `at` that instant, on whichever thread. Only the first time counts.
+    pub fn reach(&self, milestone: StartupMilestone, at: MonotonicInstant) {
+        self.lock().milestones.entry(milestone).or_insert(at);
+    }
+
+    /// The milestones reached away from the frame, each with its first instant.
+    pub fn milestones(&self) -> BTreeMap<StartupMilestone, MonotonicInstant> {
+        self.lock().milestones.clone()
     }
 
     /// Records one start of a registry resource.

@@ -123,13 +123,18 @@ impl HostCore {
         }
     }
 
-    /// Follows the engine without waiting: prompts it became ready for go out, a new generation is
-    /// taken over with what it registered, what it reported is applied, and what is idle for long
-    /// enough is stopped. Returns whether anything shown changed.
+    /// Follows the engine without waiting: the milestones it reached join the timeline, prompts it
+    /// became ready for go out, a new generation is taken over with what it registered, what it
+    /// reported is applied, and what is idle for long enough is stopped. Returns whether anything
+    /// shown changed.
     pub(super) fn follow_engine(&mut self) -> bool {
         let Some(engine) = self.server.engine.clone() else { return false };
         engine.registry().tick();
         let before = self.generation;
+        for (milestone, at) in self.diagnostics.milestones() {
+            // One the timeline has already stays as it is.
+            self.timeline.mark(milestone, at, None).ok();
+        }
         for send in std::mem::take(&mut self.server.starting) {
             match engine.poll(&send.starting) {
                 EnginePoll::Starting => self.server.starting.push(send),

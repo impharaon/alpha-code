@@ -16,6 +16,7 @@ enum DirFault {
     #[default]
     None,
     GrantDefinite,
+    GrantUnfenced,
     GrantAmbiguous,
     PersistFolder,
     StatMissing,
@@ -71,6 +72,7 @@ impl DirectoryApprovalPorts for World {
         self.log(format!("grant:{}", directory.as_str()));
         match *self.fault.lock().unwrap() {
             DirFault::GrantDefinite => Err(MutationFailure::definite(FenceGrantFailure::Refused)),
+            DirFault::GrantUnfenced => Err(MutationFailure::definite(FenceGrantFailure::NoFence)),
             DirFault::GrantAmbiguous => Err(MutationFailure::Ambiguous {
                 correlation_id: String::from("fence"),
                 cause: AmbiguousCause::Timeout,
@@ -234,10 +236,56 @@ fn protected_locations_are_refused_whatever_the_scope() {
 }
 
 #[test]
+fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
+    let protected = ProtectedRoots::new(vec![dir("/Users/a/data")]);
+    let writable = [dir("/Users/a/work"), dir("/Users/a/data/scratch")];
+    for (path, standing) in [
+        ("/Users/a/work", WriteStanding::Writable),
+        ("/Users/a/work/src/new.rs", WriteStanding::Writable),
+        ("/Users/a/data/scratch/x", WriteStanding::Writable),
+        ("/Users/a/data", WriteStanding::Protected),
+        ("/Users/a/data/state/x", WriteStanding::Protected),
+        ("/Users/a/work/.git/hooks", WriteStanding::Protected),
+        ("/Users/a", WriteStanding::AroundProtected),
+        ("/", WriteStanding::AroundProtected),
+        ("/Users/a/workshop", WriteStanding::Outside),
+        ("/Users/ab", WriteStanding::Outside),
+    ] {
+        assert_eq!(protected.standing(path, &writable), standing, "{path}");
+    }
+}
+
+#[test]
+fn a_directory_decision_ends_as_its_card_can_say() {
+    use DirectoryWriteApprovalResult as Ended;
+    let ended = |fault: DirFault, facts: &ApprovalFacts| {
+        let world = World::new(&shown_target());
+        world.fail(fault);
+        let mut service = asked(&write_facts(shown_target()), &world);
+        Ended::of(&decide(&mut service, &world, facts, &project(), "dec_1"))
+    };
+    let shown = write_facts(shown_target());
+    let swapped = write_facts(target("/work/repo/out", "/work/repo/out", 16_777_220, 4_201));
+    assert_eq!(ended(DirFault::None, &shown), Ended::Granted);
+    assert_eq!(ended(DirFault::None, &swapped), Ended::Conflict, "not the directory the card showed");
+    assert_eq!(ended(DirFault::StatMissing, &shown), Ended::Conflict);
+    assert_eq!(ended(DirFault::GrantUnfenced, &shown), Ended::NoFence);
+    assert_eq!(ended(DirFault::PersistFolder, &shown), Ended::Failed(DirectoryWriteFailure::GrantFailed));
+    assert_eq!(Ended::of(&Err(DomainError::ProtectedTarget)), Ended::Failed(DirectoryWriteFailure::Protected));
+
+    let world = World::new(&shown_target());
+    let mut service = asked(&shown, &world);
+    service.handle(Command::Withdrawn(request("per_1")), &world.engine, &clock()).unwrap();
+    assert_eq!(Ended::of(&decide(&mut service, &world, &shown, &project(), "dec_1")), Ended::Expired);
+    assert!(world.calls().is_empty(), "nothing is granted for a request nobody waits for");
+}
+
+#[test]
 fn fence_and_folder_rule_failures_release_nothing_and_a_retry_starts_over() {
     let facts = write_facts(shown_target());
     for (fault, error) in [
         (DirFault::GrantDefinite, DomainError::FenceGrantFailed),
+        (DirFault::GrantUnfenced, DomainError::NoFence),
         (DirFault::GrantAmbiguous, DomainError::FenceGrantUnconfirmed),
         (DirFault::PersistFolder, DomainError::SaveFailed),
         (DirFault::StatMissing, DomainError::TargetUnavailable),

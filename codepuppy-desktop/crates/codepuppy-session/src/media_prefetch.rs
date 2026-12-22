@@ -202,6 +202,8 @@ fn framed_body(text: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaPrefetchCoordinator {
     entries: BTreeMap<PrefetchKey, PrefetchEntry>,
+    /// Draft attachments whose file is being read; the content address is not known yet.
+    reading: BTreeSet<PrefetchHolder>,
 }
 
 impl MediaPrefetchCoordinator {
@@ -220,20 +222,68 @@ impl MediaPrefetchCoordinator {
             .find(|(_, entry)| entry.holders.iter().any(|holder| &holder.draft == draft && holder.url == url))
     }
 
+    /// Whether the file of a draft attachment is still being read.
+    pub fn is_reading(&self, draft: &DraftKey, url: &str) -> bool {
+        self.reading.iter().any(|holder| &holder.draft == draft && holder.url == url)
+    }
+
+    /// The draft that waits for the file `url` read for `asked`: `asked` itself, or the draft of the
+    /// same window and workspace its attachment moved to when a new chat became a session.
+    pub fn reading_draft(&self, asked: &DraftKey, url: &str) -> Option<DraftKey> {
+        if self.is_reading(asked, url) {
+            return Some(asked.clone());
+        }
+        self.reading
+            .iter()
+            .find(|holder| {
+                holder.url == url && holder.draft.window == asked.window && holder.draft.workspace == asked.workspace
+            })
+            .map(|holder| holder.draft.clone())
+    }
+
+    /// Marks the file of a draft attachment as being read, or as read.
+    pub(crate) fn set_reading(&mut self, draft: &DraftKey, url: &str, reading: bool) {
+        let holder = PrefetchHolder { draft: draft.clone(), url: url.to_owned() };
+        if reading {
+            self.reading.insert(holder);
+        } else {
+            self.reading.remove(&holder);
+        }
+    }
+
+    /// The attachments of `from` belong to `to` from now on, with their transcripts.
+    pub(crate) fn rebind(&mut self, from: &DraftKey, to: &DraftKey) {
+        let moved = |holders: &mut BTreeSet<PrefetchHolder>| {
+            *holders = std::mem::take(holders)
+                .into_iter()
+                .map(
+                    |holder| {
+                        if &holder.draft == from { PrefetchHolder { draft: to.clone(), ..holder } } else { holder }
+                    },
+                )
+                .collect();
+        };
+        self.entries.values_mut().for_each(|entry| moved(&mut entry.holders));
+        moved(&mut self.reading);
+    }
+
     /// Registers a media attachment. A new content address starts a transcript; a known one is
-    /// joined and never transcribed twice.
+    /// joined and never transcribed twice. A file attached again with other content lets go of the
+    /// transcript of what it held before.
     pub fn attach(
         &mut self,
         draft: &DraftKey,
         url: &str,
         kind: MediaKind,
         digest: Sha256Digest,
-    ) -> Option<PrefetchEffect> {
+    ) -> Vec<PrefetchEffect> {
         let key = PrefetchKey { workspace: draft.workspace.clone(), digest };
         let holder = PrefetchHolder { draft: draft.clone(), url: url.to_owned() };
+        self.set_reading(draft, url, false);
+        let mut effects = self.release_where(|entry, held| entry != &key && held == &holder);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.holders.insert(holder);
-            return None;
+            return effects;
         }
         self.entries.insert(
             key.clone(),
@@ -244,15 +294,22 @@ impl MediaPrefetchCoordinator {
                 sent_with: BTreeSet::new(),
             },
         );
-        Some(PrefetchEffect::Start { key, kind, url: url.to_owned() })
+        effects.push(PrefetchEffect::Start { key, kind, url: url.to_owned() });
+        effects
     }
 
     /// Releases the attachments of `draft` that are not in `kept`. A prefetch left without holders
     /// that was never sent is cancelled.
     pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<&str>) -> Vec<PrefetchEffect> {
+        self.reading.retain(|holder| &holder.draft != draft || kept.contains(holder.url.as_str()));
+        self.release_where(|_, holder| &holder.draft == draft && !kept.contains(holder.url.as_str()))
+    }
+
+    /// Takes away the holders `gone` names and cancels what is left without any.
+    fn release_where(&mut self, gone: impl Fn(&PrefetchKey, &PrefetchHolder) -> bool) -> Vec<PrefetchEffect> {
         let mut cancelled = Vec::new();
         self.entries.retain(|key, entry| {
-            entry.holders.retain(|holder| &holder.draft != draft || kept.contains(holder.url.as_str()));
+            entry.holders.retain(|holder| !gone(key, holder));
             let orphan = entry.holders.is_empty() && entry.sent_with.is_empty();
             if orphan && !entry.state.is_finished() {
                 cancelled.push(PrefetchEffect::Cancel { key: key.clone(), job_id: entry.state.job_id().cloned() });

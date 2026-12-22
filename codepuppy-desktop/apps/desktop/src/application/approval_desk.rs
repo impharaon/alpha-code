@@ -5,34 +5,73 @@
 //! the capability rules document first; only then does the permissions domain send the single
 //! `once` reply (design §4.3). A directory write is decided only through the identity re-check.
 //!
+//! Two more things wait for the user here. The [`EgressDesk`] holds the connections of the engines'
+//! egress proxies until the user allows their destination, and remembers the sites that are allowed
+//! for good. [`ComputerUse`] holds what the user allowed the computer-use driver, in memory only.
+//!
 //! The engine-control need belongs to the session domain and the approval-reply need to the
 //! permissions domain; both are re-exported here for their callers.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, DecisionId,
-    PermissionFingerprint, ProjectId, SessionId, WorkspaceId,
+    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, DecisionId,
+    IdError, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
 };
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
-use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots};
-use codepuppy_permissions::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
-use codepuppy_permissions::rules::{SavedAt, persistable_rules_for_call};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
+use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+use codepuppy_engine::sidecar_wire::{
+    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteApprovalKind, WriteProbeOutcome, WriteScopeOutcome,
+    WriteScopeReply, WriteScopeRequest, WriteScopeResult, WriteScopeTarget,
+};
+use codepuppy_permissions::directory_fence::{
+    DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots, WriteStanding,
+};
+use codepuppy_permissions::egress_cua::{
+    ComputerUseError, ComputerUseGrantKind, ComputerUsePolicy, ComputerUseScope, EgressDestination, EgressPolicy,
+    InteractiveConfirmation, MAX_COMPUTER_USE_SESSION_MILLIS, ScreenSignal,
+};
+use codepuppy_permissions::egress_documents::{
+    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSiteKind, EgressSitesDocument,
+    append_passes,
+};
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
+use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RequestKind,
 };
+use codepuppy_platform::proxy::{
+    DialScope, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
+    EgressRequestContext, EgressServerLimits, EgressTarget, LoopbackEgressServer, ProxyFence,
+};
 use codepuppy_storage::{
     ApprovalDecisionJournalStore, PersistedDecisionKind, PersistedDecisionRecord, PersistedDecisionState,
-    PolicyJsonStores,
+    PolicyDocument, PolicyJsonStores,
 };
 
 pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
+use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
 use crate::composition::local::{partition_of, persist_rules};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Who waits for the answer to a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalAsker {
+    /// The engine, for a tool call.
+    Engine,
+    /// A connection the egress proxy holds. It belongs to no chat, so every chat a window shows has
+    /// its card and the first answer decides it.
+    Egress,
+}
 
 /// Where an approval request came from: the open workspace whose call asked. "Always" is remembered
 /// for this project, whichever window's chat answers the card.
@@ -55,6 +94,7 @@ pub struct PendingApproval {
     pub fence: EpochFence,
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
+    pub asker: ApprovalAsker,
 }
 
 impl PendingApproval {
@@ -66,6 +106,7 @@ impl PendingApproval {
             fence: self.fence.clone(),
             directory_write: self.facts.target_identity.is_some(),
             origin: self.origin.clone(),
+            asker: self.asker,
         }
     }
 }
@@ -80,6 +121,7 @@ pub struct PresentedApproval {
     pub fence: EpochFence,
     pub directory_write: bool,
     pub origin: Option<ApprovalOrigin>,
+    pub asker: ApprovalAsker,
 }
 
 /// How the user answered a card.
@@ -91,6 +133,13 @@ pub enum ApprovalChoice {
         project: ProjectId,
         workspace_key: String,
     },
+    /// Remembered for the user, in every project.
+    AlwaysEverywhere,
+    /// Computer use, until it is stopped or its hour is over. Kept in memory.
+    Session,
+    /// Not an answer of its own: the user allowed computer use for the session before. It holds only
+    /// while that does.
+    UnderSession,
     Deny,
 }
 
@@ -206,6 +255,9 @@ pub struct ApprovalDesk {
     service: PermissionsService,
     pending: Vec<PendingApproval>,
     journal: Arc<Mutex<JournalState>>,
+    /// What holds the connections of the egress proxies, once it serves this host.
+    egress: Option<Arc<EgressDesk>>,
+    computer_use: ComputerUse,
 }
 
 /// Why a decision did not settle.
@@ -217,6 +269,8 @@ pub enum ApprovalError {
     NoDecisionId,
     #[error(transparent)]
     Permissions(#[from] PermissionsError),
+    #[error(transparent)]
+    ComputerUse(#[from] ComputerUseError),
 }
 
 impl ApprovalDesk {
@@ -224,10 +278,22 @@ impl ApprovalDesk {
     /// cannot be read is reported ([`Self::journal_unreadable`]) and never overwritten.
     pub fn new(fence: EpochFence, journal: Option<ApprovalDecisionJournalStore>) -> Self {
         Self {
+            computer_use: ComputerUse::new(fence.clone()),
             service: PermissionsService::new(fence),
             pending: Vec::new(),
             journal: Arc::new(Mutex::new(JournalState::open(journal))),
+            egress: None,
         }
+    }
+
+    /// The connections `egress` holds are asked about here from now on.
+    pub fn serve_egress(&mut self, egress: Arc<EgressDesk>) {
+        self.egress = Some(egress);
+    }
+
+    /// What the user allowed the computer-use driver. The handle never waits for a decision.
+    pub const fn computer_use(&self) -> &ComputerUse {
+        &self.computer_use
     }
 
     pub const fn service(&self) -> &PermissionsService {
@@ -283,8 +349,78 @@ impl ApprovalDesk {
         let asked = PermissionsCommand::Asked { request: request.clone(), fingerprint, fence: fence.clone(), kind };
         self.service.handle(asked, &NoPorts, clock)?;
         self.pending.retain(|pending| pending.request != request);
-        self.pending.push(PendingApproval { request, session, facts, title, fingerprint, fence, origin: None });
+        self.pending.push(PendingApproval {
+            request,
+            session,
+            facts,
+            title,
+            fingerprint,
+            fence,
+            origin: None,
+            asker: ApprovalAsker::Engine,
+        });
         Ok(())
+    }
+
+    /// Brings the cards of the held connections up to date: one in every chat of `shown` for each that
+    /// waits, none for one that no longer does. Returns whether any card came or went.
+    pub fn follow_held(&mut self, shown: &BTreeSet<SessionId>, fence: &EpochFence, clock: &dyn ClockPort) -> bool {
+        let Some(egress) = &self.egress else { return false };
+        let held = egress.held();
+        let card = |pending: &PendingApproval| pending.asker == ApprovalAsker::Egress;
+        let cards = |pending: &[PendingApproval]| -> Vec<(ApprovalRequestId, SessionId)> {
+            let cards = pending.iter().filter(|pending| card(pending));
+            cards.map(|pending| (pending.request.clone(), pending.session.clone())).collect()
+        };
+        let before = cards(&self.pending);
+        for (request, _) in &before {
+            if !held.iter().any(|connection| &connection.request == request) {
+                // Withdrawing cannot fail and reaches no port.
+                self.service.handle(PermissionsCommand::Withdrawn(request.clone()), &NoPorts, clock).ok();
+            }
+        }
+        self.pending.retain(|pending| {
+            !card(pending)
+                || shown.contains(&pending.session)
+                    && held.iter().any(|connection| connection.request == pending.request)
+        });
+        for connection in held {
+            let Ok(facts) = connection.facts() else { continue };
+            let fingerprint = canonical_permission_fingerprint(&facts);
+            if !self.service.snapshot().pending.contains_key(&connection.request) {
+                let (request, kind) = (connection.request.clone(), RequestKind::Generic);
+                let asked = PermissionsCommand::Asked { request, fingerprint, fence: fence.clone(), kind };
+                if self.service.handle(asked, &NoPorts, clock).is_err() {
+                    continue;
+                }
+            }
+            for session in shown {
+                if self.pending.iter().any(|card| card.request == connection.request && &card.session == session) {
+                    continue;
+                }
+                self.pending.push(PendingApproval {
+                    request: connection.request.clone(),
+                    session: session.clone(),
+                    title: connection.title(),
+                    facts: facts.clone(),
+                    fingerprint,
+                    fence: fence.clone(),
+                    origin: None,
+                    asker: ApprovalAsker::Egress,
+                });
+            }
+        }
+        cards(&self.pending) != before
+    }
+
+    /// A computer-use request of a chat whose user allowed computer use for the session already: it is
+    /// answered without asking again.
+    pub fn covered_by_session(&self, clock: &dyn ClockPort) -> Option<PresentedApproval> {
+        let covered = |pending: &&PendingApproval| {
+            matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
+                && self.computer_use.session_allowed(&pending.session, clock)
+        };
+        self.pending.iter().find(covered).map(PendingApproval::presented)
     }
 
     /// The engine no longer waits for `request`: it was answered, here or by another client.
@@ -321,6 +457,15 @@ impl ApprovalDesk {
         ids: &dyn IdMintPort,
     ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
         let pending = self.get(&target.request).cloned().ok_or(ApprovalError::Unknown)?;
+        let egress = self.egress.clone().filter(|_| pending.asker == ApprovalAsker::Egress);
+        if egress.as_ref().is_some_and(|egress| !egress.is_held(&pending.request)) {
+            // Its deadline passed or its client left. Nothing may be remembered for a connection that
+            // was refused, so the card goes and the policy stays as it is.
+            let withdrawn = PermissionsCommand::Withdrawn(pending.request.clone());
+            self.service.handle(withdrawn, &NoPorts, clock)?;
+            self.pending.retain(|other| other.request != pending.request);
+            return Err(ApprovalError::Unknown);
+        }
         if pending.fingerprint != target.fingerprint {
             return Err(PermissionsError::FingerprintMismatch.into());
         }
@@ -337,8 +482,10 @@ impl ApprovalDesk {
             saved_at: SavedAt::from_utc(clock.now_utc()),
             replies: stores.replies.cloned(),
             journal: Arc::clone(&self.journal),
-            reject_decision: None,
+            decision: None,
+            egress,
         };
+        let mut granted = None;
         let result = match choice {
             ApprovalChoice::Deny => {
                 let reject_decision = match unresolved {
@@ -348,15 +495,25 @@ impl ApprovalDesk {
                     Some(record) => record.decision_id,
                     None => Self::mint_decision(ids)?,
                 };
-                let ports = DeskPorts { reject_decision: Some(reject_decision), ..ports };
+                let ports = DeskPorts { decision: Some(reject_decision), ..ports };
                 let reject = PermissionsCommand::Reject { request: pending.request.clone(), fence };
                 self.service.handle(reject, &ports, clock).map(|_| None)
             }
-            ApprovalChoice::Once | ApprovalChoice::Always { .. } => {
+            ApprovalChoice::Once
+            | ApprovalChoice::Always { .. }
+            | ApprovalChoice::AlwaysEverywhere
+            | ApprovalChoice::Session
+            | ApprovalChoice::UnderSession => {
+                if choice == ApprovalChoice::UnderSession && !self.computer_use.session_allowed(&pending.session, clock)
+                {
+                    return Err(ComputerUseError::NoGrant.into());
+                }
                 let scope = match choice {
                     ApprovalChoice::Always { project, workspace_key } => {
                         ApprovalScope::Project { project_id: project, workspace_key }
                     }
+                    ApprovalChoice::AlwaysEverywhere => ApprovalScope::User,
+                    ApprovalChoice::Session => ApprovalScope::Session,
                     _ => ApprovalScope::Once,
                 };
                 let awaiting = self.service.snapshot().awaiting.get(&pending.request).map(|a| a.decision_id.clone());
@@ -368,6 +525,13 @@ impl ApprovalDesk {
                     },
                     (None, None) => Self::mint_decision(ids)?,
                 };
+                if matches!(pending.facts.action, ApprovalAction::ComputerUse { .. }) {
+                    // Before the reply: the driver may act as soon as the engine has it.
+                    let confirmation =
+                        InteractiveConfirmation { request: pending.request.clone(), decision: decision.clone() };
+                    granted = self.computer_use.grant(&pending.session, &scope, confirmation, &fence, clock)?;
+                }
+                let ports = DeskPorts { decision: Some(decision.clone()), ..ports };
                 if pending.facts.target_identity.is_some() {
                     let decision = DirectoryWriteDecision {
                         request: &pending.request,
@@ -391,6 +555,10 @@ impl ApprovalDesk {
                 }
             }
         };
+        if let (Err(_), Some(lease)) = (&result, granted) {
+            // The engine was not told, so nothing may act on it.
+            self.computer_use.revoke(lease);
+        }
         let receipt = result?;
         self.pending.retain(|other| other.request != pending.request);
         Ok(receipt)
@@ -402,6 +570,7 @@ impl ApprovalDesk {
         let ports = JournalOnly { journal: Arc::clone(&self.journal) };
         // Advancing the fence cannot fail.
         self.service.handle(PermissionsCommand::FenceAdvanced(fence.clone()), &ports, clock).ok();
+        self.computer_use.fence_changed(&fence);
         self.journal().fence_advanced(&fence);
         self.pending.clear();
     }
@@ -416,8 +585,10 @@ struct DeskPorts<'a> {
     saved_at: SavedAt,
     replies: Option<Arc<dyn ApprovalReplyPort>>,
     journal: Arc<Mutex<JournalState>>,
-    /// The id a rejection is journaled under while its reply is unconfirmed.
-    reject_decision: Option<DecisionId>,
+    /// The id of this decision, which a rejection is journaled under while its reply is unconfirmed.
+    decision: Option<DecisionId>,
+    /// Holds the connection this decision is about; the engine is not asked about it.
+    egress: Option<Arc<EgressDesk>>,
 }
 
 impl codepuppy_permissions::Ports for DeskPorts<'_> {
@@ -428,6 +599,9 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         if *fingerprint != self.fingerprint {
             return Err(MutationFailure::definite(StorageFailure::Other));
+        }
+        if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
+            return egress.remember(destination, self.saved_at.clone());
         }
         let Some(partition) = partition_of(scope, self.account.as_ref()) else { return Ok(()) };
         // Only what V1 can state is saved: a shell command as its exact command line. A call the
@@ -442,6 +616,10 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<PermissionsError>> {
+        if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
+            let allowed = self.decision.clone().is_some_and(|decision| egress.allow(request, destination, decision));
+            return if allowed { Ok(()) } else { Err(MutationFailure::definite(PermissionsError::UnknownRequest)) };
+        }
         match &self.replies {
             Some(replies) => replies.reply_once(request, fence),
             None => Err(MutationFailure::definite(PermissionsError::ReplyRefused)),
@@ -453,6 +631,11 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         request: &ApprovalRequestId,
         fence: &EpochFence,
     ) -> Result<(), MutationFailure<PermissionsError>> {
+        if let Some(egress) = &self.egress {
+            // A connection that went in the meantime was refused already.
+            egress.deny(request);
+            return Ok(());
+        }
         match &self.replies {
             Some(replies) => replies.reply_reject(request, fence),
             None => Err(MutationFailure::definite(PermissionsError::ReplyRefused)),
@@ -465,7 +648,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         state: &DecisionState,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-        journal.record(request, state, self.reject_decision.as_ref())
+        journal.record(request, state, self.decision.as_ref())
     }
 }
 
@@ -527,5 +710,965 @@ impl codepuppy_permissions::Ports for JournalOnly {
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let mut journal = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
         journal.record(request, state, None)
+    }
+}
+
+// ── computer use ─────────────────────────────────────────────────────────────────────────────
+
+/// What the user allowed the computer-use driver, chat by chat. It is never written down: a restart,
+/// another account or engine, a locked screen and [`Self::stop`] end all of it. Cloning shares it, so
+/// the driver and whatever stops it each keep a handle that never waits for the approval desk.
+#[derive(Clone)]
+pub struct ComputerUse(Arc<Mutex<ComputerUseGrants>>);
+
+struct ComputerUseGrants {
+    policy: ComputerUsePolicy,
+    sessions: BTreeMap<LeaseId, SessionId>,
+    next: u64,
+}
+
+impl ComputerUse {
+    fn new(fence: EpochFence) -> Self {
+        let policy = ComputerUsePolicy::new(fence);
+        Self(Arc::new(Mutex::new(ComputerUseGrants { policy, sessions: BTreeMap::new(), next: 0 })))
+    }
+
+    /// Authorizes one call of the driver for `session`. A single approval is used up by it.
+    pub fn authorize(&self, session: &SessionId, clock: &dyn ClockPort) -> Result<(), ComputerUseError> {
+        let mut grants = lock(&self.0);
+        let (lease, fence) = grants.of(session, clock).ok_or(ComputerUseError::NoGrant)?;
+        grants.policy.authorize(lease, &fence, clock)
+    }
+
+    /// Ends everything the user allowed, at once. Returns how many approvals that ended.
+    pub fn stop(&self) -> usize {
+        lock(&self.0).policy.revoke_all_computer_use().len()
+    }
+
+    /// Whether the user can see what the driver does. Out of sight every approval ends and none can be
+    /// given. Returns how many that ended.
+    pub fn screen(&self, signal: ScreenSignal) -> usize {
+        lock(&self.0).policy.on_screen_signal(signal).len()
+    }
+
+    pub(super) fn fence_changed(&self, fence: &EpochFence) {
+        lock(&self.0).policy.on_fence_changed(fence.clone());
+    }
+
+    /// Whether the user allowed `session` more than one call.
+    fn session_allowed(&self, session: &SessionId, clock: &dyn ClockPort) -> bool {
+        let mut grants = lock(&self.0);
+        let lease = grants.of(session, clock).map(|(lease, _)| lease);
+        grants.policy.grants().any(|grant| Some(grant.lease) == lease && grant.scope != ComputerUseScope::Once)
+    }
+
+    /// Allows `session` what the user answered; `None` when it is allowed for the session already.
+    fn grant(
+        &self,
+        session: &SessionId,
+        scope: &ApprovalScope,
+        confirmation: InteractiveConfirmation,
+        fence: &EpochFence,
+        clock: &dyn ClockPort,
+    ) -> Result<Option<LeaseId>, ComputerUseError> {
+        if self.session_allowed(session, clock) {
+            return Ok(None);
+        }
+        let kind = match scope {
+            ApprovalScope::Session => {
+                ComputerUseGrantKind::Session { lifetime_millis: MAX_COMPUTER_USE_SESSION_MILLIS }
+            }
+            _ => ComputerUseGrantKind::Once,
+        };
+        let mut grants = lock(&self.0);
+        grants.next += 1;
+        let lease = LeaseId::new(grants.next);
+        grants.policy.grant(lease, kind, confirmation, &ExecutionContext::Interactive, fence, clock)?;
+        grants.sessions.insert(lease, session.clone());
+        Ok(Some(lease))
+    }
+
+    fn revoke(&self, lease: LeaseId) {
+        lock(&self.0).policy.revoke(lease);
+    }
+}
+
+impl ComputerUseGrants {
+    /// The approval of `session` its next call is made under: one for the session before a single one.
+    fn of(&mut self, session: &SessionId, clock: &dyn ClockPort) -> Option<(LeaseId, EpochFence)> {
+        self.policy.expire(clock);
+        let held: BTreeSet<LeaseId> = self.policy.grants().map(|grant| grant.lease).collect();
+        self.sessions.retain(|lease, _| held.contains(lease));
+        let own = self.policy.grants().filter(|grant| self.sessions.get(&grant.lease) == Some(session));
+        own.min_by_key(|grant| grant.scope == ComputerUseScope::Once).map(|grant| (grant.lease, grant.fence.clone()))
+    }
+}
+
+// ── writes outside the workspace, as a running engine asks about them ────────────────────────────
+
+/// The fence a running engine writes under: the roots its profile opens, and how often that changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteFence {
+    pub revision: u64,
+    pub writable: Vec<CanonicalDirectory>,
+}
+
+/// Answers what a running engine asks about writing somewhere. The answer is what its fence and the
+/// protected locations make of the real path. Nothing is written to find out: this process runs
+/// outside the fence, so a write of its own would prove nothing. Runs on the engine's threads.
+#[derive(Clone)]
+pub struct SidecarWrites {
+    protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>,
+}
+
+/// The real path of `path` with every link of what exists resolved; what does not exist yet keeps its
+/// name. `None` when it cannot be told.
+fn planned_path(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let real = path.ancestors().find_map(|ancestor| {
+        let directory = codepuppy_platform::directory_identity(ancestor).ok()?.canonical;
+        let rest = path.strip_prefix(ancestor).ok()?;
+        if rest.as_os_str().is_empty() {
+            return Some(Some(directory));
+        }
+        Some(match codepuppy_platform::contained_file(&directory, rest) {
+            Ok(file) => Some(file.file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let plain = rest.components().all(|part| matches!(part, Component::Normal(_)));
+                plain.then(|| directory.join(rest))
+            }
+            Err(_) => None,
+        })
+    })??;
+    Some(real.to_str()?.to_owned())
+}
+
+impl SidecarWrites {
+    pub const fn new(protected: Arc<dyn Fn() -> ProtectedRoots + Send + Sync>) -> Self {
+        Self { protected }
+    }
+
+    /// Whether the engine may write `target_path`. `fence` is what the engine that asks runs under;
+    /// without one only the write itself can tell.
+    pub fn write_probe(&self, probe: &WorkspaceWriteProbe, fence: Option<&WriteFence>) -> WorkspaceWriteProbeReply {
+        let known = fence.zip(planned_path(&probe.target_path));
+        let (outcome, detail) = match known.map(|(fence, real)| (self.protected)().standing(&real, &fence.writable)) {
+            Some(WriteStanding::Writable) => (WriteProbeOutcome::Writable, None),
+            Some(WriteStanding::Protected) => (WriteProbeOutcome::Denied, Some("a protected location")),
+            Some(WriteStanding::AroundProtected | WriteStanding::Outside) => {
+                (WriteProbeOutcome::Denied, Some("outside the writable folders"))
+            }
+            None => (WriteProbeOutcome::Unknown, None),
+        };
+        WorkspaceWriteProbeReply { outcome, detail: detail.map(str::to_owned) }
+    }
+
+    /// What it takes to write each target. `real_directory` is the folder an approval would open.
+    pub fn write_scope(&self, request: &WriteScopeRequest, fence: Option<&WriteFence>) -> WriteScopeReply {
+        let protected = (self.protected)();
+        let targets = request.targets.iter().map(|target| {
+            let directory = planned_path(&target.directory);
+            let outcome = match (fence, planned_path(&target.absolute), &directory) {
+                (None, ..) => WriteScopeOutcome::NoFence,
+                (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
+                    WriteStanding::Writable => WriteScopeOutcome::Writable,
+                    WriteStanding::Protected => WriteScopeOutcome::Protected,
+                    WriteStanding::AroundProtected => WriteScopeOutcome::Ineligible,
+                    WriteStanding::Outside => match protected.standing(directory, &fence.writable) {
+                        WriteStanding::AroundProtected | WriteStanding::Protected => WriteScopeOutcome::Ineligible,
+                        WriteStanding::Writable | WriteStanding::Outside => WriteScopeOutcome::NeedsApproval,
+                    },
+                },
+                // A path that cannot be resolved cannot be granted either.
+                (Some(_), ..) => WriteScopeOutcome::Ineligible,
+            };
+            WriteScopeTarget {
+                absolute: target.absolute.clone(),
+                outcome,
+                real_directory: directory.unwrap_or_else(|| target.directory.clone()),
+                kind: WriteApprovalKind::Directory,
+            }
+        });
+        let targets = targets.collect();
+        WriteScopeReply {
+            result: WriteScopeResult::Resolved { revision: fence.map_or(0, |fence| fence.revision), targets },
+        }
+    }
+}
+
+// ── the connections of the egress proxies ────────────────────────────────────────────────────
+
+/// How long a held connection waits for the user. Then it is refused, never let through.
+pub const HELD_CONNECTION_MILLIS: u64 = 45_000;
+/// How often a held connection looks whether its client, its lease and its deadline still stand.
+const HELD_TICK: Duration = Duration::from_millis(200);
+
+/// A connection the egress proxy holds until the user decides about its destination.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldConnection {
+    pub request: ApprovalRequestId,
+    pub destination: EgressDestination,
+}
+
+impl HeldConnection {
+    fn title(&self) -> String {
+        let (host, port) = (self.destination.host(), self.destination.port());
+        if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+    }
+
+    fn facts(&self) -> Result<ApprovalFacts, IdError> {
+        Ok(ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin::network")?,
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::NetworkTunnel { destination: self.destination.clone() },
+            normalized_resources: vec![self.title()],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        })
+    }
+}
+
+/// The question about one destination, and the connections that wait for its answer.
+struct Question {
+    held: HeldConnection,
+    proxy: usize,
+    fence: ProxyFence,
+    asked: MonotonicInstant,
+    waiting: usize,
+    allowed: Option<bool>,
+}
+
+impl Question {
+    fn expired(&self, now: MonotonicInstant) -> bool {
+        now.saturating_elapsed_since(self.asked) >= HELD_CONNECTION_MILLIS * 1_000_000
+    }
+}
+
+/// A proxy this desk serves on a port of this computer, and what is allowed through it.
+struct ServedProxy {
+    proxy: Arc<EgressProxyHost>,
+    server: LoopbackEgressServer,
+    policy: EgressPolicy,
+}
+
+#[derive(Default)]
+struct EgressState {
+    served: Vec<ServedProxy>,
+    /// `None` until the document was read, and while it cannot be.
+    sites: Option<EgressSitesDocument>,
+    questions: Vec<Question>,
+    basis: Option<EgressPassBasis>,
+    /// Passes not on disk yet.
+    unwritten: Vec<EgressPassRecord>,
+    passes: u64,
+    approvals: u64,
+}
+
+/// The egress policy of this computer. It serves the engines' proxies on loopback ports, lets through
+/// what the user allowed, holds every other connection until the user answers its card, and records
+/// what a session's own permission mode let through.
+///
+/// The sites and the passes are V1's documents (`state/egress`). No lock is held while a document is
+/// written, so a frame that reads what is held never waits for the disk.
+pub struct EgressDesk {
+    own: Weak<Self>,
+    documents: PolicyJsonStores,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdMintPort>,
+    dialer: Arc<dyn EgressDialer>,
+    /// Where the application itself sends its engines.
+    known: OnceLock<Arc<dyn KnownDestinations>>,
+    limits: EgressServerLimits,
+    /// Names the passes of this run in the pass log.
+    run: [u8; 16],
+    state: Mutex<EgressState>,
+    /// An answer, or a site that came: held connections look again.
+    changed: Condvar,
+    /// Held over the read, change and write of a document.
+    writing: Mutex<()>,
+}
+
+/// The identity a proxy's fence stands for. A proxy knows no workspace.
+const fn identity(fence: ProxyFence) -> EpochFence {
+    EpochFence { account_epoch: fence.account_epoch, engine_generation: fence.engine_generation, workspace_id: None }
+}
+
+fn destination_of(target: &EgressTarget) -> Option<EgressDestination> {
+    let host = match &target.host {
+        EgressHost::Name(name) => name.clone(),
+        EgressHost::Ipv4(address) => address.to_string(),
+        EgressHost::Ipv6(address) => address.to_string(),
+    };
+    EgressDestination::new(&host, target.port).ok()
+}
+
+const fn denied(reason: EgressDenyReason) -> EgressDecision {
+    EgressDecision::Deny { reason }
+}
+
+impl EgressState {
+    /// What the policy says about `destination` for a lease of `fence`, without asking anybody.
+    fn judge(&mut self, proxy: usize, fence: ProxyFence, destination: &EgressDestination) -> EgressDecision {
+        let vouched = self.basis.is_some();
+        let Some(served) = self.served.get_mut(proxy) else { return denied(EgressDenyReason::Unregistered) };
+        let order = |fence: &EpochFence| (fence.account_epoch, fence.engine_generation);
+        let asked = identity(fence);
+        if order(&asked) > order(served.policy.fence()) {
+            served.policy.advance_fence(asked.clone());
+        }
+        if served.policy.fence() != &asked {
+            return denied(EgressDenyReason::Unregistered);
+        }
+        match served.policy.effective_effect(destination) {
+            Some(RuleEffect::Allow) => EgressDecision::Allow,
+            Some(RuleEffect::Deny) => denied(EgressDenyReason::UserDenied),
+            Some(RuleEffect::Ask) | None if served.policy.is_approved(destination) => EgressDecision::Allow,
+            Some(RuleEffect::Ask) | None if vouched => EgressDecision::AllowPublic,
+            Some(RuleEffect::Ask) | None => {
+                EgressDecision::NeedsApproval { host: destination.host().to_owned(), port: destination.port() }
+            }
+        }
+    }
+
+    /// Whether the question still waits for the user under the identity it was asked for.
+    fn is_open(&self, question: &Question, now: MonotonicInstant) -> bool {
+        let current = self.served.get(question.proxy).map(|served| served.proxy.current_fence());
+        question.allowed.is_none() && !question.expired(now) && current == Some(question.fence)
+    }
+
+    /// One connection stops waiting for `request`; the question goes with the last.
+    fn leave(&mut self, request: &ApprovalRequestId) {
+        for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
+            question.waiting = question.waiting.saturating_sub(1);
+        }
+        self.questions.retain(|question| question.waiting > 0);
+    }
+
+    /// `sites` are the ones that hold now. What a site that went had allowed ends with it.
+    fn adopt(&mut self, sites: EgressSitesDocument) {
+        let hosts = |document: &EgressSitesDocument| -> BTreeSet<String> {
+            document.sites().iter().map(|record| record.site.value().to_owned()).collect()
+        };
+        let (kept, known) = (hosts(&sites), self.sites.as_ref().map(hosts).unwrap_or_default());
+        for served in &mut self.served {
+            for gone in known.difference(&kept) {
+                served.policy.withdraw_host(gone).ok();
+            }
+            for rule in sites.sites().iter().filter_map(|record| record.site.rule().ok()) {
+                served.policy.set_rule(rule);
+            }
+        }
+        self.sites = Some(sites);
+    }
+}
+
+impl EgressDesk {
+    /// The desk over the egress documents of `documents`. Destinations are reached through `dialer`;
+    /// `run` is sixteen random bytes that name this run in the pass log.
+    pub fn new(
+        documents: PolicyJsonStores,
+        clock: Arc<dyn ClockPort>,
+        ids: Arc<dyn IdMintPort>,
+        dialer: Arc<dyn EgressDialer>,
+        run: [u8; 16],
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|own| Self {
+            own: Weak::clone(own),
+            documents,
+            clock,
+            ids,
+            dialer,
+            known: OnceLock::new(),
+            limits: EgressServerLimits::default(),
+            run,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            writing: Mutex::default(),
+        })
+    }
+
+    /// Lets the connections to what `known` names through without a question. The first one stays.
+    pub fn send_engines_to(&self, known: Arc<dyn KnownDestinations>) {
+        self.known.set(known).ok();
+    }
+
+    /// The connections that wait for the user now, oldest first.
+    pub fn held(&self) -> Vec<HeldConnection> {
+        let (state, now) = (lock(&self.state), self.clock.monotonic());
+        let open = state.questions.iter().filter(|question| state.is_open(question, now));
+        open.map(|question| question.held.clone()).collect()
+    }
+
+    fn is_held(&self, request: &ApprovalRequestId) -> bool {
+        self.held().iter().any(|held| &held.request == request)
+    }
+
+    /// The remembered sites, read when they were not yet. A document that cannot be read is refused:
+    /// it is never taken for an empty one, nor written over.
+    fn read_sites(&self) -> Result<EgressSitesDocument, StorageFailure> {
+        if let Some(sites) = lock(&self.state).sites.clone() {
+            return Ok(sites);
+        }
+        let sites = match self.documents.read(PolicyDocument::EgressSites)? {
+            RawReadOutcome::Missing => EgressSitesDocument::default(),
+            RawReadOutcome::Bytes(bytes) => EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Other)?,
+        };
+        lock(&self.state).adopt(sites.clone());
+        Ok(sites)
+    }
+
+    fn save_sites(&self, sites: &EgressSitesDocument) -> Result<(), MutationFailure<StorageFailure>> {
+        let bytes = sites.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        self.documents.commit(PolicyDocument::EgressSites, &bytes)
+    }
+
+    /// The sites the user allowed for good. Reads the document the first time; not from a frame.
+    pub fn sites(&self) -> Result<Vec<EgressGrantRecord>, StorageFailure> {
+        let _writing = lock(&self.writing);
+        self.read_sites().map(|sites| sites.sites().to_vec())
+    }
+
+    /// Takes back `site`: its connections are closed and what the user allowed for it ends at once,
+    /// whether or not the document can be written. Not from a frame.
+    pub fn forget_site(&self, site: &EgressSite) -> Result<(), MutationFailure<StorageFailure>> {
+        let _writing = lock(&self.writing);
+        let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
+        sites.forget(site);
+        lock(&self.state).adopt(sites.clone());
+        self.close_refused();
+        self.save_sites(&sites)
+    }
+
+    /// Remembers the host of `destination` on every port: on disk first, then in force.
+    fn remember(&self, destination: &EgressDestination, at: SavedAt) -> Result<(), MutationFailure<StorageFailure>> {
+        let site = EgressSite::new(EgressSiteKind::Host, destination.host())
+            .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
+        let _writing = lock(&self.writing);
+        let mut sites = self.read_sites().map_err(MutationFailure::definite)?;
+        sites.remember(site, at);
+        self.save_sites(&sites)?;
+        lock(&self.state).adopt(sites);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Lets the connections of `request` through. Returns whether they are: a request whose deadline
+    /// passed, or whose engine or account is gone, is not, unless its site was remembered in time.
+    fn allow(&self, request: &ApprovalRequestId, destination: &EgressDestination, decision: DecisionId) -> bool {
+        let (mut state, now) = (lock(&self.state), self.clock.monotonic());
+        let held = state.questions.iter().position(|question| &question.held.request == request);
+        let open = held.filter(|index| state.questions.get(*index).is_some_and(|held| state.is_open(held, now)));
+        let Some((index, proxy, fence)) =
+            open.and_then(|index| state.questions.get(index).map(|held| (index, held.proxy, held.fence)))
+        else {
+            let remembered =
+                |served: &ServedProxy| served.policy.effective_effect(destination) == Some(RuleEffect::Allow);
+            return state.served.iter().any(remembered);
+        };
+        state.approvals += 1;
+        let lease = LeaseId::new(state.approvals);
+        // Brings the policy to the identity of the question, which is the current one.
+        state.judge(proxy, fence, destination);
+        let approved = state.served.get_mut(proxy).is_some_and(|served| {
+            let fence = identity(fence);
+            served.policy.approve_once(lease, destination, decision, &fence, self.clock.as_ref()).is_ok()
+        });
+        if approved && let Some(question) = state.questions.get_mut(index) {
+            question.allowed = Some(true);
+            self.changed.notify_all();
+        }
+        approved
+    }
+
+    /// Refuses the connections of `request`. The next one to the same destination asks again.
+    fn deny(&self, request: &ApprovalRequestId) {
+        let mut state = lock(&self.state);
+        for question in state.questions.iter_mut().filter(|question| &question.held.request == request) {
+            question.allowed.get_or_insert(false);
+        }
+        self.changed.notify_all();
+    }
+
+    /// Whether connections nobody allowed pass now, because every session at work runs in a permission
+    /// mode that lets them. Only public addresses are reached that way, and each is recorded. It
+    /// speaks for connections that open from now on.
+    pub fn set_pass_basis(&self, basis: Option<EgressPassBasis>) {
+        lock(&self.state).basis = basis;
+        self.changed.notify_all();
+    }
+
+    /// Closes every tunnel the policy no longer admits.
+    fn close_refused(&self) {
+        let proxies: Vec<Arc<EgressProxyHost>> =
+            lock(&self.state).served.iter().map(|served| Arc::clone(&served.proxy)).collect();
+        // Each asks this desk again, so the lock is not held here.
+        for (proxy, host) in proxies.iter().enumerate() {
+            host.close_refused(&EgressGate { desk: Weak::clone(&self.own), proxy });
+        }
+    }
+
+    fn mint_request(&self) -> Option<ApprovalRequestId> {
+        let minted = self.ids.mint_request_id().ok()?;
+        let suffix = minted.as_str().strip_prefix("req").unwrap_or(minted.as_str());
+        ApprovalRequestId::new(format!("net{suffix}")).ok()
+    }
+
+    /// Holds a connection until the user decided about `destination`, its deadline passed or `waiting`
+    /// ends. Every connection to it that comes meanwhile waits for the same answer.
+    fn hold(
+        &self,
+        proxy: usize,
+        fence: ProxyFence,
+        destination: &EgressDestination,
+        waiting: &dyn Fn() -> bool,
+    ) -> EgressDecision {
+        let request = {
+            let (mut state, asked) = (lock(&self.state), self.clock.monotonic());
+            let same = |question: &Question| {
+                question.proxy == proxy && question.fence == fence && question.held.destination == *destination
+            };
+            let open = state.questions.iter().position(|held| same(held) && state.is_open(held, asked));
+            if let Some(question) = open.and_then(|index| state.questions.get_mut(index)) {
+                question.waiting += 1;
+                question.held.request.clone()
+            } else {
+                let Some(request) = self.mint_request() else {
+                    return denied(EgressDenyReason::ApprovalUnavailable);
+                };
+                let held = HeldConnection { request: request.clone(), destination: destination.clone() };
+                state.questions.push(Question { held, proxy, fence, asked, waiting: 1, allowed: None });
+                request
+            }
+        };
+        loop {
+            // Asks the proxy and the socket, so not under the lock.
+            let wanted = waiting();
+            let mut state = lock(&self.state);
+            let question = state.questions.iter().find(|question| question.held.request == request);
+            let (answer, expired) = question
+                .map_or((Some(false), true), |question| (question.allowed, question.expired(self.clock.monotonic())));
+            let judged = state.judge(proxy, fence, destination);
+            let decision = match (answer, judged) {
+                _ if !wanted => Some(denied(EgressDenyReason::Unregistered)),
+                (Some(false), _) => Some(denied(EgressDenyReason::UserDenied)),
+                (_, EgressDecision::NeedsApproval { .. }) => expired.then(|| denied(EgressDenyReason::ApprovalTimeout)),
+                (_, decided) => Some(decided),
+            };
+            if let Some(decision) = decision {
+                state.leave(&request);
+                return decision;
+            }
+            drop(self.changed.wait_timeout(state, HELD_TICK).unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+
+    /// Records a connection the permission mode of the sessions let through. One that cannot be
+    /// written holds nothing up: it is kept and written with the next.
+    fn passed(&self, destination: &EgressDestination) {
+        {
+            let mut state = lock(&self.state);
+            let Some(basis) = state.basis.clone() else { return };
+            state.passes += 1;
+            let at = SavedAt::from_utc(self.clock.now_utc());
+            let record = EgressPassRecord::new(self.run, state.passes, at, destination, &basis);
+            state.unwritten.push(record);
+        }
+        let _writing = lock(&self.writing);
+        let records = lock(&self.state).unwritten.clone();
+        let log = match self.documents.read(PolicyDocument::EgressPasses) {
+            Ok(RawReadOutcome::Missing) => Vec::new(),
+            Ok(RawReadOutcome::Bytes(bytes)) => bytes,
+            Err(_) => return,
+        };
+        let written = append_passes(&log, &records)
+            .is_ok_and(|bytes| self.documents.commit(PolicyDocument::EgressPasses, &bytes).is_ok());
+        if written {
+            lock(&self.state).unwritten.drain(..records.len());
+        }
+    }
+}
+
+impl EgressListener for EgressDesk {
+    fn desk(&self) -> Option<Arc<EgressDesk>> {
+        self.own.upgrade()
+    }
+
+    fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
+        {
+            // Sites that cannot be read allow nothing: their connections are asked about.
+            let _writing = lock(&self.writing);
+            self.read_sites().ok();
+        }
+        let mut state = lock(&self.state);
+        if let Some(served) = state.served.iter().find(|served| Arc::ptr_eq(&served.proxy, proxy)) {
+            return Ok(served.server.port());
+        }
+        let gate = Arc::new(EgressGate { desk: Weak::clone(&self.own), proxy: state.served.len() });
+        let server = LoopbackEgressServer::start(Arc::clone(proxy), gate, Arc::clone(&self.dialer), self.limits)
+            .map_err(|_| NotListening)?;
+        let port = server.port();
+        let sites = state.sites.iter().flat_map(|sites| sites.sites());
+        let rules: Vec<_> = sites.filter_map(|record| record.site.rule().ok()).collect();
+        // An answer holds as long as the identity it was given under, not for a time of its own.
+        let policy = EgressPolicy::new(identity(fence), rules, u32::MAX).map_err(|_| NotListening)?;
+        state.served.push(ServedProxy { proxy: Arc::clone(proxy), server, policy });
+        Ok(port)
+    }
+}
+
+/// The desk as the connections of one proxy ask it.
+struct EgressGate {
+    desk: Weak<EgressDesk>,
+    proxy: usize,
+}
+
+impl EgressDecisionPort for EgressGate {
+    fn decide(&self, context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
+        let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
+            return denied(EgressDenyReason::Unregistered);
+        };
+        let decision = lock(&desk.state).judge(self.proxy, context.fence, &destination);
+        // What is known is looked up in documents, so not under the lock.
+        let open = matches!(decision, EgressDecision::NeedsApproval { .. } | EgressDecision::AllowPublic);
+        let known = || desk.known.get().is_some_and(|known| known.knows(&destination));
+        if open && known() { EgressDecision::Allow } else { decision }
+    }
+
+    fn await_decision(
+        &self,
+        context: &EgressRequestContext,
+        target: &EgressTarget,
+        waiting: &dyn Fn() -> bool,
+    ) -> EgressDecision {
+        let Some((desk, destination)) = self.desk.upgrade().zip(destination_of(target)) else {
+            return denied(EgressDenyReason::Unregistered);
+        };
+        desk.hold(self.proxy, context.fence, &destination, waiting)
+    }
+
+    fn opened(&self, _context: &EgressRequestContext, target: &EgressTarget, scope: DialScope) {
+        if let (DialScope::PublicOnly, Some((desk, destination))) =
+            (scope, self.desk.upgrade().zip(destination_of(target)))
+        {
+            desk.passed(&destination);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::thread::JoinHandle;
+
+    use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_contracts::primitives::UtcTimestamp;
+    use codepuppy_permissions::egress_cua::ComputerUseClass;
+    use codepuppy_platform::OsSecretSource;
+    use codepuppy_platform::proxy::DirectDialer;
+
+    use super::*;
+
+    /// The documents of a data root that these tests never write.
+    fn documents() -> PolicyJsonStores {
+        let root = DataRoot::new(std::env::temp_dir().join("cp-desk")).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy
+    }
+
+    const T1: ProxyFence =
+        ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+    const T2: ProxyFence = ProxyFence { engine_generation: EngineGeneration::new(2), ..T1 };
+
+    fn host_fence() -> EpochFence {
+        identity(T1)
+    }
+
+    fn session(name: &str) -> SessionId {
+        SessionId::new(name).unwrap()
+    }
+
+    fn to(host: &str, port: u16) -> EgressTarget {
+        EgressTarget { host: EgressHost::Name(host.to_owned()), port }
+    }
+
+    /// An egress desk that serves one proxy, asked as the connections of one engine ask it.
+    struct Egress {
+        clock: Arc<ManualClock>,
+        desk: Arc<EgressDesk>,
+        proxy: Arc<EgressProxyHost>,
+        lease: LeaseId,
+    }
+
+    impl Egress {
+        fn new() -> Self {
+            let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
+            let ids = Arc::new(SequentialIdMint::default());
+            let desk = EgressDesk::new(documents(), clock.clone(), ids, Arc::new(DirectDialer), [7; 16]);
+            let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
+            let port = desk.listen(&proxy, T1).unwrap();
+            assert_eq!(desk.listen(&proxy, T1), Ok(port), "a served proxy keeps its port");
+            let lease = proxy.mint_engine_lease(T1).unwrap().lease;
+            Self { clock, desk, proxy, lease }
+        }
+
+        fn gate(&self) -> EgressGate {
+            EgressGate { desk: Arc::downgrade(&self.desk), proxy: 0 }
+        }
+
+        fn decide(&self, target: &EgressTarget) -> EgressDecision {
+            self.gate().decide(&EgressRequestContext { lease: self.lease, fence: T1 }, target)
+        }
+
+        /// A connection to `target` that waits for the user, as its own thread.
+        fn connect(&self, target: &EgressTarget) -> JoinHandle<EgressDecision> {
+            let (gate, target, proxy) = (self.gate(), target.clone(), Arc::clone(&self.proxy));
+            let context = EgressRequestContext { lease: self.lease, fence: T1 };
+            std::thread::spawn(move || gate.await_decision(&context, &target, &|| proxy.current_fence() == T1))
+        }
+
+        /// The connections held once `connections` wait in all.
+        fn held(&self, connections: usize) -> Vec<HeldConnection> {
+            for _ in 0..500 {
+                let waiting: usize = lock(&self.desk.state).questions.iter().map(|question| question.waiting).sum();
+                if waiting == connections {
+                    return self.desk.held();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the connections never waited");
+        }
+
+        fn remembers_nothing(&self) -> bool {
+            self.desk.documents.read(PolicyDocument::EgressSites) == Ok(RawReadOutcome::Missing)
+        }
+
+        /// An approval desk with this egress and the cards of what it holds, in two chats.
+        fn cards(&self) -> ApprovalDesk {
+            let mut desk = ApprovalDesk::new(host_fence(), None);
+            desk.serve_egress(Arc::clone(&self.desk));
+            self.follow(&mut desk);
+            desk
+        }
+
+        fn follow(&self, desk: &mut ApprovalDesk) -> bool {
+            let shown = BTreeSet::from([session("ses_a"), session("ses_b")]);
+            desk.follow_held(&shown, &host_fence(), self.clock.as_ref())
+        }
+
+        fn answer(
+            &self,
+            desk: &mut ApprovalDesk,
+            card: &PresentedApproval,
+            choice: ApprovalChoice,
+        ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
+            decide(desk, card, choice, &self.desk.documents, None, self.clock.as_ref())
+        }
+    }
+
+    /// One sequence for every decision: an id is never used for two requests.
+    static IDS: std::sync::LazyLock<SequentialIdMint> = std::sync::LazyLock::new(SequentialIdMint::default);
+
+    fn decide(
+        desk: &mut ApprovalDesk,
+        card: &PresentedApproval,
+        choice: ApprovalChoice,
+        policy: &PolicyJsonStores,
+        replies: Option<&Arc<dyn ApprovalReplyPort>>,
+        clock: &dyn ClockPort,
+    ) -> Result<Option<ApprovalReceipt>, ApprovalError> {
+        let directory = crate::composition::local::LocalDirectoryApprovals { stores: policy, account: None };
+        let protected = ProtectedRoots::default();
+        let stores = DecisionStores { policy, replies, directory: &directory, protected: &protected };
+        desk.decide(card, choice, &DecisionContext { account: None }, &stores, clock, &*IDS)
+    }
+
+    const TIMED_OUT: EgressDecision = denied(EgressDenyReason::ApprovalTimeout);
+    const REFUSED: EgressDecision = denied(EgressDenyReason::UserDenied);
+
+    fn asks(decision: &EgressDecision) -> bool {
+        matches!(decision, EgressDecision::NeedsApproval { .. })
+    }
+
+    #[test]
+    fn an_answer_once_lets_every_waiting_connection_through_for_this_engine_only() {
+        let egress = Egress::new();
+        let target = to("api.example.com", 443);
+        assert!(asks(&egress.decide(&target)));
+        let connections = [egress.connect(&target), egress.connect(&target)];
+        let held = egress.held(2);
+        assert_eq!(held.len(), 1, "one question for the destination: {held:?}");
+
+        let mut desk = egress.cards();
+        let shown: Vec<_> = desk.pending().iter().map(|card| (card.session.clone(), card.title.as_str())).collect();
+        let title = "api.example.com:443";
+        assert_eq!(shown, [(session("ses_a"), title), (session("ses_b"), title)], "a card in every chat");
+        let (first, second) = (desk.pending()[0].presented(), desk.pending()[1].presented());
+        let receipt = egress.answer(&mut desk, &first, ApprovalChoice::Once).unwrap().unwrap();
+        assert_eq!((receipt.scope, receipt.request_id), (ApprovalScope::Once, held[0].request.clone()));
+        for connection in connections {
+            assert_eq!(connection.join().unwrap(), EgressDecision::Allow);
+        }
+        assert_eq!(egress.answer(&mut desk, &second, ApprovalChoice::Deny), Err(ApprovalError::Unknown));
+        assert!(egress.remembers_nothing(), "nothing is remembered");
+
+        assert_eq!(egress.decide(&target), EgressDecision::Allow, "the same engine is not asked twice");
+        assert!(asks(&egress.decide(&to("api.example.com", 80))), "another port was never shown");
+        let next = EgressRequestContext { lease: egress.lease, fence: T2 };
+        assert!(asks(&egress.gate().decide(&next, &target)), "the next engine asks again");
+        assert_eq!(egress.decide(&target), denied(EgressDenyReason::Unregistered), "and the earlier one is over");
+    }
+
+    #[test]
+    fn a_held_connection_is_refused_at_its_deadline_and_no_later_answer_lets_it_through() {
+        let egress = Egress::new();
+        let target = to("late.example.com", 443);
+        let connection = egress.connect(&target);
+        egress.held(1);
+        let mut desk = egress.cards();
+        let card = desk.pending()[0].presented();
+        egress.clock.advance_millis(44_999);
+        assert_eq!(egress.desk.held().len(), 1);
+        egress.clock.advance_millis(1);
+        for choice in [ApprovalChoice::AlwaysEverywhere, ApprovalChoice::Once] {
+            assert_eq!(egress.answer(&mut desk, &card, choice), Err(ApprovalError::Unknown));
+        }
+        assert_eq!(connection.join().unwrap(), TIMED_OUT);
+        assert!(desk.pending().is_empty(), "the card goes from every chat");
+        assert!(egress.remembers_nothing(), "a site is not remembered for a refused connection");
+
+        // The next connection asks anew, and its card goes when nobody answers.
+        let connection = egress.connect(&target);
+        egress.held(1);
+        assert!(egress.follow(&mut desk));
+        assert_ne!(desk.pending()[0].request, card.request);
+        egress.clock.advance_millis(45_000);
+        assert!(egress.follow(&mut desk) && desk.pending().is_empty());
+        assert_eq!(connection.join().unwrap(), TIMED_OUT);
+    }
+
+    #[test]
+    fn a_refusal_holds_for_the_connections_it_was_given_and_is_not_remembered() {
+        let egress = Egress::new();
+        let target = to("no.example.com", 443);
+        let connection = egress.connect(&target);
+        egress.held(1);
+        let mut desk = egress.cards();
+        let card = desk.pending()[0].presented();
+        assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Deny), Ok(None));
+        assert_eq!(connection.join().unwrap(), REFUSED);
+        assert!(asks(&egress.decide(&target)), "the next connection asks again");
+
+        // A question ends with the identity it was asked for: its card answers nothing.
+        let connection = egress.connect(&target);
+        egress.held(1);
+        egress.follow(&mut desk);
+        let card = desk.pending()[0].presented();
+        egress.proxy.advance_fence(T2);
+        assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Once), Err(ApprovalError::Unknown));
+        assert_eq!(connection.join().unwrap(), denied(EgressDenyReason::Unregistered));
+    }
+
+    /// The engine's approval endpoint, which can refuse a reply.
+    #[derive(Default)]
+    struct Replies {
+        sent: Mutex<Vec<&'static str>>,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl Replies {
+        fn note(&self, reply: &'static str) -> Result<(), MutationFailure<PermissionsError>> {
+            lock(&self.sent).push(reply);
+            let refused = self.refuse.load(std::sync::atomic::Ordering::SeqCst);
+            if refused { Err(MutationFailure::definite(PermissionsError::ReplyRefused)) } else { Ok(()) }
+        }
+    }
+
+    impl ApprovalReplyPort for Replies {
+        fn reply_once(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<PermissionsError>> {
+            self.note("once")
+        }
+
+        fn reply_reject(&self, _: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<PermissionsError>> {
+            self.note("reject")
+        }
+    }
+
+    #[test]
+    fn computer_use_is_allowed_call_by_call_or_for_the_session_and_ends_at_once() {
+        let documents = documents();
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let replies = Arc::new(Replies::default());
+        let port: Arc<dyn ApprovalReplyPort> = replies.clone();
+        let mut desk = ApprovalDesk::new(host_fence(), None);
+        let driver = desk.computer_use().clone();
+        let (own, other) = (session("ses_a"), session("ses_b"));
+        let ask = |desk: &mut ApprovalDesk, name: &str| {
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new("builtin::computer").unwrap(),
+                origin: ToolOrigin::Builtin,
+                namespace: None,
+                action: ApprovalAction::ComputerUse { class: ComputerUseClass::Act },
+                normalized_resources: Vec::new(),
+                binding_evidence_digest: None,
+                workspace_directory: None,
+                target_identity: None,
+            };
+            let request = ApprovalRequestId::new(name).unwrap();
+            desk.ask(request, session("ses_a"), facts, name.to_owned(), host_fence(), &clock).unwrap();
+            desk.pending().last().unwrap().presented()
+        };
+        let answer = |desk: &mut ApprovalDesk, card: &PresentedApproval, choice| {
+            decide(desk, card, choice, &documents, Some(&port), &clock)
+        };
+        const NO_GRANT: Result<(), ComputerUseError> = Err(ComputerUseError::NoGrant);
+
+        // Once: one call, of the chat that asked.
+        let card = ask(&mut desk, "per_once");
+        assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
+        answer(&mut desk, &card, ApprovalChoice::Once).unwrap();
+        assert_eq!(driver.authorize(&other, &clock), NO_GRANT);
+        assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), NO_GRANT));
+
+        // An answer the engine never took allows nothing.
+        let card = ask(&mut desk, "per_lost");
+        replies.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(answer(&mut desk, &card, ApprovalChoice::Session).is_err());
+        assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
+        replies.refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // For the session: every call, and the next request needs no answer.
+        assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
+        assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), Ok(())));
+        let next = ask(&mut desk, "per_next");
+        assert_eq!(desk.covered_by_session(&clock), Some(next.clone()));
+        answer(&mut desk, &next, ApprovalChoice::UnderSession).unwrap();
+
+        // Stopped: the next call is refused, and so is an answer on its way in the user's name.
+        let next = ask(&mut desk, "per_after");
+        assert_eq!(driver.stop(), 1, "answering under the session gave nothing of its own");
+        assert_eq!((driver.authorize(&own, &clock), desk.covered_by_session(&clock)), (NO_GRANT, None));
+        let sent = lock(&replies.sent).len();
+        assert_eq!(answer(&mut desk, &next, ApprovalChoice::UnderSession), Err(ComputerUseError::NoGrant.into()));
+        assert_eq!((lock(&replies.sent).len(), desk.pending().len()), (sent, 1), "the user is asked");
+
+        // An hour, a locked screen and another identity end it too.
+        answer(&mut desk, &next, ApprovalChoice::Session).unwrap();
+        clock.advance_millis(MAX_COMPUTER_USE_SESSION_MILLIS);
+        assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
+        let card = ask(&mut desk, "per_locked");
+        answer(&mut desk, &card, ApprovalChoice::Session).unwrap();
+        assert_eq!((driver.screen(ScreenSignal::Locked), driver.screen(ScreenSignal::Visible)), (1, 0));
+        assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
+        let card = ask(&mut desk, "per_fence");
+        answer(&mut desk, &card, ApprovalChoice::Session).unwrap();
+        desk.fence_advanced(identity(T2), &clock);
+        assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
     }
 }

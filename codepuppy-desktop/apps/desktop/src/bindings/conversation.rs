@@ -2,13 +2,15 @@
 //! translation between the page's scroll position and the anchor the session domain keeps. It
 //! decides nothing; the approval card it shows is the approval desk's.
 
+use std::path::Path;
+
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::classify_risk;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolProvenance};
-use codepuppy_session::{DraftKey, ScrollAnchor, Snapshot as SessionSnapshot, TranscriptPrefetchState};
+use codepuppy_session::{AttachmentRef, DraftKey, ScrollAnchor, Snapshot as SessionSnapshot, TranscriptPrefetchState};
 use feature_conversation::{
     AttachmentChipView, ChipStatus, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
     SubmissionState, TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
@@ -40,6 +42,37 @@ fn chip_status(state: Option<&TranscriptPrefetchState>) -> ChipStatus {
         Some(TranscriptPrefetchState::Transcribing { .. }) => ChipStatus::Transcribing,
         Some(TranscriptPrefetchState::Ready { .. }) => ChipStatus::TranscriptReady,
         Some(TranscriptPrefetchState::Failed { .. }) => ChipStatus::TranscriptFailed,
+    }
+}
+
+/// The `file://` address of an absolute path: `/work/图 1.png` is `file:///work/%E5%9B%BE%201.png`,
+/// `C:\work\a.png` is `file:///C:/work/a.png` and `\\server\share\a.png` is
+/// `file://server/share/a.png`.
+fn file_url(path: &str) -> String {
+    let plain = if path.starts_with('/') { path.to_owned() } else { path.replace('\\', "/") };
+    let lead = match plain.as_str() {
+        share if share.starts_with("//") => "file:",
+        rooted if rooted.starts_with('/') => "file://",
+        _ => "file:///",
+    };
+    let mut url = String::from(lead);
+    for byte in plain.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+/// The attachment that names the file at the absolute `path`. What kind of file it is follows from
+/// its name.
+pub fn file_attachment(path: &Path) -> AttachmentRef {
+    AttachmentRef {
+        mime: String::new(),
+        url: file_url(&path.to_string_lossy()),
+        filename: path.file_name().map(|name| name.to_string_lossy().into_owned()),
     }
 }
 
@@ -149,7 +182,11 @@ pub fn props(
             .iter()
             .map(|attachment| AttachmentChipView {
                 name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
-                status: chip_status(session.media.held_by(key, &attachment.url).map(|(_, entry)| &entry.state)),
+                status: if session.media.is_reading(key, &attachment.url) {
+                    ChipStatus::Reading
+                } else {
+                    chip_status(session.media.held_by(key, &attachment.url).map(|(_, entry)| &entry.state))
+                },
             })
             .collect();
     }
@@ -194,4 +231,24 @@ pub fn props(
         allow_always: can_remember(&pending.facts),
     });
     props
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_becomes_the_file_url_the_engine_reads() {
+        for (path, url) in [
+            ("/work/图 1.png", "file:///work/%E5%9B%BE%201.png"),
+            ("/work/a%20b\\c?#.txt", "file:///work/a%2520b%5Cc%3F%23.txt"),
+            (r"C:\work\a b.mp4", "file:///C:/work/a%20b.mp4"),
+            (r"\\server\share\a.png", "file://server/share/a.png"),
+        ] {
+            assert_eq!(file_url(path), url, "{path}");
+        }
+        let video = file_attachment(Path::new("/work/会议.mp4"));
+        assert_eq!(video.filename.as_deref(), Some("会议.mp4"));
+    }
 }

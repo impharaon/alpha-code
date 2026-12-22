@@ -8,6 +8,10 @@ impl HostCore {
         let Some(state) = self.windows.get_mut(&window) else { return };
         let before = state.summary.surface;
         state.summary.surface = surface;
+        if surface == Surface::Conversation && before != surface {
+            // Coming back to the conversation shows the requests that still wait.
+            state.collapsed_approvals.clear();
+        }
         self.generation += 1;
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
@@ -118,13 +122,16 @@ impl DesktopHost {
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
+            CommandRoute::Workspace(action) => return self.workspace_action(window, action),
+            CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
                 let selected = {
                     let core = self.core.borrow();
                     let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
                     core.automation_props(state).selected
                 };
-                let id = selected.ok_or(HostError::NotConnected(command))?;
+                let id =
+                    selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
             CommandRoute::ToggleTheme => {
@@ -151,9 +158,7 @@ impl DesktopHost {
                 };
                 return self.account_action(window, AccountAction::SignOut { epoch });
             }
-            // These domains are not connected in this build: the command is refused by name and
-            // nothing changes.
-            CommandRoute::NotConnected => return Err(HostError::NotConnected(command)),
+            CommandRoute::CollapseApproval => return self.core.borrow_mut().collapse_approval(window),
         }
         Ok(())
     }

@@ -11,10 +11,20 @@
 
 use super::*;
 
+/// The change finished lane work makes to the host, on the thread that owns it. It is told what the
+/// work was asked under and whether that is still the current fence: when it is not, it takes back
+/// what was marked as on its way and shows nothing it found. The window it was asked for may have
+/// closed. A failure it returns shows in that window while the fence is current.
+pub(super) type HostApply = Box<dyn FnOnce(&mut HostCore, &ReceiptTag, bool) -> Option<HostError> + Send>;
+
+/// Puts back what was marked as on its way when the worker ended before the work did.
+pub(super) type HostAbort = Box<dyn FnOnce(&mut HostCore, &ReceiptTag) + Send>;
+
 impl HostCore {
     /// Queues a memory job of this host's scope.
     pub(super) fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
         let job = MemoryJob { purpose, scope: self.app.memory_scope.clone(), request };
+        self.submitted += 1;
         self.app.memory.submit(job);
     }
 
@@ -109,6 +119,33 @@ impl HostCore {
         self.queue_job(window, job, work)
     }
 
+    /// Runs `work` on `lane`, off the frame, and applies what it returns when the lane is drained: a
+    /// use case settles its own background work here, in its own module. Refused at once, with
+    /// nothing run, by a lane that is full or stopped. Work whose worker ended first tells its window
+    /// [`HostError::Interrupted`]. What a change queues again without an end is waited for without
+    /// one ([`Self::finish_all`]).
+    pub(super) fn submit_lane_work(
+        &mut self,
+        window: Option<WindowId>,
+        lane: LaneName,
+        work: impl FnOnce() -> HostApply + Send + 'static,
+    ) -> Result<(), TaskSubmitError> {
+        self.submit_job(window, HostJob::Work { lane, on_abort: None }, move || HostOutcome::Apply(work()))
+    }
+
+    /// [`Self::submit_lane_work`] for work whose use case marked something as on its way: `on_abort`
+    /// puts that back when the worker ended first.
+    pub(super) fn submit_lane_work_or(
+        &mut self,
+        window: Option<WindowId>,
+        lane: LaneName,
+        on_abort: impl FnOnce(&mut HostCore, &ReceiptTag) + Send + 'static,
+        work: impl FnOnce() -> HostApply + Send + 'static,
+    ) -> Result<(), TaskSubmitError> {
+        let job = HostJob::Work { lane, on_abort: Some(Box::new(on_abort)) };
+        self.submit_job(window, job, move || HostOutcome::Apply(work()))
+    }
+
     /// Hands `work` to the lane of `job` as it is.
     pub(super) fn queue_job(
         &mut self,
@@ -117,6 +154,7 @@ impl HostCore {
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
+        self.submitted += 1;
         self.lane(job.lane()).submit((tag, job), work)
     }
 
@@ -129,6 +167,7 @@ impl HostCore {
             LaneName::Cloud => &mut self.clouds,
             LaneName::Folder => &mut self.folders,
             LaneName::Engine => &mut self.engine_reads,
+            LaneName::ConnectorSignIn => &mut self.connector_sign_ins,
         }
     }
 
@@ -205,10 +244,6 @@ impl HostCore {
                 self.prompt_ended(&tag, &key, &message_id, receipt);
                 None
             }
-            HostOutcome::Reconcile { key, message_id, outcome } => {
-                self.reconcile_ended(&tag, &key, &message_id, outcome);
-                None
-            }
             HostOutcome::Control { control, result } => self.control_ended(control, result, current),
             HostOutcome::Account(ended) => {
                 self.start.account_restored();
@@ -223,8 +258,7 @@ impl HostCore {
                 None
             }
             HostOutcome::Cloud { service, recovery, epoch } => {
-                self.cloud.service = Some(*service);
-                self.cloud.recovery = recovery;
+                self.cloud.restored((*service, recovery));
                 if epoch != self.account.published_epoch {
                     // The account changed while they were read.
                     self.fence_cloud(self.account.published_epoch);
@@ -245,10 +279,7 @@ impl HostCore {
                 self.session_read(session, current.then_some(read).flatten().map(|read| *read));
                 None
             }
-            HostOutcome::Registration => {
-                self.registration_read(current);
-                None
-            }
+            HostOutcome::Apply(apply) => apply(self, &tag, current),
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
         // A failure is shown until a later press of the window is accepted: older work finishing
@@ -297,14 +328,15 @@ impl HostCore {
                 self.prompt_ended(tag, &key, &message_id, PromptReceipt::unanswered());
                 return None;
             }
-            // The prompt is as unconfirmed as before; it can be checked again.
-            HostJob::Reconcile => {}
             HostJob::Control(control) => {
                 let current = tag.fence == self.fence();
                 self.control_ended(control, Err(ControlFailure::Unconfirmed), current);
             }
-            // What the account domain holds is what happened.
-            HostJob::Account => self.publish_account(),
+            // What the account domain holds is what happened, and no other restore would say more.
+            HostJob::Account => {
+                self.start.account_restored();
+                self.publish_account();
+            }
             // The runs stay unread, and a dispatch says that the cloud is not available.
             HostJob::Cloud => {}
             // The stored endpoints are not known, so no edit may replace them.
@@ -322,9 +354,10 @@ impl HostCore {
                 self.session_read(session, None);
                 return None;
             }
-            HostJob::Registration => {
-                self.registration_read(false);
-                return None;
+            HostJob::Work { on_abort, .. } => {
+                if let Some(put_back) = on_abort {
+                    put_back(self, tag);
+                }
             }
         }
         Some(HostError::Interrupted)
@@ -377,6 +410,15 @@ impl HostCore {
         self.absorb_jobs(ended);
         // What an account change handed to the host lane.
         self.finish_jobs();
+        self.show_answered();
+        // The cloud lane, and what a job that ended handed to another lane.
+        while LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0) {
+            for lane in LaneName::ALL {
+                let ended = self.lane(lane).finish();
+                self.absorb_jobs(ended);
+            }
+            self.finish_jobs();
+        }
     }
 
     /// Waits until every window opened what it was asked to.
@@ -457,6 +499,9 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
+        changed |= core.poll_workspaces();
+        changed |= core.sweep_connectors();
+        changed |= core.show_answered();
         core.follow_engine() | changed
     }
 
@@ -484,7 +529,7 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let host = [&core.tasks, &core.folders, &core.engine_reads];
+        let host = [&core.tasks, &core.folders, &core.engine_reads, &core.connector_sign_ins];
         let lanes = [&core.prompts, &core.controls, &core.accounts, &core.clouds].into_iter().chain(host);
         let queued: usize = lanes.map(SerialLane::pending).sum();
         queued + core.server.starting.len() + core.server.news.waiting()
@@ -507,5 +552,113 @@ impl DesktopHost {
     /// press was accepted.
     pub fn job_error(&self, window: WindowId) -> Option<HostError> {
         self.core.borrow().windows.get(&window).and_then(|state| state.job_error.clone())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_ui::Message;
+
+    use super::*;
+
+    const REFUSED: HostError = HostError::OperationRefused(Message::WorkspaceAuthorizationRequired);
+
+    /// A host over a data root that these tests never write.
+    fn host(name: &str) -> DesktopHost {
+        let root = std::env::temp_dir().join(format!("cp-lane-work-{name}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        crate::desktop_host(&composition, None).unwrap()
+    }
+
+    fn note(core: &mut HostCore, window: WindowId, text: &str) {
+        core.windows.get_mut(&window).unwrap().attachment_input.push_str(text);
+    }
+
+    fn noted(host: &DesktopHost, window: WindowId) -> String {
+        host.core.borrow().windows.get(&window).unwrap().attachment_input.clone()
+    }
+
+    #[test]
+    fn lane_work_runs_off_the_host_thread_and_settles_on_it_on_every_lane() {
+        for lane in LaneName::ALL {
+            let host = host("applied");
+            let (window, other) =
+                (host.open_window(Surface::Workspace).window(), host.open_window(Surface::Workspace).window());
+            let owner = std::thread::current().id();
+            let work = move || -> HostApply {
+                let worker = std::thread::current().id();
+                Box::new(move |core, tag, current| {
+                    assert!(current && worker != owner && std::thread::current().id() == owner);
+                    note(core, tag.window.unwrap(), "found");
+                    Some(REFUSED)
+                })
+            };
+            host.core.borrow_mut().submit_lane_work(Some(window), lane, work).unwrap();
+            assert_eq!((host.pending_background_jobs(), noted(&host, window)), (1, String::new()), "{lane:?}");
+
+            host.flush_background();
+            assert_eq!((host.pending_background_jobs(), noted(&host, window).as_str()), (0, "found"), "{lane:?}");
+            assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
+        }
+    }
+
+    #[test]
+    fn lane_work_of_a_fence_that_has_gone_is_told_so_and_shows_no_failure() {
+        let host = host("stale");
+        let window = host.open_window(Surface::Workspace).window();
+        let mut core = host.core.borrow_mut();
+        let work = move || -> HostApply {
+            Box::new(move |core, _, current| {
+                note(core, window, if current { "current" } else { "stale" });
+                Some(REFUSED)
+            })
+        };
+        core.submit_lane_work(Some(window), LaneName::Engine, work).unwrap();
+        core.server.engine_generation = EngineGeneration::new(9);
+        drop(core);
+
+        host.flush_background();
+        assert_eq!((noted(&host, window).as_str(), host.job_error(window)), ("stale", None));
+    }
+
+    #[test]
+    fn lane_work_whose_worker_ended_first_is_put_back_and_its_window_says_so() {
+        let host = host("aborted");
+        let window = host.open_window(Surface::Workspace).window();
+        let mut core = host.core.borrow_mut();
+        let put_back = move |core: &mut HostCore, tag: &ReceiptTag| note(core, tag.window.unwrap(), "put back");
+        let work = || -> HostApply { panic!("the worker of this test ends here") };
+        core.submit_lane_work_or(Some(window), LaneName::Folder, put_back, work).unwrap();
+        drop(core);
+
+        host.flush_background();
+        assert_eq!(noted(&host, window), "put back");
+        assert_eq!(host.job_error(window), Some(HostError::Interrupted));
+        // The lane has no worker any more: more work is refused by name and never runs.
+        let again = host.core.borrow_mut().submit_lane_work(Some(window), LaneName::Folder, || panic!("never runs"));
+        assert_eq!(again, Err(TaskSubmitError::WorkerStopped));
+    }
+
+    #[test]
+    fn a_flush_also_waits_for_what_settled_work_hands_to_another_lane() {
+        let host = host("chained");
+        let window = host.open_window(Surface::Workspace).window();
+        let last = move || -> HostApply {
+            Box::new(move |core, _, _| {
+                note(core, window, "last");
+                None
+            })
+        };
+        let first = move || -> HostApply {
+            Box::new(move |core, _, _| {
+                core.submit_lane_work(Some(window), LaneName::Folder, last).err().map(Into::into)
+            })
+        };
+        host.core.borrow_mut().submit_lane_work(Some(window), LaneName::Cloud, first).unwrap();
+        host.flush_background();
+        assert_eq!((host.pending_background_jobs(), noted(&host, window).as_str()), (0, "last"));
     }
 }

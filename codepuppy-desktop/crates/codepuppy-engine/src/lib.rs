@@ -26,8 +26,9 @@ pub use client::{
     HandshakeError, NotSentReason,
 };
 pub use connection::{
-    ConnectionIdentity, ConnectionPhase, ConnectionSpec, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
-    EngineConnectionHandle, EngineConnections, EngineReadError, OpenError, StopAuthority,
+    ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorSignIn, ConnectorState, DirectoryRefusal,
+    DirectoryTranslator, DisconnectReport, EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError,
+    OpenError, SignInState, StopAuthority,
 };
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,

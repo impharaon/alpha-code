@@ -16,6 +16,9 @@ use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node
 
 /// Key of the tab list choosing the main pane.
 pub const TABS_KEY: &str = "workspace/tabs";
+/// Accessibility key of the page's one typed line; the shell routes typed text to it while focused. It
+/// is the folder path while no folder is open, and what goes to the selected terminal afterwards.
+pub const FOLDER_INPUT_KEY: &str = "workspace/folder-input";
 /// Key of the file tree listbox.
 pub const FILES_KEY: &str = "workspace/files";
 /// Shared key of the file tree rows (each gets `#<row>` appended when there are several).
@@ -28,11 +31,17 @@ pub const HUNKS_KEY: &str = "workspace/hunks";
 pub const TERMINALS_KEY: &str = "workspace/terminals";
 /// Shared key of the terminal tabs.
 pub const TERMINAL_OPTION_KEY: &str = "workspace/terminal";
+/// Key of what the selected terminal wrote.
+pub const TERMINAL_OUTPUT_KEY: &str = "workspace/terminal-output";
 /// Key of the empty region the host draws images, Office pages or the native web view into.
 pub const PREVIEW_SURFACE_KEY: &str = "workspace/preview-surface";
 
 pub const PREVIEW_BACK_COMMAND: &str = "workspace.preview.back";
 pub const PREVIEW_FORWARD_COMMAND: &str = "workspace.preview.forward";
+pub const OPEN_FOLDER_COMMAND: &str = "workspace.folder.open";
+pub const CLOSE_FOLDER_COMMAND: &str = "workspace.folder.close";
+pub const SEND_TERMINAL_COMMAND: &str = "workspace.terminal.send";
+pub const INTERRUPT_TERMINAL_COMMAND: &str = "workspace.terminal.interrupt";
 pub const NEW_TERMINAL_COMMAND: &str = "workspace.terminal.new";
 pub const CLOSE_TERMINAL_COMMAND: &str = "workspace.terminal.close";
 
@@ -71,8 +80,15 @@ impl WorkspaceTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileNodeKind {
-    Folder { expanded: bool },
+    Folder {
+        expanded: bool,
+    },
     File,
+    /// Says how many entries of a long folder are not listed. Pressing it lists the next batch, as
+    /// long as there are `more` that can be listed.
+    Omitted {
+        more: bool,
+    },
 }
 
 /// One visible row of the file tree, in display order.
@@ -227,10 +243,36 @@ pub enum PreviewBodyView {
     Text {
         text: String,
     },
-    /// An image or Office pages the host draws into [`PREVIEW_SURFACE_KEY`].
-    Canvas,
+    /// The pages of an Office document or PDF, in [`PREVIEW_SURFACE_KEY`].
+    Document {
+        pages: Vec<DocumentPageView>,
+        /// The document says more than `pages` do.
+        more: bool,
+    },
+    /// What is known of an image, in [`PREVIEW_SURFACE_KEY`].
+    Image(ImageView),
     /// The native web view the preview domain places over [`PREVIEW_SURFACE_KEY`].
     NativeSurface,
+}
+
+/// The text of one page, sheet or slide.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentPageView {
+    /// The name of a sheet or the title of a slide.
+    pub title: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageView {
+    /// `None` for bytes that are no known image.
+    pub media_type: Option<&'static str>,
+    /// Width and height in pixels.
+    pub size: Option<(u32, u32)>,
+    pub bytes: u64,
+    /// The words of a drawing, and whether it has more.
+    pub words: String,
+    pub more: bool,
 }
 
 /// The preview state as the preview domain reports it. Only `Ready` carries a body.
@@ -275,6 +317,10 @@ pub struct ViewProps {
     pub auto_save: AutoSaveStatus,
     pub terminals: Vec<TerminalTabView>,
     pub selected_terminal: Option<LeaseId>,
+    /// What the selected terminal wrote; `None` while it wrote nothing.
+    pub terminal_output: Option<String>,
+    /// The line typed into [`FOLDER_INPUT_KEY`].
+    pub typed: String,
     pub preview: PreviewPaneView,
 }
 
@@ -292,6 +338,8 @@ impl ViewProps {
             auto_save: AutoSaveStatus::default(),
             terminals: Vec::new(),
             selected_terminal: None,
+            terminal_output: None,
+            typed: String::new(),
             preview: PreviewPaneView::default(),
         }
     }
@@ -299,6 +347,16 @@ impl ViewProps {
     fn selected_terminal(&self) -> Option<&TerminalTabView> {
         let selected = self.selected_terminal?;
         self.terminals.iter().find(|terminal| terminal.lease.lease_id == selected)
+    }
+
+    /// The selected terminal while it takes what is typed.
+    fn live_terminal(&self) -> Option<&TerminalTabView> {
+        self.selected_terminal().filter(|terminal| terminal.running)
+    }
+
+    /// The folder path typed so far; blank ones name nothing.
+    fn typed_folder(&self) -> Option<&str> {
+        Some(self.typed.trim()).filter(|path| self.directory.is_none() && !path.is_empty())
     }
 }
 
@@ -316,12 +374,21 @@ impl ChangeAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeatureAction {
+    /// Start choosing a folder; it opens the one already typed.
     ChooseDirectory,
+    /// Open the folder at this typed path.
+    OpenDirectory {
+        path: String,
+    },
     CloseWorkspace,
     SelectTab(WorkspaceTab),
     ToggleFolder {
         path: String,
         expand: bool,
+    },
+    /// List the next batch of a long folder; an empty path names the workspace's own.
+    LoadMoreFiles {
+        folder: String,
     },
     /// Open the file in the preview pane.
     OpenFile {
@@ -339,34 +406,74 @@ pub enum FeatureAction {
     CloseTerminal {
         lease: ResourceLease,
     },
+    /// Hand these bytes to the terminal as typed.
+    TypeInTerminal {
+        lease: ResourceLease,
+        input: String,
+    },
     PreviewBack,
     PreviewForward,
 }
 
-fn header_target(directory: Option<&CanonicalDirectory>) -> Node {
-    match directory {
-        Some(directory) => Node::Text { key: "workspace/directory", text: directory.as_str().to_owned() },
-        None => Node::Button {
+/// What an interrupt key sends: the terminal hands it on as a signal.
+const INTERRUPT: &str = "\u{3}";
+
+fn header(props: &ViewProps) -> Vec<Node> {
+    match &props.directory {
+        Some(directory) => vec![
+            Node::Text { key: "workspace/directory", text: directory.as_str().to_owned() },
+            Node::Badge {
+                key: "workspace/auto-save",
+                tone: props.auto_save.tone(),
+                label: ChoiceLabel::Message(props.auto_save.message()),
+            },
+            Node::Button {
+                key: "workspace/close",
+                message: Message::WorkspaceClose.key(),
+                command: CLOSE_FOLDER_COMMAND,
+                enabled: true,
+            },
+        ],
+        None => vec![Node::Button {
             key: "workspace/choose",
             message: Message::WorkspaceChoose.key(),
             command: Command::WorkspaceChoose.id_str(),
             enabled: true,
-        },
+        }],
+    }
+}
+
+/// The path field of a page without a folder and the button that opens what it names.
+fn folder_field(props: &ViewProps) -> Node {
+    Node::Column {
+        key: "workspace/folder",
+        children: vec![
+            typed_line(props, Message::WorkspacePathLabel),
+            Node::Button {
+                key: "workspace/open-folder",
+                message: Message::WorkspaceOpenPath.key(),
+                command: OPEN_FOLDER_COMMAND,
+                enabled: props.typed_folder().is_some(),
+            },
+        ],
+    }
+}
+
+fn typed_line(props: &ViewProps, label: Message) -> Node {
+    Node::TextInput {
+        key: FOLDER_INPUT_KEY,
+        label_message: label.key(),
+        value: props.typed.clone(),
+        placeholder_message: label.key(),
+        editable: true,
     }
 }
 
 /// The workspace page.
 pub fn view(props: &ViewProps) -> Node {
-    let mut header = vec![header_target(props.directory.as_ref())];
-    let mut children = Vec::new();
+    let mut children = vec![Node::Row { key: "workspace/header", children: header(props) }];
     match &props.directory {
         Some(_) => {
-            header.push(Node::Badge {
-                key: "workspace/auto-save",
-                tone: props.auto_save.tone(),
-                label: ChoiceLabel::Message(props.auto_save.message()),
-            });
-            children.push(Node::Row { key: "workspace/header", children: header });
             // Stacked: the design system has no width-sharing split yet, and a row gives every
             // full-width pane the whole width, which would push the preview off-screen.
             children.push(Node::Column {
@@ -376,7 +483,7 @@ pub fn view(props: &ViewProps) -> Node {
             children.push(terminal_strip(props));
         }
         None => {
-            children.push(Node::Row { key: "workspace/header", children: header });
+            children.push(folder_field(props));
             children.push(preview_pane(&props.preview));
         }
     }
@@ -404,7 +511,7 @@ fn file_label(item: &FileTreeItemView) -> String {
     let marker = match item.kind {
         FileNodeKind::Folder { expanded: true } => "▾ ",
         FileNodeKind::Folder { expanded: false } => "▸ ",
-        FileNodeKind::File => "",
+        FileNodeKind::File | FileNodeKind::Omitted { .. } => "",
     };
     let dirty = if item.dirty { " ●" } else { "" };
     format!("{indent}{marker}{}{dirty}", item.name)
@@ -419,7 +526,8 @@ fn file_tree(props: &ViewProps) -> Vec<Node> {
         .iter()
         .map(|item| {
             let selected = props.selected_file.as_deref() == Some(item.path.as_str());
-            Choice::text(FILE_OPTION_KEY, file_label(item), selected, true)
+            let enabled = item.kind != FileNodeKind::Omitted { more: false };
+            Choice::text(FILE_OPTION_KEY, file_label(item), selected, enabled)
         })
         .collect();
     let mut nodes = vec![Node::Listbox { key: FILES_KEY, message: Message::WorkspaceFileTreeLabel.key(), choices }];
@@ -499,9 +607,41 @@ fn terminal_strip(props: &ViewProps) -> Node {
                 .iter()
                 .map(|terminal| {
                     let selected = props.selected_terminal == Some(terminal.lease.lease_id);
-                    Choice::text(TERMINAL_OPTION_KEY, terminal.title.clone(), selected, true)
+                    // `○` is a terminal without a program: it has not started, or it has ended.
+                    let title =
+                        if terminal.running { terminal.title.clone() } else { format!("{} ○", terminal.title) };
+                    Choice::text(TERMINAL_OPTION_KEY, title, selected, true)
                 })
                 .collect(),
+        });
+    }
+    if let Some(output) = props.selected_terminal().and(props.terminal_output.as_ref()) {
+        children.push(Node::TextInput {
+            key: TERMINAL_OUTPUT_KEY,
+            label_message: Message::WorkspaceTerminalTab.key(),
+            value: output.clone(),
+            placeholder_message: Message::WorkspaceTerminalTab.key(),
+            editable: false,
+        });
+    }
+    if props.live_terminal().is_some() {
+        children.push(typed_line(props, Message::WorkspaceTerminalTab));
+        children.push(Node::Row {
+            key: "workspace/terminal-input-actions",
+            children: vec![
+                Node::Button {
+                    key: "workspace/terminal-send",
+                    message: Message::ConversationSend.key(),
+                    command: SEND_TERMINAL_COMMAND,
+                    enabled: true,
+                },
+                Node::Button {
+                    key: "workspace/terminal-interrupt",
+                    message: Message::AutomationCancelRun.key(),
+                    command: INTERRUPT_TERMINAL_COMMAND,
+                    enabled: true,
+                },
+            ],
         });
     }
     children.push(Node::Row {
@@ -573,8 +713,67 @@ fn preview_bar(preview: &PreviewPaneView) -> Node {
     Node::Row { key: "workspace/preview-bar", children }
 }
 
+/// Text the preview shows and nobody edits here.
+const fn read_only(key: &'static str, value: String) -> Node {
+    Node::TextInput {
+        key,
+        label_message: Message::WorkspacePreviewLabel.key(),
+        value,
+        placeholder_message: Message::WorkspacePreviewEmpty.key(),
+        editable: false,
+    }
+}
+
+/// The pages one after another, each under its number. The badge says that this is their text, not
+/// how they look.
+fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
+    let mut shown: Vec<String> = pages
+        .iter()
+        .zip(1..)
+        .map(|(page, number): (_, u32)| {
+            let title = page.title.as_ref().map(|title| format!(" · {title}")).unwrap_or_default();
+            let text = if page.text.is_empty() { "—" } else { &page.text };
+            format!("{number}{title}\n{text}")
+        })
+        .collect();
+    if more {
+        shown.push(String::from("…"));
+    }
+    let text_only = Node::Badge {
+        key: "workspace/preview-text-only",
+        tone: Tone::Neutral,
+        label: ChoiceLabel::Text(String::from("TXT")),
+    };
+    vec![text_only, read_only("workspace/preview-pages", shown.join("\n\n"))]
+}
+
+fn byte_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * KB;
+    // One decimal, rounded down.
+    let shown = |unit: u64, name| format!("{}.{} {name}", bytes / unit, bytes % unit * 10 / unit);
+    match bytes {
+        0..KB => format!("{bytes} B"),
+        KB..MB => shown(KB, "KB"),
+        _ => shown(MB, "MB"),
+    }
+}
+
+fn image(image: &ImageView) -> Vec<Node> {
+    let size = image.size.map(|(width, height)| format!("{width} × {height}"));
+    let facts = [image.media_type.map(str::to_owned), size, Some(byte_size(image.bytes))];
+    let facts: Vec<String> = facts.into_iter().flatten().collect();
+    let mut children = vec![Node::Text { key: "workspace/preview-image", text: facts.join(" · ") }];
+    if !image.words.is_empty() || image.more {
+        let words = [image.words.as_str(), if image.more { "…" } else { "" }];
+        let words: Vec<&str> = words.into_iter().filter(|part| !part.is_empty()).collect();
+        children.push(read_only("workspace/preview-image-words", words.join("\n")));
+    }
+    children
+}
+
 fn preview_body(state: &PreviewPaneState) -> Node {
-    let surface = || Node::Column { key: PREVIEW_SURFACE_KEY, children: Vec::new() };
+    let surface = |children| Node::Column { key: PREVIEW_SURFACE_KEY, children };
     match state {
         PreviewPaneState::Empty => {
             Node::Notice { key: "workspace/preview-empty", message: Message::WorkspacePreviewEmpty.key() }
@@ -582,14 +781,12 @@ fn preview_body(state: &PreviewPaneState) -> Node {
         PreviewPaneState::Loading { .. } => {
             Node::Notice { key: "workspace/preview-loading", message: Message::CommonLoading.key() }
         }
-        PreviewPaneState::Ready { body: PreviewBodyView::Text { text }, .. } => Node::TextInput {
-            key: "workspace/preview-text",
-            label_message: Message::WorkspacePreviewLabel.key(),
-            value: text.clone(),
-            placeholder_message: Message::WorkspacePreviewEmpty.key(),
-            editable: false,
+        PreviewPaneState::Ready { body, .. } => match body {
+            PreviewBodyView::Text { text } => read_only("workspace/preview-text", text.clone()),
+            PreviewBodyView::Document { pages, more } => surface(document(pages, *more)),
+            PreviewBodyView::Image(shown) => surface(image(shown)),
+            PreviewBodyView::NativeSurface => surface(Vec::new()),
         },
-        PreviewPaneState::Ready { body: PreviewBodyView::Canvas | PreviewBodyView::NativeSurface, .. } => surface(),
         PreviewPaneState::NotAuthorised => {
             Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspacePreviewNotAuthorised.key() }
         }
@@ -627,17 +824,32 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             .selected_terminal()
             .filter(|_| open)
             .map(|terminal| FeatureAction::CloseTerminal { lease: terminal.lease.clone() }),
+        UiIntent::Command(OPEN_FOLDER_COMMAND) => {
+            props.typed_folder().map(|path| FeatureAction::OpenDirectory { path: path.to_owned() })
+        }
+        UiIntent::Command(CLOSE_FOLDER_COMMAND) => open.then_some(FeatureAction::CloseWorkspace),
+        // An empty line is one too: it is how a program that waits for the return key goes on.
+        UiIntent::Command(SEND_TERMINAL_COMMAND) => props.live_terminal().map(|terminal| {
+            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: format!("{}\r", props.typed) }
+        }),
+        UiIntent::Command(INTERRUPT_TERMINAL_COMMAND) => props.live_terminal().map(|terminal| {
+            FeatureAction::TypeInTerminal { lease: terminal.lease.clone(), input: INTERRUPT.to_owned() }
+        }),
         UiIntent::Command(id) => (!open && Command::from_id_str(id) == Some(Command::WorkspaceChoose))
             .then_some(FeatureAction::ChooseDirectory),
         UiIntent::Choose { listbox: TABS_KEY, index } if open => {
             WorkspaceTab::ALL.get(index).copied().map(FeatureAction::SelectTab)
         }
         UiIntent::Choose { listbox: FILES_KEY, index } if open && props.tab == WorkspaceTab::Files => {
-            props.files.get(index).map(|item| match item.kind {
+            props.files.get(index).and_then(|item| match item.kind {
                 FileNodeKind::Folder { expanded } => {
-                    FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded }
+                    Some(FeatureAction::ToggleFolder { path: item.path.clone(), expand: !expanded })
                 }
-                FileNodeKind::File => FeatureAction::OpenFile { path: item.path.clone() },
+                FileNodeKind::File => Some(FeatureAction::OpenFile { path: item.path.clone() }),
+                // The row's path is its folder's with nothing after the separator.
+                FileNodeKind::Omitted { more } => more.then(|| FeatureAction::LoadMoreFiles {
+                    folder: item.path.strip_suffix('/').unwrap_or(&item.path).to_owned(),
+                }),
             })
         }
         UiIntent::Choose { listbox: CHANGES_KEY, index } if open && props.tab == WorkspaceTab::Changes => {

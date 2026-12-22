@@ -13,7 +13,8 @@ use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_platform::{CloudCredentialPort, EndpointSource};
+use codepuppy_models::byok_adapter;
+use codepuppy_platform::{CatalogFetchError, CloudCredentialPort, EndpointSource, PlatformModelCatalog};
 
 use crate::bindings::settings::DesktopSettings;
 
@@ -64,6 +65,19 @@ impl AccountLink {
         let manual = account.manual_endpoints();
         account.service.model_access(epoch, &account.process, &manual).ok()
     }
+
+    /// The addresses an engine of the current account is sent to: the platform's website, models and
+    /// account service, and the service of each provider the user has a key of. The cloud and its
+    /// tools are the host's own to call (ADR-055#cloud), so they are not among them.
+    pub fn engine_addresses(&self) -> Vec<String> {
+        let Some(account) = self.0.get() else { return Vec::new() };
+        let route = self.route();
+        let sets = route.iter().flat_map(|route| [Some(&route.preferred), route.direct_fallback.as_ref()]).flatten();
+        let platform = sets.flat_map(|set| [&set.web, &set.platform, &set.account]).map(ToString::to_string);
+        let keyed = self.model_access(account.service.snapshot().epoch).unwrap_or_default().provider_keys;
+        let providers = keyed.iter().filter_map(|(provider, _)| byok_adapter(provider.as_str()));
+        platform.chain(providers.map(|adapter| adapter.base_url.to_owned())).collect()
+    }
 }
 
 impl EndpointSource for AccountLink {
@@ -101,14 +115,35 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
         | CloudRoute::Vision
         | CloudRoute::ImageGenerate
         | CloudRoute::Decide => Some(PlatformPurposeScope::ModelInvoke),
-        CloudRoute::JobDispatch | CloudRoute::JobCancel => Some(PlatformPurposeScope::CloudDispatch),
+        // A video question is a job too; its clip travels with the dispatch.
+        CloudRoute::JobDispatch | CloudRoute::JobCancel | CloudRoute::VideoUnderstand => {
+            Some(PlatformPurposeScope::CloudDispatch)
+        }
         CloudRoute::JobStatus => Some(PlatformPurposeScope::CloudRead),
         CloudRoute::AccountStatus => Some(PlatformPurposeScope::AccountRead),
-        CloudRoute::VideoUnderstand
-        | CloudRoute::ArchiveTurn
-        | CloudRoute::ArchiveKeywords
-        | CloudRoute::WalletTicket
-        | CloudRoute::LedgerPage => None,
+        // The archive takes its own credential, never a platform one.
+        CloudRoute::ArchiveTurn | CloudRoute::ArchiveKeywords | CloudRoute::WalletTicket | CloudRoute::LedgerPage => {
+            None
+        }
+    }
+}
+
+/// Where the models the platform offers come from.
+pub trait CatalogFeedPort: Send + Sync {
+    /// The platform catalog as the account of `epoch` sees it. Never called from a frame.
+    fn fetch(&self, epoch: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError>;
+}
+
+/// The platform catalog, read with the credential the account calls models with.
+pub struct AccountCatalog {
+    pub catalog: PlatformModelCatalog,
+    pub account: Arc<AccountLink>,
+}
+
+impl CatalogFeedPort for AccountCatalog {
+    fn fetch(&self, epoch: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError> {
+        let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+        self.catalog.fetch(self.account.token(epoch, purpose).ok_or(CatalogFetchError::Unauthorized)?)
     }
 }
 

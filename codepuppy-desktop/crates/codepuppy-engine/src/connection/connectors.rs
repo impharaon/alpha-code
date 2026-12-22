@@ -1,0 +1,219 @@
+//! The connectors (MCP servers) an engine runs, and the sign-ins with their services.
+//!
+//! The engine is the one that runs them, so whether one answers is asked of it. A sign-in is the
+//! engine's as well: it finds the authorization server, registers, listens for the callback and keeps
+//! the token, for the server's name and address. This side starts an attempt, shows its page and asks
+//! how it ended (`packages/ui-mac/src/renderer/services/engine-mcp-signin.ts` does the same).
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use serde_json::{Value, json};
+
+use super::EngineConnectionHandle;
+use super::history::{EngineReadError, read};
+use crate::client::EngineRequest;
+use crate::session_shapes::text;
+
+/// Where one connector of an engine stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorState {
+    Connected,
+    Pending,
+    Disabled,
+    Failed,
+    NeedsAuth,
+}
+
+/// A connector as an engine lists it for one folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineConnector {
+    pub state: ConnectorState,
+    name: String,
+    /// The folder as the engine names it; `None` for the engine's own.
+    folder: Option<String>,
+    /// What a sign-in with its service is started on.
+    integration: Option<String>,
+}
+
+/// A sign-in the user has not finished yet. It lives in the folder that started it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectorSignIn {
+    /// The page the user signs in on.
+    pub page: String,
+    integration: String,
+    attempt: String,
+    folder: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectorSignIn {
+    /// Not the page: its address carries the state and the challenge of the attempt.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorSignIn").field("integration", &self.integration).finish_non_exhaustive()
+    }
+}
+
+/// How far a sign-in is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInState {
+    Pending,
+    Complete,
+    /// The service refused it.
+    Failed,
+    /// Nobody finished it in time.
+    Expired,
+}
+
+impl EngineConnector {
+    /// Whether the engine can sign in with its service.
+    pub const fn signs_in(&self) -> bool {
+        self.integration.is_some()
+    }
+}
+
+fn at(request: EngineRequest, folder: Option<&str>) -> EngineRequest {
+    match folder {
+        Some(folder) => request.query("location[directory]", folder),
+        None => request,
+    }
+}
+
+fn listed(name: &str, folder: Option<&str>, answer: &Value) -> Result<Option<EngineConnector>, EngineReadError> {
+    let servers = answer.get("data").and_then(Value::as_array).ok_or(EngineReadError::Malformed)?;
+    let Some(server) = servers.iter().find(|server| text(server, "name") == Some(name)) else { return Ok(None) };
+    let state = match server.get("status").and_then(|status| text(status, "status")) {
+        Some("connected") => ConnectorState::Connected,
+        Some("pending") => ConnectorState::Pending,
+        Some("disabled") => ConnectorState::Disabled,
+        Some("failed") => ConnectorState::Failed,
+        Some("needs_auth") => ConnectorState::NeedsAuth,
+        _ => return Err(EngineReadError::Malformed),
+    };
+    let integration = text(server, "integrationID").map(str::to_owned);
+    Ok(Some(EngineConnector { state, name: name.to_owned(), folder: folder.map(str::to_owned), integration }))
+}
+
+impl EngineConnectionHandle {
+    /// The folders the engine has open, as it names them, and after them the one it works in when no
+    /// folder is named. Asking about any other would open it with everything it runs.
+    fn open_folders(&self) -> Result<Vec<Option<String>>, EngineReadError> {
+        let listed = read(self, &EngineRequest::get(&["api", "debug", "location"]))?;
+        let listed = listed.as_array().ok_or(EngineReadError::Malformed)?;
+        let mut folders: Vec<_> =
+            listed.iter().filter_map(|location| Some(Some(text(location, "directory")?.to_owned()))).collect();
+        let own = self.default_directory().and_then(|own| self.directories().to_engine(own).ok());
+        if !folders.contains(&own) {
+            folders.push(own);
+        }
+        Ok(folders)
+    }
+
+    /// The connector called `name` in `directory`, or in whichever folder of this engine has it. A
+    /// folder a package does not apply in may still list its connector, switched off; that one
+    /// answers only when no other does.
+    pub fn connector(
+        &self,
+        name: &str,
+        directory: Option<&CanonicalDirectory>,
+    ) -> Result<Option<EngineConnector>, EngineReadError> {
+        let folders = match directory {
+            Some(directory) => {
+                vec![Some(self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?)]
+            }
+            None => self.open_folders()?,
+        };
+        let mut placeholder = None;
+        for folder in &folders {
+            let answer = read(self, &at(EngineRequest::get(&["api", "mcp"]), folder.as_deref()))?;
+            match listed(name, folder.as_deref(), &answer)? {
+                Some(found) if found.integration.is_none() && found.state == ConnectorState::Disabled => {
+                    placeholder = placeholder.or(Some(found));
+                }
+                Some(found) => return Ok(Some(found)),
+                None => {}
+            }
+        }
+        Ok(placeholder)
+    }
+
+    /// Has the engine take the remote connector `name` at `url` as it runs, and connect it. It lasts
+    /// until the engine ends or reads its packages again.
+    pub fn add_remote_connector(
+        &self,
+        name: &str,
+        url: &str,
+        directory: Option<&CanonicalDirectory>,
+    ) -> Result<(), EngineReadError> {
+        let folder = directory.or_else(|| self.default_directory());
+        let folder = folder.map(|folder| self.directories().to_engine(folder)).transpose();
+        let folder = folder.map_err(|_| EngineReadError::Refused)?;
+        let config = json!({ "config": { "type": "remote", "url": url } });
+        let request = EngineRequest::put(&["api", "experimental", "mcp", name], &config);
+        self.done(&at(request, folder.as_deref()))
+    }
+
+    /// Has the engine connect `connector` now. How that ends is in its state afterwards.
+    pub fn connect_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        let path = ["api", "experimental", "mcp", &connector.name, "connect"];
+        let request = at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref());
+        self.done(&request)
+    }
+
+    /// Has the engine end the transport of `connector`, which stays switched off until it is connected
+    /// again. An engine takes this for a sign-out where there is a service to sign in with, so
+    /// `Refused` for one that [signs in](EngineConnector::signs_in).
+    pub fn disconnect_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        if connector.signs_in() {
+            return Err(EngineReadError::Refused);
+        }
+        let path = ["api", "experimental", "mcp", &connector.name, "disconnect"];
+        let request = at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref());
+        self.done(&request)
+    }
+
+    /// Starts a sign-in with the service of `connector`. `Refused` when there is none to sign in to.
+    pub fn start_sign_in(&self, connector: &EngineConnector) -> Result<ConnectorSignIn, EngineReadError> {
+        let (folder, id) = (connector.folder.as_deref(), connector.integration.as_deref());
+        let id = id.ok_or(EngineReadError::Refused)?;
+        let integration = read(self, &at(EngineRequest::get(&["api", "integration", id]), folder))?;
+        let methods = integration.pointer("/data/methods").and_then(Value::as_array);
+        let methods = methods.ok_or(EngineReadError::Malformed)?;
+        let method = methods.iter().find(|method| text(method, "type") == Some("oauth"));
+        let method = method.and_then(|method| text(method, "id")).ok_or(EngineReadError::Refused)?;
+        let path = ["api", "integration", id, "connect", "oauth"];
+        let started = read(self, &at(EngineRequest::post(&path, &json!({ "methodID": method })), folder))?;
+        let told = |field: &str| started.get("data").and_then(|attempt| text(attempt, field)).map(str::to_owned);
+        let (Some(attempt), Some(page)) = (told("attemptID"), told("url")) else {
+            return Err(EngineReadError::Malformed);
+        };
+        Ok(ConnectorSignIn { page, integration: id.to_owned(), attempt, folder: connector.folder.clone() })
+    }
+
+    pub fn sign_in_state(&self, sign_in: &ConnectorSignIn) -> Result<SignInState, EngineReadError> {
+        let answer = read(self, &sign_in.request(EngineRequest::get))?;
+        match answer.get("data").and_then(|status| text(status, "status")) {
+            Some("pending") => Ok(SignInState::Pending),
+            Some("complete") => Ok(SignInState::Complete),
+            Some("failed") => Ok(SignInState::Failed),
+            Some("expired") => Ok(SignInState::Expired),
+            _ => Err(EngineReadError::Malformed),
+        }
+    }
+
+    /// Gives a sign-in up: the engine stops listening for its callback. What was signed in before
+    /// stays.
+    pub fn cancel_sign_in(&self, sign_in: &ConnectorSignIn) -> Result<(), EngineReadError> {
+        self.done(&sign_in.request(EngineRequest::delete))
+    }
+
+    /// Sends `request` once; its answer has nothing to say but that it was done.
+    fn done(&self, request: &EngineRequest) -> Result<(), EngineReadError> {
+        let answer = self.send(request).map_err(EngineReadError::Unavailable)?;
+        if answer.is_success() { Ok(()) } else { Err(EngineReadError::Refused) }
+    }
+}
+
+impl ConnectorSignIn {
+    fn request(&self, verb: impl Fn(&[&str]) -> EngineRequest) -> EngineRequest {
+        let path = ["api", "integration", &self.integration, "connect", "oauth", &self.attempt];
+        at(verb(&path), self.folder.as_deref())
+    }
+}

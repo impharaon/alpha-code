@@ -43,6 +43,9 @@ pub enum ConnectorHealth {
     NotApplicable,
     Connected,
     Starting,
+    /// No instance runs because nobody uses it. That says nothing about its authorization
+    /// (ADR-059#runtime): the next use starts it again.
+    Dormant,
     NeedsAuth,
     Failed,
 }

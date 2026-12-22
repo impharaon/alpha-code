@@ -1,18 +1,20 @@
 //! Automations page: the list of automation tasks and, for the one selected, its schedule, its
-//! last run, the on/off switch, the run-now, cancel and open-report intents, and its run history.
+//! last run, the on/off switch, the run-now, cancel and open-report intents, the cloud jobs its last
+//! run started and its run history.
 //!
 //! Opening a report is read-only: it names a finished run whose report the automation domain
 //! already holds, and never starts the task again. The page renders what it is given and decides
 //! nothing about schedules or runs.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 const TASKS_KEY: &str = "automation/tasks";
 /// Every task in the list shares this choice key; the renderer numbers the rows.
 const TASK_CHOICE_KEY: &str = "automation/task";
 const HISTORY_KEY: &str = "automation/history";
+const CLOUD_KEY: &str = "automation/cloud";
 /// Command id of the selected task's on/off switch.
 pub const ENABLED_COMMAND: &str = "automation.enabled.toggle";
 /// Command id of the button that cancels the selected task's active run.
@@ -23,6 +25,8 @@ pub const VIEW_REPORT_COMMAND: &str = "automation.view-report";
 /// History rows the page draws: the number of finished runs the automation domain keeps per
 /// task, so every kept run has a row.
 pub const HISTORY_ROWS: usize = 100;
+/// Cloud jobs of one run the page draws.
+pub const CLOUD_ROWS: usize = 100;
 
 /// Where a run stands, as the page shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +121,16 @@ pub struct RunHistoryRowView {
     pub label: String,
 }
 
+/// One cloud job of the selected task's last run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudJobRowView {
+    pub job: CloudJobId,
+    /// Steps done and steps in all, once the cloud said.
+    pub steps: Option<(u32, u32)>,
+    /// `None` when nothing is known any more of a job that had not ended.
+    pub badge: Option<RunBadge>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub automations: Vec<AutomationRowView>,
@@ -124,6 +138,8 @@ pub struct ViewProps {
     pub selected: Option<AutomationId>,
     /// Runs of the selected task, newest first.
     pub history: Vec<RunHistoryRowView>,
+    /// The cloud jobs the selected task's last run started, newest first.
+    pub cloud_jobs: Vec<CloudJobRowView>,
 }
 
 impl ViewProps {
@@ -159,7 +175,14 @@ struct HistorySlot {
     report_command: &'static str,
 }
 
-macro_rules! history_slots {
+/// The keys of one cloud job row.
+struct CloudSlot {
+    row: &'static str,
+    job: &'static str,
+    status: &'static str,
+}
+
+macro_rules! row_slots {
     ($($n:literal)*) => {
         const HISTORY_SLOTS: [HistorySlot; HISTORY_ROWS] = [$(HistorySlot {
             row: concat!("automation/run-", $n),
@@ -168,10 +191,15 @@ macro_rules! history_slots {
             report: concat!("automation/run-", $n, "-report"),
             report_command: concat!("automation.run-", $n, ".view-report"),
         },)*];
+        const CLOUD_SLOTS: [CloudSlot; CLOUD_ROWS] = [$(CloudSlot {
+            row: concat!("automation/cloud-", $n),
+            job: concat!("automation/cloud-", $n, "-job"),
+            status: concat!("automation/cloud-", $n, "-status"),
+        },)*];
     };
 }
 
-history_slots!(
+row_slots!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34
     35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66
     67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98
@@ -246,6 +274,22 @@ fn detail(row: &AutomationRowView) -> Vec<Node> {
     ]
 }
 
+/// The cloud jobs of the last run: which they are, how far each is and how each ended.
+fn cloud_jobs(rows: &[CloudJobRowView]) -> Node {
+    let children = rows
+        .iter()
+        .zip(CLOUD_SLOTS.iter())
+        .map(|(row, slot)| {
+            let job = row.job.as_str();
+            let text = row.steps.map_or_else(|| job.to_owned(), |(done, all)| format!("{job} · {done}/{all}"));
+            let mut children = vec![Node::Text { key: slot.job, text }];
+            children.extend(row.badge.map(|state| badge(slot.status, state)));
+            Node::Row { key: slot.row, children }
+        })
+        .collect();
+    Node::Section { key: CLOUD_KEY, title_message: Message::AutomationCloudProgress.key(), children }
+}
+
 fn history(rows: &[RunHistoryRowView]) -> Vec<Node> {
     let items = rows
         .iter()
@@ -279,6 +323,9 @@ pub fn view(props: &ViewProps) -> Node {
         Some(row) => {
             children.push(task_list(props, selected));
             children.extend(detail(row));
+            if !props.cloud_jobs.is_empty() {
+                children.push(cloud_jobs(&props.cloud_jobs));
+            }
             if !props.history.is_empty() {
                 children.extend(history(&props.history));
             }

@@ -4,19 +4,34 @@
 //! A run is recorded before it is staged; the stage is a `queue` prompt that is only steered once
 //! the ledger says it is staged, so a lost receipt is reconciled on the next start by a read-only
 //! probe and the slot fires exactly once. A run's report opens read-only in the preview pane.
+//!
+//! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
+//! state and never the host itself, which a worker may be holding while it talks to the engine.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use codepuppy_automation::{
     AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask, BeginOutcome,
-    DomainError, EngineRefusal, RecoveredRun, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TurnOutcome,
+    DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, Snapshot, StageRequest,
+    StagedProbe, TurnOutcome,
 };
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId, PreviewResourceRef, StagedPromptRef};
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{AmbiguousCause, LeaseOwner, MutationFailure};
+use codepuppy_contracts::entities::{
+    AutomationId, AutomationRunId, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
+};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+use codepuppy_platform::WakeDetector;
 
-use crate::composition::engine::{EngineDemand, LazyEngine};
+use crate::composition::engine::LazyEngine;
+
+/// How often a run that has not ended is looked up.
+pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+/// How long the schedule leaves the engine alone after it could not work with it. Shorter than what
+/// still counts as on time, so a slot survives an engine that starts at the second attempt.
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,6 +65,56 @@ impl AutomationEnginePort for NoEngine {
     }
 }
 
+/// What the schedule's poll remembers from one call to the next. Every copy of the state shares it.
+#[derive(Debug, Default)]
+struct ScheduleWatch(Mutex<Watched>);
+
+#[derive(Debug, Default)]
+struct Watched {
+    wake: WakeDetector,
+    /// Work of the schedule is on its way; more is only handed over once it has ended.
+    under_way: bool,
+    /// When unfinished runs were last looked up.
+    followed: Option<MonotonicInstant>,
+    /// When the schedule last failed.
+    failed: Option<MonotonicInstant>,
+}
+
+impl ScheduleWatch {
+    fn watched(&self) -> MutexGuard<'_, Watched> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a turn of the schedule needs the engine for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleNeed {
+    /// Nothing: slots have passed that start no run.
+    Ledger,
+    /// Unfinished runs are looked up.
+    LookUp,
+    /// A run starts.
+    Start,
+}
+
+/// One turn of the schedule on its way. The next one waits until this is dropped, which also happens
+/// when a lane refuses its work or a worker ends early.
+#[derive(Debug)]
+pub(crate) struct ScheduleTurn(Arc<ScheduleWatch>);
+
+impl ScheduleTurn {
+    /// The turn failed: a due slot stays due and is tried again after [`RETRY_AFTER`].
+    pub(crate) fn failed(&self, at: MonotonicInstant) {
+        self.0.watched().failed = Some(at);
+    }
+}
+
+impl Drop for ScheduleTurn {
+    fn drop(&mut self) {
+        self.0.watched().under_way = false;
+    }
+}
+
 /// The automation domain of one data root.
 pub struct AutomationHost {
     service: Result<AutomationService, DomainError>,
@@ -59,6 +124,7 @@ pub struct AutomationHost {
     /// The engine behind it when it starts on demand.
     on_demand: Option<Arc<LazyEngine>>,
     recovered: Vec<RecoveredRun>,
+    watch: Arc<ScheduleWatch>,
 }
 
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
@@ -67,6 +133,7 @@ pub struct AutomationHost {
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     recovered: Vec<RecoveredRun>,
+    watch: Arc<ScheduleWatch>,
 }
 
 impl AutomationHost {
@@ -90,7 +157,8 @@ impl AutomationHost {
         engine: Option<Arc<dyn AutomationEnginePort>>,
         on_demand: Option<Arc<LazyEngine>>,
     ) -> Self {
-        Self { service: Ok(AutomationService::default()), storage, engine, on_demand, recovered: Vec::new() }
+        let watch = Arc::default();
+        Self { service: Ok(AutomationService::default()), storage, engine, on_demand, recovered: Vec::new(), watch }
     }
 
     /// Reads the ledger and reconciles every unfinished run read-only. With an engine that starts on
@@ -117,7 +185,11 @@ impl AutomationHost {
 
     /// A copy of the current state for readers.
     pub fn view(&self) -> AutomationView {
-        AutomationView { service: self.service.clone(), recovered: self.recovered.clone() }
+        AutomationView {
+            service: self.service.clone(),
+            recovered: self.recovered.clone(),
+            watch: Arc::clone(&self.watch),
+        }
     }
 
     /// Unfinished runs the start reconciled, with what each became.
@@ -169,6 +241,8 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.set_enabled(id, enabled, ctx).map(|_| ()))
     }
 
+    /// Starts a run by hand. An engine that starts on demand is held by the caller already: one that
+    /// does not start is found out before anything is recorded, so nothing is left to reconcile.
     pub fn run_now(
         &mut self,
         id: &AutomationId,
@@ -178,23 +252,56 @@ impl AutomationHost {
         let Some(on_demand) = self.on_demand.clone() else {
             return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
         };
-        // An unreadable ledger is no reason to start an engine.
-        let service = self.service.as_mut().map_err(|error| AutomationError::LedgerUnreadable(error.clone()))?;
-        // A run is recorded before it is staged. An engine that does not start is found out before
-        // that, so the press is refused and nothing is left to reconcile.
-        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-        let held =
-            on_demand.request_blocking(LeaseOwner::Application, demand).map_err(|_| AutomationError::EngineOffline)?;
-        let engine = on_demand.automation(demand.policy, demand.reason);
-        let ctx = AutomationContext { engine: &engine, storage: self.storage.as_ref(), ids, clock };
-        let started = service.run_now(id, &ctx);
-        on_demand.give_back(held);
-        Ok(started?)
+        let by_hand = on_demand.automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        let begun = self.with(true, ids, clock, |service, ctx| {
+            service.run_now(id, &AutomationContext { engine: &by_hand, ..*ctx })
+        });
+        self.release_ended();
+        begun
     }
 
-    /// Starts every due slot; the scheduler's poll calls it.
+    /// One turn of the schedule: looks up every unfinished run, so one that has ended no longer
+    /// stands in the way, then starts every due slot. A cloud job in `abandoned` is not waited for.
+    pub(crate) fn run_schedule(
+        &mut self,
+        abandoned: &BTreeSet<CloudJobId>,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(true, ids, clock, |service, ctx| Ok(service.follow(abandoned, ctx)))?;
+        self.watch.watched().followed = Some(clock.monotonic());
+        self.tick(ids, clock).map(|_| ())
+    }
+
+    /// Records what the cloud reported about a job the run of `session` started.
+    pub(crate) fn record_cloud_job(
+        &mut self,
+        session: &SessionId,
+        report: LinkedCloudJob,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.record_cloud_job(session, report, ctx).map(|_| ()))
+    }
+
+    /// The engine a run held may be reclaimed once the run is over, however it ended.
+    fn release_ended(&self) {
+        let (Some(on_demand), Ok(service)) = (&self.on_demand, &self.service) else { return };
+        let held = on_demand.running_turns();
+        if held.is_empty() {
+            return;
+        }
+        let ended = service.snapshot().runs.into_iter().filter(|run| run.phase.is_terminal());
+        for run in ended.filter(|run| held.contains(&run.staged.session_id)) {
+            on_demand.work_settled(&run.staged.session_id);
+        }
+    }
+
+    /// Starts every due slot.
     pub fn tick(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<usize, AutomationError> {
-        self.with(true, ids, clock, |service, ctx| service.tick(ctx).map(|report| report.started.len()))
+        let started = self.with(true, ids, clock, |service, ctx| service.tick(ctx).map(|report| report.started.len()));
+        self.release_ended();
+        started
     }
 
     pub fn advance(
@@ -213,12 +320,9 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
-        let phase = self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx))?;
-        if let (Some(on_demand), Some(record)) = (&self.on_demand, self.run(run)) {
-            // The turn is over: the engine it held may be reclaimed.
-            on_demand.work_settled(&record.staged.session_id);
-        }
-        Ok(phase)
+        let phase = self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx));
+        self.release_ended();
+        phase
     }
 
     pub fn cancel(
@@ -227,7 +331,9 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
-        self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx))
+        let phase = self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx));
+        self.release_ended();
+        phase
     }
 
     /// The report of a finished run, to open read-only; reopening never runs anything again.
@@ -255,5 +361,40 @@ impl AutomationView {
     /// The ledger the view copied, or `None` while it is unreadable.
     pub fn service(&self) -> Option<&AutomationService> {
         self.service.as_ref().ok()
+    }
+
+    /// Why nothing can run while the ledger is unreadable.
+    pub(crate) fn readable(&self) -> Result<(), AutomationError> {
+        self.service.as_ref().map(|_| ()).map_err(|error| AutomationError::LedgerUnreadable(error.clone()))
+    }
+
+    /// The next turn of the schedule, when there is something to do now and no turn is under way.
+    /// Reads the clock and this copy only. After a sleep, a jump of the wall clock or when `woke`,
+    /// runs are looked up and a failed start is tried again at once.
+    pub(crate) fn take_turn(&self, clock: &dyn ClockPort, woke: bool) -> Option<(ScheduleTurn, ScheduleNeed)> {
+        let service = self.service.as_ref().ok()?;
+        let now = clock.monotonic();
+        let mut watched = self.watch.watched();
+        if watched.wake.observe(clock).is_some() || woke {
+            watched.followed = None;
+            watched.failed = None;
+        }
+        let rested = |since: Option<MonotonicInstant>, pause: Duration| {
+            since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
+        };
+        if watched.under_way || !rested(watched.failed, RETRY_AFTER) {
+            return None;
+        }
+        let due = service.due_at(clock.now_utc());
+        // A slot that finds a run active needs to know whether that run has ended meanwhile.
+        let look_up = service.has_unfinished() && (due != DueWork::Nothing || rested(watched.followed, FOLLOW_EVERY));
+        let need = match due {
+            DueWork::Start => ScheduleNeed::Start,
+            _ if look_up => ScheduleNeed::LookUp,
+            DueWork::Passed => ScheduleNeed::Ledger,
+            DueWork::Nothing => return None,
+        };
+        watched.under_way = true;
+        Some((ScheduleTurn(Arc::clone(&self.watch)), need))
     }
 }

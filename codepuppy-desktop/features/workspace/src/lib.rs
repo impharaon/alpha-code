@@ -6,8 +6,8 @@
 //! whose bytes do not match their record has no body to draw, so nothing of it can linger.
 //! Terminals are leases owned by the workspace; switching tabs or pages never asks to close one.
 //!
-//! [`view`] is the directory header alone. [`view_page`] is the full page the shell draws; every
-//! string it shows is a typed catalog [`Message`].
+//! [`view`] draws the page from [`ViewProps`]; every string it shows is a typed catalog
+//! [`Message`].
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::CanonicalDirectory;
@@ -42,12 +42,6 @@ const CHANGE_BUTTONS: [ActionListButton; 3] = [
     ActionListButton { part: "stage", message: Message::WorkspaceDiffStage.key() },
     ActionListButton { part: "revert", message: Message::WorkspaceDiffRevert.key() },
 ];
-
-/// Props of the directory header the shell draws.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ViewProps {
-    pub directory: Option<CanonicalDirectory>,
-}
 
 /// The pane beside the preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -267,9 +261,9 @@ pub struct PreviewPaneView {
     pub state: PreviewPaneState,
 }
 
-/// Everything the full page draws.
+/// Everything the page draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspacePageProps {
+pub struct ViewProps {
     pub directory: Option<CanonicalDirectory>,
     pub tab: WorkspaceTab,
     pub files: Vec<FileTreeItemView>,
@@ -284,7 +278,7 @@ pub struct WorkspacePageProps {
     pub preview: PreviewPaneView,
 }
 
-impl WorkspacePageProps {
+impl ViewProps {
     /// A page for `directory` with nothing listed yet.
     pub fn for_directory(directory: Option<CanonicalDirectory>) -> Self {
         Self {
@@ -361,13 +355,8 @@ fn header_target(directory: Option<&CanonicalDirectory>) -> Node {
     }
 }
 
-/// The directory header the shell draws today.
+/// The workspace page.
 pub fn view(props: &ViewProps) -> Node {
-    Node::Column { key: "workspace/root", children: vec![header_target(props.directory.as_ref())] }
-}
-
-/// The full workspace page.
-pub fn view_page(props: &WorkspacePageProps) -> Node {
     let mut header = vec![header_target(props.directory.as_ref())];
     let mut children = Vec::new();
     match &props.directory {
@@ -394,7 +383,7 @@ pub fn view_page(props: &WorkspacePageProps) -> Node {
     Node::Column { key: "workspace/root", children }
 }
 
-fn main_pane(props: &WorkspacePageProps) -> Node {
+fn main_pane(props: &ViewProps) -> Node {
     let mut children = vec![Node::Tabs {
         key: TABS_KEY,
         label_message: Message::NavWorkspace.key(),
@@ -421,7 +410,7 @@ fn file_label(item: &FileTreeItemView) -> String {
     format!("{indent}{marker}{}{dirty}", item.name)
 }
 
-fn file_tree(props: &WorkspacePageProps) -> Vec<Node> {
+fn file_tree(props: &ViewProps) -> Vec<Node> {
     if props.files.is_empty() {
         return Vec::new();
     }
@@ -469,7 +458,7 @@ fn diff_line(line: &DiffLineView) -> String {
     format!("{prefix}{}", line.text)
 }
 
-fn changes(props: &WorkspacePageProps) -> Vec<Node> {
+fn changes(props: &ViewProps) -> Vec<Node> {
     let mut nodes = Vec::new();
     if !props.changes.is_empty() {
         nodes.push(Node::ActionList {
@@ -499,7 +488,7 @@ fn changes(props: &WorkspacePageProps) -> Vec<Node> {
     nodes
 }
 
-fn terminal_strip(props: &WorkspacePageProps) -> Node {
+fn terminal_strip(props: &ViewProps) -> Node {
     let mut children = Vec::new();
     if !props.terminals.is_empty() {
         children.push(Node::Tabs {
@@ -624,9 +613,9 @@ fn preview_pane(preview: &PreviewPaneView) -> Node {
     }
 }
 
-/// The page action a rendered control of [`view_page`] asks for, or `None` when the intent is not
+/// The page action a rendered control of [`view`] asks for, or `None` when the intent is not
 /// this page's or does not apply to the state shown.
-pub fn intent_action(props: &WorkspacePageProps, intent: UiIntent) -> Option<FeatureAction> {
+pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     let open = props.directory.is_some();
     match intent {
         UiIntent::Command(PREVIEW_BACK_COMMAND) => props.preview.can_back.then_some(FeatureAction::PreviewBack),

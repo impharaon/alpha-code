@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
-use feature_settings::FullSettingsAction;
+use feature_settings::FeatureAction as SettingsAction;
 
 use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply};
 
@@ -29,7 +29,7 @@ pub struct WriteJob {
     pub window: WindowId,
     /// The authority the window showed when the user acted.
     pub base: Option<SettingsAuthority>,
-    pub action: FullSettingsAction,
+    pub action: SettingsAction,
 }
 
 /// What a queued action did, for the window that asked.

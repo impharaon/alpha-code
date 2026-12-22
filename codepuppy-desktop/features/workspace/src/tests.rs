@@ -73,11 +73,11 @@ fn item(path: &str, depth: u16, kind: FileNodeKind) -> FileTreeItemView {
     FileTreeItemView { path: path.to_owned(), name, depth, kind, dirty: false, protected: false }
 }
 
-fn page() -> WorkspacePageProps {
+fn page() -> ViewProps {
     let mut main = item("src/main.rs", 1, FileNodeKind::File);
     main.dirty = true;
     main.protected = true;
-    WorkspacePageProps {
+    ViewProps {
         files: vec![
             item("src", 0, FileNodeKind::Folder { expanded: true }),
             main,
@@ -117,7 +117,7 @@ fn page() -> WorkspacePageProps {
                 body: PreviewBodyView::Text { text: String::from("fn main() {}") },
             },
         },
-        ..WorkspacePageProps::for_directory(Some(directory()))
+        ..ViewProps::for_directory(Some(directory()))
     }
 }
 
@@ -154,16 +154,18 @@ fn preview_states() -> Vec<PreviewPaneState> {
 }
 
 #[test]
-fn the_shell_header_resolves_in_both_locales() {
+fn the_header_names_the_open_directory_or_offers_to_choose_one_in_both_locales() {
     for directory in [None, Some(directory())] {
-        let tree = view(&ViewProps { directory: directory.clone() });
+        let tree = view(&ViewProps::for_directory(directory.clone()));
         assert_eq!(tree.validate(), Ok(()));
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{directory:?} {locale:?}");
         }
     }
-    let open = view(&ViewProps { directory: Some(directory()) });
+    let open = view(&ViewProps::for_directory(Some(directory())));
     assert!(open.find("workspace/directory").is_some() && open.find("workspace/choose").is_none());
+    let closed = view(&ViewProps::for_directory(None));
+    assert!(closed.find("workspace/directory").is_none() && closed.find("workspace/choose").is_some());
 }
 
 #[test]
@@ -174,14 +176,14 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
                 for auto_save in
                     [AutoSaveStatus::Off, AutoSaveStatus::Saving, AutoSaveStatus::Saved, AutoSaveStatus::Failed]
                 {
-                    let props = WorkspacePageProps {
+                    let props = ViewProps {
                         tab,
                         directory: directory.clone(),
                         auto_save,
                         preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
                         ..page()
                     };
-                    let tree = view_page(&props);
+                    let tree = view(&props);
                     assert_eq!(tree.validate(), Ok(()), "{tab:?} {state:?}");
                     for locale in Locale::ALL {
                         assert_eq!(
@@ -199,7 +201,7 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
 #[test]
 fn the_file_tree_lists_rows_and_opens_or_toggles_them() {
     let props = page();
-    let mut rt = runtime(view_page(&props), Locale::ZhCn);
+    let mut rt = runtime(view(&props), Locale::ZhCn);
     let tabs = a11y(&rt, TABS_KEY);
     assert_eq!((tabs.role(), tabs.label()), (A11yRole::TabList, Some("工作区")));
     assert_eq!(a11y(&rt, "workspace/tab-files").is_selected(), Some(true));
@@ -235,8 +237,8 @@ fn the_file_tree_lists_rows_and_opens_or_toggles_them() {
 
 #[test]
 fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
-    let props = WorkspacePageProps { tab: WorkspaceTab::Changes, ..page() };
-    let mut rt = runtime(view_page(&props), Locale::ZhCn);
+    let props = ViewProps { tab: WorkspaceTab::Changes, ..page() };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
     assert!(!has(&rt, FILES_KEY), "the file tree is not drawn on the changes tab");
     let list = a11y(&rt, CHANGES_KEY);
     assert_eq!((list.role(), list.label()), (A11yRole::List, Some("改动")));
@@ -268,14 +270,14 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
             .map(|line| line.map(String::from))
     );
     // Without a selected change no diff is drawn.
-    let unselected = view_page(&WorkspacePageProps { selected_change: None, ..props });
+    let unselected = view(&ViewProps { selected_change: None, ..props });
     assert!(unselected.find(HUNKS_KEY).is_none());
 }
 
 #[test]
 fn switching_tabs_keeps_every_terminal_lease() {
     let props = page();
-    let mut rt = runtime(view_page(&props), Locale::ZhCn);
+    let mut rt = runtime(view(&props), Locale::ZhCn);
     let strip = a11y(&rt, "workspace/terminal-strip");
     assert_eq!((strip.role(), strip.label()), (A11yRole::Group, Some("终端")));
     let terminals: Vec<Choice> = props
@@ -288,8 +290,8 @@ fn switching_tabs_keeps_every_terminal_lease() {
 
     let intent = press(&mut rt, "workspace/tab-changes").unwrap();
     assert_eq!(intent_action(&props, intent), Some(FeatureAction::SelectTab(WorkspaceTab::Changes)));
-    let switched = WorkspacePageProps { tab: WorkspaceTab::Changes, ..props.clone() };
-    let rt_switched = runtime(view_page(&switched), Locale::ZhCn);
+    let switched = ViewProps { tab: WorkspaceTab::Changes, ..props.clone() };
+    let rt_switched = runtime(view(&switched), Locale::ZhCn);
     assert_eq!(
         a11y(&rt_switched, &option_key(&terminals, 1)).label(),
         Some("cargo test"),
@@ -312,16 +314,16 @@ fn switching_tabs_keeps_every_terminal_lease() {
         .filter(|intent| matches!(intent_action(&props, *intent), Some(FeatureAction::CloseTerminal { .. })))
         .collect();
     assert_eq!(closing, [UiIntent::Command(CLOSE_TERMINAL_COMMAND)]);
-    let nothing_selected = WorkspacePageProps { selected_terminal: None, ..props };
+    let nothing_selected = ViewProps { selected_terminal: None, ..props };
     assert_eq!(intent_action(&nothing_selected, UiIntent::Command(CLOSE_TERMINAL_COMMAND)), None);
-    let rt = runtime(view_page(&nothing_selected), Locale::ZhCn);
+    let rt = runtime(view(&nothing_selected), Locale::ZhCn);
     assert!(a11y(&rt, "workspace/terminal-close").is_disabled());
 }
 
 #[test]
 fn an_authorised_preview_shows_its_text_format_and_history() {
     let props = page();
-    let mut rt = runtime(view_page(&props), Locale::ZhCn);
+    let mut rt = runtime(view(&props), Locale::ZhCn);
     let pane = a11y(&rt, "workspace/preview");
     assert_eq!((pane.role(), pane.label()), (A11yRole::Group, Some("预览")));
     let text = a11y(&rt, "workspace/preview-text");
@@ -364,14 +366,14 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
         integrity: Some(IntegrityBadge::Verified),
         body: PreviewBodyView::Text { text: String::from(SECRET) },
     };
-    assert!(shows_secret(&runtime(view_page(&props), Locale::ZhCn)));
+    assert!(shows_secret(&runtime(view(&props), Locale::ZhCn)));
 
     for (state, label) in [
         (PreviewPaneState::NotAuthorised, None),
         (PreviewPaneState::IntegrityMismatch, Some("文件内容与记录不一致，没有显示预览")),
     ] {
         props.preview.state = state.clone();
-        let rt = runtime(view_page(&props), Locale::ZhCn);
+        let rt = runtime(view(&props), Locale::ZhCn);
         let alert = a11y(&rt, "workspace/preview-blocked");
         assert_eq!(alert.role(), A11yRole::Alert, "{state:?}");
         if let Some(label) = label {
@@ -385,7 +387,7 @@ fn a_refused_or_mismatched_preview_alerts_and_shows_no_body() {
 
 #[test]
 fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
-    let loading = WorkspacePageProps {
+    let loading = ViewProps {
         preview: PreviewPaneView {
             state: PreviewPaneState::Loading {
                 format: Some(PreviewFormat::Office(OfficeKindView::Pptx)),
@@ -395,12 +397,12 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
         },
         ..page()
     };
-    let rt = runtime(view_page(&loading), Locale::EnUs);
+    let rt = runtime(view(&loading), Locale::EnUs);
     assert_eq!(a11y(&rt, "workspace/preview-loading").label(), Some("Loading…"));
     assert_eq!(a11y(&rt, "workspace/preview-progress").label(), Some("45%"));
     assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("PPTX"));
 
-    let mcp = WorkspacePageProps {
+    let mcp = ViewProps {
         preview: PreviewPaneView {
             state: PreviewPaneState::Ready {
                 format: PreviewFormat::McpApp,
@@ -411,13 +413,13 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
         },
         ..page()
     };
-    let rt = runtime(view_page(&mcp), Locale::EnUs);
+    let rt = runtime(view(&mcp), Locale::EnUs);
     assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "the surface region is laid out for the native view");
     assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("MCP"));
     assert!(!has(&rt, "workspace/preview-integrity"), "a live view claims no verification");
 
-    let empty = WorkspacePageProps::for_directory(None);
-    let rt = runtime(view_page(&empty), Locale::EnUs);
+    let empty = ViewProps::for_directory(None);
+    let rt = runtime(view(&empty), Locale::EnUs);
     assert_eq!(a11y(&rt, "workspace/preview-empty").label(), Some("Choose a file to preview it here"));
     assert_eq!(a11y(&rt, "workspace/choose").label(), Some("Choose a folder"));
     assert!(!has(&rt, TABS_KEY) && !has(&rt, "workspace/terminal-strip"));
@@ -426,13 +428,13 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
 #[test]
 fn intents_only_apply_to_the_state_shown() {
     let props = page();
-    let closed = WorkspacePageProps::for_directory(None);
+    let closed = ViewProps::for_directory(None);
     assert_eq!(intent_action(&closed, UiIntent::Command("workspace.choose")), Some(FeatureAction::ChooseDirectory));
     assert_eq!(intent_action(&props, UiIntent::Command("workspace.choose")), None);
     assert_eq!(intent_action(&closed, UiIntent::Command(NEW_TERMINAL_COMMAND)), None);
     assert_eq!(intent_action(&closed, UiIntent::Choose { listbox: TABS_KEY, index: 1 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TABS_KEY, index: 2 }), None);
-    let changes = WorkspacePageProps { tab: WorkspaceTab::Changes, ..props.clone() };
+    let changes = ViewProps { tab: WorkspaceTab::Changes, ..props.clone() };
     assert_eq!(intent_action(&changes, UiIntent::Choose { listbox: FILES_KEY, index: 0 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: CHANGES_KEY, index: 0 }), None);
     assert_eq!(intent_action(&changes, UiIntent::Choose { listbox: CHANGES_KEY, index: 6 }), None);

@@ -396,8 +396,9 @@ fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_li
         preedit: None,
         followup: codepuppy_contracts::session::PromptDelivery::Queue,
         notice: None,
+        picker: Some(props()),
     };
-    let tree = crate::view_with_picker(&page, Some(&props()));
+    let tree = crate::view(&page);
     assert_eq!(tree.validate(), Ok(()));
     assert_eq!(I18nCatalog::new(Locale::ZhCn).missing_keys(&tree), Vec::<&str>::new());
     let Node::Column { children, .. } = &tree else { panic!("page root is a column") };
@@ -409,7 +410,10 @@ fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_li
     assert!(tree.find(SEARCH_KEY).is_some());
     assert!(tree.find("models/list-byok").is_none(), "the plain lists are not drawn next to the picker");
 
-    let closed = crate::ViewProps { picker_open: false, ..page };
-    let tree = crate::view_with_picker(&closed, Some(&props()));
+    let closed = crate::ViewProps { picker_open: false, ..page.clone() };
+    let tree = crate::view(&closed);
     assert!(tree.find("models/picker-root").is_none(), "a closed picker draws nothing");
+    let plain = crate::ViewProps { picker: None, ..page };
+    let tree = crate::view(&plain);
+    assert!(tree.find("models/picker-root").is_none(), "without a picker the plain lists are drawn");
 }

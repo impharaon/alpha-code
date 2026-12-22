@@ -13,7 +13,6 @@ use codepuppy_workspace::{
     MemoryProjection, MemoryScope, MemoryService, SettingsSectionId, WorkspaceFsPorts, WorkspaceService,
 };
 use feature_settings::{MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab};
-use feature_workspace::ViewProps as WorkspaceProps;
 
 use crate::shell::Surface;
 
@@ -167,10 +166,6 @@ impl WindowMemory {
     }
 }
 
-pub fn workspace_props(directory: &CanonicalDirectory) -> WorkspaceProps {
-    WorkspaceProps { directory: Some(directory.clone()) }
-}
-
 /// Settings tab a deep-link section opens. Sections the page does not have land on the tab
 /// whose content they belong to.
 pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
@@ -299,9 +294,9 @@ pub fn page_props(
     window: &WorkspaceWindow,
     sources: WorkspaceSources<'_>,
     pane: Option<&codepuppy_preview::PaneSnapshot>,
-) -> feature_workspace::WorkspacePageProps {
+) -> feature_workspace::ViewProps {
     let WorkspaceSources { facts, terminals, running } = sources;
-    let mut props = feature_workspace::WorkspacePageProps::for_directory(directory.cloned());
+    let mut props = feature_workspace::ViewProps::for_directory(directory.cloned());
     props.tab = window.tab;
     props.selected_file.clone_from(&window.selected_file);
     props.selected_change.clone_from(&window.selected_change);

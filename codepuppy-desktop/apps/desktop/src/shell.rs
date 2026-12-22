@@ -58,7 +58,7 @@ use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction, TimelineScroll};
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction, SearchEdit, SendNotice};
-use feature_settings::{FullSettingsAction as SettingsAction, SettingsSectionTab, SettingsTextField};
+use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab, SettingsTextField};
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::bindings::account::{self as account_binding, AccountGateway, GatewayError, NONCE_BYTES, VERIFIER_BYTES};
@@ -1112,7 +1112,7 @@ impl HostCore {
         self.wave2.automation_view.props(state.wave2.automation.as_ref(), state.summary.locale)
     }
 
-    fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::WorkspacePageProps {
+    fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::ViewProps {
         let chat = state.chat.as_ref();
         let directory = chat.map_or(&self.default_directory, |chat| &chat.directory);
         let workspace = chat.map(|chat| &chat.workspace);
@@ -1129,7 +1129,7 @@ impl HostCore {
         workspace_binding::page_props(Some(directory), &state.wave2.workspace, sources, pane.as_ref())
     }
 
-    fn settings_props(&self, state: &WindowState, settings: &SettingsSnapshot) -> feature_settings::FullSettingsProps {
+    fn settings_props(&self, state: &WindowState, settings: &SettingsSnapshot) -> feature_settings::ViewProps {
         let window = WindowSettings {
             section: state.section,
             theme: state.summary.theme,
@@ -1175,13 +1175,14 @@ impl HostCore {
         Some(match state.summary.surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
             Surface::Models => {
-                let picker = state.summary.picker_open.then(|| self.picker_props(state));
-                feature_models::view_with_picker(&self.models_props(window, state, settings), picker.as_ref())
+                let mut props = self.models_props(window, state, settings);
+                props.picker = state.summary.picker_open.then(|| self.picker_props(state));
+                feature_models::view(&props)
             }
-            Surface::Workspace => feature_workspace::view_page(&self.workspace_page_props(window, state)),
+            Surface::Workspace => feature_workspace::view(&self.workspace_page_props(window, state)),
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
-            Surface::Settings => feature_settings::view_full(&self.settings_props(state, settings)),
+            Surface::Settings => feature_settings::view(&self.settings_props(state, settings)),
             Surface::Account => feature_account::view(&self.account_props(settings)),
         })
     }
@@ -2992,7 +2993,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::full_intent_action(&core.settings_props(state, &settings), intent)
+            feature_settings::intent_action(&core.settings_props(state, &settings), intent)
         };
         match action {
             Some(action) => self.settings_action(window, action),

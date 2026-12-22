@@ -30,7 +30,7 @@ use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
     EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
 };
-use feature_settings::{EndpointKind, FullSettingsAction};
+use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use fixtures::*;
 use support::*;
 
@@ -94,7 +94,7 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     // A manual pin in the settings document beats the discovery, key by key.
     host.settings_action(
         window,
-        FullSettingsAction::SetEndpoint(EndpointKind::Platform, Some("https://manual-gw.test".into())),
+        SettingsAction::SetEndpoint(EndpointKind::Platform, Some("https://manual-gw.test".into())),
     )
     .unwrap();
     host.flush_settings();
@@ -102,7 +102,7 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     assert_eq!(route.source, EndpointSource::Manual);
     assert_eq!(route.preferred.platform.as_str(), "https://manual-gw.test");
     assert_eq!(route.preferred.account.as_str(), "https://found-account.test", "unpinned keys keep the discovery");
-    host.settings_action(window, FullSettingsAction::ResetEndpoints).unwrap();
+    host.settings_action(window, SettingsAction::ResetEndpoints).unwrap();
     host.flush_settings();
     assert_eq!(host.resolve_endpoints().unwrap().source, EndpointSource::Discovery);
 

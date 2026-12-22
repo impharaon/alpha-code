@@ -260,7 +260,7 @@ fn custom_section(props: &PickerProps) -> Node {
 }
 
 /// The picker tree.
-pub fn view_picker(props: &PickerProps) -> Node {
+pub(crate) fn view_picker(props: &PickerProps) -> Node {
     let mut children = vec![Node::TextInput {
         key: SEARCH_KEY,
         label_message: Message::ModelsSearchLabel.key(),

@@ -11,8 +11,8 @@ use codepuppy_settings::{DocumentState, DomainError, SettingsService, Snapshot a
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
-    DocumentHealth, EndpointKind, FullSettingsAction, FullSettingsProps, MemoryProjectionView, ModelOption,
-    SettingsSectionTab, SettingsTextField,
+    DocumentHealth, EndpointKind, FeatureAction as SettingsAction, MemoryProjectionView, ModelOption,
+    SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
 use crate::composition::{SettingsPortsBox, short_revision};
@@ -116,13 +116,13 @@ pub struct WindowSettings {
 }
 
 /// Full page props from the published snapshots and the window's own state.
-pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> FullSettingsProps {
+pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(
         ui.as_ref().map(|ui| &ui.keybinds).unwrap_or(&CodePuppySettings::default().keybinds),
         KeyPlatform::current(),
     );
-    FullSettingsProps {
+    SettingsProps {
         section: window.section,
         health: health(settings.state),
         settings: ui,
@@ -141,7 +141,7 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
 
 /// The endpoint patch that turns `current` into the result of `action`: changed endpoints only,
 /// a cleared pin as a blank value. `None` when the action does not edit endpoints.
-fn endpoint_patch(current: &EndpointOverridesV1, action: &FullSettingsAction) -> Option<EndpointOverridesV1> {
+fn endpoint_patch(current: &EndpointOverridesV1, action: &SettingsAction) -> Option<EndpointOverridesV1> {
     let mut next = current.clone();
     if !action.edit_endpoints(&mut next) {
         return None;
@@ -169,14 +169,14 @@ fn endpoint_patch(current: &EndpointOverridesV1, action: &FullSettingsAction) ->
 pub fn apply(
     service: &DesktopSettings,
     base: Option<&SettingsAuthority>,
-    action: &FullSettingsAction,
+    action: &SettingsAction,
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
     match action {
-        FullSettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
-        FullSettingsAction::Repair => return committed(service.repair(None)),
+        SettingsAction::SetTheme(choice) => return (SettingsEffect::Theme(*choice), None),
+        SettingsAction::Repair => return committed(service.repair(None)),
         // The persisted new-chat model is read back with the models domain's parser; a value it
         // cannot parse is refused before the queue.
-        FullSettingsAction::SetNewChatModel(reference)
+        SettingsAction::SetNewChatModel(reference)
             if !reference.is_empty() && preferred_model_ref(reference).is_none() =>
         {
             return (SettingsEffect::Refused(SettingsWriteError::InvalidInput), None);
@@ -216,13 +216,13 @@ mod tests {
     #[test]
     fn an_endpoint_patch_names_only_what_changed_and_clears_with_a_blank() {
         let current = EndpointOverridesV1 { platform: Some(String::from("https://p.test")), ..Default::default() };
-        let set = FullSettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
+        let set = SettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
         assert_eq!(
             endpoint_patch(&current, &set),
             Some(EndpointOverridesV1 { account: Some(String::from("https://a.test")), ..Default::default() })
         );
-        let reset = endpoint_patch(&current, &FullSettingsAction::ResetEndpoints).unwrap();
+        let reset = endpoint_patch(&current, &SettingsAction::ResetEndpoints).unwrap();
         assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
-        assert_eq!(endpoint_patch(&current, &FullSettingsAction::SetFontSize(14)), None);
+        assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
     }
 }

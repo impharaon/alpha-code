@@ -1,7 +1,7 @@
-//! The full settings page: nine sections behind one tab list, covering every field of the eight
+//! The settings page: nine sections behind one tab list, covering every field of the eight
 //! preference groups, the manual service endpoints and the memory projection. It shows committed
-//! values and emits typed field actions; [`FullSettingsAction::edit_ui`] and
-//! [`FullSettingsAction::edit_endpoints`] build the candidate the settings domain validates and
+//! values and emits typed field actions; [`FeatureAction::edit_ui`] and
+//! [`FeatureAction::edit_endpoints`] build the candidate the settings domain validates and
 //! commits, each touching only the field it names.
 
 use codepuppy_contracts::session::PromptDelivery;
@@ -526,8 +526,8 @@ impl SettingsTextField {
     }
 
     /// The action applying `text` to this single-line field; `None` for the memory text.
-    pub fn apply(self, text: String) -> Option<FullSettingsAction> {
-        (!self.multiline()).then(|| FullSettingsAction::ApplyText(vec![(self, text)]))
+    pub fn apply(self, text: String) -> Option<FeatureAction> {
+        (!self.multiline()).then(|| FeatureAction::ApplyText(vec![(self, text)]))
     }
 }
 
@@ -578,7 +578,7 @@ impl MemoryProjectionView {
 
 /// Everything the full page shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FullSettingsProps {
+pub struct ViewProps {
     pub section: SettingsSectionTab,
     pub health: DocumentHealth,
     /// The committed preferences; `None` while no valid UI authority is readable.
@@ -602,7 +602,7 @@ pub struct FullSettingsProps {
     pub composing: Option<(SettingsTextField, String)>,
 }
 
-impl FullSettingsProps {
+impl ViewProps {
     /// The text a single-line field shows: the window's draft, else the committed value.
     pub fn field_text(&self, field: SettingsTextField) -> Option<String> {
         if field == SettingsTextField::Memory {
@@ -638,7 +638,7 @@ impl FullSettingsProps {
 
 /// What a press on the full page asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FullSettingsAction {
+pub enum FeatureAction {
     SelectSection(SettingsSectionTab),
     SetGeneral(GeneralToggle, bool),
     SetFollowup(PromptDelivery),
@@ -679,7 +679,7 @@ pub enum FullSettingsAction {
     Repair,
 }
 
-impl FullSettingsAction {
+impl FeatureAction {
     /// Applies this action to the `ui` candidate, touching only the field it names. Returns false
     /// (and leaves `ui` untouched) when the action does not edit the `ui` section or its value is
     /// out of range.
@@ -797,7 +797,7 @@ fn memory_limits(committed: Option<u32>) -> Vec<u32> {
 
 /// The field's text box: a text input showing the window's draft (or the committed value), or,
 /// while the input method composes in it, a text box showing the composition after the text.
-fn text_field(props: &FullSettingsProps, field: SettingsTextField, label: Message, placeholder: Message) -> Node {
+fn text_field(props: &ViewProps, field: SettingsTextField, label: Message, placeholder: Message) -> Node {
     let value = props.field_text(field).unwrap_or_default();
     match &props.composing {
         Some((composing, preedit)) if *composing == field => {
@@ -817,7 +817,7 @@ fn apply_button(key: &'static str, message: Message, command: &'static str, enab
     Node::Button { key, message: message.key(), command, enabled }
 }
 
-fn general(props: &FullSettingsProps, ui: &CodePuppySettings) -> Vec<Node> {
+fn general(props: &ViewProps, ui: &CodePuppySettings) -> Vec<Node> {
     let mut nodes: Vec<Node> = GeneralToggle::ALL
         .into_iter()
         .map(|toggle| Node::Switch {
@@ -890,7 +890,7 @@ fn theme_control(theme: ThemeChoice) -> Node {
     )
 }
 
-fn appearance(props: &FullSettingsProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         let size = ui.appearance.font_size;
@@ -1005,7 +1005,7 @@ fn permissions(ui: &CodePuppySettings) -> Vec<Node> {
     ]
 }
 
-fn memory(props: &FullSettingsProps, ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
+fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         nodes.push(Node::Switch {
@@ -1137,7 +1137,7 @@ fn sounds(ui: &CodePuppySettings, options: &[String]) -> Vec<Node> {
     nodes
 }
 
-fn endpoints(props: &FullSettingsProps, overrides: &EndpointOverridesV1) -> Vec<Node> {
+fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> Vec<Node> {
     let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
     let mut nodes =
         vec![Node::Notice { key: "settings/endpoints-intro", message: Message::SettingsEndpointsIntro.key() }];
@@ -1169,7 +1169,7 @@ fn endpoints(props: &FullSettingsProps, overrides: &EndpointOverridesV1) -> Vec<
     nodes
 }
 
-fn section_body(props: &FullSettingsProps) -> Vec<Node> {
+fn section_body(props: &ViewProps) -> Vec<Node> {
     let ui = props.settings.as_ref();
     match props.section {
         SettingsSectionTab::General => ui.map(|ui| general(props, ui)).unwrap_or_default(),
@@ -1186,8 +1186,8 @@ fn section_body(props: &FullSettingsProps) -> Vec<Node> {
     }
 }
 
-/// The full settings page.
-pub fn view_full(props: &FullSettingsProps) -> Node {
+/// The settings page.
+pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![
         Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
         Node::Tabs {
@@ -1225,22 +1225,21 @@ const fn repairable(health: DocumentHealth) -> bool {
     matches!(health, DocumentHealth::UiInvalid | DocumentHealth::Corrupt)
 }
 
-fn command_action(props: &FullSettingsProps, id: &str) -> Option<FullSettingsAction> {
+fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     if Command::from_id_str(id) == Some(Command::SettingsRepair) {
-        return repairable(props.health).then_some(FullSettingsAction::Repair);
+        return repairable(props.health).then_some(FeatureAction::Repair);
     }
     match id {
         MEMORY_SAVE => {
-            return props.memory.can_save().then(|| FullSettingsAction::SaveMemory(props.memory.text.clone()));
+            return props.memory.can_save().then(|| FeatureAction::SaveMemory(props.memory.text.clone()));
         }
         MEMORY_RELOAD => {
-            return (props.memory.status != MemoryProjectionStatus::Pending)
-                .then_some(FullSettingsAction::ReloadMemory);
+            return (props.memory.status != MemoryProjectionStatus::Pending).then_some(FeatureAction::ReloadMemory);
         }
         ENDPOINTS_RESET => {
             let overrides = props.endpoints.as_ref()?;
             let manual = EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some());
-            return manual.then_some(FullSettingsAction::ResetEndpoints);
+            return manual.then_some(FeatureAction::ResetEndpoints);
         }
         OPEN_FILES_WITH_APPLY => return applied(props.pending([SettingsTextField::OpenFilesWith])),
         FONTS_APPLY => return applied(props.pending(FontSlot::ALL.map(SettingsTextField::Font))),
@@ -1249,66 +1248,65 @@ fn command_action(props: &FullSettingsProps, id: &str) -> Option<FullSettingsAct
     }
     let ui = props.settings.as_ref()?;
     if let Some(toggle) = GeneralToggle::ALL.into_iter().find(|toggle| toggle.command() == id) {
-        return Some(FullSettingsAction::SetGeneral(toggle, !toggle.get(&ui.general)));
+        return Some(FeatureAction::SetGeneral(toggle, !toggle.get(&ui.general)));
     }
     if let Some(kind) = AlertKind::ALL.into_iter().find(|kind| kind.notify_command() == id) {
-        return Some(FullSettingsAction::SetNotification(kind, !kind.notified(&ui.notifications)));
+        return Some(FeatureAction::SetNotification(kind, !kind.notified(&ui.notifications)));
     }
     if let Some(kind) = AlertKind::ALL.into_iter().find(|kind| kind.sound_command() == id) {
-        return Some(FullSettingsAction::SetSoundEnabled(kind, !kind.sound_enabled(&ui.sounds)));
+        return Some(FeatureAction::SetSoundEnabled(kind, !kind.sound_enabled(&ui.sounds)));
     }
     match id {
-        AUTO_APPROVE_COMMAND => Some(FullSettingsAction::SetAutoApprove(!ui.permissions.auto_approve)),
-        MEMORY_INJECT_COMMAND => Some(FullSettingsAction::SetMemoryInject(!ui.memory.inject)),
-        KEYBINDS_RESET => props.shortcuts.has_overrides().then_some(FullSettingsAction::ResetKeybinds),
+        AUTO_APPROVE_COMMAND => Some(FeatureAction::SetAutoApprove(!ui.permissions.auto_approve)),
+        MEMORY_INJECT_COMMAND => Some(FeatureAction::SetMemoryInject(!ui.memory.inject)),
+        KEYBINDS_RESET => props.shortcuts.has_overrides().then_some(FeatureAction::ResetKeybinds),
         FONTS_RESET => {
-            FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()).then_some(FullSettingsAction::ResetFonts)
+            FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()).then_some(FeatureAction::ResetFonts)
         }
         OPEN_FILES_WITH_RESET => {
-            (!ui.general.open_files_with.is_empty()).then(|| FullSettingsAction::SetOpenFilesWith(String::new()))
+            (!ui.general.open_files_with.is_empty()).then(|| FeatureAction::SetOpenFilesWith(String::new()))
         }
         _ => None,
     }
 }
 
-fn applied(fields: Vec<(SettingsTextField, String)>) -> Option<FullSettingsAction> {
-    (!fields.is_empty()).then_some(FullSettingsAction::ApplyText(fields))
+fn applied(fields: Vec<(SettingsTextField, String)>) -> Option<FeatureAction> {
+    (!fields.is_empty()).then_some(FeatureAction::ApplyText(fields))
 }
 
 /// The candidate action of button `index` in the candidate list (confirm, then dismiss, per entry).
-fn candidate_action(props: &FullSettingsProps, index: usize) -> Option<FullSettingsAction> {
+fn candidate_action(props: &ViewProps, index: usize) -> Option<FeatureAction> {
     if !props.memory.can_save() {
         return None;
     }
     let width = MEMORY_CANDIDATE_BUTTONS.len();
     let candidate = props.memory.candidates.get(index / width)?;
     Some(match index % width {
-        0 => FullSettingsAction::ConfirmMemoryCandidate(candidate.id.clone()),
-        _ => FullSettingsAction::DismissMemoryCandidate(candidate.id.clone()),
+        0 => FeatureAction::ConfirmMemoryCandidate(candidate.id.clone()),
+        _ => FeatureAction::DismissMemoryCandidate(candidate.id.clone()),
     })
 }
 
-fn choose_action(props: &FullSettingsProps, listbox: &str, index: usize) -> Option<FullSettingsAction> {
+fn choose_action(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
     match listbox {
-        TABS_KEY => return SettingsSectionTab::ALL.get(index).copied().map(FullSettingsAction::SelectSection),
-        THEME_KEY => return ThemeChoice::ALL.get(index).copied().map(FullSettingsAction::SetTheme),
+        TABS_KEY => return SettingsSectionTab::ALL.get(index).copied().map(FeatureAction::SelectSection),
+        THEME_KEY => return ThemeChoice::ALL.get(index).copied().map(FeatureAction::SetTheme),
         MEMORY_CANDIDATES_KEY => return candidate_action(props, index),
         _ => {}
     }
     let ui = props.settings.as_ref()?;
     match listbox {
-        FOLLOWUP_KEY => FOLLOWUPS.get(index).copied().map(FullSettingsAction::SetFollowup),
-        TITLEBAR_KEY => TITLEBARS.get(index).copied().map(FullSettingsAction::SetTitlebar),
-        FONT_SIZE_KEY => numbers_with(&FONT_SIZES, Some(ui.appearance.font_size))
-            .get(index)
-            .copied()
-            .map(FullSettingsAction::SetFontSize),
+        FOLLOWUP_KEY => FOLLOWUPS.get(index).copied().map(FeatureAction::SetFollowup),
+        TITLEBAR_KEY => TITLEBARS.get(index).copied().map(FeatureAction::SetTitlebar),
+        FONT_SIZE_KEY => {
+            numbers_with(&FONT_SIZES, Some(ui.appearance.font_size)).get(index).copied().map(FeatureAction::SetFontSize)
+        }
         MEMORY_LIMIT_KEY => memory_limits(Some(ui.memory.max_items))
             .get(index)
             .copied()
             .filter(|limit| MEMORY_MAX_ITEMS.contains(limit))
-            .map(FullSettingsAction::SetMemoryMaxItems),
-        NEW_CHAT_KEY if index == 0 => Some(FullSettingsAction::SetNewChatModel(String::new())),
+            .map(FeatureAction::SetMemoryMaxItems),
+        NEW_CHAT_KEY if index == 0 => Some(FeatureAction::SetNewChatModel(String::new())),
         NEW_CHAT_KEY => {
             let reference =
                 new_chat_references(&props.new_chat_options, &ui.models.new_chat).get(index.checked_sub(1)?)?.clone();
@@ -1316,20 +1314,20 @@ fn choose_action(props: &FullSettingsProps, listbox: &str, index: usize) -> Opti
                 .new_chat_options
                 .iter()
                 .any(|option| option.reference == reference)
-                .then_some(FullSettingsAction::SetNewChatModel(reference))
+                .then_some(FeatureAction::SetNewChatModel(reference))
         }
         _ => {
             let kind = AlertKind::ALL.into_iter().find(|kind| kind.sound_list_key() == listbox)?;
             let sound = with_committed(&props.sound_options, kind.sound(&ui.sounds)).get(index)?.clone();
             (kind.sound_enabled(&ui.sounds) && props.sound_options.contains(&sound))
-                .then_some(FullSettingsAction::SetSound(kind, sound))
+                .then_some(FeatureAction::SetSound(kind, sound))
         }
     }
 }
 
-/// The action a rendered control of the full page asks for, or `None` when the intent is not
+/// The action a rendered control of the page asks for, or `None` when the intent is not
 /// this page's or the control is disabled.
-pub fn full_intent_action(props: &FullSettingsProps, intent: UiIntent) -> Option<FullSettingsAction> {
+pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     match intent {
         UiIntent::Command(id) => command_action(props, id),
         UiIntent::Choose { listbox, index } => choose_action(props, listbox, index),

@@ -70,6 +70,8 @@ pub fn props(
         preedit,
         followup,
         notice: transient.or_else(|| key.and_then(|key| submission_notice(session, key))),
+        // The picker searches with the window's query; the shell adds it while it is open.
+        picker: None,
     }
 }
 

@@ -125,6 +125,27 @@ fn ac07_account_waiting_keeps_platform_selection_and_waits_for_preference() {
     assert_eq!(snapshot.selected_recovery(), Some(ModelRecoveryAction::ShowExistingBillingEntry));
 }
 
+/// A balance nobody has read yet is not an empty one: the picker offers what a send would take.
+#[test]
+fn a_platform_model_is_offered_until_the_balance_is_known_to_be_used_up() {
+    let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    let sonnet = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
+    let offered = |snapshot: &Snapshot| {
+        let choice = snapshot.choices.iter().find(|choice| choice.key == sonnet).unwrap();
+        (choice.selectable, choice.unavailable)
+    };
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, false))).unwrap();
+    assert_eq!(offered(snapshot), (true, None));
+    let snapshot = models.apply(Command::Select(sonnet.clone())).unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&sonnet), None));
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, true))).unwrap();
+    assert_eq!(offered(snapshot), (false, Some(SelectedInvalidReason::NeedsCredit)));
+    let snapshot = models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    assert_eq!(offered(snapshot), (false, Some(SelectedInvalidReason::NeedsLogin)));
+}
+
 #[test]
 fn ac07_configured_byok_with_unready_engine_keeps_selection_and_reports_not_ready() {
     let (mut models, source) =

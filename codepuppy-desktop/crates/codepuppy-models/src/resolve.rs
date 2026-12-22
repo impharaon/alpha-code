@@ -188,7 +188,8 @@ pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) ->
         if !ctx.logged_in {
             return Err(SelectedInvalidReason::NeedsLogin);
         }
-        if !ctx.account_usable {
+        // A balance that is not known yet is not an empty one.
+        if !ctx.account_usable && ctx.account_verified != Some(false) {
             return Err(SelectedInvalidReason::NeedsCredit);
         }
         return Ok(());

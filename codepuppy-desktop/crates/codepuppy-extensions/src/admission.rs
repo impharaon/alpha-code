@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use codepuppy_contracts::entities::{ComponentKind, ContentDigest, InstallScope, PackageId};
 use codepuppy_contracts::primitives::Sha256Digest;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::package_validator::{
@@ -132,7 +133,7 @@ pub struct AdmittedLedgerPackage {
     pub grants: Vec<AdmittedGrantRecord>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DefinitionWire {
     schema: String,
@@ -156,19 +157,19 @@ struct DefinitionWire {
     tree_digest: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PresentationWire {
     #[serde(default)]
     display_name: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct SourceWire {
     locator: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryWire {
     kind: String,
@@ -183,14 +184,14 @@ struct EntryWire {
     target: Option<TargetWire>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct TargetWire {
     kind: String,
     #[serde(default)]
     package: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct OptionWire {
     #[serde(rename = "type")]
     kind: String,
@@ -200,7 +201,7 @@ struct OptionWire {
     default: Option<Value>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OwnershipWire {
     authored: String,
@@ -209,19 +210,19 @@ struct OwnershipWire {
     support_tier: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequiresWire {
     kernel_revision: u32,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RiskWire {
     host_code: bool,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum NodeWire {
     Directory { path: String, mode: u32 },
@@ -230,7 +231,7 @@ enum NodeWire {
 }
 
 /// Canonical JSON: object keys sorted, no whitespace, as `canonicalJson` of the kernel writes it.
-fn canonical_json(value: &Value) -> String {
+pub fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut fields: Vec<(&String, &Value)> = map.iter().collect();
@@ -265,6 +266,22 @@ fn entry_kind(kind: &str) -> Option<(ComponentKind, LedgerEntryKind)> {
         "output-style" => (ComponentKind::OutputStyle, LedgerEntryKind::OutputStyle),
         _ => return None,
     })
+}
+
+/// The ledger's kind of a definition entry, including `cloud`, which only admission refuses.
+pub(crate) fn ledger_entry_kind(kind: &str) -> Option<LedgerEntryKind> {
+    entry_kind(kind).map(|(_, ledger)| ledger).or_else(|| (kind == "cloud").then_some(LedgerEntryKind::Cloud))
+}
+
+/// The archive model of a definition's `tree`.
+pub(crate) fn archive_tree(nodes: &[Value]) -> Result<Vec<ArchiveEntry>, InstallRefusal> {
+    nodes
+        .iter()
+        .map(|node| {
+            let node = NodeWire::deserialize(node).map_err(|_| InstallRefusal::Unreadable("tree"))?;
+            archive_entry(&node)
+        })
+        .collect()
 }
 
 /// Fields the runtime snapshot carries verbatim must have the shape it reads.

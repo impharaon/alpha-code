@@ -414,7 +414,7 @@ fn component_identities_and_sources_are_checked() {
 fn metadata_and_scope_compatibility_are_checked() {
     let mut package = ten_component_bundle();
     package.id = PackageId::new("Not An Id").unwrap();
-    package.version = String::from("");
+    package.version = String::from("1 0");
     package.display_name = Some(String::from("  "));
     package.ownership.publisher = String::from("bad\u{7}");
     package.scopes = vec![ScopeKind::Global, ScopeKind::Global];

@@ -126,7 +126,7 @@ pub enum PolicyResource {
     Env { name: String },
 }
 
-/// Declaration every executable component must carry.
+/// Declaration every engine plugin must carry, and any other executable component may.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostCodeDecl {
     pub runtime: NativeRuntime,
@@ -184,6 +184,7 @@ pub struct OptionSpec {
 pub struct PluginPackageV2 {
     pub id: PackageId,
     pub name: String,
+    /// Empty when the definition names no version, which the kernel grammar allows.
     pub version: String,
     pub display_name: Option<String>,
     pub ownership: Ownership,
@@ -704,7 +705,7 @@ fn check_metadata(pkg: &PluginPackageV2, findings: &mut Findings) {
     if !extension_name(&pkg.name) {
         findings.push("/name", Code::InvalidName);
     }
-    if !version_form(&pkg.version) {
+    if !pkg.version.is_empty() && !version_form(&pkg.version) {
         findings.push("/version", Code::InvalidVersion);
     }
     if pkg.display_name.as_deref().is_some_and(|name| !plain_line(name, 80)) {
@@ -850,6 +851,9 @@ fn check_policy_resources(pointer: &str, resources: &[PolicyResource], findings:
     seen.into_iter().collect()
 }
 
+/// Kinds that may declare host code. Only an engine plugin must: hooks and monitors run as
+/// sandboxed child processes, not in the engine (ADR-040#host-code), so the kernel's definitions
+/// declare nothing for them.
 const fn executable_kind(kind: ComponentKind) -> bool {
     matches!(kind, ComponentKind::Plugin | ComponentKind::Hook | ComponentKind::Monitor)
 }
@@ -893,9 +897,11 @@ fn check_components(
             policy_resources: Vec::new(),
         };
         match (&component.host_code, executable_kind(component.kind)) {
-            (None, true) => findings.push(format!("{pointer}/hostCode"), Code::HostCodeDeclarationMissing),
+            (None, _) if component.kind == ComponentKind::Plugin => {
+                findings.push(format!("{pointer}/hostCode"), Code::HostCodeDeclarationMissing);
+            }
+            (None, _) => {}
             (Some(_), false) => findings.push(format!("{pointer}/hostCode"), Code::HostCodeNotAllowedForKind),
-            (None, false) => {}
             (Some(decl), true) => {
                 let at = format!("{pointer}/hostCode");
                 if decl.runtime == NativeRuntime::OpenCodePlugin && component.kind != ComponentKind::Plugin {

@@ -662,20 +662,34 @@ fn target_form(target: &ChannelTargetV1) -> bool {
     version_ok && target.bytes > 0 && target.url.starts_with("https://") && target.sig_url.starts_with("https://")
 }
 
-/// Segment-wise, numeric-aware version order: `2026-07-05.10` follows `2026-07-05.9`.
-/// Segments split on `.` and `-`; all-digit segments compare by value, others byte-wise.
+/// A version segment as the catalog's own comparison reads it: JavaScript's `Number(segment)`, when
+/// that is finite. Segments are ASCII letters, digits and `_`.
+fn segment_number(segment: &str) -> Option<f64> {
+    let radix = [("0x", 16), ("0o", 8), ("0b", 2)]
+        .into_iter()
+        .find_map(|(prefix, radix)| Some((segment.to_ascii_lowercase().strip_prefix(prefix)?.to_owned(), radix)));
+    if let Some((digits, radix)) = radix {
+        let digits: Vec<u32> = digits.chars().map(|digit| digit.to_digit(radix)).collect::<Option<_>>()?;
+        let value = digits.iter().fold(0.0, |value, digit| value * f64::from(radix) + f64::from(*digit));
+        return (!digits.is_empty() && value.is_finite()).then_some(value);
+    }
+    let decimal = segment.starts_with(|first: char| first.is_ascii_digit())
+        && segment.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'e' | b'E'));
+    segment.parse().ok().filter(|value: &f64| decimal && value.is_finite())
+}
+
+/// Segment-wise, numeric-aware version order: `2026-07-05.10` follows `2026-07-05.9`. The rules are
+/// `catalogVersionLess` of the desktop client, which the publisher shares: segments split on `.`
+/// and `-`; two numbers compare by value, anything else byte-wise.
 pub fn version_less(left: &str, right: &str) -> bool {
     let split = |value: &str| value.split(['.', '-']).map(str::to_owned).collect::<Vec<_>>();
     let (lhs, rhs) = (split(left), split(right));
     for index in 0..lhs.len().max(rhs.len()) {
         let x = lhs.get(index).map_or("", String::as_str);
         let y = rhs.get(index).map_or("", String::as_str);
-        let numeric = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
-        if numeric(x) && numeric(y) {
-            let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-            match x.len().cmp(&y.len()).then_with(|| x.cmp(y)) {
-                std::cmp::Ordering::Equal => continue,
-                order => return order.is_lt(),
+        if let (Some(x), Some(y)) = (segment_number(x), segment_number(y)) {
+            if x < y || y < x {
+                return x < y;
             }
         } else if x != y {
             return x < y;

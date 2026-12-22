@@ -762,7 +762,8 @@ impl EgressListener for LoopbackPorts {
 }
 
 /// The engine is told of exactly the proxy its fence lets it reach, and that one listens before the
-/// engine is started.
+/// engine is started. It is also told the name its data root really has, the only one the extension
+/// takes.
 #[test]
 fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let (root, outside) = (TempRoot::new("g6-egress", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -804,6 +805,8 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
         TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
+        // The temporary folder of macOS is reached through a link.
+        assert_eq!(Path::new(&spec.bootstrap.paths.global_root), root.path.canonicalize().unwrap());
         if host_target() == HostTarget::MacOs {
             let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
             assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");

@@ -384,7 +384,8 @@ impl ManagedEngineActivator {
             purpose,
             paths: BootstrapPaths {
                 user_data: text(self.layout.root())?,
-                global_root: text(self.layout.root())?,
+                // The extension takes a data root only under the name it really has.
+                global_root: prepared.data_root.as_str().to_owned(),
                 runtime_snapshot: Some(at(LayoutKey::RuntimeSnapshot)?),
                 user_config: Some(at(LayoutKey::Config)?),
                 initial_directory: prepared.workspace.as_str().to_owned(),

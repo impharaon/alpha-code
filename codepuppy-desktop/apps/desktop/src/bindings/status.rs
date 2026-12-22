@@ -38,15 +38,20 @@ pub fn summary(models: &ModelsSnapshot, settings: &SettingsSnapshot) -> StatusSu
 fn window_error(error: &HostError) -> Message {
     use codepuppy_preview::DomainError as PreviewError;
     use codepuppy_session::ControlFailure;
+    use codepuppy_settings::DomainError as SettingsError;
     use codepuppy_workspace::DomainError as WorkspaceError;
     match error {
+        HostError::OperationRefused(message) => *message,
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
         HostError::Busy(_) | HostError::CustomProvidersNotSaved(_) | HostError::Customization(_) => {
             Message::SettingsErrorWriteFailed
         }
-        HostError::CustomProvidersUnreadable => Message::SettingsErrorReadFailed,
+        HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
+        HostError::Settings(SettingsError::DocumentCorrupt) | HostError::CustomProvidersUnreadable => {
+            Message::SettingsErrorReadFailed
+        }
         // A folder that cannot be opened leaves the window where it was: another one has to be chosen.
         HostError::NoWorkspace | HostError::Workspace(WorkspaceError::Identity(_)) => Message::WorkspaceChoose,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
@@ -65,4 +70,21 @@ pub fn view(summary: &StatusSummary, failure: Option<&HostError>) -> Node {
     ];
     children.extend(failure.map(|error| Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(error).key() }));
     Node::Column { key: "app/status", children }
+}
+
+#[cfg(test)]
+mod tests {
+    use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_settings::DomainError as SettingsError;
+
+    use super::*;
+
+    #[test]
+    fn a_refusal_shows_the_text_its_use_case_chose_and_a_settings_failure_its_own() {
+        let refused = HostError::OperationRefused(Message::WorkspaceAuthorizationRequired);
+        assert_eq!(window_error(&refused), Message::WorkspaceAuthorizationRequired);
+        let conflict = HostError::from(SettingsError::Write(SettingsWriteError::RevisionConflict));
+        assert_eq!(window_error(&conflict), Message::SettingsErrorRevisionConflict);
+        assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorReadFailed);
+    }
 }

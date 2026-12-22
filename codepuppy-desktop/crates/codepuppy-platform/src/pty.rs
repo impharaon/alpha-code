@@ -5,11 +5,9 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, ResourceLease};
-
-use crate::process::StopOutcome;
 
 /// Size of a terminal in character cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +86,15 @@ pub trait PtySupervisor: Send + Sync {
     /// The output since the last call, in order; empty when there is none. Never waits for more.
     fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError>;
 
-    /// Ends the session and every process it started, forcibly once `grace` has passed.
-    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<StopOutcome, PtyError>;
+    /// Takes the session away and returns at once: `session` names nothing afterwards. Every process
+    /// it started is told that its terminal closed and is ended forcibly once `grace` has passed, off
+    /// the calling thread, which may be the one that draws.
+    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError>;
+
+    /// Ends every session, those still ending after a release included, for the end of the
+    /// application. Waits until `deadline` at most and returns how many may still have a process
+    /// running then.
+    fn shutdown(&self, deadline: Instant) -> usize;
 }
 
 #[cfg(test)]

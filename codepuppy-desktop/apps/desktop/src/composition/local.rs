@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, WorkspaceId};
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
@@ -23,7 +24,7 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
 };
-use codepuppy_platform::PlatformPreviewReader;
+use codepuppy_platform::{PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor};
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_storage::{PolicyDocument, PolicyJsonStores};
 use codepuppy_workspace::{
@@ -328,20 +329,34 @@ impl WorkspaceFsPorts for LexicalWorkspaces {
     }
 }
 
-/// How the workspace registry of a host names directories. The registry takes no resource lease
-/// outside itself yet, so there is nothing to release.
+/// How long what runs in a terminal has to end by itself once the terminal closed.
+const TERMINAL_GRACE: Duration = Duration::from_secs(2);
+
+/// What the workspace registry of a host asks outside itself: how a directory is named, and the end
+/// of the terminal session under a lease that was released.
 #[derive(Clone)]
-pub struct HostWorkspaces(pub Arc<dyn WorkspaceFsPorts>);
+pub struct HostWorkspaces {
+    pub folders: Arc<dyn WorkspaceFsPorts>,
+    /// `None` while no terminal can run: a lease then holds nothing outside the registry.
+    pub pty: Option<Arc<dyn PtySupervisor>>,
+}
 
 impl WorkspaceFsPorts for HostWorkspaces {
     fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
-        self.0.resolve_realpath(raw)
+        self.folders.resolve_realpath(raw)
     }
 }
 
 impl codepuppy_workspace::Ports for HostWorkspaces {
-    fn release_lease(&self, _lease: &ResourceLease) -> Result<(), WorkspaceError> {
-        Ok(())
+    /// Never waits for the session to end. One that could not be released stays the supervisor's,
+    /// which ends it with the application.
+    fn release_lease(&self, lease: &ResourceLease) -> Result<(), WorkspaceError> {
+        let Some(pty) = &self.pty else { return Ok(()) };
+        match pty.release(PtySessionHandle::from(lease), TERMINAL_GRACE) {
+            // Nothing ever ran under the lease, or its session is gone already.
+            Ok(()) | Err(PtyError::UnknownSession) => Ok(()),
+            Err(PtyError::Spawn(_) | PtyError::Io(_)) => Err(WorkspaceError::ReleaseFailed),
+        }
     }
 }
 

@@ -124,10 +124,14 @@ impl HostCore {
         let Some(record) = self.session.snapshot().latest_submission(&key) else { return Ok(()) };
         let submission = record.submission.clone();
         let message_id = submission.message_id.clone();
-        self.submit_job(Some(window), HostJob::Reconcile, move || HostOutcome::Reconcile {
-            key,
-            message_id,
-            outcome: codepuppy_session::probe_submission(prompts.as_ref(), &submission),
+        // A check whose worker ended first leaves the prompt as unconfirmed as before; it can be
+        // checked again.
+        self.submit_lane_work(Some(window), LaneName::Prompt, move || {
+            let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission);
+            Box::new(move |core, tag, _| {
+                core.reconcile_ended(tag, &key, &message_id, outcome);
+                None
+            })
         })?;
         Ok(())
     }
@@ -183,13 +187,7 @@ impl HostCore {
     }
 
     /// Settles the prompt `message_id` by what its read-only check found under the same account.
-    pub(super) fn reconcile_ended(
-        &mut self,
-        tag: &ReceiptTag,
-        key: &DraftKey,
-        message_id: &MessageId,
-        outcome: ReconcileOutcome,
-    ) {
+    fn reconcile_ended(&mut self, tag: &ReceiptTag, key: &DraftKey, message_id: &MessageId, outcome: ReconcileOutcome) {
         if tag.fence.account_epoch != self.fence().account_epoch {
             return;
         }

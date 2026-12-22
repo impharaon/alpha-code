@@ -32,7 +32,7 @@ use codepuppy_models::{
     EngineModelsSnapshot, ModelsService, RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
-use codepuppy_platform::{ProxyFence, SecretSource};
+use codepuppy_platform::{ProxyFence, PtySupervisor, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -90,6 +90,7 @@ use self::approval_desk::{
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
+use self::background::{HostAbort, HostApply};
 use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
@@ -216,6 +217,8 @@ pub enum HostError {
     Workspace(#[from] codepuppy_workspace::DomainError),
     #[error(transparent)]
     Models(#[from] ModelsError),
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
     #[error("the stored custom endpoint document cannot be read, so it is left unchanged")]
     CustomProvidersUnreadable,
     #[error(transparent)]
@@ -226,6 +229,9 @@ pub enum HostError {
     Interrupted,
     #[error("the custom endpoint document could not be saved")]
     CustomProvidersNotSaved(Option<CustomProvidersDocumentError>),
+    /// Refused for a reason only its own use case knows; the window shows this text.
+    #[error("the action was refused: {0:?}")]
+    OperationRefused(codepuppy_ui::Message),
 }
 
 /// The account domain of a host and its sign-in seams.
@@ -311,7 +317,6 @@ struct HostViews {
 
 /// What a background job is for. The host keeps it until the job ends, so a job whose worker ended
 /// first still settles.
-#[derive(Clone, Debug)]
 enum HostJob {
     /// The custom endpoint document save `seq`.
     CustomProviders { seq: u64 },
@@ -327,8 +332,6 @@ enum HostJob {
     PreviewRead { window: WindowId, request: codepuppy_preview::PreviewRequestId },
     /// The prompt `message_id`, sent from the draft of `key`.
     Prompt { key: DraftKey, message_id: MessageId },
-    /// The read-only check of a window's unconfirmed prompt.
-    Reconcile,
     /// Work a session handed the engine: stop, steer, a queued follow-up or a transcript.
     Control(EngineControl),
     /// A sign-in, a sign-out or the restore of the stored sign-in.
@@ -341,13 +344,14 @@ enum HostJob {
     Folder,
     /// The read that catches up with a session after events of it were missed.
     SessionRead { session: SessionId },
-    /// The read of what the running engine registers now.
-    Registration,
+    /// Work a use case settles itself ([`HostCore::submit_lane_work`]). `on_abort` puts back what the
+    /// use case marked as on its way.
+    Work { lane: LaneName, on_abort: Option<HostAbort> },
 }
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LaneName {
+pub(super) enum LaneName {
     Host,
     Prompt,
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
@@ -373,7 +377,6 @@ impl HostJob {
         match self {
             // A transcript may start the engine first, as a prompt may, and is withdrawn after it.
             Self::Prompt { .. }
-            | Self::Reconcile
             | Self::Control(EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. }) => {
                 LaneName::Prompt
             }
@@ -385,7 +388,8 @@ impl HostJob {
             Self::Account => LaneName::Account,
             Self::Cloud => LaneName::Cloud,
             Self::Folder => LaneName::Folder,
-            Self::SessionRead { .. } | Self::Registration => LaneName::Engine,
+            Self::SessionRead { .. } => LaneName::Engine,
+            Self::Work { lane, .. } => *lane,
             Self::CustomProviders { .. }
             | Self::Models
             | Self::Approval
@@ -423,8 +427,6 @@ enum HostOutcome {
     },
     /// What sending a prompt came back with.
     Prompt { key: DraftKey, message_id: MessageId, receipt: PromptReceipt },
-    /// What the read-only check of an unconfirmed prompt found.
-    Reconcile { key: DraftKey, message_id: MessageId, outcome: ReconcileOutcome },
     /// What the engine answered to a control.
     Control { control: EngineControl, result: Result<(), ControlFailure> },
     /// How a change of the sign-in ended.
@@ -441,8 +443,8 @@ enum HostOutcome {
     Folder(Result<(WorkspaceId, CanonicalDirectory), HostError>),
     /// What the engine holds of a session; `None` when that engine was gone.
     SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
-    /// The registrations of the running engine were read again.
-    Registration,
+    /// What the work of [`HostJob::Work`] found, as the change it makes to the host.
+    Apply(HostApply),
     /// The worker ended before this job did: what it changed is read back, never assumed.
     Aborted(HostJob),
 }
@@ -546,6 +548,8 @@ struct WorkspaceScope {
     default_directory: Option<CanonicalDirectory>,
     facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
     running_terminals: BTreeSet<LeaseId>,
+    /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
+    pub(super) pty: Option<Arc<dyn PtySupervisor>>,
 }
 
 /// The approval desk of the permissions domain and the stores its decisions write.
@@ -717,6 +721,7 @@ impl DesktopHost {
             preview_reader,
             engine,
             workspace_fs,
+            pty,
             account_link,
             diagnostics,
             start: order,
@@ -863,11 +868,15 @@ impl DesktopHost {
             server,
             windows: WindowManager::default(),
             workspace: WorkspaceScope {
-                service: Arc::new(WorkspaceService::new(HostWorkspaces(workspace_fs), IdentityOptions::default())),
+                service: Arc::new(WorkspaceService::new(
+                    HostWorkspaces { folders: workspace_fs, pty: pty.clone() },
+                    IdentityOptions::default(),
+                )),
                 roots,
                 default_directory,
                 facts: BTreeMap::new(),
                 running_terminals: BTreeSet::new(),
+                pty,
             },
             session: SessionService::new(),
             trusted: None,

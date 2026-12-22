@@ -325,7 +325,7 @@ impl DesktopHost {
                 }
                 WorkspaceAction::CloseTerminal { lease } => {
                     let workspace = workspace.ok_or(HostError::NoWorkspace)?;
-                    core.workspace.service.handle(codepuppy_workspace::Command::ReleaseLease {
+                    let outcome = core.workspace.service.handle(codepuppy_workspace::Command::ReleaseLease {
                         workspace,
                         lease: lease.lease_id,
                         generation: lease.generation,
@@ -333,6 +333,10 @@ impl DesktopHost {
                     core.windows.lease_released(&lease);
                     if let Some(state) = core.windows.get_mut(&window) {
                         state.workspace_view.selected_terminal = None;
+                    }
+                    // The lease is gone either way; what ran under it may not be.
+                    if !outcome.release_failures.is_empty() {
+                        return Err(codepuppy_workspace::DomainError::ReleaseFailed.into());
                     }
                     return Ok(());
                 }
@@ -376,5 +380,96 @@ impl DesktopHost {
         } else {
             core.workspace.running_terminals.remove(&lease);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize};
+
+    use super::*;
+
+    /// Terminals that run nothing; `ends` is how each release goes and `left` what a shutdown leaves.
+    struct Terminals {
+        ends: Result<(), PtyError>,
+        left: usize,
+        released: Mutex<Vec<PtySessionHandle>>,
+    }
+
+    impl PtySupervisor for Terminals {
+        fn open(&self, _: &ResourceLease, _: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
+            Err(PtyError::UnknownSession)
+        }
+
+        fn write(&self, _: PtySessionHandle, _: &[u8]) -> Result<(), PtyError> {
+            Err(PtyError::UnknownSession)
+        }
+
+        fn resize(&self, _: PtySessionHandle, _: PtySize) -> Result<(), PtyError> {
+            Err(PtyError::UnknownSession)
+        }
+
+        fn take_output(&self, _: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
+            Err(PtyError::UnknownSession)
+        }
+
+        fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
+            assert!(!grace.is_zero(), "what runs in a terminal may end by itself");
+            self.released.lock().unwrap().push(session);
+            self.ends
+        }
+
+        fn shutdown(&self, _: Instant) -> usize {
+            self.left
+        }
+    }
+
+    /// A host with a workspace and `terminals`, over a data root that these tests never write.
+    fn host(ends: Result<(), PtyError>, left: usize) -> (DesktopHost, Arc<Terminals>) {
+        let root = std::env::temp_dir().join("cp-terminals");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let terminals = Arc::new(Terminals { ends, left, released: Mutex::default() });
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.pty = Some(terminals.clone());
+        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-terminals-workspace"))).unwrap();
+        (composition.desktop_host(config, environment), terminals)
+    }
+
+    /// A window with one new terminal.
+    fn terminal(host: &DesktopHost) -> (WindowId, ResourceLease) {
+        let window = host.open_window(Surface::Workspace).window();
+        host.workspace_action(window, WorkspaceAction::NewTerminal).unwrap();
+        (window, host.window_leases(window).remove(0))
+    }
+
+    #[test]
+    fn a_terminal_ends_with_its_lease_when_it_or_its_window_closes() {
+        // `UnknownSession`: nothing ever ran under the lease, which is no failure of the close.
+        for ends in [Ok(()), Err(PtyError::UnknownSession)] {
+            let (host, terminals) = host(ends, 0);
+            let ((first, one), (second, two)) = (terminal(&host), terminal(&host));
+            assert!(terminals.released.lock().unwrap().is_empty());
+
+            host.workspace_action(first, WorkspaceAction::CloseTerminal { lease: one.clone() }).unwrap();
+            assert_eq!(*terminals.released.lock().unwrap(), [PtySessionHandle::from(&one)]);
+            host.close_window(second);
+            assert_eq!(*terminals.released.lock().unwrap(), [&one, &two].map(PtySessionHandle::from));
+        }
+    }
+
+    #[test]
+    fn a_terminal_that_could_not_be_ended_is_reported_when_it_closes_and_when_the_host_does() {
+        let (host, _terminals) = host(Err(PtyError::Io(std::io::ErrorKind::Other)), 1);
+        let (window, lease) = terminal(&host);
+        let closed = host.workspace_action(window, WorkspaceAction::CloseTerminal { lease });
+        assert_eq!(closed, Err(HostError::Workspace(codepuppy_workspace::DomainError::ReleaseFailed)));
+        assert!(host.window_leases(window).is_empty());
+        assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 1);
     }
 }

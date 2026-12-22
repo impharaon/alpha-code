@@ -358,6 +358,8 @@ impl HostEnvironment {
                 let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
                 Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
             }),
+            // No adapter runs terminals yet.
+            pty: None,
             preview_reader: ports.preview_reader.map(Wired::into_port),
             account_link: Some(ports.account_link),
             diagnostics: ports.diagnostics,

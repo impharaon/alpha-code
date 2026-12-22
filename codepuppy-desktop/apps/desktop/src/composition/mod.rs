@@ -23,7 +23,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
-use codepuppy_platform::{OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_platform::{OsSecretSource, PlatformError, PtySupervisor, SecretSource, SystemClock};
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
@@ -248,6 +248,7 @@ impl Composition {
             preview_authority,
             engine,
             workspace_fs,
+            pty,
             preview_reader,
             account_link,
             diagnostics,
@@ -288,6 +289,7 @@ impl Composition {
             preview_reader,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
+            pty,
             account_link,
             diagnostics,
             start,
@@ -371,6 +373,8 @@ pub struct HostEnvironment {
     pub engine: Option<Arc<LazyEngine>>,
     /// How a chosen directory becomes a workspace; `None` takes its spelling as it is.
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
+    /// What runs terminals; `None` leaves every terminal not running.
+    pub pty: Option<Arc<dyn PtySupervisor>>,
     /// Reads the bytes of what the preview authority granted; `None` reads the host's own workspace
     /// files and leaves the grants of an injected authority to its adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
@@ -405,6 +409,7 @@ impl HostEnvironment {
             preview_authority: None,
             engine: None,
             workspace_fs: None,
+            pty: None,
             preview_reader: None,
             account_link: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
@@ -466,6 +471,7 @@ pub(crate) struct HostParts {
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
+    pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,

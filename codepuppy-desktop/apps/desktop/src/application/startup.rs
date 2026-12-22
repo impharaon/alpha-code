@@ -369,9 +369,9 @@ impl DesktopHost {
         if scheduled { BackgroundResume::Resumed } else { BackgroundResume::NothingScheduled }
     }
 
-    /// Ends the host's background work: waiting requests are told, engines this process started stop
-    /// and others are only disconnected, settings and memory writes land and the lanes finish what
-    /// they hold. All of it shares the one deadline `within` from now. What is not done by then is
+    /// Ends the host's background work: waiting requests are told, engines and terminals this process
+    /// started stop and other engines are only disconnected, settings and memory writes land and the
+    /// lanes finish what they hold. All of it shares the one deadline `within` from now. What is not done by then is
     /// left behind and counted in the report, never waited for.
     pub fn shutdown(&self, within: Duration) -> ShutdownReport {
         let deadline = Instant::now() + within;
@@ -385,10 +385,15 @@ impl DesktopHost {
             .engine
             .as_ref()
             .map_or_else(ShutdownReport::default, |engine| engine.registry().shutdown_and_drain(left));
+        let terminals = core.workspace.pty.as_ref().map_or(0, |pty| pty.shutdown(deadline));
         core.finish_lanes(deadline);
         core.stop_lanes(deadline);
-        // Asked again: what landed while another lane was waited for is confirmed too.
-        ShutdownReport { unconfirmed_work: core.finish_lanes(deadline), ..engines }
+        ShutdownReport {
+            owned_children_remaining: engines.owned_children_remaining + terminals,
+            // Asked again: what landed while another lane was waited for is confirmed too.
+            unconfirmed_work: core.finish_lanes(deadline),
+            ..engines
+        }
     }
 
     /// The runtime's redacted diagnostics.

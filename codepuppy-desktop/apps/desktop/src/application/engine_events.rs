@@ -130,11 +130,15 @@ impl HostCore {
         }
         if self.server.news.models_wanted && !self.server.news.models_reading {
             let engine = Arc::clone(engine);
-            let work = move || {
+            let work = move || -> HostApply {
                 engine.refresh_registration(generation);
-                HostOutcome::Registration
+                Box::new(|core, _, current| {
+                    core.registration_read(current);
+                    None
+                })
             };
-            if self.submit_job(None, HostJob::Registration, work).is_ok() {
+            let unread = |core: &mut HostCore, _: &ReceiptTag| core.registration_read(false);
+            if self.submit_lane_work_or(None, LaneName::Engine, unread, work).is_ok() {
                 self.server.news.models_wanted = false;
                 self.server.news.models_reading = true;
             }
@@ -160,7 +164,7 @@ impl HostCore {
     }
 
     /// The registrations were read again; `current` while they are those of the running engine.
-    pub(super) fn registration_read(&mut self, current: bool) {
+    fn registration_read(&mut self, current: bool) {
         self.server.news.models_reading = false;
         if current {
             self.registrations += 1;

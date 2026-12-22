@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use rune::{El, LiveRegion, col, el, row, text};
+use rune::{El, LiveRegion, ScrollSpec, col, el, row, text};
 
 use crate::Role;
 use crate::theme::{DesktopTheme, Swatch, Tone};
@@ -65,7 +65,8 @@ pub fn press_scope(scope: String, body: El) -> El {
 }
 
 /// The window frame: a navigation tab list, the content panel and an optional status strip.
-/// Pressing a tab calls `on_select` with the tab's key.
+/// Pressing a tab calls `on_select` with the tab's key. The tabs and the strip stay in the window;
+/// a page taller than what is left between them scrolls there, each tab's page at its own place.
 pub fn app_frame<S, F>(
     nav_label: &str,
     tabs: &[NavTab<'_>],
@@ -80,6 +81,7 @@ where
 {
     let palette = &theme.palette;
     let on_select = Rc::new(on_select);
+    let shown = tabs.iter().find(|tab| tab.selected).map_or("", |tab| tab.key);
     let nav = row()
         .key(NAV_KEY)
         .role(Role::TabList.aria())
@@ -92,16 +94,28 @@ where
         .key(BODY_KEY)
         .role(Role::TabPanel.aria())
         .grow(1.0)
+        .min_h(0.0)
         .w_full()
-        .gap(theme.space(3))
-        .padding(theme.space(4))
         .fill(paint(palette.canvas))
-        .child(body);
+        .child(
+            col()
+                .key(page_viewport_key(shown))
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().padding(theme.space(4)).child(body)),
+        );
     let frame = col().key(FRAME_KEY).w_full().h_full().fill(paint(palette.window_background)).child(nav).child(panel);
     match status {
         Some(status) => frame.child(row().key(STATUS_KEY).w_full().padding(theme.space(2)).child(status)),
         None => frame,
     }
+}
+
+/// Key of the scroll viewport the page of the tab keyed `tab` is drawn in.
+fn page_viewport_key(tab: &str) -> String {
+    format!("{BODY_KEY}/{tab}")
 }
 
 fn nav_tab<S, F>(tab: &NavTab<'_>, on_select: Rc<F>, theme: &DesktopTheme) -> El

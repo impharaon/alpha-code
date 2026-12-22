@@ -81,7 +81,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         ("settings/tab-general", "settings/followup-steer", "settings/tab-memory", "settings/memory-inject"),
         (
             "settings/tab-appearance",
-            "settings/font-size-option#8",
+            "settings/font-size-increase",
             "settings/tab-memory",
             "settings/memory-max-items-option#2",
         ),
@@ -109,7 +109,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     let after = host.settings_snapshot();
     let ui = after.ui.clone().unwrap().value;
     assert_eq!(ui.general.followup, codepuppy_contracts::session::PromptDelivery::Steer);
-    assert_eq!(ui.appearance.font_size, 16);
+    assert_eq!(ui.appearance.font_size, 15);
     assert_eq!(
         ui.keybinds.into_iter().collect::<Vec<_>>(),
         [(String::from("plugin.custom"), String::from("mod+8"))],

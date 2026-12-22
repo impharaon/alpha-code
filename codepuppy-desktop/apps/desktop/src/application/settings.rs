@@ -289,6 +289,12 @@ impl DesktopHost {
                 core.generation += 1;
                 return Ok(());
             }
+            // The size field shows the size at once and until it lands, so the next step goes on
+            // from it.
+            SettingsAction::SetFontSize(size) => {
+                state.text_drafts.insert(SettingsTextField::FontSize, size.to_string());
+                core.generation += 1;
+            }
             _ => {}
         }
         // The window edits what it showed; before its first frame that is the current value.

@@ -362,6 +362,8 @@ pub struct StepGate {
     /// Callers that arrived, and how many may leave.
     state: Mutex<(usize, usize)>,
     changed: std::sync::Condvar,
+    /// Callers that left without being let go.
+    overstayed: AtomicU64,
 }
 
 impl StepGate {
@@ -373,7 +375,16 @@ impl StepGate {
         state.0 += 1;
         let place = state.0;
         self.changed.notify_all();
-        let (_state, _) = self.changed.wait_timeout_while(state, Self::PATIENCE, |state| state.1 < place).unwrap();
+        let (_state, waited) = self.changed.wait_timeout_while(state, Self::PATIENCE, |state| state.1 < place).unwrap();
+        if waited.timed_out() {
+            self.overstayed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Callers that left because their patience ended, not because the test let them go. A test that
+    /// proves something happens while a caller waits asserts that there is none.
+    pub fn overstayed(&self) -> u64 {
+        self.overstayed.load(Ordering::SeqCst)
     }
 
     /// Waits until `count` callers have arrived.
@@ -523,6 +534,61 @@ pub fn tab_to(rt: &mut Runtime<WindowShell>, target: &str) -> Vec<String> {
 /// Types `text` into the focused control.
 pub fn type_text(rt: &mut Runtime<WindowShell>, text: &str) {
     key(rt, Key::Text(text.to_owned()), Mods::NONE);
+}
+
+/// Key of the part of the window a page is drawn in, between the tabs and the status strip.
+const PAGE: &str = "app/body";
+
+/// Every control of the settings page's appearance section.
+pub const APPEARANCE_CONTROLS: [&str; 11] = [
+    "settings/font-size-decrease",
+    "settings/font-size",
+    "settings/font-size-increase",
+    "settings/font-sans",
+    "settings/font-mono",
+    "settings/font-terminal",
+    "settings/fonts-apply",
+    "settings/fonts-reset",
+    "settings/theme-option#0",
+    "settings/theme-option#1",
+    "settings/theme-option#2",
+];
+
+/// The `keys` that are not wholly inside the part of the window the page is drawn in.
+pub fn out_of_view<'a>(rt: &Runtime<WindowShell>, keys: &[&'a str]) -> Vec<&'a str> {
+    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
+    let inside = |key: &str| {
+        let [x, y, w, h] = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
+        x >= left && y >= top && x + w <= left + width && y + h <= top + height
+    };
+    keys.iter().copied().filter(|key| !inside(key)).collect()
+}
+
+/// Turns the wheel over the page until `key` is wholly in view.
+pub fn scroll_to(rt: &mut Runtime<WindowShell>, key: &str) {
+    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
+    for _ in 0..40 {
+        if out_of_view(rt, &[key]).is_empty() {
+            return;
+        }
+        let above = element(rt, key).unwrap().rect[1] < top;
+        rt.wheel(left + width / 2.0, top + height / 2.0, if above { 80.0 } else { -80.0 });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+    panic!("{key} cannot be scrolled into view: {:?}", element(rt, key).unwrap().rect);
+}
+
+/// Types `size` over the font size `rt` shows and applies it with Return, without waiting for the
+/// queued write.
+pub fn type_font_size(rt: &mut Runtime<WindowShell>, size: u32) {
+    press_only(rt, "settings/font-size");
+    let typed = [Key::Backspace, Key::Backspace, Key::Text(size.to_string()), Key::Enter];
+    for key in typed {
+        rt.key(KeyEvent { key, mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+    }
 }
 
 /// Every interactive element has an accessible name.

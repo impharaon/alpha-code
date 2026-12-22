@@ -480,3 +480,53 @@ fn rendered_trees_follow_the_locale() {
     assert_eq!(element(&rt, "models/picker").label.as_deref(), Some("Choose model"));
     assert_eq!(element(&rt, "models/preflight").label.as_deref(), Some("Sign in to unlock Code Puppy models"));
 }
+
+#[test]
+fn a_page_taller_than_the_window_scrolls_between_the_tabs_and_the_status_strip() {
+    const ROWS: usize = 40;
+    fn view(selected: &&'static str, _cx: &mut Cx<&'static str>) -> El {
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14);
+        let tab = |key| NavTab { key, label: key, selected: *selected == key };
+        let rows = (0..ROWS).map(|row| {
+            action_button(&format!("page/row-{row}"), "row", true, false, &theme, |_: &mut &'static str| {})
+        });
+        let body = col().w_full().children(rows.collect::<Vec<_>>());
+        let status = text("status").key("page/status");
+        app_frame(
+            "tabs",
+            &[tab("nav/models"), tab("nav/settings")],
+            |selected: &mut &'static str, key| *selected = key,
+            body,
+            Some(status),
+            &theme,
+        )
+    }
+    let mut rt = Runtime::new("nav/models", view, VIEWPORT, Env::new(false, 2.0));
+    rt.frame(0.0);
+    let rect = |rt: &Runtime<&'static str>, key: &str| {
+        rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key)).unwrap().rect
+    };
+    let bottom = |[_, y, _, h]: [f32; 4]| y + h;
+    let turn = |rt: &mut Runtime<&'static str>| {
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    };
+    let last = format!("page/row-{}", ROWS - 1);
+    assert!(bottom(rect(&rt, "page/status")) <= VIEWPORT.1, "the strip stays in the window");
+    let page = rect(&rt, BODY_KEY);
+    assert!(bottom(rect(&rt, &last)) > VIEWPORT.1, "the page is taller than the window");
+
+    rt.wheel(page[0] + page[2] / 2.0, page[1] + page[3] / 2.0, -10_000.0);
+    turn(&mut rt);
+    assert!(rect(&rt, &last)[1] >= page[1] && bottom(rect(&rt, &last)) <= bottom(page), "its end can be reached");
+    assert_eq!(rect(&rt, BODY_KEY), page);
+
+    // Another page starts at its own top.
+    let (x, y) = rt.find("nav/settings").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    turn(&mut rt);
+    assert_eq!(rt.state, "nav/settings");
+    assert!(rect(&rt, "page/row-0")[1] >= page[1]);
+}

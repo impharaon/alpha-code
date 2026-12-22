@@ -53,8 +53,10 @@ use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
-use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, Surface, WindowShell, compose_for_profile};
+use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
+use codepuppy_desktop::{
+    CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
+};
 use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
     EngineReadError, HandshakeError, ManagedEngineProcess, ManagedLimits, ManagedNodeRuntime,
@@ -269,6 +271,8 @@ struct Traffic {
     histories: AtomicUsize,
     /// What the event stream said about itself.
     stream: Mutex<Vec<&'static str>>,
+    /// What happened to a held answer and to the controls, in the order it happened.
+    order: Mutex<Vec<&'static str>>,
     /// While set, the answer to a prompt waits here after the engine gave it.
     slow_answer: Mutex<Option<Arc<StepGate>>>,
     /// Answers about a prompt that are lost on their way back, after the engine gave them.
@@ -280,6 +284,10 @@ struct Traffic {
 impl Traffic {
     fn loses_this_answer(&self) -> bool {
         self.lost_answers.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
+    }
+
+    fn happened(&self, what: &'static str) {
+        self.order.lock().unwrap().push(what);
     }
 
     fn stream_said(&self, what: &str) -> usize {
@@ -343,7 +351,9 @@ impl PromptTransportPort for ObservedPorts {
         let answer = self.ports.prompts.submit(submission);
         let gate = self.traffic.slow_answer.lock().unwrap().clone();
         if let Some(gate) = gate {
+            self.traffic.happened("the answer to the prompt waits");
             gate.pass();
+            self.traffic.happened("the answer to the prompt leaves");
         }
         if self.traffic.loses_this_answer() { ambiguous(AmbiguousCause::Transport) } else { answer }
     }
@@ -360,7 +370,10 @@ impl PromptReconcilePort for ObservedPorts {
 impl EngineControlPort for ObservedPorts {
     fn control(&self, control: &EngineControl) -> Result<(), ControlFailure> {
         self.traffic.controls.lock().unwrap().push(control.clone());
-        self.ports.control.control(control)
+        self.traffic.happened("the control arrives");
+        let answer = self.ports.control.control(control);
+        self.traffic.happened("the control is answered");
+        answer
     }
 }
 
@@ -502,10 +515,23 @@ impl Desk {
         Self { host, traffic: Arc::clone(&machine.traffic), windows: Vec::new() }
     }
 
-    /// Opens a window and draws its first frame.
+    /// Opens a window as large as the application opens it and draws its first frame.
     fn open(&mut self, surface: Surface) -> usize {
-        self.windows.push(open_drawn(&self.host, surface));
+        self.open_in(surface, WINDOW_SIZE)
+    }
+
+    fn open_in(&mut self, surface: Surface, size: (f32, f32)) -> usize {
+        self.windows.push(open_drawn_in(&self.host, surface, size));
         self.windows.len() - 1
+    }
+
+    /// Ends the application, which is given `within` for all of it and takes no longer.
+    fn end(&self, within: Duration) -> (ShutdownReport, Duration) {
+        let begun = Instant::now();
+        let report = self.host.shutdown(within);
+        let took = begun.elapsed();
+        assert!(took <= within, "the end took {took:?} of {within:?}: {report:?}");
+        (report, took)
     }
 
     fn id(&self, window: usize) -> WindowId {
@@ -540,8 +566,12 @@ impl Desk {
         }
     }
 
-    /// Presses `key` as the user does. The press itself is all that runs; what it queued does not.
+    /// Presses `key` as the user does, who scrolls to what the page shows further down. The press
+    /// itself is all that runs; what it queued does not.
     fn press(&mut self, window: usize, key: &str) {
+        if !Surface::ALL.into_iter().any(|surface| surface.tab_key() == key) {
+            scroll_to(self.rt(window), key);
+        }
         press_only(self.rt(window), key);
     }
 
@@ -694,9 +724,9 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
 
     // L0, L1: a first frame, and one of a second window. No file, network or engine is behind them.
     assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L0);
-    let settings = desk.open(Surface::Settings);
+    let settings = desk.open_in(Surface::Settings, (1280.0, 720.0));
     assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L1);
-    let chat = desk.open(Surface::Conversation);
+    let chat = desk.open_in(Surface::Conversation, (1280.0, 720.0));
     quiet(&desk);
     desk.settle();
     let before = shown_settings(&desk, settings);
@@ -710,13 +740,21 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     let theme = desk.host.window(desk.id(chat)).unwrap().theme;
     assert_ne!(theme, ThemeChoice::System);
 
-    // The settings window: follow-up Queue → Steer, font size 14 → 17. A press waits for no file.
+    // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
+    // largest one. A press waits for no file, and no size is one the window cannot leave again.
     desk.press(settings, "settings/followup-steer");
     desk.press(settings, "settings/tab-appearance");
-    desk.press(settings, "settings/font-size-option#9");
-    quiet(&desk);
-    desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
-    desk.turn();
+    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    for size in [8, 72, 17] {
+        scroll_to(desk.rt(settings), "settings/font-size");
+        type_font_size(desk.rt(settings), size);
+        quiet(&desk);
+        desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+        desk.turn();
+        assert_eq!(shown_settings(&desk, settings).2, size);
+    }
+    scroll_to(desk.rt(settings), "settings/font-size-decrease");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -750,7 +788,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     quiet(&desk);
 
     // The application quits; the next one finds the same data root.
-    let report = desk.host.shutdown(Duration::from_secs(10));
+    let (report, _) = desk.end(Duration::from_secs(10));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
     drop(desk);
     drop(activator);
@@ -880,9 +918,16 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert_eq!(traffic.controls.lock().unwrap().len(), 1);
     desk.until("the end of the turn", |desk| !desk.drawn(first, "conversation/stop"));
     desk.until("the end of the model's answer", |_| held.hung_up.load(Ordering::SeqCst));
+    // All of that happened while the call that sent the prompt had not returned: it is let go only
+    // here, and did not give up waiting before.
+    let meanwhile = ["the answer to the prompt waits", "the control arrives", "the control is answered"];
+    assert_eq!(*traffic.order.lock().unwrap(), meanwhile);
+    assert_eq!((answer.entered(), answer.overstayed()), (1, 0), "the stop did not wait for the prompt");
     answer.open();
     *traffic.slow_answer.lock().unwrap() = None;
     desk.until("the answer to the prompt", idle);
+    assert_eq!(traffic.order.lock().unwrap()[meanwhile.len()..], ["the answer to the prompt leaves"]);
+    assert_eq!(answer.overstayed(), 0);
     assert_eq!(desk.host.draft(one), "");
     assert!(desk.rows(first).iter().all(|row| !row.contains("second-part-two")), "{:?}", desk.rows(first));
     assert_eq!((machine.model.turns().len(), traffic.prompts.lock().unwrap().len()), (2, 2));
@@ -900,6 +945,16 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert_eq!(desk.host.draft(one), "turn three", "nothing is lost while it is not known");
     let third = traffic.prompts.lock().unwrap().last().unwrap().clone();
     assert_eq!(*traffic.probes.lock().unwrap(), [(session.clone(), third.clone())]);
+    // The user takes longer than an engine without work is kept. This one may have the prompt, so
+    // it is still there to be asked.
+    machine.outside.idle();
+    let watched = Instant::now() + Duration::from_millis(500);
+    desk.until("a while", |_| Instant::now() > watched);
+    let kept = activator.process(EnginePurpose::Interactive).expect("the engine is kept");
+    assert_eq!((kept.pid(), kept.state()), (process.pid(), RuntimeState::Ready));
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    assert_eq!((traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
+    assert!(desk.drawn(first, "conversation/reconcile"));
     desk.press(first, "conversation/reconcile");
     desk.until("the prompt that was found", |desk| !desk.drawn(first, "conversation/reconcile"));
     assert_eq!(desk.host.draft(one), "");
@@ -937,7 +992,7 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     let titles = machine.model.requests().len() - machine.model.turns().len();
 
     // The end of the application is the end of its engine and of everything it started.
-    let report = desk.host.shutdown(Duration::from_secs(20));
+    let (report, end) = desk.end(Duration::from_secs(20));
     assert_eq!((report.stopped, report.owned_children_remaining, report.unconfirmed_work), (1, 0, 0));
     assert!(activator.process(EnginePurpose::Interactive).is_none());
     assert_eq!(machine.engine_processes(), 0);
@@ -955,7 +1010,7 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
         let (request, warm, leases) = (span.request_id.as_str(), span.cache_hit, span.lease_count);
         println!("path B: engine for {request}: running {warm:?}, leases {leases}, stop {:?}", span.stop_reason);
     }
-    println!("path B: frame waits 0, children left 0");
+    println!("path B: frame waits 0, children left 0, the end of the application took {end:?} of 20s");
 }
 
 fn typed_ids(traffic: &Traffic) -> Vec<String> {
@@ -993,7 +1048,7 @@ fn a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go() {
     desk.until("the end of the engine", |_| activator.process(EnginePurpose::Interactive).is_none());
     assert_eq!((machine.engine_processes(), machine.model.turns().len()), (0, 1));
     assert_eq!(desk.rows(window), ["a long turn", "part-one part-two"], "what was said stays");
-    let report = desk.host.shutdown(Duration::from_secs(20));
+    let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
 }
 
@@ -1060,6 +1115,6 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     assert_ne!(say(&mut desk, &moved, "four", "reply-four"), third);
     assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (3, 1));
     assert_eq!(account.snapshot().epoch, epoch, "it is the same account all along");
-    let report = desk.host.shutdown(Duration::from_secs(20));
+    let (report, _) = desk.end(Duration::from_secs(20));
     assert_eq!((report.owned_children_remaining, report.unconfirmed_work, machine.engine_processes()), (0, 0, 0));
 }

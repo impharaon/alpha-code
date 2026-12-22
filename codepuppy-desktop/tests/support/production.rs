@@ -449,9 +449,18 @@ impl Outside {
 
 /// Opens a window on `surface` and draws its first frame, without waiting for background work.
 pub fn open_drawn(host: &DesktopHost, surface: Surface) -> (WindowId, Runtime<codepuppy_desktop::WindowShell>) {
+    open_drawn_in(host, surface, VIEWPORT)
+}
+
+/// [`open_drawn`] in a window of `size`.
+pub fn open_drawn_in(
+    host: &DesktopHost,
+    surface: Surface,
+    size: (f32, f32),
+) -> (WindowId, Runtime<codepuppy_desktop::WindowShell>) {
     let shell = host.open_window(surface);
     let window = shell.window();
-    let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
+    let mut rt = shell.headless(size, Env::new(false, 2.0));
     rt.frame(0.0);
     (window, rt)
 }

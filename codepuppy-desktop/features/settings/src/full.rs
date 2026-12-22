@@ -21,7 +21,6 @@ pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
-const FONT_SIZE_KEY: &str = "settings/font-size";
 const THEME_KEY: &str = "settings/theme";
 const NEW_CHAT_KEY: &str = "settings/new-chat";
 const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
@@ -41,6 +40,15 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
 const ENDPOINTS_RESET: &str = "settings.endpoints.reset";
 const OPEN_FILES_WITH_APPLY: &str = "settings.open-files-with.apply";
 const FONTS_APPLY: &str = "settings.fonts.apply";
+const FONT_SIZE_DECREASE: &str = "settings.font-size.decrease";
+const FONT_SIZE_INCREASE: &str = "settings.font-size.increase";
+/// What the appearance section's apply button applies, in field order.
+const FONT_FIELDS: [SettingsTextField; 4] = [
+    SettingsTextField::FontSize,
+    SettingsTextField::Font(FontSlot::Sans),
+    SettingsTextField::Font(FontSlot::Mono),
+    SettingsTextField::Font(FontSlot::Terminal),
+];
 const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
 const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
@@ -467,6 +475,8 @@ impl EndpointKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SettingsTextField {
     OpenFilesWith,
+    /// The font size as typed; a size outside [`FONT_SIZES`] is not applied.
+    FontSize,
     Font(FontSlot),
     Endpoint(EndpointKind),
     /// The memory projection; its draft belongs to the memory editor, not to this page.
@@ -474,8 +484,9 @@ pub enum SettingsTextField {
 }
 
 impl SettingsTextField {
-    pub const ALL: [SettingsTextField; 10] = [
+    pub const ALL: [SettingsTextField; 11] = [
         SettingsTextField::OpenFilesWith,
+        SettingsTextField::FontSize,
         SettingsTextField::Font(FontSlot::Sans),
         SettingsTextField::Font(FontSlot::Mono),
         SettingsTextField::Font(FontSlot::Terminal),
@@ -491,6 +502,7 @@ impl SettingsTextField {
     pub const fn key(self) -> &'static str {
         match self {
             Self::OpenFilesWith => "settings/open-files-with",
+            Self::FontSize => "settings/font-size",
             Self::Font(slot) => slot.key(),
             Self::Endpoint(kind) => kind.key(),
             Self::Memory => "settings/memory-text",
@@ -511,6 +523,7 @@ impl SettingsTextField {
     pub fn committed(self, ui: Option<&CodePuppySettings>, endpoints: Option<&EndpointOverridesV1>) -> Option<String> {
         match self {
             Self::OpenFilesWith => ui.map(|ui| ui.general.open_files_with.clone()),
+            Self::FontSize => ui.map(|ui| ui.appearance.font_size.to_string()),
             Self::Font(slot) => ui.map(|ui| slot.value(ui).to_owned()),
             Self::Endpoint(kind) => endpoints.map(|endpoints| kind.get(endpoints).cloned().unwrap_or_default()),
             Self::Memory => None,
@@ -521,6 +534,7 @@ impl SettingsTextField {
     pub fn settled(self, text: &str, committed: &str) -> bool {
         match self {
             Self::Endpoint(_) => text.trim() == committed,
+            Self::FontSize => typed_font_size(text).is_some_and(|size| size.to_string() == committed),
             _ => text == committed,
         }
     }
@@ -529,6 +543,11 @@ impl SettingsTextField {
     pub fn apply(self, text: String) -> Option<FeatureAction> {
         (!self.multiline()).then(|| FeatureAction::ApplyText(vec![(self, text)]))
     }
+}
+
+/// The font size `text` names, when it is one the desktop takes.
+fn typed_font_size(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|size| FONT_SIZES.contains(size))
 }
 
 /// Whether the memory projection shown matches what conversations receive.
@@ -631,8 +650,18 @@ impl ViewProps {
         match field {
             SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
             SettingsTextField::Endpoint(_) => self.endpoints.is_some(),
-            SettingsTextField::OpenFilesWith | SettingsTextField::Font(_) => self.settings.is_some(),
+            SettingsTextField::OpenFilesWith | SettingsTextField::FontSize | SettingsTextField::Font(_) => {
+                self.settings.is_some()
+            }
         }
+    }
+
+    /// The font size `by` away from the one shown; `None` past either end of the range. A typed
+    /// text that names no size is stepped over from the committed one.
+    fn stepped_font_size(&self, by: i32) -> Option<u32> {
+        let committed = self.settings.as_ref()?.appearance.font_size;
+        let typed = self.text_drafts.get(&SettingsTextField::FontSize).and_then(|text| typed_font_size(text));
+        typed.unwrap_or(committed).checked_add_signed(by).filter(|size| FONT_SIZES.contains(size))
     }
 }
 
@@ -701,6 +730,10 @@ impl FeatureAction {
                 for (field, text) in fields {
                     match field {
                         SettingsTextField::OpenFilesWith => next.general.open_files_with.clone_from(text),
+                        SettingsTextField::FontSize => match typed_font_size(text) {
+                            Some(size) => next.appearance.font_size = size,
+                            None => return false,
+                        },
                         SettingsTextField::Font(slot) => slot.slot(&mut next).clone_from(text),
                         SettingsTextField::Endpoint(_) | SettingsTextField::Memory => return false,
                     }
@@ -890,31 +923,57 @@ fn theme_control(theme: ThemeChoice) -> Node {
     )
 }
 
+/// The font size as a number to type over, between a step down and a step up: every size of the
+/// range within one line, whatever the window's height.
+fn font_size_control(props: &ViewProps) -> Node {
+    Node::Row {
+        key: "settings/font-size-row",
+        children: vec![
+            Node::Button {
+                key: "settings/font-size-decrease",
+                message: Message::SettingsFontSizeDecrease.key(),
+                command: FONT_SIZE_DECREASE,
+                enabled: props.stepped_font_size(-1).is_some(),
+            },
+            text_field(
+                props,
+                SettingsTextField::FontSize,
+                Message::SettingsFontSizeLabel,
+                Message::SettingsFontSizeRange,
+            ),
+            Node::Button {
+                key: "settings/font-size-increase",
+                message: Message::SettingsFontSizeIncrease.key(),
+                command: FONT_SIZE_INCREASE,
+                enabled: props.stepped_font_size(1).is_some(),
+            },
+        ],
+    }
+}
+
 fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
-        let size = ui.appearance.font_size;
-        nodes.push(listbox(
-            FONT_SIZE_KEY,
-            Message::SettingsFontSizeLabel,
-            FONT_SIZES
-                .map(|value| Choice::text("settings/font-size-option", value.to_string(), value == size, true))
-                .collect(),
-        ));
+        nodes.push(font_size_control(props));
         for slot in FontSlot::ALL {
             nodes.push(text_field(props, SettingsTextField::Font(slot), slot.message(), Message::SettingsFontDefault));
         }
-        nodes.push(apply_button(
-            "settings/fonts-apply",
-            Message::SettingsFontsApply,
-            FONTS_APPLY,
-            !props.pending(FontSlot::ALL.map(SettingsTextField::Font)).is_empty(),
-        ));
-        nodes.push(Node::Button {
-            key: "settings/fonts-reset",
-            message: Message::SettingsFontReset.key(),
-            command: FONTS_RESET,
-            enabled: FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()),
+        nodes.push(Node::Row {
+            key: "settings/fonts-actions",
+            children: vec![
+                apply_button(
+                    "settings/fonts-apply",
+                    Message::SettingsFontsApply,
+                    FONTS_APPLY,
+                    !props.pending(FONT_FIELDS).is_empty(),
+                ),
+                Node::Button {
+                    key: "settings/fonts-reset",
+                    message: Message::SettingsFontReset.key(),
+                    command: FONTS_RESET,
+                    enabled: FontSlot::ALL.into_iter().any(|slot| !slot.value(ui).is_empty()),
+                },
+            ],
         });
     }
     // The window theme works even when the document cannot be read.
@@ -1241,7 +1300,9 @@ fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
             return manual.then_some(FeatureAction::ResetEndpoints);
         }
         OPEN_FILES_WITH_APPLY => return applied(props.pending([SettingsTextField::OpenFilesWith])),
-        FONTS_APPLY => return applied(props.pending(FontSlot::ALL.map(SettingsTextField::Font))),
+        FONTS_APPLY => return applied(props.pending(FONT_FIELDS)),
+        FONT_SIZE_DECREASE => return props.stepped_font_size(-1).map(FeatureAction::SetFontSize),
+        FONT_SIZE_INCREASE => return props.stepped_font_size(1).map(FeatureAction::SetFontSize),
         ENDPOINTS_APPLY => return applied(props.pending(EndpointKind::ALL.map(SettingsTextField::Endpoint))),
         _ => {}
     }
@@ -1297,7 +1358,6 @@ fn choose_action(props: &ViewProps, listbox: &str, index: usize) -> Option<Featu
     match listbox {
         FOLLOWUP_KEY => FOLLOWUPS.get(index).copied().map(FeatureAction::SetFollowup),
         TITLEBAR_KEY => TITLEBARS.get(index).copied().map(FeatureAction::SetTitlebar),
-        FONT_SIZE_KEY => FONT_SIZES.into_iter().nth(index).map(FeatureAction::SetFontSize),
         MEMORY_LIMIT_KEY => memory_limits(Some(ui.memory.max_items))
             .get(index)
             .copied()

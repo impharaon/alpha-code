@@ -936,3 +936,4 @@ scripts/adr.py	alpha-work:ADR-003 https://github.com/impharaon/alpha-work/blob/m
 scripts/adr.py	alpha-platform:	1	external-anchor	ADR-062 的已迁移决策的仓库限定前缀。
 docs/design/system/replacing-opencode.md	https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/docs/design/system/replacing-opencode.md	1	external-anchor	旧客户端替换方法原始版本的固定历史链接。
 scripts/adr.py	alpha-code	1	external-anchor	GitHub 本仓限定名，防止跨仓同号 ADR 混用。
+scripts/native-architecture/g11.ts	alpha-code	1	external-anchor	GitHub 本仓限定名，与 scripts/adr.py 同一判定，防止跨仓同号 ADR 混用。

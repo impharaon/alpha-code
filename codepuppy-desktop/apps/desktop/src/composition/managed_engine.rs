@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner};
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId};
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_engine::sidecar_wire::{
@@ -25,7 +25,8 @@ use codepuppy_engine::sidecar_wire::{
     WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineConnections, EngineLost, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
+    ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
     ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
     SidecarHost, SidecarInbound, StartError, StartedEngine, prepare_engine_directory, resolve_engine_storage,
 };
@@ -33,9 +34,12 @@ use codepuppy_platform::{
     FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
     xdg_environment,
 };
+use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
 
-use super::engine::{EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart};
+use super::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
 use super::local::granted_write_locations;
 use super::{CompositionError, PlatformWriteHardening};
 use crate::runtime::{StartFailure, StopReport};
@@ -429,6 +433,27 @@ impl ManagedEngineActivator {
     }
 }
 
+/// The one event stream of a connection and the reads beside it. Ending the connection, which every
+/// stop does, ends the thread that reads the stream.
+struct LiveConnection {
+    connection: EngineConnectionHandle,
+    events: Option<EngineEventStream>,
+}
+
+impl EngineLivePort for LiveConnection {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.connection.fetch_history_snapshot(session)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        self.connection.fetch_pending_approvals(session)
+    }
+}
+
 impl EngineActivatorPort for ManagedEngineActivator {
     fn engine_owner(&self) -> ServerOwner {
         ServerOwner::Managed
@@ -436,7 +461,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let spec = self.spec(start)?;
-        let connection = Arc::new(self.start_unless_cancelled(&spec, start)?.connection);
+        let StartedEngine { connection, events, .. } = self.start_unless_cancelled(&spec, start)?;
+        // Automation runs are looked up, never followed: a queue nobody reads would only fill up.
+        let events = (start.purpose == EnginePurpose::Interactive).then_some(events);
+        let live = Arc::new(LiveConnection { connection: connection.clone(), events });
+        let connection = Arc::new(connection);
         let registration =
             LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
                 .with_models_file(&self.layout);
@@ -450,6 +479,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             approvals: connection.clone(),
             registration: Arc::new(registration),
             automation: connection,
+            live,
         })
     }
 

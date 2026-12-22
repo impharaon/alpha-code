@@ -4,31 +4,35 @@
 //! test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, WindowId,
+    ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_desktop::composition::CompositionError;
-use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
+use codepuppy_desktop::composition::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineStart,
+};
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
     ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface, compose_for_profile,
 };
+use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
 use codepuppy_platform::{
     BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
     KeyStoreLabel, MasterKey, MasterKeyStore, SecretSource, TransportFailure,
 };
+use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::SealError;
 use codepuppy_ui::host::Env;
 use codepuppy_ui::host::Runtime;
@@ -67,16 +71,49 @@ impl ApprovalReplyPort for RecordedReplies {
     }
 }
 
-/// What a started engine registered.
+/// What a started engine registers: always what the test says now.
 struct Registered {
     generation: EngineGeneration,
-    models: Vec<(String, String)>,
+    models: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl RegistrationSource for Registered {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
-        let models = self.models.iter().map(|(provider, model)| model_ref(provider, model)).collect();
+        let models = self.models.lock().unwrap();
+        let models = models.iter().map(|(provider, model)| model_ref(provider, model)).collect();
         Ok(EngineModelsSnapshot { generation: self.generation, facts: EngineModelFacts::Ready(models) })
+    }
+}
+
+/// What the engine reports, as a test queues it, and the sessions whose history was read. A history
+/// that was not scripted does not exist.
+#[derive(Default)]
+pub struct ScriptedLive {
+    pub reports: Mutex<VecDeque<EngineLiveNotification>>,
+    pub histories: Mutex<BTreeMap<SessionId, HistorySnapshot>>,
+    pub approvals: Mutex<Vec<EngineApproval>>,
+    pub read: Mutex<Vec<SessionId>>,
+}
+
+impl ScriptedLive {
+    pub fn report(&self, report: EngineLiveNotification) {
+        self.reports.lock().unwrap().push_back(report);
+    }
+}
+
+impl EngineLivePort for ScriptedLive {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        self.reports.lock().unwrap().pop_front()
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.read.lock().unwrap().push(session.clone());
+        self.histories.lock().unwrap().get(session).cloned().ok_or(EngineReadError::SessionNotFound)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        let approvals = self.approvals.lock().unwrap();
+        Ok(approvals.iter().filter(|asked| &asked.session == session).cloned().collect())
     }
 }
 
@@ -93,11 +130,12 @@ pub struct CountingEngine {
     failures: Mutex<VecDeque<StartFailure>>,
     /// Stops are not confirmed while this is set.
     pub unconfirmed_stops: AtomicBool,
-    pub models: Mutex<Vec<(String, String)>>,
+    pub models: Arc<Mutex<Vec<(String, String)>>>,
     pub prompts: Arc<ScriptedTransport>,
     pub controls: Arc<RecordingControls>,
     pub approvals: Arc<RecordedReplies>,
     pub inbox: Arc<ModelInbox>,
+    pub live: Arc<ScriptedLive>,
 }
 
 impl CountingEngine {
@@ -119,11 +157,12 @@ impl CountingEngine {
             gate: Mutex::default(),
             failures: Mutex::default(),
             unconfirmed_stops: AtomicBool::new(false),
-            models: Mutex::default(),
+            models: Arc::default(),
             prompts: ScriptedTransport::new(Vec::new(), Vec::new()),
             controls: Arc::default(),
             approvals: Arc::default(),
             inbox: Arc::default(),
+            live: Arc::default(),
         })
     }
 
@@ -178,7 +217,7 @@ impl EngineActivatorPort for CountingEngine {
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);
         }
-        let models = self.models.lock().unwrap().clone();
+        let models = Arc::clone(&self.models);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -187,6 +226,7 @@ impl EngineActivatorPort for CountingEngine {
             approvals: self.approvals.clone(),
             registration: Arc::new(Registered { generation: start.generation, models }),
             automation: self.inbox.clone(),
+            live: self.live.clone(),
         })
     }
 

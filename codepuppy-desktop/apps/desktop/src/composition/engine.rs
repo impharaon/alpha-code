@@ -28,9 +28,11 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
+use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     ControlFailure, EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, PromptTransportPort,
     ReconcileOutcome, send_prepared,
@@ -78,6 +80,23 @@ pub struct EngineRuntimePorts {
     pub approvals: Arc<dyn ApprovalReplyPort>,
     pub registration: Arc<dyn RegistrationSource>,
     pub automation: Arc<dyn AutomationEnginePort>,
+    pub live: Arc<dyn EngineLivePort>,
+}
+
+/// What a running engine says by itself, and the reads that make up for what its stream missed.
+pub trait EngineLivePort: Send + Sync {
+    /// The oldest notification nobody took yet, without waiting for one.
+    fn next_notification(&self) -> Option<EngineLiveNotification>;
+    /// The stored history of `session`. Waits for the engine, so never on the UI thread.
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError>;
+    /// The approvals `session` waits for. Waits for the engine, so never on the UI thread.
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError>;
+}
+
+/// What an engine holds of one session, read to catch up with it.
+pub struct SessionRead {
+    pub history: Result<HistorySnapshot, EngineReadError>,
+    pub approvals: Result<Vec<EngineApproval>, EngineReadError>,
 }
 
 impl std::fmt::Debug for EngineRuntimePorts {
@@ -247,6 +266,8 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
         self.generations.starting(start.generation, context);
         let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
         if *purpose == EnginePurpose::Interactive {
+            // Kept until the engine is stopped, so what it said last can still be read once it is lost.
+            self.generations.listening(ports.generation, Arc::clone(&ports.live));
             // Read here, off the UI thread; the models domain takes the copy.
             self.generations.registered(ports.generation, ports.registration.snapshot());
         }
@@ -278,6 +299,8 @@ struct Instance {
     generation: LeaseGeneration,
     /// It ended without being asked to.
     lost: bool,
+    /// What an interactive engine reports. The runs of an automation engine are looked up instead.
+    live: Option<Arc<dyn EngineLivePort>>,
 }
 
 impl Generations {
@@ -294,8 +317,14 @@ impl Generations {
     }
 
     fn starting(&self, generation: EngineGeneration, context: &StartContext) {
-        let instance = Instance { key: context.key.clone(), generation: context.generation, lost: false };
+        let instance = Instance { key: context.key.clone(), generation: context.generation, lost: false, live: None };
         self.instances().insert(generation, instance);
+    }
+
+    fn listening(&self, generation: EngineGeneration, live: Arc<dyn EngineLivePort>) {
+        if let Some(instance) = self.instances().get_mut(&generation) {
+            instance.live = Some(live);
+        }
     }
 
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
@@ -402,7 +431,13 @@ pub struct LazyEngine {
     owner: ServerOwner,
     account_epoch: AtomicU64,
     generations: Arc<Generations>,
-    turns: Mutex<BTreeMap<SessionId, HeldEngine>>,
+    turns: Mutex<BTreeMap<SessionId, RunningTurn>>,
+}
+
+/// The engine a running turn keeps. Only an event of the same generation ends it.
+struct RunningTurn {
+    generation: EngineGeneration,
+    held: HeldEngine,
 }
 
 impl std::fmt::Debug for LazyEngine {
@@ -482,7 +517,7 @@ impl LazyEngine {
         &self.registry
     }
 
-    fn turns(&self) -> MutexGuard<'_, BTreeMap<SessionId, HeldEngine>> {
+    fn turns(&self) -> MutexGuard<'_, BTreeMap<SessionId, RunningTurn>> {
         self.turns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -533,15 +568,14 @@ impl LazyEngine {
             if self.registry.report_fault(&key, generation).is_err() {
                 continue;
             }
-            let ended = {
+            let ended: BTreeMap<SessionId, RunningTurn> = {
                 let mut turns = self.turns();
-                let on_lost = |held: &HeldEngine| held.ports().generation == engine;
-                let (ended, kept) = std::mem::take(&mut *turns).into_iter().partition(|(_, held)| on_lost(held));
+                let (ended, kept) =
+                    std::mem::take(&mut *turns).into_iter().partition(|(_, turn)| turn.generation == engine);
                 *turns = kept;
-                let ended: BTreeMap<SessionId, HeldEngine> = ended;
                 ended
             };
-            ended.into_values().for_each(|held| self.give_back(held));
+            ended.into_values().for_each(|turn| self.give_back(turn.held));
         }
     }
 
@@ -598,12 +632,15 @@ impl LazyEngine {
     }
 
     /// Runs `call` on the engine `held` holds and gives it back. The engine is not reclaimed during
-    /// the call, even when the window it was requested for closes meanwhile.
-    fn using<T>(&self, held: HeldEngine, call: impl FnOnce(&EngineRuntimePorts) -> T) -> T {
-        let answer = {
-            let _in_flight = self.registry.occupy(&held.key, held.leased.lease.generation, IdleBlocker::InFlight);
-            call(&held.leased.handle)
-        };
+    /// the call, even when the window it was requested for closes meanwhile. An engine that stopped
+    /// or that worked for an earlier account is not called at all.
+    fn try_using<T>(&self, held: HeldEngine, call: impl FnOnce(&EngineRuntimePorts) -> T) -> Result<T, AcquireError> {
+        // `account_changed` moves the epoch before it stops engines, so one of the two sees it.
+        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
+        let in_flight = (held.key.base().account_epoch == current)
+            .then(|| self.registry.occupy_under(&held.key, &held.leased.lease, IdleBlocker::InFlight))
+            .flatten();
+        let answer = in_flight.map(|_in_flight| call(&held.leased.handle)).ok_or(AcquireError::Invalidated);
         self.give_back(held);
         answer
     }
@@ -615,21 +652,27 @@ impl LazyEngine {
         call: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Result<T, AcquireError> {
         let held = self.request_blocking(LeaseOwner::Application, demand)?;
-        Ok(self.using(held, call))
+        self.try_using(held, call)
     }
 
     /// Sends `submission` once on the engine `held` holds. An admitted prompt keeps the engine for
-    /// its turn.
+    /// its turn. Nothing is sent to an engine that is no longer the current one, and the receipt
+    /// then says that no answer came.
     pub fn send(&self, held: HeldEngine, submission: &PromptSubmissionSnapshot) -> PromptReceipt {
-        self.using(held, |engine| {
+        self.try_using(held, |engine| {
+            // Held before the prompt is sent: an engine may report the end of a short turn before it
+            // answers the prompt that started it.
+            let session = submission.session_id.as_ref();
+            let turn = session.filter(|session| self.turn_started_in(session, engine.generation));
             let receipt = send_prepared(engine.prompts.as_ref(), submission);
             let admitted =
                 receipt.admission == PromptAdmission::Admitted || receipt.probed == Some(ReconcileOutcome::Accepted);
-            if let (true, Some(session)) = (admitted, &submission.session_id) {
-                self.turn_started(session, EnginePurpose::Interactive);
+            if let (false, Some(session)) = (admitted, turn) {
+                self.turn_ended_in(session, engine.generation);
             }
             receipt
         })
+        .unwrap_or_else(|_| PromptReceipt::unanswered())
     }
 
     /// Returns an engine nothing needs any more. One that stopped meanwhile took its leases along.
@@ -645,28 +688,92 @@ impl LazyEngine {
             .is_some_and(|view| view.state() == RuntimeState::Ready)
     }
 
-    /// A turn of `session` runs on the engine of `purpose`: it is not reclaimed until
-    /// [`Self::turn_ended`]. A turn is never a reason to start an engine.
-    pub fn turn_started(&self, session: &SessionId, purpose: EnginePurpose) {
-        if self.turns().contains_key(session) || !self.is_running(purpose) {
-            return;
+    /// Holds the engine of `generation` if it is the one that runs. Never starts one.
+    fn join(&self, generation: EngineGeneration, owner: LeaseOwner, demand: EngineDemand) -> Option<HeldEngine> {
+        let (key, instance) = {
+            let instances = self.generations.instances();
+            let running = instances.get(&generation).filter(|instance| !instance.lost)?;
+            (Arc::new(running.key.clone()), running.generation)
+        };
+        let activation = self.activation(demand, crate::runtime::scope_of(&owner)).ok()?;
+        let leased = self.registry.join_ready(&key, instance, owner, &activation)?;
+        Some(HeldEngine { key, leased })
+    }
+
+    /// What the interactive engine of `generation` reported since the last call, oldest first and at
+    /// most `limit` at once. Nothing comes from an engine of an earlier account.
+    pub fn notifications(&self, generation: EngineGeneration, limit: usize) -> Vec<EngineLiveNotification> {
+        let current = KeyPart::Known(AccountEpoch::new(self.account_epoch.load(Ordering::SeqCst)));
+        let live = {
+            let instances = self.generations.instances();
+            let of_account = |instance: &&Instance| instance.key.base().account_epoch == current;
+            instances.get(&generation).filter(of_account).and_then(|instance| instance.live.clone())
+        };
+        live.map_or_else(Vec::new, |live| std::iter::from_fn(|| live.next_notification()).take(limit).collect())
+    }
+
+    /// Reads what the engine of `generation` holds of `session`; `None` once that engine is gone.
+    /// Never on the UI thread.
+    pub fn read_session(&self, session: &SessionId, generation: EngineGeneration) -> Option<SessionRead> {
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::Recovery,
+            ..EngineDemand::user("conversation.recover")
+        };
+        let held = self.join(generation, LeaseOwner::Session { id: session.clone() }, demand)?;
+        let read = |engine: &EngineRuntimePorts| SessionRead {
+            history: engine.live.history(session),
+            approvals: engine.live.pending_approvals(session),
+        };
+        self.try_using(held, read).ok()
+    }
+
+    /// Reads again what the engine of `generation` registered. Never on the UI thread.
+    pub fn refresh_registration(&self, generation: EngineGeneration) {
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::CapabilityDiscovery,
+            ..EngineDemand::user("models.refresh")
+        };
+        let Some(held) = self.join(generation, LeaseOwner::Application, demand) else { return };
+        self.try_using(held, |engine| self.generations.registered(generation, engine.registration.snapshot())).ok();
+    }
+
+    /// A turn of `session` runs on the engine of `generation`: it is not reclaimed until the turn
+    /// ends. A turn is never a reason to start an engine, and one on a later engine takes the place
+    /// of what an earlier engine left. Returns whether the turn was not known before.
+    pub fn turn_started_in(&self, session: &SessionId, generation: EngineGeneration) -> bool {
+        // Held while the lease is taken, so an account change ends this turn like every other one.
+        let mut turns = self.turns();
+        if turns.get(session).is_some_and(|turn| turn.generation >= generation) {
+            return false;
         }
         let owner = LeaseOwner::Session { id: session.clone() };
-        let demand = EngineDemand { purpose, ..EngineDemand::user("running-turn") };
-        match self.request(owner, demand) {
-            Ok(EngineAnswer::Ready(held)) => {
-                self.turns().insert(session.clone(), held);
-            }
-            Ok(EngineAnswer::Starting(starting)) => self.cancel(&starting),
-            Err(_) => {}
+        let Some(held) = self.join(generation, owner, EngineDemand::user("running-turn")) else { return false };
+        if let Some(earlier) = turns.insert(session.clone(), RunningTurn { generation, held }) {
+            self.give_back(earlier.held);
+        }
+        true
+    }
+
+    /// The turn of `session` on the engine of `generation` ended; the engine is reclaimed once
+    /// nothing else holds it. A turn on another engine goes on.
+    pub fn turn_ended_in(&self, session: &SessionId, generation: EngineGeneration) {
+        let ended = {
+            let mut turns = self.turns();
+            let current = turns.get(session).is_some_and(|turn| turn.generation == generation);
+            current.then(|| turns.remove(session)).flatten()
+        };
+        if let Some(ended) = ended {
+            self.give_back(ended.held);
         }
     }
 
-    /// The turn of `session` ended; the engine is reclaimed once nothing else holds it.
-    pub fn turn_ended(&self, session: &SessionId) {
+    /// The work of `session` is over, whichever engine it ran on.
+    pub fn work_settled(&self, session: &SessionId) {
         let ended = self.turns().remove(session);
         if let Some(ended) = ended {
-            self.give_back(ended);
+            self.give_back(ended.held);
         }
     }
 
@@ -807,18 +914,18 @@ impl LazyAutomation {
         &self,
         policy: ActivationPolicy,
         reason: ActivationReason,
-        call: impl FnOnce(&dyn AutomationEnginePort) -> T,
+        call: impl FnOnce(&EngineRuntimePorts) -> T,
     ) -> Result<T, AcquireError> {
-        self.engine.with_engine(EngineDemand::automation(policy, reason), |engine| call(engine.automation.as_ref()))
+        self.engine.with_engine(EngineDemand::automation(policy, reason), call)
     }
 }
 
 impl AutomationEnginePort for LazyAutomation {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         self.call(self.policy, self.reason, |engine| {
-            let staged = engine.stage(request);
+            let staged = engine.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
-                self.engine.turn_started(&request.staged.session_id, EnginePurpose::Automation);
+                self.engine.turn_started_in(&request.staged.session_id, engine.generation);
             }
             staged
         })
@@ -827,9 +934,9 @@ impl AutomationEnginePort for LazyAutomation {
 
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
         self.call(self.policy, self.reason, |engine| {
-            let steered = engine.steer(staged);
+            let steered = engine.automation.steer(staged);
             if steered.is_ok() {
-                self.engine.turn_started(&staged.session_id, EnginePurpose::Automation);
+                self.engine.turn_started_in(&staged.session_id, engine.generation);
             }
             steered
         })
@@ -837,17 +944,17 @@ impl AutomationEnginePort for LazyAutomation {
     }
 
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
-        let cancelled = self.call(self.policy, self.reason, |engine| engine.cancel(staged));
+        let cancelled = self.call(self.policy, self.reason, |engine| engine.automation.cancel(staged));
         let cancelled = cancelled.unwrap_or_else(|_| Err(unanswered()));
         if cancelled.is_ok() {
-            self.engine.turn_ended(&staged.session_id);
+            self.engine.work_settled(&staged.session_id);
         }
         cancelled
     }
 
     /// A run left unfinished is looked up on the engine that holds it, so this is a recovery.
     fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
-        self.call(ActivationPolicy::OnEvent, ActivationReason::Recovery, |engine| engine.probe(staged))
+        self.call(ActivationPolicy::OnEvent, ActivationReason::Recovery, |engine| engine.automation.probe(staged))
             .unwrap_or(StagedProbe::Unreachable { cause: AmbiguousCause::Transport })
     }
 }

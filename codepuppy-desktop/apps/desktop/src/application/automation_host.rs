@@ -216,7 +216,7 @@ impl AutomationHost {
         let phase = self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx))?;
         if let (Some(on_demand), Some(record)) = (&self.on_demand, self.run(run)) {
             // The turn is over: the engine it held may be reclaimed.
-            on_demand.turn_ended(&record.staged.session_id);
+            on_demand.work_settled(&record.staged.session_id);
         }
         Ok(phase)
     }

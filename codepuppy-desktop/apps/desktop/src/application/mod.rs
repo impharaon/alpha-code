@@ -4,7 +4,7 @@
 //! decides no business rule: domains decide, bindings project, windows keep their own state.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -35,8 +35,8 @@ use codepuppy_platform::web_surface::EpochWipeReport;
 use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
-    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, Snapshot as SessionSnapshot,
-    SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
+    PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
+    Snapshot as SessionSnapshot, SubmitOutcome, TranscriptPrefetchState, TrustedBindingSet, ViewportKey,
 };
 use codepuppy_settings::{DomainError as SettingsError, Snapshot as SettingsSnapshot};
 use codepuppy_storage::{
@@ -68,7 +68,7 @@ use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
 use crate::composition::account_link::AccountFactsSource;
-use crate::composition::engine::LazyEngine;
+use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
     SharedRegistration, WorkspaceRoots,
@@ -89,6 +89,7 @@ use self::approval_desk::{
     DecisionStores, EngineControl, EngineControlPort, PendingApproval, PresentedApproval,
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
+use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
@@ -106,6 +107,7 @@ mod capabilities;
 mod cloud;
 mod conversation;
 mod customization;
+mod engine_events;
 mod engine_use;
 pub mod extensions_host;
 mod frame;
@@ -328,6 +330,10 @@ enum HostJob {
     Account,
     /// The restore of the pending cloud runs.
     Cloud,
+    /// The read that catches up with a session after events of it were missed.
+    SessionRead { session: SessionId },
+    /// The read of what the running engine registers now.
+    Registration,
 }
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another.
@@ -337,6 +343,7 @@ enum LaneName {
     Prompt,
     Account,
     Cloud,
+    Engine,
 }
 
 impl HostJob {
@@ -347,6 +354,7 @@ impl HostJob {
             Self::Prompt { .. } | Self::Reconcile | Self::Control(_) => LaneName::Prompt,
             Self::Account => LaneName::Account,
             Self::Cloud => LaneName::Cloud,
+            Self::SessionRead { .. } | Self::Registration => LaneName::Engine,
             Self::CustomProviders { .. }
             | Self::Approval
             | Self::FenceAdvance
@@ -395,6 +403,10 @@ enum HostOutcome {
         recovery: Option<codepuppy_cloud::RecoveryReport>,
         epoch: AccountEpoch,
     },
+    /// What the engine holds of a session; `None` when that engine was gone.
+    SessionRead { session: SessionId, read: Option<Box<SessionRead>> },
+    /// The registrations of the running engine were read again.
+    Registration,
     /// The worker ended before this job did: what it changed is read back, never assumed.
     Aborted(HostJob),
 }
@@ -469,6 +481,8 @@ struct ServerScope {
     starting: Vec<StartingSend>,
     /// The running engine generation the host last took the registrations of.
     registered: Option<EngineGeneration>,
+    /// What the engine reported and the host still has to act on.
+    news: EngineNews,
 }
 
 /// What the engine adapter reported about one workspace's files and changes.
@@ -563,6 +577,9 @@ struct HostCore {
     accounts: SerialLane<HostOutcome, JobTicket>,
     /// The restore of the pending cloud runs.
     clouds: SerialLane<HostOutcome, JobTicket>,
+    /// The reads that follow from what the engine reports: a long history holds up no prompt and no
+    /// decision.
+    engine_reads: SerialLane<HostOutcome, JobTicket>,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -737,6 +754,7 @@ impl DesktopHost {
             engine: engine.clone(),
             starting: Vec::new(),
             registered: None,
+            news: EngineNews::default(),
         };
         // A staged start opens nothing here and restores the ledgers after the first frame. Otherwise
         // every ledger starts now: interrupted extension transactions are rolled back and committed
@@ -781,6 +799,7 @@ impl DesktopHost {
             prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
             accounts: SerialLane::start("codepuppy-account-worker", crate::runtime::DEFAULT_CAPACITY),
             clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
+            engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,

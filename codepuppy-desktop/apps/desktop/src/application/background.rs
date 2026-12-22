@@ -126,6 +126,7 @@ impl HostCore {
             LaneName::Prompt => &mut self.prompts,
             LaneName::Account => &mut self.accounts,
             LaneName::Cloud => &mut self.clouds,
+            LaneName::Engine => &mut self.engine_reads,
         }
     }
 
@@ -231,6 +232,14 @@ impl HostCore {
                 }
                 None
             }
+            HostOutcome::SessionRead { session, read } => {
+                self.session_read(session, current.then_some(read).flatten().map(|read| *read));
+                None
+            }
+            HostOutcome::Registration => {
+                self.registration_read(current);
+                None
+            }
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
         };
         // A failure is shown until a later press of the window is accepted: older work finishing
@@ -288,6 +297,14 @@ impl HostCore {
             HostJob::Account => self.publish_account(),
             // The runs stay unread, and a dispatch says that the cloud is not available.
             HostJob::Cloud => {}
+            HostJob::SessionRead { session } => {
+                self.session_read(session, None);
+                return None;
+            }
+            HostJob::Registration => {
+                self.registration_read(false);
+                return None;
+            }
         }
         Some(HostError::Interrupted)
     }
@@ -327,6 +344,7 @@ impl HostCore {
         self.finish_starting_sends();
         let ended = self.prompts.finish();
         self.absorb_jobs(ended);
+        self.finish_engine_reads();
         self.finish_jobs();
         self.finish_start();
         let ended = self.accounts.finish();
@@ -393,7 +411,7 @@ impl DesktopHost {
         let ended = core.tasks.drain();
         let jobs = core.absorb_jobs(ended);
         let mut changed = settings | memory | jobs;
-        for lane in [LaneName::Prompt, LaneName::Account, LaneName::Cloud] {
+        for lane in [LaneName::Prompt, LaneName::Account, LaneName::Cloud, LaneName::Engine] {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
@@ -420,11 +438,13 @@ impl DesktopHost {
         self.core.borrow().app.memory.pending()
     }
 
-    /// Jobs of every host lane accepted and not yet absorbed, and prompts waiting for the engine.
+    /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
+    /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let lanes = [&core.tasks, &core.prompts, &core.accounts, &core.clouds];
-        lanes.into_iter().map(SerialLane::pending).sum::<usize>() + core.server.starting.len()
+        let lanes = [&core.tasks, &core.prompts, &core.accounts, &core.clouds, &core.engine_reads];
+        let queued: usize = lanes.into_iter().map(SerialLane::pending).sum();
+        queued + core.server.starting.len() + core.server.news.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

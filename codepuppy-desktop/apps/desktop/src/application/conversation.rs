@@ -1,8 +1,45 @@
 //! Conversation use cases: the timeline, stop and steer, engine events and attachments.
 
+use codepuppy_session::timeline::ExecutionStatus;
+
+use super::engine_use::TurnChange;
 use super::*;
 
 impl HostCore {
+    /// Applies one event of the engine's live stream.
+    pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
+        self.generation += 1;
+        let turn = TurnChange::of(&event);
+        let outcome = self.session.apply_live_event(session.clone(), event);
+        // Only what the timeline took is news: a repeated or late event says nothing about the turn
+        // that runs now.
+        if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
+            self.follow_turn(&session, turn);
+        }
+        self.drain_session_effects();
+        outcome
+    }
+
+    /// Merges the history the engine returned for `session`. The end or the start of a turn may be
+    /// among what the stream missed, so the turn is taken from the merged timeline.
+    pub(super) fn history_arrived(
+        &mut self,
+        session: SessionId,
+        snapshot: HistorySnapshot,
+    ) -> Result<MergeReport, HostError> {
+        self.generation += 1;
+        let generation = snapshot.generation;
+        let report = self.session.apply_history(session.clone(), snapshot)?;
+        let timeline = self.session.snapshot().timelines.get(&session);
+        match timeline.map(SessionTimeline::status) {
+            Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
+            Some(ExecutionStatus::Idle) => self.follow_turn(&session, TurnChange::Ended(generation)),
+            _ => {}
+        }
+        self.drain_session_effects();
+        Ok(report)
+    }
+
     /// Hands the session domain's pending work to the engine, in order, and keeps each outcome.
     pub(super) fn drain_session_effects(&mut self) {
         let effects = self.session.take_effects();
@@ -159,21 +196,12 @@ impl DesktopHost {
 
     /// One event of the engine's live stream for `session`.
     pub fn session_live_event(&self, session: SessionId, event: LiveEvent) -> LiveOutcome {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        core.follow_turn(&session, &event.event);
-        let outcome = core.session.apply_live_event(session, event);
-        core.drain_session_effects();
-        outcome
+        self.core.borrow_mut().live_event(session, event)
     }
 
     /// The history snapshot the engine returned for `session` (after a reconnect, or on open).
     pub fn session_history(&self, session: SessionId, snapshot: HistorySnapshot) -> Result<MergeReport, HostError> {
-        let mut core = self.core.borrow_mut();
-        core.generation += 1;
-        let report = core.session.apply_history(session, snapshot)?;
-        core.drain_session_effects();
-        Ok(report)
+        self.core.borrow_mut().history_arrived(session, snapshot)
     }
 
     /// The engine event stream dropped: every timeline waits for a history snapshot first.

@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, ServerOwner, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
-use codepuppy_contracts::primitives::LeaseOwner;
+use codepuppy_contracts::primitives::{EpochFence, LeaseOwner};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
@@ -35,16 +35,23 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
 use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure};
 use codepuppy_desktop::{
-    CommandEngineActivator, DesktopHost, EngineActivatorPort, EngineLauncher, EngineRuntimePorts, LazyEngine, Surface,
-    WindowShell,
+    CommandEngineActivator, CompositionProfile, DesktopHost, EngineActivatorPort, EngineLauncher, EngineRuntimePorts,
+    HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
 };
-use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
+use codepuppy_permissions::egress_cua::EgressDestination;
+use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
 use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
-use codepuppy_session::timeline::{EventSeq, LiveEvent, TimelineEvent};
+use codepuppy_session::SessionTimeline;
+use codepuppy_session::timeline::{
+    EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot, LiveEvent, MessageRole, TimelineEvent,
+    TimelineMessage,
+};
 use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort};
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{Message, Node};
 use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::ApprovalAnswer;
 use feature_models::FeatureAction as ModelsAction;
 use production::*;
 use support::*;
@@ -329,7 +336,7 @@ fn an_engine_held_for_work_that_never_runs_is_given_back() {
 fn a_control_never_starts_an_engine_and_reaches_the_one_that_runs() {
     let activator = CountingEngine::managed();
     let (engine, _clock) = lazy(activator.clone());
-    let session = codepuppy_contracts::entities::SessionId::new("ses_1").unwrap();
+    let session = SessionId::new("ses_1").unwrap();
     let stop = EngineControl::Interrupt { session, turn: None };
     assert_eq!(engine.control(&stop), Err(ControlFailure::EngineOffline));
     assert_eq!(activator.start_count(), 0, "there is no turn to stop without an engine");
@@ -418,17 +425,192 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// The server that speaks the engine's protocol.
+fn protocol_engine() -> String {
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap()
+}
+
+/// The same server, where two prompts do more: "lose the stream" cuts every event stream before
+/// anything about it is published, and "may I" asks for an approval before it runs.
+fn eventful_engine() -> String {
+    let (script, prompt) = (protocol_engine(), "function prompt(session, body) {\n");
+    assert_eq!(script.matches(prompt).count(), 1);
+    let more = r#"
+  if (body.text === "lose the stream") {
+    for (const stream of streams) stream.destroy()
+    streams.clear()
+  }
+  if (body.text === "may I")
+    publish("permission.asked", { id: "per_1", sessionID: session.id, action: "bash", resources: ["ls -la"] }, session)
+"#;
+    script.replace(prompt, &format!("{prompt}{more}"))
+}
+
+/// The turn of `session` as its timeline shows it: the texts the user sent and what it does now.
+fn shown(host: &DesktopHost, session: &SessionId) -> (usize, Option<ExecutionStatus>) {
+    let snapshot = host.session_snapshot();
+    let timeline = snapshot.timeline(session);
+    let of_user = |message: &&TimelineMessage| message.role == MessageRole::User;
+    let sent = timeline.map_or(0, |timeline| timeline.messages().iter().filter(of_user).count());
+    (sent, timeline.map(|timeline| timeline.status().clone()))
+}
+
+#[test]
+fn what_a_real_engine_reports_reaches_the_timeline_and_the_end_of_a_turn_lets_the_engine_go() {
+    let (root, folder) = (TempRoot::new("c4-live", BuildChannel::Dev), TempRoot::new("c4-live-app", BuildChannel::Dev));
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let activator = managed(&root, &folder, &eventful_engine());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, mut rt) = open_drawn(&host, Surface::Models);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+
+    // The engine reports the end of this turn before it answers the prompt.
+    press_send(&host, window, "hello engine");
+    let session = || host.draft_key(window).and_then(|key| key.session);
+    let ended = |host: &DesktopHost, sent: usize| {
+        session().is_some_and(|session| shown(host, &session) == (sent, Some(ExecutionStatus::Idle)))
+    };
+    poll_until(&host, "the turn on the timeline", |host| ended(host, 1));
+    poll_until(&host, "the admission", |host| host.draft(window).is_empty() && host.pending_background_jobs() == 0);
+
+    // It asks for an approval: the card stands in the chat it came from and one answer settles it.
+    press_send(&host, window, "may I");
+    poll_until(&host, "the approval card", |host| host.pending_approvals().len() == 1);
+    let card = host.pending_approvals().remove(0);
+    assert_eq!((Some(card.session), card.title.as_str()), (session(), "bash: ls -la"));
+    assert_eq!(card.facts.action, ApprovalAction::Shell { program: String::from("ls -la") });
+    assert!(card.origin.is_some(), "the request came from the open workspace");
+    // A window decides the card it drew.
+    refresh(&mut rt);
+    host.answer_approval(window, ApprovalAnswer::AllowOnce).unwrap().expect("a receipt");
+    poll_until(&host, "the second turn", |host| ended(host, 2) && host.pending_background_jobs() == 0);
+    assert_eq!(host.pending_approvals(), []);
+
+    // Everything about this turn is lost with the stream: the history says that it ran and ended.
+    press_send(&host, window, "lose the stream");
+    poll_until(&host, "the turn from the history", |host| ended(host, 3));
+    poll_until(&host, "the reads", |host| host.pending_background_jobs() == 0);
+
+    // No turn holds the engine any more, so it is reclaimed and its process ends.
+    assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let connection = process.connection().unwrap().clone();
+    outside.idle();
+    poll_until(&host, "the end of the idle engine", |_| activator.process(EnginePurpose::Interactive).is_none());
+    assert!(!connection.subscription().is_connected() && connection.phase() == ConnectionPhase::Retired);
+    assert!(ended(&host, 3), "stopping an idle engine changes nothing it said");
+
+    // The next prompt goes to a new engine, whose stream is followed like the first one's.
+    press_send(&host, window, "and again");
+    poll_until(&host, "the turn on the next engine", |host| {
+        session().is_some_and(|session| {
+            let snapshot = host.session_snapshot();
+            let generation = snapshot.timeline(&session).and_then(SessionTimeline::generation);
+            generation > Some(GENERATION) && shown(host, &session).1 == Some(ExecutionStatus::Idle)
+        })
+    });
+    let report = host.shutdown(Duration::from_secs(20));
+    assert_eq!(report.owned_children_remaining, 0);
+}
+
+#[test]
+fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed_them() {
+    let root = TempRoot::new("c4-reports", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    press_send(&host, window, "work");
+    host.flush_background();
+    let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
+    let start = outside.engine.starts.lock().unwrap()[0].clone();
+    let fence =
+        EpochFence { account_epoch: start.account_epoch, engine_generation: start.generation, workspace_id: None };
+    let asked = |name: &str, action: &str, resource: &str| EngineApproval {
+        request: ApprovalRequestId::new(name).unwrap(),
+        session: session.clone(),
+        fence: fence.clone(),
+        directory: Ok(outside.config().workspace.unwrap()),
+        action: action.to_owned(),
+        resources: vec![resource.to_owned()],
+        source: None,
+        metadata: serde_json::Value::Null,
+        message: None,
+    };
+    let live = &outside.engine.live;
+    let cards = |host: &DesktopHost| -> Vec<String> {
+        host.pending_approvals().into_iter().map(|card| card.request.as_str().to_owned()).collect()
+    };
+    let settled = |name: &str| EngineLiveNotification::ApprovalSettled {
+        request: ApprovalRequestId::new(name).unwrap(),
+        session: session.clone(),
+    };
+
+    // Another client answers one of two: only its card leaves.
+    live.report(EngineLiveNotification::ApprovalAsked(asked("per_1", "webfetch", "https://example.com/a")));
+    live.report(EngineLiveNotification::ApprovalAsked(asked("per_2", "edit", "notes.md")));
+    poll_until(&host, "both cards", |host| cards(host) == ["per_1", "per_2"]);
+    let actions: Vec<ApprovalAction> = host.pending_approvals().into_iter().map(|card| card.facts.action).collect();
+    let destination = EgressDestination::new("example.com", 443).unwrap();
+    let fetch = ApprovalAction::Outbound { destination, transport: OutboundTransport::Https };
+    assert_eq!(actions, [fetch, ApprovalAction::Write]);
+    live.report(settled("per_1"));
+    poll_until(&host, "the answer from elsewhere", |host| cards(host) == ["per_2"]);
+
+    // The stream broke: what was asked and answered meanwhile is read, once.
+    live.report(EngineLiveNotification::SessionEvent {
+        session: session.clone(),
+        directory: Ok(outside.config().workspace.unwrap()),
+        event: LiveEvent { generation: start.generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle },
+    });
+    *live.approvals.lock().unwrap() =
+        vec![asked("per_1", "webfetch", "https://example.com/a"), asked("per_3", "read", ".env")];
+    let history = HistorySnapshot {
+        generation: start.generation,
+        seq: EventSeq::new(9),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+    };
+    live.histories.lock().unwrap().insert(session.clone(), history);
+    live.report(EngineLiveNotification::GapDetected { cursor: None });
+    poll_until(&host, "the missed card", |host| host.pending_background_jobs() == 0 && cards(host).len() == 2);
+    assert_eq!(cards(&host), ["per_2", "per_3"], "an answered request does not come back from an older read");
+    assert_eq!(*live.read.lock().unwrap(), std::slice::from_ref(&session), "one read for one gap");
+    assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Idle));
+
+    // The engine offers another model now.
+    let offered = |host: &DesktopHost| match host.models_snapshot().engine.facts {
+        EngineModelFacts::Ready(models) => models.len(),
+        _ => 0,
+    };
+    assert_eq!(offered(&host), 1);
+    outside.engine.registers(&[(PLATFORM, "fable"), (PLATFORM, "saga")]);
+    live.report(EngineLiveNotification::ModelsChanged);
+    poll_until(&host, "the new model", |host| offered(host) == 2);
+
+    // A report of an engine the account has left behind reaches nobody.
+    sign_out(&host, window);
+    live.report(EngineLiveNotification::ApprovalAsked(asked("per_4", "edit", "notes.md")));
+    host.poll_background();
+    host.flush_background();
+    assert_eq!(cards(&host), Vec::<String>::new());
+    let frame = host.runtime_diagnostics();
+    assert_eq!((frame.frame().sync_network(), frame.frame().blocking_io()), (0, 0));
+}
+
 #[test]
 fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before() {
     let (root, folder) = (TempRoot::new("c4-lost", BuildChannel::Dev), TempRoot::new("c4-lost-app", BuildChannel::Dev));
-    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
-    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
-    let activator = managed(&root, &folder, &script);
+    let activator = managed(&root, &folder, &protocol_engine());
     let (engine, _clock) = lazy(activator.clone());
     let demand = EngineDemand::user("conversation.send");
     let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
-    let session = codepuppy_contracts::entities::SessionId::new("ses_1").unwrap();
-    engine.turn_started(&session, EnginePurpose::Interactive);
+    let session = SessionId::new("ses_1").unwrap();
+    assert!(engine.turn_started_in(&session, first.ports().generation));
     assert_eq!(engine.running_turns(), std::slice::from_ref(&session));
     let process = activator.process(EnginePurpose::Interactive).unwrap();
 

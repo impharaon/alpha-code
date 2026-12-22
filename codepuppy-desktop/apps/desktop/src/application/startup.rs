@@ -112,7 +112,7 @@ impl HostCore {
                 self.restore_extensions()
             }
             LaneName::Account => self.restore_account(),
-            LaneName::Prompt | LaneName::Cloud => Ok(()),
+            LaneName::Prompt | LaneName::Cloud | LaneName::Engine => Ok(()),
         }
     }
 
@@ -276,7 +276,7 @@ impl DesktopHost {
             .engine
             .as_ref()
             .map_or_else(ShutdownReport::default, |engine| engine.registry().shutdown_and_drain(within));
-        for lane in [LaneName::Host, LaneName::Prompt, LaneName::Account] {
+        for lane in [LaneName::Host, LaneName::Prompt, LaneName::Account, LaneName::Engine] {
             let left = deadline.saturating_duration_since(Instant::now());
             let ended = core.lane(lane).finish_within(left);
             core.absorb_jobs(ended);

@@ -87,7 +87,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     });
     // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
     press(&mut rt1, "settings/followup-steer");
-    press(&mut rt2, "settings/font-size-option#4");
+    press(&mut rt2, "settings/font-size-option#8");
     background.join().unwrap();
     host.reload_settings().unwrap();
     press_only(&mut rt2, "settings/tab-general");
@@ -295,7 +295,7 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt1, "settings/font-size-option#4");
+    press_only(&mut rt1, "settings/font-size-option#8");
     gate.wait_entered();
     // The commit is parked inside storage. Frames, input and reads all go on.
     assert!(!gate.rescued(), "the press waited for the commit");
@@ -336,9 +336,9 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let mut rt = runtime(editor, false);
     press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt, "settings/font-size-option#4");
+    press_only(&mut rt, "settings/font-size-option#8");
     gate.wait_entered();
-    press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/font-size-option#10");
     press_only(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/followup-steer");
     assert!(!gate.rescued(), "a press waited for the commit");

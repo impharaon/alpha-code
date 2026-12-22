@@ -356,7 +356,7 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
         Some(FeatureAction::SetOpenFilesWith(String::new()))
     );
     let appearance = props_for(SettingsSectionTab::Appearance);
-    assert_eq!(choose(&appearance, "settings/font-size", 2), Some(FeatureAction::SetFontSize(14)));
+    assert_eq!(choose(&appearance, "settings/font-size", 6), Some(FeatureAction::SetFontSize(14)));
     assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::Dark)));
     assert_eq!(intent_action(&appearance, UiIntent::Command("settings.fonts.reset")), Some(FeatureAction::ResetFonts));
     let models = props_for(SettingsSectionTab::Models);
@@ -405,20 +405,21 @@ fn a_silenced_sound_cannot_be_rechosen_until_its_switch_is_on() {
 }
 
 #[test]
-fn a_committed_font_size_outside_the_offer_stays_visible_and_chosen() {
+fn every_font_size_from_eight_to_seventy_two_can_be_chosen() {
     let mut props = props(SettingsSectionTab::Appearance);
     props.settings.as_mut().unwrap().appearance.font_size = 17;
     let tree = view(&props);
     let Some(Node::Listbox { choices, .. }) = tree.find("settings/font-size") else { panic!("no font size list") };
-    assert_eq!(choices.len(), crate::FONT_SIZES.len() + 1, "an off-list size is shown");
+    let offered: Vec<ChoiceLabel> = choices.iter().map(|choice| choice.label.clone()).collect();
+    assert_eq!(offered, (8..=72).map(|size: u32| ChoiceLabel::Text(size.to_string())).collect::<Vec<_>>());
     let chosen: Vec<&ChoiceLabel> =
         choices.iter().filter(|choice| choice.selected).map(|choice| &choice.label).collect();
     assert_eq!(chosen, [&ChoiceLabel::Text(String::from("17"))]);
-    // The sizes stay in order, so the off-list size sits between 16 and 18 and picks itself.
-    assert_eq!(
-        intent_action(&props, UiIntent::Choose { listbox: "settings/font-size", index: 5 }),
-        Some(FeatureAction::SetFontSize(17))
-    );
+    let choose = |index| intent_action(&props, UiIntent::Choose { listbox: "settings/font-size", index });
+    for (index, size) in (8..=72).enumerate() {
+        assert_eq!(choose(index), Some(FeatureAction::SetFontSize(size)));
+    }
+    assert_eq!(choose(65), None);
 }
 
 #[test]

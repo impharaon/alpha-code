@@ -81,7 +81,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         ("settings/tab-general", "settings/followup-steer", "settings/tab-memory", "settings/memory-inject"),
         (
             "settings/tab-appearance",
-            "settings/font-size-option#4",
+            "settings/font-size-option#8",
             "settings/tab-memory",
             "settings/memory-max-items-option#2",
         ),

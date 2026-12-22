@@ -897,8 +897,7 @@ fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeCho
         nodes.push(listbox(
             FONT_SIZE_KEY,
             Message::SettingsFontSizeLabel,
-            numbers_with(&FONT_SIZES, Some(size))
-                .into_iter()
+            FONT_SIZES
                 .map(|value| Choice::text("settings/font-size-option", value.to_string(), value == size, true))
                 .collect(),
         ));
@@ -1298,9 +1297,7 @@ fn choose_action(props: &ViewProps, listbox: &str, index: usize) -> Option<Featu
     match listbox {
         FOLLOWUP_KEY => FOLLOWUPS.get(index).copied().map(FeatureAction::SetFollowup),
         TITLEBAR_KEY => TITLEBARS.get(index).copied().map(FeatureAction::SetTitlebar),
-        FONT_SIZE_KEY => {
-            numbers_with(&FONT_SIZES, Some(ui.appearance.font_size)).get(index).copied().map(FeatureAction::SetFontSize)
-        }
+        FONT_SIZE_KEY => FONT_SIZES.into_iter().nth(index).map(FeatureAction::SetFontSize),
         MEMORY_LIMIT_KEY => memory_limits(Some(ui.memory.max_items))
             .get(index)
             .copied()

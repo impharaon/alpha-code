@@ -48,7 +48,7 @@ fn journey(
 
     press(&mut settings_rt, "settings/followup-steer");
     press(&mut settings_rt, "settings/tab-appearance");
-    press(&mut settings_rt, "settings/font-size-option#4");
+    press(&mut settings_rt, "settings/font-size-option#8");
     press(&mut settings_rt, "settings/tab-models");
     press(&mut settings_rt, "settings/new-chat-option#2");
     refresh(&mut models_rt);

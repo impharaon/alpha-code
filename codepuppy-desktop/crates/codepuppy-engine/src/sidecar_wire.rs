@@ -76,6 +76,8 @@ pub mod kind {
     pub const HUB_INSTALL_SUBJECT_REPLY: &str = "codepuppy.hub.install-subject.reply";
     pub const WRITE_SCOPE_REQUEST: &str = "codepuppy.write-scope.request";
     pub const WRITE_SCOPE_REPLY: &str = "codepuppy.write-scope.reply";
+    pub const PACKAGE_MANAGER_REQUEST: &str = "codepuppy.package-manager.request";
+    pub const PACKAGE_MANAGER_REPLY: &str = "codepuppy.package-manager.reply";
     pub const CLOUD_ACCESS_GET: &str = "codepuppy.cloud.access.get";
     pub const CLOUD_ACCESS: &str = "codepuppy.cloud.access";
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
@@ -1066,6 +1068,31 @@ impl HubInstallSubjectReply {
     }
 }
 
+/// What the engine asks before every shell command in its fence: whether the host runs the package
+/// managers of that command outside of it. What it asks for is not modelled here yet.
+#[derive(Deserialize)]
+struct PackageManagerBody {
+    #[serde(rename = "request")]
+    _request: IgnoredMember,
+}
+
+/// Reply to a package-manager request. The engine then runs the command as it is, in its fence; it waits
+/// twenty seconds for a host that says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PackageManagerReply {
+    result: PackageManagerRefusal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct PackageManagerRefusal {
+    ok: bool,
+    error: &'static str,
+}
+
+impl PackageManagerReply {
+    pub const UNAVAILABLE: Self = Self { result: PackageManagerRefusal { ok: false, error: "unavailable" } };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DirectoryAccess {
@@ -1744,6 +1771,7 @@ pub enum RequestMethod {
     HubStatus,
     HubInstallSubject,
     WriteScope,
+    PackageManager,
     CloudAccess,
     CloudCall,
     PackageSource,
@@ -1764,6 +1792,7 @@ pub enum SidecarInbound {
     HubStatus(HubStatusRequest),
     HubInstallSubject(HubInstallSubjectRequest),
     WriteScope(WriteScopeRequest),
+    PackageManager,
     CloudAccess,
     CloudCall(CloudCallRequest),
     PackageSource(NativeFileSync),
@@ -1783,6 +1812,7 @@ impl SidecarInbound {
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
             Self::WriteScope(_) => RequestMethod::WriteScope,
+            Self::PackageManager => RequestMethod::PackageManager,
             Self::CloudAccess => RequestMethod::CloudAccess,
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
@@ -1887,6 +1917,10 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             })
         }
         kind::WRITE_SCOPE_REQUEST => SidecarInbound::WriteScope(family2(control)?),
+        kind::PACKAGE_MANAGER_REQUEST => {
+            let _: PackageManagerBody = family2(control)?;
+            SidecarInbound::PackageManager
+        }
         kind::CLOUD_ACCESS_GET => {
             let _: NoBodyIn = family2(control)?;
             SidecarInbound::CloudAccess
@@ -2061,6 +2095,7 @@ pub enum HostReply {
     HubStatus(HubStatusReply),
     HubInstallSubject(HubInstallSubjectReply),
     WriteScope(WriteScopeReply),
+    PackageManager(PackageManagerReply),
     CloudAccess(CloudAccessReply),
     CloudCall(CloudCallReply),
     PackageSource(NativeFileSyncReply),
@@ -2078,6 +2113,7 @@ impl HostReply {
             Self::HubStatus(_) => RequestMethod::HubStatus,
             Self::HubInstallSubject(_) => RequestMethod::HubInstallSubject,
             Self::WriteScope(_) => RequestMethod::WriteScope,
+            Self::PackageManager(_) => RequestMethod::PackageManager,
             Self::CloudAccess(_) => RequestMethod::CloudAccess,
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
@@ -2183,6 +2219,7 @@ pub fn send_reply(
         HostReply::HubStatus(body) => family2_reply(mux, &ticket, kind::HUB_STATUS_REPLY, body),
         HostReply::HubInstallSubject(body) => family2_reply(mux, &ticket, kind::HUB_INSTALL_SUBJECT_REPLY, body),
         HostReply::WriteScope(body) => family2_reply(mux, &ticket, kind::WRITE_SCOPE_REPLY, body),
+        HostReply::PackageManager(body) => family2_reply(mux, &ticket, kind::PACKAGE_MANAGER_REPLY, body),
         HostReply::CloudAccess(body) => family2_reply(mux, &ticket, kind::CLOUD_ACCESS, body),
         HostReply::CloudCall(body) => family2_reply(mux, &ticket, kind::CLOUD_CALL_REPLY, body),
         HostReply::PackageSource(body) => {

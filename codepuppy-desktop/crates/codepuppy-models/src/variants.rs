@@ -16,6 +16,7 @@ use std::fmt;
 
 use codepuppy_contracts::models::ReasoningVariantId;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde::ser::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 /// The JSON type a reasoning scalar must have.
@@ -115,6 +116,43 @@ impl<'de> Deserialize<'de> for VariantTable {
         }
         deserializer.deserialize_map(Entries)
     }
+}
+
+impl VariantTable {
+    /// The table `variants` are decoded from: with what was kept of them, in their order.
+    pub fn of(variants: &[ReasoningVariant]) -> Self {
+        Self(
+            variants.iter().map(|variant| (variant.id.as_str().to_owned(), options_object(&variant.options))).collect(),
+        )
+    }
+}
+
+impl Serialize for VariantTable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, options)| (name, options)))
+    }
+}
+
+/// `options` as a catalog writes them.
+fn options_object(options: &VariantOptions) -> Value {
+    let object = |kept: &ReasoningObject| -> Value {
+        let value = |scalar: &ReasoningScalar| match scalar {
+            ReasoningScalar::Text(text) => Value::from(text.as_str()),
+            ReasoningScalar::Flag(flag) => Value::from(*flag),
+            ReasoningScalar::Count(count) => Value::from(*count),
+        };
+        kept.iter().map(|(key, scalar)| ((*key).to_owned(), value(scalar))).collect::<Map<_, _>>().into()
+    };
+    let mut written = Map::new();
+    if let Some(effort) = &options.reasoning_effort {
+        written.insert(EFFORT_KEY.to_owned(), Value::from(effort.as_str()));
+    }
+    for (name, kept) in VARIANT_REASONING_OBJECTS.into_iter().zip([&options.reasoning, &options.thinking]) {
+        if !kept.is_empty() {
+            written.insert(name.to_owned(), object(kept));
+        }
+    }
+    written.into()
 }
 
 /// Why a variant table is not acceptable.

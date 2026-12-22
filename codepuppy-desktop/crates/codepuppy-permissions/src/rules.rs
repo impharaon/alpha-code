@@ -822,6 +822,14 @@ impl CapabilityRulesDocument {
         self.grants_for(partition).iter().cloned().map(CapabilityRule::from).collect()
     }
 
+    /// Whether the user allowed this very call for good in `partition`: what "always" saves for it is
+    /// saved there. A wider grant somebody wrote by hand answers nothing here.
+    pub fn remembers(&self, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
+        let Some(command) = shell_command(facts) else { return false };
+        let same = |grant: &CapabilityGrant| grant.exact && grant.key() == (SHELL_ACTION, command.as_str());
+        self.grants_for(partition).iter().any(same)
+    }
+
     /// Saves a rule the document can state — an `allow` of one [`PolicySelector::Capability`]
     /// grant, not bound to a binding — replacing the partition's grant of the same action and
     /// resource. Anything else is refused with [`RulesDocumentError::NotPersistable`]: saving a

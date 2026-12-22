@@ -22,6 +22,7 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
 };
+use codepuppy_permissions::fingerprint::ApprovalFacts;
 use codepuppy_permissions::rules::{
     AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, WorkspacePartition,
 };
@@ -146,6 +147,13 @@ pub fn partition_of(scope: &ApprovalScope, account: Option<&AccountId>) -> Optio
         None => AccountPartition::Anonymous,
     };
     Some(PolicyPartition { account, workspace })
+}
+
+/// Whether the user allowed the call `facts` state for good in `partition`. A document this build
+/// cannot read allows nothing: the user is asked.
+pub fn is_remembered(stores: &PolicyJsonStores, partition: &PolicyPartition, facts: &ApprovalFacts) -> bool {
+    let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::CapabilityRules) else { return false };
+    CapabilityRulesDocument::decode(&bytes).is_ok_and(|document| document.remembers(partition, facts))
 }
 
 /// Saves `rules` in `partition` of the V1 capability rules document, in the bytes V1 writes. A

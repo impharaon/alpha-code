@@ -13,39 +13,42 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
+use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
     CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialUse, CredentialsSnapshot, CredentialsTable,
     ExtPluginPaths, FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice,
     HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, PackageManagerEnvironment, PinnedFileFailure, PinnedFileResult, PlatformBootstrap,
-    ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply,
-    WriteScopeResult, WriteScopeUnavailable,
+    NativeFileSyncReply, PackageManagerEnvironment, PackageManagerReply, PinnedFileFailure, PinnedFileResult,
+    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
+    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
     EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
-    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
-    SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine, prepare_engine_directory,
-    resolve_engine_storage,
+    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
+    ProjectionOutcome, SidecarCall, SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine,
+    prepare_engine_directory, project_user_engine_config, resolve_engine_storage,
 };
+use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_models::byok_adapter;
+use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
 use codepuppy_platform::{
     HostTarget, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
     prepare_channel_root, xdg_environment,
 };
 use codepuppy_session::timeline::HistorySnapshot;
-use codepuppy_storage::{PolicyJsonStores, relative_path, resolve_data_layout};
+use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
+use serde::Serialize;
 
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
@@ -239,6 +242,7 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         SidecarInbound::WriteScope(_) => HostReply::WriteScope(WriteScopeReply {
             result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
         }),
+        SidecarInbound::PackageManager => HostReply::PackageManager(PackageManagerReply::UNAVAILABLE),
         SidecarInbound::CloudAccess => {
             HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
         }
@@ -313,6 +317,7 @@ pub struct ManagedEngineActivator {
     layout: ResolvedDataLayout,
     storage: EngineStorageSet,
     policy: PolicyJsonStores,
+    user_config: EngineConfigFiles,
     config: ManagedEngineConfig,
     /// The installation the application was packaged with, for a data root that carries none.
     packaged: Option<EngineInstall>,
@@ -368,6 +373,14 @@ struct Plan {
     /// `None` where this system has no fence.
     fence: Option<WriteFence>,
     pinned: PinnedFiles,
+}
+
+/// The models an engine is started with (`codepuppy-applied-catalog.json`). Of the direct providers it
+/// takes those it was built with, as this document names none.
+#[derive(Serialize)]
+struct AppliedCatalog<P> {
+    generation: u64,
+    platform: Option<P>,
 }
 
 /// The directories one engine works in, as they really are.
@@ -439,6 +452,7 @@ impl ManagedEngineActivator {
             desk,
             storage: resolve_engine_storage(&layout, roots, None)?,
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
+            user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             layout,
             config,
             packaged: None,
@@ -485,6 +499,41 @@ impl ManagedEngineActivator {
             workspace: directory(&home.join(USER_WORKSPACE))?,
             home,
         })
+    }
+
+    /// Hands the user's own configuration to the engine of `purpose`, which reads a copy of it. One that
+    /// is broken leaves the copy of the last one that was not.
+    fn hand_over_user_config(&self, purpose: EnginePurpose) -> Result<(), StartFailure> {
+        match project_user_engine_config(&self.user_config, purpose, None).outcome {
+            ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
+            ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
+                Ok(())
+            }
+        }
+    }
+
+    /// Writes the platform's models as the engine of `generation` gets to know them. An engine reads them
+    /// as it starts, from a copy of its own: the kept catalog may be replaced by a fetch meanwhile
+    /// (`pinAppliedCatalog` of `codepuppy-live-allowlist.ts`). Without a catalog it knows none of them; the
+    /// providers it comes with are its own.
+    fn pin_catalog(&self, generation: EngineGeneration) -> Result<(), StartFailure> {
+        let kept = self.layout.path(LayoutKey::LiveModels);
+        let catalog = match read_raw(kept) {
+            Ok(RawReadOutcome::Bytes(bytes)) => {
+                std::str::from_utf8(&bytes).ok().and_then(|text| decode_model_catalog_v4(text).ok())
+            }
+            Ok(RawReadOutcome::Missing) | Err(_) => None,
+        };
+        // It is written once, when it was fetched.
+        let written = kept.metadata().and_then(|file| file.modified()).ok();
+        let fetched = written.and_then(|at| i64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok());
+        let fetched = format_iso_utc(UtcTimestamp::from_epoch_millis(fetched.unwrap_or_default()));
+        let platform = catalog.as_ref().map(|catalog| applied_platform_catalog(catalog, &fetched));
+        let unwritten = || StartFailure::clean("engine-catalog-unwritable");
+        let applied = serde_json::to_vec(&AppliedCatalog { generation: generation.get(), platform });
+        let (path, hardening) = (self.layout.path(LayoutKey::AppliedCatalog), &PlatformWriteHardening);
+        write_durable(path, &applied.map_err(|_| unwritten())?, Confidentiality::Ordinary, hardening)
+            .map_err(|_| unwritten())
     }
 
     /// The Seatbelt profile of an engine: it writes its own storage, its scratch folder, the user's
@@ -709,6 +758,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let Plan { spec, given, fence, pinned } = self.plan(start)?;
+        self.hand_over_user_config(start.purpose)?;
+        self.pin_catalog(start.generation)?;
         // Preparing it took a while.
         self.models_of(start.account_epoch)?;
         // It asks its host while it starts already.

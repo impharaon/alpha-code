@@ -66,7 +66,7 @@ impl HostCore {
     }
 
     /// Shows the connections the egress proxy holds now in every chat on screen, takes back the cards
-    /// of those that no longer wait, and answers what the user allowed for the session already. While
+    /// of those that no longer wait, and answers what the user allowed for longer already. While
     /// a decision is on its way the desk is its own: the next poll looks again.
     fn follow_desk(&mut self) {
         if self.tasks.pending() > 0 {
@@ -75,17 +75,17 @@ impl HostCore {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref());
         let shown: BTreeSet<SessionId> = chats.filter_map(|chat| chat.session.clone()).collect();
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
-        let (changed, covered) = {
+        let (changed, answered) = {
             let mut desk = self.desk();
-            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.covered_by_session(clock.as_ref()))
+            (desk.follow_held(&shown, &fence, clock.as_ref()), desk.answered_before(clock.as_ref()))
         };
         if changed {
             self.publish_approvals();
             self.generation += 1;
         }
-        if let Some(target) = covered {
+        if let Some((target, choice)) = answered {
             // A lane that cannot take it now leaves the card, and the next poll tries again.
-            self.submit_decision(None, target, ApprovalChoice::UnderSession).ok();
+            self.submit_decision(None, target, choice).ok();
         }
     }
 

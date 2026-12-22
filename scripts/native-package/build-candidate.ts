@@ -91,8 +91,11 @@ const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" en
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 const git = (...args: string[]) => run("git", args, repository).trim()
 
-/** The release build of the desktop for `channel`, with the folders of this machine left out of it. */
-async function buildDesktop(channel: Channel, target: string) {
+/**
+ * Runs `cargo <command>` as the desktop of `channel` is released, with the folders of this machine left out of what it makes, and
+ * returns what it printed.
+ */
+async function cargoRelease(command: string[], channel: Channel, target: string) {
   const [cargoHome, rustupHome] = [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), process.env.RUSTUP_HOME ?? join(homedir(), ".rustup")]
   // The last matching prefix counts, so the widest comes first.
   const folders = [[homedir(), "/home"], [rustupHome, "/rustup"], [cargoHome, "/cargo"], [target, "/target"], [repository, "/source"]] as const
@@ -106,10 +109,27 @@ async function buildDesktop(channel: Channel, target: string) {
   }
   // One machine-wide build at a time, where the machine has a gate for that.
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
-  const build = ["cargo", "build", "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", EXECUTABLE]
-  const child = Bun.spawn([...gate, ...build], { cwd: repository, env, stdout: "inherit", stderr: "inherit" })
-  if ((await child.exited) !== 0) throw new Error("the desktop did not build")
+  const build = ["cargo", ...command, "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", EXECUTABLE]
+  const child = Bun.spawn([...gate, ...build], { cwd: repository, env, stdout: "pipe", stderr: "inherit" })
+  const [printed, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
+  if (code !== 0) throw new Error(`cargo ${command[0]} did not build the desktop`)
+  return printed
+}
+
+async function buildDesktop(channel: Channel, target: string) {
+  await cargoRelease(["build"], channel, target)
   return join(target, "release", EXECUTABLE)
+}
+
+/** Builds the test program `name` over the same release build of the desktop a candidate of `channel` carries. */
+export async function buildReleaseTest(name: string, channel: Channel) {
+  const target = resolve(process.env.CARGO_TARGET_DIR ?? join(workspace, "target"))
+  if (!relative(repository, target).startsWith("..")) throw new Error("CARGO_TARGET_DIR lies in the repository")
+  const printed = await cargoRelease(["test", "--no-run", "--test", name, "--message-format=json"], channel, target)
+  const built = printed.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line))
+  const program = built.find((made) => made.reason === "compiler-artifact" && made.target.name === name && made.executable)
+  if (!program) throw new Error(`cargo built no ${name}`)
+  return program.executable as string
 }
 
 /** What macOS says about the signature. A tool that refuses answers with a failure, which is an answer here. */

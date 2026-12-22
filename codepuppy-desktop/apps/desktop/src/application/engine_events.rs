@@ -289,9 +289,12 @@ impl HostCore {
         let origin = self.approval_origin(&asked.session, facts.workspace_directory.as_ref());
         let (request, session) = (asked.request.clone(), asked.session.clone());
         let (fence, clock) = (self.fence(), Arc::clone(&self.clock));
+        let account = self.account.host.as_ref().and_then(|account| account.service.snapshot().account.clone());
+        let policy = self.approvals.policy.clone();
         Some(Box::new(move |desk| {
             desk.ask(request.clone(), session, facts, title, fence, clock.as_ref())?;
             desk.bind_origin(&request, origin);
+            desk.look_up_rule(&request, account.as_ref(), &policy);
             Ok(())
         }))
     }
@@ -579,7 +582,9 @@ mod tests {
 
     /// An application whose engine is `engine`, started when it is first needed.
     fn application(name: &str, engine: &Arc<Engine>) -> DesktopHost {
-        let folder = std::env::temp_dir().join(format!("cp-engine-events-{name}"));
+        // What an earlier run of the test kept, like a rule, is not of this one.
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        let folder = std::env::temp_dir().join(format!("cp-engine-events-{started}-{name}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
         let mut environment = crate::HostEnvironment::system(|_| None);
@@ -702,6 +707,17 @@ mod tests {
 
     /// The engine asks to run `action` in `session`, for the tool call `call` if it names one.
     fn ask(host: &DesktopHost, engine: &Engine, request: &str, action: &str, call: Option<&str>) {
+        ask_for(host, engine, request, (action, "*"), call);
+    }
+
+    /// The same for one `resource` of the action.
+    fn ask_for(
+        host: &DesktopHost,
+        engine: &Engine,
+        request: &str,
+        (action, resource): (&str, &str),
+        call: Option<&str>,
+    ) {
         let core = host.core.borrow();
         engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
             request: ApprovalRequestId::new(request).unwrap(),
@@ -709,7 +725,7 @@ mod tests {
             fence: core.fence(),
             directory: Ok(core.workspace.service.snapshot().open[0].directory.clone()),
             action: action.to_owned(),
-            resources: vec![String::from("*")],
+            resources: vec![resource.to_owned()],
             source: call
                 .map(|call| ApprovalSource { message: MessageId::new("msg_1").unwrap(), call: call.to_owned() }),
             metadata: serde_json::Value::Null,
@@ -781,6 +797,30 @@ mod tests {
             let asked = asked.iter().find(|pending| pending.request.as_str() == request).unwrap();
             let expected = class.map_or(ApprovalAction::Tool, |class| ApprovalAction::ComputerUse { class });
             assert_eq!(asked.facts.action, expected, "{action} {call:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_allowed_for_good_is_not_asked_about_again_and_no_other_one_is_allowed_with_it() {
+        let (host, engine, window) = chat("command-rule");
+        let answered = || engine.answers.lock().unwrap().iter().map(|(request, _)| request.clone()).collect::<Vec<_>>();
+        let waits = || host.pending_approvals().iter().map(|card| card.request.to_string()).collect::<Vec<_>>();
+        ask_for(&host, &engine, "per_1", ("shell", "cargo test"), None);
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        ask_for(&host, &engine, "per_2", ("shell", "cargo test"), None);
+        assert_eq!((answered(), waits()), (vec!["per_1".to_owned()], vec!["per_2".to_owned()]), "once is once");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+
+        ask_for(&host, &engine, "per_3", ("shell", "cargo test"), None);
+        assert_eq!((answered(), waits()), (["per_1", "per_2", "per_3"].map(str::to_owned).to_vec(), Vec::new()));
+        for (request, other) in [("per_4", "cargo test --release"), ("per_5", "cargo *")] {
+            ask_for(&host, &engine, request, ("shell", other), None);
+            assert_eq!((answered().len(), waits()), (3, vec![request.to_owned()]), "{other}");
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            engine.answers.lock().unwrap().pop();
         }
     }
 

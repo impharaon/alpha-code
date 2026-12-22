@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::models::{ModelId, ProviderId};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::error::Category;
 
@@ -304,6 +304,49 @@ struct WireDisplay {
     variants: Option<VariantTable>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppliedPlatform {
+    fetched_at: String,
+    edition: String,
+    pricing_basis_model_id: String,
+    models: Vec<AppliedModel>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppliedModel {
+    id: String,
+    provider: String,
+    min_plan: &'static str,
+    pricing: Option<AppliedPricing>,
+    display: AppliedDisplay,
+    limits: AppliedLimits,
+    image_input: bool,
+}
+
+#[derive(Serialize)]
+struct AppliedPricing {
+    input: f64,
+    output: f64,
+}
+
+#[derive(Serialize)]
+struct AppliedDisplay {
+    name: String,
+    brand: String,
+    reasoning: bool,
+    web: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variants: Option<VariantTable>,
+}
+
+#[derive(Serialize)]
+struct AppliedLimits {
+    context: u64,
+    output: u64,
+}
+
 /// Only the generation, read before the shape so an older document is named as such.
 #[derive(Deserialize)]
 struct WireGeneration {
@@ -463,6 +506,39 @@ fn is_utc_timestamp(text: &str) -> bool {
 }
 
 // ── decoders ────────────────────────────────────────────────────────────────────────────────
+
+/// The platform's part of the catalog an engine reads as it starts (`CatalogSnapshot` of
+/// `codepuppy-live-allowlist.ts`): `catalog` as it was fetched at `fetched_at`, an ISO time.
+pub fn applied_platform_catalog(catalog: &PlatformCatalogV4, fetched_at: &str) -> impl Serialize {
+    let model = |model: &PlatformModelV4| AppliedModel {
+        id: model.id.as_str().to_owned(),
+        provider: model.vendor.clone(),
+        min_plan: match model.min_plan {
+            MinPlan::Free => "free",
+            MinPlan::Member => "member",
+        },
+        // The decoder has a multiplier for every model.
+        pricing: catalog.pricing.multipliers.get(&model.id).map(|pair| AppliedPricing {
+            input: f64::from(pair.input_tenths) / 10.0,
+            output: f64::from(pair.output_tenths) / 10.0,
+        }),
+        display: AppliedDisplay {
+            name: model.display_name.clone(),
+            brand: model.brand.clone(),
+            reasoning: model.reasoning_badge,
+            web: model.web_badge,
+            variants: (!model.variants.is_empty()).then(|| VariantTable::of(&model.variants)),
+        },
+        limits: AppliedLimits { context: model.limits.context_window, output: model.limits.max_output_tokens },
+        image_input: model.capabilities.image_input,
+    };
+    AppliedPlatform {
+        fetched_at: fetched_at.to_owned(),
+        edition: catalog.edition.clone(),
+        pricing_basis_model_id: catalog.pricing.basis_model_id.as_str().to_owned(),
+        models: catalog.models.iter().map(model).collect(),
+    }
+}
 
 /// Decodes a `ModelCatalogV4` response body (Postel read).
 pub fn decode_model_catalog_v4(text: &str) -> Result<PlatformCatalogV4, CatalogWireError> {

@@ -348,9 +348,15 @@ impl BrowserOpener for RecordingBrowser {
 pub struct CountingKeys {
     keys: InMemoryMasterKeyStore,
     pub asked: AtomicUsize,
+    /// It holds the same key in every process, as the key store of one computer does.
+    lasting: bool,
 }
 
 impl CountingKeys {
+    pub fn lasting() -> Self {
+        Self { lasting: true, ..Self::default() }
+    }
+
     pub fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
@@ -359,11 +365,17 @@ impl CountingKeys {
 impl MasterKeyStore for CountingKeys {
     fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.lasting {
+            return self.keys.load_or_create_key(label, &CountingSecrets::default()).map(Some);
+        }
         self.keys.load_key(label)
     }
 
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.lasting {
+            return self.keys.load_or_create_key(label, &CountingSecrets::default());
+        }
         self.keys.load_or_create_key(label, source)
     }
 }

@@ -269,6 +269,10 @@ impl HostCore {
             if let Some(engine) = &self.server.engine {
                 engine.account_changed(snapshot.epoch);
             }
+            // The start an open picker waits for was among them.
+            if self.windows.values().any(|state| state.summary.picker_open) {
+                self.discover_models();
+            }
             self.cloud.retain_consents(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
             // Runs not read yet are fenced when they are.

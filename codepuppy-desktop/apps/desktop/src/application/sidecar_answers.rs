@@ -238,6 +238,7 @@ impl SidecarAnswers {
             SidecarInbound::CloudAccess => HostReply::CloudAccess(self.cloud.access(engine.account_epoch)),
             SidecarInbound::CloudCall(request) => HostReply::CloudCall(self.cloud_call(admitted, engine, request)),
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::PackageManager
             | SidecarInbound::Ready(_)
             | SidecarInbound::Heartbeat(_)
             | SidecarInbound::FatalStartup(_)

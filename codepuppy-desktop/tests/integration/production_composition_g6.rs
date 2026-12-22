@@ -829,6 +829,10 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ensure(11, "model/any/changed"),
         ensure(12, "model/any/absent"),
         ensure(13, "model/any/unheard-of"),
+        of("codepuppy.package-manager.request", 14, json!({ "request": { "op": "authorize", "input": {
+            "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
+            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [],
+        } } })),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
             "entryId": PLUGIN_ENTRY, "directory": folder,
@@ -916,6 +920,9 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
         assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
     }
+    let unserved = json!({ "type": "codepuppy.package-manager.reply", "id": 14,
+        "result": { "ok": false, "error": "unavailable" } });
+    assert_eq!(answer(14), &unserved, "the engine runs the command in its fence at once");
     let begun = told.iter().find(|reply| reply["type"] == "host-code.begin.reply").unwrap();
     assert_eq!((&begun["requestId"], &begun["result"]["ok"]), (&json!("begin-1"), &json!(true)), "{begun}");
     let last = outside.http.sent().pop().unwrap();

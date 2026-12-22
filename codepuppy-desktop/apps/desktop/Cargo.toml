@@ -127,3 +127,7 @@ path = "../../tests/scenarios/hc05_full_journey.rs"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "t22_candidate_journey"
+path = "../../tests/scenarios/t22_candidate_journey.rs"

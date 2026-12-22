@@ -286,6 +286,28 @@ fn unknown_registrations_are_discovered_by_starting_the_engine_and_counted_as_th
     assert_eq!(separate.get(&ActivationReason::CapabilityDiscovery), Some(&1));
 }
 
+/// The sign-in ends the start an open picker waits for, which was made for nobody signed in.
+#[test]
+fn a_picker_that_waits_for_the_models_gets_them_although_the_account_changes_meanwhile() {
+    let root = TempRoot::new("c4-discover-account", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[(PLATFORM, "fable")]);
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let gate = outside.engine.hold_starts();
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    gate.wait_entered(1);
+    sign_in(&host, &outside, window, "acct_c4");
+    gate.open();
+    poll_until(
+        &host,
+        "the models",
+        |host| matches!(host.models_snapshot().engine.facts, EngineModelFacts::Ready(ref models) if models.len() == 1),
+    );
+    assert_eq!(host.runtime_diagnostics().separate_activations().get(&ActivationReason::CapabilityDiscovery), Some(&2));
+}
+
 #[test]
 fn an_automation_runs_on_its_own_engine_and_one_that_does_not_start_leaves_no_run() {
     let root = TempRoot::new("c4-automation", BuildChannel::Dev);

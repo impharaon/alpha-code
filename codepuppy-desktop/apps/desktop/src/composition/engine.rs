@@ -396,8 +396,11 @@ impl Generations {
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
         // Held while writing, so an engine that is lost right now is not kept as the running one.
         let instances = self.instances();
-        if instances.get(&generation).is_some_and(|instance| !instance.lost) {
-            *self.interactive() = Some((generation, facts));
+        let mut interactive = self.interactive();
+        // A start that was given up may still come up after the one that took its place.
+        let superseded = interactive.as_ref().is_some_and(|(held, _)| *held > generation);
+        if !superseded && instances.get(&generation).is_some_and(|instance| !instance.lost) {
+            *interactive = Some((generation, facts));
         }
     }
 

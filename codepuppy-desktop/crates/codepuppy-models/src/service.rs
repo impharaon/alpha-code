@@ -106,13 +106,13 @@ impl ModelsService {
         &self.snapshot
     }
 
-    /// A changed endpoint list was saved while `engine`, if any, had started: an engine reads the list
-    /// when it starts, so this one goes on with the endpoints as they were.
-    pub const fn endpoints_saved_after(&mut self, engine: Option<LeaseGeneration>) {
+    /// A changed endpoint list or platform catalog was saved while `engine`, if any, had started: an
+    /// engine reads them when it starts, so this one goes on with the models as they were.
+    pub const fn models_saved_after(&mut self, engine: Option<LeaseGeneration>) {
         self.outdated_engine = engine;
     }
 
-    /// The engine that does not know the custom endpoints as they are now. A later one does.
+    /// The engine that does not know the models as they are now. A later one does.
     pub const fn outdated_engine(&self) -> Option<LeaseGeneration> {
         self.outdated_engine
     }

@@ -473,9 +473,9 @@ impl HostCore {
         turns || self.prompts.pending() > 0 || !self.server.starting.is_empty()
     }
 
-    /// Stops the engine when it still has the custom endpoints as they were before the user changed
-    /// them, so that the request at hand starts one that has them as they are. An engine at work goes
-    /// on; the first request after its work replaces it.
+    /// Stops the engine when it still has the models as they were before the user changed the custom
+    /// endpoints or the platform its offer, so that the request at hand starts one that has them as they
+    /// are. An engine at work goes on; the first request after its work replaces it.
     fn retire_outdated_engine(&self) {
         let (Some(engine), Some(outdated)) = (&self.server.engine, self.models.outdated_engine()) else { return };
         if self.engine_at_work() {
@@ -575,12 +575,17 @@ impl HostCore {
         if known {
             self.forget_removed_keys(&before, &list);
             if models_binding::document_of(&before) != models_binding::document_of(&list) {
-                let engine = self.interactive_engine().map(|(_, generation)| generation);
-                self.models.endpoints_saved_after(engine);
+                self.outdate_engine();
             }
         }
         // A validated list always replaces the one before.
         self.models.apply(ModelsCommand::CustomProvidersChanged(list)).ok();
+    }
+
+    /// The models on disk are others than those an engine that runs now has read.
+    fn outdate_engine(&mut self) {
+        let engine = self.interactive_engine().map(|(_, generation)| generation);
+        self.models.models_saved_after(engine);
     }
 
     /// Reads what is stored about models here: the custom endpoint document and the platform catalog.
@@ -598,8 +603,8 @@ impl HostCore {
         self.take_custom_document(self.custom.store.read_document());
     }
 
-    /// Where the platform catalog is kept between runs, as the platform sent it. The engine's own
-    /// snapshot of it is another file with another format.
+    /// Where the platform catalog is kept between runs, as the platform sent it. What an engine reads
+    /// of it is another file, which its activator writes as it starts.
     fn platform_catalog_path(&self) -> PathBuf {
         self.app.wiper.root().join(codepuppy_storage::relative_path(LayoutKey::LiveModels))
     }
@@ -627,9 +632,17 @@ impl HostCore {
         let platform = platform_catalog(bytes)?;
         let (path, bytes) = (self.platform_catalog_path(), bytes.to_vec());
         self.submit_lane_work(None, LaneName::Host, move || {
+            let kept = matches!(codepuppy_storage::read_raw(&path), Ok(RawReadOutcome::Bytes(kept)) if kept == bytes);
             // A catalog that could not be kept is fetched again; the file before stays whole.
-            codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
-            Box::new(|_, _, _| None)
+            let written = !kept
+                && codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening)
+                    .is_ok();
+            Box::new(move |core, _, _| {
+                if written {
+                    core.outdate_engine();
+                }
+                None
+            })
         })?;
         self.take_platform_catalog(platform);
         self.generation += 1;

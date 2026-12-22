@@ -1074,6 +1074,12 @@ impl ExtensionsHost {
         Ok(self.existing()?.map(|db| db.is_tombstoned(id)).transpose()?.unwrap_or(false))
     }
 
+    /// Writes a consistent copy of the open ledger into the backups folder of its data root and says
+    /// where it is, or `None` when this data root has no ledger yet.
+    pub fn back_up(&self, at: UtcTimestamp) -> Result<Option<PathBuf>, CustomizationError> {
+        Ok(self.existing()?.map(|db| db.backup(at)).transpose()?)
+    }
+
     fn trust_of(&self, package: &LedgerPackage) -> ProjectTrustState {
         let InstallScope::Project { project_id } = &package.key.scope else { return ProjectTrustState::NotRequired };
         match self.committed.trust.get(project_id) {

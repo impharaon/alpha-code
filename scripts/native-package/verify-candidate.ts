@@ -41,8 +41,8 @@ const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifes
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
-const problems: string[] = []
-const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
+export const problems: string[] = []
+export const expect = (holds: unknown, problem: string) => void (holds || problems.push(problem))
 
 /** Every library a Mach-O file of the bundle loads. */
 function linked(files: readonly BundleFile[], bundle: string) {
@@ -98,7 +98,7 @@ interface Seen {
 }
 
 /** Watches everything that runs out of `folder` or descends from it: its programs, variables and open files. */
-function watch(folder: string) {
+export function watch(folder: string) {
   const seen = new Map<number, Seen>()
   const [opened, environments] = [new Set<string>(), new Map<number, string>()]
   const processes = () => {
@@ -176,7 +176,7 @@ function olderClient(home: string, channel: Channel) {
 }
 
 /** Reports what a watched run touched that is not its own. */
-function foreign(what: string, watched: Watched, folder: string, developer: readonly string[]) {
+export function foreign(what: string, watched: Watched, folder: string, developer: readonly string[]) {
   const electron = [...watched.seen.map((one) => one.program), ...watched.opened].filter((name) => /Electron|app\.asar|Chromium/i.test(name))
   const developerFiles = watched.opened.filter((path) => developer.some((home) => path === home || path.startsWith(`${home}/`)))
   const variables = watched.environments.filter((line) => /ELECTRON_RUN_AS_NODE=/.test(line) || developer.some((home) => line.includes(home)))

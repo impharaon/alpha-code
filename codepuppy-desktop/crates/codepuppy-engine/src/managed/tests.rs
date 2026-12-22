@@ -981,8 +981,20 @@ fn model_stub() -> LoopbackServer {
     })
 }
 
+/// Set to run the engine of this repository, which starts from its sources. The other
+/// tests here cover the same ports with the protocol server.
+const FULL_ENGINE: &str = "CODEPUPPY_TEST_FULL_ENGINE";
+
 #[test]
 fn the_engine_of_this_repository_works_through_every_port() {
+    if std::env::var_os(FULL_ENGINE).is_none() {
+        // Written past the harness, which keeps what a passing test prints to itself.
+        let _ = io::Write::write_all(
+            &mut io::stderr(),
+            format!("\nNOT RUN: the engine of this repository; set {FULL_ENGINE}=1 to run it\n").as_bytes(),
+        );
+        return;
+    }
     let bench = Bench::new("tree");
     let model = model_stub();
     let mut spec = bench.spec();

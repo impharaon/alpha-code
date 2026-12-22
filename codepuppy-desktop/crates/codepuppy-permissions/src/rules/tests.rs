@@ -602,16 +602,17 @@ fn only_a_grant_v1_can_state_is_saved() {
     assert_eq!(document.upsert(&mine, grant("shell", "*", true)), Ok(()));
 }
 
-fn shell(pieces: &[&str]) -> ApprovalFacts {
+/// A shell call as the engine states it: one resource for each command of the line.
+fn shell(commands: &[&str]) -> ApprovalFacts {
     ApprovalFacts {
         canonical_tool_id: tool("builtin:shell"),
-        ..facts(ApprovalAction::Shell { program: pieces.first().copied().unwrap_or_default().to_owned() }, pieces)
+        ..facts(ApprovalAction::Shell { program: commands.first().copied().unwrap_or_default().to_owned() }, commands)
     }
 }
 
 #[test]
 fn allowing_a_command_always_allows_that_command_and_nothing_else() {
-    let cargo_test = shell(&["cargo", "test"]);
+    let cargo_test = shell(&["cargo test"]);
     let rules = persistable_rules_for_call(&cargo_test, saved()).unwrap();
     assert_eq!(rules, [grant("shell", "cargo test", true)]);
 
@@ -628,12 +629,9 @@ fn allowing_a_command_always_allows_that_command_and_nothing_else() {
         case.verdict(&cargo_test),
         PolicyVerdict::Allow(AllowBasis::Rule { layer: RuleLayer::Project, selector: PolicySelector::Capability(_) })
     ));
-    for other in [
-        shell(&["rm", "-rf", "/"]),
-        shell(&["cargo", "test", "&&", "rm", "-rf", "/"]),
-        shell(&["cargo", "test", "--lib"]),
-        shell(&["cargo"]),
-    ] {
+    for other in
+        [shell(&["rm -rf /"]), shell(&["cargo test", "rm -rf /"]), shell(&["cargo test --lib"]), shell(&["cargo"])]
+    {
         assert_eq!(case.verdict(&other), PolicyVerdict::Ask(AskBasis::TierDefault), "{other:?}");
     }
     // A call that is not a command reaches no grant of `shell`, and has no grant of its own.
@@ -642,11 +640,11 @@ fn allowing_a_command_always_allows_that_command_and_nothing_else() {
         assert_eq!(persistable_rules_for_call(&call, saved()), Err(RulesDocumentError::NotPersistable), "{call:?}");
     }
     // The saved command is read literally: a `*` in it is not a wildcard.
-    let glob_command = shell(&["rm", "*.log"]);
+    let glob_command = shell(&["rm *.log"]);
     let literal = persistable_rules_for_call(&glob_command, saved()).unwrap();
     let case = Case { project: LayerView::Rules(&literal), ..Case::new(TierMode::RequestApproval) };
     assert!(matches!(case.verdict(&glob_command), PolicyVerdict::Allow(AllowBasis::Rule { .. })));
-    assert_eq!(case.verdict(&shell(&["rm", "important.log"])), PolicyVerdict::Ask(AskBasis::TierDefault));
+    assert_eq!(case.verdict(&shell(&["rm important.log"])), PolicyVerdict::Ask(AskBasis::TierDefault));
     // A user's deny of the command still outranks the saved grant.
     let deny = [CapabilityRule { effect: RuleEffect::Deny, ..grant("shell", "cargo *", false) }];
     let case = Case { session: &deny, project: LayerView::Rules(&saved_rules), ..Case::new(TierMode::RequestApproval) };
@@ -654,4 +652,51 @@ fn allowing_a_command_always_allows_that_command_and_nothing_else() {
         case.verdict(&cargo_test),
         PolicyVerdict::Deny(DenyReason::Rule { layer: RuleLayer::Session, .. })
     ));
+}
+
+/// The first two are what `ShellParse.scan` of the pinned engine makes of `echo hello pwd` and of
+/// `echo hello && pwd`. Joined with a space they are the same text.
+#[test]
+fn a_call_allowed_for_good_allows_no_other_split_or_order_of_the_same_words() {
+    let calls: [&[&str]; 9] = [
+        &["echo hello pwd"],
+        &["echo hello", "pwd"],
+        &["echo", "hello pwd"],
+        &["pwd", "echo hello"],
+        &["echo hello", "pwd", "pwd"],
+        &["echo hello"],
+        // One command each, whose text reads like a list of commands.
+        &[r#"["echo hello","pwd"]"#],
+        &[r#"["echo hello pwd"]"#],
+        &[r#"[ "echo hello", "pwd" ]"#],
+    ];
+    let mine = partition("acct:abc", Some("prj_1"));
+    for saved_call in calls {
+        let mut document = CapabilityRulesDocument::default();
+        for rule in persistable_rules_for_call(&shell(saved_call), saved()).unwrap() {
+            document.upsert(&mine, rule).unwrap();
+        }
+        let document = CapabilityRulesDocument::decode(&document.encode().unwrap()).unwrap();
+        let rules = document.rules_for(&mine);
+        let case = Case { project: LayerView::Rules(&rules), ..Case::new(TierMode::RequestApproval) };
+        for asked in calls {
+            let same = saved_call == asked;
+            assert_eq!(document.remembers(&mine, &shell(asked)), same, "saved {saved_call:?}, asked {asked:?}");
+            let allowed = matches!(case.verdict(&shell(asked)), PolicyVerdict::Allow(AllowBasis::Rule { .. }));
+            assert_eq!(allowed, same, "the evaluator: saved {saved_call:?}, asked {asked:?}");
+        }
+    }
+}
+
+/// `capabilityRulesAllow` in `packages/ext/src/policy/store.ts` asks the same of every resource.
+#[test]
+fn a_pattern_speaks_for_each_command_of_a_line_and_not_for_the_line() {
+    let decide = |effect: RuleEffect, pattern: &str, commands: &[&str]| {
+        let rules = [CapabilityRule { effect, ..grant("shell", pattern, false) }];
+        Case { project: LayerView::Rules(&rules), ..Case::new(TierMode::RequestApproval) }.verdict(&shell(commands))
+    };
+    let asked = PolicyVerdict::Ask(AskBasis::TierDefault);
+    assert!(matches!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "cargo fmt"]), PolicyVerdict::Allow(_)));
+    assert_eq!(decide(RuleEffect::Allow, "cargo *", &["cargo test", "rm -rf /"]), asked);
+    assert!(matches!(decide(RuleEffect::Deny, "rm *", &["cargo test", "rm -rf /"]), PolicyVerdict::Deny(_)));
 }

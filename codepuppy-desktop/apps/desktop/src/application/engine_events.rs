@@ -707,15 +707,15 @@ mod tests {
 
     /// The engine asks to run `action` in `session`, for the tool call `call` if it names one.
     fn ask(host: &DesktopHost, engine: &Engine, request: &str, action: &str, call: Option<&str>) {
-        ask_for(host, engine, request, (action, "*"), call);
+        ask_for(host, engine, request, (action, &["*"]), call);
     }
 
-    /// The same for one `resource` of the action.
+    /// The same for the `resources` of the action.
     fn ask_for(
         host: &DesktopHost,
         engine: &Engine,
         request: &str,
-        (action, resource): (&str, &str),
+        (action, resources): (&str, &[&str]),
         call: Option<&str>,
     ) {
         let core = host.core.borrow();
@@ -725,7 +725,7 @@ mod tests {
             fence: core.fence(),
             directory: Ok(core.workspace.service.snapshot().open[0].directory.clone()),
             action: action.to_owned(),
-            resources: vec![resource.to_owned()],
+            resources: resources.iter().map(|resource| (*resource).to_owned()).collect(),
             source: call
                 .map(|call| ApprovalSource { message: MessageId::new("msg_1").unwrap(), call: call.to_owned() }),
             metadata: serde_json::Value::Null,
@@ -805,22 +805,45 @@ mod tests {
         let (host, engine, window) = chat("command-rule");
         let answered = || engine.answers.lock().unwrap().iter().map(|(request, _)| request.clone()).collect::<Vec<_>>();
         let waits = || host.pending_approvals().iter().map(|card| card.request.to_string()).collect::<Vec<_>>();
-        ask_for(&host, &engine, "per_1", ("shell", "cargo test"), None);
+        ask_for(&host, &engine, "per_1", ("shell", &["cargo test"]), None);
         host.run_command(window, Command::ApprovalAllowOnce).unwrap();
         settle(&host);
-        ask_for(&host, &engine, "per_2", ("shell", "cargo test"), None);
+        ask_for(&host, &engine, "per_2", ("shell", &["cargo test"]), None);
         assert_eq!((answered(), waits()), (vec!["per_1".to_owned()], vec!["per_2".to_owned()]), "once is once");
         host.run_command(window, Command::ApprovalAllowAlways).unwrap();
         settle(&host);
 
-        ask_for(&host, &engine, "per_3", ("shell", "cargo test"), None);
+        ask_for(&host, &engine, "per_3", ("shell", &["cargo test"]), None);
         assert_eq!((answered(), waits()), (["per_1", "per_2", "per_3"].map(str::to_owned).to_vec(), Vec::new()));
         for (request, other) in [("per_4", "cargo test --release"), ("per_5", "cargo *")] {
-            ask_for(&host, &engine, request, ("shell", other), None);
+            ask_for(&host, &engine, request, ("shell", &[other]), None);
             assert_eq!((answered().len(), waits()), (3, vec![request.to_owned()]), "{other}");
             host.run_command(window, Command::ApprovalDeny).unwrap();
             settle(&host);
             engine.answers.lock().unwrap().pop();
+        }
+    }
+
+    /// The engine's parser states `echo hello pwd` as one command and `echo hello && pwd` as two.
+    #[test]
+    fn allowing_one_command_for_good_does_not_allow_two_that_are_spelled_with_the_same_words() {
+        let one: &[&str] = &["echo hello pwd"];
+        let two: &[&str] = &["echo hello", "pwd"];
+        for (name, allowed, other) in [("one-command", one, two), ("two-commands", two, one)] {
+            let (host, engine, window) = chat(name);
+            let answered = || engine.answers.lock().unwrap().len();
+            ask_for(&host, &engine, "per_1", ("shell", allowed), None);
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            ask_for(&host, &engine, "per_2", ("shell", allowed), None);
+            assert_eq!(
+                (answered(), host.pending_approvals().len()),
+                (2, 0),
+                "{name}: the same call is not asked about"
+            );
+            ask_for(&host, &engine, "per_3", ("shell", other), None);
+            let waits = host.pending_approvals();
+            assert_eq!((answered(), waits.len()), (2, 1), "{name}: {other:?} waits for the user");
         }
     }
 

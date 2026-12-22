@@ -1260,7 +1260,7 @@ mod tests {
     use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
-    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+    use codepuppy_contracts::session::{PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot};
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_engine::sidecar_wire::CloudCallContext;
     use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
@@ -1545,6 +1545,24 @@ mod tests {
         EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("fable").unwrap() }
     }
 
+    impl ApprovalReplyPort for Engine {
+        fn reply_once(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+
+        fn reply_reject(
+            &self,
+            _: &ApprovalRequestId,
+            _: &EpochFence,
+        ) -> Result<(), MutationFailure<codepuppy_permissions::DomainError>> {
+            Ok(())
+        }
+    }
+
     struct Offered;
 
     impl codepuppy_models::RegistrationSource for Offered {
@@ -1582,6 +1600,7 @@ mod tests {
         environment.engine_generation = GENERATION;
         environment.registration = Some(Box::new(Offered));
         environment.prompts = Some(engine.clone());
+        environment.approvals = Some(engine.clone());
         let host = composition.desktop_host(config, environment);
         {
             let mut core = host.core.borrow_mut();
@@ -1876,6 +1895,242 @@ mod tests {
             assert_eq!(failure(called.reply).code, code, "{path}");
         }
         assert_eq!(cloud.asked(), Vec::new());
+    }
+
+    // ── the transcript of an attached video ─────────────────────────────────────────────────
+
+    const CANCEL_CLIP: &str = "POST /v1/cloud/jobs/job_clip/cancel";
+
+    /// Attaches a file `name` that holds `bytes` to the draft of `window`, as a press does once the
+    /// file was read. Returns where its transcript is kept.
+    fn attach(host: &DesktopHost, window: WindowId, folder: &Folder, name: &str, bytes: &[u8]) -> PrefetchKey {
+        std::fs::write(folder.0.join(name), bytes).unwrap();
+        let file = crate::bindings::conversation::file_attachment(&folder.0.join(name));
+        let digest = Sha256Digest::hash_bytes(bytes);
+        // The file is in the draft either way; its chip says when it gets no transcript.
+        host.attach_to_draft(window, file, Some(digest)).ok();
+        settle(host);
+        PrefetchKey { workspace: host.draft_key(window).unwrap().workspace, digest }
+    }
+
+    /// Lets the host do everything it can do by now.
+    fn settle(host: &DesktopHost) {
+        for _ in 0..3 {
+            host.poll_background();
+            host.flush_background();
+        }
+    }
+
+    /// The question of the card on the page of `window`.
+    fn card(host: &DesktopHost, window: WindowId) -> Option<String> {
+        match host.page(window).unwrap().find("conversation/approval") {
+            Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
+            _ => None,
+        }
+    }
+
+    fn answer(host: &DesktopHost, window: WindowId, answer: ApprovalAnswer) -> Result<(), HostError> {
+        host.conversation_action(window, ConversationAction::AnswerApproval(answer))
+    }
+
+    /// How far the transcript of `key` is; `None` when nobody holds it.
+    fn transcript(host: &DesktopHost, key: &PrefetchKey) -> Option<TranscriptPrefetchState> {
+        host.core.borrow().session.snapshot().media.entry(key).map(|entry| entry.state.clone())
+    }
+
+    fn has_failed(host: &DesktopHost, key: &PrefetchKey) -> bool {
+        matches!(transcript(host, key), Some(TranscriptPrefetchState::Failed { .. }))
+    }
+
+    /// The texts among the parts of the prompt the engine got as number `index`, after its files.
+    fn texts_with_files(engine: &Engine, index: usize) -> (usize, Vec<String>) {
+        let prompts = engine.0.lock().unwrap();
+        let files = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::File { .. });
+        let after = prompts[index].parts.iter().skip_while(|part| !files(part));
+        let texts = after.clone().filter_map(|part| match part {
+            PromptPartSnapshotV1::Text { text } => Some(text.clone()),
+            PromptPartSnapshotV1::File { .. } => None,
+        });
+        (after.filter(files).count(), texts.collect())
+    }
+
+    #[test]
+    fn a_video_whose_upload_the_user_allows_goes_along_with_the_first_prompt_as_its_transcript() {
+        let statuses = Arc::new(Mutex::new(VecDeque::from(["queued", "running"])));
+        let cloud = Cloud::start(move |line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CLIP_JOB => match statuses.lock().unwrap().pop_front() {
+                Some(status) => (200, clip_job(status, &serde_json::Value::Null)),
+                None => {
+                    let mut said = clip_answer();
+                    said["response"]["text"] = "第一句\n\n第二句".into();
+                    (200, clip_job("completed", &said))
+                }
+            },
+            _ => (404, Vec::new()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("transcribed", connected);
+        let (window, folder) = (host.open_window(Surface::Conversation).window(), Folder::new("transcribed"));
+
+        let key = attach(&host, window, &folder, "会议.mp4", CLIP);
+        let asked = card(&host, window).unwrap();
+        assert!(asked.contains("会议.mp4"), "{asked}");
+        assert_eq!((cloud.asked(), transcript(&host, &key)), (Vec::new(), Some(TranscriptPrefetchState::Queued)));
+        answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
+        assert_eq!(card(&host, window), None);
+        settle(&host);
+        let sent = cloud.bodies(DISPATCH);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains(&*String::from_utf8_lossy(CLIP)));
+        let making = TranscriptPrefetchState::Transcribing {
+            job_id: Some(CloudJobId::new("job_clip").unwrap()),
+            progress_pct: 0,
+        };
+        for asked in 0..3 {
+            assert_eq!(cloud.bodies(CLIP_JOB).len(), asked, "it is asked about now and then, not on every frame");
+            assert_eq!(transcript(&host, &key), Some(making.clone()));
+            clock.advance_millis(5_000);
+            settle(&host);
+        }
+        let ready =
+            TranscriptPrefetchState::Ready { transcript_summary: "第一句\n\n第二句".into(), segment_count: 2 };
+        assert_eq!(transcript(&host, &key), Some(ready));
+
+        send(&host, window, "整理会议记录").unwrap();
+        let (files, texts) = texts_with_files(&engine, 0);
+        assert_eq!((files, texts.len()), (1, 1), "{texts:?}");
+        assert!(texts[0].contains("会议.mp4") && texts[0].contains("第一句\n\n第二句"), "{texts:?}");
+
+        // The same footage needs no second upload, in no chat of this account.
+        let other = host.open_window(Surface::Conversation).window();
+        attach(&host, other, &folder, "again.mp4", CLIP);
+        assert_eq!((card(&host, other), cloud.bodies(DISPATCH).len()), (None, 1));
+    }
+
+    #[test]
+    fn a_video_the_user_keeps_here_is_not_uploaded_and_goes_out_as_it_is() {
+        let cloud = Cloud::start(|_| (202, clip_job("queued", &serde_json::Value::Null)));
+        let (host, engine) = application("kept-here", connected(&cloud));
+        let (window, folder) = (host.open_window(Surface::Conversation).window(), Folder::new("kept-here"));
+        send(&host, window, "hi").unwrap();
+
+        // What the engine waits for comes first, and an answer to it says nothing about the file.
+        let key = attach(&host, window, &folder, "a.mp4", CLIP);
+        let session = host.core.borrow().chat_session(window).unwrap();
+        let facts = codepuppy_permissions::fingerprint::ApprovalFacts {
+            canonical_tool_id: codepuppy_contracts::entities::CanonicalToolId::new("builtin:shell").unwrap(),
+            origin: codepuppy_contracts::entities::ToolOrigin::Builtin,
+            namespace: None,
+            action: codepuppy_permissions::fingerprint::ApprovalAction::Shell { program: String::from("cargo") },
+            normalized_resources: vec![String::from("cargo")],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        };
+        host.approval_asked(ApprovalRequestId::new("apr_1").unwrap(), session, facts, "cargo").unwrap();
+        assert_eq!(card(&host, window).as_deref(), Some("cargo"));
+        answer(&host, window, ApprovalAnswer::Deny).unwrap();
+        settle(&host);
+        assert_eq!(transcript(&host, &key), Some(TranscriptPrefetchState::Queued));
+
+        assert!(card(&host, window).unwrap().contains("a.mp4"));
+        answer(&host, window, ApprovalAnswer::Deny).unwrap();
+        assert_eq!((card(&host, window), has_failed(&host, &key)), (None, true));
+        send(&host, window, "look").unwrap();
+        assert_eq!(texts_with_files(&engine, 1), (1, Vec::new()));
+
+        // Without an answer the file goes out as well, and the question goes with it.
+        attach(&host, window, &folder, "b.mp4", &[CLIP, &[0, 0, 0, 8], b"free"].concat());
+        assert!(card(&host, window).unwrap().contains("b.mp4"));
+        send(&host, window, "and this").unwrap();
+        assert_eq!((texts_with_files(&engine, 2), card(&host, window)), ((1, Vec::new()), None));
+        assert_eq!(cloud.asked(), Vec::new());
+    }
+
+    #[test]
+    fn a_transcript_nobody_waits_for_any_more_is_stopped_in_the_cloud() {
+        for uploading in [false, true] {
+            let cloud = Cloud::start(|line| match line {
+                DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+                CANCEL_CLIP => (200, clip_job("cancelled", &serde_json::Value::Null)),
+                _ => (404, Vec::new()),
+            });
+            let clock = clock();
+            let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+            let (host, _) = application("stopped", connected);
+            let (window, folder) = (host.open_window(Surface::Conversation).window(), Folder::new("stopped"));
+            let remove = || host.conversation_action(window, ConversationAction::RemoveAttachment(0)).unwrap();
+
+            // Before the answer there is nothing to stop, and nothing left to ask.
+            let key = attach(&host, window, &folder, "a.mp4", CLIP);
+            assert!(card(&host, window).is_some());
+            remove();
+            settle(&host);
+            assert_eq!((card(&host, window), transcript(&host, &key), cloud.asked()), (None, None, Vec::new()));
+
+            attach(&host, window, &folder, "a.mp4", CLIP);
+            answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
+            if !uploading {
+                settle(&host);
+            }
+            remove();
+            settle(&host);
+            clock.advance_millis(5_000);
+            settle(&host);
+            let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
+            assert_eq!(asked, [DISPATCH, CANCEL_CLIP], "{uploading}");
+            assert_eq!(host.core.borrow().cloud.read().unwrap().runs(), Vec::new(), "{uploading}");
+        }
+    }
+
+    #[test]
+    fn a_video_that_gets_no_transcript_goes_out_as_it_is() {
+        const LOST: &str = "a.mp4 is gone";
+        const LATER: &str = "another account";
+        for (case, name, dispatched, status) in [
+            ("no clip", "notes.mp4", 202, "completed"),
+            ("sound alone", "a.m4a", 202, "completed"),
+            ("no balance", "a.mp4", 402, "completed"),
+            ("a job that fails", "a.mp4", 202, "failed"),
+            ("a job without an answer", "a.mp4", 202, "completed"),
+            (LOST, "a.mp4", 202, "completed"),
+            (LATER, "a.mp4", 202, "running"),
+        ] {
+            let cloud = Cloud::start(move |line| match line {
+                DISPATCH => (dispatched, clip_job("queued", &serde_json::Value::Null)),
+                _ => (200, clip_job(status, &serde_json::Value::Null)),
+            });
+            let clock = clock();
+            let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+            let (host, engine) = application("raw", connected);
+            let (window, folder) = (host.open_window(Surface::Conversation).window(), Folder::new("raw"));
+            let bytes = if case == "no clip" { b"not really a film" } else { CLIP };
+            let key = attach(&host, window, &folder, name, bytes);
+            if ["no clip", "sound alone"].contains(&case) {
+                assert_eq!((card(&host, window), cloud.asked()), (None, Vec::new()), "{case}: nothing to ask for");
+            } else {
+                assert!(card(&host, window).is_some(), "{case}");
+                if case == LOST {
+                    std::fs::write(folder.0.join(name), PNG).unwrap();
+                }
+                answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
+                settle(&host);
+                if case == LATER {
+                    let mut core = host.core.borrow_mut();
+                    let later = core.account.published_epoch.next();
+                    core.account.published_epoch = later;
+                    core.cloud.retain_consents(later);
+                }
+                clock.advance_millis(5_000);
+                settle(&host);
+                assert_eq!(cloud.bodies(DISPATCH).len(), usize::from(case != LOST), "{case}");
+            }
+            assert!(has_failed(&host, &key), "{case}: {:?}", transcript(&host, &key));
+            send(&host, window, "look").unwrap();
+            assert_eq!(texts_with_files(&engine, 0), (1, Vec::new()), "{case}");
+        }
     }
 
     // ── what a conversation sends ───────────────────────────────────────────────────────────

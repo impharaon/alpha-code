@@ -11,7 +11,7 @@
 | G3 契约标准化 | 按 [74 组契约索引](baseline/contracts.json) 以 TypeScript AST 双向核对 `CONTRACT_ROOTS` 全集零遗漏、`packages.db` 15 张 SQLite 表、4 组恢复表（含 `PreflightBlockReason`），并在 `codepuppy-contracts` 禁止无类型 `serde_json::Value` 与未包裹 `Redacted<T>` 的秘密字段 | 真实调用、共享黄金向量编解码、二进制流帧背压、错误与恢复的行为等价 |
 | G4 依赖与健壮性检查 | 六层 23 包 DAG、单向 `engine -> [platform, storage]` 适配复用、`Cargo.lock` 传递闭包禁止 UI/Feature 带入 `opencode-kit/runtime/platform/rune-theme-opencode` 且禁止 `codepuppy-contracts` 带入 I/O 库、全部 23 个桌面成员（六层）的传递闭包禁止引擎专用库 `opencode-ai` 并报出最短依赖路径、Rune Git URL/rev 同源 Pin、非 `platform` 禁 `#[cfg(target_os)]`、非适配层禁 `std/tokio::{fs,net,process}` 与生产 `unsafe/unwrap/expect/panic!`、领域与契约层禁环境时钟与主目录直读 | Cargo 实际解析、条件组合、重导出、宏、间接调用、双端构建与虚拟时钟确定性回归 |
 | G4 工程来源（ADR-061） | `codepuppy-desktop` 之外的每个 `Cargo.toml` 按（路径，包名）与固定上游 `pins.opencode` 的清单逐项核对：未知清单、上游路径改名、上游包名换路径、逃出工作区的桌面成员、注册前的 `codepuppy-engine-native` 均失败并点名清单与包。清单见 [upstream-rust-inventory.json](upstream-rust-inventory.json) | 上游保护规则与实际加载方 |
-| G5 公开接口与职责边界 | 业务域导出 `Snapshot/Command/DomainError/Ports` 且不互引，[端口目标](baseline/module-standards.json)由使用方定义、他处（含 bindings）不另立同名 trait，功能只暴露 `ViewProps/FeatureAction/view` 单一入口，应用生产代码不按开发批次（`Wave*`）组织 | 宏展开、动态分派与业务重复 |
+| G5 公开接口与职责边界 | 业务域导出 `Snapshot/Command/DomainError/Ports` 且不互引，[端口目标](baseline/module-standards.json)由使用方定义，其他任何包（含整个 `apps/desktop/src` 与适配器）不另立同名 trait 或声明同一端口方法的 trait；bindings 只翻译快照、记录与动作：对 `codepuppy-storage` 只可引用纯记录类型（枚举、字段全公开的结构体），不得引用存储句柄与读写函数，也不得直接调用写端口；功能只暴露 `ViewProps/FeatureAction/view(&ViewProps) -> Node` 单一入口，公开子模块里的其他页面函数同样算另立入口；应用生产代码不按开发批次（`Wave*`）组织 | 宏展开、动态分派与业务重复 |
 
 原生检查针对自有 `codepuppy-desktop`。工作区之外的 `Cargo.toml` 不再按目录前缀放行，只有与固定上游清单完全一致的（路径，包名）才能通过。G1–G5 随 `bun scripts/native-architecture/check.ts` 默认一并执行。静态检查只识别声明、锁文件闭包与源码模式，无法单独证明运行路径均合规；后续样板与迁移任务仍须提交真实运行正反证据。
 
@@ -25,7 +25,7 @@ bun scripts/native-architecture/impact.ts --module codepuppy-settings
 bun scripts/native-architecture/impact.ts --diff <git-ref>
 ```
 
-`--port` 给出定义者、使用者、提供者与装配方、允许依赖、受影响契约与测试目标、回退验证范围和原始依据，并把登记目标与源码观测分开列出差异。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化（核对使用者、错误分支与黄金样本）或依赖图变化（需要架构决定）。输出均为 JSON，携带输入版本和源码位置。
+`--port` 给出定义者、使用者、提供者与装配方、允许依赖、受影响契约与测试目标、回退验证范围和原始依据，并把登记目标与源码观测分开列出差异。经 `super::`/`crate::`、通配或其他包再导出的名字按定义处归属；文件没有写出端口名、只有同名方法调用时列入 `consumer.unresolved` 与差异 `consumer-unresolved`，供人工核对，不静默丢弃。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化或依赖图变化（需要架构决定）。`review` 与判定类别相互独立：有公开接口变化就列出使用者、错误分支与黄金样本，有依赖图变化就列出依赖图，两者可同时出现。输出均为 JSON，携带输入版本和源码位置。
 
 ## 更新基线
 

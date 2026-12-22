@@ -152,6 +152,27 @@ fn an_upload_that_changed_since_it_was_agreed_to_is_refused() {
 }
 
 #[test]
+fn a_model_asks_about_a_clip_it_names_by_its_path() {
+    let call = |input: Value| {
+        CloudToolCall::from_model_input(FirstPartyCloudTool::VideoUnderstand, &serde_json::to_vec(&input).unwrap())
+    };
+    let source = json!({ "kind": "path", "path": "clips/a.mp4" });
+    let asked = call(json!({ "source": source, "question": "谁先说话", "model": "gemini" })).unwrap();
+    let body: Value = serde_json::from_slice(&asked.body).unwrap();
+    // Where the clip lies on this computer is the host's to read, and never leaves it.
+    assert_eq!(body, json!({ "schema_version": 1, "question": "谁先说话", "model": "gemini" }));
+    for refused in [
+        json!({ "source": source }),
+        json!({ "source": source, "question": "" }),
+        json!({ "question": "q" }),
+        json!({ "source": { "kind": "id", "id": "src_1" }, "question": "q" }),
+        json!({ "source": source, "question": "q", "range": { "startMs": 2, "endMs": 1 } }),
+    ] {
+        assert_eq!(call(refused.clone()).unwrap_err().code, "invalid-input", "{refused}");
+    }
+}
+
+#[test]
 fn model_input_becomes_the_call_of_its_tool() {
     let call = |tool, input: Value| CloudToolCall::from_model_input(tool, &serde_json::to_vec(&input).unwrap());
     let code = |tool, input| call(tool, input).unwrap_err().code;

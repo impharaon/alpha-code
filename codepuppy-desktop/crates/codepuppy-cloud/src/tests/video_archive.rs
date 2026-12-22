@@ -553,6 +553,32 @@ fn a_video_job_that_outlived_the_app_is_followed_to_its_transcript_and_never_pai
 }
 
 #[test]
+fn another_question_about_the_same_footage_gets_its_own_answer() {
+    use crate::video_archive::VideoAnswer;
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    let clip_bytes = b"clip.mp4";
+    let mut first = video_call(clip());
+    first.uploads[0].byte_size = u64::try_from(clip_bytes.len()).unwrap();
+    let second = CloudToolCall { body: br#"{"question":"another"}"#.to_vec(), ..first.clone() };
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let ask = |call| jobs.ask_video(call, clip_bytes, &planner, &h.ctx()).unwrap();
+    let running = |name| VideoAnswer::Running { job: job(name) };
+
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    assert_eq!(ask(&first), running("job_video"));
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_other") }));
+    assert_eq!(ask(&second), running("job_other"), "while the first still runs");
+    jobs.record_status(&video_status("completed", VIDEO_JOB_RESULT), &h.ctx()).unwrap();
+    assert_eq!(ask(&second), running("job_other"), "and after it was answered");
+    assert!(matches!(ask(&first), VideoAnswer::Transcript(_)));
+    assert_eq!(h.transport.send_count(), 2, "each question is paid for once");
+}
+
+#[test]
 fn keywords_are_read_with_the_archive_credential_and_belong_to_one_account() {
     use crate::jobs::CloudFailure;
     use codepuppy_contracts::primitives::MutationFailure;

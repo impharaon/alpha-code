@@ -51,6 +51,8 @@ impl HostCore {
     /// Hands the pending fence advance to the background lane, if there is one and the lane takes it.
     /// Without one the desk is current, so its cards are brought up to date.
     pub(super) fn submit_due_fence(&mut self) {
+        // Every poll begins here, before it hears what became of the prompts on their way.
+        self.note_sends();
         if self.approvals.fence_due.is_none() {
             return self.follow_desk();
         }

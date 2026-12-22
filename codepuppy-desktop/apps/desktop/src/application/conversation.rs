@@ -52,6 +52,9 @@ impl HostCore {
         // that runs now.
         if let (LiveOutcome::Applied, Some(turn)) = (outcome, turn) {
             self.follow_turn(&session, turn);
+            if matches!(turn, TurnChange::Ended(_)) {
+                self.archive_turns(&session);
+            }
         }
         // No press waits for these; the control log says what became of them.
         self.drain_session_effects(None).ok();
@@ -71,7 +74,10 @@ impl HostCore {
         let timeline = self.session.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => self.follow_turn(&session, TurnChange::Ended(generation)),
+            Some(ExecutionStatus::Idle) => {
+                self.follow_turn(&session, TurnChange::Ended(generation));
+                self.archive_turns(&session);
+            }
             _ => {}
         }
         self.drain_session_effects(None).ok();
@@ -386,6 +392,10 @@ impl DesktopHost {
                 return self.core.borrow_mut().remove_attachment(window, index);
             }
         };
+        if matches!(models_action, ModelsAction::Send | ModelsAction::SendWith(_)) {
+            let core = self.core.borrow();
+            core.draft_key(window).map_or(Ok(()), |key| core.draft_passes(&key))?;
+        }
         self.models_action(window, models_action)
     }
 

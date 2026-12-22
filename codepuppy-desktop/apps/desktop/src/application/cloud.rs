@@ -7,13 +7,14 @@
 //! answer that arrives after it is the ledger's to freeze, never the new account's to see.
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
+use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
-    ArchiveTurnOutcome, ArtifactRef, ChatArchiveTurn, CloudAnswer, CloudContext, CloudFailure, CloudJobService,
-    CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome,
-    DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict,
-    ReconcileFinding, VideoAnswer,
+    ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer,
+    CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
+    DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus,
+    ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer,
 };
-use codepuppy_contracts::entities::{CloudAuthMode, CloudJobId};
+use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext,
@@ -21,7 +22,9 @@ use codepuppy_engine::sidecar_wire::{
 };
 
 use codepuppy_platform::CatalogFetchError;
+use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_platform::network::cloud::output::{OutputRefusal, ProjectFolder, ProjectOutput};
+use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 
 use super::background::HostApply;
 use super::*;
@@ -51,6 +54,84 @@ pub(super) struct CloudHeld {
     service: Option<Result<CloudJobService, CloudError>>,
     consents: codepuppy_cloud::UploadConsentLedger,
     recovery: Option<codepuppy_cloud::RecoveryReport>,
+    /// The prompts sent from here whose turns did not end yet, with the account and the model of
+    /// each: a timeline names neither.
+    sent: BTreeMap<MessageId, (AccountEpoch, EngineModelRef)>,
+    /// The turns the archive did not take yet, oldest first.
+    due: VecDeque<FinishedTurn>,
+}
+
+/// A turn that ended in a chat of this host.
+#[derive(Clone)]
+struct FinishedTurn {
+    epoch: AccountEpoch,
+    session: SessionId,
+    user: ArchiveMessage,
+    assistant: ArchiveMessage,
+    /// The files of both, and whether each is the assistant's.
+    files: Vec<(bool, AttachmentPart)>,
+    completed_at: UtcTimestamp,
+}
+
+impl FinishedTurn {
+    /// The turn that `user` asked for and `assistant` answered on `model`. A summary the engine made
+    /// is no answer, and a prompt that says nothing no question.
+    fn of(
+        session: &SessionId,
+        [user, assistant]: [&TimelineMessage; 2],
+        (epoch, model): (AccountEpoch, EngineModelRef),
+        completed_at: UtcTimestamp,
+    ) -> Option<Self> {
+        let message = |message: &TimelineMessage| {
+            let texts = message.parts.iter().filter_map(|part| match &part.content {
+                PartContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            });
+            ArchiveMessage {
+                message_id: message.id.clone(),
+                text: texts.collect::<Vec<_>>().join("\n"),
+                provider_id: model.provider_id.as_str().to_owned(),
+                model_id: model.model_id.as_str().to_owned(),
+                finish: None,
+                tokens_output: None,
+            }
+        };
+        let files = |message: &TimelineMessage, on_assistant| {
+            let files = message.parts.iter().filter_map(move |part| match &part.content {
+                PartContent::Attachment(file) => Some((on_assistant, file.clone())),
+                _ => None,
+            });
+            files.collect::<Vec<_>>()
+        };
+        let summary = |part: &codepuppy_session::timeline::TimelinePart| {
+            matches!(part.content, PartContent::CompactionSummary(_))
+        };
+        let turn = Self {
+            epoch,
+            session: session.clone(),
+            user: message(user),
+            assistant: message(assistant),
+            files: [files(user, false), files(assistant, true)].concat(),
+            completed_at,
+        };
+        let asked = !turn.user.text.is_empty() || turn.files.iter().any(|(on_assistant, _)| !on_assistant);
+        (asked && !assistant.parts.iter().any(summary)).then_some(turn)
+    }
+
+    /// The turn as the archive takes it, with the bytes of its files. A file of a kind the archive
+    /// does not keep, or that cannot be read any more, stays out: the texts are kept without it.
+    fn upload(&self, limits: &codepuppy_cloud::limits::ArchiveLimits) -> (ChatArchiveTurn, Vec<Arc<[u8]>>) {
+        let read = |(on_assistant, file): &(bool, AttachmentPart)| {
+            let mime = ArchiveMime::parse(&file.mime)?;
+            let bytes = attachment_bytes(&file.url, limits.attachment_max_bytes)?;
+            let attachment = ArchiveAttachment::new(*on_assistant, mime, &bytes, file.filename.as_deref());
+            Some((attachment, Arc::<[u8]>::from(bytes)))
+        };
+        let most = usize::try_from(limits.attachments_per_turn_max).unwrap_or(usize::MAX);
+        let (attachments, bytes) = self.files.iter().filter_map(read).take(most).unzip();
+        let (session, user, assistant) = (self.session.clone(), self.user.clone(), self.assistant.clone());
+        (ChatArchiveTurn { session, title: None, user, assistant, attachments }, bytes)
+    }
 }
 
 /// The account epoch as it is right now, on whichever thread asks.
@@ -108,6 +189,17 @@ const fn renewed_with(route: CloudRoute) -> TokenPurpose {
 }
 
 impl AccountLine {
+    /// The account whose turns the archive keeps; `None` when it was not granted that.
+    fn archive_account(&self) -> Option<AccountId> {
+        let (service, _) = self.account.as_ref()?;
+        let never_held = matches!(
+            service.credential_for(TokenPurpose::ArchiveAccess),
+            Err(AccountError::Credential(codepuppy_account::CredentialError::NotHeld(_)))
+        );
+        let snapshot = service.snapshot();
+        snapshot.account.filter(|_| !never_held && snapshot.epoch == self.epoch)
+    }
+
     /// The bytes of `artifact`, read for the account of the line. A refused credential is renewed and
     /// the read made once more; it changes nothing in the cloud and costs nothing.
     fn read(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
@@ -201,6 +293,36 @@ impl CloudDesk {
             }
             Ok(outcome)
         })
+    }
+
+    /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
+    /// that one and those after it wait for the next turn that ends.
+    fn archive_due(&self, cloud: &CloudHost) {
+        let Some(account) = self.line.archive_account() else { return };
+        // The host's thread adds to the queue meanwhile, so it is not kept while one is sent.
+        let next = || cloud.held().due.front().filter(|turn| turn.epoch == self.line.epoch).cloned();
+        while let Some(turn) = next() {
+            let (upload, files) = turn.upload(&self.limits.table().archive);
+            let _uploads = Arc::clone(&cloud.uploads).hold(files);
+            let archived =
+                self.run(|jobs, planner, ctx| jobs.archive_turn(&account, &upload, turn.completed_at, planner, ctx));
+            let settled = match archived {
+                Ok(ArchiveTurnOutcome::NotDue) => true,
+                Ok(ArchiveTurnOutcome::Sent(class)) => {
+                    matches!(class, ArchiveResponseClass::Archived | ArchiveResponseClass::Terminal { .. })
+                }
+                // It never fits, so it holds up no other.
+                Err(error) => matches!(error, CloudError::Payload(_)),
+            };
+            if !settled {
+                return;
+            }
+            let mut held = cloud.held();
+            // The account may have changed meanwhile, and the queue with it.
+            if held.due.front().is_some_and(|front| front.assistant.message_id == turn.assistant.message_id) {
+                held.due.pop_front();
+            }
+        }
     }
 
     /// Whether the credentials the desk was taken with are not the account's any more.
@@ -323,9 +445,13 @@ impl CloudHost {
         *self.held() = CloudHeld { service, ..CloudHeld::default() };
     }
 
-    /// An upload consent belongs to the account that gave it.
+    /// An upload consent belongs to the account that gave it, and so does what it asked and was
+    /// answered.
     pub(super) fn retain_consents(&self, epoch: AccountEpoch) {
-        self.held().consents.retain_epoch(epoch);
+        let mut held = self.held();
+        held.consents.retain_epoch(epoch);
+        held.sent.retain(|_, (sent_by, _)| *sent_by == epoch);
+        held.due.retain(|turn| turn.epoch == epoch);
     }
 
     /// Whether the runs are still to be read from disk.
@@ -626,6 +752,65 @@ impl HostCore {
         Ok(())
     }
 
+    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
+    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
+        let text = models_binding::draft_text(self.session.snapshot(), key);
+        let verdict = self.cloud.read().unwrap_or_default().moderate(self.account.published_epoch, text, None);
+        match verdict {
+            ModerationVerdict::Clear => Ok(()),
+            ModerationVerdict::BlockedByModeration { .. } => {
+                Err(HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked))
+            }
+        }
+    }
+
+    /// Keeps the model of every prompt that is on its way: once the engine has it, nothing else here
+    /// knows which model answers it. One that the engine refused is forgotten with its submission.
+    pub(super) fn note_sends(&self) {
+        let (snapshot, epoch) = (self.session.snapshot(), self.account.published_epoch);
+        let mut held = self.cloud.held();
+        for (message, record) in &snapshot.submissions {
+            if let Some(model) = &record.submission.model
+                && !held.sent.contains_key(message)
+            {
+                held.sent.insert(message.clone(), (epoch, model.clone()));
+            }
+        }
+        held.sent.retain(|message, _| snapshot.submissions.contains_key(message) || snapshot.is_admitted(message));
+    }
+
+    /// The turn that ran in `session` ended: what was asked here and answered goes to the account's
+    /// chat archive, off the frame. No failure of that shows in the conversation; a turn the archive
+    /// did not take is offered again when the next one ends.
+    pub(super) fn archive_turns(&mut self, session: &SessionId) {
+        let epoch = self.account.published_epoch;
+        let desk = self.cloud.desk_with(self.cloud.read().unwrap_or_default(), epoch);
+        let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
+        let Some(timeline) = self.session.snapshot().timeline(session) else { return };
+        let completed_at = self.cloud.clock.now_utc();
+        let mut held = self.cloud.held();
+        let mut ended = false;
+        for pair in timeline.messages().windows(2) {
+            let [user, assistant] = pair else { continue };
+            if (user.role, assistant.role) != (MessageRole::User, MessageRole::Assistant) {
+                continue;
+            }
+            if let Some(sent) = held.sent.remove(&user.id)
+                && let Some(turn) = FinishedTurn::of(session, [user, assistant], sent, completed_at)
+            {
+                held.due.push_back(turn);
+                ended = true;
+            }
+        }
+        drop(held);
+        if ended {
+            let cloud = Arc::clone(&self.cloud);
+            // A lane that is full leaves the turns to the next one that ends.
+            self.submit_cloud(None, desk, move |desk| desk.archive_due(&cloud), |_, ()| None).ok();
+        }
+    }
+
     /// Follows the account's unfinished runs and reads its moderation keywords.
     pub(super) fn follow_account_cloud(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         let desk = self.cloud_desk()?;
@@ -636,6 +821,11 @@ impl HostCore {
                 let followed = desk.follow_runs();
                 // Without a list nothing is blocked, and the next sync asks again (fail-open).
                 desk.run(CloudJobService::sync_keywords).ok();
+                if let Some(account) = desk.line.archive_account() {
+                    // The archive keeps what is said from now on, so that has to be on record before
+                    // the first turn ends.
+                    ChatArchiveCoordinator::open(desk.storage.as_ref(), Some(&account), desk.clock.as_ref()).ok();
+                }
                 followed
             },
             move |core, (followed, heard)| {
@@ -726,26 +916,6 @@ impl DesktopHost {
             desk.run(|jobs, planner, ctx| jobs.ask_video(&call, &clip, planner, ctx))
         };
         self.cloud_work(window, ask, answer);
-    }
-
-    /// Uploads a completed turn to the account's chat archive, once, away from the frame. `files` are
-    /// the bytes of its attachments; a turn whose files are missing is not sent and stays due.
-    pub fn archive_chat_turn(
-        &self,
-        turn: ChatArchiveTurn,
-        files: Vec<Vec<u8>>,
-        completed_at: UtcTimestamp,
-        answer: impl FnOnce(Result<ArchiveTurnOutcome, HostError>) + Send + 'static,
-    ) {
-        let Some(account) = self.account_snapshot().and_then(|snapshot| snapshot.account) else {
-            return answer(Err(HostError::Account(AccountError::NotSignedIn)));
-        };
-        let shelf = Arc::clone(&self.core.borrow().cloud.uploads);
-        let archive = move |desk: &CloudDesk| {
-            let _uploads = shelf.hold(files.into_iter().map(Arc::from));
-            desk.run(|jobs, planner, ctx| jobs.archive_turn(&account, &turn, completed_at, planner, ctx))
-        };
-        self.cloud_work(None, archive, answer);
     }
 
     /// Reads the account's moderation keywords again, away from the frame.

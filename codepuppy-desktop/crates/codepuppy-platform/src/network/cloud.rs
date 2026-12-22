@@ -18,6 +18,7 @@
 //! `X-Request-Id` (the desktop baseline's correlation header) and, on mutating routes,
 //! `Idempotency-Key` with the domain's key.
 
+pub mod attachment;
 pub mod output;
 
 use std::fmt;

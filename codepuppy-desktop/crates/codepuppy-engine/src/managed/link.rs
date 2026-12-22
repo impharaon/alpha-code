@@ -13,8 +13,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod stream;
+
 use codepuppy_contracts::entities::EngineGeneration;
-use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
+use codepuppy_contracts::pipe_frame::PipeFrame;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::Redacted;
 use serde::Serialize;
@@ -27,6 +29,9 @@ use crate::sidecar_wire::{
     EngineHeartbeat, FatalStartupError, HostNotice, HostReply, InboundRequestLedger, ReplyTicket, SidecarInbound,
     SidecarReady, StartCommand, WireError, decode_inbound, send_reply,
 };
+
+use self::stream::Inbox;
+pub use self::stream::{EngineStreamChannel, StreamEnded};
 
 const READ_CHUNK: usize = 64 * 1024;
 /// Engine output lines kept for diagnosis.
@@ -116,13 +121,16 @@ struct State {
     ledger: InboundRequestLedger,
     /// `None` once nothing more may be written; the engine then reads the end of its input.
     writer: Option<Sender<Vec<u8>>>,
-    calls: Option<Sender<SidecarCall>>,
+    calls: Option<Sender<Arrival>>,
     started: Startup,
     /// Outcomes of the host's requests, for as long as someone waits for them.
     outcomes: HashMap<u64, Option<RequestOutcome>>,
     /// Requests of the host that ended without their answer.
     unconfirmed: usize,
     heartbeat: Option<EngineHeartbeat>,
+    /// Streams someone holds or is about to be given, by channel.
+    streams: HashMap<u32, Inbox>,
+    next_stream: u32,
     ended: bool,
 }
 
@@ -192,14 +200,9 @@ impl Shared {
                         *waiting = Some(settled.outcome);
                     }
                 }
-                // Nothing in this process reads a stream, so its writer is told at once instead of
-                // filling a window nobody empties.
-                MuxEvent::StreamOpened { channel_id } => {
-                    if let Ok(frame) = state.mux.close_stream(channel_id, StreamCloseReason::Cancelled) {
-                        state.queue(&frame);
-                    }
-                }
-                MuxEvent::StreamBytes { .. } | MuxEvent::StreamClosed { .. } => {}
+                MuxEvent::StreamOpened { channel_id } => state.stream_opened(channel_id),
+                MuxEvent::StreamBytes { channel_id, bytes } => state.stream_bytes(channel_id, bytes),
+                MuxEvent::StreamClosed { channel_id, reason } => state.stream_closed(channel_id, reason),
             }
         }
         self.changed.notify_all();
@@ -236,7 +239,8 @@ impl Shared {
             _ => None,
         };
         if let Some(calls) = &state.calls {
-            let _ = calls.send(SidecarCall { generation: inbound.generation, message: inbound.message, reply });
+            let call = SidecarCall { generation: inbound.generation, message: inbound.message, reply };
+            let _ = calls.send(Arrival::Call(Box::new(call)));
         }
     }
 
@@ -326,7 +330,13 @@ pub(super) struct Link {
 }
 
 /// What the link's own thread hands to the host, in order.
-pub(super) struct Calls(Receiver<SidecarCall>);
+pub(super) struct Calls(Receiver<Arrival>);
+
+enum Arrival {
+    Call(Box<SidecarCall>),
+    /// By its channel: a stream must not be dropped where the link is locked.
+    Stream(u32),
+}
 
 impl Link {
     /// Starts pumping `pipes` for `generation`.
@@ -348,6 +358,8 @@ impl Link {
                 outcomes: HashMap::new(),
                 unconfirmed: 0,
                 heartbeat: None,
+                streams: HashMap::new(),
+                next_stream: stream::FIRST_CHANNEL,
                 ended: false,
             }),
             changed: Condvar::new(),
@@ -378,15 +390,23 @@ impl Link {
         Ok((link, Calls(received)))
     }
 
-    /// Hands the engine's calls to `receive`, one at a time, until the link ended; then `ended`.
+    /// Hands the engine's calls and streams to the host, one at a time, until the link ended; then
+    /// `ended`.
     pub fn dispatch(
         &self,
         calls: Calls,
         receive: impl Fn(SidecarCall) + Send + 'static,
+        stream_opened: impl Fn(EngineStreamChannel) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) {
+        let shared = Arc::clone(&self.shared);
         let dispatching = spawn("engine-calls", move || {
-            calls.0.into_iter().for_each(receive);
+            for arrival in calls.0 {
+                match arrival {
+                    Arrival::Call(call) => receive(*call),
+                    Arrival::Stream(channel_id) => stream_opened(EngineStreamChannel::new(&shared, channel_id)),
+                }
+            }
             ended();
         });
         if dispatching.is_err() {

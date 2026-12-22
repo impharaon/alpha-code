@@ -17,14 +17,25 @@ import { pathToFileURL } from "node:url"
 
 const CONTROL = 1
 const STREAM_OPEN = 2
+const STREAM_DATA = 3
+const STREAM_CREDIT = 4
 const STREAM_CLOSE = 5
-const CLOSE_CANCELLED = 1
+/** By their number on the pipe. */
+const CLOSE_REASONS = ["eof", "cancelled", "released", "protocol-error", "generation-ended"]
 const HEADER_BYTES = 5
+/** Generation and channel, in front of every stream payload. */
+const ADDRESS_BYTES = 8
 const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024
 const ENVELOPE_VERSION = 1
 /** The entry closes the engine within five seconds of a stop; this only catches one that does not. */
 const HOST_GONE_GRACE_MS = 6_000
 const ENGINE_ANSWER_MS = 5_000
+/** Bytes the host may send on a stream before this side has handed them on. */
+const WINDOW_BYTES = 256 * 1024
+/** How long a stream of the host waits for the message that names it. */
+const UNCLAIMED_MS = 1_000
+/** Longest line `container-connectors.ts` takes from a container. */
+const MAX_LINE_BYTES = 16 * 1024 * 1024
 
 const entry = process.argv.at(-1)
 
@@ -148,9 +159,9 @@ port.setMaxListeners(0)
 /** Messages that arrived before the entry listened. */
 let early = []
 
-function deliver(data) {
-  if (early) early.push(data)
-  else port.emit("message", { data, ports: [] })
+function deliver(data, ports = []) {
+  if (early) early.push([data, ports])
+  else port.emit("message", { data, ports })
 }
 
 port.on("newListener", (event) => {
@@ -158,7 +169,7 @@ port.on("newListener", (event) => {
   queueMicrotask(() => {
     const waiting = early ?? []
     early = undefined
-    for (const data of waiting) deliver(data)
+    for (const [data, ports] of waiting) deliver(data, ports)
   })
 })
 
@@ -199,6 +210,189 @@ port.postMessage = (message) => {
 
 Object.defineProperty(process, "parentPort", { configurable: true, enumerable: true, value: port })
 
+// ── streams ───────────────────────────────────────────────────────────────────────────────────
+// Bytes both ways on one channel, each direction within the credit its reader granted. A close ends
+// both directions. The host opens odd channels and this side even ones.
+
+const word = (value) => {
+  const bytes = Buffer.allocUnsafe(4)
+  bytes.writeUInt32BE(value)
+  return bytes
+}
+const writeStream = (kind, channel, rest) => writeFrame(kind, Buffer.concat([word(generation), word(channel), rest]))
+
+/** The pipe's side of every open stream, by channel. */
+const streams = new Map()
+/** Ports of the host's streams that nobody took yet, by channel. */
+const unclaimed = new Map()
+let nextChannel = 2
+let takeStream
+
+/**
+ * One end of a stream, used like a `MessagePort`. `message` brings `{ data }`, `close` its reason,
+ * once and after the last byte; both only after `start()`. `postMessage` copies its bytes and
+ * answers false while some of them wait for credit; `drain` says that they have left. `close()`
+ * ends the stream behind them and hands on nothing more.
+ */
+function addStream(channel, credit, granted) {
+  const stream = new EventEmitter()
+  let [outgoing, arrived] = [[], []]
+  let [started, full, closing, told] = [false, false, false, false]
+  let ended
+
+  /** `tell` is false when the host ended it. */
+  const end = (reason, tell) => {
+    if (ended) return
+    ended = reason
+    outgoing = []
+    streams.delete(channel)
+    unclaimed.delete(channel)
+    if (tell) writeStream(STREAM_CLOSE, channel, Buffer.of(CLOSE_REASONS.indexOf(reason)))
+    handOn()
+  }
+  const flush = () => {
+    while (credit > 0 && outgoing.length > 0) {
+      const next = outgoing.shift()
+      const now = next.subarray(0, Math.min(credit, MAX_PAYLOAD_BYTES - ADDRESS_BYTES))
+      if (now.length < next.length) outgoing.unshift(next.subarray(now.length))
+      credit -= now.length
+      writeStream(STREAM_DATA, channel, now)
+    }
+    if (ended) return false
+    if (outgoing.length > 0) return !(full = true)
+    if (closing) end("eof", true)
+    else if (full) {
+      full = false
+      stream.emit("drain")
+    }
+    return true
+  }
+  const grant = (bytes) => {
+    if (ended || bytes === 0) return
+    granted += bytes
+    writeStream(STREAM_CREDIT, channel, word(bytes))
+  }
+  const handOn = () => {
+    while (started && arrived.length > 0) {
+      const data = arrived.shift()
+      stream.emit("message", { data })
+      grant(data.length)
+    }
+    if (!started || !ended || told) return
+    told = true
+    queueMicrotask(() => stream.emit("close", ended))
+  }
+
+  stream.postMessage = (bytes) => {
+    if (ended || closing) return false
+    const copy = Buffer.from(bytes)
+    if (copy.length > 0) outgoing.push(copy)
+    return flush()
+  }
+  stream.start = () => {
+    if (started) return
+    started = true
+    queueMicrotask(handOn)
+  }
+  stream.close = () => {
+    if (ended || closing) return
+    closing = true
+    const unwanted = arrived.reduce((sum, data) => sum + data.length, 0)
+    arrived = []
+    flush()
+    grant(unwanted)
+  }
+  streams.set(channel, {
+    end,
+    credit(bytes) {
+      if (credit + bytes >= 2 ** 32) return end("protocol-error", true)
+      credit += bytes
+      flush()
+    },
+    data(bytes) {
+      if (bytes.length > granted) return end("protocol-error", true)
+      granted -= bytes.length
+      // Nobody wants it any more, but a host that waits for credit would not read the last bytes.
+      if (closing) return grant(bytes.length)
+      // A copy: the pipe's own buffer is larger and would live as long.
+      if (bytes.length > 0) arrived.push(Buffer.from(bytes))
+      handOn()
+    },
+  })
+  return stream
+}
+
+/** Opens a stream to the host, which may send `windowBytes` before they are handed on. */
+function openStream(windowBytes = WINDOW_BYTES) {
+  if (generation === undefined || leaving) throw new Error("there is no host to open a stream to")
+  const [channel, window] = [nextChannel, word(windowBytes)]
+  nextChannel += 2
+  const stream = addStream(channel, 0, windowBytes)
+  writeStream(STREAM_OPEN, channel, window)
+  return stream
+}
+
+/** Gives every stream of the host that no message names to `listener`. */
+function onStream(listener) {
+  takeStream = listener
+  for (const stream of unclaimed.values()) queueMicrotask(() => listener(stream))
+  unclaimed.clear()
+}
+
+globalThis.__codepuppyPipeStreams = { openStream, onStream }
+
+/** The port `connector-launch-sidecar.ts` reaches a container through: one message per line. */
+function linePort(stream) {
+  const lines = new EventEmitter()
+  let line = []
+  let size = 0
+  lines.start = stream.start
+  lines.close = stream.close
+  lines.postMessage = ({ message, close }) => {
+    if (typeof message === "string") stream.postMessage(`${message}\n`)
+    else if (close === true) stream.close()
+  }
+  stream.on("message", ({ data }) => {
+    for (let at = data.indexOf(10); at >= 0; at = data.indexOf(10)) {
+      const message = Buffer.concat([...line, data.subarray(0, at)]).toString("utf8").replace(/\r$/, "")
+      data = data.subarray(at + 1)
+      line = []
+      size = 0
+      if (message.trim()) lines.emit("message", { data: { message } })
+    }
+    line.push(data)
+    size += data.length
+    if (size > MAX_LINE_BYTES) stream.close()
+  })
+  stream.on("close", () => lines.emit("close"))
+  return lines
+}
+
+function receiveStream(kind, payload) {
+  const length = kind === STREAM_DATA ? payload.length : ADDRESS_BYTES + (kind === STREAM_CLOSE ? 1 : 4)
+  if (payload.length < ADDRESS_BYTES || payload.length !== length) return broken(`a stream frame of ${payload.length} bytes`)
+  const [sent, channel, rest] = [payload.readUInt32BE(0), payload.readUInt32BE(4), payload.subarray(ADDRESS_BYTES)]
+  if (channel === 0) return broken("a stream on the reserved channel")
+  if (kind === STREAM_CLOSE && !CLOSE_REASONS[rest[0]]) return broken(`close reason ${rest[0]}`)
+  if (sent !== generation) return
+  const known = streams.get(channel)
+  if (kind === STREAM_OPEN) {
+    if (known) return known.end("protocol-error", true)
+    const stream = addStream(channel, rest.readUInt32BE(0), WINDOW_BYTES)
+    writeStream(STREAM_CREDIT, channel, word(WINDOW_BYTES))
+    if (takeStream) return takeStream(stream)
+    unclaimed.set(channel, stream)
+    // Looked at behind what is already in the pipe: its name may be there while this side was busy.
+    const cancel = () => unclaimed.has(channel) && streams.get(channel).end("cancelled", true)
+    setTimeout(() => setImmediate(cancel), UNCLAIMED_MS).unref()
+    return
+  }
+  // Frames may still be under way when this side ends a stream.
+  if (kind === STREAM_CREDIT) known?.credit(rest.readUInt32BE(0))
+  else if (kind === STREAM_DATA) known?.data(rest)
+  else known?.end(CLOSE_REASONS[rest[0]])
+}
+
 // ── reading ───────────────────────────────────────────────────────────────────────────────────
 
 function broken(what) {
@@ -223,7 +417,13 @@ function receiveControl(payload) {
   if (sent !== generation) return
   if (requestId >= RANGE) body.id = requestId % RANGE
   // These carry the entry's own message, `type` included or deliberately without one.
-  if (kind.startsWith("codepuppy.")) return deliver(body)
+  if (kind.startsWith("codepuppy.")) {
+    // One that names a stream brings it along, as a transferred port would come.
+    const named = unclaimed.get(body.stream?.channelId)
+    if (!named) return deliver(body)
+    unclaimed.delete(body.stream.channelId)
+    return deliver(body, [linePort(named)])
+  }
   switch (kind) {
     case "start":
       if (start === undefined) {
@@ -256,11 +456,7 @@ function receiveControl(payload) {
 
 function receive(kind, payload) {
   if (kind === CONTROL) return receiveControl(payload)
-  if (kind > CONTROL && kind <= STREAM_CLOSE) {
-    // No entry takes a stream over this pipe, so one is ended as soon as it opens.
-    if (kind === STREAM_OPEN) writeFrame(STREAM_CLOSE, Buffer.concat([payload.subarray(0, 8), Buffer.of(CLOSE_CANCELLED)]))
-    return
-  }
+  if (kind > CONTROL && kind <= STREAM_CLOSE) return receiveStream(kind, payload)
   broken(`frame kind ${kind}`)
 }
 
@@ -271,6 +467,7 @@ function hostGone() {
   if (leaving) return
   leaving = true
   setTimeout(() => process.exit(0), HOST_GONE_GRACE_MS).unref()
+  for (const stream of [...streams.values()]) stream.end("generation-ended")
   deliver({ type: "stop" })
 }
 

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use codepuppy_automation::{AutomationEnginePort, StageRequest, StagedProbe, TurnOutcome};
@@ -90,6 +90,7 @@ struct Host {
     holds: AtomicBool,
     held: Mutex<Vec<SidecarReply>>,
     received: Mutex<Vec<SidecarInbound>>,
+    streams: Mutex<Vec<EngineStreamChannel>>,
     lost: Mutex<Vec<EngineLost>>,
 }
 
@@ -114,6 +115,10 @@ impl SidecarHost for Host {
         } else {
             reply.send(&answer).unwrap();
         }
+    }
+
+    fn stream_opened(&self, stream: EngineStreamChannel) {
+        lock(&self.streams).push(stream);
     }
 
     fn engine_lost(&self, lost: EngineLost) {
@@ -769,6 +774,193 @@ fn the_engine_side_of_a_stream_keeps_to_the_credit_and_ends_only_the_channel_tha
         );
         assert_eq!(bridge.child.wait().unwrap().code(), Some(1), "{name}");
     }
+}
+
+/// The protocol server with `source` beside it, which finds the bridge's streams as `streams`, the
+/// parent port as `port`, and `told(what, act)` for what [`tell`] says.
+fn start_with(bench: &Bench, supervisor: &ManagedEngineSupervisor, source: &str) -> ManagedEngineProcess {
+    let entry = bench.entry(&format!(
+        "import {:?}
+         const [streams, port] = [globalThis.__codepuppyPipeStreams, process.parentPort]
+         const told = (what, act) => port.on('message', ({{ data, ports }}) => data.told === what && act(...ports))
+         {source}",
+        format!("file://{}", fixture("protocol-engine.mjs").display()),
+    ));
+    supervisor.start(&ManagedEngineSpec { entry, ..bench.spec() }).unwrap().process
+}
+
+fn tell(process: &ManagedEngineProcess, what: &str, stream: Option<&EngineStreamChannel>) {
+    let stream = stream.map(|stream| json!({ "channelId": stream.channel_id() }));
+    process.request("codepuppy.test", "none", &json!({ "told": what, "stream": stream })).unwrap();
+}
+
+/// How often the engine printed `line`.
+fn printed(process: &ManagedEngineProcess, line: &str) -> usize {
+    process.output().iter().filter(|known| *known == line).count()
+}
+
+/// No two neighbouring windows of it are alike.
+fn long_bytes(length: usize) -> Vec<u8> {
+    (0..length).map(|index| u8::try_from((index + index / 251) % 251).unwrap()).collect()
+}
+
+/// Like `recv`, but fails when nothing comes.
+fn brought(stream: &EngineStreamChannel) -> Result<Vec<u8>, StreamEnded> {
+    let mut brought = Ok(None);
+    eventually("the stream brings something", || {
+        brought = stream.try_recv();
+        brought != Ok(None)
+    });
+    brought.map(Option::unwrap)
+}
+
+fn read(stream: &EngineStreamChannel, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while bytes.len() < length {
+        bytes.extend(brought(stream).unwrap());
+    }
+    bytes
+}
+
+/// Sends `pieces` from a thread of its own, which the end of the stream ends. Tells how many left.
+fn send_all(stream: &Arc<EngineStreamChannel>, pieces: Vec<Vec<u8>>) -> Arc<AtomicUsize> {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (stream, counted) = (Arc::clone(stream), Arc::clone(&sent));
+    thread::spawn(move || {
+        for piece in pieces {
+            stream.send(&piece).unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    sent
+}
+
+const PIECE: usize = 64 * 1024;
+
+#[test]
+fn a_stream_of_the_host_waits_for_the_engine_and_brings_every_byte_back() {
+    let bench = Bench::new("host-stream");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        "streams.onStream((stream) => {
+           stream.on('message', ({ data }) => stream.postMessage(data))
+           stream.on('close', (reason) => console.log('closed', reason))
+           told('start', () => stream.start())
+         })",
+    );
+    let stream = Arc::new(engine.open_stream().unwrap());
+    let bytes = long_bytes(16 * PIECE + 13);
+    let sent = send_all(&stream, bytes.chunks(PIECE).map(<[u8]>::to_vec).collect());
+    // A window of four pieces, which the engine has not begun to read.
+    eventually("the window is full", || sent.load(Ordering::SeqCst) == 4);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!((sent.load(Ordering::SeqCst), stream.try_recv()), (4, Ok(None)));
+    tell(&engine, "start", None);
+    assert!(read(&stream, bytes.len()) == bytes, "the bytes came back changed");
+    assert_eq!((sent.load(Ordering::SeqCst), stream.try_recv()), (17, Ok(None)));
+
+    stream.close(StreamCloseReason::Eof);
+    stream.close(StreamCloseReason::Cancelled);
+    let ended = StreamEnded(StreamCloseReason::Eof);
+    assert_eq!((stream.recv(), stream.send(b"late")), (Err(ended), Err(ended)));
+    drop(stream);
+    eventually("the engine sees the end", || printed(&engine, "closed eof") == 1);
+
+    // A stream still open when the engine stops ends with it, for both sides and whoever waits.
+    let open = engine.open_stream().unwrap();
+    tell(&engine, "start", None);
+    open.send(b"x").unwrap();
+    assert_eq!(open.recv(), Ok(b"x".to_vec()));
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| open.recv());
+        bench.supervisor.stop_all();
+        assert_eq!(waiting.join().unwrap(), Err(StreamEnded(StreamCloseReason::GenerationEnded)));
+    });
+    assert_eq!(engine.open_stream().unwrap_err(), WireError::Mux(MuxError::Retired));
+    let closes = engine.output().into_iter().filter(|line| line.starts_with("closed")).collect::<Vec<_>>();
+    assert_eq!(closes, ["closed eof", "closed generation-ended"]);
+}
+
+#[test]
+fn a_stream_of_the_engine_keeps_to_its_small_window_and_ends_behind_its_last_byte() {
+    let bench = Bench::new("engine-stream");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        "const stream = streams.openStream(5)
+         stream.on('message', ({ data }) => console.log('got', data.toString()))
+         stream.on('drain', () => console.log('drained'))
+         stream.on('close', (reason) => console.log('closed', reason))
+         told('start', () => stream.start())
+         told('send', () => {
+           const bytes = Buffer.from(Array.from({ length: 600_000 }, (_, index) => (index + Math.floor(index / 251)) % 251))
+           console.log('all left', stream.postMessage(bytes))
+           stream.on('drain', () => { stream.postMessage('end'); stream.close(); stream.close() })
+         })",
+    );
+    eventually("the host is given the stream", || lock(&bench.host.streams).len() == 1);
+    let stream = Arc::new(lock(&bench.host.streams).pop().unwrap());
+    let sent = send_all(&stream, vec![b"0123456789ab".to_vec()]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "twelve bytes do not fit a window of five");
+    tell(&engine, "start", None);
+    eventually("the engine reads", || printed(&engine, "got ab") == 1);
+    assert_eq!((printed(&engine, "got 01234"), printed(&engine, "got 56789")), (1, 1));
+
+    // More than the host's window, so the engine keeps the rest until the host reads.
+    tell(&engine, "send", None);
+    eventually("the engine waits", || printed(&engine, "all left false") == 1);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(printed(&engine, "drained"), 0);
+    let expected = [long_bytes(600_000), b"end".to_vec()].concat();
+    assert!(read(&stream, expected.len()) == expected, "the bytes arrived changed");
+    assert_eq!(brought(&stream), Err(StreamEnded(StreamCloseReason::Eof)));
+    drop(stream);
+    bench.supervisor.stop_all();
+    assert_eq!((printed(&engine, "drained"), printed(&engine, "closed eof")), (1, 1));
+}
+
+#[test]
+fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled() {
+    /// Takes no streams, as a host that does not mention them.
+    struct NoStreams;
+    impl SidecarHost for NoStreams {
+        fn receive(&self, _: SidecarCall) {}
+        fn engine_lost(&self, _: EngineLost) {}
+    }
+    let bench = Bench::new("named-stream");
+    let clock = Arc::new(SystemClock::new());
+    let supervisor = ManagedEngineSupervisor::new(Arc::clone(&bench.connections), Arc::new(NoStreams), clock);
+    // The entry uses the port as `portChannel` in `connector-launch-sidecar.ts` does.
+    let engine = start_with(
+        &bench,
+        &supervisor,
+        "const refused = streams.openStream()
+         refused.on('close', (reason) => console.log('refused', reason))
+         refused.start()
+         told('take', (lines) => {
+           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('close', () => console.log('lines closed'))
+           lines.start()
+         })",
+    );
+    eventually("the host refuses", || printed(&engine, "refused cancelled") == 1);
+
+    let [unnamed, named] = std::array::from_fn(|_| engine.open_stream().unwrap());
+    // Before the message that names it.
+    named.send(b"early\r\nin tw").unwrap();
+    tell(&engine, "take", Some(&named));
+    for part in ["o parts\n\n", "caf\u{e9}\n"] {
+        named.send(part.as_bytes()).unwrap();
+    }
+    let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
+    assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
+    assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
+    named.send(b"bye\n").unwrap();
+    assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    supervisor.stop_all();
+    assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }
 
 // ── the engine of this repository ───────────────────────────────────────────────────────────

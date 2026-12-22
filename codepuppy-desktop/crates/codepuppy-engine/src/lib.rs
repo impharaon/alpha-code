@@ -30,8 +30,9 @@ pub use connection::{
     EngineConnectionHandle, EngineConnections, EngineReadError, OpenError, StopAuthority,
 };
 pub use managed::{
-    EngineLost, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
-    PendingReply, SidecarCall, SidecarHost, SidecarReply, StartError, StartFailure, StartedEngine, StopReport,
+    EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
+    ManagedNodeRuntime, PendingReply, SidecarCall, SidecarHost, SidecarReply, StartError, StartFailure, StartedEngine,
+    StopReport, StreamEnded,
 };
 pub use model_stream::{
     LocalModelStream, ModelCallSpec, ModelRoute, ModelStreamError, PreparedCall, RouteCredential, RouteCredentials,

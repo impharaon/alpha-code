@@ -42,8 +42,8 @@ use crate::sse::EngineEventStream;
 mod environment;
 mod link;
 
+pub use self::link::{EngineStreamChannel, PendingReply, SidecarCall, SidecarReply, StreamEnded};
 use self::link::{Link, Pipes, Startup};
-pub use self::link::{PendingReply, SidecarCall, SidecarReply};
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.
@@ -185,10 +185,15 @@ pub struct EngineLost {
     pub output: Vec<String>,
 }
 
-/// The host's side of a running engine. Both calls come from one thread per engine and must return
+/// The host's side of a running engine. All calls come from one thread per engine and must return
 /// quickly; an answer that takes time is sent later through [`SidecarReply`].
 pub trait SidecarHost: Send + Sync {
     fn receive(&self, call: SidecarCall);
+
+    /// The engine opened a stream. A host that takes none cancels it, which dropping it does.
+    fn stream_opened(&self, stream: EngineStreamChannel) {
+        drop(stream);
+    }
 
     /// The engine ended or broke its pipe after it had been ready. Its connection is closed.
     fn engine_lost(&self, lost: EngineLost);
@@ -414,6 +419,13 @@ impl ManagedEngineProcess {
     pub fn request<B: Serialize>(&self, kind: &str, reply_kind: &str, body: &B) -> Result<PendingReply, WireError> {
         self.running.link.request(kind, reply_kind, body)
     }
+
+    /// Opens a stream to the engine. A message of a `codepuppy.` kind whose body carries
+    /// `stream.channelId` hands it to the engine's entry; the engine cancels one that nobody
+    /// takes within a second.
+    pub fn open_stream(&self) -> Result<EngineStreamChannel, WireError> {
+        self.running.link.open_stream()
+    }
 }
 
 #[derive(Default)]
@@ -566,11 +578,12 @@ impl ManagedEngineSupervisor {
             state: Mutex::new(RuntimeState::Starting),
             stopped: Mutex::new(None),
         });
-        let (host, lost_host) = (Arc::clone(&self.host), Arc::clone(&self.host));
+        let [host, stream_host, lost_host] = std::array::from_fn(|_| Arc::clone(&self.host));
         let watched = Arc::downgrade(&running);
         running.link.dispatch(
             calls,
             move |call| host.receive(call),
+            move |stream| stream_host.stream_opened(stream),
             move || {
                 if let Some(running) = watched.upgrade() {
                     running.pipe_closed(lost_host.as_ref());

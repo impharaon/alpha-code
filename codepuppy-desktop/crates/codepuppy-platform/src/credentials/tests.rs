@@ -234,8 +234,9 @@ mod first_writer_wins {
         }
     }
 
-    /// Races two `load_or_create_key` calls and checks both hold the one key that stayed filed.
-    fn race(store: &OsMasterKeyStore) {
+    /// Races two `load_or_create_key` calls and checks both hold the one key that stayed filed. Then
+    /// `file_late` files another key directly, as an instance that lost the race by far does.
+    fn race(store: &OsMasterKeyStore, file_late: impl Fn(&MasterKey) -> Result<(), SealError>) {
         assert_eq!(store.load_key(&label()).unwrap(), None);
         let both_missed = Arc::new(Barrier::new(2));
         let keys: Vec<Result<MasterKey, SealError>> = std::thread::scope(|scope| {
@@ -248,6 +249,7 @@ mod first_writer_wins {
         });
         let filed = store.load_key(&label()).unwrap().expect("a key is filed");
         assert_eq!(keys, [Ok(filed.clone()), Ok(filed.clone())], "both hold the key filed first");
+        assert_eq!(file_late(&Redacted::new([0x33; MASTER_KEY_BYTES])), Err(SealError::Unavailable));
         assert_eq!(store.load_or_create_key(&label(), &BrokenSource).unwrap(), filed, "and it is never replaced");
     }
 
@@ -280,11 +282,12 @@ mod first_writer_wins {
             state = dir.join("state").display(),
         );
         let tool = tool(&dir, &body);
-        race(&OsMasterKeyStore { backend: OsKeyBackend::MacKeychain { tool, keychain: None } });
+        let store = OsMasterKeyStore { backend: OsKeyBackend::MacKeychain { tool: tool.clone(), keychain: None } };
+        race(&store, |late| keychain_add(&tool, None, &label(), late));
         let mut log: Vec<String> =
             std::fs::read_to_string(dir.join("state.log")).unwrap().lines().map(str::to_owned).collect();
         log.sort();
-        assert_eq!(log, ["duplicate", "filed"], "one item is filed, none is replaced");
+        assert_eq!(log, ["duplicate", "duplicate", "filed"], "one item is filed, none is replaced");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -295,7 +298,8 @@ mod first_writer_wins {
         let tool = tool(&dir, "#!/bin/sh\ncat\n");
         let directory = dir.join("keys");
         std::fs::create_dir(&directory).unwrap();
-        race(&OsMasterKeyStore { backend: OsKeyBackend::WindowsDpapi { tool, directory: directory.clone() } });
+        let backend = OsKeyBackend::WindowsDpapi { tool: tool.clone(), directory: directory.clone() };
+        race(&OsMasterKeyStore { backend }, |late| dpapi_store(&tool, &directory, &label(), late));
         let left: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(left, [dpapi_blob_path(&directory, &label())], "no staging file is left behind");
         std::fs::remove_dir_all(&dir).unwrap();

@@ -583,6 +583,48 @@ fn covering_window_ui_hides_the_native_view_and_restores_focus() {
 }
 
 #[test]
+fn verified_bytes_are_handed_to_a_view_only_while_a_pane_shows_them() {
+    let adapter = Adapter::default();
+    let (report, chunks) = html_report(&adapter);
+    let digest = Sha256Digest::hash_bytes(b"<h1>report</h1>");
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    assert_eq!(service.document(&digest), None, "nothing is handed out before it is checked");
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!(service.document(&digest).as_deref(), Some(b"<h1>report</h1>".as_slice()));
+    let modal = Command::OpenOverlay { window: WINDOW, overlay: OverlayKind::Modal, focus: None };
+    service.apply(modal, &adapter).unwrap();
+    assert!(service.document(&digest).is_some(), "a covered view is still there");
+
+    adapter.revoke(&report);
+    service.apply(Command::Reauthorise, &adapter).unwrap();
+    assert_eq!(service.document(&digest), None, "a refused entry leaves no bytes behind");
+
+    // Bytes that are not the recorded ones never become a document.
+    let forged = artifact("job_1", "art_job_1_1_34343434");
+    let mut chunks = serve_artifact(&adapter, &forged, "forged.html", b"<h1>report</h1>", 1);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, forged));
+    chunks[0][0] ^= 1;
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+    assert_eq!(service.document(&digest), None);
+    assert_eq!(service.document(&Sha256Digest::hash_bytes(&chunks.concat())), None);
+}
+
+#[test]
+fn a_document_being_converted_keeps_its_bytes_until_its_pages_are_there_or_it_is_left() {
+    let adapter = Adapter::default();
+    let deck = artifact("job_1", "art_job_1_0_56565656");
+    let chunks = office_document(&adapter, &deck, b"deck-bytes");
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, deck));
+    let job = conversion_of(&deliver(&mut service, &adapter, request, &chunks));
+    assert_eq!(service.document(&job.source_digest).as_deref(), Some(b"deck-bytes".as_slice()));
+    service.apply(Command::OfficeFailed { window: WINDOW, request: job.request }, &adapter).unwrap();
+    assert_eq!(service.document(&job.source_digest), None);
+}
+
+#[test]
 fn losing_access_takes_the_native_view_down_in_the_same_command() {
     let adapter = Adapter::default();
     let (report, chunks) = html_report(&adapter);

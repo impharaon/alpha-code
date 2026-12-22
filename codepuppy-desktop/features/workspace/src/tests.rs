@@ -181,6 +181,7 @@ fn every_page_state_validates_and_every_key_resolves_in_both_locales() {
                         directory: directory.clone(),
                         auto_save,
                         preview: PreviewPaneView { state: state.clone(), ..PreviewPaneView::default() },
+                        terminal_output: Some(String::from("$ ")),
                         ..page()
                     };
                     let tree = view(&props);
@@ -442,4 +443,99 @@ fn intents_only_apply_to_the_state_shown() {
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: TERMINALS_KEY, index: 2 }), None);
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: HUNKS_KEY, index: 0 }), None);
     assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None);
+}
+
+fn text_of(rt: &Runtime<Window>, key: &str) -> Option<String> {
+    let inner = codepuppy_ui::widgets::preview_text_key(key);
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(inner.as_str()))?.text
+}
+
+#[test]
+fn a_typed_path_opens_a_folder_and_an_open_one_can_be_closed() {
+    let nothing_typed = ViewProps::for_directory(None);
+    let mut rt = runtime(view(&nothing_typed), Locale::ZhCn);
+    assert!(has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/close"));
+    assert!(a11y(&rt, "workspace/open-folder").is_disabled());
+    assert_eq!(press(&mut rt, "workspace/open-folder"), None);
+    for blank in ["", "  "] {
+        let props = ViewProps { typed: String::from(blank), ..nothing_typed.clone() };
+        assert_eq!(intent_action(&props, UiIntent::Command(OPEN_FOLDER_COMMAND)), None);
+    }
+
+    let typed = ViewProps { typed: String::from(" /Users/a/repo "), ..nothing_typed };
+    let mut rt = runtime(view(&typed), Locale::ZhCn);
+    let intent = press(&mut rt, "workspace/open-folder").unwrap();
+    assert_eq!(
+        intent_action(&typed, intent),
+        Some(FeatureAction::OpenDirectory { path: String::from("/Users/a/repo") })
+    );
+    assert_eq!(intent_action(&typed, UiIntent::Command(CLOSE_FOLDER_COMMAND)), None);
+
+    // With a folder open the line is a terminal's, so nothing typed there is taken for a path.
+    let open = ViewProps { typed: String::from("/etc"), ..page() };
+    let mut rt = runtime(view(&open), Locale::ZhCn);
+    assert!(!has(&rt, "workspace/open-folder"));
+    assert_eq!(intent_action(&open, UiIntent::Command(OPEN_FOLDER_COMMAND)), None);
+    let intent = press(&mut rt, "workspace/close").unwrap();
+    assert_eq!(intent_action(&open, intent), Some(FeatureAction::CloseWorkspace));
+}
+
+#[test]
+fn the_selected_terminal_shows_what_it_wrote_and_takes_a_line_or_an_interrupt() {
+    let props =
+        ViewProps { terminal_output: Some(String::from("$ make\ndone")), typed: String::from("ls -la"), ..page() };
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("$ make\ndone"));
+    assert!(a11y(&rt, TERMINAL_OUTPUT_KEY).is_read_only());
+    assert!(!a11y(&rt, FOLDER_INPUT_KEY).is_read_only());
+    let typed = |input: &str| Some(FeatureAction::TypeInTerminal { lease: lease(7), input: String::from(input) });
+    let intent = press(&mut rt, "workspace/terminal-send").unwrap();
+    assert_eq!(intent_action(&props, intent), typed("ls -la\r"));
+    let intent = press(&mut rt, "workspace/terminal-interrupt").unwrap();
+    assert_eq!(intent_action(&props, intent), typed("\u{3}"), "the typed line stays unsent");
+    let empty = ViewProps { typed: String::new(), ..props.clone() };
+    assert_eq!(intent_action(&empty, UiIntent::Command(SEND_TERMINAL_COMMAND)), typed("\r"));
+
+    // Another one selected: it is the one written to.
+    let other = ViewProps { selected_terminal: Some(LeaseId::new(8)), ..empty };
+    assert_eq!(
+        intent_action(&other, UiIntent::Command(SEND_TERMINAL_COMMAND)),
+        Some(FeatureAction::TypeInTerminal { lease: lease(8), input: String::from("\r") })
+    );
+    // None selected: no output of another terminal, and nothing to type into.
+    let none = ViewProps { selected_terminal: None, ..props };
+    let rt = runtime(view(&none), Locale::ZhCn);
+    assert!(!has(&rt, TERMINAL_OUTPUT_KEY) && !has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
+    assert_eq!(intent_action(&none, UiIntent::Command(SEND_TERMINAL_COMMAND)), None);
+}
+
+#[test]
+fn a_terminal_that_ended_says_so_keeps_its_text_and_takes_nothing() {
+    let mut props = ViewProps { terminal_output: Some(String::from("bye")), ..page() };
+    props.terminals[0].running = false;
+    let rt = runtime(view(&props), Locale::ZhCn);
+    let tabs = ["zsh ○", "cargo test"].map(|title| Choice::text(TERMINAL_OPTION_KEY, title.to_owned(), false, true));
+    assert_eq!(a11y(&rt, &option_key(&tabs, 0)).label(), Some("zsh ○"));
+    assert_eq!(text_of(&rt, TERMINAL_OUTPUT_KEY).as_deref(), Some("bye"));
+    assert!(!has(&rt, FOLDER_INPUT_KEY) && !has(&rt, "workspace/terminal-send"));
+    for command in [SEND_TERMINAL_COMMAND, INTERRUPT_TERMINAL_COMMAND] {
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), None);
+    }
+    assert_eq!(
+        intent_action(&props, UiIntent::Command(CLOSE_TERMINAL_COMMAND)),
+        Some(FeatureAction::CloseTerminal { lease: lease(7) })
+    );
+}
+
+#[test]
+fn the_row_that_counts_unlisted_entries_opens_nothing() {
+    let mut props = page();
+    props.files.push(item("+12", 0, FileNodeKind::Omitted));
+    let choices: Vec<Choice> =
+        props.files.iter().map(|row| Choice::text(FILE_OPTION_KEY, file_label(row), false, true)).collect();
+    let mut rt = runtime(view(&props), Locale::ZhCn);
+    let row = a11y(&rt, &option_key(&choices, 3));
+    assert_eq!((row.label(), row.is_disabled()), (Some("+12"), true));
+    assert_eq!(press(&mut rt, &option_key(&choices, 3)), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 3 }), None);
 }

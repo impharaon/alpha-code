@@ -54,6 +54,11 @@ impl WorkspaceRegistry {
         Snapshot { open: self.entries.iter().map(|entry| entry.open.clone()).collect() }
     }
 
+    /// Whether an open workspace holds `lease`.
+    pub fn holds(&self, lease: LeaseId) -> bool {
+        self.entries.iter().any(|entry| entry.open.terminals.iter().any(|held| held.lease_id == lease))
+    }
+
     fn entry_mut(&mut self, workspace: &WorkspaceId) -> Result<&mut Entry, DomainError> {
         self.entries.iter_mut().find(|entry| entry.open.id == *workspace).ok_or(DomainError::NotOpen)
     }

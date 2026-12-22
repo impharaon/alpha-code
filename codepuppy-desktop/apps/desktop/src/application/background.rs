@@ -493,6 +493,7 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
+        changed |= core.poll_workspaces();
         core.follow_engine() | changed
     }
 

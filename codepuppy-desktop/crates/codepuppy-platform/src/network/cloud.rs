@@ -353,6 +353,10 @@ impl CloudTransportPort for PlatformCloudTransport {
         }
     }
 
+    fn looks_up_requests(&self) -> bool {
+        self.routes.reconcile.is_some()
+    }
+
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
         let unreachable = ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         let Some(reconcile) = &self.routes.reconcile else { return unreachable };

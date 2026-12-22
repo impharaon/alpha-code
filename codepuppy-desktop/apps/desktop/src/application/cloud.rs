@@ -147,6 +147,10 @@ impl CloudTransportPort for AccountLine {
         }
     }
 
+    fn looks_up_requests(&self) -> bool {
+        self.transport.looks_up_requests()
+    }
+
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
         self.transport.reconcile_by_request_id(epoch, request)
     }
@@ -231,8 +235,8 @@ impl CloudDesk {
         (followed, heard)
     }
 
-    /// Looks up every run whose outcome is unknown and asks about every job that may still run.
-    /// Nothing is sent again.
+    /// Looks up every run whose outcome is unknown, as far as the cloud answers that, and asks about
+    /// every job that may still run. Nothing is sent again.
     fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
         let looked_up = self.run(|jobs, _, ctx| {
             let mut looked_up = Ok(());
@@ -343,6 +347,14 @@ impl CloudHost {
         }
     }
 
+    /// The epoch as it is whenever it is asked for; `epoch` in a build without an account domain.
+    fn live(&self, epoch: AccountEpoch) -> LiveEpoch {
+        match &self.account {
+            Some((service, _)) => LiveEpoch::Account(Arc::clone(service)),
+            None => LiveEpoch::Fixed(epoch),
+        }
+    }
+
     /// What work with `jobs` needs on any thread, for the account of `epoch`.
     fn desk_with(&self, jobs: CloudJobService, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
         Ok(CloudDesk {
@@ -357,10 +369,7 @@ impl CloudHost {
             consents: self.held().consents.clone(),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
-            live: match &self.account {
-                Some((service, _)) => LiveEpoch::Account(Arc::clone(service)),
-                None => LiveEpoch::Fixed(epoch),
-            },
+            live: self.live(epoch),
             credentials: self.account.as_ref().map(|(service, _)| service.snapshot().credential_generation),
         })
     }
@@ -404,7 +413,7 @@ impl CloudHost {
         };
         let desk = match self.desk(epoch) {
             Ok(desk) => desk,
-            Err(error) => return refused(sidecar_reply(tool, Err(error))),
+            Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
         };
         // An image that could not be put where it is wanted is not paid for.
         let place = (tool == FirstPartyCloudTool::ImageGenerate)
@@ -420,7 +429,7 @@ impl CloudHost {
                 (Some(place), Ok(DispatchOutcome::Answered { request_id, body })) => {
                     image_reply(&desk, &place, &request_id, &body)
                 }
-                (_, outcome) => sidecar_reply(tool, outcome),
+                (_, outcome) => sidecar_reply(tool, outcome, desk.line.looks_up_requests()),
             },
             credentials_moved: desk.credentials_moved(),
         }
@@ -483,18 +492,30 @@ impl HostCore {
         self.cloud.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
     }
 
-    /// Freezes the runs of every account but the one of `epoch`. Sends nothing.
+    /// Freezes the runs of every account but the one of `epoch`, and saves that on the cloud lane:
+    /// an account change waits for no disk. Sends nothing.
     pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
-        if let Some(service) = self.cloud.read() {
+        let Some(service) = self.cloud.read() else { return };
+        if service.account_changed(epoch) == 0 {
+            return;
+        }
+        let cloud = Arc::clone(&self.cloud);
+        let save = move || -> HostApply {
+            // The account may have changed again since: what counts is the one signed in now.
+            let current = codepuppy_cloud::AccountEpochPort::current_epoch(&cloud.live(epoch));
             let ctx = CloudContext {
                 transport: &NoCloud,
-                storage: self.cloud.storage.as_ref(),
-                ids: self.ids.as_ref(),
-                clock: self.clock.as_ref(),
-                account: &CurrentEpoch(epoch),
+                storage: cloud.storage.as_ref(),
+                ids: cloud.ids.as_ref(),
+                clock: cloud.clock.as_ref(),
+                account: &CurrentEpoch(current),
             };
-            service.apply(codepuppy_cloud::Command::AccountChanged(epoch), &ctx).ok();
-        }
+            // A write that fails leaves the ledger marked unsaved: the next one saves this too.
+            service.apply(codepuppy_cloud::Command::AccountChanged(current), &ctx).ok();
+            Box::new(|_, _, _| None)
+        };
+        // A lane that takes nothing leaves it unsaved as well, and the next start freezes them again.
+        self.submit_lane_work(None, LaneName::Cloud, save).ok();
     }
 
     /// What the current account runs or ran in the cloud, for its page.
@@ -908,8 +929,13 @@ fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
 }
 
 /// The reply to an engine's call. A billable call whose outcome is not known says that it may have
-/// run, so the model does not send it again.
-fn sidecar_reply(tool: FirstPartyCloudTool, outcome: Result<DispatchOutcome, HostError>) -> CloudCallReply {
+/// run, so the model does not send it again, and whether anything finds out: `looked_up` says that the
+/// cloud can be asked about it. Otherwise only the user can check.
+fn sidecar_reply(
+    tool: FirstPartyCloudTool,
+    outcome: Result<DispatchOutcome, HostError>,
+    looked_up: bool,
+) -> CloudCallReply {
     let document = |text: &str| {
         JsonDocument::from_json_text(text).map(CloudCallReply::succeeded).unwrap_or_else(|_| {
             failed("contract-incompatible", "the cloud answer does not match its contract", CloudFailureNext::None)
@@ -924,7 +950,12 @@ fn sidecar_reply(tool: FirstPartyCloudTool, outcome: Result<DispatchOutcome, Hos
         Ok(DispatchOutcome::Refused { request_id, failure }) => refused(&request_id, &failure),
         Ok(DispatchOutcome::Unconfirmed { request_id, .. }) if tool.is_billable() => lost(
             "outcome-unknown",
-            "the cloud did not answer and may have run this call; it is looked up, so do not send it again",
+            if looked_up {
+                "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
+            } else {
+                "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
+                 and it is not sent again; ask the user to check the account's usage before asking for it anew"
+            },
             &request_id,
             false,
         ),

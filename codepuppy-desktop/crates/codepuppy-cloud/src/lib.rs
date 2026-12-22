@@ -174,6 +174,11 @@ pub trait AccountEpochPort: Send + Sync {
 pub trait CloudTransportPort: Send + Sync {
     /// Sends `request` once. The adapter never retries a mutating request with another key.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// Whether the cloud can say what it recorded for a request id. Without it an unknown outcome
+    /// stays unknown: nothing asks for it, and only the user can find out.
+    fn looks_up_requests(&self) -> bool {
+        true
+    }
     /// Read-only lookup of what the cloud recorded for `request` under `epoch`'s credential.
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding;
     /// Reads the bytes of `artifact` once with `bearer`, a credential for `artifact.read`. Reading

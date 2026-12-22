@@ -133,8 +133,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// How long dropping the supervisor waits for its sessions.
 const DROP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Sets the size of the new terminal, then becomes the program: `rows columns program args…`.
-const BOOT: &str = r#"unset SCRIPT; stty rows "$1" cols "$2" 2>/dev/null; shift 2; exec "$@""#;
+/// Sets the size of the new terminal, then becomes the program: `rows columns program args…`. An
+/// application started in the background of a shell ignores interrupts, and all it starts would too:
+/// the interrupt key would do nothing. Of the system's shells only zsh can undo that.
+const BOOT: &str = r#"trap - HUP INT QUIT TERM TSTP TTIN TTOU; unset SCRIPT OLDPWD
+/bin/stty rows "$1" cols "$2" 2>/dev/null; shift 2; exec "$@""#;
 
 /// The fence a session in this directory starts under, decided anew for every session: the folders
 /// the user granted may have changed since the last one. `None` says that no fence of this system
@@ -356,6 +359,14 @@ impl Session {
     }
 }
 
+/// The command that runs `program` on a new terminal of macOS.
+fn on_a_terminal(program: PathBuf, args: Vec<OsString>, size: PtySize) -> (PathBuf, Vec<OsString>) {
+    let boot = ["-q", "/dev/null", "/bin/zsh", "-f", "-c", BOOT, "zsh"].map(OsString::from);
+    let size = [size.rows, size.columns].map(|cells| OsString::from(cells.to_string()));
+    let args = boot.into_iter().chain(size).chain([program.into_os_string()]).chain(args).collect();
+    (PathBuf::from("/usr/bin/script"), args)
+}
+
 /// The process that runs `spec`.
 fn command_of(spec: &PtySessionSpec, fence: Option<&CompiledSeatbeltProfile>) -> io::Result<ProcessSpec> {
     let (program, args) = match fence {
@@ -365,18 +376,12 @@ fn command_of(spec: &PtySessionSpec, fence: Option<&CompiledSeatbeltProfile>) ->
         }
         None => (spec.program.clone(), spec.args.clone()),
     };
-    let command = match host_target() {
-        HostTarget::MacOs => {
-            let boot = ["-q", "/dev/null", "/bin/sh", "-c", BOOT, "sh"].into_iter().map(OsString::from);
-            let size = [spec.size.rows, spec.size.columns].map(|cells| OsString::from(cells.to_string()));
-            boot.chain(size)
-                .chain([program.into_os_string()])
-                .chain(args)
-                .fold(ProcessSpec::new("/usr/bin/script", &spec.working_dir), ProcessSpec::arg)
-        }
-        HostTarget::Windows => args.into_iter().fold(ProcessSpec::new(program, &spec.working_dir), ProcessSpec::arg),
+    let (program, args) = match host_target() {
+        HostTarget::MacOs => on_a_terminal(program, args, spec.size),
+        HostTarget::Windows => (program, args),
         HostTarget::Linux | HostTarget::Other => return Err(io::Error::from(io::ErrorKind::Unsupported)),
     };
+    let command = args.into_iter().fold(ProcessSpec::new(program, &spec.working_dir), ProcessSpec::arg);
     Ok(spec.env.iter().fold(command, |command, (name, value)| command.env(name, value)))
 }
 
@@ -884,12 +889,29 @@ mod tests {
             terminals.resize(session, PtySize { columns: 120, rows: 40 }).unwrap();
             terminals.write(session, b"stty size\r").unwrap();
             read_until(&terminals, session, &mut next, |text| text.contains("40 120\r\n"));
-            // An interrupt typed at the terminal reaches what runs in it.
-            terminals.write(session, b"/bin/sleep 600\r").unwrap();
-            thread::sleep(Duration::from_millis(300));
+            // An interrupt typed at the terminal reaches what runs in it. The program says that it runs:
+            // `sh` can lose one that comes while it is still starting a program, on any terminal.
+            terminals.write(session, b"/bin/sh -c 'echo up=$((0+1)).; exec /bin/sleep 600'\r").unwrap();
+            read_until(&terminals, session, &mut next, |text| text.contains("up=1."));
             terminals.write(session, b"\x03").unwrap();
             terminals.write(session, b"echo back=$((40+2)).\r").unwrap();
             read_until(&terminals, session, &mut next, |text| text.contains("back=42."));
+        }
+
+        #[test]
+        fn an_application_that_ignores_interrupts_does_not_hand_that_on_to_its_terminals() {
+            for signal in ["HUP", "INT", "QUIT", "TERM"] {
+                let ask = format!("echo up=1.; kill -{signal} $$; echo ignored");
+                let asked = shell(&["-c", &ask]);
+                let (program, args) = on_a_terminal(asked.program, asked.args, asked.size);
+                let ignoring = ["-c", &format!("trap '' {signal}; exec \"$@\""), "sh"].map(OsString::from);
+                let command = ignoring.into_iter().chain([program.into_os_string()]).chain(args);
+                let spec = command.fold(ProcessSpec::new("/bin/sh", "/usr/share"), ProcessSpec::arg);
+                let mut child = ManagedChild::spawn(&spec).unwrap();
+                let mut written = String::new();
+                child.take_stdout().unwrap().read_to_string(&mut written).unwrap();
+                assert!(written.contains("up=1.") && !written.contains("ignored"), "{signal}: {written:?}");
+            }
         }
 
         #[test]

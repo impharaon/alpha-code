@@ -21,6 +21,7 @@ import {
   lineOf,
   loadCrate,
   parseItems,
+  pathResolver,
   type Reference,
   walkModules,
 } from "./rust-items"
@@ -141,6 +142,11 @@ function deriveWorkspaceModel(files: Map<string, string>, inputs: ImpactInputs, 
     const surface = libRoot ? crateSurface(loadCrate(files, libRoot, { stripTests: true })) : new Map<string, Decl>()
     packages.set(name, { name, ident: rustIdent(name), dir, layer: layerOf(inputs.policy, name), dependencies, tests, hasUnitTests, sourceFiles, surface })
   }
+  // Test modules and test targets are kept: their imports are references too, told apart later by `prodOffsets`.
+  const resolve = pathResolver([...packages.values()].flatMap(pkg => {
+    const roots = (entries: string[]) => entries.filter(entry => files.has(entry)).map(entry => loadCrate(files, entry, { stripTests: false }))
+    return [{ ident: pkg.ident, roots: roots([pkg.dir + "/src/lib.rs", pkg.dir + "/src/main.rs"]) }, { roots: roots(pkg.tests.map(test => test.file)) }]
+  }))
   const exportsByIdent = new Map([...packages.values()].map(pkg => [pkg.ident, new Set([...pkg.surface.keys()].filter(key => !key.includes(" ")).map(key => key.split("::")[0]!))]))
   const cache = new Map<string, FileRefs>()
   const ownerOf = (file: string) => [...packages.values()].find(pkg => file.startsWith(pkg.dir + "/src/"))
@@ -157,6 +163,7 @@ function deriveWorkspaceModel(files: Map<string, string>, inputs: ImpactInputs, 
         crateIdent: owner?.ident,
         ownExports: owner ? exportsByIdent.get(owner.ident) : undefined,
         exportsOf: ident => exportsByIdent.get(ident),
+        resolve,
       }),
       prodOffsets,
     }
@@ -333,6 +340,10 @@ export function analyzePort(model: WorkspaceModel, query: string) {
 
   const implementers: Array<{ package: string; layer?: string; type?: string; role: string; at: Location }> = []
   const consumers = new Map<string, Location[]>()
+  /** Calls of a method with the port's name in files that never name the port: the receiver's type is not in reach
+   *  of a token reader, so they are neither counted as consumers nor dropped. */
+  const unresolved = new Map<string, Location[]>()
+  const reach = new Set(reverseClosure(model, definer.name))
   const composition = new Map<string, Location[]>()
   const testUses: Array<{ file: string; line: number; kind: string }> = []
   const definitionCandidates: Location[] = []
@@ -345,7 +356,12 @@ export function analyzePort(model: WorkspaceModel, query: string) {
     for (const ref of entry.refs) {
       const isCall = method !== undefined && ref.kind === "call" && ref.detail === method && fileNamesTrait
       const hit = ref.kind === "impl" ? namesTrait(ref) : isCall || (ref.kind !== "use" && ref.kind !== "call" && namesTrait(ref))
-      if (!hit) continue
+      if (!hit) {
+        if (pkg && reach.has(pkg.name) && method !== undefined && ref.kind === "call" && ref.detail === method && isProd(entry, ref)) {
+          unresolved.set(pkg.name, [...(unresolved.get(pkg.name) ?? []), locate(model, file, ref.offset)])
+        }
+        continue
+      }
       const at = locate(model, file, ref.offset)
       const forwarding = ref.insideImplOf !== undefined && ref.insideImplOf[0] === definer.ident && ref.insideImplOf.at(-1) === trait
       if (!pkg || !isProd(entry, ref)) {
@@ -385,10 +401,12 @@ export function analyzePort(model: WorkspaceModel, query: string) {
   const implementerPackages = new Set(implementers.map(item => item.package))
   const consumerPackages = new Set(consumers.keys())
   const compositionPackages = new Set(composition.keys())
+  const unresolvedFiles = new Set([...unresolved.values()].flat().map(at => at.file))
   const match: Match = (ref, file) => {
     if (ref.kind === "impl" && namesTrait(ref)) return "implements " + symbol
-    if (method && ref.kind === "call" && ref.detail === method && (file.path.startsWith(definer.dir + "/src/") || file.refs.some(namesTrait))) {
-      return "calls " + method
+    if (method && ref.kind === "call" && ref.detail === method) {
+      if (file.path.startsWith(definer.dir + "/src/") || file.refs.some(namesTrait)) return "calls " + method
+      return unresolvedFiles.has(file.path) ? "may call " + method : undefined
     }
     if (namesTrait(ref)) return "names " + definer.name + "::" + trait
     if (ref.chain[0] === definer.ident && ref.chain.length >= 1 && ref.kind !== "call") return "uses " + definer.name
@@ -423,6 +441,10 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       difference.push({ kind: "consumer-not-targeted", detail: name + " consumes " + symbol + " but module-standards.json names only " + target.consumer + "; the registry cannot mask it" })
     }
   }
+  for (const [name, at] of unresolved) {
+    difference.push({ kind: "consumer-unresolved", detail: name + " calls " + method + " at " + at.map(item => item.file + ":" + item.line).join(", ") +
+      " without naming " + symbol + "; review it as a possible consumer" })
+  }
   for (const name of observedDependents) {
     if (!allowed.dependents.includes(name)) difference.push({ kind: "dependent-not-allowed", detail: name + " depends on " + definer.name + " outside architecture.json" })
   }
@@ -435,7 +457,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
     definition: decl
       ? { package: definer.name, layer: definer.layer, kind: decl.kind, signature: decl.signature, at: locate(model, decl.file, decl.offset), definesMember: definesMethod }
       : null,
-    consumer: { target: target?.consumer ?? null, observed: asList(consumers) },
+    consumer: { target: target?.consumer ?? null, observed: asList(consumers), unresolved: asList(unresolved) },
     provider: { target: target?.provider ?? null, observed: implementers.filter(item => item.role === "provider") },
     implementers,
     composition: asList(composition),
@@ -471,7 +493,7 @@ export function analyzePort(model: WorkspaceModel, query: string) {
       "test-impact": {
         change: { kind: "public-signature", symbol: definer.name + "::" + symbol },
         producer: definer.name,
-        consumers: [...new Set([...consumerPackages, ...implementerPackages, ...compositionPackages])],
+        consumers: [...new Set([...consumerPackages, ...implementerPackages, ...compositionPackages, ...unresolved.keys()])],
         tests: tests.map(item => item.target),
         fallback,
       },
@@ -603,7 +625,11 @@ export function classifyChange(before: Map<string, string>, after: Map<string, s
     architectureDecisionRequired: decisions.size > 0,
     decisions: [...decisions].sort(),
     registryUpdates: [...registryUpdates].sort(),
-    review: kind === "public-api-change" ? ["consumers", "error-branches", "golden-samples"] : [],
+    // Independent of `kind`: a change can alter the package graph and a public surface at once.
+    review: [
+      ...(publicChanges.length ? ["consumers", "error-branches", "golden-samples"] : []),
+      ...(graphChanges.length ? ["dependency-graph"] : []),
+    ],
     crates,
     changedFiles,
     publicChanges,

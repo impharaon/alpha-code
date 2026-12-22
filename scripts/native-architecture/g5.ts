@@ -1,26 +1,42 @@
 // G5 (plan §运行时与宿主收敛, ADR-060 HC-01/HC-02): public module APIs and responsibility boundaries.
 // Each domain exports the four core roles and imports no other domain; each port target of module-standards.json is
-// defined by its consumer domain and nowhere else (no competing trait in the bindings); each feature exposes one
-// ViewProps / FeatureAction / view entry; the application carries no delivery-wave organization in production.
+// defined by its consumer domain and nowhere else; the desktop bindings only translate, so they hold no store handle
+// and write no port; each feature exposes one ViewProps / FeatureAction / view entry, public submodules included; the
+// application carries no delivery-wave organization in production.
 import assert from "node:assert/strict"
 import { posix } from "node:path"
 import type { ModuleStandards, PortTarget } from "./foundation"
 import { type checkPolicy, lexRust, stripCfgTestTokens } from "./rules"
-import { crateSurface, type Decl, isTestOnlyFile, lineOf, loadCrate, type ModuleNode, parseItems, walkModules } from "./rust-items"
-import { fileReferences } from "./rust-items"
+import {
+  crateSurface,
+  type Decl,
+  fileReferences,
+  isTestOnlyFile,
+  lineOf,
+  loadCrate,
+  type ModuleNode,
+  parseItems,
+  pathResolver,
+  walkModules,
+} from "./rust-items"
 
 export type G5Rule =
   | "domain-core-role"
   | "domain-import"
   | "port-target"
   | "port-competing"
+  | "binding-direct-io-or-ledger"
   | "feature-entry"
   | "feature-competing-view"
   | "wave-organization"
 export type G5Violation = { rule: G5Rule; crate: string; location: string; message: string }
 
 const TYPE_KINDS = new Set(["struct", "enum", "union", "type", "reexport"])
-const COMPETING_VIEWS = ["view_full", "view_page", "view_with_picker", "view_picker"]
+const STORAGE_CRATE = "codepuppy-storage"
+/** The one page entry of a feature, as `crateSurface` normalizes it: `fn view(props: &ViewProps) -> Node`. */
+const VIEW_ENTRY = /^fn view (?:< > )?\( (?:mut )?\w+ : & ViewProps (?:, )?\) - > Node$/
+/** Any other public function rendering a page: named `view_*`, or turning the feature's ViewProps into a Node. */
+const COMPETING_VIEW = /^fn view_|^fn .*\bViewProps\b.*\) - > Node$/
 /** A delivery wave name in an identifier: `Wave1`, `WindowWave2`, `wave2`, `wave1_scope`; not `microwave1`. */
 const WAVE_NAME = /(?:^|_|[a-z0-9])Wave_?\d|(?:^|_)wave_?\d/
 
@@ -85,6 +101,27 @@ function traitDefinitions(crate: Crate) {
   return found
 }
 
+/** A plain record of a crate: an enum, or a struct whose fields are all public. A store handle keeps private state, so
+ *  handles, functions, traits, constants and names that cannot be placed are not records. A module path alone is
+ *  neutral: whatever is reached through it is judged where it is named. */
+function isRecordPath(root: ModuleNode, path: string[]) {
+  let node = root
+  let idx = 0
+  for (; idx < path.length && node.children.has(path[idx]!); idx += 1) node = node.children.get(path[idx]!)!
+  if (idx === path.length) return true
+  const item = node.items.find(candidate => candidate.name === path[idx] && (candidate.kind === "enum" || candidate.kind === "struct"))
+  if (!item?.body) return false
+  if (item.kind === "enum") return true
+  let depth = 0
+  for (let at = item.body[0] + 1; at < item.body[1]; at += 1) {
+    const tok = node.tokens[at]!
+    if (tok.kind === "punct" && ["(", "[", "{", "<"].includes(tok.value)) depth += 1
+    else if (tok.kind === "punct" && [")", "]", "}", ">"].includes(tok.value) && node.tokens[at - 1]?.value !== "-") depth -= 1
+    else if (depth === 0 && tok.kind === "punct" && tok.value === ":" && node.tokens[at - 2]?.value !== "pub") return false
+  }
+  return true
+}
+
 function splitPort(symbol: string) {
   const [trait, method] = symbol.split("::") as [string, string | undefined]
   return { trait, method }
@@ -128,7 +165,6 @@ export function collectG5Violations(
   }
 
   const ports = moduleStandards.portTargets as PortTarget[]
-  const bindingFiles = new Set([...files.keys()].filter(file => /^apps\/desktop\/src\/bindings(?:\/|\.rs$)/.test(file)))
   const definitions = new Map([...crates.values()].map(crate => [crate.name, traitDefinitions(crate)]))
   for (const port of ports) {
     const { trait, method } = splitPort(port.symbol)
@@ -148,12 +184,37 @@ export function collectG5Violations(
     for (const [name, defs] of definitions) {
       if (name === port.consumer) continue
       for (const def of defs) {
-        const inBindings = bindingFiles.has(def.file)
-        const competing = method ? inBindings && def.signature.split(" ").includes(method) : def.name === trait
+        const competing = method ? def.signature.split(" ").includes(method) : def.name === trait
         if (!competing) continue
         report("port-competing", name, at(files, def.file, def.offset),
           name + " defines competing trait " + def.name + " for port " + label + "; the port belongs to " + port.consumer +
             " and is provided by " + port.provider)
+      }
+    }
+  }
+
+  const app = [...crates.values()].find(crate => crate.layer === "application")
+  const storage = crates.get(STORAGE_CRATE)
+  if (app) {
+    const resolve = pathResolver([...crates.values()].map(crate => ({ ident: rustIdent(crate.name), roots: crate.roots })))
+    const crateIdents = new Map([...crates.values()].map(crate => [rustIdent(crate.name), new Set(crate.surface.keys())]))
+    const writes = ports.map(port => splitPort(port.symbol)).filter(port => port.method)
+    for (const [file, raw] of sortedFiles(files)) {
+      if (!file.startsWith(app.dir + "/src/bindings/") && file !== app.dir + "/src/bindings.rs") continue
+      if (!file.endsWith(".rs") || isTestOnlyFile(file)) continue
+      const reported = new Set<string>()
+      const flag = (subject: string, offset: number) => {
+        if (reported.has(subject)) return
+        reported.add(subject)
+        report("binding-direct-io-or-ledger", app.name, at(files, file, offset),
+          "binding " + subject + "; bindings translate snapshots, records and actions, persistence belongs to composition and application")
+      }
+      const tokens = stripCfgTestTokens(lexRust(raw, file), file)
+      for (const ref of fileReferences(file, tokens, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve })) {
+        const [crate, ...path] = ref.chain
+        if (storage && crate === rustIdent(STORAGE_CRATE) && !isRecordPath(storage.root, path)) flag("references " + ref.chain.join("::"), ref.offset)
+        const write = writes.find(port => ref.kind === "call" ? ref.detail === port.method : ref.chain.at(-1) === port.method && ref.chain.at(-2) === port.trait)
+        if (write) flag("calls write port " + write.trait + "::" + write.method, ref.offset)
       }
     }
   }
@@ -163,17 +224,27 @@ export function collectG5Violations(
     if (crate.layer !== "feature") continue
     for (const name of entry) {
       const decl = crate.surface.get(name)
-      const ok = name === "view" ? decl?.kind === "fn" : decl && TYPE_KINDS.has(decl.kind)
-      if (!ok) report("feature-entry", crate.name, at(files, crate.root.file), "feature " + crate.name + " must export " + name)
+      if (name !== "view") {
+        if (!decl || !TYPE_KINDS.has(decl.kind)) {
+          report("feature-entry", crate.name, at(files, crate.root.file), "feature " + crate.name + " must export " + name)
+        }
+      } else if (decl?.kind !== "fn" || !VIEW_ENTRY.test(decl.signature)) {
+        report("feature-entry", crate.name, decl ? at(files, decl.file, decl.offset) : at(files, crate.root.file),
+          "feature " + crate.name + " must export view(&ViewProps) -> Node" + (decl ? " (found " + (decl.kind === "fn" ? "" : decl.kind + " ") + decl.signature + ")" : ""))
+      }
     }
+    // The whole public surface counts: a page function in a `pub mod` is as reachable as one at the root.
+    const root = crate.surface.get("view")
+    const reported = new Set([root?.file + ":" + root?.offset])
     for (const [key, decl] of crate.surface) {
-      if (key.includes("::") || decl.kind !== "fn" || !(/^view_/.test(key) || COMPETING_VIEWS.includes(key))) continue
+      const where = decl.file + ":" + decl.offset
+      if (decl.kind !== "fn" || !COMPETING_VIEW.test(decl.signature) || reported.has(where)) continue
+      reported.add(where)
       report("feature-competing-view", crate.name, at(files, decl.file, decl.offset),
-        "feature " + crate.name + " exposes competing root view entry " + key + "; compose it behind the single view(&ViewProps)")
+        "feature " + crate.name + " exposes competing view entry " + key + "; compose it behind the single view(&ViewProps)")
     }
   }
 
-  const app = [...crates.values()].find(crate => crate.layer === "application")
   if (app) {
     for (const [file, raw] of sortedFiles(files)) {
       if (!file.startsWith(app.dir + "/src/") || !file.endsWith(".rs") || isTestOnlyFile(file)) continue

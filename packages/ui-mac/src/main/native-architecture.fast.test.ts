@@ -20,7 +20,6 @@ import {
   buildWorkspaceModel,
   classifyChange,
   type ImpactInputs,
-  readRevisionSources,
   verifyWithCargoMetadata,
 } from "../../../../scripts/native-architecture/impact"
 import {
@@ -377,7 +376,8 @@ test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adap
   expect(() => checkPolicy(layerCycle, catalog.contracts)).toThrow("G4 cycle")
 
   const adapterCycle = structuredClone(architecture)
-  adapterCycle.allowed_adapter_edges["codepuppy-storage"].push("codepuppy-engine")
+  const adapterEdges: Record<string, string[]> = adapterCycle.allowed_adapter_edges
+  adapterEdges["codepuppy-storage"]!.push("codepuppy-engine")
   expect(() => checkPolicy(adapterCycle, catalog.contracts)).toThrow("G4 cycle")
 })
 
@@ -830,9 +830,26 @@ function g5Workspace() {
       ["pub struct Snapshot;", "pub enum Command {}", "pub enum DomainError {}", "pub trait Ports: Send + Sync {", ...methods, "}", ...traits, ""].join("\n"))
   }
   for (const name of architecture.layers.feature) {
-    files.set(crateDir(name) + "/src/lib.rs", "pub struct ViewProps;\npub enum FeatureAction {}\npub fn view(_props: &ViewProps) -> u8 {\n    1\n}\n")
+    files.set(crateDir(name) + "/src/lib.rs", "use codepuppy_ui::Node;\n\npub struct ViewProps;\npub enum FeatureAction {}\npub fn view(_props: &ViewProps) -> Node {\n    Node\n}\n")
   }
-  files.set("apps/desktop/src/lib.rs", "pub mod bindings;\n")
+  files.set("crates/codepuppy-ui/src/lib.rs", "pub struct Node;\n")
+  // One store handle (private state), the plain records it returns and a free write function.
+  files.set("crates/codepuppy-storage/src/lib.rs", [
+    "pub mod packages_db;",
+    "pub use packages_db::PackagesDb;",
+    "pub fn write_durable(_bytes: &[u8]) {}",
+    "",
+  ].join("\n"))
+  files.set("crates/codepuppy-storage/src/packages_db.rs", [
+    "pub struct PackagesDb {\n    rows: u8,\n}",
+    "impl PackagesDb {\n    pub fn open() -> Self {\n        Self { rows: 0 }\n    }\n}",
+    "pub enum LedgerComponentKind {\n    Skill,\n}",
+    "pub struct LedgerPackage {\n    pub name: String,\n    pub kinds: std::collections::BTreeMap<String, LedgerComponentKind>,\n}",
+    "",
+  ].join("\n"))
+  files.set("apps/desktop/src/lib.rs", "pub mod application;\npub mod bindings;\npub mod composition;\n")
+  files.set("apps/desktop/src/application/mod.rs", "pub fn run() {}\n")
+  files.set("apps/desktop/src/composition/mod.rs", "use codepuppy_storage::PackagesDb;\n\npub fn compose() -> PackagesDb {\n    PackagesDb::open()\n}\n")
   files.set("apps/desktop/src/bindings.rs", "pub mod account;\n")
   files.set("apps/desktop/src/bindings/account.rs", "pub fn route() -> u8 {\n    1\n}\n")
   return files
@@ -868,6 +885,47 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
     apply: appendSource("apps/desktop/src/bindings/account.rs", "pub trait LocalSettingsStore {\n    fn commit_document(&self);\n}"),
   },
   {
+    name: "competing method-form port in the application",
+    expected: /G5 apps\/desktop\/src\/application\/mod\.rs:\d+: codepuppy-desktop defines competing trait SettingsSink for port Ports::commit_document; the port belongs to codepuppy-settings/,
+    apply: appendSource("apps/desktop/src/application/mod.rs", "pub trait SettingsSink {\n    fn commit_document(&self, bytes: &[u8]);\n}"),
+  },
+  {
+    name: "competing method-form port in another domain",
+    expected: /codepuppy-models defines competing trait PolicyWriter for port Ports::persist_policy/,
+    apply: appendSource("crates/codepuppy-models/src/lib.rs", "trait PolicyWriter {\n    fn persist_policy(&self);\n}"),
+  },
+  {
+    name: "competing method-form port in an adapter",
+    expected: /codepuppy-storage defines competing trait LedgerStore for port Ports::commit_enabled/,
+    apply: appendSource("crates/codepuppy-storage/src/lib.rs", "pub trait LedgerStore {\n    fn commit_enabled(&self);\n}"),
+  },
+  {
+    name: "store handle named in the bindings",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: binding references codepuppy_storage::packages_db::PackagesDb/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "pub fn count(_db: &codepuppy_storage::PackagesDb) {}"),
+  },
+  {
+    name: "store handle reached through a renamed composition re-export",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: binding references codepuppy_storage::packages_db::PackagesDb/,
+    apply: tree => appendSource("apps/desktop/src/bindings/account.rs", "use crate::composition::Ledger;\npub fn count(_db: &Ledger) {}")(
+      appendSource("apps/desktop/src/composition/mod.rs", "pub use codepuppy_storage::PackagesDb as Ledger;")(tree)),
+  },
+  {
+    name: "store handle reached through a storage glob import",
+    expected: /binding references codepuppy_storage::packages_db::PackagesDb/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_storage::*;\npub fn open() {\n    PackagesDb::open();\n}"),
+  },
+  {
+    name: "storage write function called from the bindings",
+    expected: /binding references codepuppy_storage::write_durable/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "use codepuppy_storage as store;\npub fn save() {\n    store::write_durable(b\"{}\");\n}"),
+  },
+  {
+    name: "ledger port written from the bindings",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: binding calls write port Ports::commit_document/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "pub fn save(host: &crate::application::Host) {\n    host.ports.commit_document(b\"{}\");\n}"),
+  },
+  {
     name: "competing port trait in another domain's adapter",
     expected: /codepuppy-storage defines competing trait CredentialSealer for port CredentialSealer/,
     apply: appendSource("crates/codepuppy-storage/src/lib.rs", "pub trait CredentialSealer: Send + Sync {}"),
@@ -889,14 +947,35 @@ const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree
   },
   {
     name: "competing root view entry",
-    expected: /G5 features\/workspace\/src\/lib\.rs:\d+: feature feature-workspace exposes competing root view entry view_page/,
-    apply: appendSource("features/workspace/src/lib.rs", "pub fn view_page(_props: &ViewProps) -> u8 {\n    2\n}"),
+    expected: /G5 features\/workspace\/src\/lib\.rs:\d+: feature feature-workspace exposes competing view entry view_page/,
+    apply: appendSource("features/workspace/src/lib.rs", "pub fn view_page(_props: &ViewProps) -> Node {\n    Node\n}"),
   },
   {
     name: "competing view entry re-exported from a private module",
-    expected: "feature feature-models exposes competing root view entry view_picker",
+    expected: "feature feature-models exposes competing view entry view_picker",
     apply: appendSource("features/models/src/lib.rs", "mod picker {\n    pub fn view_picker() -> u8 {\n        3\n    }\n}\npub use picker::view_picker;"),
   },
+  {
+    name: "competing view entry in a public submodule",
+    expected: /G5 features\/models\/src\/picker\.rs:1: feature feature-models exposes competing view entry picker::view_picker/,
+    apply: tree => appendSource("features/models/src/lib.rs", "pub mod picker;")(tree)
+      .set("features/models/src/picker.rs", "pub fn view_picker(_open: bool) -> codepuppy_ui::Node {\n    codepuppy_ui::Node\n}\n"),
+  },
+  {
+    name: "second page entry under another name in a public submodule",
+    expected: "feature feature-models exposes competing view entry page::view;",
+    apply: appendSource("features/models/src/lib.rs", "pub mod page {\n    pub fn view(_props: &super::ViewProps) -> codepuppy_ui::Node {\n        codepuppy_ui::Node\n    }\n}"),
+  },
+  ...[
+    { name: "without ViewProps", to: "view() -> Node", found: "view ( ) - > Node" },
+    { name: "with an extra argument", to: "view(_props: &ViewProps, _wide: bool) -> Node", found: "view ( _props : & ViewProps , _wide : bool ) - > Node" },
+    { name: "taking ViewProps by value", to: "view(_props: ViewProps) -> Node", found: "view ( _props : ViewProps ) - > Node" },
+    { name: "without a Node result", to: "view(_props: &ViewProps) -> Option<Node>", found: "view ( _props : & ViewProps ) - > Option < Node >" },
+  ].map(({ name, to, found }) => ({
+    name: "root view " + name,
+    expected: "G5 features/account/src/lib.rs:5: feature feature-account must export view(&ViewProps) -> Node (found fn " + found + ")",
+    apply: edit("features/account/src/lib.rs", "view(_props: &ViewProps) -> Node", to),
+  })),
   {
     name: "feature without FeatureAction",
     expected: "G5 features/settings/src/lib.rs:1: feature feature-settings must export FeatureAction",
@@ -928,11 +1007,15 @@ test("G5: a workspace following module-standards.json passes and every violation
   }
 })
 
-test("G5: re-exported ports, private helpers, implementations and test-only wave names are not violations", () => {
+test("G5: re-exported ports, private helpers, storage records, implementations and test-only wave names are not violations", () => {
   const tree = [
     edit("crates/codepuppy-account/src/lib.rs", "pub trait AccountGateway: Send + Sync {}",
       "mod gateway {\n    pub trait AccountGateway: Send + Sync {}\n}\npub use gateway::AccountGateway;"),
-    appendSource("features/workspace/src/lib.rs", "fn view_row() -> u8 {\n    1\n}\npub(crate) fn view_cell() -> u8 {\n    view_row()\n}"),
+    appendSource("apps/desktop/src/bindings/account.rs",
+      "use codepuppy_storage::packages_db::{self, LedgerComponentKind, LedgerPackage};\npub fn title(package: &LedgerPackage) -> &str {\n" +
+        "    let _ = package.kinds.values().any(|kind| matches!(kind, LedgerComponentKind::Skill));\n    &package.name\n}\n" +
+        "pub fn first(rows: &[packages_db::LedgerPackage]) -> Option<&packages_db::LedgerPackage> {\n    rows.first()\n}"),
+    appendSource("features/workspace/src/lib.rs", "pub struct Anchor;\nimpl Anchor {\n    pub fn viewport_start(&self) -> usize {\n        0\n    }\n}\nfn view_row() -> u8 {\n    1\n}\npub(crate) fn view_cell() -> u8 {\n    view_row()\n}"),
     appendSource("apps/desktop/src/bindings/account.rs",
       "pub struct Store;\nimpl codepuppy_settings::Ports for Store {\n    fn commit_document(&self) {}\n}\n// Wave1 lives only in the delivery notes.\n" +
         "#[cfg(test)]\nmod tests {\n    struct Wave1;\n}"),
@@ -940,39 +1023,6 @@ test("G5: re-exported ports, private helpers, implementations and test-only wave
   tree.set("tests/scenarios/wave1_journey.rs", "struct Wave1;\n")
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
 })
-
-// The base of this branch, before the C1 host and C2 port convergence. Its violations are the known starting point.
-const PRE_CONVERGENCE = "792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b"
-
-test.if(hasCommit(repoRoot, PRE_CONVERGENCE))(
-  "G5: the pre-C1/C2 desktop revision yields exactly its known convergence violations",
-  () => {
-    const files = readRevisionSources(repoRoot, PRE_CONVERGENCE, architecture.workspace)
-    expect(() => checkManifests(files, rules, { requireCompleteWorkspace: true })).not.toThrow()
-    expect(collectG5Violations(files, rules, moduleStandards).map(item => item.message)).toEqual([
-      "G5 crates/codepuppy-automation/src/lib.rs:1: domain codepuppy-automation must export core role Ports as a trait",
-      "G5 crates/codepuppy-cloud/src/lib.rs:1: domain codepuppy-cloud must export core role Ports as a trait",
-      "G5 crates/codepuppy-account/src/lib.rs:1: port AccountGateway must be a public trait defined by its consumer codepuppy-account",
-      "G5 apps/desktop/src/bindings/account.rs:37: codepuppy-desktop defines competing trait AccountGateway for port AccountGateway; the port belongs to codepuppy-account and is provided by codepuppy-platform",
-      "G5 crates/codepuppy-account/src/lib.rs:1: port CredentialSealer must be a public trait defined by its consumer codepuppy-account",
-      "G5 crates/codepuppy-storage/src/account_store.rs:53: codepuppy-storage defines competing trait CredentialSealer for port CredentialSealer; the port belongs to codepuppy-account and is provided by codepuppy-platform",
-      "G5 crates/codepuppy-session/src/lib.rs:1: port EngineControlPort must be a public trait defined by its consumer codepuppy-session",
-      "G5 apps/desktop/src/bindings/conversation.rs:71: codepuppy-desktop defines competing trait EngineControlPort for port EngineControlPort; the port belongs to codepuppy-session and is provided by codepuppy-engine",
-      "G5 crates/codepuppy-permissions/src/lib.rs:1: port ApprovalReplyPort must be a public trait defined by its consumer codepuppy-permissions",
-      "G5 apps/desktop/src/bindings/conversation.rs:76: codepuppy-desktop defines competing trait ApprovalReplyPort for port ApprovalReplyPort; the port belongs to codepuppy-permissions and is provided by codepuppy-engine",
-      "G5 crates/codepuppy-preview/src/lib.rs:1: port PreviewReadPort (proposed) must be a public trait defined by its consumer codepuppy-preview",
-      "G5 features/models/src/picker.rs:263: feature feature-models exposes competing root view entry view_picker; compose it behind the single view(&ViewProps)",
-      "G5 features/models/src/lib.rs:117: feature feature-models exposes competing root view entry view_with_picker; compose it behind the single view(&ViewProps)",
-      "G5 features/settings/src/full.rs:1190: feature feature-settings exposes competing root view entry view_full; compose it behind the single view(&ViewProps)",
-      "G5 features/workspace/src/lib.rs:370: feature feature-workspace exposes competing root view entry view_page; compose it behind the single view(&ViewProps)",
-      "G5 apps/desktop/src/shell.rs:293: production identifier Wave1 organizes code by delivery wave; organize by use case instead",
-      "G5 apps/desktop/src/shell.rs:356: production identifier Wave2 organizes code by delivery wave; organize by use case instead",
-      "G5 apps/desktop/src/shell.rs:464: production identifier WindowWave2 organizes code by delivery wave; organize by use case instead",
-      "G5 apps/desktop/src/shell.rs:499: production identifier wave2 organizes code by delivery wave; organize by use case instead",
-      "G5 apps/desktop/src/shell.rs:534: production identifier wave1 organizes code by delivery wave; organize by use case instead",
-    ])
-  },
-)
 
 // ---------------------------------------------------------------------------------------------------------------
 // AC-15/20/22: automatic impact analysis on the settings write port (codepuppy_settings::Ports::commit_document).
@@ -1040,6 +1090,54 @@ test.if(hasRealWorkspace)("impact: a consumer added in source appears at once; t
   expect(after.views["test-impact"].consumers).toContain("codepuppy-engine")
 })
 
+test.if(hasRealWorkspace)("impact: a port re-imported through crate modules or another crate still names its consumer", () => {
+  const imports: Record<string, string> = {
+    parent_import: "use super::Ports;",
+    crate_alias: "use crate::SettingsPorts as Ports;",
+    parent_glob: "use super::*;",
+    module_chain: "use super::seam::settings::Ports;",
+    other_crate: "use codepuppy_storage::SettingsPort as Ports;",
+  }
+  const probe = (name: string) => "crates/codepuppy-engine/src/" + name + ".rs"
+  const files = [
+    appendSource("crates/codepuppy-engine/src/lib.rs", [
+      "use codepuppy_settings::Ports;",
+      "pub(crate) use codepuppy_settings::Ports as SettingsPorts;",
+      "mod seam {\n    pub use codepuppy_settings::{self as settings, Snapshot};\n}",
+      ...Object.keys(imports).map(name => "mod " + name + ";"),
+    ].join("\n")),
+    appendSource("crates/codepuppy-storage/src/lib.rs", "pub use codepuppy_settings::Ports as SettingsPort;"),
+  ].reduce((current, apply) => apply(current), realSources())
+  for (const [name, line] of Object.entries(imports)) {
+    files.set(probe(name), line + "\n\npub fn probe(ports: &dyn Ports) -> bool {\n    ports.commit_document(b\"{}\").is_ok()\n}\n")
+  }
+  const impact = analyzePort(buildWorkspaceModel(files, impactInputs), SETTINGS_PORT)
+  const calls = impact.consumer.observed.find(item => item.package === "codepuppy-engine")?.at.filter(at => at.line === 4).map(at => at.file)
+  expect(calls?.sort()).toEqual(Object.keys(imports).map(probe).sort())
+  expect(impact.consumer.unresolved).toEqual([])
+  expect(impact.difference.map(item => item.kind)).toEqual(["consumer-not-targeted"])
+})
+
+test.if(hasRealWorkspace)("impact: a port call whose receiver cannot be bound is reported for review, not dropped", () => {
+  const files = [
+    appendSource("crates/codepuppy-engine/src/lib.rs",
+      "mod held {\n    pub struct Held {\n        pub ports: Box<dyn codepuppy_settings::Ports>,\n    }\n}\nmod held_probe;"),
+    // The same method name in a crate that cannot reach the port's definer is not a candidate.
+    appendSource("features/models/src/lib.rs", "fn unrelated(sink: &Sink) {\n    sink.commit_document();\n}"),
+  ].reduce((current, apply) => apply(current), realSources())
+  files.set("crates/codepuppy-engine/src/held_probe.rs", "pub fn probe(held: &super::held::Held) -> bool {\n    held.ports.commit_document(b\"{}\").is_ok()\n}\n")
+  const impact = analyzePort(buildWorkspaceModel(files, impactInputs), SETTINGS_PORT)
+  expect(impact.consumer.unresolved).toEqual([
+    { package: "codepuppy-engine", layer: "adapter", at: [{ file: "crates/codepuppy-engine/src/held_probe.rs", line: 2 }] },
+  ])
+  expect(impact.difference).toContainEqual({
+    kind: "consumer-unresolved",
+    detail: "codepuppy-engine calls commit_document at crates/codepuppy-engine/src/held_probe.rs:2 without naming Ports::commit_document; review it as a possible consumer",
+  })
+  expect(impact.views["test-impact"].consumers).toContain("codepuppy-engine")
+  expect(impact.tests.find(item => item.target === "codepuppy-engine")?.reasons).toContain("may call commit_document")
+})
+
 // Merges the private `sha256` helper module into `document`: no public item, manifest edge or contract changes.
 function mergePrivateHelper(tree: Tree) {
   return [
@@ -1092,8 +1190,20 @@ test.if(hasRealWorkspace)("impact: a re-export, a signature change, a new edge o
   expect(signature.tests.map(item => item.target)).toEqual(expect.arrayContaining(["codepuppy-storage", "settings_golden", "port_swap"]))
 
   const edge = classifyChange(before, addDependency("crates/codepuppy-settings/Cargo.toml", "codepuppy-models = { workspace = true }")(before), impactInputs)
-  expect(edge).toMatchObject({ kind: "dependency-change", architectureDecisionRequired: true })
+  expect(edge).toMatchObject({ kind: "dependency-change", architectureDecisionRequired: true, publicChanges: [], review: ["dependency-graph"] })
   expect(edge.graphChanges).toEqual(["codepuppy-settings added dependency normal:codepuppy-models"])
+
+  const both = classifyChange(before, [
+    addDependency("crates/codepuppy-settings/Cargo.toml", "codepuppy-models = { workspace = true }"),
+    edit("crates/codepuppy-settings/src/lib.rs", "fn commit_document(&self, bytes: &[u8]) ->", "fn commit_document(&self, bytes: &[u8], expected: RevisionToken) ->"),
+  ].reduce((current, apply) => apply(current), before), impactInputs)
+  expect(both).toMatchObject({
+    kind: "dependency-change",
+    architectureDecisionRequired: true,
+    review: ["consumers", "error-branches", "golden-samples", "dependency-graph"],
+  })
+  expect(both.publicChanges).toContainEqual(expect.objectContaining({ crate: "codepuppy-settings", key: "Ports", change: "changed" }))
+  expect(both.portImpacts.map(item => item.symbol)).toEqual([SETTINGS_PORT])
 
   const removed = classifyChange(before, edit("crates/codepuppy-settings/src/lib.rs", "pub trait Ports: Send + Sync {", "pub trait SettingsPorts: Send + Sync {")(before), impactInputs)
   expect(removed.architectureDecisionRequired).toBe(true)

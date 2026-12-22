@@ -8,7 +8,7 @@
 //! mirror the versioned design inputs `runtime-components.json` and `runtime-transitions.json`
 //! (alpha-work `docs/specs/codepuppy-native-upgrade/assets`).
 
-use crate::entities::ContentDigest;
+use crate::entities::{ContentDigest, RequestId};
 
 // ── scopes and phases ────────────────────────────────────────────────────────────────────────
 
@@ -157,6 +157,54 @@ impl ActivationPolicy {
     /// trigger no policy of the component admits activates nothing.
     pub fn admits(self, reason: ActivationReason) -> bool {
         self.reasons().contains(&reason)
+    }
+}
+
+/// One activation as it is registered: what started, for which reason, in which scope and through
+/// which trigger (RX-01, design §4.9). [`ActivationReason`] alone names only the kind of cause, so
+/// two recoveries would look the same; the trigger and the subject are what trace each exception
+/// back to one concrete service.
+///
+/// Only [`ActivationRecord::new`] builds one, so a record never lacks its subject and never names
+/// a reason its policy does not admit.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ActivationRecord {
+    /// The declared policy that let the component start.
+    pub policy: ActivationPolicy,
+    pub reason: ActivationReason,
+    pub scope: LifecycleScope,
+    /// The request, timer, event or recovery pass that asked for this activation.
+    pub trigger_id: RequestId,
+    /// The service, package or component that was activated, without surrounding whitespace.
+    pub subject: String,
+}
+
+/// Why an activation cannot be registered; nothing may start under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ActivationError {
+    #[error("{policy:?} does not admit {reason:?}")]
+    NotAdmitted { policy: ActivationPolicy, reason: ActivationReason },
+    #[error("the activation names no service, package or component")]
+    MissingSubject,
+}
+
+impl ActivationRecord {
+    pub fn new(
+        policy: ActivationPolicy,
+        reason: ActivationReason,
+        scope: LifecycleScope,
+        trigger_id: RequestId,
+        subject: &str,
+    ) -> Result<Self, ActivationError> {
+        if !policy.admits(reason) {
+            return Err(ActivationError::NotAdmitted { policy, reason });
+        }
+        let subject = subject.trim();
+        if subject.is_empty() {
+            return Err(ActivationError::MissingSubject);
+        }
+        Ok(Self { policy, reason, scope, trigger_id, subject: subject.to_owned() })
     }
 }
 

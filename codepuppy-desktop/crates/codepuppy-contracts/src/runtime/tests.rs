@@ -4,7 +4,7 @@
 //! `blocking` / `policies` members of `runtime-components.json` at alpha-work
 //! `4ada2930d732bfe1b1b75350e8edda9b5c5d3f99` (`docs/specs/codepuppy-native-upgrade/assets`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::Deserialize;
 
@@ -289,6 +289,75 @@ fn each_policy_admits_exactly_its_designed_reasons() {
     for reason in ActivationReason::ALL {
         assert!(ActivationPolicy::ALL.into_iter().any(|policy| policy.admits(reason)), "{reason:?}");
     }
+}
+
+fn trigger(id: &str) -> RequestId {
+    RequestId::new(id).unwrap()
+}
+
+#[test]
+fn an_activation_is_registered_only_for_a_reason_its_policy_admits() {
+    for policy in ActivationPolicy::ALL {
+        for reason in ActivationReason::ALL {
+            let record =
+                ActivationRecord::new(policy, reason, LifecycleScope::Application, trigger("req-1"), "mcp:github");
+            if policy.admits(reason) {
+                let record = record.unwrap();
+                assert_eq!((record.policy, record.reason), (policy, reason));
+            } else {
+                assert_eq!(record, Err(ActivationError::NotAdmitted { policy, reason }));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_activation_always_names_its_subject() {
+    let on_demand = |subject: &str| {
+        ActivationRecord::new(
+            ActivationPolicy::OnDemand,
+            ActivationReason::ToolInvocation,
+            LifecycleScope::Session,
+            trigger("req-1"),
+            subject,
+        )
+    };
+    for blank in ["", " ", "\t\n", "\u{3000}"] {
+        assert_eq!(on_demand(blank), Err(ActivationError::MissingSubject), "{blank:?}");
+    }
+    assert_eq!(on_demand(" mcp:github\n").unwrap().subject, "mcp:github");
+    assert_eq!(on_demand(" mcp:github\n"), on_demand("mcp:github"), "padding never makes a second subject");
+}
+
+#[test]
+fn recoveries_of_different_services_or_triggers_never_collapse_into_one_background_label() {
+    let recovery = |scope, trigger_id: &str, subject: &str| {
+        ActivationRecord::new(
+            ActivationPolicy::OnEvent,
+            ActivationReason::Recovery,
+            scope,
+            trigger(trigger_id),
+            subject,
+        )
+        .unwrap()
+    };
+    let plans = recovery(LifecycleScope::Application, "wake-1", "automation:plans");
+    let github = recovery(LifecycleScope::Account, "reconnect-7", "mcp:github");
+    assert_eq!((plans.policy, plans.reason), (github.policy, github.reason), "the reason alone cannot tell them apart");
+    assert_eq!(
+        (github.scope, github.trigger_id.as_str(), github.subject.as_str()),
+        (LifecycleScope::Account, "reconnect-7", "mcp:github")
+    );
+    // Any one of scope, trigger and subject keeps two recoveries apart.
+    let mut records = HashSet::new();
+    for scope in [LifecycleScope::Application, LifecycleScope::Server] {
+        for trigger_id in ["wake-1", "wake-2"] {
+            for subject in ["automation:plans", "mcp:github"] {
+                assert!(records.insert(recovery(scope, trigger_id, subject)), "{scope:?} {trigger_id} {subject}");
+            }
+        }
+    }
+    assert!(!records.insert(plans), "the same activation registered again is the same record");
 }
 
 #[test]

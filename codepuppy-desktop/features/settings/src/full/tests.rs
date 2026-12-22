@@ -243,11 +243,12 @@ fn intents(node: &Node, out: &mut Vec<(UiIntent, bool)>) {
 struct Window {
     node: Node,
     locale: Locale,
+    font_size: u32,
     intents: Vec<UiIntent>,
 }
 
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
-    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), window.font_size);
     let catalog = I18nCatalog::new(window.locale);
     render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
         w.intents.push(intent);
@@ -255,8 +256,12 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
 }
 
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
-    let mut rt =
-        Runtime::new(Window { node, locale, intents: Vec::new() }, window_view, (960.0, 2400.0), Env::new(false, 2.0));
+    runtime_at(node, locale, 14)
+}
+
+fn runtime_at(node: Node, locale: Locale, font_size: u32) -> Runtime<Window> {
+    let window = Window { node, locale, font_size, intents: Vec::new() };
+    let mut rt = Runtime::new(window, window_view, (960.0, 2400.0), Env::new(false, 2.0));
     rt.frame(0.0);
     rt
 }
@@ -851,4 +856,57 @@ fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_
     props.capability = None;
     assert!(view(&props).find("settings/capability-text").is_none());
     assert_eq!((save(&props), props.editable(SettingsTextField::Capability)), (None, false));
+}
+
+#[test]
+fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
+    for tab in SettingsSectionTab::ALL {
+        let mut props = props(tab);
+        props.memory.candidates = vec![MemoryCandidateView {
+            id: String::from("mem_a"),
+            text: String::from("提交前先跑测试，再核对每一项改动，最后写清楚为什么要改"),
+        }];
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            for font_size in [8, 14, 72] {
+                let rt = runtime_at(view(&props), locale, font_size);
+                let outside: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|info| info.rect[0] < -0.5 || info.rect[0] + info.rect[2] > 960.5)
+                    .map(|info| (info.role, info.key, info.text, info.rect))
+                    .collect();
+                assert!(outside.is_empty(), "{tab:?} {locale:?} at {font_size}: {outside:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_section_that_is_not_shown_is_neither_drawn_nor_read_nor_reached_by_keyboard() {
+    let controls = |tab| {
+        let rt = runtime(view(&props(tab)), Locale::ZhCn);
+        let shown = rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role) && info.role != "tab");
+        shown.filter_map(|info| info.key).collect::<std::collections::BTreeSet<_>>()
+    };
+    for tab in SettingsSectionTab::ALL {
+        let own = controls(tab);
+        let mut rt = runtime(view(&props(tab)), Locale::ZhCn);
+        let mut focused = std::collections::BTreeSet::new();
+        for _ in 0..64 {
+            rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
+            rt.frame(1.0 / 60.0);
+            focused.extend(rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key));
+        }
+        let read = rt.accessibility_tree();
+        for other in SettingsSectionTab::ALL.into_iter().filter(|other| *other != tab) {
+            for hidden in controls(other).difference(&own) {
+                assert!(rt.find(hidden).is_none(), "{tab:?} draws {hidden} of {other:?}");
+                assert!(!focused.contains(hidden), "{tab:?} focuses {hidden} of {other:?}");
+                let said = read.nodes.iter().any(|(_, node)| node.author_id() == Some(hidden.as_str()));
+                assert!(!said, "{tab:?} reads {hidden} of {other:?}");
+            }
+        }
+        // Every section can be used without a pointer.
+        assert!(focused.iter().any(|key| own.contains(key)), "{tab:?} has no control Tab reaches: {focused:?}");
+    }
 }

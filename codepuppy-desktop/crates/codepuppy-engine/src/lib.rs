@@ -9,6 +9,7 @@ pub mod jsonc;
 pub mod model_stream;
 pub mod multiplexer;
 pub mod perception;
+pub mod ports;
 pub mod projection;
 pub mod registration;
 mod session_shapes;
@@ -39,6 +40,7 @@ pub use perception::{
     PerceptionBudgets, PerceptionError, PerceptionFiles, PerceptionInputs, PerceptionPlan, ReloadDecision,
     plan_perception,
 };
+pub use ports::LiveEngineRegistrationSource;
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
     ProjectionOutcome, ProjectionReport, PurposeLocks, UserConfigError, merge_runtime_overlay,

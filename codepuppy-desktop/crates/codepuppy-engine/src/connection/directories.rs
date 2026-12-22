@@ -4,6 +4,8 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, ServerOwner, WslPathMapping};
 
+use crate::client::wire::percent_encode;
+
 /// Why a directory has no counterpart on the other side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum DirectoryRefusal {
@@ -15,6 +17,22 @@ pub enum DirectoryRefusal {
     Malformed,
     #[error("no directory was named")]
     Unstated,
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte == b'%' {
+            let (digits, tail) = rest.split_at_checked(2)?;
+            bytes.push(u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?);
+            rest = tail;
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Translates directories between the host and one engine.
@@ -103,6 +121,25 @@ impl DirectoryTranslator {
         Ok(if linux.is_empty() { String::from("/") } else { linux })
     }
 
+    /// The engine's name of a file the host names by URL. Only a `file:` URL names a path; any other
+    /// carries its content or its own address.
+    pub fn url_to_engine(&self, url: &str) -> Result<String, DirectoryRefusal> {
+        let Some(rest) = url.strip_prefix("file://").filter(|_| self.distro.is_some()) else {
+            return Ok(url.to_owned());
+        };
+        let path = percent_decode(rest).ok_or(DirectoryRefusal::Malformed)?;
+        let host = match path.strip_prefix('/') {
+            // `file:///C:/dir/file` and `file:///home/me/file`.
+            Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive.replace('/', "\\"),
+            Some(_) => path,
+            // `file://server/share/file`
+            None => format!(r"\\{}", path.replace('/', "\\")),
+        };
+        let host = CanonicalDirectory::new(host).map_err(|_| DirectoryRefusal::Malformed)?;
+        let segments: Vec<_> = self.to_engine(&host)?.split('/').map(percent_encode).collect();
+        Ok(format!("file://{}", segments.join("/")))
+    }
+
     /// The host's name of a directory the engine reported.
     pub fn to_host(&self, directory: &str) -> Result<CanonicalDirectory, DirectoryRefusal> {
         let malformed = |_| DirectoryRefusal::Malformed;
@@ -171,6 +208,27 @@ mod tests {
             "folders below the share keep their case"
         );
         assert_eq!(wsl.to_engine(&directory(r"C:\workshop")).as_deref(), Ok("/mnt/c/workshop"), "whole segments only");
+    }
+
+    #[test]
+    fn a_file_url_names_the_engines_path_and_other_urls_stay_as_they_are() {
+        let wsl = ubuntu();
+        for (host, engine) in [
+            ("file:///C:/work/a%20b%25.png", "file:///mnt/c/work/a%20b%25.png"),
+            ("file:///c:/work/x.md", "file:///mnt/c/work/x.md"),
+            ("file://wsl.localhost/Ubuntu/home/me/%C3%BC.txt", "file:///home/me/%C3%BC.txt"),
+            ("data:text/plain;base64,aGk=", "data:text/plain;base64,aGk="),
+            ("https://example.com/x.png", "https://example.com/x.png"),
+        ] {
+            assert_eq!(wsl.url_to_engine(host).as_deref(), Ok(engine), "{host}");
+        }
+        assert_eq!(wsl.url_to_engine("file:///D:/x.png"), Err(DirectoryRefusal::CrossDistro));
+        assert_eq!(wsl.url_to_engine("file:///E:/x.png"), Err(DirectoryRefusal::Unmapped));
+        for malformed in ["file:///C:/work/%2e%2e/x", "file:///C:/work/%zz", "file:///C:/work/%"] {
+            assert_eq!(wsl.url_to_engine(malformed), Err(DirectoryRefusal::Malformed), "{malformed}");
+        }
+        let local = DirectoryTranslator::new(&ServerOwner::Managed, Vec::new());
+        assert_eq!(local.url_to_engine("file:///work/%zz").as_deref(), Ok("file:///work/%zz"));
     }
 
     #[test]

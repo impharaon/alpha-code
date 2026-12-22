@@ -40,6 +40,13 @@ pub(crate) fn delivery_of(value: &Value) -> Option<PromptDelivery> {
     }
 }
 
+pub(crate) const fn delivery_name(delivery: PromptDelivery) -> &'static str {
+    match delivery {
+        PromptDelivery::Queue => "queue",
+        PromptDelivery::Steer => "steer",
+    }
+}
+
 /// The message id the engine derives from an event: `evt_…` becomes `msg_…`.
 pub(crate) fn message_id_of_event(event_id: &str) -> Option<String> {
     event_id.strip_prefix("evt_").map(|rest| format!("msg_{rest}"))

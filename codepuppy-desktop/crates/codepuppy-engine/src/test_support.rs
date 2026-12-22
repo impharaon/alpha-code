@@ -28,6 +28,10 @@ impl Request {
         self.headers.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
     }
 
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+
     /// `METHOD /path?query`.
     pub fn line(&self) -> String {
         format!("{} {}", self.method, self.target)

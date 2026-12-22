@@ -9,6 +9,7 @@ use codepuppy_session::tool_display::TrustedToolBindings;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::client::NotSentReason;
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, error};
 

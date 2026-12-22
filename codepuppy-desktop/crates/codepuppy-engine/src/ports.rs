@@ -1,0 +1,489 @@
+//! The domains' engine ports on a connection (design §6.7). One rule holds for every request with
+//! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
+//! that never left; anything else is ambiguous and is only ever looked up, never sent again.
+
+use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
+use codepuppy_contracts::layout::ResolvedDataLayout;
+use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure};
+use codepuppy_contracts::session::{
+    DefiniteSendError, PromptAdmission, PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot, SendFailure,
+};
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
+use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
+use codepuppy_session::{
+    ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::catalog::LiveModelsFileAdapter;
+use crate::client::wire::lock;
+use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
+use crate::connection::history::{EngineReadError, read, read_inbox};
+use crate::connection::{ConnectionPhase, EngineConnectionHandle};
+use crate::session_shapes::{delivery_name, text};
+
+mod automation;
+
+/// What became of one request with an effect.
+#[derive(Debug)]
+enum Effect {
+    Done(EngineResponse),
+    /// The engine said no; `tag` names its reason.
+    Refused {
+        status: u16,
+        tag: Option<String>,
+    },
+    /// Nothing left this side.
+    NotSent(NotSentReason),
+    Unconfirmed(AmbiguousCause),
+}
+
+impl Effect {
+    fn session_missing(status: u16, tag: Option<&str>) -> bool {
+        status == 404 && tag == Some("SessionNotFoundError")
+    }
+}
+
+/// A queued or delivered prompt, found by its id.
+enum Located {
+    /// It is a message of the session.
+    Message,
+    /// It waits in the inbox.
+    Queued(Value),
+    Absent,
+}
+
+/// Why a session cannot take a prompt. Nothing was sent to it.
+enum SessionRefusal {
+    /// It existed and is gone.
+    Missing,
+    /// The engine or this side refused its directory or id.
+    Invalid,
+    /// It could not be established whether it exists.
+    Unavailable,
+}
+
+impl EngineConnectionHandle {
+    /// Sends a request with an effect, once.
+    fn effect(&self, request: &EngineRequest) -> Effect {
+        match self.send(request) {
+            Ok(answer) if answer.is_success() => Effect::Done(answer),
+            Ok(answer) if answer.is_client_error() => {
+                Effect::Refused { status: answer.status, tag: answer.error_tag() }
+            }
+            Ok(_) => Effect::Unconfirmed(AmbiguousCause::ServerError),
+            Err(ExchangeFailure::NotSent(reason)) => Effect::NotSent(reason),
+            Err(ExchangeFailure::Unconfirmed(cause)) => Effect::Unconfirmed(cause),
+        }
+    }
+
+    /// Looks a prompt up without any effect. It moves from the inbox to the messages, so the
+    /// messages are read again after an inbox that does not have it.
+    fn locate(&self, session: &SessionId, message: &MessageId) -> Result<Located, EngineReadError> {
+        let stored = || -> Result<bool, EngineReadError> {
+            let request = EngineRequest::get(&["api", "session", session.as_str(), "message", message.as_str()]);
+            let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
+            match (answer.status, answer.error_tag().as_deref()) {
+                (200, _) => Ok(true),
+                (404, Some("MessageNotFoundError")) => Ok(false),
+                (404, Some("SessionNotFoundError")) => Err(EngineReadError::SessionNotFound),
+                _ => Err(EngineReadError::Refused),
+            }
+        };
+        let find = || {
+            if stored()? {
+                return Ok(Located::Message);
+            }
+            let inbox = read_inbox(self, session)?;
+            if let Some(item) = inbox.into_iter().find(|item| text(item, "id") == Some(message.as_str())) {
+                return Ok(Located::Queued(item));
+            }
+            Ok(if stored()? { Located::Message } else { Located::Absent })
+        };
+        match find() {
+            Err(EngineReadError::SessionNotFound) => Ok(Located::Absent),
+            found => found,
+        }
+    }
+
+    /// Creates a session under an id minted here. The engine returns the existing one for an id it
+    /// already has, so this can be repeated.
+    fn create_session(
+        &self,
+        session: &SessionId,
+        directory: Option<&CanonicalDirectory>,
+    ) -> Result<Value, SessionRefusal> {
+        let mut body = json!({ "id": session.as_str() });
+        if let Some(directory) = directory {
+            let directory = self.directories().to_engine(directory).map_err(|_| SessionRefusal::Invalid)?;
+            body["location"] = json!({ "directory": directory });
+        }
+        match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
+            Effect::Done(answer) => {
+                lock(self.projector()).saw_session(session);
+                answer
+                    .json::<Value>()
+                    .and_then(|mut body| body.get_mut("data").map(Value::take))
+                    .ok_or(SessionRefusal::Unavailable)
+            }
+            Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => Err(SessionRefusal::Invalid),
+            Effect::NotSent(_) | Effect::Unconfirmed(_) => Err(SessionRefusal::Unavailable),
+        }
+    }
+
+    /// The session a prompt goes to, created when the engine never had it. A session it had and
+    /// no longer has is not brought back empty.
+    fn ensure_session(&self, session: &SessionId, directory: &CanonicalDirectory) -> Result<Value, SessionRefusal> {
+        match read(self, &EngineRequest::get(&["api", "session", session.as_str()])) {
+            Ok(mut answer) => {
+                lock(self.projector()).saw_session(session);
+                answer.get_mut("data").map(Value::take).ok_or(SessionRefusal::Unavailable)
+            }
+            Err(EngineReadError::SessionNotFound) if lock(self.projector()).has_seen(session) => {
+                Err(SessionRefusal::Missing)
+            }
+            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory)),
+            Err(EngineReadError::Refused) => Err(SessionRefusal::Invalid),
+            Err(EngineReadError::Unavailable(_) | EngineReadError::Malformed) => Err(SessionRefusal::Unavailable),
+        }
+    }
+
+    /// Puts the agent and model of a submission in force, unless they are already.
+    fn select(
+        &self,
+        session: &SessionId,
+        info: &Value,
+        submission: &PromptSubmissionSnapshot,
+    ) -> Result<(), DefiniteSendError> {
+        let apply = |route: &str, body: Value| match self
+            .effect(&EngineRequest::post(&["api", "session", session.as_str(), route], &body))
+        {
+            Effect::Done(_) => Ok(()),
+            Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
+                Err(DefiniteSendError::SessionNotFound)
+            }
+            // The prompt was not sent, whatever became of the selection.
+            _ => Err(DefiniteSendError::SelectionFailed),
+        };
+        if let Some(agent) = submission.agent.as_deref().filter(|agent| text(info, "agent") != Some(agent)) {
+            apply("agent", json!({ "agent": agent }))?;
+        }
+        if let Some(model) = &submission.model {
+            let mut wanted = json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() });
+            if let Some(variant) = &submission.variant {
+                wanted["variant"] = json!(variant.as_str());
+            }
+            if info.get("model") != Some(&wanted) {
+                apply("model", json!({ "model": wanted }))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The prompt body: text parts follow the user's text, files keep their order.
+    fn prompt_body(&self, submission: &PromptSubmissionSnapshot) -> Result<Value, DefiniteSendError> {
+        let mut texts: Vec<&str> = Some(submission.text.as_str()).filter(|text| !text.is_empty()).into_iter().collect();
+        let mut files = Vec::new();
+        for part in &submission.parts {
+            match part {
+                PromptPartSnapshotV1::Text { text } => texts.push(text),
+                PromptPartSnapshotV1::File { url, filename, .. } => {
+                    let uri = self.directories().url_to_engine(url).map_err(|_| DefiniteSendError::InvalidRequest)?;
+                    let mut file = json!({ "uri": uri });
+                    if let Some(name) = filename {
+                        file["name"] = json!(name);
+                    }
+                    files.push(file);
+                }
+            }
+        }
+        let mut body = json!({
+            "id": submission.message_id.as_str(),
+            "text": texts.join("\n"),
+            "delivery": delivery_name(submission.delivery),
+        });
+        if !files.is_empty() {
+            body["files"] = Value::Array(files);
+        }
+        Ok(body)
+    }
+
+    /// Posts one prompt and checks that the engine admitted exactly this one: the answer names its
+    /// id, and for an id the engine already had it returns what it had, not what was sent.
+    fn post_prompt(&self, session: &SessionId, body: &Value) -> Result<(), MutationFailure<PromptRefusal>> {
+        #[derive(Deserialize)]
+        struct Admitted {
+            data: AdmittedItem,
+        }
+        #[derive(Deserialize)]
+        struct AdmittedItem {
+            id: String,
+            payload: Value,
+        }
+        let id = text(body, "id").unwrap_or_default();
+        let ambiguous = |cause| MutationFailure::Ambiguous { correlation_id: id.to_owned(), cause };
+        match self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "prompt"], body)) {
+            Effect::Done(answer) => {
+                let admitted = answer.json::<Admitted>().filter(|admitted| admitted.data.id == id);
+                let admitted = admitted.ok_or_else(|| ambiguous(AmbiguousCause::ServerError))?;
+                if text(&admitted.data.payload, "text") == text(body, "text") {
+                    Ok(())
+                } else {
+                    Err(MutationFailure::definite(PromptRefusal::Conflict))
+                }
+            }
+            Effect::Refused { status, tag } => Err(MutationFailure::definite(match (status, tag.as_deref()) {
+                (404, Some("SessionNotFoundError")) => PromptRefusal::SessionNotFound,
+                (409, _) => PromptRefusal::Conflict,
+                _ => PromptRefusal::Invalid,
+            })),
+            Effect::NotSent(NotSentReason::Unencodable) => Err(MutationFailure::definite(PromptRefusal::Invalid)),
+            Effect::NotSent(_) => Err(MutationFailure::definite(PromptRefusal::Offline)),
+            Effect::Unconfirmed(cause) => Err(ambiguous(cause)),
+        }
+    }
+}
+
+/// Why a prompt was definitely not admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRefusal {
+    SessionNotFound,
+    Conflict,
+    Invalid,
+    /// The engine could not be reached, so nothing was sent.
+    Offline,
+}
+
+impl From<PromptRefusal> for DefiniteSendError {
+    fn from(refusal: PromptRefusal) -> Self {
+        match refusal {
+            PromptRefusal::SessionNotFound => Self::SessionNotFound,
+            PromptRefusal::Invalid => Self::InvalidRequest,
+            // The contract has no word for an engine that is away; the draft is kept either way.
+            PromptRefusal::Conflict | PromptRefusal::Offline => Self::Conflict,
+        }
+    }
+}
+
+impl PromptTransportPort for EngineConnectionHandle {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        let send = || -> Result<(), SendFailure> {
+            let definite = |error| SendFailure::Definite { error };
+            // Everything that can be refused here is refused before the first request.
+            let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
+            let body = self.prompt_body(submission).map_err(definite)?;
+            let info = self.ensure_session(session, &submission.directory).map_err(|refusal| {
+                definite(match refusal {
+                    SessionRefusal::Missing => DefiniteSendError::SessionNotFound,
+                    SessionRefusal::Invalid => DefiniteSendError::InvalidRequest,
+                    SessionRefusal::Unavailable => DefiniteSendError::Conflict,
+                })
+            })?;
+            self.select(session, &info, submission).map_err(definite)?;
+            self.post_prompt(session, &body).map_err(|failure| match failure {
+                MutationFailure::Definite { error } => definite(error.into()),
+                MutationFailure::Ambiguous { correlation_id, cause } => {
+                    SendFailure::Ambiguous { correlation_id, cause }
+                }
+            })
+        };
+        match send() {
+            Ok(()) => PromptAdmission::Admitted,
+            Err(failure) => PromptAdmission::Rejected { failure },
+        }
+    }
+}
+
+impl PromptReconcilePort for EngineConnectionHandle {
+    fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        match self.locate(session, message) {
+            Ok(Located::Message | Located::Queued(_)) => ReconcileOutcome::Accepted,
+            Ok(Located::Absent) => ReconcileOutcome::Absent,
+            Err(_) => ReconcileOutcome::StillUnknown,
+        }
+    }
+}
+
+impl EngineConnectionHandle {
+    fn interrupt(&self, session: &SessionId) -> Effect {
+        self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
+    }
+
+    fn set_delivery(&self, session: &SessionId, item: &str, delivery: PromptDelivery) -> Effect {
+        let body = json!({ "delivery": delivery_name(delivery) });
+        self.effect(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", item], &body))
+    }
+
+    /// Withdraws a queued item. With its session gone there is nothing left to withdraw.
+    fn cancel_item(&self, session: &SessionId, item: &str) -> Effect {
+        match self.effect(&EngineRequest::delete(&["api", "session", session.as_str(), "inbox", item])) {
+            Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
+                Effect::Done(EngineResponse { status: 204, body: Vec::new() })
+            }
+            effect => effect,
+        }
+    }
+}
+
+impl EngineControlPort for EngineConnectionHandle {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        let effect = match request {
+            EngineControl::Interrupt { session, .. } => self.interrupt(session),
+            EngineControl::SetDelivery { session, item, delivery } => {
+                self.set_delivery(session, InboxItemId::as_str(item), *delivery)
+            }
+            EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
+            // Neither the engine's routes nor the control pipe carries a transcript request.
+            EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. } => {
+                return Err(if self.phase() == ConnectionPhase::Open {
+                    ControlFailure::Refused
+                } else {
+                    ControlFailure::EngineOffline
+                });
+            }
+        };
+        match effect {
+            Effect::Done(_) => Ok(()),
+            Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => Err(ControlFailure::Refused),
+            Effect::NotSent(_) => Err(ControlFailure::EngineOffline),
+            Effect::Unconfirmed(_) => Err(ControlFailure::Unconfirmed),
+        }
+    }
+}
+
+impl EngineConnectionHandle {
+    /// Answers one approval once. Only `once` and `reject` exist here: a lasting decision is the
+    /// permissions domain's to keep, never the engine's.
+    fn reply(
+        &self,
+        request: &ApprovalRequestId,
+        fence: &EpochFence,
+        decision: &'static str,
+    ) -> Result<(), MutationFailure<PermissionError>> {
+        if fence.engine_generation != self.generation() || fence.account_epoch != self.account_epoch() {
+            return Err(MutationFailure::definite(PermissionError::StaleFence));
+        }
+        let unknown = MutationFailure::definite(PermissionError::UnknownRequest);
+        let session = lock(self.projector()).session_of_approval(request).ok_or(unknown)?;
+        let route = ["api", "session", session.as_str(), "permission", request.as_str(), "reply"];
+        let settled = || lock(self.projector()).approval_settled(request);
+        match self.effect(&EngineRequest::post(&route, &json!({ "decision": decision }))) {
+            Effect::Done(_) => {
+                settled();
+                Ok(())
+            }
+            Effect::Refused { status: 404, .. } => {
+                settled();
+                Err(MutationFailure::definite(PermissionError::UnknownRequest))
+            }
+            Effect::Refused { .. } | Effect::NotSent(_) => {
+                Err(MutationFailure::definite(PermissionError::ReplyRefused))
+            }
+            Effect::Unconfirmed(cause) => {
+                Err(MutationFailure::Ambiguous { correlation_id: request.as_str().to_owned(), cause })
+            }
+        }
+    }
+}
+
+impl ApprovalReplyPort for EngineConnectionHandle {
+    fn reply_once(
+        &self,
+        request: &ApprovalRequestId,
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionError>> {
+        self.reply(request, fence, "once")
+    }
+
+    fn reply_reject(
+        &self,
+        request: &ApprovalRequestId,
+        fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionError>> {
+        self.reply(request, fence, "reject")
+    }
+}
+
+/// The models the connected engine registered, read from it on every snapshot and tagged with its
+/// generation.
+#[derive(Clone, Debug)]
+pub struct LiveEngineRegistrationSource {
+    connection: EngineConnectionHandle,
+    directory: Option<CanonicalDirectory>,
+    models_file: Option<LiveModelsFileAdapter>,
+}
+
+impl LiveEngineRegistrationSource {
+    /// Reads the models registered for `directory`, or for the engine's own.
+    pub const fn new(connection: EngineConnectionHandle, directory: Option<CanonicalDirectory>) -> Self {
+        Self { connection, directory, models_file: None }
+    }
+
+    /// Falls back to the governed models file of the engine's data root when a running engine does
+    /// not answer.
+    pub fn with_models_file(self, layout: &ResolvedDataLayout) -> Self {
+        Self { models_file: Some(LiveModelsFileAdapter::new(layout, self.connection.generation())), ..self }
+    }
+
+    fn read_registered(&self) -> Result<Vec<EngineModelRef>, EngineReadError> {
+        #[derive(Deserialize)]
+        struct Listing {
+            data: Vec<Row>,
+        }
+        #[derive(Deserialize)]
+        struct Row {
+            id: String,
+            #[serde(rename = "providerID")]
+            provider_id: String,
+        }
+        let mut request = EngineRequest::get(&["api", "model"]);
+        if let Some(directory) = &self.directory {
+            let directory = self.connection.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
+            request = request.query("location[directory]", &directory);
+        }
+        let listing =
+            Listing::deserialize(read(&self.connection, &request)?).map_err(|_| EngineReadError::Malformed)?;
+        let row = |row: Row| {
+            Some(EngineModelRef {
+                provider_id: ProviderId::new(row.provider_id).ok()?,
+                model_id: ModelId::new(row.id).ok()?,
+            })
+        };
+        let mut models: Vec<_> =
+            listing.data.into_iter().map(row).collect::<Option<_>>().ok_or(EngineReadError::Malformed)?;
+        models.sort_unstable_by(|left, right| {
+            (&left.provider_id, &left.model_id).cmp(&(&right.provider_id, &right.model_id))
+        });
+        models.dedup();
+        Ok(models)
+    }
+}
+
+impl RegistrationSource for LiveEngineRegistrationSource {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        if self.connection.phase() != ConnectionPhase::Open {
+            return Err(CatalogError::Stale);
+        }
+        let facts = match self.read_registered() {
+            Ok(models) => EngineModelFacts::Ready(models),
+            // Nothing listens yet: not ready is not the same as registering nothing.
+            Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Unreachable))) => {
+                EngineModelFacts::NotReady
+            }
+            Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Closed))) => {
+                return Err(CatalogError::Stale);
+            }
+            Err(EngineReadError::Malformed) => return Err(CatalogError::Invalid),
+            Err(_) => {
+                return self.models_file.as_ref().map_or(Err(CatalogError::Unavailable), RegistrationSource::snapshot);
+            }
+        };
+        Ok(EngineModelsSnapshot { generation: self.connection.generation(), facts })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

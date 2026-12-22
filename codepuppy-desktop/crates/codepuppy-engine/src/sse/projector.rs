@@ -54,6 +54,8 @@ pub(crate) struct EventProjector {
     /// Arrival order within this connection.
     seq: u64,
     sessions: BTreeMap<String, SessionState>,
+    /// Every session this engine was seen to have, deleted ones included.
+    seen: BTreeSet<SessionId>,
     displays: ToolDisplays,
     /// The session each waiting approval belongs to; a reply must name both.
     approvals: BTreeMap<ApprovalRequestId, SessionId>,
@@ -87,6 +89,7 @@ impl EventProjector {
             directories,
             seq: 0,
             sessions: BTreeMap::new(),
+            seen: BTreeSet::new(),
             displays: ToolDisplays::default(),
             approvals: BTreeMap::new(),
         }
@@ -101,8 +104,20 @@ impl EventProjector {
         &self.displays
     }
 
+    /// Whether the engine had this session once, so its absence means it was deleted.
+    pub fn has_seen(&self, session: &SessionId) -> bool {
+        self.seen.contains(session)
+    }
+
+    pub fn saw_session(&mut self, session: &SessionId) {
+        if !self.seen.contains(session) {
+            self.seen.insert(session.clone());
+        }
+    }
+
     /// Takes over what a history read found, so events that only name an item can be projected.
     pub fn adopt_history(&mut self, session: &SessionId, inbox: &[Value], turns: Option<TurnTracker>) {
+        self.saw_session(session);
         let state = self.sessions.entry(session.as_str().to_owned()).or_default();
         for item in inbox {
             if let Some(id) = text(item, "id") {
@@ -114,6 +129,14 @@ impl EventProjector {
         {
             state.turns = turns;
         }
+    }
+
+    pub fn session_of_approval(&self, request: &ApprovalRequestId) -> Option<SessionId> {
+        self.approvals.get(request).cloned()
+    }
+
+    pub fn approval_settled(&mut self, request: &ApprovalRequestId) {
+        self.approvals.remove(request);
     }
 
     /// The approval a `Permission.Request` describes, remembered until it is answered.
@@ -161,7 +184,7 @@ impl EventProjector {
                 let request = text(data, "requestID").and_then(|id| ApprovalRequestId::new(id).ok());
                 let session = text(data, "sessionID").and_then(|id| SessionId::new(id).ok());
                 let (Some(request), Some(session)) = (request, session) else { return Vec::new() };
-                self.approvals.remove(&request);
+                self.approval_settled(&request);
                 vec![EngineLiveNotification::ApprovalSettled { request, session }]
             }
             "model.updated" | "provider.updated" | "integration.updated" | "models-dev.refreshed" => {
@@ -185,6 +208,7 @@ impl EventProjector {
         data: &Value,
         stated: Option<&str>,
     ) -> Vec<EngineLiveNotification> {
+        self.saw_session(session);
         let state = self.sessions.entry(session.as_str().to_owned()).or_default();
         let history_required = || EngineLiveNotification::HistoryRequired { session: session.clone() };
         let mut notifications = Vec::new();

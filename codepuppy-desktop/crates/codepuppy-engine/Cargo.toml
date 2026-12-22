@@ -10,7 +10,9 @@ publish.workspace = true
 [dependencies]
 codepuppy-contracts = { workspace = true }
 codepuppy-account = { workspace = true }
+codepuppy-automation = { workspace = true }
 codepuppy-models = { workspace = true }
+codepuppy-permissions = { workspace = true }
 codepuppy-platform = { workspace = true }
 codepuppy-session = { workspace = true }
 codepuppy-settings = { workspace = true }

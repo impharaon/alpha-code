@@ -124,8 +124,10 @@ name = "codepuppy-engine"
 version = "0.1.0"
 dependencies = [
  "codepuppy-account",
+ "codepuppy-automation",
  "codepuppy-contracts",
  "codepuppy-models",
+ "codepuppy-permissions",
  "codepuppy-platform",
  "codepuppy-session",
  "codepuppy-settings",

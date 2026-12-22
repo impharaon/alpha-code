@@ -200,6 +200,18 @@ impl EngineRequest {
         Self::new("GET", segments)
     }
 
+    pub fn delete(segments: &[&str]) -> Self {
+        Self::new("DELETE", segments)
+    }
+
+    pub fn post(segments: &[&str], body: &serde_json::Value) -> Self {
+        Self { body: Some(body.to_string().into_bytes()), ..Self::new("POST", segments) }
+    }
+
+    pub fn patch(segments: &[&str], body: &serde_json::Value) -> Self {
+        Self { body: Some(body.to_string().into_bytes()), ..Self::new("PATCH", segments) }
+    }
+
     pub fn query(mut self, name: &str, value: &str) -> Self {
         self.target.push(if self.target.contains('?') { '&' } else { '?' });
         self.target.push_str(&format!("{}={}", percent_encode(name), percent_encode(value)));
@@ -230,6 +242,10 @@ struct ErrorBody {
 impl EngineResponse {
     pub const fn is_success(&self) -> bool {
         self.status >= 200 && self.status < 300
+    }
+
+    pub const fn is_client_error(&self) -> bool {
+        self.status >= 400 && self.status < 500
     }
 
     pub fn json<T: DeserializeOwned>(&self) -> Option<T> {

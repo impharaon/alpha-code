@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, EngineGeneration, EnginePurpose, ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId,
-    WslPathMapping,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerConnectionKey, ServerEndpoint,
+    ServerOwner, SessionId, WslPathMapping,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::HistorySnapshot;
@@ -23,13 +23,13 @@ use codepuppy_session::HistorySnapshot;
 use crate::client::wire::lock;
 use crate::client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EngineRequest, EngineResponse,
-    ExchangeFailure, HandshakeError, NotSentReason,
+    ExchangeFailure, HandshakeError,
 };
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineEventStream, EngineSubscription};
 
 mod directories;
-mod history;
+pub(crate) mod history;
 
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
@@ -50,12 +50,21 @@ pub struct ConnectionSpec {
     pub password: Option<Redacted<String>>,
     /// Host and distribution paths of a WSL engine.
     pub path_mappings: Vec<WslPathMapping>,
+    /// Where work that names no directory runs, such as an automation. `None` leaves it to the
+    /// engine.
+    pub default_directory: Option<CanonicalDirectory>,
     pub timeouts: ClientTimeouts,
 }
 
 impl ConnectionSpec {
     pub const fn new(identity: ConnectionIdentity, password: Option<Redacted<String>>) -> Self {
-        Self { identity, password, path_mappings: Vec::new(), timeouts: ClientTimeouts::DEFAULT }
+        Self {
+            identity,
+            password,
+            path_mappings: Vec::new(),
+            default_directory: None,
+            timeouts: ClientTimeouts::DEFAULT,
+        }
     }
 }
 
@@ -100,6 +109,7 @@ struct Connection {
     identity: ConnectionIdentity,
     client: EngineHttpClient,
     directories: DirectoryTranslator,
+    default_directory: Option<CanonicalDirectory>,
     projector: Arc<Mutex<EventProjector>>,
     subscription: EngineSubscription,
     phase: Mutex<ConnectionPhase>,
@@ -137,6 +147,7 @@ impl EngineConnectionHandle {
                 identity: spec.identity,
                 client,
                 directories,
+                default_directory: spec.default_directory,
                 projector,
                 phase: Mutex::new(ConnectionPhase::Open),
             }),
@@ -180,15 +191,16 @@ impl EngineConnectionHandle {
         &self.inner.directories
     }
 
+    pub(crate) fn default_directory(&self) -> Option<&CanonicalDirectory> {
+        self.inner.default_directory.as_ref()
+    }
+
     pub(crate) fn projector(&self) -> &Mutex<EventProjector> {
         &self.inner.projector
     }
 
-    /// Sends one request, unless this connection is ending.
+    /// Sends one request once. The client refuses it when this connection is ending.
     pub(crate) fn send(&self, request: &EngineRequest) -> Result<EngineResponse, ExchangeFailure> {
-        if self.phase() != ConnectionPhase::Open {
-            return Err(ExchangeFailure::NotSent(NotSentReason::Closed));
-        }
         self.inner.client.send(request)
     }
 

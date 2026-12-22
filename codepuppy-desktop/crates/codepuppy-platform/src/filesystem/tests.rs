@@ -133,6 +133,31 @@ fn a_symlink_swapped_in_after_authorisation_reads_nothing() {
 
 #[cfg(unix)]
 #[test]
+fn an_authorised_root_swapped_for_a_link_reads_nothing_of_the_other_directory() {
+    let scratch = Scratch::new("root-swap");
+    let elsewhere = Scratch::new("root-swap-elsewhere");
+    std::fs::write(elsewhere.path().join("note.txt"), b"another directory's note").unwrap();
+    let root = scratch.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.txt"), b"authorised").unwrap();
+    let authorised = grant(&root, &root.join("note.txt"));
+    let reader = PlatformPreviewReader::default();
+    assert_eq!(reader.read_chunks(&authorised).unwrap().concat(), b"authorised");
+
+    // The root's own name now leads to a directory with a file of the same name.
+    std::fs::rename(&root, scratch.path().join("repo.moved")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &root).unwrap();
+    assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
+    // Even without that file, the root is refused before anything below it is looked at.
+    std::fs::remove_file(elsewhere.path().join("note.txt")).unwrap();
+    assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotContained));
+
+    std::fs::remove_file(&root).unwrap();
+    assert_eq!(reader.read_chunks(&authorised), Err(PreviewReadError::NotFound), "a root that is gone");
+}
+
+#[cfg(unix)]
+#[test]
 fn workspace_paths_and_directory_targets_resolve_through_symlinks() {
     let scratch = Scratch::new("resolve");
     let real = scratch.path().join("repo");
@@ -154,11 +179,4 @@ fn workspace_paths_and_directory_targets_resolve_through_symlinks() {
     assert_eq!(through_link.canonical_dir, resolved);
     assert_eq!(restat_directory(scratch.path().join("missing").to_str().unwrap()), Err(DirectoryStatFailure::Missing));
     assert_eq!(restat_directory("relative"), Err(DirectoryStatFailure::Unreadable));
-}
-
-#[test]
-fn verbatim_windows_drive_prefixes_are_removed_and_unc_shares_kept() {
-    assert_eq!(canonical_text(Path::new("\\\\?\\C:\\Users\\a")).unwrap(), "C:\\Users\\a");
-    assert_eq!(canonical_text(Path::new("\\\\?\\UNC\\server\\share")).unwrap(), "\\\\?\\UNC\\server\\share");
-    assert_eq!(canonical_text(Path::new("/Users/a")).unwrap(), "/Users/a");
 }

@@ -3,10 +3,10 @@
 //! ([`PreviewReadPort`]) and the permission domain's re-stat of a directory-write target.
 //!
 //! Every read follows symlinks and changes nothing. A preview read re-resolves the granted file
-//! inside its authorised root when it opens it and checks that the opened file is still the one it
-//! resolved, so a symlink or rename swapped in after authorisation reads nothing.
+//! when it opens it: the authorised root must still be the real directory it was, the file must
+//! still resolve to the authorised path below it, and the file opened must be the one resolved. A
+//! symlink or rename swapped in at any point after authorisation reads nothing.
 
-use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
@@ -16,16 +16,17 @@ use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
 use codepuppy_workspace::WorkspaceFsPorts;
 
-use crate::fs_identity::{ContainmentError, directory_identity, file_identity, resolve_contained_file};
+use crate::fs_identity::{
+    ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
+};
 
 /// Default bytes per preview chunk.
 pub const DEFAULT_PREVIEW_CHUNK_BYTES: usize = 64 * 1024;
 
-/// A real path as the contracts spell directories: UTF-8, with the Windows `\\?\` verbatim prefix
-/// of a drive path removed. `None` for anything else (non-UTF-8, UNC shares).
-fn canonical_text(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
-    Some(text.strip_prefix("\\\\?\\").filter(|rest| !rest.starts_with("UNC\\")).unwrap_or(text).to_owned())
+/// A real path as the contracts carry directories. `None` for one they cannot: a non-UTF-8 path, or
+/// a Windows path outside a drive (`CanonicalDirectory` admits no network share).
+fn canonical_directory(path: &Path) -> Option<CanonicalDirectory> {
+    CanonicalDirectory::new(path.to_str()?).ok()
 }
 
 /// Resolves host directories with `realpath` (two symlinks to one folder converge).
@@ -46,8 +47,7 @@ impl WorkspaceFsPorts for PlatformWorkspaceFs {
             ErrorKind::Interrupted => StorageFailure::Interrupted,
             _ => StorageFailure::Other,
         })?;
-        let text = canonical_text(&identity.canonical).ok_or(StorageFailure::Other)?;
-        CanonicalDirectory::new(text).map_err(|_| StorageFailure::Other)
+        canonical_directory(&identity.canonical).ok_or(StorageFailure::Other)
     }
 }
 
@@ -60,8 +60,7 @@ pub fn restat_directory(requested_path: &str) -> Result<DirectoryStat, Directory
     }
     match directory_identity(path) {
         Ok(identity) => {
-            let text = canonical_text(&identity.canonical).ok_or(DirectoryStatFailure::Unreadable)?;
-            let canonical_dir = CanonicalDirectory::new(text).map_err(|_| DirectoryStatFailure::Unreadable)?;
+            let canonical_dir = canonical_directory(&identity.canonical).ok_or(DirectoryStatFailure::Unreadable)?;
             Ok(DirectoryStat { canonical_dir, device_id: identity.device, inode_id: identity.inode })
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Err(DirectoryStatFailure::Missing),
@@ -99,6 +98,15 @@ impl PlatformPreviewReader {
     }
 }
 
+fn read_refusal(refusal: ContainmentError) -> PreviewReadError {
+    match refusal {
+        ContainmentError::Missing => PreviewReadError::NotFound,
+        ContainmentError::Outside => PreviewReadError::NotContained,
+        ContainmentError::NotAFile => PreviewReadError::NotAFile,
+        ContainmentError::Io(_) => PreviewReadError::Io,
+    }
+}
+
 impl PreviewReadPort for PlatformPreviewReader {
     fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError> {
         // Only a workspace file carries a location; any other grant names no root to read below.
@@ -106,32 +114,20 @@ impl PreviewReadPort for PlatformPreviewReader {
         let root = Path::new(location.root.as_str());
         let authorised = Path::new(&location.real_path);
         let relative = authorised.strip_prefix(root).map_err(|_| PreviewReadError::NotContained)?;
-        let contained = resolve_contained_file(root, relative).map_err(|refusal| match refusal {
-            ContainmentError::Missing => PreviewReadError::NotFound,
-            ContainmentError::Outside => PreviewReadError::NotContained,
-            ContainmentError::NotAFile => PreviewReadError::NotAFile,
-            ContainmentError::Io(_) => PreviewReadError::Io,
-        })?;
+        // The authorised root was a real path. If it now leads elsewhere, containment in that other
+        // directory proves nothing.
+        if canonical_path(root).map_err(|error| read_refusal(error.into()))? != root {
+            return Err(PreviewReadError::NotContained);
+        }
+        let contained = resolve_contained_file(root, relative).map_err(read_refusal)?;
         // A link anywhere on the path now leads to another file than the one authorised.
-        if contained.file != contained.root.join(relative) {
+        if contained.root != root || contained.file != authorised {
             return Err(PreviewReadError::NotContained);
         }
         if contained.bytes > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }
-        let mut file = File::open(&contained.file).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => PreviewReadError::NotFound,
-            _ => PreviewReadError::Io,
-        })?;
-        let opened = file.metadata().map_err(|_| PreviewReadError::Io)?;
-        let resolved = std::fs::metadata(&contained.file).map_err(|_| PreviewReadError::NotFound)?;
-        if !opened.is_file() {
-            return Err(PreviewReadError::NotAFile);
-        }
-        // Swapped between the containment check and the open.
-        if file_identity(&opened) != file_identity(&resolved) {
-            return Err(PreviewReadError::NotContained);
-        }
+        let (mut file, opened) = open_contained_file(&contained).map_err(read_refusal)?;
         if opened.len() > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }

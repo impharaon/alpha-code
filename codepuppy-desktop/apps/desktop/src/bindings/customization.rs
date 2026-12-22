@@ -14,12 +14,13 @@ use feature_customization::{
 use crate::application::extensions_host::{ExtensionsView, PackageView};
 use crate::windows::CustomizationWindow;
 
-const fn status(state: PackageRuntimeState) -> RuntimeStatus {
+const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
     match state {
         PackageRuntimeState::Active => RuntimeStatus::Enabled,
         PackageRuntimeState::Disabled => RuntimeStatus::Disabled,
         PackageRuntimeState::NeedsAuth => RuntimeStatus::NeedsAuth,
-        PackageRuntimeState::NeedsConsent => RuntimeStatus::NeedsProjectTrust,
+        PackageRuntimeState::NeedsConsent if awaits_project_trust => RuntimeStatus::NeedsProjectTrust,
+        PackageRuntimeState::NeedsConsent => RuntimeStatus::NeedsConsent,
         PackageRuntimeState::Quarantined(_) => RuntimeStatus::Quarantined,
         PackageRuntimeState::PendingReload => RuntimeStatus::PendingReload,
     }
@@ -41,7 +42,9 @@ pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Optio
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
     let mut props = ViewProps { channel: window.channel, selected: window.selected.clone(), ..ViewProps::default() };
-    for PackageView { package, state, connector, .. } in view.packages.iter().filter(|row| wanted(&row.package)) {
+    for PackageView { package, state, connector, awaits_project_trust, .. } in
+        view.packages.iter().filter(|row| wanted(&row.package))
+    {
         if window.channel == CustomizationChannel::Connectors {
             let transport = connector.map_or(ConnectorTransport::Stdio, |facts| facts.transport);
             props.connectors.push(ConnectorRowView {
@@ -49,14 +52,14 @@ pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Optio
                 name: package.key.id.as_str().to_owned(),
                 description: describe(package),
                 transport,
-                status: status(*state),
+                status: status(*state, *awaits_project_trust),
             });
         } else {
             props.installed.push(CatalogItemCard {
                 item: item(package),
                 name: package.key.id.as_str().to_owned(),
                 description: describe(package),
-                status: status(*state),
+                status: status(*state, *awaits_project_trust),
             });
         }
     }
@@ -78,4 +81,15 @@ pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Optio
         })
         .cloned();
     props
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_consent_distinguishes_project_trust_from_permission_consent() {
+        assert_eq!(status(PackageRuntimeState::NeedsConsent, true), RuntimeStatus::NeedsProjectTrust);
+        assert_eq!(status(PackageRuntimeState::NeedsConsent, false), RuntimeStatus::NeedsConsent);
+    }
 }

@@ -12,6 +12,7 @@ use codepuppy_contracts::entities::{
     StagedPromptRef,
 };
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
 use codepuppy_contracts::session::{
     DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
@@ -639,6 +640,135 @@ fn a_server_of_others_is_only_left() {
         in_test(&again, "log")["streams"] == json!({ "open": 0, "opened": 1 })
     });
     assert_eq!(received(&again, "POST /api/session/ses_1/prompt"), 0);
+}
+
+// ── streams over the pipe ───────────────────────────────────────────────────────────────────
+
+/// The bridge under one entry, with every byte of the host's side written and read by the test.
+struct RawBridge {
+    child: std::process::Child,
+    frames: std::sync::mpsc::Receiver<PipeFrame>,
+}
+
+impl RawBridge {
+    fn start(entry: &Path) -> Self {
+        let mut child = Command::new(on_path("node"))
+            .args(["--eval", PARENT_PORT_BRIDGE, "--"])
+            .arg(entry)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, frames) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut unread, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(read @ 1..) = io::Read::read(&mut stdout, &mut chunk) {
+                unread.extend_from_slice(&chunk[..read]);
+                while let Some((frame, length)) = PipeFrame::decode_prefix(&unread).unwrap() {
+                    unread.drain(..length);
+                    let _ = sender.send(frame);
+                }
+            }
+        });
+        let bridge = Self { child, frames };
+        let start = json!({ "v": 1, "generation": 7, "requestId": 1, "kind": "start" });
+        bridge.write(&PipeFrame::control(start.to_string().into_bytes()).unwrap().encode().unwrap());
+        bridge
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        io::Write::write_all(&mut self.child.stdin.as_ref().unwrap(), bytes).unwrap();
+    }
+
+    fn send(&self, frame: &PipeFrame) {
+        self.write(&frame.encode().unwrap());
+    }
+
+    fn next(&self) -> PipeFrame {
+        self.frames.recv_timeout(SOON).expect("a frame")
+    }
+}
+
+impl Drop for RawBridge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn data(channel_id: u32, bytes: &[u8]) -> PipeFrame {
+    PipeFrame::StreamData { generation: 7, channel_id, bytes: bytes.to_vec() }
+}
+
+fn credit(channel_id: u32, granted_bytes: u32) -> PipeFrame {
+    PipeFrame::StreamCredit { generation: 7, channel_id, granted_bytes }
+}
+
+#[test]
+fn the_engine_side_of_a_stream_keeps_to_the_credit_and_ends_only_the_channel_that_breaks_it() {
+    const WINDOW: u32 = 256 * 1024;
+    let bench = Bench::new("raw-stream");
+    let bridge = RawBridge::start(&bench.entry(
+        "globalThis.__codepuppyPipeStreams?.onStream((stream) => {
+           stream.on('message', ({ data }) => {
+             stream.postMessage(data)
+             if (data.toString() === 'last!') stream.close()
+           })
+           stream.start()
+         })",
+    ));
+    let open = |channel_id, window_bytes| PipeFrame::StreamOpen { generation: 7, channel_id, window_bytes };
+    let closed = |channel_id, reason| PipeFrame::StreamClose { generation: 7, channel_id, reason };
+
+    // Six bytes over a window of four: the last two wait for more credit.
+    bridge.send(&open(1, 4));
+    assert_eq!(bridge.next(), credit(1, WINDOW), "the stream is taken, not cancelled");
+    bridge.send(&data(1, b"abcdef"));
+    assert_eq!([bridge.next(), bridge.next()], [data(1, b"abcd"), credit(1, 6)]);
+    bridge.send(&credit(1, 2));
+    assert_eq!(bridge.next(), data(1, b"ef"));
+
+    // Closed by the engine while a byte waits: that one still leaves, nothing more is handed on, and
+    // the host gets its credit back, for it may be waiting for that before it reads.
+    bridge.send(&open(5, 4));
+    assert_eq!(bridge.next(), credit(5, WINDOW));
+    bridge.send(&data(5, b"last!"));
+    assert_eq!([bridge.next(), bridge.next()], [data(5, b"last"), credit(5, 5)]);
+    bridge.send(&data(5, b"unwanted"));
+    assert_eq!(bridge.next(), credit(5, 8));
+    bridge.send(&credit(5, 9));
+    assert_eq!([bridge.next(), bridge.next()], [data(5, b"!"), closed(5, StreamCloseReason::Eof)]);
+
+    // Of another generation, or for a channel that is not open: nothing answers.
+    bridge.send(&PipeFrame::StreamData { generation: 6, channel_id: 1, bytes: b"old".to_vec() });
+    bridge.send(&data(9, b"nobody"));
+    // More than was granted, and a channel opened twice: only that channel ends.
+    bridge.send(&open(3, 4));
+    assert_eq!(bridge.next(), credit(3, WINDOW));
+    bridge.send(&data(3, &vec![0; WINDOW as usize + 1]));
+    assert_eq!(bridge.next(), closed(3, StreamCloseReason::ProtocolError));
+    bridge.send(&credit(1, 1));
+    bridge.send(&data(1, b"g"));
+    assert_eq!([bridge.next(), bridge.next()], [data(1, b"g"), credit(1, 1)], "the first stream goes on");
+    bridge.send(&open(1, 4));
+    assert_eq!(bridge.next(), closed(1, StreamCloseReason::ProtocolError));
+
+    // The reserved channel and a frame of the wrong length: the pipe itself is broken.
+    for (name, frame) in
+        [("reserved", [2, 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4].as_slice()), ("short", &[5, 0, 0, 0, 1, 0])]
+    {
+        let mut bridge = RawBridge::start(&bench.entry(""));
+        bridge.write(frame);
+        let PipeFrame::ControlJson { payload } = bridge.next() else { panic!("{name}: no report") };
+        let report: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            (&report["kind"], &report["code"]),
+            (&json!("fatal-startup-error"), &json!("pipe-protocol")),
+            "{name}"
+        );
+        assert_eq!(bridge.child.wait().unwrap().code(), Some(1), "{name}");
+    }
 }
 
 // ── the engine of this repository ───────────────────────────────────────────────────────────

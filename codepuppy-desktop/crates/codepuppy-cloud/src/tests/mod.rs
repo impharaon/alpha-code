@@ -2,6 +2,8 @@
 //! and sequential ids.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod activity;
+mod envelope;
 mod jobs;
 mod limits;
 mod tools;

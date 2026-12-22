@@ -10,15 +10,17 @@
 //! Renewal is single-flight per `(AccountEpoch, TokenPurpose)`: the first caller to report an
 //! expiry or 401 receives [`RenewalAction::Initiate`] and is the only one to call the issuer;
 //! everyone else joins its ticket. A caller still holding a credential generation older than the
-//! committed one is told the renewal already happened.
+//! committed one is told the renewal already happened. [`AccountService::renew`] runs the whole
+//! exchange for a caller that can wait: it asks the issuer or waits for the one who does.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{MutationFailure, Redacted};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
@@ -30,7 +32,11 @@ use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
     ProcessEndpointOverrides, RouteSelection,
 };
+use crate::gateway::{AccountGateway, WalletSession};
 use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
+
+/// Longest wait for a renewal another caller runs. Its request has a shorter deadline.
+const RENEWAL_WAIT: Duration = Duration::from_secs(120);
 
 /// What a completed code exchange delivers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +247,40 @@ pub struct AccountService {
     registry: EnvironmentsV1,
     tier: EnvironmentTier,
     state: Mutex<State>,
+    /// Signalled when an open renewal ended, by its result or by an account change.
+    settled: Condvar,
+}
+
+/// A renewal this caller initiated. Dropped unsettled, it is settled as unknown, so nobody waits
+/// for a caller that is gone.
+struct OpenRenewal<'a> {
+    service: &'a AccountService,
+    ticket: RenewalTicketId,
+    epoch: AccountEpoch,
+    open: bool,
+}
+
+impl OpenRenewal<'_> {
+    fn settle(mut self, outcome: RenewalOutcome) -> Result<RenewalSettlement, DomainError> {
+        self.open = false;
+        self.service.settle_renewal(self.ticket, self.epoch, outcome)
+    }
+}
+
+impl Drop for OpenRenewal<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.service.settle_renewal(self.ticket, self.epoch, unanswered()).ok();
+        }
+    }
+}
+
+/// The issuer was not asked, or did not answer: the current credentials stay.
+fn unanswered() -> RenewalOutcome {
+    RenewalOutcome::Failed(MutationFailure::Ambiguous {
+        correlation_id: String::new(),
+        cause: AmbiguousCause::Transport,
+    })
 }
 
 impl AccountService {
@@ -272,6 +312,7 @@ impl AccountService {
                 retired: BTreeMap::new(),
                 next_ticket: 0,
             }),
+            settled: Condvar::new(),
         }
     }
 
@@ -281,6 +322,11 @@ impl AccountService {
 
     fn applied(&self, state: &State, persisted: Persisted) -> Applied {
         Applied { snapshot: state.snapshot(self.registry.other_edition()), persisted }
+    }
+
+    /// The current account epoch, for callers on other threads that only compare it.
+    pub fn current_epoch(&self) -> AccountEpoch {
+        self.state().epoch
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -368,6 +414,7 @@ impl AccountService {
     pub fn forget_all_credentials(&self) -> Applied {
         let mut state = self.state();
         state.next_epoch();
+        self.settled.notify_all();
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
@@ -414,6 +461,7 @@ impl AccountService {
             return Err(DomainError::StaleEpoch);
         }
         state.next_epoch();
+        self.settled.notify_all();
         state.identity = Some(grant.identity);
         state.auth = AuthState::SignedIn;
         state.edition = grant.edition;
@@ -429,6 +477,7 @@ impl AccountService {
     pub fn sign_out(&self) -> Applied {
         let mut state = self.state();
         state.next_epoch();
+        self.settled.notify_all();
         state.identity = None;
         state.auth = AuthState::SignedOut;
         state.edition = None;
@@ -505,6 +554,8 @@ impl AccountService {
         outcome: RenewalOutcome,
     ) -> Result<RenewalSettlement, DomainError> {
         let mut state = self.state();
+        // Whoever waits looks again once this call lets go of the state.
+        self.settled.notify_all();
         if state.epoch != expected_epoch {
             return Err(DomainError::StaleEpoch);
         }
@@ -547,6 +598,72 @@ impl AccountService {
                 | MutationFailure::Ambiguous { .. },
             ) => Ok(RenewalSettlement::Retained),
         }
+    }
+
+    /// Renews after an expiry or 401 seen on a credential of `observed` generation under `epoch`,
+    /// and returns the generation to go on with. Of all callers that report the same failure one
+    /// asks the issuer; the others wait for it here and make no request of their own. Never called
+    /// from a frame. A failure means that nothing may be sent again: the renewal did not succeed,
+    /// or the account changed and what failed belongs to the earlier one.
+    pub fn renew(
+        &self,
+        gateway: &dyn AccountGateway,
+        epoch: AccountEpoch,
+        purpose: TokenPurpose,
+        observed: CredentialGeneration,
+    ) -> Result<CredentialGeneration, DomainError> {
+        let (ticket, refresh_token) = match self.begin_or_join_renewal(epoch, purpose, observed)? {
+            RenewalAction::AlreadyRenewed { generation } => return Ok(generation),
+            RenewalAction::JoinExisting { ticket_id } => return self.await_renewal(ticket_id, epoch, observed),
+            RenewalAction::Initiate { ticket_id, refresh_token } => (ticket_id, refresh_token),
+        };
+        let renewal = OpenRenewal { service: self, ticket, epoch, open: true };
+        let outcome = gateway.refresh(&refresh_token).unwrap_or_else(|_| unanswered());
+        match renewal.settle(outcome)? {
+            RenewalSettlement::Committed { generation, .. } | RenewalSettlement::Superseded { generation } => {
+                Ok(generation)
+            }
+            RenewalSettlement::Retained => Err(DomainError::RenewalFailed),
+            RenewalSettlement::ReauthRequired { .. } => Err(DomainError::ReauthRequired),
+        }
+    }
+
+    /// Waits until the renewal `ticket` of `epoch` ended.
+    fn await_renewal(
+        &self,
+        ticket: RenewalTicketId,
+        epoch: AccountEpoch,
+        observed: CredentialGeneration,
+    ) -> Result<CredentialGeneration, DomainError> {
+        let open =
+            |state: &mut State| state.epoch == epoch && state.renewals.values().any(|slot| slot.ticket == ticket);
+        let (state, _) =
+            self.settled.wait_timeout_while(self.state(), RENEWAL_WAIT, open).unwrap_or_else(PoisonError::into_inner);
+        if state.epoch != epoch {
+            Err(DomainError::StaleEpoch)
+        } else if state.generation == observed {
+            Err(DomainError::RenewalFailed)
+        } else {
+            Ok(state.generation)
+        }
+    }
+
+    /// A website session of the account of `epoch`, for its wallet. Never called from a frame.
+    /// One that arrives after the account changed is dropped: it is the earlier account's.
+    pub fn wallet_session(
+        &self,
+        gateway: &dyn AccountGateway,
+        epoch: AccountEpoch,
+    ) -> Result<WalletSession, DomainError> {
+        let refresh_token = {
+            let state = self.state();
+            if state.epoch != epoch {
+                return Err(DomainError::StaleEpoch);
+            }
+            state.credentials.refresh_token().cloned().ok_or(DomainError::NotSignedIn)?
+        };
+        let session = gateway.wallet_session(&refresh_token);
+        if self.current_epoch() != epoch { Err(DomainError::StaleEpoch) } else { Ok(session?) }
     }
 
     /// Applies a synchronous request. Key and secret edits are persisted first and committed

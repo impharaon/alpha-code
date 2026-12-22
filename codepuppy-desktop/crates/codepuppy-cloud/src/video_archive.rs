@@ -18,7 +18,7 @@ pub mod video;
 pub mod wallet;
 
 pub use archive::{
-    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
+    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass, ArchiveTurnOutcome,
     ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn, CursorStep, classify_archive_response,
 };
 pub use moderation::{
@@ -26,7 +26,8 @@ pub use moderation::{
     ModerationRefresh, ModerationVerdict, classify_content, decode_keywords_response, match_keywords,
 };
 pub use video::{
-    ResumableVideoJob, SourceRange, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, decode_video_result,
+    ResumableVideoJob, SourceRange, VideoAnswer, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript,
+    decode_video_result,
 };
 pub use wallet::{
     LedgerAmount, LedgerCursor, LedgerDomain, LedgerKind, LedgerPage, LedgerTransaction, WalletSessionGrant,

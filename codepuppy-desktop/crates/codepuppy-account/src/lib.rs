@@ -37,7 +37,8 @@ pub use environments::{
     RouteMode, RouteSelection,
 };
 pub use gateway::{
-    AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, base64url, code_challenge,
+    AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,
+    code_challenge,
 };
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
@@ -132,6 +133,12 @@ pub enum DomainError {
     PkceExpired,
     #[error("the renewal ticket is not open")]
     UnknownRenewalTicket,
+    #[error("the credential could not be renewed now; the current one is kept")]
+    RenewalFailed,
+    #[error("the issuer no longer accepts this sign-in; the user has to sign in again")]
+    ReauthRequired,
+    #[error(transparent)]
+    Gateway(#[from] GatewayError),
     #[error(transparent)]
     Credential(#[from] CredentialError),
     #[error(transparent)]

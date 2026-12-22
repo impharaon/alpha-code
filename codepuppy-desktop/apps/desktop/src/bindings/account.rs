@@ -9,10 +9,12 @@ pub use codepuppy_account::{
 use codepuppy_account::{
     AuthState, Edition, EndpointKey, MembershipState, ProcessEndpointOverrides, RouteMode, Snapshot as AccountSnapshot,
 };
+use codepuppy_cloud::{JobPhase, RunActivity, RunPhase};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_models::AccountFacts;
 use feature_account::{
-    AccountEditionChoice, AccountMembershipBadge, AccountRouteChoice, AccountViewState, ViewProps as AccountProps,
+    AccountEditionChoice, AccountMembershipBadge, AccountRouteChoice, AccountViewState, CloudRunBadge, CloudRunSummary,
+    ViewProps as AccountProps,
 };
 
 /// Characters of the nonce the account page shows so the user recognises their sign-in.
@@ -58,8 +60,27 @@ pub fn manual_endpoints(overrides: Option<&EndpointOverridesV1>) -> bool {
     })
 }
 
+/// The account's cloud runs as the page lists them. A run the cloud has no job for is named by the
+/// request it was sent as.
+pub fn cloud_runs(activity: &[RunActivity]) -> Vec<CloudRunSummary> {
+    let badge = |phase| match phase {
+        RunPhase::Unconfirmed | RunPhase::Accepted | RunPhase::Job(JobPhase::Queued | JobPhase::Blocked) => {
+            CloudRunBadge::Pending
+        }
+        RunPhase::Job(JobPhase::Running | JobPhase::Cancelling) => CloudRunBadge::Running,
+        RunPhase::Job(JobPhase::Completed) => CloudRunBadge::Succeeded,
+        RunPhase::Job(JobPhase::Failed) | RunPhase::NotReceived => CloudRunBadge::Failed,
+        RunPhase::Job(JobPhase::Cancelled) => CloudRunBadge::Cancelled,
+    };
+    let reference = |run: &RunActivity| match &run.job {
+        Some(job) => job.as_str().to_owned(),
+        None => run.request_id.as_str().to_owned(),
+    };
+    activity.iter().map(|run| CloudRunSummary { reference: reference(run), badge: badge(run.phase) }).collect()
+}
+
 /// Account page props from the published snapshot, the region the next sign-in uses, the route
-/// the resolver selected and the short code of a pending sign-in.
+/// the resolver selected and the short code of a pending sign-in. The caller adds the cloud runs.
 pub fn props(
     snapshot: &AccountSnapshot,
     edition: AccountEditionChoice,
@@ -84,7 +105,7 @@ pub fn props(
         },
         (None, false) => AccountViewState::SignedOut,
     };
-    AccountProps { state, edition, manual_endpoints: manual }
+    AccountProps { state, cloud_runs: Vec::new(), edition, manual_endpoints: manual }
 }
 
 /// The facts the models domain decides availability with. Like the desktop baseline, a

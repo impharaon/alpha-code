@@ -7,6 +7,9 @@
 //!   shape a first-party cloud call leaves the domain in. There is no MCP path (ADR-055#cloud).
 //! - [`jobs`]: the pending-runs ledger and read-only reconciliation of ambiguous submissions,
 //!   so a billable request is charged at most once (AC-13).
+//! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
+//! - [`native_call`]: a model's tool call as the request document the cloud takes.
+//! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery, the chat archive cursor, moderation keywords and
 //!   the wallet session ticket.
 //!
@@ -15,25 +18,31 @@
 //! belong to the adapters; the domain names routes and files by closed enums only.
 #![forbid(unsafe_code)]
 
+pub mod activity;
+pub mod envelope;
 pub mod jobs;
 pub mod limits;
+pub mod native_call;
 pub mod tools;
 pub mod video_archive;
 
+pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
     PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
+pub use native_call::InputRefusal;
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
 };
 pub use video_archive::{
-    ArchiveResponseClass, ChatArchiveCoordinator, ChatArchiveCursor, ContentBlockSource, KeywordHit, LedgerAmount,
-    LedgerCursor, LedgerPage, LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot,
-    ModerationVerdict, SourceRange, VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, WalletSessionGrant,
-    WalletTicketExchange,
+    ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
+    ContentBlockSource, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction, ModerationKeyword,
+    ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict, SourceRange, VideoAnswer,
+    VideoCloudRecovery, VideoPlan, VideoSource, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
 };
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
@@ -74,6 +83,18 @@ pub enum DomainError {
     Payload(PayloadRejection),
     #[error("uploading this local file needs the user's consent first")]
     UploadConsentMissing,
+    #[error("dispatching a task of this project needs the user's consent first")]
+    ProjectConsentMissing,
+    #[error("the file changed after its upload was agreed to; nothing was sent")]
+    UploadChanged,
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeRefusal),
+    #[error("the cloud did not answer")]
+    Unreachable,
+    /// The job finished, but its answer is a cloud artifact this build cannot fetch; the run is
+    /// kept.
+    #[error("the answer is stored as cloud artifact {artifact_id}")]
+    ResultInArtifact { artifact_id: String },
     #[error("route {route:?} needs credential {required:?}, not {given:?}")]
     AuthModeMismatch { route: CloudRoute, required: CloudAuthMode, given: CloudAuthMode },
     #[error("the cloud state could not be stored")]

@@ -60,7 +60,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, host_target};
+use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, directory_identity, host_target};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::Runtime;
@@ -805,8 +805,11 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
         TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
-        // The temporary folder of macOS is reached through a link.
-        assert_eq!(Path::new(&spec.bootstrap.paths.global_root), root.path.canonicalize().unwrap());
+        // The temporary folder of macOS is reached through a link; the engine is told the folder it
+        // leads to, in the spelling the platform uses for real paths.
+        let (given, real) = (Path::new(&spec.bootstrap.paths.global_root), directory_identity(&root.path).unwrap());
+        assert_eq!(directory_identity(given).unwrap(), real);
+        assert_eq!(given, real.canonical);
         if host_target() == HostTarget::MacOs {
             let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
             assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");

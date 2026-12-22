@@ -1057,19 +1057,22 @@ mod tests {
 
     // ── what lies on this computer ──────────────────────────────────────────────────────────
 
+    /// One write of a state file: the file, its bytes and the thread that wrote them.
+    type Written = (CloudStateFile, Vec<u8>, std::thread::ThreadId);
+
     /// The cloud's state files, kept in memory.
     #[derive(Default)]
-    struct Files(Mutex<Vec<(CloudStateFile, Vec<u8>)>>);
+    struct Files(Mutex<Vec<Written>>);
 
     impl codepuppy_cloud::CloudStoragePorts for Files {
         fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
             let files = self.0.lock().unwrap();
-            let found = files.iter().rev().find(|(known, _)| *known == file);
-            Ok(found.map_or(RawReadOutcome::Missing, |(_, bytes)| RawReadOutcome::Bytes(bytes.clone())))
+            let found = files.iter().rev().find(|(known, ..)| *known == file);
+            Ok(found.map_or(RawReadOutcome::Missing, |(_, bytes, _)| RawReadOutcome::Bytes(bytes.clone())))
         }
 
         fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
-            self.0.lock().unwrap().push((file, bytes.to_vec()));
+            self.0.lock().unwrap().push((file, bytes.to_vec(), std::thread::current().id()));
             Ok(())
         }
     }
@@ -1157,6 +1160,10 @@ mod tests {
 
     /// The cloud domain of somebody signed in, connected to `cloud`.
     fn connected(cloud: &Cloud) -> (CloudHost, AccountEpoch) {
+        connected_with(cloud, Arc::new(Files::default()))
+    }
+
+    fn connected_with(cloud: &Cloud, files: Arc<Files>) -> (CloudHost, AccountEpoch) {
         let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
         let (clock, account) = (Arc::new(ManualClock::starting_at(now)), signed_in(now));
         let epoch = account.current_epoch();
@@ -1169,7 +1176,7 @@ mod tests {
             uploads.clone(),
         );
         let host = CloudHost {
-            storage: Arc::new(Files::default()),
+            storage: files,
             transport: Some(Arc::new(transport)),
             limits: codepuppy_cloud::CheckedLimits::locked(),
             uploads,
@@ -1189,6 +1196,17 @@ mod tests {
         let call = CloudCallContext { directory, session_id: id(), agent: id(), call_id: id(), message_id: id() };
         let input = JsonDocument::from_json_text(input).unwrap();
         cloud.0.call(cloud.1, &CloudCallRequest { call, tool, input }).reply
+    }
+
+    /// An application whose cloud is `cloud`, over a data root that nothing here writes.
+    fn application(name: &str, cloud: CloudHost) -> DesktopHost {
+        use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-cloud-host-{name}"))).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        host.core.borrow_mut().cloud = Arc::new(cloud);
+        host
     }
 
     fn failure(reply: CloudCallReply) -> CloudToolFailure {
@@ -1324,5 +1342,67 @@ mod tests {
             assert!(unsaved.message.contains(ARTIFACT), "{code}: {}", unsaved.message);
             assert_eq!((is_generate(&cloud.asked()), project.files()), (1, Vec::new()), "{code}");
         }
+    }
+
+    // ── runs whose outcome is not known ─────────────────────────────────────────────────────
+
+    const DISPATCH: &str = "POST /v1/cloud/jobs";
+
+    #[test]
+    fn a_charged_call_without_an_answer_is_left_to_the_user_and_is_neither_sent_nor_looked_up_again() {
+        let cloud = Cloud::start(|_| (500, Vec::new()));
+        let (host, project) = (connected(&cloud), Folder::new("unknown"));
+        let input = r#"{"kind":"code-review"}"#;
+        let unknown = failure(called(&host, &project.0, CloudCallTool::CloudDispatch, input));
+        assert_eq!((unknown.code.as_str(), unknown.retryable), ("outcome-unknown", Some(false)));
+        assert!(unknown.message.contains("cannot be looked up"), "{}", unknown.message);
+
+        let runs = || host.0.read().unwrap().runs();
+        assert_eq!(unknown.request_id.as_deref(), Some(runs()[0].request_id.as_str()));
+        let state = codepuppy_cloud::PendingState::Unconfirmed {
+            cause: codepuppy_contracts::primitives::AmbiguousCause::ServerError,
+        };
+        assert_eq!(runs()[0].state, state, "what became of the send, not of a lookup nobody made");
+        let (followed, heard) = host.0.desk(host.1).unwrap().follow_runs();
+        assert_eq!((followed, heard, runs()[0].state.clone()), (Ok(()), Vec::new(), state));
+        let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(asked, [DISPATCH], "one charge, and nothing claims to follow it");
+    }
+
+    #[test]
+    fn a_run_with_a_job_is_followed_by_the_status_of_that_job() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()),
+            _ => (500, Vec::new()),
+        });
+        let (host, project) = (connected(&cloud), Folder::new("followed"));
+        let reply = called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+        assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
+        let (followed, _) = host.0.desk(host.1).unwrap().follow_runs();
+        assert_eq!(followed, Err(CloudError::Unreachable));
+        let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
+        assert_eq!(asked, [DISPATCH, "GET /v1/cloud/jobs/job_1"]);
+        assert_eq!(host.0.read().unwrap().runs().len(), 1, "a status that did not arrive changes nothing");
+    }
+
+    #[test]
+    fn an_account_change_freezes_the_runs_at_once_and_saves_them_off_the_host_thread() {
+        let cloud = Cloud::start(|_| (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()));
+        let files = Arc::new(Files::default());
+        let (connected, epoch) = connected_with(&cloud, Arc::clone(&files));
+        let dispatch = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        connected.desk(epoch).unwrap().send(&dispatch).unwrap();
+        let host = application("fenced", connected);
+        let before = files.0.lock().unwrap().len();
+
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        assert_eq!(host.core.borrow().cloud_frozen(), 1, "at once, whenever it is saved");
+        host.core.borrow_mut().fence_cloud(epoch.next());
+        host.flush_background();
+        let written = files.0.lock().unwrap();
+        let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
+        assert_eq!(*file, CloudStateFile::PendingRuns);
+        assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
+        assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
     }
 }

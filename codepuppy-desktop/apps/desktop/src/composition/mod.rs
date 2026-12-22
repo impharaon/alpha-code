@@ -42,9 +42,11 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::DesktopHost;
+use crate::application::extensions_host::CustomizationServices;
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod connectors;
 pub mod egress;
 pub mod engine;
 pub mod local;
@@ -257,6 +259,7 @@ impl Composition {
             engine,
             workspace_fs,
             pty,
+            customization,
             preview_reader,
             account_link,
             diagnostics,
@@ -318,6 +321,10 @@ impl Composition {
         host.connect_capability_editor(self.capability_service());
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);
+        }
+        if let Some(services) = customization {
+            // Refused only by a lane that is full, and no lane of a new host is.
+            host.connect_customization(services).ok();
         }
         host
     }
@@ -410,6 +417,9 @@ pub struct HostEnvironment {
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
+    /// What the Customization Center needs from outside this process; `None` refuses what needs it
+    /// by name.
+    pub customization: Option<CustomizationServices>,
     /// Reads the bytes of what the preview authority granted; `None` reads the host's own workspace
     /// files and leaves the grants of an injected authority to its adapter.
     pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
@@ -448,6 +458,7 @@ impl HostEnvironment {
             engine: None,
             workspace_fs: None,
             pty: None,
+            customization: None,
             preview_reader: None,
             account_link: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),

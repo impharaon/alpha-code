@@ -18,7 +18,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{EngineModelRef, ModelKey};
-use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{
     EpochFence, LeaseGeneration, LeaseId, LeaseOwner, MutationFailure, Redacted, ResourceLease, RevisionToken,
     Sha256Digest,
@@ -366,13 +366,24 @@ pub(super) enum LaneName {
     /// Folders are looked up here: a volume that does not answer holds up nothing else.
     Folder,
     Engine,
+    /// Waits for a user who signs in with a connector's service, or closed that page: nothing else
+    /// may wait with it.
+    ConnectorSignIn,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work.
-    const ALL: [LaneName; 7] =
-        [Self::Host, Self::Prompt, Self::Control, Self::Account, Self::Cloud, Self::Folder, Self::Engine];
+    const ALL: [LaneName; 8] = [
+        Self::Host,
+        Self::Prompt,
+        Self::Control,
+        Self::Account,
+        Self::Cloud,
+        Self::Folder,
+        Self::Engine,
+        Self::ConnectorSignIn,
+    ];
 }
 
 impl HostJob {
@@ -581,6 +592,8 @@ struct ExtensionsScope {
     /// Opens the ledger again after a data clear.
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
+    /// When idle connectors were last looked for.
+    swept: Option<MonotonicInstant>,
 }
 
 /// The automation domain; page presses change it on the background lane.
@@ -637,6 +650,8 @@ struct HostCore {
     /// The reads that follow from what the engine reports: a long history holds up no prompt and no
     /// decision.
     engine_reads: SerialLane<HostOutcome, JobTicket>,
+    /// The sign-ins with the services of connectors.
+    connector_sign_ins: SerialLane<HostOutcome, JobTicket>,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -870,6 +885,7 @@ impl DesktopHost {
             clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
             folders: SerialLane::start("codepuppy-folder-worker", crate::runtime::DEFAULT_CAPACITY),
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
+            connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,
@@ -912,6 +928,7 @@ impl DesktopHost {
                 host: Arc::new(Mutex::new(extensions)),
                 source: packages_source,
                 runtime_snapshot,
+                swept: None,
             },
             automation: AutomationScope { host: Arc::new(Mutex::new(automations)), view: automation_view },
             cloud,

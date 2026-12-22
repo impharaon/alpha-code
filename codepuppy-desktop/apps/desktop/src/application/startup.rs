@@ -94,6 +94,11 @@ impl StagedStart {
         self.order == StartOrder::AfterFirstFrame
     }
 
+    /// Whether the extensions are still to be restored, and no job was asked to yet.
+    pub(super) const fn extensions_due(&self) -> bool {
+        self.extensions_due
+    }
+
     /// Whether a part is still to be read. The cloud runs follow the sign-in by themselves.
     const fn is_due(&self) -> bool {
         self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
@@ -155,7 +160,12 @@ impl HostCore {
                 self.restore_extensions()
             }
             LaneName::Account => self.restore_account(),
-            LaneName::Prompt | LaneName::Control | LaneName::Cloud | LaneName::Folder | LaneName::Engine => Ok(()),
+            LaneName::Prompt
+            | LaneName::Control
+            | LaneName::Cloud
+            | LaneName::Folder
+            | LaneName::Engine
+            | LaneName::ConnectorSignIn => Ok(()),
         }
     }
 
@@ -227,10 +237,11 @@ impl HostCore {
         let (source, snapshot) = (self.extensions.source.clone(), self.extensions.runtime_snapshot.clone());
         let (generation, clock) = (self.server.engine_generation, Arc::clone(&self.clock));
         move || {
-            let opened = ExtensionsHost::open(source.open(), snapshot, generation, clock.as_ref());
-            let view = opened.view();
-            *host.lock().unwrap_or_else(PoisonError::into_inner) = opened;
-            view
+            let mut opened = ExtensionsHost::open(source.open(), snapshot, generation, clock.as_ref());
+            let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+            opened.take_over(&mut held);
+            *held = opened;
+            held.view()
         }
     }
 

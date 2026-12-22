@@ -7,9 +7,11 @@
 //! crashing is quarantined, and a sleep is never judged as a stall. A file is attached from the
 //! composer and read off the frame, and a chat opened again shows its history. Two windows answer
 //! one approval and only the first answer takes effect; a connection of the engine waits at the
-//! loopback proxy for the same cards, and what was allowed ends the moment it is taken back.
+//! loopback proxy for the same cards, and what was allowed ends the moment it is taken back. The
+//! engine runs the connectors and keeps their sign-ins.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod engine_connectors;
 #[path = "../support/wave1.rs"]
 mod fixtures;
 #[path = "../support/production.rs"]

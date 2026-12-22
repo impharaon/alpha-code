@@ -61,6 +61,9 @@ fn refused(error: CustomizationError) -> HostError {
     })
 }
 
+/// The least time between two looks at the idle connectors.
+const SWEEP_NANOS: u64 = 1_000_000_000;
+
 const fn language(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => "zh",
@@ -87,6 +90,29 @@ impl HostCore {
             held.view()
         };
         self.show_extensions(view);
+    }
+
+    fn reclaim_idle_connectors(&mut self) -> bool {
+        let view = match self.extensions.host.try_lock() {
+            Ok(host) if host.reclaim_idle_connectors() => host.view(),
+            Ok(_) | Err(_) => return false,
+        };
+        let changed = view != self.extensions.view;
+        if changed {
+            self.show_extensions(view);
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// Reclaims idle connectors as the host's loop turns, once in a while: their limit is minutes.
+    pub(super) fn sweep_connectors(&mut self) -> bool {
+        let now = self.clock.monotonic();
+        if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
+            return false;
+        }
+        self.extensions.swept = Some(now);
+        self.reclaim_idle_connectors()
     }
 
     /// Runs an extensions change on the UI thread after the worker finished, and publishes it.
@@ -260,7 +286,7 @@ impl HostCore {
             move |core, pending| {
                 core.outside_step(
                     window,
-                    LaneName::Account,
+                    LaneName::ConnectorSignIn,
                     move || pending.run(),
                     move |core, granted, current| {
                         if !current {
@@ -433,6 +459,7 @@ impl DesktopHost {
 
     /// Connects the services the Customization Center reaches outside this process through. They
     /// take effect after the extensions of the data root were restored, and survive a data clear.
+    /// Asks nothing of them.
     pub fn connect_customization(&self, services: CustomizationServices) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
         let runtime = services.launcher.clone().map(|launcher| {
@@ -440,6 +467,11 @@ impl DesktopHost {
             ConnectorRuntime::new(launcher, clock, ids, Arc::clone(&core.diagnostics))
         });
         let host = Arc::clone(&core.extensions.host);
+        if core.start.extensions_due() {
+            // Nothing is restored yet and no job holds the host; what is restored takes them over.
+            core.extensions_host().connect(services, runtime);
+            return Ok(());
+        }
         core.submit_lane_work(None, LaneName::Host, move || {
             let view = {
                 let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
@@ -481,15 +513,7 @@ impl DesktopHost {
     /// Never waits, so the host's own loop may call it: a change of the extensions that is running
     /// now is looked at again the next time.
     pub fn reclaim_idle_connectors(&self) {
-        let mut core = self.core.borrow_mut();
-        let view = match core.extensions.host.try_lock() {
-            Ok(host) if host.reclaim_idle_connectors() => host.view(),
-            Ok(_) | Err(_) => return,
-        };
-        if view != core.extensions.view {
-            core.show_extensions(view);
-            core.generation += 1;
-        }
+        self.core.borrow_mut().reclaim_idle_connectors();
     }
 
     /// The extensions host itself, for the engine's desk, which answers off the UI thread. Pages show
@@ -645,7 +669,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::application::extensions_host::{CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher};
+    use crate::application::extensions_host::{
+        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+    };
     use crate::composition::{Composition, PlatformWriteHardening};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -878,6 +904,8 @@ mod tests {
             Some(Redacted::new(TOKEN.to_owned()))
         }
     }
+
+    impl ConnectorSignIns for SignIn {}
 
     /// Runs local connectors that need a moment to start, and counts them.
     #[derive(Default)]
@@ -1279,7 +1307,9 @@ mod tests {
         let waited = std::time::Instant::now();
         while health(&rt, &key) != Some(ConnectorHealth::Dormant) || stopped() == 0 {
             assert!(waited.elapsed() < PATIENCE, "the idle instance was not reclaimed");
-            host(&rt).reclaim_idle_connectors();
+            // The loop of the host looks again by itself.
+            desk.clock.advance_millis(1_000);
+            host(&rt).poll_background();
             std::thread::sleep(Duration::from_millis(5));
         }
         settle(&mut rt);

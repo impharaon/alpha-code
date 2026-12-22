@@ -295,13 +295,36 @@ pub trait ConnectorLauncher: Send + Sync {
     ) -> Result<Arc<dyn ConnectorInstance>, StartFailure>;
 }
 
+/// A start failed because the connector's service wants the user to sign in.
+pub const CONNECTOR_NEEDS_SIGN_IN: &str = "connector-needs-sign-in";
+/// A start failed before the connector could show anything: what runs it cannot be asked, or does
+/// not have it yet.
+pub const CONNECTOR_OUT_OF_REACH: &str = "connector-out-of-reach";
+
+/// The sign-ins with the services of connectors, of which one at a time waits for the user.
+pub trait ConnectorSignIns: ConnectorAuthorizerPort {
+    /// The turn of a sign-in the user just asked for. One of an earlier turn ends as cancelled, so
+    /// that a page the user closed holds nothing up.
+    fn take_turn(&self) -> u64 {
+        0
+    }
+
+    fn authorize_in_turn(
+        &self,
+        _turn: u64,
+        request: &AuthorizationRequest,
+    ) -> Result<AuthorizedAccount, AuthorizationFailure> {
+        self.authorize(request)
+    }
+}
+
 /// What the Customization Center needs from outside this process. A service that is absent makes its
 /// actions refuse by name.
 #[derive(Clone)]
 pub struct CustomizationServices {
     pub http: Arc<dyn HttpExchangePort>,
     pub catalog: Option<CatalogSource>,
-    pub authorizer: Option<Arc<dyn ConnectorAuthorizerPort>>,
+    pub authorizer: Option<Arc<dyn ConnectorSignIns>>,
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
 }
 
@@ -367,8 +390,8 @@ impl ConnectorRuntime {
 
     /// Asks the one instance of `key` whether it answers, starting it when none runs. Several who
     /// ask at once share one start.
-    fn test(&self, key: &ResourceKey, launch: &ConnectorLaunch, window: WindowId) -> Verdict {
-        lock(&self.launches).insert(key.clone(), launch.clone());
+    fn test(&self, LaunchedConnector { key, launch }: &LaunchedConnector, window: WindowId) -> Verdict {
+        lock(&self.launches).insert(key.clone(), ConnectorLaunch::clone(launch));
         let Ok(trigger) = self.ids.mint_request_id() else { return Verdict::Unknown };
         let activation = ActivationRecord::new(
             ActivationPolicy::OnDemand,
@@ -385,6 +408,12 @@ impl ConnectorRuntime {
             // The request ended before the connector could show anything.
             Err(AcquireError::ShuttingDown | AcquireError::Cancelled | AcquireError::Fenced) => {
                 return Verdict::Unknown;
+            }
+            Err(AcquireError::StartFailed(failure)) if failure.code.as_str() == CONNECTOR_OUT_OF_REACH => {
+                return Verdict::Unknown;
+            }
+            Err(AcquireError::StartFailed(failure)) if failure.code.as_str() == CONNECTOR_NEEDS_SIGN_IN => {
+                return Verdict::NeedsAuth;
             }
             Err(_) => return Verdict::Failed,
         };
@@ -528,7 +557,8 @@ pub enum InstallStep {
 
 /// A connector's sign-in, ready to be asked of the user.
 pub struct PendingAuthorization {
-    authorizer: Arc<dyn ConnectorAuthorizerPort>,
+    authorizer: Arc<dyn ConnectorSignIns>,
+    turn: u64,
     key: PackageKey,
     request: AuthorizationRequest,
 }
@@ -543,7 +573,7 @@ pub struct GrantedAuthorization {
 impl PendingAuthorization {
     /// Waits for the user.
     pub fn run(self) -> Result<GrantedAuthorization, CustomizationError> {
-        let account = self.authorizer.authorize(&self.request)?;
+        let account = self.authorizer.authorize_in_turn(self.turn, &self.request)?;
         Ok(GrantedAuthorization { key: self.key, request: self.request, account })
     }
 }
@@ -572,19 +602,24 @@ enum Probe {
         url: HttpUrl,
         account: Option<AuthorizedAccount>,
         sends_credentials: bool,
+        /// Who runs it, for a server that wants a credential only that one has.
+        run_by: Option<LaunchedConnector>,
     },
-    Instance {
-        key: ResourceKey,
-        launch: Box<ConnectorLaunch>,
-    },
-    /// The connector takes a value only the engine has, or speaks what this test does not.
+    Instance(LaunchedConnector),
+    /// Nothing here can ask this one.
     OutOfReach,
+}
+
+/// A connector and the one instance of it.
+struct LaunchedConnector {
+    key: ResourceKey,
+    launch: Box<ConnectorLaunch>,
 }
 
 /// One connection test on its way.
 pub struct ConnectionTest {
     http: Arc<dyn HttpExchangePort>,
-    authorizer: Option<Arc<dyn ConnectorAuthorizerPort>>,
+    authorizer: Option<Arc<dyn ConnectorSignIns>>,
     runtime: Option<ConnectorRuntime>,
     window: WindowId,
     key: PackageKey,
@@ -594,11 +629,14 @@ pub struct ConnectionTest {
 impl ConnectionTest {
     fn ask(&self, probe: &Probe) -> Verdict {
         match (probe, &self.runtime) {
-            (Probe::Http { url, account, sends_credentials }, _) => {
-                self.ask_server(url, account.as_ref(), *sends_credentials)
+            (Probe::Http { url, account, sends_credentials, run_by }, runtime) => {
+                match (self.ask_server(url, account.as_ref(), *sends_credentials), run_by, runtime) {
+                    (Verdict::Unknown, Some(connector), Some(runtime)) => runtime.test(connector, self.window),
+                    (verdict, ..) => verdict,
+                }
             }
-            (Probe::Instance { key, launch }, Some(runtime)) => runtime.test(key, launch, self.window),
-            (Probe::Instance { .. }, None) | (Probe::OutOfReach, _) => Verdict::Unknown,
+            (Probe::Instance(connector), Some(runtime)) => runtime.test(connector, self.window),
+            (Probe::Instance(_), None) | (Probe::OutOfReach, _) => Verdict::Unknown,
         }
     }
 
@@ -637,7 +675,7 @@ impl ConnectionTest {
             .zip(verdicts)
             .filter(|(_, verdict)| *verdict == Verdict::Healthy)
             .filter_map(|(probe, _)| match probe {
-                Probe::Instance { key, .. } => Some(key),
+                Probe::Instance(connector) => Some(connector.key),
                 Probe::Http { .. } | Probe::OutOfReach => None,
             })
             .collect();
@@ -1642,7 +1680,7 @@ impl ExtensionsHost {
         };
         let authorizer =
             self.services.authorizer.clone().ok_or(CustomizationError::NotConnected("connector sign-in"))?;
-        Ok(PendingAuthorization { authorizer, key: key.clone(), request })
+        Ok(PendingAuthorization { turn: authorizer.take_turn(), authorizer, key: key.clone(), request })
     }
 
     /// Records a finished sign-in in the ledger. The credential stays with the authorizer.
@@ -1713,35 +1751,36 @@ impl ExtensionsHost {
         let account = connector.needs.login.as_ref().and_then(|login| {
             connections.iter().find(|record| record.authorizes(&connector.entry_id, login, self.last_seen))
         });
-        if let ConnectorEndpoint::Http { url, event_stream } = &connector.endpoint {
+        let identity = json!([key.id.as_str(), scope_key(&key.scope), connector.entry_id]).to_string();
+        let connection = account.map_or("none", ConnectionRecordV1::id);
+        let launch = ConnectorLaunch {
+            package: package.clone(),
+            connector: connector.clone(),
+            directory: project.map(|(_, path)| path.clone()),
+        };
+        let instance = self.instance_key(&launch, &identity, connection, project.map(|(workspace, _)| workspace));
+        let run_by = instance.map(|key| LaunchedConnector { key, launch: Box::new(launch) });
+        if let ConnectorEndpoint::Http { url, event_stream: false } = &connector.endpoint {
             let sent_headers = package
                 .entries
                 .iter()
                 .find(|entry| entry.entry.get("id").and_then(Value::as_str) == Some(connector.entry_id.as_str()))
                 .and_then(|entry| entry.entry.get("headers")?.as_object())
                 .is_some_and(|headers| !headers.is_empty());
-            return match url.as_deref().map(HttpUrl::parse) {
-                Some(Ok(url)) if !event_stream => Probe::Http {
+            if let Some(Ok(url)) = url.as_deref().map(HttpUrl::parse) {
+                return Probe::Http {
                     url,
                     account: account.map(|record| record.account().clone()),
                     sends_credentials: sent_headers || !connector.needs.is_empty(),
-                },
-                _ => Probe::OutOfReach,
-            };
-        }
-        // The engine runs this one already: a second instance would be a duplicate, and what the
-        // engine says of its own is the answer.
-        if self.reported.get(&key.id) == Some(&ConnectorHealth::Connected) {
+                    run_by,
+                };
+            }
+        } else if self.reported.get(&key.id) == Some(&ConnectorHealth::Connected) {
+            // The engine runs this one already: a second instance would be a duplicate, and what the
+            // engine says of its own is the answer.
             return Probe::OutOfReach;
         }
-        let identity = json!([key.id.as_str(), scope_key(&key.scope), connector.entry_id]).to_string();
-        let account = account.map_or("none", ConnectionRecordV1::id).to_owned();
-        let launch =
-            ConnectorLaunch { package: package.clone(), connector, directory: project.map(|(_, path)| path.clone()) };
-        match self.instance_key(&launch, &identity, &account, project.map(|(workspace, _)| workspace)) {
-            Some(key) => Probe::Instance { key, launch: Box::new(launch) },
-            None => Probe::OutOfReach,
-        }
+        run_by.map_or(Probe::OutOfReach, Probe::Instance)
     }
 
     /// The identity of a connector's one instance: the same definition, authorization and workspace

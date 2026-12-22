@@ -546,6 +546,10 @@ impl EngineLivePort for LiveConnection {
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
         self.connection.fetch_pending_approvals(session)
     }
+
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        Some(&self.connection)
+    }
 }
 
 impl EngineActivatorPort for ManagedEngineActivator {

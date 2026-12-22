@@ -165,6 +165,7 @@ impl HostCore {
             LaneName::Cloud => &mut self.clouds,
             LaneName::Folder => &mut self.folders,
             LaneName::Engine => &mut self.engine_reads,
+            LaneName::ConnectorSignIn => &mut self.connector_sign_ins,
         }
     }
 
@@ -494,6 +495,7 @@ impl DesktopHost {
             changed |= core.absorb_jobs(ended);
         }
         changed |= core.poll_workspaces();
+        changed |= core.sweep_connectors();
         core.follow_engine() | changed
     }
 
@@ -521,7 +523,7 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let host = [&core.tasks, &core.folders, &core.engine_reads];
+        let host = [&core.tasks, &core.folders, &core.engine_reads, &core.connector_sign_ins];
         let lanes = [&core.prompts, &core.controls, &core.accounts, &core.clouds].into_iter().chain(host);
         let queued: usize = lanes.map(SerialLane::pending).sum();
         queued + core.server.starting.len() + core.server.news.waiting()

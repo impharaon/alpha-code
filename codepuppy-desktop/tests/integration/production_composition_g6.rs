@@ -29,7 +29,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use codepuppy_account::{Command as AccountCommand, DiscoveredEndpoints, Edition, ProcessEndpointOverrides};
+use codepuppy_account::{
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
+};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
@@ -69,11 +71,13 @@ use codepuppy_platform::{
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
+use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::WorkspaceFsPorts;
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use fixtures::endpoint;
@@ -1008,6 +1012,32 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
     run(2, "echo done=1.");
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+}
+
+/// The Customization Center of Production asks the published catalog when the user does and not
+/// before, and signs in to connectors on the engine: without one it says so.
+#[test]
+fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+    let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams()).unwrap();
+    let services = composed.environment.customization.clone().expect("Production serves the Customization Center");
+    assert!(services.authorizer.is_some() && services.launcher.is_some());
+    let host = composed.desktop_host(outside.config());
+    assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
+    let (window, _rt) = open_drawn(&host, Surface::Customization);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent(), []);
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let web = HostEnvironment::registry().unwrap();
+    let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
+    let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
+    assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    let unreachable = HostError::OperationRefused(Message::CustomizationConnectorFailed);
+    assert_eq!(host.job_error(window), Some(unreachable), "the network is down, and the page says it");
 }
 
 /// An engine calls models as the account it is started for, and as no other: its platform route and

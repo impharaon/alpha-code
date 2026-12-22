@@ -28,7 +28,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
-use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_engine::{EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -93,6 +93,11 @@ pub trait EngineLivePort: Send + Sync {
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError>;
     /// The approvals `session` waits for. Waits for the engine, so never on the UI thread.
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError>;
+    /// The connection to the engine itself, for what only its own requests say. An engine that is
+    /// reached another way has none.
+    fn connection(&self) -> Option<&EngineConnectionHandle> {
+        None
+    }
 }
 
 /// What an engine holds of one session, read to catch up with it.
@@ -741,6 +746,13 @@ impl LazyEngine {
             Some(held) => self.try_using(held, call),
             None => self.with_engine(demand, call),
         }
+    }
+
+    /// Runs `call` on the connection to the engine that runs, or to one started for it. The engine is
+    /// not reclaimed meanwhile, however long that takes; one that stops ends the connection. `None`
+    /// when no engine can be asked.
+    pub fn on_connection<T>(&self, demand: EngineDemand, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
+        self.with_engine_at_work(demand, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
     /// Sends `submission` once on the engine `held` holds. The prompt keeps the engine for its turn,

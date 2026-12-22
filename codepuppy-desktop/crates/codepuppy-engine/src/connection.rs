@@ -28,9 +28,11 @@ use crate::client::{
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineEventStream, EngineSubscription};
 
+pub(crate) mod connectors;
 pub(crate) mod directories;
 pub(crate) mod history;
 
+pub use self::connectors::{ConnectorSignIn, ConnectorState, EngineConnector, SignInState};
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
 

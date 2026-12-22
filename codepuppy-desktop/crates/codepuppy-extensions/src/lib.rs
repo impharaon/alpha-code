@@ -3,11 +3,13 @@
 //! `mcp-governance`, `host-code-supervisor`). Design §4.5.
 //!
 //! * [`package_validator`]: `PluginPackageV2` admission (T08).
+//! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
 //! * [`governance`]: the one projection of each package's runtime state (AC-14).
 #![forbid(unsafe_code)]
 
+pub mod admission;
 pub mod catalog_trust;
 pub mod governance;
 pub mod package_validator;

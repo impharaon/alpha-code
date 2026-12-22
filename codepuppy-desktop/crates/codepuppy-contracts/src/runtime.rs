@@ -207,8 +207,13 @@ pub enum RuntimeState {
 }
 
 impl RuntimeState {
-    pub const ALL: [RuntimeState; 5] =
-        [RuntimeState::Dormant, RuntimeState::Starting, RuntimeState::Ready, RuntimeState::Degraded, RuntimeState::Stopping];
+    pub const ALL: [RuntimeState; 5] = [
+        RuntimeState::Dormant,
+        RuntimeState::Starting,
+        RuntimeState::Ready,
+        RuntimeState::Degraded,
+        RuntimeState::Stopping,
+    ];
     pub const INITIAL: RuntimeState = RuntimeState::Dormant;
 
     /// The state's name in `runtime-transitions.json`.
@@ -264,29 +269,41 @@ pub enum RuntimeEvent {
     /// Another caller joins a start already under way for the same shareable key.
     Join,
     /// One waiter withdraws; `remaining_demand` says whether anyone else still waits.
-    CancelWaiter { remaining_demand: bool },
+    CancelWaiter {
+        remaining_demand: bool,
+    },
     /// The start finished; true when it belongs to the current generation and is still wanted.
-    Started { generation_matches_and_demand: bool },
+    Started {
+        generation_matches_and_demand: bool,
+    },
     StartFailed,
     /// The last waiter withdrew before the start finished.
     CancelLast,
     /// The identity, credentials or engine generation the instance was started under changed.
     Invalidate,
     /// A lease is released; `lease_matches` says whether its id, owner and generation match.
-    Release { lease_matches: bool },
+    Release {
+        lease_matches: bool,
+    },
     /// The idle timer fired; `still_idle` is the atomic recheck of leases, work and generation.
-    IdleExpired { still_idle: bool },
+    IdleExpired {
+        still_idle: bool,
+    },
     Fault,
     /// The owner drains a degraded instance.
     Drain,
     /// The owner reconciled a degraded instance; `release_confirmed` says it is really gone.
-    Reconciled { release_confirmed: bool },
+    Reconciled {
+        release_confirmed: bool,
+    },
     /// A start of the old generation finished after the stop began.
     LateStarted,
     StopFailed,
     StopTimeout,
     /// The stop finished; `release_confirmed` says the instance is really gone.
-    Stopped { release_confirmed: bool },
+    Stopped {
+        release_confirmed: bool,
+    },
 }
 
 impl RuntimeEvent {

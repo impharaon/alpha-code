@@ -365,5 +365,28 @@ pub trait Ports: Send + Sync {
     fn authorise(&self, resource: &PreviewResourceRef, fence: &EpochFence) -> Result<AuthorisedResource, DomainError>;
 }
 
+/// Why reading the bytes of a granted resource delivered nothing. Every case reads nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewReadError {
+    #[error("the granted resource no longer exists")]
+    NotFound,
+    #[error("the granted path is not a regular file")]
+    NotAFile,
+    #[error("the granted path no longer resolves inside its authorised root")]
+    NotContained,
+    #[error("the granted resource is larger than a preview reads")]
+    TooLarge,
+    #[error("the granted resource could not be read")]
+    Io,
+}
+
+/// The preview domain's need to read the bytes of a resource it granted ([`Effect::Fetch`]).
+/// `codepuppy-platform` implements it; the domain still verifies every chunk against the record
+/// it authorised before anything is shown, so a reader is trusted with access, never with
+/// integrity. Proposed name in the module standards, pending its platform implementation.
+pub trait PreviewReadPort: Send + Sync {
+    fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError>;
+}
+
 #[cfg(test)]
 mod tests;

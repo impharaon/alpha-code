@@ -872,3 +872,43 @@ fn verifier_bounds_declared_and_hard_sizes() {
     let too_big = ExpectedIntegrity { total_bytes: Some(10), ..ExpectedIntegrity::default() };
     assert!(matches!(IntegrityVerifier::new(too_big, 4), Err(DomainError::TooLarge)));
 }
+
+/// Reader double: serves the bytes of one real path and refuses anything else.
+struct Reader {
+    real_path: String,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl PreviewReadPort for Reader {
+    fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError> {
+        let location = grant.location.as_ref().ok_or(PreviewReadError::NotContained)?;
+        if location.real_path != self.real_path {
+            return Err(PreviewReadError::NotFound);
+        }
+        Ok(self.chunks.clone())
+    }
+}
+
+#[test]
+fn a_read_port_serves_only_the_granted_path_and_the_domain_still_verifies_its_bytes() {
+    let adapter = Adapter::default();
+    let chunks = serve_file(&adapter, "notes.md", b"notes for the reader");
+    let mut service = service_in_workspace(&adapter);
+    let (request, grant) = fetch_of(&open(&mut service, &adapter, file("notes.md")));
+    let real_path = format!("{}/notes.md", root().as_str());
+    let reader = Reader { real_path: real_path.clone(), chunks };
+    let read = reader.read_chunks(&grant).unwrap();
+    deliver(&mut service, &adapter, request, &read);
+    assert_eq!(shown_text(&service).as_deref(), Some("notes for the reader"));
+
+    // The same grant read by a reader that hands back other bytes is refused by the domain.
+    let (request, grant) = fetch_of(&open(&mut service, &adapter, file("notes.md")));
+    let lying = Reader { real_path, chunks: vec![b"evil".to_vec()] };
+    deliver(&mut service, &adapter, request, &lying.read_chunks(&grant).unwrap());
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+
+    let elsewhere = Reader { real_path: String::from("/elsewhere/notes.md"), chunks: Vec::new() };
+    assert_eq!(elsewhere.read_chunks(&grant), Err(PreviewReadError::NotFound));
+    let ungranted = ReadGrant { location: None, ..grant };
+    assert_eq!(elsewhere.read_chunks(&ungranted), Err(PreviewReadError::NotContained));
+}

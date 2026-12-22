@@ -20,13 +20,15 @@ pub mod settings_store;
 #[cfg(test)]
 mod test_support;
 
-pub use account_store::{CredentialFileStore, CredentialReadReport, CredentialSealer, SealError, UnavailableSealer};
+pub use account_store::{CredentialFileStore, CredentialReadReport};
 pub use app_store::{AppStateFileStore, AppStateWriteError, app_state_revision};
 pub use approval_journal::{
     ApprovalDecisionJournalStore, DecisionJournalError, PersistedDecisionKind, PersistedDecisionRecord,
     PersistedDecisionState,
 };
 pub use capability_store::CapabilityConfigFileStore;
+// The key-store need belongs to the account domain; re-exported for the composition root.
+pub use codepuppy_account::{CredentialSealer, SealError, UnavailableSealer};
 pub use custom_providers_document::{
     CUSTOM_PROVIDERS_VERSION, CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1,
     CustomProvidersInvalid,

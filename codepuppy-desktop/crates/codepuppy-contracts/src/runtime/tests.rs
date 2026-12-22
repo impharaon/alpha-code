@@ -143,7 +143,13 @@ fn all_24_designed_transitions_take_their_step_with_their_guard() {
     for edge in &table.transitions {
         let (to, guard) = step_runtime_state(state(&edge.from), passing(&edge.event))
             .unwrap_or_else(|error| panic!("{} --{}--> rejected: {error}", edge.from, edge.event));
-        assert_eq!((to.name(), guard.name()), (edge.to.as_str(), edge.guard.as_str()), "{} --{}", edge.from, edge.event);
+        assert_eq!(
+            (to.name(), guard.name()),
+            (edge.to.as_str(), edge.guard.as_str()),
+            "{} --{}",
+            edge.from,
+            edge.event
+        );
     }
 }
 
@@ -176,7 +182,10 @@ fn a_failed_guard_fact_is_a_typed_rejection_not_a_step() {
     use RuntimeEvent as E;
     use RuntimeState as S;
     let step = step_runtime_state;
-    assert_eq!(step(S::Starting, E::Started { generation_matches_and_demand: false }), Err(TransitionError::StaleGeneration));
+    assert_eq!(
+        step(S::Starting, E::Started { generation_matches_and_demand: false }),
+        Err(TransitionError::StaleGeneration)
+    );
     assert_eq!(step(S::Ready, E::IdleExpired { still_idle: false }), Err(TransitionError::StaleGeneration));
     for held in [S::Ready, S::Degraded, S::Stopping] {
         assert_eq!(step(held, E::Release { lease_matches: false }), Err(TransitionError::LeaseMismatch), "{held:?}");
@@ -248,7 +257,8 @@ fn an_invalidated_start_disposes_only_the_old_result_and_a_stuck_stop_is_quarant
     use RuntimeState as S;
     // A switch of account or engine generation fences the start; its late result is disposed of
     // without reviving the instance, and the stop finishes only when confirmed.
-    let seen = walk(S::Starting, &[E::Invalidate, E::LateStarted, E::StopTimeout, E::Reconciled { release_confirmed: true }]);
+    let seen =
+        walk(S::Starting, &[E::Invalidate, E::LateStarted, E::StopTimeout, E::Reconciled { release_confirmed: true }]);
     assert_eq!(seen, [S::Starting, S::Stopping, S::Stopping, S::Degraded, S::Dormant]);
     // A failed start notifies every waiter and the owner reconciles before the next acquire.
     let seen = walk(S::Starting, &[E::StartFailed, E::Drain, E::StopFailed, E::Reconciled { release_confirmed: true }]);
@@ -284,8 +294,11 @@ fn each_policy_admits_exactly_its_designed_reasons() {
 #[test]
 fn only_bootstrap_and_the_first_frame_block_it() {
     let components: Components = serde_json::from_str(COMPONENTS).unwrap();
-    let blocking: Vec<String> =
-        StartupPhase::ALL.into_iter().filter(|phase| phase.blocks_first_frame()).map(|phase| format!("{phase:?}")).collect();
+    let blocking: Vec<String> = StartupPhase::ALL
+        .into_iter()
+        .filter(|phase| phase.blocks_first_frame())
+        .map(|phase| format!("{phase:?}"))
+        .collect();
     assert_eq!(blocking, components.blocking);
 }
 

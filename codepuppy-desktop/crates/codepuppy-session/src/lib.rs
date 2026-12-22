@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dock;
+pub mod engine_control;
 pub mod media_prefetch;
 pub mod prompt;
 pub mod recovery;
@@ -25,6 +26,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
     AttachmentClass, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey, TranscriptBinding,
     TranscriptPrefetchState, classify_attachment,

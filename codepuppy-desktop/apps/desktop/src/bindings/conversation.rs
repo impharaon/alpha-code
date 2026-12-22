@@ -5,18 +5,20 @@
 //! The desk owns the facts of every request the user is shown. A persistent decision is written to
 //! the capability rules document first; only then does the permissions domain send the single
 //! `once` reply (design §4.3). A directory write is decided only through the identity re-check.
+//!
+//! The engine-control need belongs to the session domain and the approval-reply need to the
+//! permissions domain; both are re-exported here for their callers.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::bindings::local::{partition_of, persist_rules};
 use codepuppy_contracts::entities::{
-    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CloudJobId, DecisionId, InboxItemId,
-    PermissionFingerprint, ProjectId, SessionId, TurnId,
+    AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, DecisionId, PermissionFingerprint, ProjectId,
+    SessionId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, DirectoryWriteDecision, ProtectedRoots};
 use codepuppy_permissions::fingerprint::{ApprovalFacts, canonical_permission_fingerprint, classify_risk};
@@ -24,88 +26,22 @@ use codepuppy_permissions::rules::{SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RequestKind,
 };
+use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole, PartContent};
 use codepuppy_session::tool_display::{ToolCallStatus, ToolProvenance};
-use codepuppy_session::{DockEffect, PrefetchEffect, SubmissionState as SessionSubmission};
-use codepuppy_session::{
-    DraftKey, MediaKind, PrefetchKey, SessionEffect, Snapshot as SessionSnapshot, TranscriptPrefetchState,
-};
+use codepuppy_session::{DraftKey, Snapshot as SessionSnapshot, TranscriptPrefetchState};
 use codepuppy_storage::{
     ApprovalDecisionJournalStore, PersistedDecisionKind, PersistedDecisionRecord, PersistedDecisionState,
     PolicyJsonStores,
 };
 
+pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 use codepuppy_session::ScrollAnchor;
+pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 use feature_conversation::{
     AttachmentChipView, ChipStatus, ExecutionView, InlineApprovalView, ProvenanceView, QueuedPromptView,
     SubmissionState, TimelineAnchor, TimelineItemView, ToolCardView, ToolStatusView, ViewProps,
 };
-
-/// One engine control the session domain or the page asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngineControl {
-    /// Stop the running turn.
-    Interrupt { session: SessionId, turn: Option<TurnId> },
-    /// Let a queued follow-up steer the running turn.
-    SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
-    /// Withdraw a queued follow-up before it is delivered.
-    CancelQueued { session: SessionId, item: InboxItemId },
-    /// Start transcribing an attached audio or video file (#233).
-    StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
-    /// Stop the transcript of a file no draft holds any more.
-    CancelTranscript { key: PrefetchKey, job: Option<CloudJobId> },
-}
-
-/// Why an engine control did not take effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ControlFailure {
-    #[error("the engine refused the request")]
-    Refused,
-    #[error("the request was sent but its effect is not confirmed")]
-    Unconfirmed,
-    #[error("no engine is connected")]
-    EngineOffline,
-}
-
-/// The engine controls a session needs besides sending.
-pub trait EngineControlPort: Send + Sync {
-    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure>;
-}
-
-/// The engine's approval replies. A persistent scope never reaches the engine as `always`.
-pub trait ApprovalReplyPort: Send + Sync {
-    fn reply_once(
-        &self,
-        request: &ApprovalRequestId,
-        fence: &EpochFence,
-    ) -> Result<(), MutationFailure<PermissionsError>>;
-    fn reply_reject(
-        &self,
-        request: &ApprovalRequestId,
-        fence: &EpochFence,
-    ) -> Result<(), MutationFailure<PermissionsError>>;
-}
-
-/// The engine control for each piece of work the session domain handed back.
-pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
-    effects
-        .into_iter()
-        .map(|effect| match effect {
-            SessionEffect::Dock(DockEffect::Interrupt { session, turn_id }) => {
-                EngineControl::Interrupt { session, turn: turn_id }
-            }
-            SessionEffect::Dock(DockEffect::SetDelivery { session, item, delivery }) => {
-                EngineControl::SetDelivery { session, item, delivery }
-            }
-            SessionEffect::Prefetch(PrefetchEffect::Start { key, kind, url }) => {
-                EngineControl::StartTranscript { key, kind, url }
-            }
-            SessionEffect::Prefetch(PrefetchEffect::Cancel { key, job_id }) => {
-                EngineControl::CancelTranscript { key, job: job_id }
-            }
-        })
-        .collect()
-}
 
 /// One approval request the engine asked for, with the facts the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,14 +103,6 @@ pub struct DecisionStores<'a> {
     pub replies: Option<&'a Arc<dyn ApprovalReplyPort>>,
     pub directory: &'a dyn DirectoryApprovalPorts,
     pub protected: &'a ProtectedRoots,
-}
-
-/// Whether "always" can be remembered for these facts: a shell command saved as its exact command
-/// line, or a directory write saved as its folder. Anything else is never widened to a whole tool,
-/// so the card does not offer it.
-pub fn can_remember(facts: &ApprovalFacts) -> bool {
-    facts.target_identity.is_some()
-        || persistable_rules_for_call(facts, SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0))).is_ok()
 }
 
 /// The decision states of this data root: in memory, and on disk in the approval journal while a

@@ -39,8 +39,8 @@ pub use application::{
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
-    ArgumentError, BUILD_CHANNEL, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE, desktop_host,
-    headless_smoke, launch, launch_config, parse_arguments, production_host, run, run_at,
+    ArgumentError, BUILD_CHANNEL, EngineSummary, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE,
+    desktop_host, engine_smoke, headless_smoke, launch, launch_config, parse_arguments, production_host, run, run_at,
 };
 pub use composition::account_link::CatalogFeedPort;
 pub use composition::engine::{

@@ -43,6 +43,11 @@ impl HostCore {
                 };
                 let Some((workspace, directory)) = folder.or_else(own) else { return LinkOutcome::Refused(window) };
                 self.enter_chat(window, workspace, directory, session_id.clone());
+                // A chat of an earlier start is still with the engine only.
+                let read = session_id.as_ref().map_or(Ok(()), |session| self.open_history(window, session));
+                if let (Err(error), Some(state)) = (read, self.windows.get_mut(&window)) {
+                    state.job_error = Some(error);
+                }
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
                     models_binding::append_draft(&mut self.session, &key, prompt).ok();

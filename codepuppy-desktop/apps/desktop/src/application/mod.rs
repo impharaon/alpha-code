@@ -594,6 +594,8 @@ struct AutomationScope {
     host: Arc<Mutex<AutomationHost>>,
     /// The automation state after its last change, for pages and readers.
     view: AutomationView,
+    /// The reports of runs that were read from the engine, so opening one again asks it nothing.
+    reports: Vec<(PreviewResourceRef, String)>,
 }
 
 /// The preview domain and the effects its adapters still have to carry out.
@@ -931,7 +933,11 @@ impl DesktopHost {
                 runtime_snapshot,
                 swept: None,
             },
-            automation: AutomationScope { host: Arc::new(Mutex::new(automations)), view: automation_view },
+            automation: AutomationScope {
+                host: Arc::new(Mutex::new(automations)),
+                view: automation_view,
+                reports: Vec::new(),
+            },
             cloud,
             answered: Arc::default(),
             previews: PreviewScope {

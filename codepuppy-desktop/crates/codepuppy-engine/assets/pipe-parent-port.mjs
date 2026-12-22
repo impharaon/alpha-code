@@ -205,7 +205,9 @@ port.postMessage = (message) => {
   if (ANSWERS_THE_HOST.has(type)) return control(type, Number(message.id), message)
   if (!Number.isSafeInteger(message.id)) return notice(type, message)
   const id = pipeId(type.split(".", 2).join("."), message.id)
-  control(type, id, { ...message, id })
+  // The envelope's `kind` names the message and takes the place of the message's own, which says
+  // what the entry asks about.
+  control(type, id, { ...message, id, filterKind: message.kind })
 }
 
 Object.defineProperty(process, "parentPort", { configurable: true, enumerable: true, value: port })

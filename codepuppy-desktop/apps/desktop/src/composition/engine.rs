@@ -860,6 +860,13 @@ impl LazyEngine {
         self.try_using(held, read).ok()
     }
 
+    /// Reads the history of `session`, which an automation run had. Only the engine of those runs has
+    /// it: each purpose keeps its sessions in a store of its own. Never on the UI thread.
+    pub fn run_history(&self, session: &SessionId) -> Option<HistorySnapshot> {
+        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        self.with_engine_at_work(demand, |engine| engine.live.history(session)).ok()?.ok()
+    }
+
     /// Reads again what the engine of `generation` registered. Never on the UI thread.
     pub fn refresh_registration(&self, generation: EngineGeneration) {
         let demand = EngineDemand {

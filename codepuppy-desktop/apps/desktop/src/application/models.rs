@@ -710,11 +710,6 @@ impl HostCore {
         models: &ModelsSnapshot,
     ) -> feature_models::ViewProps {
         let key = self.draft_key(window);
-        // A blocked-send notice is shown only while the models domain still blocks for it.
-        let transient = state.transient.filter(|notice| match notice {
-            SendNotice::Blocked(reason) => models.send_block == Some(*reason),
-            _ => true,
-        });
         let mut props = models_binding::props(
             models,
             self.session.snapshot(),
@@ -722,7 +717,7 @@ impl HostCore {
             followup(settings),
             state.summary.picker_open,
             state.preedit.clone(),
-            transient,
+            stopped_send(state, models),
         );
         // The picker searches with the window's query.
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
@@ -731,6 +726,15 @@ impl HostCore {
         });
         props
     }
+}
+
+/// Why the last send of a window stopped before the engine. A blocked one says so only while the models
+/// domain still blocks for it.
+pub(super) fn stopped_send(state: &WindowState, models: &ModelsSnapshot) -> Option<SendNotice> {
+    state.transient.filter(|notice| match notice {
+        SendNotice::Blocked(reason) => models.send_block == Some(*reason),
+        _ => true,
+    })
 }
 
 impl DesktopHost {

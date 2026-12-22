@@ -752,14 +752,26 @@ fn native_source_sync_is_answered_with_the_untyped_reply_object() {
     }
 }
 
-/// Beside the body stands the envelope, whose `kind` names the message and filters nothing.
+/// Beside the body stands the envelope, whose `kind` names the message and filters nothing. What the
+/// engine asked to be told about comes as `filterKind`.
 #[test]
-fn a_status_request_is_not_narrowed_by_the_name_of_its_own_message() {
+fn a_status_request_is_narrowed_by_its_own_filter_and_not_by_the_name_of_its_message() {
     let status = "codepuppy.hub.status.request";
-    let body = json!({ "type": status, "id": 7, "directory": "/w", "packageId": "package:pdf" });
-    let decoded = decode_inbound(&inbound(1, 7, status, body)).unwrap();
-    let asked = HubStatusRequest { directory: "/w".into(), package_id: Some("package:pdf".into()), kind: None };
-    assert_eq!(decoded.message, SidecarInbound::HubStatus(asked));
+    let asked = |filter: Option<&str>| {
+        let mut body = json!({ "type": status, "id": 7, "directory": "/w", "packageId": "package:pdf" });
+        if let Some(filter) = filter {
+            body["filterKind"] = json!(filter);
+        }
+        decode_inbound(&inbound(1, 7, status, body)).unwrap().message
+    };
+    for filter in [None, Some("skill")] {
+        let request = HubStatusRequest {
+            directory: "/w".into(),
+            package_id: Some("package:pdf".into()),
+            kind: filter.map(str::to_owned),
+        };
+        assert_eq!(asked(filter), SidecarInbound::HubStatus(request), "{filter:?}");
+    }
 }
 
 #[test]

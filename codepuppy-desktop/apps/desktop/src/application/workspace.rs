@@ -189,7 +189,7 @@ impl HostCore {
         for effect in &outcome.effects {
             // Only a part of a message has such a text; the authority is asked about nothing else again.
             if let codepuppy_preview::Effect::Fetch { window, request, grant } = effect
-                && let Some(text) = message_text(self.session.snapshot(), &grant.resource)
+                && let Some(text) = self.message_text(&grant.resource)
                 && self.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
             {
                 texts.push((*window, *request, text.to_owned()));
@@ -237,9 +237,14 @@ impl HostCore {
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, codepuppy_preview::DomainError> {
-        let session = self.session.snapshot();
-        let ports = MessageTexts { granted: self.previews.authority.as_ref(), session };
+        let (session, reports) = (self.session.snapshot(), self.automation.reports.as_slice());
+        let ports = MessageTexts { granted: self.previews.authority.as_ref(), session, reports };
         self.previews.service.apply(command, &ports)
+    }
+
+    /// The text part of a message `resource` names, if the host holds it.
+    pub(super) fn message_text(&self, resource: &PreviewResourceRef) -> Option<&str> {
+        message_text(self.session.snapshot(), &self.automation.reports, resource)
     }
 
     pub(super) fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::ViewProps {
@@ -643,8 +648,16 @@ impl HostCore {
     }
 }
 
-/// The text part of a message `resource` names, as the timeline of a session has it.
-fn message_text<'a>(session: &'a codepuppy_session::Snapshot, resource: &PreviewResourceRef) -> Option<&'a str> {
+/// The text part of a message `resource` names, as the timeline of a session has it or as it was
+/// read for a run's report.
+fn message_text<'a>(
+    session: &'a codepuppy_session::Snapshot,
+    reports: &'a [(PreviewResourceRef, String)],
+    resource: &PreviewResourceRef,
+) -> Option<&'a str> {
+    if let Some((_, text)) = reports.iter().find(|(report, _)| report == resource) {
+        return Some(text);
+    }
     let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
     let mut messages = session.timelines.values().flat_map(|timeline| timeline.messages());
     let message = messages.find(|message| message.id == *message_id)?;
@@ -659,6 +672,7 @@ fn message_text<'a>(session: &'a codepuppy_session::Snapshot, resource: &Preview
 struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
+    reports: &'a [(PreviewResourceRef, String)],
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -668,7 +682,7 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
         fence: &EpochFence,
     ) -> Result<codepuppy_preview::AuthorisedResource, codepuppy_preview::DomainError> {
         self.granted.authorise(resource, fence).or_else(|refused| {
-            let text = message_text(self.session, resource).ok_or(refused)?;
+            let text = message_text(self.session, self.reports, resource).ok_or(refused)?;
             Ok(codepuppy_preview::AuthorisedResource {
                 fence: fence.clone(),
                 location: None,

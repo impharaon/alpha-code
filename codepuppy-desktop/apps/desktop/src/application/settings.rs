@@ -412,6 +412,7 @@ impl HostCore {
             host.view()
         };
         self.automation.view = view;
+        self.automation.reports.clear();
         self.cloud.reset();
         // Workspace and preview: facts, local listings and open previews go.
         self.workspace.facts.clear();

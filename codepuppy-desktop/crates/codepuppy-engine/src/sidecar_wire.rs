@@ -949,9 +949,9 @@ pub struct HubStatusRequest {
     pub directory: String,
     #[serde(default)]
     pub package_id: Option<String>,
-    /// Which kind of component to report on. On the pipe `kind` is the envelope's and names the
-    /// message, so a filter the engine asked for does not arrive and it is told about every kind.
-    #[serde(skip)]
+    /// Which kind of component to report on, every kind when absent. On the pipe `kind` is the
+    /// envelope's and names the message, so the bridge sends the message's own as `filterKind`.
+    #[serde(default, rename = "filterKind")]
     pub kind: Option<String>,
 }
 

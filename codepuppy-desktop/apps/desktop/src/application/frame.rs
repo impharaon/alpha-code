@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Why the last send from the chat of a window went nowhere. The conversation page itself shows only
+/// what became of a prompt that left; the models page has a notice of its own for this.
+fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
+    let stopped = (state.summary.surface == Surface::Conversation).then(|| models::stopped_send(state, models))??;
+    match stopped {
+        SendNotice::Blocked(reason) => Some(HostError::OperationRefused(codepuppy_ui::Message::send_block(reason))),
+        SendNotice::EngineOffline => Some(ControlFailure::EngineOffline.into()),
+        SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
+    }
+}
+
 impl HostCore {
     /// The page of `window`; `models` is its own resolution ([`HostCore::window_models`]).
     pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot, models: &ModelsSnapshot) -> Option<Node> {
@@ -89,9 +100,10 @@ impl DesktopHost {
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
-        let failure = core.windows.get(&window).and_then(|state| state.job_error.as_ref());
         let models = core.window_models(window);
-        let status = status_binding::view(&status_binding::summary(&models, &settings), failure);
+        let state = core.windows.get(&window);
+        let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
+        let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
         let page = core.page(window, &settings, &models);
         let generation = core.generation;
         let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);

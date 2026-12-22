@@ -14,6 +14,7 @@ use codepuppy_automation::LinkedCloudJob;
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+use codepuppy_session::timeline::PartPayload;
 
 use self::automation_host::ScheduleNeed;
 use self::cloud::CloudDesk;
@@ -108,6 +109,28 @@ impl AutomationJob {
     }
 }
 
+/// The report of a run that a window wants to see, and where it can be read.
+struct ReportAsked {
+    window: WindowId,
+    engine: Arc<LazyEngine>,
+    session: SessionId,
+    report: PreviewResourceRef,
+}
+
+impl ReportAsked {
+    /// The text of the report as the engine that ran it has it. The outer `None`: nobody answered.
+    fn read(&self) -> Option<Option<String>> {
+        let history = self.engine.run_history(&self.session)?;
+        let PreviewResourceRef::RichBlock { message_id, part_id } = &self.report else { return Some(None) };
+        let message = history.messages.into_iter().find(|message| message.id == *message_id);
+        let part = message.and_then(|message| message.parts.into_iter().find(|part| part.id == *part_id));
+        Some(match part.map(|part| part.payload) {
+            Some(PartPayload::Text(part)) => Some(part.text),
+            _ => None,
+        })
+    }
+}
+
 impl HostCore {
     pub(super) fn automations(&self) -> MutexGuard<'_, AutomationHost> {
         self.automation.host.lock().unwrap_or_else(PoisonError::into_inner)
@@ -194,6 +217,65 @@ impl HostCore {
                     core.automation_engine_step(job, Box::new(|| EngineStep::wait(wait))).err()
                 }
                 EngineStep::Offline => (job.settled)(core, Err(AutomationError::EngineOffline)),
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Opens the report of `run` in `window`. It is a message of the run's session, which only the
+    /// engine of automation runs has: the first time it is read from there, and that changes nothing.
+    fn open_run_report(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
+        let report = self.automation.view.open_report(run)?;
+        let record = self.automation.view.service().and_then(|service| service.run(run));
+        let session = record.map(|record| record.staged.session_id.clone());
+        let in_a_message = matches!(report, PreviewResourceRef::RichBlock { .. });
+        match (self.server.engine.clone(), session) {
+            (Some(engine), Some(session)) if in_a_message && self.message_text(&report).is_none() => {
+                let demand =
+                    EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction).demand(&engine);
+                let asked = ReportAsked { window, engine: Arc::clone(&engine), session, report };
+                self.read_report_step(asked, Box::new(move || demand.map(|demand| EngineStep::ask(engine, demand))))
+            }
+            _ => {
+                self.preview(codepuppy_preview::Command::Open { window, resource: report })?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
+    /// without an answer needs no engine to be started.
+    fn read_report_step(
+        &mut self,
+        asked: ReportAsked,
+        step: Box<dyn FnOnce() -> Option<EngineStep> + Send>,
+    ) -> Result<(), HostError> {
+        self.submit_lane_work(Some(asked.window), LaneName::Engine, move || -> HostApply {
+            let read = match step() {
+                Some(EngineStep::Waiting(wait)) => {
+                    return Box::new(move |core, tag, _| {
+                        let same_account = tag.fence.account_epoch == core.fence().account_epoch;
+                        let next = || core.read_report_step(asked, Box::new(|| Some(EngineStep::wait(wait))));
+                        same_account.then(next)?.err()
+                    });
+                }
+                Some(EngineStep::Offline) => None,
+                // The engine is held until the report is read.
+                held => {
+                    let read = asked.read();
+                    drop(held);
+                    read
+                }
+            };
+            Box::new(move |core, tag, _| {
+                let ReportAsked { window, report, .. } = asked;
+                if tag.fence.account_epoch != core.fence().account_epoch || !core.windows.contains_key(&window) {
+                    return None;
+                }
+                let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
+                // Without its text the pane says that the report cannot be shown.
+                core.automation.reports.extend(text.map(|text| (report.clone(), text)));
+                core.preview(codepuppy_preview::Command::Open { window, resource: report }).err()
             })
         })?;
         Ok(())
@@ -317,42 +399,36 @@ impl DesktopHost {
     /// failure shows on the page. A run's report opens read-only in the window's preview pane;
     /// reopening it never runs anything again.
     pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
-        let report = {
-            let mut guard = self.core.borrow_mut();
-            let core = &mut *guard;
-            let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-            core.generation += 1;
-            match action {
-                AutomationAction::Select(id) => {
-                    state.automation = Some(id);
-                    return Ok(());
-                }
-                AutomationAction::SetEnabled { id, enabled } => {
-                    let job = AutomationJob::pressed(window, move |host, ids, clock| {
-                        host.set_enabled(&id, enabled, ids, clock)
-                    });
-                    return core.automation_job(job, None);
-                }
-                AutomationAction::RunNow(id) => {
-                    // An unreadable ledger is no reason to start an engine.
-                    core.automation.view.readable()?;
-                    let job = AutomationJob::pressed(window, move |host, ids, clock| {
-                        host.run_now(&id, ids, clock).map(|_| ())
-                    });
-                    let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                    return core.automation_engine_job(job, ask);
-                }
-                AutomationAction::CancelRun(run) => {
-                    let job = AutomationJob::pressed(window, move |host, ids, clock| {
-                        host.cancel(&run, ids, clock).map(|_| ())
-                    });
-                    let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                    return core.automation_engine_job(job, ask);
-                }
-                AutomationAction::OpenRunReport(run) => core.automation.view.open_report(&run)?,
+        let mut guard = self.core.borrow_mut();
+        let core = &mut *guard;
+        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        core.generation += 1;
+        match action {
+            AutomationAction::Select(id) => {
+                state.automation = Some(id);
+                Ok(())
             }
-        };
-        self.open_preview(window, report)
+            AutomationAction::SetEnabled { id, enabled } => {
+                let job =
+                    AutomationJob::pressed(window, move |host, ids, clock| host.set_enabled(&id, enabled, ids, clock));
+                core.automation_job(job, None)
+            }
+            AutomationAction::RunNow(id) => {
+                // An unreadable ledger is no reason to start an engine.
+                core.automation.view.readable()?;
+                let job =
+                    AutomationJob::pressed(window, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
+                let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+                core.automation_engine_job(job, ask)
+            }
+            AutomationAction::CancelRun(run) => {
+                let job =
+                    AutomationJob::pressed(window, move |host, ids, clock| host.cancel(&run, ids, clock).map(|_| ()));
+                let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+                core.automation_engine_job(job, ask)
+            }
+            AutomationAction::OpenRunReport(run) => core.open_run_report(window, &run),
+        }
     }
 
     /// Adds or replaces an automation.
@@ -868,7 +944,11 @@ mod tests {
             let automations =
                 AutomationHost::unread(Box::new(self.disk.clone()), Some(Arc::new(scheduled)), Some(engine));
             let mut core = host.core.borrow_mut();
-            core.automation = AutomationScope { view: automations.view(), host: Arc::new(Mutex::new(automations)) };
+            core.automation = AutomationScope {
+                view: automations.view(),
+                host: Arc::new(Mutex::new(automations)),
+                reports: Vec::new(),
+            };
             Arc::get_mut(&mut core.cloud).unwrap().storage = Arc::new(self.disk.clone());
             drop(core);
             host

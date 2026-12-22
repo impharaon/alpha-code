@@ -571,6 +571,59 @@ fn an_online_backup_restores_the_ledger_it_copied() {
 }
 
 #[test]
+fn a_backup_holds_what_the_log_held_and_a_checkpoint_waits_for_no_reader_it_can_not_pass() {
+    let (_root, layout, hardening, db) = open("db-checkpoint");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let log = with_suffix(db.path(), "-wal");
+    assert!(std::fs::metadata(&log).unwrap().len() > 0, "the change is in the log only");
+
+    // A reader on another connection keeps its view of the ledger, and the log with it.
+    let reader = Connection::open(db.path()).unwrap();
+    reader.execute_batch("BEGIN; SELECT COUNT(*) FROM packages;").unwrap();
+    installed(&db, "pkg.beta", &LedgerScope::Global);
+    db.with_connection(|connection| connection.busy_timeout(Duration::from_millis(20)).unwrap());
+    assert_eq!(db.checkpoint(), Ok(false), "the reader still needs the log");
+    let backup = db.backup(AT).unwrap();
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(db.checkpoint(), Ok(true));
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+
+    db.restore_from_backup(&backup).unwrap();
+    drop(db);
+    assert_eq!(reopen(&layout, &hardening).installed_packages().unwrap().len(), 2);
+}
+
+/// An index with the entries of another: `quick_check` does not read them, so a ledger opens with it.
+#[test]
+fn a_ledger_whose_index_disagrees_with_its_table_is_neither_backed_up_nor_restored() {
+    let (_root, layout, _, db) = open("db-index");
+    installed(&db, "pkg.alpha", &LedgerScope::Global);
+    let sound = db.backup(AT).unwrap();
+    let damage = |connection: &Connection| {
+        // Filled while it was declared over one column, then declared over another.
+        connection
+            .execute_batch(
+                "CREATE INDEX probe ON components (kind);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX probe ON components (name)' WHERE name = 'probe';
+             PRAGMA writable_schema = RESET;",
+            )
+            .unwrap();
+    };
+    db.with_connection(damage);
+    db.quick_check().unwrap();
+    assert_eq!(db.integrity_check(), Err(PackagesDbError::Integrity));
+    let later = UtcTimestamp::from_epoch_millis(AT.epoch_millis() + 1);
+    assert_eq!(db.backup(later), Err(PackagesDbError::Integrity));
+    let kept: Vec<PathBuf> =
+        std::fs::read_dir(layout.path(LayoutKey::Backups)).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(kept, std::slice::from_ref(&sound), "a refused backup leaves no file");
+
+    damage(&Connection::open(&sound).unwrap());
+    assert_eq!(db.restore_from_backup(&sound), Err(PackagesDbError::Integrity));
+}
+
+#[test]
 fn an_unsupported_or_corrupt_database_is_refused_unchanged() {
     let (root, layout, hardening) = root("db-refused");
     let path = layout.path(LayoutKey::PackagesDb).to_path_buf();

@@ -525,7 +525,7 @@ mod tests {
     use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
     use codepuppy_models::{CatalogError, EngineModelsSnapshot};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
-    use codepuppy_ui::host::{Env, Runtime};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER};
     use super::*;
@@ -928,6 +928,7 @@ mod tests {
             environment.ids = self.ids.clone();
             environment.start = StartOrder::AfterFirstFrame;
             environment.cloud_transport = Some(self.cloud.clone());
+            environment.workspace_fs = Some(Arc::new(codepuppy_platform::PlatformWorkspaceFs));
             let site = EngineSite {
                 channel: BuildChannel::Dev,
                 data_root,
@@ -1076,6 +1077,13 @@ mod tests {
     fn drawn(rt: &mut Runtime<crate::WindowShell>, key: &str) -> Option<String> {
         redraw(rt);
         rt.elements().into_iter().find(|element| element.key.as_deref() == Some(key)).and_then(|element| element.text)
+    }
+
+    /// Clicks into the text field `field` and types `text` on the keyboard.
+    fn type_into(rt: &mut Runtime<crate::WindowShell>, field: &str, text: &str) {
+        press(rt, field);
+        rt.key(KeyEvent { key: Key::Text(text.to_owned()), mods: Mods::NONE });
+        redraw(rt);
     }
 
     /// The badge `key` of the page of `window`.
@@ -1421,6 +1429,58 @@ mod tests {
         }
     }
 
+    // ── the first automation ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_first_automation_is_made_by_clicks_and_typing_and_runs_when_it_is_due() {
+        let world = World::new("made-by-hand");
+        let folder = std::env::temp_dir().join("cp-automation-made-by-hand-project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks, []);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks, [], "without instructions there is no task");
+
+        // The instructions are the message the window writes, in the folder it has open.
+        host.set_surface(window, Surface::Workspace);
+        type_into(&mut rt, "workspace/folder-input", folder.to_str().unwrap());
+        press(&mut rt, "workspace/open-folder");
+        drive(&host, "the folder", |host| host.chat(window).is_some());
+        host.set_surface(window, Surface::Automations);
+        press(&mut rt, "automation/new-write");
+        assert_eq!(host.window(window).unwrap().surface, Surface::Conversation);
+        type_into(&mut rt, feature_conversation::COMPOSER, "summarise ");
+        for event in [Ime::Preedit(String::from("jin tian"), None, Vec::new()), Ime::Commit(String::from("今天的进展"))]
+        {
+            rt.ime(event);
+            redraw(&mut rt);
+        }
+        host.set_surface(window, Surface::Automations);
+
+        // The second schedule on offer is the daily one.
+        press(&mut rt, "automation/new-schedule-choice#1");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
+        let tasks = host.automation_snapshot().unwrap().tasks;
+        assert_eq!((tasks.len(), tasks[0].prompt.as_str()), (1, "summarise 今天的进展"));
+        assert_eq!((tasks[0].name.as_str(), tasks[0].enabled), ("summarise 今天的进展", true));
+        assert_eq!(tasks[0].schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(host.selected_automation(window), Some(tasks[0].id.clone()), "the page shows the new task");
+        assert_eq!(drawn(&mut rt, "automation/name").as_deref(), Some("summarise 今天的进展"));
+        assert_eq!(host.draft(window), "", "the message became the task");
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+
+        world.clock.advance_millis(24 * HOUR);
+        drive(&host, "its run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+        assert_eq!(only_run(&host).automation, tasks[0].id);
+    }
+
     // ── cloud jobs and reports ──────────────────────────────────────────────────────────────
 
     fn job(name: &str) -> CloudJobId {
@@ -1469,11 +1529,12 @@ mod tests {
 
             rest(&host);
             let before = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
-            for _ in 0..2 {
-                press(&mut rt, "automation/view-report");
+            for button in ["automation/view-report", "automation/view-report", "automation/run-0-report"] {
+                host.set_surface(window, Surface::Automations);
+                press(&mut rt, button);
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
+                assert_eq!(host.window(window).unwrap().surface, Surface::Workspace, "{button} shows the report");
             }
-            press(&mut rt, "automation/run-0-report");
             rest(&host);
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
             assert_eq!(after, before, "a report is read, never made again");

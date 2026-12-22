@@ -160,7 +160,7 @@ impl Drop for LoopbackServer {
 }
 
 /// Polls until `check` holds; panics after a generous deadline.
-pub(crate) fn eventually(what: &str, check: impl Fn() -> bool) {
+pub(crate) fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     for _ in 0..1000 {
         if check() {
             return;

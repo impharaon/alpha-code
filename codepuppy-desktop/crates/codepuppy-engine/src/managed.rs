@@ -1,0 +1,605 @@
+//! Engines this desktop starts, and their end.
+//!
+//! A managed engine is one Node process running the sidecar entry behind the parent-port bridge
+//! (`assets/pipe-parent-port.mjs`). It is started for one generation (ADR-036#generation), is
+//! controlled over its private pipe, and serves its API on loopback under a password minted for
+//! that launch. It counts as started once it reported ready, answered an authenticated request and
+//! opened the event stream.
+//!
+//! [`ManagedEngineSupervisor`] runs at most one engine per purpose. A new generation starts only
+//! after the previous process is confirmed gone, since both would open the same database
+//! (ADR-059#runtime). Stopping is bounded: the engine is asked to stop and given the drain time,
+//! then its process tree is ended. Whatever was still unanswered is reported as unconfirmed.
+//!
+//! Servers of others never come here; see [`crate::connection`].
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerConnectionKey, ServerEndpoint, ServerOwner,
+};
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::runtime::{RuntimeEvent, RuntimeState, step_runtime_state};
+use codepuppy_platform::crypto::mint_token;
+use codepuppy_platform::{ManagedChild, OsSecretSource, StopOutcome, host_target};
+use serde::Serialize;
+
+use crate::client::wire::lock;
+use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
+use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
+use crate::sidecar_wire::{
+    BootstrapInput, CodePuppyBootstrap, CredentialsTable, EngineHeartbeat, EngineLaunch, FatalStartupError,
+    FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand, StartCommandInput, WireError,
+};
+use crate::sse::EngineEventStream;
+
+mod environment;
+mod link;
+
+use self::link::{Link, Pipes, Startup};
+pub use self::link::{PendingReply, SidecarCall, SidecarReply};
+
+/// The bridge an engine process runs first. It travels on the command line, so there is no copy on
+/// disk that could be changed.
+const PARENT_PORT_BRIDGE: &str = include_str!("../assets/pipe-parent-port.mjs");
+
+/// Interval between exit checks while an engine starts or stops.
+const EXIT_POLL: Duration = Duration::from_millis(10);
+/// How often a start looks for a process that exited but whose output pipe is still held.
+const START_POLL: Duration = Duration::from_millis(250);
+/// Time between asking the process tree to end and killing it, once the drain is over.
+const TERMINATE_GRACE: Duration = Duration::from_millis(500);
+/// How long the last frames of an ended process are waited for.
+const LAST_FRAMES: Duration = Duration::from_millis(500);
+
+/// The Node that runs the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManagedNodeRuntime {
+    Node(PathBuf),
+    /// An Electron binary, run as plain Node.
+    ElectronAsNode(PathBuf),
+}
+
+/// Time limits of one managed engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedLimits {
+    /// From the launch until the engine is usable.
+    pub start: Duration,
+    /// From the stop request until the process is ended by force.
+    pub drain: Duration,
+}
+
+impl ManagedLimits {
+    /// The entry gives its engine five seconds to close, so the drain is a little longer.
+    pub const DEFAULT: ManagedLimits = ManagedLimits { start: Duration::from_secs(60), drain: Duration::from_secs(6) };
+}
+
+impl Default for ManagedLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Everything one engine is started with.
+#[derive(Clone, Debug)]
+pub struct ManagedEngineSpec {
+    pub runtime: ManagedNodeRuntime,
+    /// The sidecar script that hosts the engine.
+    pub entry: PathBuf,
+    /// The user's home directory.
+    pub home: PathBuf,
+    pub generation: EngineGeneration,
+    pub account_epoch: AccountEpoch,
+    /// The host's decisions for this engine. The supervisor fills in `sidecar_generation`.
+    pub bootstrap: BootstrapInput,
+    pub package_manager_environment: PackageManagerEnvironment,
+    pub credentials: CredentialsTable,
+    /// The permissions owner decided this engine must run fenced.
+    pub fence_required: bool,
+    pub seatbelt_profile: Option<String>,
+    pub fence_runtime: Option<FenceRuntime>,
+    /// Where work that names no directory runs.
+    pub default_directory: Option<CanonicalDirectory>,
+    pub timeouts: ClientTimeouts,
+    pub limits: ManagedLimits,
+}
+
+/// Why an engine did not start.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StartError {
+    #[error("a newer engine generation was started or this one was already used")]
+    Retired,
+    #[error("the start was cancelled")]
+    Cancelled,
+    #[error("the previous engine process could not be confirmed gone")]
+    PredecessorRunning,
+    #[error(transparent)]
+    Command(#[from] WireError),
+    #[error("the engine process could not be launched ({0})")]
+    Launch(io::ErrorKind),
+    #[error("the engine reported {}: {}", .0.code, .0.message)]
+    Fatal(FatalStartupError),
+    #[error("the engine process ended while it was starting")]
+    Exited,
+    #[error("the engine was not ready in time")]
+    TimedOut,
+    #[error("the engine listens on another address than the one it was given")]
+    OtherAddress,
+    #[error(transparent)]
+    Connection(#[from] OpenError),
+    #[error(transparent)]
+    Handshake(#[from] HandshakeError),
+    #[error("the engine opened no event stream")]
+    NoEvents,
+}
+
+/// A failed start with what the engine printed. Its process is gone.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{cause}")]
+pub struct StartFailure {
+    pub cause: StartError,
+    /// The engine's last output lines, without credentials.
+    pub output: Vec<String>,
+}
+
+impl<E: Into<StartError>> From<E> for StartFailure {
+    fn from(cause: E) -> Self {
+        Self { cause: cause.into(), output: Vec::new() }
+    }
+}
+
+/// How one engine ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopReport {
+    pub generation: EngineGeneration,
+    /// [`StopOutcome::AlreadyExited`] when the engine closed itself within the drain time.
+    pub process: StopOutcome,
+    /// API requests ended before their answer; their callers see an unconfirmed outcome.
+    pub unconfirmed_requests: usize,
+    /// Requests on the private pipe that ended as [`crate::multiplexer::RequestOutcome::Ambiguous`].
+    pub unconfirmed_messages: usize,
+}
+
+impl StopReport {
+    /// Whether no process of the engine runs any more.
+    pub fn is_released(&self) -> bool {
+        self.process != StopOutcome::Unreaped
+    }
+}
+
+/// An engine that went away without being asked to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineLost {
+    pub purpose: EnginePurpose,
+    pub report: StopReport,
+    /// The engine's last output lines, without credentials.
+    pub output: Vec<String>,
+}
+
+/// The host's side of a running engine. Both calls come from one thread per engine and must return
+/// quickly; an answer that takes time is sent later through [`SidecarReply`].
+pub trait SidecarHost: Send + Sync {
+    fn receive(&self, call: SidecarCall);
+
+    /// The engine ended or broke its pipe after it had been ready. Its connection is closed.
+    fn engine_lost(&self, lost: EngineLost);
+}
+
+struct Running {
+    purpose: EnginePurpose,
+    generation: EngineGeneration,
+    limits: ManagedLimits,
+    clock: Arc<dyn ClockPort>,
+    connections: Arc<EngineConnections>,
+    link: Link,
+    pid: u32,
+    child: Mutex<ManagedChild>,
+    connection: OnceLock<EngineConnectionHandle>,
+    state: Mutex<RuntimeState>,
+    /// Held while stopping, so everyone who asks gets the one result.
+    stopped: Mutex<Option<StopReport>>,
+}
+
+/// One started engine process. Clones share it; the supervisor owns its end.
+#[derive(Clone)]
+pub struct ManagedEngineProcess {
+    running: Arc<Running>,
+}
+
+impl std::fmt::Debug for ManagedEngineProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedEngineProcess")
+            .field("purpose", &self.running.purpose)
+            .field("generation", &self.running.generation)
+            .field("pid", &self.pid())
+            .field("runtime_state", &self.state())
+            .finish()
+    }
+}
+
+/// An engine that is ready, with the event stream that has been open since then.
+#[derive(Debug)]
+pub struct StartedEngine {
+    pub process: ManagedEngineProcess,
+    pub connection: EngineConnectionHandle,
+    pub info: EngineInfo,
+    pub events: EngineEventStream,
+}
+
+impl Running {
+    fn after(&self, limit: Duration) -> MonotonicInstant {
+        let nanos = u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX);
+        MonotonicInstant::from_nanos(self.clock.monotonic().nanos().saturating_add(nanos))
+    }
+
+    fn left(&self, deadline: MonotonicInstant) -> Duration {
+        Duration::from_nanos(deadline.saturating_elapsed_since(self.clock.monotonic()))
+    }
+
+    /// Applies `event` when it is legal in the current state.
+    fn step(&self, event: RuntimeEvent) -> bool {
+        let mut state = lock(&self.state);
+        match step_runtime_state(*state, event) {
+            Ok((next, _)) => {
+                *state = next;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn has_exited(&self) -> bool {
+        matches!(lock(&self.child).try_status(), Ok(Some(_)))
+    }
+
+    fn wait_ready(&self, deadline: MonotonicInstant) -> Result<ServerEndpoint, StartError> {
+        loop {
+            let left = self.left(deadline);
+            match self.link.wait_started(left.min(START_POLL)) {
+                Startup::Ready(ready) => return Ok(ready.listen_url),
+                Startup::Failed(error) => return Err(StartError::Fatal(error)),
+                Startup::Stopping => return Err(StartError::Cancelled),
+                Startup::Ended => return Err(StartError::Exited),
+                Startup::Waiting if left.is_zero() => return Err(StartError::TimedOut),
+                Startup::Waiting => {
+                    // Seeing the exit also ends what still holds the pipe, so the last frames come.
+                    if self.has_exited() {
+                        self.link.wait_ended(LAST_FRAMES);
+                        self.link.end();
+                    }
+                }
+            }
+        }
+    }
+
+    fn bring_up(
+        &self,
+        spec: ConnectionSpec,
+    ) -> Result<(EngineConnectionHandle, EngineInfo, EngineEventStream), StartError> {
+        let deadline = self.after(self.limits.start);
+        let listening = self.wait_ready(deadline)?;
+        // The password goes to the address this launch chose and to no other.
+        if EngineEndpoint::parse(&listening) != EngineEndpoint::parse(&spec.identity.key.endpoint) {
+            return Err(StartError::OtherAddress);
+        }
+        let connection = self.connections.open(spec)?;
+        let _ = self.connection.set(connection.clone());
+        let info = connection.handshake()?;
+        let events = connection.subscribe();
+        if !connection.subscription().wait_connected(self.left(deadline)) {
+            return Err(StartError::NoEvents);
+        }
+        // With the lock, a stop or a closed pipe is either seen here or sees a ready engine.
+        let _stopping = lock(&self.stopped);
+        if self.link.has_ended() {
+            return Err(StartError::Exited);
+        }
+        if !self.step(RuntimeEvent::Started { generation_matches_and_demand: true }) {
+            return Err(StartError::Cancelled);
+        }
+        Ok((connection, info, events))
+    }
+
+    fn stop(&self) -> StopReport {
+        let mut stopped = lock(&self.stopped);
+        if let Some(report) = stopped.filter(StopReport::is_released) {
+            return report;
+        }
+        // A degraded engine is drained instead; one already stopping is tried again.
+        let _ = self.step(RuntimeEvent::Invalidate) || self.step(RuntimeEvent::Drain);
+        let deadline = self.after(self.limits.drain);
+        self.link.begin_stop(deadline);
+        let unconfirmed_requests = self
+            .connection
+            .get()
+            .map_or(0, |connection| self.connections.disconnect(connection, self.left(deadline)).unconfirmed);
+        while !self.has_exited() && !self.left(deadline).is_zero() {
+            thread::sleep(EXIT_POLL);
+        }
+        self.link.expire(self.clock.monotonic());
+        let report = self.release(unconfirmed_requests);
+        *stopped = Some(report);
+        report
+    }
+
+    /// Ends the process if it still runs and takes what it last wrote.
+    fn release(&self, unconfirmed_requests: usize) -> StopReport {
+        let process = lock(&self.child).stop(TERMINATE_GRACE);
+        self.link.wait_ended(LAST_FRAMES);
+        self.link.end();
+        let report = StopReport {
+            generation: self.generation,
+            process,
+            unconfirmed_requests,
+            unconfirmed_messages: self.link.unconfirmed(),
+        };
+        self.step(match report.is_released() {
+            true => RuntimeEvent::Stopped { release_confirmed: true },
+            false => RuntimeEvent::StopTimeout,
+        });
+        report
+    }
+
+    /// Called once the pipe is closed. An engine that was ready and was not asked to stop is lost.
+    fn pipe_closed(&self, host: &dyn SidecarHost) {
+        let mut stopped = lock(&self.stopped);
+        if !self.step(RuntimeEvent::Fault) {
+            return;
+        }
+        self.step(RuntimeEvent::Drain);
+        // At once: the port may be another program's by now, and the password must not reach it.
+        let unconfirmed = self
+            .connection
+            .get()
+            .map_or(0, |connection| self.connections.disconnect(connection, Duration::ZERO).unconfirmed);
+        let report = self.release(unconfirmed);
+        *stopped = Some(report);
+        drop(stopped);
+        host.engine_lost(EngineLost { purpose: self.purpose, report, output: self.link.output() });
+    }
+}
+
+impl ManagedEngineProcess {
+    pub fn purpose(&self) -> EnginePurpose {
+        self.running.purpose
+    }
+
+    pub fn generation(&self) -> EngineGeneration {
+        self.running.generation
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.running.pid
+    }
+
+    pub fn state(&self) -> RuntimeState {
+        *lock(&self.running.state)
+    }
+
+    /// The engine's connection, once it is ready.
+    pub fn connection(&self) -> Option<&EngineConnectionHandle> {
+        self.running.connection.get()
+    }
+
+    /// The last sign of life, which the engine gives only while it answers requests.
+    pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
+        self.running.link.heartbeat()
+    }
+
+    /// The engine's last output lines, without credentials.
+    pub fn output(&self) -> Vec<String> {
+        self.running.link.output()
+    }
+
+    /// Tells the engine something it does not answer.
+    pub fn notify(&self, notice: &HostNotice) -> Result<(), WireError> {
+        self.running.link.notify(notice)
+    }
+
+    /// Asks the engine something over the private pipe. Sent once and never again; when the engine
+    /// ends first the outcome is ambiguous.
+    pub fn request<B: Serialize>(&self, kind: &str, reply_kind: &str, body: &B) -> Result<PendingReply, WireError> {
+        self.running.link.request(kind, reply_kind, body)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    /// The newest generation a start was asked for.
+    newest: Option<EngineGeneration>,
+    /// The generation that may run; a stop takes it away from a start under way.
+    wanted: Option<EngineGeneration>,
+    process: Option<ManagedEngineProcess>,
+}
+
+/// Starts and ends the engines of this desktop.
+pub struct ManagedEngineSupervisor {
+    connections: Arc<EngineConnections>,
+    host: Arc<dyn SidecarHost>,
+    clock: Arc<dyn ClockPort>,
+    slots: Mutex<HashMap<EnginePurpose, Slot>>,
+}
+
+impl std::fmt::Debug for ManagedEngineSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let running: Vec<_> = lock(&self.slots).values().filter_map(|slot| slot.process.clone()).collect();
+        f.debug_struct("ManagedEngineSupervisor").field("processes", &running).finish()
+    }
+}
+
+/// A loopback port nothing listens on. The engine binds it a moment later and fails its start
+/// loudly if another program was faster.
+fn free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port())
+}
+
+/// What a start needs, decided before anything of the previous engine is touched.
+struct Launch {
+    command: StartCommand,
+    connection: ConnectionSpec,
+}
+
+fn prepare(spec: &ManagedEngineSpec) -> Result<Launch, StartError> {
+    let port = free_port().map_err(|error| StartError::Launch(error.kind()))?;
+    let password = mint_token(&OsSecretSource).map_err(|error| StartError::Launch(error.kind()))?;
+    let hostname = Ipv4Addr::LOCALHOST.to_string();
+    let endpoint = ServerEndpoint::new(format!("http://{hostname}:{port}"))
+        .map_err(|_| StartError::Command(WireError::InvalidField("listen address")))?;
+    let bootstrap = BootstrapInput { sidecar_generation: Some(spec.generation), ..spec.bootstrap.clone() };
+    let command = StartCommand::build(StartCommandInput {
+        host_target: host_target(),
+        fence_required: spec.fence_required,
+        seatbelt_profile: spec.seatbelt_profile.clone(),
+        hostname,
+        port,
+        password: password.clone(),
+        credentials: spec.credentials.clone(),
+    })
+    .map_err(WireError::from)?
+    .with_launch(EngineLaunch {
+        bootstrap: CodePuppyBootstrap::new(bootstrap)?,
+        package_manager_environment: spec.package_manager_environment.clone(),
+        fence_runtime: spec.fence_runtime.clone(),
+    })
+    .map_err(WireError::from)?;
+    let identity = ConnectionIdentity {
+        key: ServerConnectionKey { endpoint, owner: ServerOwner::Managed, generation: spec.generation },
+        account_epoch: spec.account_epoch,
+        purpose: spec.bootstrap.purpose,
+    };
+    let connection = ConnectionSpec {
+        default_directory: spec.default_directory.clone(),
+        timeouts: spec.timeouts,
+        ..ConnectionSpec::new(identity, Some(password))
+    };
+    Ok(Launch { command, connection })
+}
+
+impl ManagedEngineSupervisor {
+    pub fn new(connections: Arc<EngineConnections>, host: Arc<dyn SidecarHost>, clock: Arc<dyn ClockPort>) -> Self {
+        Self { connections, host, clock, slots: Mutex::default() }
+    }
+
+    /// The engine process of `purpose`, whatever its state.
+    pub fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
+        lock(&self.slots).get(&purpose).and_then(|slot| slot.process.clone())
+    }
+
+    /// Starts an engine and waits until it is usable. It replaces the engine its purpose had, which
+    /// is stopped first. A generation that is not newer than the last one is refused.
+    pub fn start(&self, spec: &ManagedEngineSpec) -> Result<StartedEngine, StartFailure> {
+        let (purpose, generation) = (spec.bootstrap.purpose, spec.generation);
+        let launch = prepare(spec)?;
+        let previous = {
+            let mut slots = lock(&self.slots);
+            let slot = slots.entry(purpose).or_default();
+            if slot.newest.is_some_and(|newest| generation <= newest) {
+                return Err(StartError::Retired.into());
+            }
+            slot.newest = Some(generation);
+            slot.wanted = Some(generation);
+            slot.process.clone()
+        };
+        if previous.is_some_and(|previous| !previous.running.stop().is_released()) {
+            return Err(StartError::PredecessorRunning.into());
+        }
+        let process = {
+            let mut slots = lock(&self.slots);
+            let slot = slots.entry(purpose).or_default();
+            if slot.newest != Some(generation) {
+                return Err(StartError::Retired.into());
+            }
+            if slot.wanted != Some(generation) {
+                return Err(StartError::Cancelled.into());
+            }
+            let process = self.launch(spec, &launch.command)?;
+            slot.process = Some(process.clone());
+            process
+        };
+        match process.running.bring_up(launch.connection) {
+            Ok((connection, info, events)) => Ok(StartedEngine { process, connection, info, events }),
+            Err(cause) => {
+                process.running.step(RuntimeEvent::StartFailed);
+                process.running.stop();
+                // A stop that came first may not have seen the connection yet.
+                if let Some(connection) = process.connection() {
+                    self.connections.disconnect(connection, Duration::ZERO);
+                }
+                Err(StartFailure { cause, output: process.output() })
+            }
+        }
+    }
+
+    fn launch(&self, spec: &ManagedEngineSpec, command: &StartCommand) -> Result<ManagedEngineProcess, StartError> {
+        let failed = |error: io::Error| StartError::Launch(error.kind());
+        let mut child = ManagedChild::spawn(&environment::process(spec, PARENT_PORT_BRIDGE)).map_err(failed)?;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.take_stdin(), child.take_stdout(), child.take_stderr())
+        else {
+            return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
+        };
+        let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr })?;
+        // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
+        link.start(command)?;
+        let running = Arc::new(Running {
+            purpose: spec.bootstrap.purpose,
+            generation: spec.generation,
+            limits: spec.limits,
+            clock: Arc::clone(&self.clock),
+            connections: Arc::clone(&self.connections),
+            link,
+            pid: child.pid(),
+            child: Mutex::new(child),
+            connection: OnceLock::new(),
+            state: Mutex::new(RuntimeState::Starting),
+            stopped: Mutex::new(None),
+        });
+        let (host, lost_host) = (Arc::clone(&self.host), Arc::clone(&self.host));
+        let watched = Arc::downgrade(&running);
+        running.link.dispatch(
+            calls,
+            move |call| host.receive(call),
+            move || {
+                if let Some(running) = watched.upgrade() {
+                    running.pipe_closed(lost_host.as_ref());
+                }
+            },
+        );
+        Ok(ManagedEngineProcess { running })
+    }
+
+    /// Stops the engine of `purpose`, a start under way included. `None` when there was none.
+    pub fn stop(&self, purpose: EnginePurpose) -> Option<StopReport> {
+        let process = {
+            let mut slots = lock(&self.slots);
+            let slot = slots.get_mut(&purpose)?;
+            slot.wanted = None;
+            slot.process.clone()
+        };
+        process.map(|process| process.running.stop())
+    }
+
+    /// Stops every engine, all at the same time.
+    pub fn stop_all(&self) -> Vec<StopReport> {
+        thread::scope(|scope| {
+            let stopping = EnginePurpose::ALL.map(|purpose| scope.spawn(move || self.stop(purpose)));
+            stopping.into_iter().filter_map(|stopping| stopping.join().ok().flatten()).collect()
+        })
+    }
+}
+
+impl Drop for ManagedEngineSupervisor {
+    /// No engine outlives the supervisor that started it.
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

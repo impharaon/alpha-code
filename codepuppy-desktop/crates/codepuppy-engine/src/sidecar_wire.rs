@@ -275,6 +275,11 @@ impl StartCommand {
         })
     }
 
+    /// The secret values this command carries.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
+        std::iter::once(&self.password).chain(self.credentials.secrets())
+    }
+
     /// Attaches the launch documents. A Seatbelt fence needs a fence runtime; any other engine
     /// must not carry one.
     pub fn with_launch(mut self, launch: EngineLaunch) -> Result<StartCommand, StartRefusal> {
@@ -393,6 +398,11 @@ impl CredentialsTable {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The secret values, for keeping them out of what is retained or shown.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
+        self.entries.iter().map(|entry| &entry.value)
     }
 }
 
@@ -2179,4 +2189,4 @@ pub fn send_reply(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

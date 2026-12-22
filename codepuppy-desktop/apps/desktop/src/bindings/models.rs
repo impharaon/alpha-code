@@ -7,17 +7,21 @@ use codepuppy_contracts::entities::IdError;
 use codepuppy_contracts::models::{
     EngineModelFacts, EngineModelRef, ModelId, PreflightBlockReason, ProviderId, ReasoningVariantId, SendBlockReason,
 };
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_models::Snapshot as ModelsSnapshot;
 use codepuppy_models::catalog_wire::ProviderProtocol;
 use codepuppy_models::custom_providers::{
-    CustomModelEntryV1, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
+    CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError, CustomProvidersV1,
 };
+use codepuppy_models::recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
 use codepuppy_session::{
     Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
 };
 use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1};
-use feature_models::{ModelRow, Readiness, SendNotice, ViewProps};
+use feature_models::{
+    CustomProviderField, CustomProviderForm, EndpointProtocol, ModelRow, Readiness, RecoveryLink, SendNotice, ViewProps,
+};
 
 pub fn readiness(models: &ModelsSnapshot) -> Readiness {
     match models.engine.facts {
@@ -72,6 +76,7 @@ pub fn props(
         preedit,
         followup,
         notice: transient.or_else(|| key.and_then(|key| submission_notice(session, key))),
+        recovery: recovery(models),
         // The picker searches with the window's query; the shell adds it while it is open.
         picker: None,
     }
@@ -118,18 +123,29 @@ pub fn delete_backward(session: &mut SessionService, key: &DraftKey) -> Result<(
     session.apply(SessionCommand::EditDraft { key: key.clone(), text }).map(|_| ())
 }
 
-/// The model picker of the models domain's snapshot, filtered by the window's search text.
-pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::PickerProps {
-    use codepuppy_models::recovery::{ModelRecoveryAction, selected_recovery};
-    let recovery = models.selected_invalid.map(selected_recovery).and_then(|action| match action {
+/// What gets a blocked send going again, whichever predicate blocks it. A reason nothing on another
+/// page can change (an engine that is starting, a model that is gone) offers no way there.
+fn recovery(models: &ModelsSnapshot) -> Option<RecoveryLink> {
+    let action = match models.send_block? {
+        SendBlockReason::Selected(reason) => selected_recovery(reason),
+        SendBlockReason::Preflight(reason) => preflight_recovery(reason),
+        SendBlockReason::NoModel => return None,
+    };
+    match action {
         ModelRecoveryAction::ShowAccountState | ModelRecoveryAction::ShowExistingBillingEntry => {
-            Some(feature_models::RecoveryLink::OpenAccount)
+            Some(RecoveryLink::OpenAccount)
         }
         ModelRecoveryAction::PromptLoginKeepInput | ModelRecoveryAction::GuideLoginOrByokSetup => {
-            Some(feature_models::RecoveryLink::SignIn)
+            Some(RecoveryLink::SignIn)
         }
-        _ => None,
-    });
+        ModelRecoveryAction::KeepSelectionShowUnavailable
+        | ModelRecoveryAction::WaitForEngineFacts
+        | ModelRecoveryAction::KeepSelectionExplainUnregistered => None,
+    }
+}
+
+/// The model picker of the models domain's snapshot, filtered by the window's search text.
+pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::PickerProps {
     feature_models::PickerProps {
         readiness: readiness(models),
         rows: models
@@ -148,7 +164,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
         variant_choices: models.variant_choices.clone(),
         variant: models.variant.clone(),
         send_block: models.send_block,
-        recovery,
+        recovery: recovery(models),
         custom_providers: models
             .custom_providers
             .as_ref()
@@ -164,7 +180,79 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
                     .collect()
             })
             .unwrap_or_default(),
+        // What the window typed; the shell adds it.
+        form: None,
     }
+}
+
+/// The form that edits `entry`. Its stored key is not part of it: a blank key keeps that one.
+pub fn form_of(entry: &CustomProviderEntryV1) -> CustomProviderForm {
+    let models: Vec<&str> = entry.models.iter().map(|model| model.id.as_str()).collect();
+    CustomProviderForm {
+        editing: Some(entry.provider_id.clone()),
+        id: entry.provider_id.as_str().to_owned(),
+        name: entry.display_name.clone(),
+        protocol: match entry.protocol {
+            ProviderProtocol::OpenAiCompatible => EndpointProtocol::OpenAi,
+            ProviderProtocol::AnthropicCompatible => EndpointProtocol::Anthropic,
+        },
+        base_url: entry.base_url.clone(),
+        model: models.join(", "),
+        ..CustomProviderForm::default()
+    }
+}
+
+/// The key typed into `form`, if there is one.
+pub fn typed_key(form: &CustomProviderForm) -> Option<Redacted<String>> {
+    let typed = form.api_key.expose_secret().trim();
+    (!typed.is_empty()).then(|| Redacted::new(typed.to_owned()))
+}
+
+/// The field a refusal of the models domain is about.
+const fn refused_field(error: &CustomProviderError) -> CustomProviderField {
+    match error {
+        CustomProviderError::InvalidId
+        | CustomProviderError::ReservedId(_)
+        | CustomProviderError::DuplicateProvider(_)
+        | CustomProviderError::UnknownProvider(_)
+        | CustomProviderError::NotLoaded => CustomProviderField::Id,
+        CustomProviderError::MissingName => CustomProviderField::Name,
+        CustomProviderError::BaseUrl(_) => CustomProviderField::BaseUrl,
+        CustomProviderError::NoModels | CustomProviderError::DuplicateModel(_) => CustomProviderField::Model,
+    }
+}
+
+/// `list` with what `form` holds, and the endpoint it is about; or the field that is not admitted.
+/// What the form does not show stays as it is stored: the switch, the key and which models take
+/// images.
+pub fn list_with(
+    list: &CustomProvidersV1,
+    form: &CustomProviderForm,
+) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
+    let provider_id = ProviderId::new(form.id.trim()).map_err(|_| CustomProviderField::Id)?;
+    let stored = form.editing.as_ref().and_then(|editing| list.get(editing));
+    let mut models = Vec::new();
+    // Separated like in the published editor.
+    let typed = form.model.split(|c: char| matches!(c, ',' | '，') || c.is_whitespace());
+    for id in typed.filter(|id| !id.is_empty()) {
+        let id = ModelId::new(id).map_err(|_| CustomProviderField::Model)?;
+        let image_input = stored.and_then(|entry| entry.model(&id)).is_some_and(|model| model.image_input);
+        models.push(CustomModelEntryV1 { id, image_input });
+    }
+    let entry = CustomProviderEntryV1 {
+        provider_id: provider_id.clone(),
+        display_name: form.name.trim().to_owned(),
+        protocol: match form.protocol {
+            EndpointProtocol::OpenAi => ProviderProtocol::OpenAiCompatible,
+            EndpointProtocol::Anthropic => ProviderProtocol::AnthropicCompatible,
+        },
+        base_url: form.base_url.trim().to_owned(),
+        models,
+        enabled: stored.is_none_or(|entry| entry.enabled),
+        has_credential: stored.is_some_and(|entry| entry.has_credential),
+    };
+    let edit = if stored.is_some() { CustomProviderEdit::Replace(entry) } else { CustomProviderEdit::Add(entry) };
+    list.apply(edit).map(|next| (provider_id, next)).map_err(|error| refused_field(&error))
 }
 
 /// Why a stored custom endpoint document cannot become the models domain's list.

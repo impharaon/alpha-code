@@ -14,6 +14,7 @@ use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId, ReasoningVariantId,
 };
+use codepuppy_contracts::primitives::LeaseGeneration;
 
 use crate::catalog_wire::{ModelTraitsIndex, PlatformCatalogV4, assemble_model_catalog, model_traits_index};
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
@@ -81,6 +82,8 @@ pub struct ModelsService {
     traits: ModelTraitsIndex,
     custom: Option<CustomProvidersV1>,
     requested_variant: Option<ReasoningVariantId>,
+    /// The engine that had read the endpoint list before the user last changed what an endpoint is.
+    outdated_engine: Option<LeaseGeneration>,
     snapshot: Snapshot,
 }
 
@@ -94,12 +97,24 @@ impl ModelsService {
             traits: ModelTraitsIndex::default(),
             custom: None,
             requested_variant: None,
+            outdated_engine: None,
             snapshot: Snapshot::initial(account_epoch),
         }
     }
 
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
+    }
+
+    /// A changed endpoint list was saved while `engine`, if any, had started: an engine reads the list
+    /// when it starts, so this one goes on with the endpoints as they were.
+    pub const fn endpoints_saved_after(&mut self, engine: Option<LeaseGeneration>) {
+        self.outdated_engine = engine;
+    }
+
+    /// The engine that does not know the custom endpoints as they are now. A later one does.
+    pub const fn outdated_engine(&self) -> Option<LeaseGeneration> {
+        self.outdated_engine
     }
 
     /// The current facts resolved for one explicit choice and requested variant, read-only. Windows

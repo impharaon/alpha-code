@@ -382,6 +382,17 @@ fn an_unconfirmed_rejection_is_recorded_and_only_its_replay_settles_the_request(
 }
 
 #[test]
+fn a_withdrawn_request_can_no_longer_be_decided_and_nothing_is_replied() {
+    let (ports, clock) = (Recorder::default(), clock());
+    let mut service = shown(&ports, &clock);
+    assert_eq!(service.handle(Command::Withdrawn(request("per_1")), &ports, &clock), Ok(None));
+    assert_eq!(decide(&mut service, &ports, &clock, project(), "dec_1"), Err(DomainError::UnknownRequest));
+    let reject = Command::Reject { request: request("per_1"), fence: fence(1) };
+    assert_eq!(service.handle(reject, &ports, &clock), Err(DomainError::UnknownRequest));
+    assert!(ports.calls().is_empty(), "neither a rule nor a reply: {:?}", ports.calls());
+}
+
+#[test]
 fn a_new_identity_clears_awaiting_decisions() {
     let (ports, clock) = (Recorder::with(Fault::ReplyAmbiguous), clock());
     let mut service = shown(&ports, &clock);

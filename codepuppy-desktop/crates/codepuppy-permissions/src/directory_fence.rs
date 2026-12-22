@@ -74,6 +74,25 @@ impl ProtectedRoots {
         })
     }
 
+    /// Where `path`, a real path, stands under a fence that opens `writable`. A root opened inside a
+    /// protected one, as the engine's own storage in the data root, is writable; `.git` internals
+    /// never are.
+    pub fn standing(&self, path: &str, writable: &[CanonicalDirectory]) -> WriteStanding {
+        let nearest = |roots: &[CanonicalDirectory]| {
+            roots.iter().map(CanonicalDirectory::as_str).filter(|root| path_within(path, root)).map(str::len).max()
+        };
+        let (open, closed) = (nearest(writable), nearest(&self.roots));
+        if Self::git_internal(path) || (closed.is_some() && closed > open) {
+            WriteStanding::Protected
+        } else if open.is_some() {
+            WriteStanding::Writable
+        } else if self.roots.iter().any(|root| path_within(root.as_str(), path)) {
+            WriteStanding::AroundProtected
+        } else {
+            WriteStanding::Outside
+        }
+    }
+
     /// True when granting `target` would let fenced code write a protected location: the target
     /// is flagged, lies inside `.git` (the directory itself, `hooks`, `config`), or lies inside or
     /// above a protected root.
@@ -84,6 +103,18 @@ impl ProtectedRoots {
             || Self::git_internal(&target.requested_path)
             || self.roots.iter().any(|root| path_within(dir, root.as_str()) || path_within(root.as_str(), dir))
     }
+}
+
+/// Where a path stands under the fence of a running engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WriteStanding {
+    Writable,
+    /// Inside a protected location; no answer opens it.
+    Protected,
+    /// It holds a protected location, as the user's home does: granting it would open that one too.
+    AroundProtected,
+    /// The fence keeps it closed until the user grants it.
+    Outside,
 }
 
 /// The fence, the folder-rule store and the file-system identity check.
@@ -124,6 +155,45 @@ pub struct DirectoryWriteDecision<'a> {
     pub facts: &'a ApprovalFacts,
     pub scope: &'a ApprovalScope,
     pub fence: &'a EpochFence,
+}
+
+/// How a directory-write decision ended, in the words of the V1 card (`DirectoryWriteApprovalResult`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectoryWriteApprovalResult {
+    Granted,
+    /// The request is no longer waiting: answered elsewhere, timed out, or of an earlier identity.
+    Expired,
+    /// The directory, or what the card stated about it, is not what the user saw.
+    Conflict,
+    NoFence,
+    Failed(DirectoryWriteFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectoryWriteFailure {
+    /// A protected location; no answer opens it.
+    Protected,
+    /// The grant, its rule or the reply did not take hold. The same decision can be made again.
+    GrantFailed,
+}
+
+impl DirectoryWriteApprovalResult {
+    pub fn of(decided: &Result<ApprovalReceipt, DomainError>) -> Self {
+        match decided {
+            Ok(_) => Self::Granted,
+            Err(DomainError::UnknownRequest | DomainError::StaleFence) => Self::Expired,
+            Err(
+                DomainError::FingerprintMismatch
+                | DomainError::TargetUnavailable
+                | DomainError::NotADirectoryTarget
+                | DomainError::DecisionReused
+                | DomainError::DecisionPendingReconciliation,
+            ) => Self::Conflict,
+            Err(DomainError::NoFence) => Self::NoFence,
+            Err(DomainError::ProtectedTarget) => Self::Failed(DirectoryWriteFailure::Protected),
+            Err(_) => Self::Failed(DirectoryWriteFailure::GrantFailed),
+        }
+    }
 }
 
 fn verify_identity(shown: &DirectoryTargetIdentity, directory: &dyn DirectoryApprovalPorts) -> Result<(), DomainError> {
@@ -168,7 +238,12 @@ impl PermissionsService {
         if !replaying {
             match directory.grant_fence_directory(&shown.canonical_dir, decision.fence) {
                 Ok(()) => {}
-                Err(MutationFailure::Definite { .. }) => return Err(DomainError::FenceGrantFailed),
+                Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                    return Err(DomainError::NoFence);
+                }
+                Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
+                    return Err(DomainError::FenceGrantFailed);
+                }
                 Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
             }
             if is_persistent(decision.scope)

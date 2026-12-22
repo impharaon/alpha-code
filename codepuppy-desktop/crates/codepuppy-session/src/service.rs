@@ -152,6 +152,12 @@ impl SessionService {
             }
             Command::AdmissionSettled { message_id, admission } => self.settle(&message_id, admission)?,
             Command::AttachToDraft { key, attachment, content } => self.attach(key, attachment, content),
+            Command::AttachUnread { key, attachment } => {
+                let url = attachment.url.clone();
+                self.attach(key.clone(), attachment, None);
+                self.snapshot.media.set_reading(&key, &url, true);
+            }
+            Command::AttachmentRead { key, url, content } => self.attachment_read(&key, &url, content),
             Command::RemoveDraftAttachment { key, url } => {
                 self.edit_draft(key, |draft| draft.attachments.retain(|attachment| attachment.url != url));
             }
@@ -353,7 +359,8 @@ impl SessionService {
     }
 
     /// The new-chat slot `slot` became `session`: the submissions sent to that session from the
-    /// slot now belong to the session's own draft.
+    /// slot now belong to the session's own draft, and so does what was typed and attached there
+    /// since, with the transcripts under way.
     pub fn bind_submissions(&mut self, slot: &DraftKey, session: &SessionId) {
         let bound = DraftKey { session: Some(session.clone()), ..slot.clone() };
         for record in self.snapshot.submissions.values_mut() {
@@ -363,7 +370,13 @@ impl SessionService {
         }
         let follows = self.snapshot.latest_submission(slot).is_some_and(|record| record.key == bound);
         if follows && let Some(latest) = self.snapshot.latest.remove(slot) {
-            self.snapshot.latest.insert(bound, latest);
+            self.snapshot.latest.insert(bound.clone(), latest);
+        }
+        if !self.snapshot.drafts.contains_key(&bound)
+            && let Some(draft) = self.snapshot.drafts.remove(slot)
+        {
+            self.snapshot.media.rebind(slot, &bound);
+            self.snapshot.drafts.insert(bound, draft);
         }
     }
 
@@ -379,18 +392,32 @@ impl SessionService {
     /// Adds a file to the draft; an audio or video file with its digest starts or joins its
     /// transcript prefetch at once.
     fn attach(&mut self, key: DraftKey, attachment: AttachmentRef, content: Option<Sha256Digest>) {
-        let label = attachment.filename.clone().unwrap_or_else(|| attachment.url.clone());
-        let media = classify_attachment(&label, &attachment.mime).media();
         let url = attachment.url.clone();
         self.edit_draft(key.clone(), |draft| {
             if !draft.attachments.iter().any(|existing| existing.url == attachment.url) {
                 draft.attachments.push(attachment);
             }
         });
-        if let (Some(kind), Some(digest)) = (media, content)
-            && let Some(effect) = self.snapshot.media.attach(&key, &url, kind, digest)
-        {
-            self.effects.push(SessionEffect::Prefetch(effect));
+        self.content_known(&key, &url, content);
+    }
+
+    /// The file `url` a draft waits for was read. The draft may have moved from the new-chat slot
+    /// `asked` to the session that slot became.
+    fn attachment_read(&mut self, asked: &DraftKey, url: &str, content: Option<Sha256Digest>) {
+        let Some(key) = self.snapshot.media.reading_draft(asked, url) else { return };
+        self.snapshot.media.set_reading(&key, url, false);
+        self.content_known(&key, url, content);
+    }
+
+    /// Starts or joins the transcript of an audio or video file whose digest is known.
+    fn content_known(&mut self, key: &DraftKey, url: &str, content: Option<Sha256Digest>) {
+        let held = self.snapshot.drafts.get(key);
+        let media = held
+            .and_then(|draft| draft.attachments.iter().find(|held| held.url == url))
+            .and_then(|held| classify_attachment(held.filename.as_deref().unwrap_or(&held.url), &held.mime).media());
+        if let (Some(kind), Some(digest)) = (media, content) {
+            let effects = self.snapshot.media.attach(key, url, kind, digest);
+            self.effects.extend(effects.into_iter().map(SessionEffect::Prefetch));
         }
     }
 

@@ -5,12 +5,20 @@
 //! parses each proxy request head, binds it to a live lease by its bearer token, reads legacy
 //! IPv4 spellings as the address they name, refuses non-public destinations, and asks the [`EgressDecisionPort`] (the egress
 //! policy owner) whether a destination is admitted. It also keeps the registry of open tunnels
-//! so revoking a lease, switching account or retiring an engine generation tears down every
-//! tunnel it admitted. Socket I/O and DNS belong to the caller that owns the listener.
+//! with their sockets, so revoking a lease, switching account or retiring an engine generation
+//! closes every tunnel it admitted at once.
+//!
+//! [`LoopbackEgressServer`] serves one [`EgressProxyHost`] on a port of `127.0.0.1`: it reads the
+//! request head, holds the connection while the user decides, dials through an [`EgressDialer`]
+//! and copies the bytes of the tunnel. DNS happens in the dialer, and only for a destination that
+//! is admitted already.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PackageId};
 use codepuppy_contracts::primitives::{LeaseId, Redacted, Sha256Digest};
@@ -560,7 +568,7 @@ pub struct PluginMcpBinding {
     pub minted: MintedLease,
     /// False when the existing binding was returned unchanged (no second instance).
     pub fresh: bool,
-    /// Tunnels of the superseded binding that must be torn down now.
+    /// Tunnels of the superseded binding; their sockets are closed.
     pub teardown: Vec<TunnelId>,
 }
 
@@ -601,19 +609,77 @@ pub enum EgressDenyReason {
     Unregistered,
     Undeclared,
     UserDenied,
+    /// Nobody decided before the approval deadline.
+    ApprovalTimeout,
+    /// The user could not be asked.
+    ApprovalUnavailable,
 }
 
 /// The egress policy's answer for one destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EgressDecision {
+    /// This destination is authorised by name: a built-in endpoint, a remembered site or an answer.
     Allow,
-    Deny { reason: EgressDenyReason },
-    NeedsApproval { host: String, port: u16 },
+    /// Nobody authorised this destination; a policy that lets any public address through does. Only
+    /// addresses that resolve public are dialled.
+    AllowPublic,
+    Deny {
+        reason: EgressDenyReason,
+    },
+    NeedsApproval {
+        host: String,
+        port: u16,
+    },
 }
 
-/// The egress policy owner (`codepuppy-permissions`).
+/// The egress policy owner (`codepuppy-permissions`). Called on the threads of the connections.
 pub trait EgressDecisionPort: Send + Sync {
+    /// Decides without waiting. Also asked again about a tunnel that is about to open or is open.
     fn decide(&self, context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision;
+
+    /// Asks the user about a destination [`Self::decide`] holds back and returns the decision. It may
+    /// block this connection until its own deadline and ends once `waiting` turns false: nobody waits
+    /// for the answer any more. An answer that never came is a refusal.
+    fn await_decision(
+        &self,
+        _context: &EgressRequestContext,
+        _target: &EgressTarget,
+        _waiting: &dyn Fn() -> bool,
+    ) -> EgressDecision {
+        EgressDecision::Deny { reason: EgressDenyReason::Unregistered }
+    }
+
+    /// The tunnel to `target` opens now, for the policy's own records.
+    fn opened(&self, _context: &EgressRequestContext, _target: &EgressTarget, _scope: DialScope) {}
+}
+
+/// Whether the policy still admits what was admitted as `scope`. A destination whose own
+/// authorisation ended is not carried on under the public one: it may have been dialled privately.
+fn still_admits(
+    decisions: &dyn EgressDecisionPort,
+    context: &EgressRequestContext,
+    target: &EgressTarget,
+    scope: DialScope,
+) -> bool {
+    match scope {
+        DialScope::OwnLoopback => true,
+        DialScope::Authorized => decisions.decide(context, target) == EgressDecision::Allow,
+        DialScope::PublicOnly => {
+            matches!(decisions.decide(context, target), EgressDecision::Allow | EgressDecision::AllowPublic)
+        }
+    }
+}
+
+/// Which addresses an admitted destination may be dialled at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DialScope {
+    /// The plugin MCP server's own endpoint: this machine, without DNS.
+    OwnLoopback,
+    /// The user or the product authorised this name, wherever its DNS answer points (a company host
+    /// behind a VPN resolves to a private address).
+    Authorized,
+    /// Every address the name resolves to is public, and only those are dialled.
+    PublicOnly,
 }
 
 /// Why the gate refused a request. `status` is the HTTP status the proxy answers with.
@@ -626,6 +692,8 @@ pub enum GateRefusal {
     NonPublicDestination,
     OutsideBinding,
     Policy(EgressDenyReason),
+    /// The lease ended while the connection was being decided or dialled.
+    LeaseRevoked,
 }
 
 impl GateRefusal {
@@ -636,7 +704,7 @@ impl GateRefusal {
             Self::Malformed(_) => 400,
             Self::MethodNotConnect => 405,
             Self::ProxyAuthRequired | Self::InvalidProxyCredential => 407,
-            Self::NonPublicDestination | Self::OutsideBinding | Self::Policy(_) => 403,
+            Self::NonPublicDestination | Self::OutsideBinding | Self::Policy(_) | Self::LeaseRevoked => 403,
         }
     }
 }
@@ -648,6 +716,7 @@ pub enum GateVerdict {
     Tunnel {
         lease: LeaseId,
         target: EgressTarget,
+        scope: DialScope,
     },
     /// Forward the clear request to the lease's own loopback MCP endpoint.
     ForwardPluginMcp {
@@ -670,10 +739,21 @@ struct LeaseRecord {
     scope: LeaseScope,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct TunnelRecord {
     lease: LeaseId,
     target: EgressTarget,
+    scope: DialScope,
+    /// Handles of the sockets that carry the tunnel; empty when its bytes are copied elsewhere.
+    sockets: Vec<TcpStream>,
+}
+
+/// Ends both directions of every socket; a thread blocked on one of them returns at once. A socket
+/// that is closed already has nothing left to end.
+fn close_sockets(sockets: &[TcpStream]) {
+    for socket in sockets {
+        socket.shutdown(Shutdown::Both).ok();
+    }
 }
 
 #[derive(Debug)]
@@ -694,7 +774,8 @@ impl HostState {
         Ok(MintedLease { lease, token })
     }
 
-    /// Removes the leases matching `retire` and returns every tunnel they admitted.
+    /// Removes the leases matching `retire`, closes the sockets of every tunnel they admitted and
+    /// returns those tunnels.
     fn revoke_where(&mut self, retire: impl Fn(LeaseId, &LeaseRecord) -> bool) -> Vec<TunnelId> {
         let retired: Vec<LeaseId> =
             self.leases.iter().filter(|(lease, record)| retire(**lease, record)).map(|(lease, _)| *lease).collect();
@@ -708,9 +789,21 @@ impl HostState {
             .map(|(tunnel, _)| *tunnel)
             .collect();
         for tunnel in &teardown {
-            self.tunnels.remove(tunnel);
+            self.close(*tunnel);
         }
         teardown
+    }
+
+    /// Forgets a tunnel and closes its sockets. Returns whether it was still registered.
+    fn close(&mut self, tunnel: TunnelId) -> bool {
+        let Some(record) = self.tunnels.remove(&tunnel) else { return false };
+        close_sockets(&record.sockets);
+        true
+    }
+
+    /// The fence of `lease`, while it is live.
+    fn live_fence(&self, lease: LeaseId) -> Option<ProxyFence> {
+        self.leases.get(&lease).map(|record| record.fence).filter(|fence| *fence == self.fence)
     }
 
     /// Finds the lease of `token`, comparing against every live lease without an early exit.
@@ -844,7 +937,7 @@ impl EgressProxyHost {
             }
             (LeaseScope::PluginMcp { endpoint, .. }, ProxyRequestForm::Connect) => {
                 if endpoint.admits_tunnel(&target) {
-                    GateVerdict::Tunnel { lease, target }
+                    GateVerdict::Tunnel { lease, target, scope: DialScope::OwnLoopback }
                 } else {
                     GateVerdict::Refuse(GateRefusal::OutsideBinding)
                 }
@@ -857,31 +950,77 @@ impl EgressProxyHost {
                     return GateVerdict::Refuse(GateRefusal::NonPublicDestination);
                 }
                 let context = EgressRequestContext { lease, fence: record.fence };
-                match decisions.decide(&context, &target) {
-                    EgressDecision::Allow => GateVerdict::Tunnel { lease, target },
-                    EgressDecision::Deny { reason } => GateVerdict::Refuse(GateRefusal::Policy(reason)),
-                    EgressDecision::NeedsApproval { host, port } => GateVerdict::AwaitApproval { lease, host, port },
-                }
+                Self::decided(lease, target.clone(), decisions.decide(&context, &target))
             }
+        }
+    }
+
+    /// What a policy decision means for the connection of an engine lease.
+    fn decided(lease: LeaseId, target: EgressTarget, decision: EgressDecision) -> GateVerdict {
+        match decision {
+            EgressDecision::Allow => GateVerdict::Tunnel { lease, target, scope: DialScope::Authorized },
+            EgressDecision::AllowPublic => GateVerdict::Tunnel { lease, target, scope: DialScope::PublicOnly },
+            EgressDecision::Deny { reason } => GateVerdict::Refuse(GateRefusal::Policy(reason)),
+            EgressDecision::NeedsApproval { host, port } => GateVerdict::AwaitApproval { lease, host, port },
         }
     }
 
     /// Registers an open tunnel; refused once its lease is no longer live.
     pub fn open_tunnel(&self, lease: LeaseId, target: &EgressTarget) -> Result<TunnelId, ProxyBindError> {
+        self.open_tunnel_over(lease, target, DialScope::Authorized, Vec::new())
+    }
+
+    /// [`Self::open_tunnel`] for a tunnel carried by `sockets`: they are closed at the moment the
+    /// tunnel is revoked.
+    pub fn open_tunnel_over(
+        &self,
+        lease: LeaseId,
+        target: &EgressTarget,
+        scope: DialScope,
+        sockets: Vec<TcpStream>,
+    ) -> Result<TunnelId, ProxyBindError> {
         let mut state = lock(&self.state);
-        let live = state.leases.get(&lease).is_some_and(|record| record.fence == state.fence);
-        if !live {
+        if state.live_fence(lease).is_none() {
             return Err(ProxyBindError::LeaseNotLive);
         }
         state.next_tunnel = state.next_tunnel.saturating_add(1);
         let tunnel = TunnelId(state.next_tunnel);
-        state.tunnels.insert(tunnel, TunnelRecord { lease, target: target.clone() });
+        state.tunnels.insert(tunnel, TunnelRecord { lease, target: target.clone(), scope, sockets });
         Ok(tunnel)
     }
 
-    /// Forgets a tunnel that closed by itself. Returns whether it was still registered.
+    /// Ends one tunnel. Returns whether it was still registered.
     pub fn close_tunnel(&self, tunnel: TunnelId) -> bool {
-        lock(&self.state).tunnels.remove(&tunnel).is_some()
+        lock(&self.state).close(tunnel)
+    }
+
+    /// Asks the policy again about every open tunnel of an engine lease and closes those it no longer
+    /// admits, as after a site was removed. Returns the closed tunnels.
+    pub fn close_refused(&self, decisions: &dyn EgressDecisionPort) -> Vec<TunnelId> {
+        let open: Vec<(TunnelId, EgressRequestContext, EgressTarget, DialScope)> = {
+            let state = lock(&self.state);
+            let context = |lease: LeaseId| {
+                let record = state.leases.get(&lease).filter(|record| record.scope == LeaseScope::Engine)?;
+                Some(EgressRequestContext { lease, fence: record.fence })
+            };
+            let tunnels = state.tunnels.iter();
+            tunnels
+                .filter_map(|(id, tunnel)| Some((*id, context(tunnel.lease)?, tunnel.target.clone(), tunnel.scope)))
+                .collect()
+        };
+        // The policy is asked without the lock: it may hold its own while it calls the proxy.
+        let refused: Vec<TunnelId> = open
+            .into_iter()
+            .filter(|(_, context, target, scope)| !still_admits(decisions, context, target, *scope))
+            .map(|(tunnel, ..)| tunnel)
+            .collect();
+        let mut state = lock(&self.state);
+        refused.into_iter().filter(|tunnel| state.close(*tunnel)).collect()
+    }
+
+    /// The fence of `lease`, while it is live.
+    fn live_fence(&self, lease: LeaseId) -> Option<ProxyFence> {
+        lock(&self.state).live_fence(lease)
     }
 
     /// Whether the I/O pump of `tunnel` may keep copying bytes.
@@ -898,7 +1037,7 @@ impl EgressProxyHost {
             .collect()
     }
 
-    /// Revokes one lease; the returned tunnels must be torn down now.
+    /// Revokes one lease and closes its tunnels, which are returned.
     pub fn revoke_lease(&self, lease: LeaseId) -> Vec<TunnelId> {
         lock(&self.state).revoke_where(|candidate, _| candidate == lease)
     }
@@ -915,12 +1054,916 @@ impl EgressProxyHost {
     }
 
     /// Moves to a new account epoch or engine generation: every lease minted under another
-    /// fence is revoked atomically and its tunnels are returned for teardown.
+    /// fence is revoked atomically and its tunnels are closed and returned.
     pub fn advance_fence(&self, fence: ProxyFence) -> Vec<TunnelId> {
         let mut state = lock(&self.state);
         state.fence = fence;
         state.revoke_where(|_, record| record.fence != fence)
     }
+}
+
+// ── the loopback server ────────────────────────────────────────────────────────────────────
+
+const PROXY_AGENT: &str = "codepuppy-egress-policy";
+const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: codepuppy-egress-policy\r\n\r\n";
+/// Largest response head of a plugin MCP server.
+const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
+const COPY_BUFFER_BYTES: usize = 16 * 1024;
+/// How long a refused connection stays open so its reader receives the refusal.
+const FAREWELL: Duration = Duration::from_secs(1);
+/// How long one address of several may take before the next one is tried.
+const QUICK_CONNECT: Duration = Duration::from_millis(300);
+/// The pause after a failed accept (no free file handles), so it is not retried in a busy loop.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// Headers of a forwarded request that belong to the proxy or to this one connection.
+const PROXY_HEADERS: [&str; 7] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-authorization",
+    "proxy-connection",
+    "codepuppy-mcp-sse-endpoint",
+];
+
+/// Why an admitted destination was not reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DialFailure {
+    #[error("the name does not resolve")]
+    Unresolved,
+    #[error("the destination is not a public address")]
+    NonPublic,
+    #[error("the connection was refused or the host is unreachable")]
+    Unreachable,
+    #[error("the connection timed out")]
+    TimedOut,
+}
+
+impl DialFailure {
+    /// The HTTP status the proxy answers with; clients drop the body, so the layers differ here.
+    pub const fn status(&self) -> u16 {
+        match self {
+            Self::NonPublic => 403,
+            Self::Unresolved => 503,
+            Self::Unreachable => 502,
+            Self::TimedOut => 504,
+        }
+    }
+}
+
+/// Connects to an admitted destination.
+pub trait EgressDialer: Send + Sync {
+    /// Connects within `within`, to no address `scope` excludes.
+    fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure>;
+}
+
+/// Resolves names with the system resolver and connects directly.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectDialer;
+
+impl EgressDialer for DirectDialer {
+    fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+        let deadline = Instant::now() + within;
+        let addresses = match &target.host {
+            EgressHost::Ipv4(address) => vec![SocketAddr::from((*address, target.port))],
+            EgressHost::Ipv6(address) => vec![SocketAddr::from((*address, target.port))],
+            EgressHost::Name(name) if name == "localhost" => {
+                vec![(Ipv6Addr::LOCALHOST, target.port).into(), (Ipv4Addr::LOCALHOST, target.port).into()]
+            }
+            EgressHost::Name(name) => resolve(name, target.port, within)?,
+        };
+        check_addresses(&target.host, scope, &addresses)?;
+        connect_any(&addresses, deadline)
+    }
+}
+
+/// Refuses the addresses `scope` excludes: one private address among public ones refuses them all,
+/// because the name's owner chooses which of them answers.
+fn check_addresses(host: &EgressHost, scope: DialScope, addresses: &[SocketAddr]) -> Result<(), DialFailure> {
+    let refused = match scope {
+        DialScope::OwnLoopback => !addresses.iter().all(|address| address.ip().is_loopback()),
+        DialScope::Authorized => host.is_non_public(),
+        DialScope::PublicOnly => host.is_non_public() || addresses.iter().any(|address| is_non_public_ip(address.ip())),
+    };
+    if refused { Err(DialFailure::NonPublic) } else { Ok(()) }
+}
+
+/// Resolves on a thread of its own: the system resolver has no deadline.
+fn resolve(name: &str, port: u16, within: Duration) -> Result<Vec<SocketAddr>, DialFailure> {
+    let (answer, answered) = mpsc::sync_channel(1);
+    let name = name.to_owned();
+    let lookup = move || {
+        let found = (name.as_str(), port).to_socket_addrs().map(Iterator::collect::<Vec<SocketAddr>>);
+        // Nobody listens any more once the deadline has passed.
+        answer.send(found.unwrap_or_default()).ok();
+    };
+    thread::Builder::new().name("egress-resolve".into()).spawn(lookup).map_err(|_| DialFailure::Unresolved)?;
+    match answered.recv_timeout(within) {
+        Ok(found) if !found.is_empty() => Ok(found),
+        Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(DialFailure::Unresolved),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(DialFailure::TimedOut),
+    }
+}
+
+/// Connects to the first address that answers. Every address gets a short try, so a family without a
+/// route does not hold up the other; those that were only slow then share the time that is left.
+fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, DialFailure> {
+    let mut candidates = addresses.to_vec();
+    let mut short = candidates.len() > 1;
+    let mut failure = DialFailure::Unreachable;
+    while !candidates.is_empty() {
+        let mut slow = Vec::new();
+        for (index, address) in candidates.iter().enumerate() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let share = left / u32::try_from(candidates.len() - index).unwrap_or(u32::MAX);
+            let wait = if short { left.min(QUICK_CONNECT) } else { share };
+            if wait.is_zero() {
+                return Err(DialFailure::TimedOut);
+            }
+            match TcpStream::connect_timeout(address, wait) {
+                Ok(stream) => return Ok(stream),
+                Err(error) if timed_out(&error) => {
+                    failure = DialFailure::TimedOut;
+                    slow.push(*address);
+                }
+                Err(_) => {}
+            }
+        }
+        candidates = if short { slow } else { Vec::new() };
+        short = false;
+    }
+    Err(failure)
+}
+
+fn timed_out(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+/// The deadlines of the server. A tunnel that has answered once may stay idle for as long as its ends
+/// like; revoking it closes it at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EgressServerLimits {
+    /// Until the request head is complete.
+    pub head: Duration,
+    /// Until the destination is connected, its DNS answer included. The user's decision is not.
+    pub dial: Duration,
+    /// Until the destination sends its first byte after the client began a TLS handshake.
+    pub tls_silence: Duration,
+}
+
+impl Default for EgressServerLimits {
+    fn default() -> Self {
+        Self { head: Duration::from_secs(60), dial: Duration::from_secs(10), tls_silence: Duration::from_secs(15) }
+    }
+}
+
+/// The connections of one server.
+#[derive(Default)]
+struct OpenConnections {
+    /// False once the port is released.
+    listening: bool,
+    stopping: bool,
+    next: u64,
+    sockets: BTreeMap<u64, Vec<TcpStream>>,
+}
+
+struct ServerState {
+    proxy: Arc<EgressProxyHost>,
+    decisions: Arc<dyn EgressDecisionPort>,
+    dialer: Arc<dyn EgressDialer>,
+    limits: EgressServerLimits,
+    open: Mutex<OpenConnections>,
+    /// A connection or the listener ended.
+    ended: Condvar,
+}
+
+/// Serves an [`EgressProxyHost`] on a port of `127.0.0.1`. Dropping it stops it.
+pub struct LoopbackEgressServer {
+    port: u16,
+    state: Arc<ServerState>,
+}
+
+impl std::fmt::Debug for LoopbackEgressServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let open = self.state.open();
+        f.debug_struct("LoopbackEgressServer")
+            .field("port", &self.port)
+            .field("listening", &open.listening)
+            .field("connections", &open.sockets.len())
+            .finish()
+    }
+}
+
+impl LoopbackEgressServer {
+    /// Binds a free port of `127.0.0.1` and accepts connections from now on.
+    pub fn start(
+        proxy: Arc<EgressProxyHost>,
+        decisions: Arc<dyn EgressDecisionPort>,
+        dialer: Arc<dyn EgressDialer>,
+        limits: EgressServerLimits,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let open = Mutex::new(OpenConnections { listening: true, ..OpenConnections::default() });
+        let state = Arc::new(ServerState { proxy, decisions, dialer, limits, open, ended: Condvar::new() });
+        let accepting = Arc::clone(&state);
+        thread::Builder::new().name("egress-accept".into()).spawn(move || accepting.accept(listener))?;
+        Ok(Self { port, state })
+    }
+
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Releases the port and closes every connection. Returns whether all of it ended within `within`;
+    /// what has not (a connection attempt under way) ends by itself at its own deadline and carries
+    /// nothing.
+    pub fn stop(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        self.begin_stop();
+        let mut open = self.state.open();
+        while open.listening || !open.sockets.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            open = self.state.ended.wait_timeout(open, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+
+    fn begin_stop(&self) {
+        let listening = {
+            let mut open = self.state.open();
+            open.stopping = true;
+            open.sockets.values().for_each(|sockets| close_sockets(sockets));
+            open.listening
+        };
+        if listening {
+            // Wakes the blocked accept. A failure means that the listener has gone already.
+            TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), FAREWELL).ok();
+        }
+    }
+}
+
+impl Drop for LoopbackEgressServer {
+    fn drop(&mut self) {
+        self.begin_stop();
+    }
+}
+
+/// One accepted connection: its sockets are closed when the server stops, and its end is noted.
+struct Connection {
+    state: Arc<ServerState>,
+    id: u64,
+}
+
+impl Connection {
+    /// Lets the server close `socket`. False when it is stopping.
+    fn hold(&self, socket: &TcpStream) -> bool {
+        let Ok(handle) = socket.try_clone() else { return false };
+        let mut open = self.state.open();
+        if open.stopping {
+            return false;
+        }
+        open.sockets.entry(self.id).or_default().push(handle);
+        true
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.state.open().sockets.remove(&self.id);
+        self.state.ended.notify_all();
+    }
+}
+
+/// A registered tunnel, ended with the connection that carries it.
+struct OpenTunnel<'a> {
+    proxy: &'a EgressProxyHost,
+    tunnel: TunnelId,
+}
+
+impl Drop for OpenTunnel<'_> {
+    fn drop(&mut self) {
+        self.proxy.close_tunnel(self.tunnel);
+    }
+}
+
+impl ServerState {
+    fn open(&self) -> MutexGuard<'_, OpenConnections> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn accept(self: Arc<Self>, listener: TcpListener) {
+        for client in listener.incoming() {
+            if self.open().stopping {
+                break;
+            }
+            match client {
+                Ok(client) => self.begin(client),
+                Err(_) => thread::sleep(ACCEPT_RETRY),
+            }
+        }
+        drop(listener);
+        self.open().listening = false;
+        self.ended.notify_all();
+    }
+
+    /// Serves `client` on a thread of its own. Without one the connection closes.
+    fn begin(self: &Arc<Self>, client: TcpStream) {
+        let id = {
+            let mut open = self.open();
+            open.next = open.next.saturating_add(1);
+            let id = open.next;
+            open.sockets.insert(id, Vec::new());
+            id
+        };
+        let connection = Connection { state: Arc::clone(self), id };
+        if !connection.hold(&client) {
+            return;
+        }
+        let serve = move || connection.state.serve(&connection, &client);
+        thread::Builder::new().name("egress-connection".into()).spawn(serve).ok();
+    }
+
+    fn serve(&self, connection: &Connection, client: &TcpStream) {
+        client.set_nodelay(true).ok();
+        let mut received = Vec::new();
+        let deadline = Instant::now() + self.limits.head;
+        read_head(client, &mut received, MAX_REQUEST_HEAD_BYTES, Some(deadline)).ok();
+        if received.is_empty() {
+            return;
+        }
+        let head = match parse_request_head(&received) {
+            Ok(head) => head,
+            Err(error) => return refuse(client, "the request", GateRefusal::Malformed(error)),
+        };
+        let (raw_head, early) = received.split_at(head.head_length);
+        let mut verdict = self.proxy.authorize(&head, self.decisions.as_ref());
+        if let GateVerdict::AwaitApproval { lease, .. } = verdict {
+            verdict = self.await_approval(client, lease, &head.target);
+        }
+        match verdict {
+            GateVerdict::Tunnel { lease, target, scope } => {
+                self.tunnel(connection, client, (lease, &target, scope), early);
+            }
+            GateVerdict::ForwardPluginMcp { lease, target } => {
+                self.forward(connection, client, (lease, &target), &head.form, raw_head, early);
+            }
+            // Asked and still undecided.
+            GateVerdict::AwaitApproval { .. } => {
+                let refusal = GateRefusal::Policy(EgressDenyReason::ApprovalUnavailable);
+                refuse(client, &head.target.authority(), refusal);
+            }
+            GateVerdict::Refuse(refusal) => refuse(client, &head.target.authority(), refusal),
+        }
+    }
+
+    /// Holds the connection while the user decides about `target`.
+    fn await_approval(&self, client: &TcpStream, lease: LeaseId, target: &EgressTarget) -> GateVerdict {
+        let Some(fence) = self.proxy.live_fence(lease) else {
+            return GateVerdict::Refuse(GateRefusal::LeaseRevoked);
+        };
+        let waiting = || !self.open().stopping && self.proxy.live_fence(lease).is_some() && still_open(client);
+        let decision = self.decisions.await_decision(&EgressRequestContext { lease, fence }, target, &waiting);
+        EgressProxyHost::decided(lease, target.clone(), decision)
+    }
+
+    /// Dials the destination and registers the connection under its lease.
+    fn dial(
+        &self,
+        connection: &Connection,
+        client: &TcpStream,
+        lease: LeaseId,
+        target: &EgressTarget,
+        scope: DialScope,
+    ) -> Result<(TcpStream, OpenTunnel<'_>), DialRefusal> {
+        let upstream = self.dialer.dial(target, scope, self.limits.dial).map_err(DialRefusal::Dial)?;
+        upstream.set_nodelay(true).ok();
+        let sockets = client.try_clone().and_then(|client| Ok(vec![client, upstream.try_clone()?]));
+        let sockets = sockets.map_err(|_| DialRefusal::Dial(DialFailure::Unreachable))?;
+        let tunnel = self.proxy.open_tunnel_over(lease, target, scope, sockets).map_err(|_| DialRefusal::Revoked)?;
+        let tunnel = OpenTunnel { proxy: &self.proxy, tunnel };
+        if connection.hold(&upstream) { Ok((upstream, tunnel)) } else { Err(DialRefusal::Revoked) }
+    }
+
+    fn tunnel(
+        &self,
+        connection: &Connection,
+        client: &TcpStream,
+        (lease, target, scope): (LeaseId, &EgressTarget, DialScope),
+        early: &[u8],
+    ) {
+        let authority = target.authority();
+        // Nothing is looked up for a lease that ended while the user decided.
+        let Some(fence) = self.proxy.live_fence(lease) else {
+            return refuse(client, &authority, GateRefusal::LeaseRevoked);
+        };
+        let context = EgressRequestContext { lease, fence };
+        let (upstream, _tunnel) = match self.dial(connection, client, lease, target, scope) {
+            Ok(dialled) => dialled,
+            Err(DialRefusal::Revoked) => return refuse(client, &authority, GateRefusal::LeaseRevoked),
+            Err(DialRefusal::Dial(failure)) => return refuse_dial(client, &authority, failure, ""),
+        };
+        // What admitted the destination may have ended while it was dialled. The tunnel is registered,
+        // so whatever ends after this check closes it.
+        if !still_admits(self.decisions.as_ref(), &context, target, scope) {
+            return refuse(client, &authority, GateRefusal::LeaseRevoked);
+        }
+        if scope != DialScope::OwnLoopback {
+            self.decisions.opened(&context, target, scope);
+        }
+        if write_all(client, ESTABLISHED).is_ok() {
+            relay(client, &upstream, early, self.limits.tls_silence);
+        }
+    }
+
+    /// Forwards one clear request to the plugin MCP server that owns the lease, and its response.
+    fn forward(
+        &self,
+        connection: &Connection,
+        client: &TcpStream,
+        (lease, target): (LeaseId, &EgressTarget),
+        form: &ProxyRequestForm,
+        raw_head: &[u8],
+        early: &[u8],
+    ) {
+        let authority = target.authority();
+        let ProxyRequestForm::AbsoluteHttp { method, path_and_query } = form else {
+            return refuse(client, &authority, GateRefusal::MethodNotConnect);
+        };
+        let (request, body) = match forwarded_request(raw_head, method, path_and_query, target) {
+            Ok(request) => request,
+            Err(error) => return refuse(client, &authority, GateRefusal::Malformed(error)),
+        };
+        match self.dial(connection, client, lease, target, DialScope::OwnLoopback) {
+            Ok((upstream, _tunnel)) => {
+                if !exchange(client, &upstream, &request, early, body) {
+                    refuse_dial(client, &authority, DialFailure::Unreachable, PLUGIN_UNAVAILABLE);
+                }
+            }
+            Err(DialRefusal::Revoked) => refuse(client, &authority, GateRefusal::LeaseRevoked),
+            Err(DialRefusal::Dial(failure)) => refuse_dial(client, &authority, failure, PLUGIN_UNAVAILABLE),
+        }
+    }
+}
+
+/// Why a connection was not registered.
+enum DialRefusal {
+    Dial(DialFailure),
+    /// The lease ended meanwhile, or the server stops.
+    Revoked,
+}
+
+fn read_some(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+fn write_all(mut stream: &TcpStream, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes)
+}
+
+/// Copies until `from` ends.
+fn copy(from: &TcpStream, to: &TcpStream) -> io::Result<()> {
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    loop {
+        match read_some(from, &mut buffer)? {
+            0 => return Ok(()),
+            count => write_all(to, buffer.get(..count).unwrap_or_default())?,
+        }
+    }
+}
+
+fn head_end(received: &[u8]) -> Option<usize> {
+    received.windows(4).position(|quad| quad == b"\r\n\r\n").map(|at| at + 4)
+}
+
+/// Reads until `received` holds a complete head, has reached `limit` or the peer has finished.
+fn read_head(stream: &TcpStream, received: &mut Vec<u8>, limit: usize, deadline: Option<Instant>) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    while head_end(received).is_none() && received.len() < limit {
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            stream.set_read_timeout(Some(left))?;
+        }
+        match read_some(stream, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received.extend_from_slice(buffer.get(..count).unwrap_or_default()),
+            Err(error) if timed_out(&error) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    stream.set_read_timeout(None)
+}
+
+/// Whether the peer of an idle connection is still there.
+fn still_open(stream: &TcpStream) -> bool {
+    let waiting = stream.set_read_timeout(Some(Duration::from_millis(1))).and_then(|()| stream.peek(&mut [0u8; 1]));
+    let open = match waiting {
+        Ok(count) => count > 0,
+        Err(error) => timed_out(&error) || error.kind() == io::ErrorKind::Interrupted,
+    };
+    open && stream.set_read_timeout(None).is_ok()
+}
+
+/// Answers a connection that gets no tunnel and closes it once the peer has read the answer.
+fn answer(client: &TcpStream, status: u16, body: &str) {
+    let text = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        407 => "Proxy Authentication Required",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    let extra = match status {
+        405 => "Allow: CONNECT\r\n",
+        407 => "Proxy-Authenticate: Bearer\r\n",
+        _ => "",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {text}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nProxy-Agent: {PROXY_AGENT}\r\n{extra}\r\n{body}",
+        body.len()
+    );
+    let deadline = Instant::now() + FAREWELL;
+    let sent = client.set_write_timeout(Some(FAREWELL)).and_then(|()| write_all(client, response.as_bytes()));
+    if sent.and_then(|()| client.shutdown(Shutdown::Write)).is_err() {
+        return;
+    }
+    // Closing a socket with unread bytes resets it, which can cost the peer the answer.
+    let mut rest = [0u8; COPY_BUFFER_BYTES];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || client.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        if !matches!(read_some(client, &mut rest), Ok(count) if count > 0) {
+            return;
+        }
+    }
+}
+
+/// The line the clients and the conversation read a refusal from (`egressDenialLine`).
+fn denial_line(authority: &str, reason: &str, why: &str) -> String {
+    format!("alpha egress policy: {authority} denied (reason={reason}) — {why}\n")
+}
+
+const PLUGIN_UNAVAILABLE: &str = "Plugin MCP service-unavailable: ";
+/// What a model does with a refusal that a retry does not change.
+const NEXT_STEP: &str = " — do not retry this request unchanged; Code Puppy's own cloud services are reached through the cloud_* tools, not from inside the engine — for any other host, tell the user which host was blocked";
+
+fn refuse(client: &TcpStream, authority: &str, refusal: GateRefusal) {
+    let (reason, why, next) = match refusal {
+        GateRefusal::Malformed(error) => ("bad-authority", error.to_string(), ""),
+        GateRefusal::MethodNotConnect => {
+            ("method-not-connect", String::from("this proxy only serves CONNECT tunnels"), "")
+        }
+        other => {
+            let (why, next) = match other {
+                GateRefusal::Policy(EgressDenyReason::ApprovalTimeout) => {
+                    ("the connection failed because nobody decided before the approval deadline; approve and retry", "")
+                }
+                GateRefusal::Policy(EgressDenyReason::ApprovalUnavailable) => (
+                    "the connection failed because conversation approval is unavailable; retry when a conversation can receive it",
+                    "",
+                ),
+                GateRefusal::Policy(EgressDenyReason::UserDenied) => ("the user denied this connection", NEXT_STEP),
+                GateRefusal::NonPublicDestination => ("the destination is not a public address", NEXT_STEP),
+                GateRefusal::OutsideBinding => ("this lease reaches only its own plugin MCP endpoint", NEXT_STEP),
+                GateRefusal::LeaseRevoked => ("the authorisation of this connection has ended", NEXT_STEP),
+                GateRefusal::ProxyAuthRequired | GateRefusal::InvalidProxyCredential => {
+                    ("the request carries no live lease of this app", NEXT_STEP)
+                }
+                _ => (
+                    "blocked by this app's local egress policy — the destination is neither a registered app endpoint nor one of the built-in model providers this machine holds a key for",
+                    NEXT_STEP,
+                ),
+            };
+            ("unregistered", why.to_owned(), next)
+        }
+    };
+    answer(client, refusal.status(), &denial_line(authority, reason, &format!("{why}{next}")));
+}
+
+fn refuse_dial(client: &TcpStream, authority: &str, failure: DialFailure, prefix: &str) {
+    if failure == DialFailure::NonPublic {
+        return refuse(client, authority, GateRefusal::NonPublicDestination);
+    }
+    let layer = if failure == DialFailure::Unresolved { "dns" } else { "tcp" };
+    let code = if prefix.is_empty() { String::new() } else { format!("[codepuppy:{layer}] {prefix}") };
+    let why = format!("registered destination could not be reached ({failure})");
+    answer(client, failure.status(), &format!("{code}{}", denial_line(authority, "dial-failed", &why)));
+}
+
+/// When the client began a TLS handshake, read from the first two bytes it sent.
+#[derive(Default)]
+struct HandshakeWatch {
+    first: [u8; 2],
+    seen: usize,
+    began: Option<Instant>,
+}
+
+impl HandshakeWatch {
+    fn observe(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            let Some(slot) = self.first.get_mut(self.seen) else { break };
+            *slot = *byte;
+            self.seen += 1;
+        }
+        if self.seen == self.first.len() && self.first == [0x16, 0x03] {
+            self.began.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+fn watched(watch: &Mutex<HandshakeWatch>) -> MutexGuard<'_, HandshakeWatch> {
+    watch.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Copies the bytes of a tunnel until the destination ends it, either side fails or it is closed.
+fn relay(client: &TcpStream, upstream: &TcpStream, early: &[u8], tls_silence: Duration) {
+    let both = |client: &TcpStream, upstream: &TcpStream| {
+        client.shutdown(Shutdown::Both).ok();
+        upstream.shutdown(Shutdown::Both).ok();
+    };
+    let watch = Mutex::new(HandshakeWatch::default());
+    thread::scope(|scope| {
+        let upward = || {
+            // A client that has finished sending still receives the rest.
+            let sent = copy_upward(client, upstream, early, &watch).and_then(|()| upstream.shutdown(Shutdown::Write));
+            if sent.is_err() {
+                both(client, upstream);
+            }
+        };
+        if thread::Builder::new().name("egress-upward".into()).spawn_scoped(scope, upward).is_ok() {
+            // However the tunnel ended, both of its sockets close below.
+            copy_downward(client, upstream, &watch, tls_silence).ok();
+        }
+        both(client, upstream);
+    });
+}
+
+fn copy_upward(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    early: &[u8],
+    watch: &Mutex<HandshakeWatch>,
+) -> io::Result<()> {
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    watched(watch).observe(early);
+    write_all(upstream, early)?;
+    loop {
+        let count = read_some(client, &mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = buffer.get(..count).unwrap_or_default();
+        watched(watch).observe(bytes);
+        write_all(upstream, bytes)?;
+    }
+}
+
+/// Copies towards the client. A destination that stays silent for `silence` after a TLS handshake
+/// began is given up: behind a transparent proxy a connection opens even when nobody is there.
+fn copy_downward(
+    client: &TcpStream,
+    upstream: &TcpStream,
+    watch: &Mutex<HandshakeWatch>,
+    silence: Duration,
+) -> io::Result<()> {
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut wait = (!silence.is_zero()).then_some(silence);
+    loop {
+        upstream.set_read_timeout(wait)?;
+        match read_some(upstream, &mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                write_all(client, buffer.get(..count).unwrap_or_default())?;
+                break;
+            }
+            Err(error) if timed_out(&error) => {
+                let silent = watched(watch).began.map_or(Duration::ZERO, |began| began.elapsed());
+                if silent >= silence {
+                    return Err(error);
+                }
+                wait = Some(silence - silent);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    upstream.set_read_timeout(None)?;
+    copy(upstream, client)
+}
+
+/// What is still to come of a forwarded request's body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestBody {
+    Sized(u64),
+    Chunked(Chunk),
+}
+
+/// Where a chunked body is (RFC 9112 §7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chunk {
+    Size { value: u64, digits: u8 },
+    Extension { value: u64 },
+    SizeEnd { value: u64 },
+    Data { left: u64 },
+    DataCr,
+    DataLf,
+    Trailer { empty: bool },
+    TrailerEnd { last: bool },
+    Done,
+}
+
+impl RequestBody {
+    /// How many of `bytes` belong to this request, or `None` when its framing is broken. What follows
+    /// the request is never forwarded: it has not passed the gate.
+    fn take(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut taken = 0;
+        while let Some(byte) = bytes.get(taken) {
+            let available = u64::try_from(bytes.len() - taken).unwrap_or(u64::MAX);
+            let run = match self {
+                Self::Sized(0) | Self::Chunked(Chunk::Done) => return Some(taken),
+                Self::Sized(left) | Self::Chunked(Chunk::Data { left }) if *left > 0 => {
+                    let run = available.min(*left);
+                    *left -= run;
+                    run
+                }
+                Self::Sized(_) => return Some(taken),
+                Self::Chunked(chunk) => {
+                    *chunk = chunk.next(*byte)?;
+                    1
+                }
+            };
+            taken += usize::try_from(run).ok()?;
+            if matches!(self, Self::Chunked(Chunk::Data { left: 0 })) {
+                *self = Self::Chunked(Chunk::DataCr);
+            }
+        }
+        Some(taken)
+    }
+}
+
+impl Chunk {
+    fn next(self, byte: u8) -> Option<Self> {
+        Some(match (self, byte) {
+            (Self::Size { value, digits }, _) if byte.is_ascii_hexdigit() && digits < 16 => {
+                let digit = char::from(byte).to_digit(16)?;
+                Self::Size { value: value << 4 | u64::from(digit), digits: digits + 1 }
+            }
+            (Self::Size { digits: 0, .. }, _) => return None,
+            (Self::Size { value, .. } | Self::Extension { value }, b'\r') => Self::SizeEnd { value },
+            (Self::Size { value, .. }, b';' | b' ' | b'\t') => Self::Extension { value },
+            (Self::Extension { value }, _) if byte != b'\n' => Self::Extension { value },
+            (Self::SizeEnd { value: 0 }, b'\n') => Self::Trailer { empty: true },
+            (Self::SizeEnd { value }, b'\n') => Self::Data { left: value },
+            (Self::DataCr, b'\r') => Self::DataLf,
+            (Self::DataLf, b'\n') => Self::Size { value: 0, digits: 0 },
+            (Self::Trailer { empty }, b'\r') => Self::TrailerEnd { last: empty },
+            (Self::Trailer { .. }, _) if byte != b'\n' => Self::Trailer { empty: false },
+            (Self::TrailerEnd { last: true }, b'\n') => Self::Done,
+            (Self::TrailerEnd { last: false }, b'\n') => Self::Trailer { empty: true },
+            _ => return None,
+        })
+    }
+}
+
+/// The request as the plugin MCP server receives it: its own path, without the headers of the proxy,
+/// and one request for the connection. A body whose end two headers state differently is refused.
+fn forwarded_request(
+    raw_head: &[u8],
+    method: &str,
+    path_and_query: &str,
+    target: &EgressTarget,
+) -> Result<(Vec<u8>, RequestBody), ProxyParseError> {
+    let head = std::str::from_utf8(raw_head).map_err(|_| ProxyParseError::MalformedHeader)?;
+    let host = target.authority();
+    let host = if target.port == 80 { host.strip_suffix(":80").unwrap_or(&host) } else { &host };
+    let mut request = format!("{method} {path_and_query} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let (mut length, mut chunked) = (None, false);
+    for line in head.split("\r\n").skip(1).filter(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').ok_or(ProxyParseError::MalformedHeader)?;
+        let value = value.trim_matches([' ', '\t']);
+        if PROXY_HEADERS.iter().any(|own| name.eq_ignore_ascii_case(own)) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let digits = value.bytes().all(|byte| byte.is_ascii_digit());
+            let stated = value.parse::<u64>().ok().filter(|_| digits && length.is_none());
+            length = Some(stated.ok_or(ProxyParseError::MalformedHeader)?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err(ProxyParseError::MalformedHeader);
+            }
+            chunked = true;
+        }
+        request.push_str(line);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    let body = match (length, chunked) {
+        (Some(_), true) => return Err(ProxyParseError::MalformedHeader),
+        (_, true) => RequestBody::Chunked(Chunk::Size { value: 0, digits: 0 }),
+        (length, false) => RequestBody::Sized(length.unwrap_or(0)),
+    };
+    Ok((request.into_bytes(), body))
+}
+
+/// Carries one request to a plugin MCP server and its response back. False when it never answered.
+fn exchange(client: &TcpStream, upstream: &TcpStream, request: &[u8], early: &[u8], body: RequestBody) -> bool {
+    if write_all(upstream, request).is_err() {
+        return false;
+    }
+    thread::scope(|scope| {
+        let upward = || {
+            copy_body(client, upstream, early, body);
+            // The client has gone: nobody waits for the response.
+            upstream.shutdown(Shutdown::Both).ok();
+        };
+        let sending = thread::Builder::new().name("egress-upward".into()).spawn_scoped(scope, upward);
+        let answered = sending.is_ok() && copy_response(client, upstream);
+        upstream.shutdown(Shutdown::Both).ok();
+        // Ends the wait for the client's end. What it was sent is delivered all the same.
+        client.shutdown(if answered { Shutdown::Both } else { Shutdown::Read }).ok();
+        answered
+    })
+}
+
+/// Forwards the body and then waits until the client leaves or the exchange is over.
+fn copy_body(client: &TcpStream, upstream: &TcpStream, early: &[u8], mut body: RequestBody) {
+    let mut accepting = true;
+    let mut forward = |bytes: &[u8]| {
+        let Some(own) = body.take(bytes) else { return false };
+        // A server may answer and stop reading before it has the whole body; its answer still counts.
+        accepting = accepting && write_all(upstream, bytes.get(..own).unwrap_or_default()).is_ok();
+        true
+    };
+    let mut buffer = [0u8; COPY_BUFFER_BYTES];
+    let mut sound = forward(early);
+    while sound {
+        match read_some(client, &mut buffer) {
+            Ok(count) if count > 0 => sound = forward(buffer.get(..count).unwrap_or_default()),
+            _ => return,
+        }
+    }
+}
+
+/// Copies the response, whose head tells the client that this connection serves no second request.
+fn copy_response(client: &TcpStream, upstream: &TcpStream) -> bool {
+    let mut received = Vec::new();
+    loop {
+        if read_head(upstream, &mut received, MAX_RESPONSE_HEAD_BYTES, None).is_err() {
+            return false;
+        }
+        let Some(end) = head_end(&received) else { return false };
+        let head = received.get(..end).unwrap_or_default();
+        // `100 Continue` and its kind precede the response and say nothing about the connection.
+        let interim = head.get(9) == Some(&b'1');
+        let Some(head) = (if interim { Some(head.to_vec()) } else { closing_head(head) }) else { return false };
+        received.drain(..end);
+        if write_all(client, &head).is_err() {
+            return true;
+        }
+        if !interim {
+            break;
+        }
+    }
+    if write_all(client, &received).is_ok() {
+        // The response ends with the connection, whichever side ends it.
+        copy(upstream, client).ok();
+    }
+    true
+}
+
+/// A response head that closes the connection after it; `None` when `head` is no HTTP/1 response.
+fn closing_head(head: &[u8]) -> Option<Vec<u8>> {
+    let mut lines = head.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    let status = lines.next().filter(|line| line.starts_with(b"HTTP/1.") && line.len() >= 12)?;
+    let mut closing = [status, b"\r\n"].concat();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+        if ["connection", "keep-alive", "proxy-connection"].iter().any(|own| name.eq_ignore_ascii_case(own.as_bytes()))
+        {
+            continue;
+        }
+        closing.extend_from_slice(line);
+        closing.extend_from_slice(b"\r\n");
+    }
+    closing.extend_from_slice(b"Connection: close\r\n\r\n");
+    Some(closing)
 }
 
 #[cfg(test)]
@@ -1184,7 +2227,7 @@ mod tests {
         let target = EgressTarget { host: name("example.com"), port: 443 };
         assert_eq!(
             proxy.admit(&connect("example.com:443", &token), &Policy(EgressDecision::Allow)),
-            GateVerdict::Tunnel { lease: lease.lease, target: target.clone() }
+            GateVerdict::Tunnel { lease: lease.lease, target: target.clone(), scope: DialScope::Authorized }
         );
         assert_eq!(
             proxy.admit(
@@ -1306,7 +2349,8 @@ mod tests {
             proxy.admit(&connect("[::1]:9443", tls.minted.token.expose_secret()), &Unreachable),
             GateVerdict::Tunnel {
                 lease: tls.minted.lease,
-                target: EgressTarget { host: EgressHost::Ipv6(Ipv6Addr::LOCALHOST), port: 9443 }
+                target: EgressTarget { host: EgressHost::Ipv6(Ipv6Addr::LOCALHOST), port: 9443 },
+                scope: DialScope::OwnLoopback,
             }
         );
         let t = proxy.open_tunnel(changed.minted.lease, &EgressTarget { host: name("localhost"), port: 8123 }).unwrap();
@@ -1356,5 +2400,479 @@ mod tests {
         let lease = proxy.mint_engine_lease(fence(1, 1)).unwrap();
         let shown = format!("{proxy:?} {lease:?}");
         assert!(!shown.contains(lease.token.expose_secret().as_str()), "{shown}");
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+    /// Nothing is expected to arrive: long enough for a loopback answer, short enough to wait for.
+    const NOTHING: Duration = Duration::from_millis(150);
+
+    /// Dials a loopback server of the test for every name, and notes what it was asked for.
+    struct ToTestServer {
+        port: u16,
+        dialled: Mutex<Vec<(String, DialScope)>>,
+        fails: Option<DialFailure>,
+    }
+
+    impl EgressDialer for ToTestServer {
+        fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+            self.dialled.lock().unwrap().push((target.authority(), scope));
+            match self.fails {
+                Some(failure) => Err(failure),
+                None => connect_any(&[(Ipv4Addr::LOCALHOST, self.port).into()], Instant::now() + within),
+            }
+        }
+    }
+
+    /// Holds every destination back until the test answers.
+    struct Asking {
+        answers: Mutex<mpsc::Receiver<EgressDecision>>,
+        allowed: Mutex<bool>,
+        asked: mpsc::Sender<String>,
+        abandoned: mpsc::Sender<()>,
+    }
+
+    impl EgressDecisionPort for Asking {
+        fn decide(&self, _context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
+            if *self.allowed.lock().unwrap() {
+                return EgressDecision::Allow;
+            }
+            EgressDecision::NeedsApproval { host: target.authority(), port: target.port }
+        }
+
+        fn await_decision(
+            &self,
+            _context: &EgressRequestContext,
+            target: &EgressTarget,
+            waiting: &dyn Fn() -> bool,
+        ) -> EgressDecision {
+            self.asked.send(target.authority()).unwrap();
+            let answers = self.answers.lock().unwrap();
+            while waiting() {
+                if let Ok(decision) = answers.recv_timeout(Duration::from_millis(5)) {
+                    *self.allowed.lock().unwrap() = decision == EgressDecision::Allow;
+                    return decision;
+                }
+            }
+            self.abandoned.send(()).unwrap();
+            EgressDecision::Deny { reason: EgressDenyReason::ApprovalUnavailable }
+        }
+    }
+
+    /// A served proxy, its engine bearer and the server every admitted name reaches.
+    struct Served {
+        proxy: Arc<EgressProxyHost>,
+        server: LoopbackEgressServer,
+        dialer: Arc<ToTestServer>,
+        upstream: TcpListener,
+        lease: MintedLease,
+    }
+
+    impl Served {
+        fn with(
+            decisions: Arc<dyn EgressDecisionPort>,
+            fails: Option<DialFailure>,
+            limits: EgressServerLimits,
+        ) -> Self {
+            let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = upstream.local_addr().unwrap().port();
+            let proxy = Arc::new(host());
+            let lease = proxy.mint_engine_lease(fence(1, 1)).unwrap();
+            let dialer = Arc::new(ToTestServer { port, dialled: Mutex::default(), fails });
+            let dial = Arc::clone(&dialer) as Arc<dyn EgressDialer>;
+            let server = LoopbackEgressServer::start(Arc::clone(&proxy), decisions, dial, limits).unwrap();
+            Self { proxy, server, dialer, upstream, lease }
+        }
+
+        fn deciding(decision: EgressDecision) -> Self {
+            Self::with(Arc::new(Policy(decision)), None, EgressServerLimits::default())
+        }
+
+        fn send(&self, bytes: &[u8]) -> TcpStream {
+            let client = TcpStream::connect(("127.0.0.1", self.server.port())).unwrap();
+            client.set_read_timeout(Some(LONG)).unwrap();
+            write_all(&client, bytes).unwrap();
+            client
+        }
+
+        fn connect(&self, authority: &str) -> TcpStream {
+            self.send(&connect(authority, self.lease.token.expose_secret()))
+        }
+
+        /// An open tunnel: the client's end and the destination's.
+        fn tunnel(&self, authority: &str) -> (TcpStream, TcpStream) {
+            let client = self.connect(authority);
+            assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
+            let (far, _) = self.upstream.accept().unwrap();
+            far.set_read_timeout(Some(LONG)).unwrap();
+            (client, far)
+        }
+
+        fn dialled(&self) -> Vec<(String, DialScope)> {
+            self.dialer.dialled.lock().unwrap().clone()
+        }
+    }
+
+    fn read_exactly(mut stream: &TcpStream, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; count];
+        stream.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn read_to_end(mut stream: &TcpStream) -> String {
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Whether the peer closed `stream`; a reset is as closed as an end.
+    fn closed_within(stream: &TcpStream, limit: Duration) -> bool {
+        stream.set_read_timeout(Some(limit)).unwrap();
+        match read_some(stream, &mut [0u8; 64]) {
+            Ok(count) => count == 0,
+            Err(error) => !timed_out(&error),
+        }
+    }
+
+    #[test]
+    fn a_served_tunnel_carries_bytes_both_ways_after_the_gate_admitted_it() {
+        let served = Served::deciding(EgressDecision::Allow);
+        let mut request = connect("Example.com:443", served.lease.token.expose_secret());
+        request.extend_from_slice(b"early");
+        let client = served.send(&request);
+        assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
+        let (far, _) = served.upstream.accept().unwrap();
+        assert_eq!(read_exactly(&far, 5), b"early", "what follows the head belongs to the tunnel");
+        write_all(&client, b" and later").unwrap();
+        assert_eq!(read_exactly(&far, 10), b" and later");
+        // A client that has finished sending still receives the rest.
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_to_end(&far), "");
+        write_all(&far, b"the answer").unwrap();
+        drop(far);
+        assert_eq!(read_to_end(&client), "the answer");
+        assert_eq!(served.dialled(), vec![(String::from("example.com:443"), DialScope::Authorized)]);
+        assert!(served.server.stop(LONG));
+        assert!(served.proxy.live_tunnels().is_empty(), "a tunnel that ended is forgotten");
+    }
+
+    #[test]
+    fn a_served_refusal_names_its_reason_and_dials_nothing() {
+        let served = Served::deciding(EgressDecision::Allow);
+        for (request, status) in [
+            (b"CONNECT example.com:443 HTTP/1.1\r\n\r\n".to_vec(), 407),
+            (connect("example.com:443", "wrong"), 407),
+            (connect("example.com", served.lease.token.expose_secret()), 400),
+            (vec![b'a'; MAX_REQUEST_HEAD_BYTES + 1], 431),
+        ] {
+            let answer = read_to_end(&served.send(&request));
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
+        }
+        for private in ["127.0.0.1:80", "10.0.0.1:443", "localhost:443", "[::1]:443", "169.254.169.254:80", "127.1:80"]
+        {
+            let answer = read_to_end(&served.connect(private));
+            assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{private}: {answer}");
+            assert!(answer.contains("denied (reason=unregistered) — the destination is not a public address"));
+        }
+        let token = served.lease.token.expose_secret();
+        // The body of a refused request is read, so the client receives the answer and no reset.
+        let clear = format!(
+            "POST http://example.com/ HTTP/1.1\r\nProxy-Authorization: Bearer {token}\r\nContent-Length: 4\r\n\r\nbody"
+        );
+        let answer = read_to_end(&served.send(clear.as_bytes()));
+        assert!(answer.starts_with("HTTP/1.1 405 ") && answer.contains("\r\nAllow: CONNECT\r\n"), "{answer}");
+        assert!(!answer.contains(token.as_str()));
+
+        let denying = Served::deciding(EgressDecision::Deny { reason: EgressDenyReason::UserDenied });
+        let answer = read_to_end(&denying.connect("example.com:443"));
+        let line =
+            "alpha egress policy: example.com:443 denied (reason=unregistered) — the user denied this connection";
+        assert!(answer.starts_with("HTTP/1.1 403 ") && answer.contains(line), "{answer}");
+        assert!(served.dialled().is_empty() && denying.dialled().is_empty(), "no refused name reaches the dialer");
+    }
+
+    #[test]
+    fn advancing_the_fence_closes_an_open_tunnel_at_once() {
+        let served = Served::deciding(EgressDecision::Allow);
+        let (client, far) = served.tunnel("example.com:443");
+        assert!(!closed_within(&client, NOTHING), "an idle tunnel stays open");
+
+        assert_eq!(served.proxy.advance_fence(fence(2, 1)).len(), 1);
+        assert!(closed_within(&client, LONG) && closed_within(&far, LONG));
+        assert!(read_to_end(&served.connect("example.com:443")).starts_with("HTTP/1.1 407 "), "its bearer is dead");
+    }
+
+    #[test]
+    fn revoking_a_lease_closes_its_tunnel_and_leaves_the_others() {
+        let served = Served::deciding(EgressDecision::Allow);
+        let (kept, _far) = served.tunnel("example.com:443");
+        let other = served.proxy.mint_engine_lease(fence(1, 1)).unwrap();
+        let client = served.send(&connect("api.example.com:443", other.token.expose_secret()));
+        assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
+
+        assert_eq!(served.proxy.revoke_lease(other.lease).len(), 1);
+        assert!(closed_within(&client, LONG));
+        assert!(!closed_within(&kept, NOTHING));
+    }
+
+    #[test]
+    fn a_destination_the_policy_no_longer_admits_loses_its_open_tunnel() {
+        struct Except(Mutex<Option<&'static str>>);
+        impl EgressDecisionPort for Except {
+            fn decide(&self, _context: &EgressRequestContext, target: &EgressTarget) -> EgressDecision {
+                match *self.0.lock().unwrap() {
+                    // Public destinations in general, no longer this one by name.
+                    Some(refused) if target.host == name(refused) => EgressDecision::AllowPublic,
+                    _ => EgressDecision::Allow,
+                }
+            }
+        }
+        let policy = Arc::new(Except(Mutex::new(None)));
+        let served = Served::with(Arc::clone(&policy) as _, None, EgressServerLimits::default());
+        let (removed, _a) = served.tunnel("removed.example.com:443");
+        let (kept, _b) = served.tunnel("kept.example.com:443");
+        assert!(served.proxy.close_refused(policy.as_ref()).is_empty());
+
+        *policy.0.lock().unwrap() = Some("removed.example.com");
+        assert_eq!(served.proxy.close_refused(policy.as_ref()).len(), 1);
+        assert!(closed_within(&removed, LONG));
+        assert!(!closed_within(&kept, NOTHING));
+    }
+
+    fn asking() -> (Arc<Asking>, mpsc::Sender<EgressDecision>, mpsc::Receiver<String>, mpsc::Receiver<()>) {
+        let (answer, answers) = mpsc::channel();
+        let (asked, was_asked) = mpsc::channel();
+        let (abandoned, was_abandoned) = mpsc::channel();
+        let port = Asking { answers: Mutex::new(answers), allowed: Mutex::new(false), asked, abandoned };
+        (Arc::new(port), answer, was_asked, was_abandoned)
+    }
+
+    #[test]
+    fn a_held_connection_opens_only_after_the_user_allowed_it() {
+        let (port, answer, was_asked, _abandoned) = asking();
+        // The dial budget does not run while the user decides.
+        let limits = EgressServerLimits { dial: LONG, ..EgressServerLimits::default() };
+        let served = Served::with(port, None, limits);
+        let client = served.connect("example.com:443");
+        assert_eq!(was_asked.recv_timeout(LONG).unwrap(), "example.com:443");
+        assert!(served.dialled().is_empty(), "no lookup and no connection before the answer");
+        answer.send(EgressDecision::Deny { reason: EgressDenyReason::ApprovalTimeout }).unwrap();
+        let refused = read_to_end(&client);
+        assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("before the approval deadline"), "{refused}");
+        assert!(served.dialled().is_empty(), "an unanswered question is a refusal");
+
+        let client = served.connect("example.com:443");
+        was_asked.recv_timeout(LONG).unwrap();
+        answer.send(EgressDecision::Allow).unwrap();
+        assert_eq!(read_exactly(&client, ESTABLISHED.len()), ESTABLISHED);
+        assert_eq!(served.dialled().len(), 1);
+    }
+
+    #[test]
+    fn a_held_connection_stops_waiting_when_its_lease_or_its_client_goes() {
+        let (port, answer, was_asked, was_abandoned) = asking();
+        let served = Served::with(port, None, EgressServerLimits::default());
+        let client = served.connect("example.com:443");
+        was_asked.recv_timeout(LONG).unwrap();
+        drop(client);
+        was_abandoned.recv_timeout(LONG).unwrap();
+
+        let client = served.connect("example.com:443");
+        was_asked.recv_timeout(LONG).unwrap();
+        served.proxy.advance_fence(fence(2, 1));
+        was_abandoned.recv_timeout(LONG).unwrap();
+        // An answer that comes too late opens nothing.
+        answer.send(EgressDecision::Allow).unwrap();
+        assert!(read_to_end(&client).starts_with("HTTP/1.1 403 "));
+        assert!(served.dialled().is_empty());
+    }
+
+    #[test]
+    fn a_failed_dial_answers_with_the_status_of_its_layer() {
+        for (failure, status) in [
+            (DialFailure::Unresolved, 503),
+            (DialFailure::Unreachable, 502),
+            (DialFailure::TimedOut, 504),
+            (DialFailure::NonPublic, 403),
+        ] {
+            let policy = Arc::new(Policy(EgressDecision::AllowPublic));
+            let served = Served::with(policy, Some(failure), EgressServerLimits::default());
+            let answer = read_to_end(&served.connect("example.com:443"));
+            assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
+            assert_eq!(answer.contains("reason=dial-failed"), status != 403, "{answer}");
+            assert_eq!(served.dialled(), vec![(String::from("example.com:443"), DialScope::PublicOnly)]);
+        }
+    }
+
+    #[test]
+    fn a_destination_silent_after_a_tls_handshake_began_is_given_up() {
+        let limits = EgressServerLimits { tls_silence: Duration::from_millis(100), ..EgressServerLimits::default() };
+        let served = Served::with(Arc::new(Policy(EgressDecision::Allow)), None, limits);
+        let (silent, _far) = served.tunnel("example.com:443");
+        // Split over two writes, as a stream may be.
+        write_all(&silent, &[0x16]).unwrap();
+        write_all(&silent, &[0x03, 0x01]).unwrap();
+        assert!(closed_within(&silent, LONG));
+
+        let (answered, far) = served.tunnel("example.com:443");
+        write_all(&answered, &[0x16, 0x03, 0x01]).unwrap();
+        write_all(&far, &[0x15]).unwrap();
+        assert_eq!(read_exactly(&answered, 1), [0x15]);
+        assert!(!closed_within(&answered, NOTHING * 2), "a destination that has answered may be idle");
+        let (plain, _far) = served.tunnel("example.com:443");
+        write_all(&plain, b"SSH").unwrap();
+        assert!(!closed_within(&plain, NOTHING * 2), "other protocols may wait for their peer");
+    }
+
+    #[test]
+    fn a_request_head_that_never_completes_is_given_up() {
+        let limits = EgressServerLimits { head: Duration::from_millis(100), ..EgressServerLimits::default() };
+        let served = Served::with(Arc::new(Policy(EgressDecision::Allow)), None, limits);
+        assert!(read_to_end(&served.send(b"CONNECT example.com:443 HTTP/1.1\r\n")).starts_with("HTTP/1.1 400 "));
+        assert_eq!(read_to_end(&served.send(b"")), "");
+    }
+
+    #[test]
+    fn stopping_closes_every_connection_and_releases_the_port() {
+        let (port, _answer, was_asked, _abandoned) = asking();
+        let served = Served::with(Arc::clone(&port) as _, None, EgressServerLimits::default());
+        let held = served.connect("held.example.com:443");
+        was_asked.recv_timeout(LONG).unwrap();
+        *port.allowed.lock().unwrap() = true;
+        let (client, far) = served.tunnel("example.com:443");
+
+        let began = Instant::now();
+        assert!(served.server.stop(LONG), "{:?}", served.server);
+        assert!(began.elapsed() < LONG);
+        assert!(closed_within(&client, LONG) && closed_within(&far, LONG) && closed_within(&held, LONG));
+        TcpListener::bind(("127.0.0.1", served.server.port())).expect("the port is free again");
+        assert!(served.server.stop(Duration::ZERO), "stopping twice changes nothing");
+    }
+
+    /// A proxy with one bound plugin MCP server, which the test plays at the returned listener.
+    fn served_plugin() -> (Served, TcpListener, String) {
+        let served = Served::deciding(EgressDecision::Deny { reason: EgressDenyReason::Unregistered });
+        let plugin = served.upstream.try_clone().unwrap();
+        let port = plugin.local_addr().unwrap().port();
+        let connector = PluginMcpConnector { package: PackageId::new("pkg").unwrap(), entry: String::from("srv") };
+        let endpoint = LoopbackEndpoint::parse(&format!("http://127.0.0.1:{port}/mcp")).unwrap();
+        let digest = Sha256Digest::from_bytes([1; 32]);
+        let binding = served.proxy.bind_plugin_mcp(fence(1, 1), connector, endpoint, digest).unwrap();
+        let head = format!(
+            "POST http://127.0.0.1:{port}/mcp?s=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer {}\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nAuthorization: Bearer plugin-own\r\n",
+            binding.minted.token.expose_secret()
+        );
+        (served, plugin, head)
+    }
+
+    #[test]
+    fn a_plugin_request_reaches_its_server_without_the_proxy_headers_and_alone() {
+        let (served, plugin, head) = served_plugin();
+        let port = plugin.local_addr().unwrap().port();
+        // A second request on the connection has not passed the gate, so it is never forwarded.
+        let smuggled = format!("{head}Content-Length: 4\r\n\r\nbodyPOST /admin HTTP/1.1\r\n\r\n");
+        let client = served.send(smuggled.as_bytes());
+        let (far, _) = plugin.accept().unwrap();
+        far.set_read_timeout(Some(LONG)).unwrap();
+        let expected = format!(
+            "POST /mcp?s=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAuthorization: Bearer plugin-own\r\nContent-Length: 4\r\n\r\nbody"
+        );
+        assert_eq!(String::from_utf8(read_exactly(&far, expected.len())).unwrap(), expected);
+        assert!(!closed_within(&far, NOTHING), "nothing else arrives while the answer is awaited");
+        write_all(&far, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: keep-alive\r\nX-A: 1\r\n\r\nda")
+            .unwrap();
+        write_all(&far, b"ta").unwrap();
+        drop(far);
+        assert_eq!(
+            read_to_end(&client),
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-A: 1\r\nConnection: close\r\n\r\ndata"
+        );
+    }
+
+    #[test]
+    fn a_plugin_stream_ends_with_its_client_and_with_its_binding() {
+        let (served, plugin, head) = served_plugin();
+        let open = || {
+            let client = served.send(format!("{head}\r\n").as_bytes());
+            let (far, _) = plugin.accept().unwrap();
+            far.set_read_timeout(Some(LONG)).unwrap();
+            assert!(!read_exactly(&far, 32).is_empty());
+            write_all(&far, b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").unwrap();
+            assert!(!read_exactly(&client, 32).is_empty());
+            (client, far)
+        };
+        let ended = |far: &TcpStream| {
+            let mut rest = [0u8; 1024];
+            while matches!(read_some(far, &mut rest), Ok(count) if count > 0) {}
+        };
+        let (client, far) = open();
+        drop(client);
+        ended(&far);
+        let (_client, far) = open();
+        assert_eq!(served.proxy.revoke_connector(&PackageId::new("pkg").unwrap(), None).len(), 1);
+        ended(&far);
+    }
+
+    #[test]
+    fn an_absent_plugin_server_and_broken_framing_are_answered() {
+        let (served, plugin, head) = served_plugin();
+        let both = format!("{head}Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+        assert!(read_to_end(&served.send(both.as_bytes())).starts_with("HTTP/1.1 400 "));
+        assert!(served.dialled().is_empty());
+        let client = served.send(format!("{head}\r\n").as_bytes());
+        drop(plugin.accept().unwrap());
+        let answer = read_to_end(&client);
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+        assert!(answer.contains("[codepuppy:tcp] Plugin MCP service-unavailable: alpha egress policy: "), "{answer}");
+    }
+
+    #[test]
+    fn a_request_body_ends_where_its_framing_says() {
+        let chunked = b"4;x=1\r\nbody\r\n0a\r\n0123456789\r\n0\r\nTrailer: 1\r\n\r\nPOST /admin";
+        let end = chunked.len() - b"POST /admin".len();
+        // However the stream is cut, the same bytes belong to the request.
+        for cut in 0..chunked.len() {
+            let mut body = RequestBody::Chunked(Chunk::Size { value: 0, digits: 0 });
+            let (first, second) = chunked.split_at(cut);
+            assert_eq!(body.take(first).unwrap() + body.take(second).unwrap(), end, "cut at {cut}");
+        }
+        let mut sized = RequestBody::Sized(4);
+        assert_eq!((sized.take(b"bo"), sized.take(b"dy+more"), sized.take(b"x")), (Some(2), Some(2), Some(0)));
+        for broken in [&b"\r\n"[..], b"zz\r\n", b"4\nbody", b"4\r\nbodyX", b"11111111111111111\r\n"] {
+            assert_eq!(RequestBody::Chunked(Chunk::Size { value: 0, digits: 0 }).take(broken), None, "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn the_dial_scope_decides_which_resolved_addresses_are_reached() {
+        let addresses = |list: &[&str]| -> Vec<SocketAddr> { list.iter().map(|text| text.parse().unwrap()).collect() };
+        let public = addresses(&["1.1.1.1:443", "[2606:4700::1111]:443"]);
+        let fake = addresses(&["198.18.7.205:443"]);
+        let private = addresses(&["1.1.1.1:443", "10.0.0.8:443"]);
+        let loopback = addresses(&["127.0.0.1:443", "[::1]:443"]);
+        let refused = |host: &EgressHost, scope, list: &[SocketAddr]| check_addresses(host, scope, list).is_err();
+        let site = name("git.corp.example");
+        for list in [&public, &fake] {
+            assert!(!refused(&site, DialScope::PublicOnly, list) && !refused(&site, DialScope::Authorized, list));
+        }
+        for list in [&private, &loopback] {
+            assert!(refused(&site, DialScope::PublicOnly, list), "a policy pass reaches public addresses only");
+            assert!(!refused(&site, DialScope::Authorized, list), "an authorised company host may be private");
+        }
+        assert!(refused(&name("localhost"), DialScope::Authorized, &loopback), "this machine is never a site");
+        assert!(!refused(&name("localhost"), DialScope::OwnLoopback, &loopback));
+        assert!(refused(&name("localhost"), DialScope::OwnLoopback, &public));
+    }
+
+    #[test]
+    fn the_direct_dialer_tries_the_next_address_when_one_refuses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = EgressTarget { host: name("localhost"), port };
+        // `localhost` is dialled at ::1 first, where nobody listens.
+        assert!(DirectDialer.dial(&target, DialScope::OwnLoopback, LONG).is_ok());
+        assert_eq!(DirectDialer.dial(&target, DialScope::Authorized, LONG).unwrap_err(), DialFailure::NonPublic);
+        drop(listener);
+        let gone = DirectDialer.dial(&target, DialScope::OwnLoopback, LONG);
+        assert_eq!(gone.unwrap_err(), DialFailure::Unreachable);
     }
 }

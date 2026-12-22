@@ -1,0 +1,216 @@
+//! The form a custom endpoint is added or edited with (T14). The window owns what was typed; the
+//! models domain decides whether it is an endpoint, and the host saves it. The key is only ever shown
+//! as dots: no node of this page holds it.
+
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::primitives::Redacted;
+use codepuppy_ui::{Choice, Message, Node, UiIntent};
+
+use crate::picker::PickerAction;
+
+/// Command ids of the form's own buttons. They belong to this page and have no keybind.
+pub const SAVE_CUSTOM_PROVIDER_COMMAND: &str = "models.custom.save";
+pub const CANCEL_CUSTOM_PROVIDER_COMMAND: &str = "models.custom.cancel";
+
+const FORM_KEY: &str = "models/custom-form";
+const PROTOCOL_KEY: &str = "models/custom-protocol";
+const PROTOCOL_OPTION_KEY: &str = "models/custom-protocol-option";
+const PROBLEM_KEY: &str = "models/custom-problem";
+const BUTTONS_KEY: &str = "models/custom-buttons";
+const SAVE_KEY: &str = "models/custom-save";
+const CANCEL_KEY: &str = "models/custom-cancel";
+
+/// What stands for one character of a typed key.
+const KEY_DOT: &str = "•";
+
+/// A text field of the custom endpoint form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CustomProviderField {
+    Id,
+    Name,
+    BaseUrl,
+    /// The model ids the endpoint serves, separated by commas or spaces.
+    Model,
+    ApiKey,
+}
+
+impl CustomProviderField {
+    pub const ALL: [CustomProviderField; 5] = [Self::Id, Self::Name, Self::BaseUrl, Self::Model, Self::ApiKey];
+
+    /// Accessibility key of the field; the shell routes typed text to it while focused.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Id => "models/custom-id",
+            Self::Name => "models/custom-name",
+            Self::BaseUrl => "models/custom-url",
+            Self::Model => "models/custom-model",
+            Self::ApiKey => "models/custom-key",
+        }
+    }
+
+    /// The field keyed `key`.
+    pub fn from_key(key: &str) -> Option<CustomProviderField> {
+        Self::ALL.into_iter().find(|field| field.key() == key)
+    }
+
+    pub const fn label(self) -> Message {
+        match self {
+            Self::Id => Message::ModelsCustomIdLabel,
+            Self::Name => Message::ModelsCustomNameLabel,
+            Self::BaseUrl => Message::ModelsCustomUrlLabel,
+            Self::Model => Message::ModelsCustomModelLabel,
+            Self::ApiKey => Message::ModelsCustomKeyLabel,
+        }
+    }
+}
+
+/// The request protocol the endpoint speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EndpointProtocol {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+impl EndpointProtocol {
+    pub const ALL: [EndpointProtocol; 2] = [Self::OpenAi, Self::Anthropic];
+
+    const fn label(self) -> Message {
+        match self {
+            Self::OpenAi => Message::ModelsCustomProtocolOpenAi,
+            Self::Anthropic => Message::ModelsCustomProtocolAnthropic,
+        }
+    }
+}
+
+/// Why the last save of the form did not work. What was typed stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormProblem {
+    /// The models domain does not admit what this field holds.
+    Refused(CustomProviderField),
+    /// The endpoint or its key could not be stored.
+    NotSaved,
+}
+
+/// What a window typed into the custom endpoint form and has not saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomProviderForm {
+    /// The endpoint being edited; `None` adds a new one. Its id stays: the key and the engine know it
+    /// by that.
+    pub editing: Option<ProviderId>,
+    pub id: String,
+    pub name: String,
+    pub protocol: EndpointProtocol,
+    pub base_url: String,
+    pub model: String,
+    /// A new key. Blank keeps the one that is stored.
+    pub api_key: Redacted<String>,
+    /// The save that has exactly this text on its way; none once the text changed since.
+    pub saving: Option<u64>,
+    pub problem: Option<FormProblem>,
+}
+
+impl CustomProviderForm {
+    pub fn text(&self, field: CustomProviderField) -> &str {
+        match field {
+            CustomProviderField::Id => &self.id,
+            CustomProviderField::Name => &self.name,
+            CustomProviderField::BaseUrl => &self.base_url,
+            CustomProviderField::Model => &self.model,
+            CustomProviderField::ApiKey => self.api_key.expose_secret(),
+        }
+    }
+
+    /// Takes what the user typed. The id of an endpoint that exists does not change.
+    pub fn set_text(&mut self, field: CustomProviderField, text: String) {
+        match field {
+            CustomProviderField::Id if self.editing.is_some() => return,
+            CustomProviderField::Id => self.id = text,
+            CustomProviderField::Name => self.name = text,
+            CustomProviderField::BaseUrl => self.base_url = text,
+            CustomProviderField::Model => self.model = text,
+            CustomProviderField::ApiKey => self.api_key = Redacted::new(text),
+        }
+        self.changed();
+    }
+
+    pub const fn set_protocol(&mut self, protocol: EndpointProtocol) {
+        self.protocol = protocol;
+        self.changed();
+    }
+
+    const fn changed(&mut self) {
+        self.saving = None;
+        self.problem = None;
+    }
+
+    /// What the field shows: its text, or a dot for each character of a key.
+    fn shown(&self, field: CustomProviderField) -> String {
+        match field {
+            CustomProviderField::ApiKey => KEY_DOT.repeat(self.api_key.expose_secret().chars().count()),
+            field => self.text(field).to_owned(),
+        }
+    }
+
+    fn field_node(&self, field: CustomProviderField) -> Node {
+        let (key, label, value) = (field.key(), field.label().key(), self.shown(field));
+        if field == CustomProviderField::Id && self.editing.is_some() {
+            return Node::TextInput { key, label_message: label, value, placeholder_message: label, editable: false };
+        }
+        Node::Textbox { key, message: label, value, preedit: None }
+    }
+}
+
+const fn problem_node(message: Message) -> Node {
+    Node::Alert { key: PROBLEM_KEY, message: message.key() }
+}
+
+fn protocol_node(chosen: EndpointProtocol) -> Node {
+    let tab = |protocol: EndpointProtocol| {
+        Choice::message(PROTOCOL_OPTION_KEY, protocol.label().key(), protocol == chosen, true)
+    };
+    let tabs = EndpointProtocol::ALL.into_iter().map(tab).collect();
+    Node::Tabs { key: PROTOCOL_KEY, label_message: Message::ModelsCustomProtocolLabel.key(), tabs }
+}
+
+/// The open form.
+pub(crate) fn view_form(form: &CustomProviderForm) -> Node {
+    let mut children = Vec::new();
+    for field in CustomProviderField::ALL {
+        children.push(form.field_node(field));
+        if form.problem == Some(FormProblem::Refused(field)) {
+            children.push(problem_node(Message::SettingsErrorInvalidInput));
+        }
+        if field == CustomProviderField::Name {
+            children.push(protocol_node(form.protocol));
+        }
+    }
+    if form.problem == Some(FormProblem::NotSaved) {
+        children.push(problem_node(Message::SettingsErrorWriteFailed));
+    }
+    let button =
+        |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
+    children.push(Node::Row {
+        key: BUTTONS_KEY,
+        children: vec![
+            button(SAVE_KEY, Message::ModelsCustomSave, SAVE_CUSTOM_PROVIDER_COMMAND, form.saving.is_none()),
+            button(CANCEL_KEY, Message::ModelsCustomCancel, CANCEL_CUSTOM_PROVIDER_COMMAND, true),
+        ],
+    });
+    let title = if form.editing.is_some() { Message::ModelsCustomEdit } else { Message::ModelsCustomAdd };
+    Node::Section { key: FORM_KEY, title_message: title.key(), children }
+}
+
+/// The action a control of the open form asks for.
+pub(crate) fn form_intent_action(form: &CustomProviderForm, intent: UiIntent) -> Option<PickerAction> {
+    match intent {
+        UiIntent::Command(SAVE_CUSTOM_PROVIDER_COMMAND) => {
+            form.saving.is_none().then_some(PickerAction::SaveCustomProvider)
+        }
+        UiIntent::Command(CANCEL_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::CancelCustomProvider),
+        UiIntent::Choose { listbox: PROTOCOL_KEY, index } => {
+            EndpointProtocol::ALL.get(index).copied().map(PickerAction::SetCustomProviderProtocol)
+        }
+        _ => None,
+    }
+}

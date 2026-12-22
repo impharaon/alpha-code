@@ -1,6 +1,12 @@
 //! Input routing: keys and input-method events go to the focused text field or a bound command.
 
 use super::*;
+use crate::windows::PageTextField;
+
+/// Text arriving in a single-line field: it takes no line breaks.
+fn single_line(typed: &str) -> String {
+    typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+}
 
 impl DesktopHost {
     /// The settings text field `focused` names in `window`, when the window shows the settings
@@ -41,12 +47,24 @@ impl DesktopHost {
 
     /// Text arriving in a settings field: a single-line field takes no line breaks.
     pub(super) fn typed_into(field: SettingsTextField, current: &str, typed: &str) -> String {
-        let typed: String = if field.multiline() {
-            typed.to_owned()
-        } else {
-            typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
-        };
+        let typed = if field.multiline() { typed.to_owned() } else { single_line(typed) };
         format!("{current}{typed}")
+    }
+
+    /// The page text field `focused` names in `window`, with its current text.
+    fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
+        let core = self.core.borrow();
+        let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
+        Some((field, text.to_owned()))
+    }
+
+    /// Replaces the text of a page text field with what the user typed.
+    fn edit_page_text(&self, window: WindowId, field: PageTextField, text: String) {
+        let mut core = self.core.borrow_mut();
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.set_page_text(field, text);
+        }
+        core.generation += 1;
     }
 
     /// Whether `focused` is the window's draft: the models page's draft box or the conversation
@@ -84,10 +102,10 @@ impl DesktopHost {
         self.picker_action(window, action).ok();
     }
 
-    /// Routes an input method event to the focused text: the models draft, or a settings text
-    /// field. The open composition shows in the field without being part of it, and committed
-    /// text is appended to it. Any other event, or one while nothing editable has focus, is not
-    /// this window's.
+    /// Routes an input method event to the focused text: the draft, a settings text field, the
+    /// picker's search or a page's own text field. The open composition shows in the draft and the
+    /// settings fields without being part of them, and committed text is appended to the focused
+    /// text. Any other event, or one while nothing editable has focus, is not this window's.
     pub fn handle_ime(&self, window: WindowId, event: &Ime, focused: Option<&str>) -> bool {
         if let Some((field, current)) = self.focused_settings_field(window, focused) {
             let composing = match event {
@@ -111,6 +129,14 @@ impl DesktopHost {
         if self.search_focused(window, focused) {
             match event {
                 Ime::Commit(text) => self.edit_search(window, SearchEdit::Append(text.clone())),
+                Ime::Preedit(..) | Ime::Disabled => {}
+                _ => return false,
+            }
+            return true;
+        }
+        if let Some((field, current)) = self.focused_page_text(window, focused) {
+            match event {
+                Ime::Commit(text) => self.edit_page_text(window, field, current + &single_line(text)),
                 Ime::Preedit(..) | Ime::Disabled => {}
                 _ => return false,
             }
@@ -169,8 +195,8 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key: typed text and backspace edit the focused models draft or settings text
-    /// field; other keys run the command bound to them in the user's keybinds.
+    /// Routes a key: typed text and backspace edit the focused draft, settings text field, picker
+    /// search or page text field; other keys run the command bound to them in the user's keybinds.
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
@@ -187,6 +213,21 @@ impl DesktopHost {
             };
             if let Some(edit) = edit {
                 self.edit_search(window, edit);
+                return true;
+            }
+        }
+        if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
+            let edited = match &event.key {
+                Key::Text(typed) => Some(current + &single_line(typed)),
+                Key::Backspace => {
+                    let mut text = current;
+                    text.pop();
+                    Some(text)
+                }
+                _ => None,
+            };
+            if let Some(text) = edited {
+                self.edit_page_text(window, field, text);
                 return true;
             }
         }
@@ -220,6 +261,74 @@ impl DesktopHost {
                 true
             }
             None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_ui::host::Mods;
+    use feature_conversation::ATTACHMENT_INPUT;
+    use feature_models::{CustomProviderField, CustomProviderForm};
+    use feature_workspace::FOLDER_INPUT_KEY;
+
+    use super::*;
+
+    /// A host over a data root that these tests never write.
+    fn host(name: &str) -> DesktopHost {
+        let root = std::env::temp_dir().join(format!("cp-input-{name}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        crate::desktop_host(&composition, None).unwrap()
+    }
+
+    fn press(host: &DesktopHost, window: WindowId, focused: &str, key: Key) -> bool {
+        host.handle_key(window, &KeyEvent { key, mods: Mods::NONE }, Some(focused))
+    }
+
+    fn read<T>(host: &DesktopHost, window: WindowId, read: impl FnOnce(&WindowState) -> T) -> T {
+        read(host.core.borrow().windows.get(&window).unwrap())
+    }
+
+    #[test]
+    fn typing_into_a_page_text_field_edits_that_windows_draft_on_that_page_only() {
+        let host = host("fields");
+        let window = host.open_window(Surface::Workspace).window();
+        let other = host.open_window(Surface::Workspace).window();
+
+        assert!(press(&host, window, FOLDER_INPUT_KEY, Key::Text(String::from("/项目/ab"))));
+        assert!(press(&host, window, FOLDER_INPUT_KEY, Key::Backspace));
+        let composing = Ime::Preedit(String::from("yan shi"), None, Vec::new());
+        assert!(host.handle_ime(window, &composing, Some(FOLDER_INPUT_KEY)));
+        assert!(host.handle_ime(window, &Ime::Commit(String::from("演示\n")), Some(FOLDER_INPUT_KEY)));
+        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "/项目/a演示");
+        assert_eq!(read(&host, other, |state| state.workspace_folder_input.clone()), "");
+
+        // The conversation page has an attachment field and no folder field.
+        host.set_surface(window, Surface::Conversation);
+        assert!(!press(&host, window, FOLDER_INPUT_KEY, Key::Text(String::from("x"))));
+        assert!(press(&host, window, ATTACHMENT_INPUT, Key::Text(String::from("/图.png"))));
+        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/图.png");
+        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "/项目/a演示");
+    }
+
+    #[test]
+    fn the_custom_endpoint_form_takes_typing_only_while_it_is_open() {
+        let host = host("form");
+        let window = host.open_window(Surface::Models).window();
+        let key = CustomProviderField::ApiKey.key();
+        assert!(!press(&host, window, key, Key::Text(String::from("sk"))));
+
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().custom_provider_form =
+            Some(CustomProviderForm::default());
+        for field in CustomProviderField::ALL {
+            assert!(press(&host, window, field.key(), Key::Text(format!("{field:?}"))));
+        }
+        let form = read(&host, window, |state| state.custom_provider_form.clone()).unwrap();
+        for field in CustomProviderField::ALL {
+            assert_eq!(form.text(field), format!("{field:?}"));
         }
     }
 }

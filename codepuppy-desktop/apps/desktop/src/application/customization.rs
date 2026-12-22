@@ -92,7 +92,7 @@ impl DesktopHost {
         core.generation += 1;
         match action {
             CustomizationAction::SelectChannel(channel) => {
-                state.customization = CustomizationWindow { channel, selected: None };
+                state.customization = CustomizationWindow { channel, ..CustomizationWindow::default() };
             }
             CustomizationAction::Select(item) => state.customization.selected = Some(item),
             CustomizationAction::ToggleEnabled { item, enabled } => {

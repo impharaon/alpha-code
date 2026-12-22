@@ -31,6 +31,8 @@ const ATTACHMENTS: &str = "conversation/attachments";
 const MORE_ATTACHMENTS: &str = "conversation/attachments-more";
 /// Accessibility key of the composer; the shell routes typed text to it while focused.
 pub const COMPOSER: &str = "conversation/composer";
+/// Accessibility key of the attachment path field; the shell routes typed text to it while focused.
+pub const ATTACHMENT_INPUT: &str = "conversation/attachment-input";
 const DOCK: &str = "conversation/dock";
 
 /// Submission state as projected by the session domain.

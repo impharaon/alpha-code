@@ -16,6 +16,8 @@ use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node
 
 /// Key of the tab list choosing the main pane.
 pub const TABS_KEY: &str = "workspace/tabs";
+/// Accessibility key of the folder path field; the shell routes typed text to it while focused.
+pub const FOLDER_INPUT_KEY: &str = "workspace/folder-input";
 /// Key of the file tree listbox.
 pub const FILES_KEY: &str = "workspace/files";
 /// Shared key of the file tree rows (each gets `#<row>` appended when there are several).

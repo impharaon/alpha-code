@@ -12,8 +12,8 @@ use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
 pub mod picker;
 
 pub use picker::{
-    ADD_CUSTOM_PROVIDER_COMMAND, CustomProviderRow, PickerAction, PickerProps, PickerRow, RecoveryLink, SEARCH_KEY,
-    SearchEdit, edit_search, matches_query,
+    ADD_CUSTOM_PROVIDER_COMMAND, CustomProviderField, CustomProviderForm, CustomProviderRow, PickerAction, PickerProps,
+    PickerRow, RecoveryLink, SEARCH_KEY, SearchEdit, edit_search, matches_query,
 };
 
 /// Accessibility key of the draft text box; the shell routes typed text to it while focused.

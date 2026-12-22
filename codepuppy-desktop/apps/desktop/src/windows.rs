@@ -4,7 +4,7 @@
 //! facts, so a commit in one window is what every window shows on its next frame, while what one
 //! window types or selects never reaches another.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, AutomationId, CanonicalDirectory, SessionId, WindowId, WorkspaceId,
@@ -16,7 +16,7 @@ use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
 use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
 use feature_customization::{CustomizationChannel, ItemRef};
-use feature_models::SendNotice;
+use feature_models::{CustomProviderField, CustomProviderForm, SendNotice};
 use feature_settings::{SettingsSectionTab, SettingsTextField};
 
 use crate::application::HostError;
@@ -100,6 +100,8 @@ impl WindowMemory {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceWindow {
     pub tab: feature_workspace::WorkspaceTab,
+    /// Paths of the folders the window expanded in the file tree.
+    pub expanded_folders: BTreeSet<String>,
     pub selected_file: Option<String>,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
@@ -110,6 +112,8 @@ pub struct WorkspaceWindow {
 pub struct CustomizationWindow {
     pub channel: CustomizationChannel,
     pub selected: Option<ItemRef>,
+    /// What the window's last connector test or install ended in, as the page says it.
+    pub notice: Option<String>,
 }
 
 /// The window-local choices of one window.
@@ -159,6 +163,14 @@ pub(crate) enum Opening {
     Link(DeepLinkRoute),
 }
 
+/// A single-line text field of a page whose text is the window's own draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageTextField {
+    CustomProvider(CustomProviderField),
+    WorkspaceFolder,
+    Attachment,
+}
+
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
@@ -172,6 +184,12 @@ pub(crate) struct WindowState {
     pub(crate) selected_variant: Option<ReasoningVariantId>,
     /// What the window typed into the open model picker's search field.
     pub(crate) picker_query: String,
+    /// The custom endpoint the window is adding or editing; `None` while its form is closed.
+    pub(crate) custom_provider_form: Option<CustomProviderForm>,
+    /// The folder path the window typed and has not opened.
+    pub(crate) workspace_folder_input: String,
+    /// The attachment path the window typed and has not attached.
+    pub(crate) attachment_input: String,
     /// The Customization Center channel and entry the window selected.
     pub(crate) customization: CustomizationWindow,
     /// The automation the window selected.
@@ -213,6 +231,9 @@ impl WindowState {
             selected_model: None,
             selected_variant: None,
             picker_query: String::new(),
+            custom_provider_form: None,
+            workspace_folder_input: String::new(),
+            attachment_input: String::new(),
             customization: CustomizationWindow::default(),
             automation: None,
             workspace_view: WorkspaceWindow::default(),
@@ -231,6 +252,35 @@ impl WindowState {
         }
     }
 
+    /// The page text field keyed `key` with its text, when the page the window shows has it now.
+    pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
+        match self.summary.surface {
+            Surface::Models => {
+                let form = self.custom_provider_form.as_ref()?;
+                let field = CustomProviderField::from_key(key)?;
+                Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
+                .then_some((PageTextField::WorkspaceFolder, self.workspace_folder_input.as_str())),
+            Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
+                .then_some((PageTextField::Attachment, self.attachment_input.as_str())),
+            Surface::Customization | Surface::Automations | Surface::Settings | Surface::Account => None,
+        }
+    }
+
+    /// Replaces the text of a page text field; a form closed since then takes nothing.
+    pub(crate) fn set_page_text(&mut self, field: PageTextField, text: String) {
+        match field {
+            PageTextField::CustomProvider(field) => {
+                if let Some(form) = self.custom_provider_form.as_mut() {
+                    form.set_text(field, text);
+                }
+            }
+            PageTextField::WorkspaceFolder => self.workspace_folder_input = text,
+            PageTextField::Attachment => self.attachment_input = text,
+        }
+    }
+
     /// Forgets everything the window typed, selected or was told after the data root was emptied;
     /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
     pub(crate) fn reset_after_data_clear(&mut self) {
@@ -238,6 +288,9 @@ impl WindowState {
         self.selected_model = None;
         self.selected_variant = None;
         self.picker_query.clear();
+        self.custom_provider_form = None;
+        self.workspace_folder_input.clear();
+        self.attachment_input.clear();
         self.customization = CustomizationWindow::default();
         self.automation = None;
         self.workspace_view = WorkspaceWindow::default();
@@ -315,5 +368,35 @@ impl WindowManager {
     /// The leases `window` holds now.
     pub(crate) fn leases_of(&self, window: WindowId) -> Vec<HeldLease> {
         self.leases.owned_by(&LeaseOwner::Window { id: window })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_data_clear_forgets_every_page_draft_and_selection_of_the_window() {
+        let summary = WindowSummary {
+            surface: Surface::Workspace,
+            theme: ThemeChoice::System,
+            locale: Locale::ZhCn,
+            picker_open: false,
+        };
+        let mut state = WindowState::new(summary, None);
+        state.custom_provider_form = Some(CustomProviderForm::default());
+        state.set_page_text(PageTextField::CustomProvider(CustomProviderField::ApiKey), String::from("sk-typed"));
+        state.set_page_text(PageTextField::WorkspaceFolder, String::from("/project"));
+        state.set_page_text(PageTextField::Attachment, String::from("/project/a.png"));
+        state.workspace_view.expanded_folders.insert(String::from("src"));
+        state.customization.notice = Some(String::from("search"));
+
+        state.reset_after_data_clear();
+
+        assert_eq!(state.custom_provider_form, None);
+        assert_eq!((state.workspace_folder_input.as_str(), state.attachment_input.as_str()), ("", ""));
+        assert_eq!(state.workspace_view, WorkspaceWindow::default());
+        assert_eq!(state.customization, CustomizationWindow::default());
+        assert_eq!(state.summary, summary, "the page and theme stay");
     }
 }

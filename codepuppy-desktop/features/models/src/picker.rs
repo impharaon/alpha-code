@@ -9,6 +9,7 @@
 use codepuppy_contracts::models::{
     ModelKey, ModelSource, ProviderId, ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_ui::{
     ActionListButton, Choice, ChoiceLabel, Command, I18nCatalog, Locale, Message, Node, Tone, UiIntent,
 };
@@ -89,6 +90,80 @@ pub struct CustomProviderRow {
     pub provider_id: ProviderId,
     pub display_name: String,
     pub enabled: bool,
+}
+
+/// A text field of the custom endpoint form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CustomProviderField {
+    Id,
+    Name,
+    BaseUrl,
+    Model,
+    ApiKey,
+}
+
+impl CustomProviderField {
+    pub const ALL: [CustomProviderField; 5] = [Self::Id, Self::Name, Self::BaseUrl, Self::Model, Self::ApiKey];
+
+    /// Accessibility key of the field; the shell routes typed text to it while focused.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Id => "models/custom-id",
+            Self::Name => "models/custom-name",
+            Self::BaseUrl => "models/custom-url",
+            Self::Model => "models/custom-model",
+            Self::ApiKey => "models/custom-key",
+        }
+    }
+
+    /// The field keyed `key`.
+    pub fn from_key(key: &str) -> Option<CustomProviderField> {
+        Self::ALL.into_iter().find(|field| field.key() == key)
+    }
+
+    pub const fn label(self) -> Message {
+        match self {
+            Self::Id => Message::ModelsCustomIdLabel,
+            Self::Name => Message::ModelsCustomNameLabel,
+            Self::BaseUrl => Message::ModelsCustomUrlLabel,
+            Self::Model => Message::ModelsCustomModelLabel,
+            Self::ApiKey => Message::ModelsCustomKeyLabel,
+        }
+    }
+}
+
+/// What a window typed into the custom endpoint form and has not saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomProviderForm {
+    /// The endpoint being edited; `None` adds a new one.
+    pub editing: Option<ProviderId>,
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Redacted<String>,
+}
+
+impl CustomProviderForm {
+    pub fn text(&self, field: CustomProviderField) -> &str {
+        match field {
+            CustomProviderField::Id => &self.id,
+            CustomProviderField::Name => &self.name,
+            CustomProviderField::BaseUrl => &self.base_url,
+            CustomProviderField::Model => &self.model,
+            CustomProviderField::ApiKey => self.api_key.expose_secret(),
+        }
+    }
+
+    pub fn set_text(&mut self, field: CustomProviderField, text: String) {
+        match field {
+            CustomProviderField::Id => self.id = text,
+            CustomProviderField::Name => self.name = text,
+            CustomProviderField::BaseUrl => self.base_url = text,
+            CustomProviderField::Model => self.model = text,
+            CustomProviderField::ApiKey => self.api_key = Redacted::new(text),
+        }
+    }
 }
 
 /// The recovery the models domain offers for a blocked send, as a control this page can show.

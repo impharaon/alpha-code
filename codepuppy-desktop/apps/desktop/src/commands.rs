@@ -4,8 +4,10 @@
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::Command;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
+use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
+use feature_workspace::FeatureAction as WorkspaceAction;
 
 use crate::navigation::Surface;
 
@@ -18,6 +20,8 @@ pub enum CommandRoute {
     Models(ModelsAction),
     Picker(PickerAction),
     Settings(SettingsAction),
+    Workspace(WorkspaceAction),
+    Customization(CustomizationAction),
     /// Flip the window's own theme against the system appearance it last drew.
     ToggleTheme,
     /// Run the automation the window has selected now.
@@ -59,9 +63,9 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::SettingsRepair => CommandRoute::Settings(SettingsAction::Repair),
         Command::AccountSignIn => CommandRoute::SignIn,
         Command::AccountSignOut => CommandRoute::SignOut,
-        Command::WorkspaceChoose | Command::ApprovalDismiss | Command::CustomizationRefresh => {
-            CommandRoute::NotConnected
-        }
+        Command::WorkspaceChoose => CommandRoute::Workspace(WorkspaceAction::ChooseDirectory),
+        Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
+        Command::ApprovalDismiss => CommandRoute::NotConnected,
     }
 }
 
@@ -85,10 +89,13 @@ mod tests {
     }
 
     #[test]
-    fn unconnected_commands_are_refused_by_name_and_sends_keep_their_delivery() {
-        for command in [Command::WorkspaceChoose, Command::ApprovalDismiss, Command::CustomizationRefresh] {
-            assert_eq!(route(command), CommandRoute::NotConnected);
-        }
+    fn page_commands_run_the_action_of_their_page_and_sends_keep_their_delivery() {
+        assert_eq!(route(Command::WorkspaceChoose), CommandRoute::Workspace(WorkspaceAction::ChooseDirectory));
+        assert_eq!(
+            route(Command::CustomizationRefresh),
+            CommandRoute::Customization(CustomizationAction::RefreshCatalog)
+        );
+        assert_eq!(route(Command::ApprovalDismiss), CommandRoute::NotConnected);
         assert_eq!(
             route(Command::ConversationSendSteer),
             CommandRoute::Models(ModelsAction::SendWith(PromptDelivery::Steer))

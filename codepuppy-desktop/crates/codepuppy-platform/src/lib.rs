@@ -13,6 +13,7 @@ pub mod hardening;
 pub mod network;
 pub mod process;
 pub mod proxy;
+pub mod pty;
 pub mod release_manifest;
 pub mod signature;
 mod subprocess;
@@ -54,6 +55,7 @@ pub use proxy::{
     EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
     PluginMcpConnector, ProxyFence, parse_request_head,
 };
+pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 pub use release_manifest::{
     ManifestSignatureVerifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError, verify_release_manifest,
 };

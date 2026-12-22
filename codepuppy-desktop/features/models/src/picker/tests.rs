@@ -446,6 +446,23 @@ fn an_open_picker_leaves_the_page_controls_their_own_actions() {
 }
 
 #[test]
+fn the_custom_endpoint_form_keeps_each_field_and_never_prints_the_key() {
+    let mut form = CustomProviderForm::default();
+    let mut labels = BTreeSet::new();
+    for field in CustomProviderField::ALL {
+        assert_eq!(CustomProviderField::from_key(field.key()), Some(field));
+        assert!(labels.insert(field.label().key()), "{field:?} shares a label");
+        form.set_text(field, format!("typed {}", field.key()));
+    }
+    for field in CustomProviderField::ALL {
+        assert_eq!(form.text(field), format!("typed {}", field.key()), "{field:?}");
+    }
+    assert_eq!(CustomProviderField::from_key(SEARCH_KEY), None);
+    let printed = format!("{form:?}");
+    assert!(printed.contains("typed models/custom-url") && !printed.contains("typed models/custom-key"), "{printed}");
+}
+
+#[test]
 fn the_composer_page_embeds_one_picker_under_its_toggle_in_place_of_the_plain_lists() {
     let page = page();
     let tree = crate::view(&page);

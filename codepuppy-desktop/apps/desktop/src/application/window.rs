@@ -118,6 +118,8 @@ impl DesktopHost {
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
+            CommandRoute::Workspace(action) => return self.workspace_action(window, action),
+            CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
                 let selected = {
                     let core = self.core.borrow();
@@ -151,8 +153,8 @@ impl DesktopHost {
                 };
                 return self.account_action(window, AccountAction::SignOut { epoch });
             }
-            // These domains are not connected in this build: the command is refused by name and
-            // nothing changes.
+            // The command's domain is not connected in this build: it is refused by name and nothing
+            // changes.
             CommandRoute::NotConnected => return Err(HostError::NotConnected(command)),
         }
         Ok(())

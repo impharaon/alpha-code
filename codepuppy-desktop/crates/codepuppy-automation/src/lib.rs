@@ -5,7 +5,8 @@
 //! - [`runner`]: the write-ahead run ledger. A due slot mints one run id; the prompt is staged
 //!   (`resume = false`, queued, with a pre-minted message id) and recorded as staged before it is
 //!   steered. A receipt lost across a crash is resolved read-only by the staged reference, so a
-//!   slot executes at most once (AC-11). Opening a run's report never dispatches anything.
+//!   slot executes at most once (AC-11). A run ends with its turn and the cloud jobs it started.
+//!   Opening a run's report never dispatches anything.
 //!
 //! The domain performs no I/O: the engine, the automation state, the clock and identifiers are
 //! ports the composition root supplies; the storage adapter decides where the state lives.
@@ -15,8 +16,8 @@ pub mod runner;
 pub mod schedule;
 
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TickReport,
-    run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob,
+    RecoveredRun, RunFailureReason, RunPhase, RunRecord, TickReport, run_id_for,
 };
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
 

@@ -47,7 +47,13 @@ fn props(last_run: Option<RunView>) -> ViewProps {
         selected: None,
         history: every_state_history(),
         cloud_jobs: Vec::new(),
+        new_task: Some(new_task("")),
     }
+}
+
+fn new_task(instructions: &str) -> NewTaskView {
+    let schedules = vec![String::from("每小时"), String::from("每天")];
+    NewTaskView { instructions: instructions.to_owned(), schedules, schedule: 0 }
 }
 
 fn cloud_job(value: &str, steps: Option<(u32, u32)>, badge: Option<RunBadge>) -> CloudJobRowView {
@@ -55,7 +61,13 @@ fn cloud_job(value: &str, steps: Option<(u32, u32)>, badge: Option<RunBadge>) ->
 }
 
 fn empty() -> ViewProps {
-    ViewProps { automations: Vec::new(), selected: None, history: Vec::new(), cloud_jobs: Vec::new() }
+    ViewProps {
+        automations: Vec::new(),
+        selected: None,
+        history: Vec::new(),
+        cloud_jobs: Vec::new(),
+        new_task: Some(new_task("")),
+    }
 }
 
 struct Window {
@@ -132,6 +144,38 @@ fn an_empty_page_says_so() {
     assert_eq!((empty.role, empty.label.as_deref()), ("status", Some("还没有自动化任务")));
     assert!(rt.find("automation/run-now").is_none());
     assert_eq!(intent_action(&props, UiIntent::Command("automation.run-now")), None);
+}
+
+#[test]
+fn a_new_task_takes_the_message_and_a_schedule_and_is_only_made_with_both() {
+    // Without any instructions there is nothing to make, only a way to write them.
+    let blank = ViewProps { new_task: Some(new_task("  ")), ..empty() };
+    let mut rt = runtime(&blank, Locale::ZhCn);
+    assert!(element(&rt, "automation/new-create").disabled);
+    assert_eq!(press(&mut rt, "automation/new-create"), None);
+    assert_eq!(intent_action(&blank, UiIntent::Command(CREATE_COMMAND)), None);
+    let write = press(&mut rt, "automation/new-write").unwrap();
+    assert_eq!(intent_action(&blank, write), Some(FeatureAction::WriteInstructions));
+
+    for page in [empty(), props(Some(run("run_last", RunBadge::Running)))] {
+        let written = ViewProps { new_task: Some(new_task("写一份晨报")), ..page };
+        let mut rt = runtime(&written, Locale::ZhCn);
+        let shown = codepuppy_ui::widgets::preview_text_key("automation/new-instructions");
+        assert_eq!(element(&rt, &shown).text.as_deref(), Some("写一份晨报"));
+        let list = element(&rt, "automation/new-schedule");
+        assert_eq!((list.role, list.label.as_deref()), ("listbox", Some("运行时间")));
+        let daily = press(&mut rt, "automation/new-schedule-choice#1").unwrap();
+        assert_eq!(intent_action(&written, daily), Some(FeatureAction::ChooseSchedule(1)));
+        let create = press(&mut rt, "automation/new-create").unwrap();
+        let made = FeatureAction::Create { instructions: String::from("写一份晨报"), schedule: 0 };
+        assert_eq!(intent_action(&written, create), Some(made));
+    }
+
+    // While the tasks cannot be read, none can be added to them.
+    let unread = ViewProps { new_task: None, ..empty() };
+    assert!(runtime(&unread, Locale::ZhCn).find("automation/new-create").is_none());
+    assert_eq!(intent_action(&unread, UiIntent::Command(CREATE_COMMAND)), None);
+    assert_eq!(intent_action(&unread, UiIntent::Choose { listbox: "automation/new-schedule", index: 0 }), None);
 }
 
 #[test]

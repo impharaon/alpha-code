@@ -5,20 +5,29 @@
 use codepuppy_automation::{CloudJobState, LinkedCloudJob, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId};
 use codepuppy_ui::Locale;
-use feature_automation::{AutomationRowView, CloudJobRowView, RunBadge, RunHistoryRowView, RunView, ViewProps};
+use feature_automation::{
+    AutomationRowView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
+};
 
-use crate::application::automation_host::AutomationView;
+use crate::application::automation_host::{AutomationView, NEW_SCHEDULES, NewAutomation};
 
-/// The automations page, with `selected` chosen. `followed` says whether the end of a cloud job that
-/// has not ended can still arrive.
+/// The automations page, with `selected` chosen and `new` about to be made. `followed` says whether
+/// the end of a cloud job that has not ended can still arrive.
 pub fn props(
     view: &AutomationView,
     selected: Option<&AutomationId>,
+    new: NewAutomation,
     followed: impl Fn(&CloudJobId) -> bool,
     locale: Locale,
 ) -> ViewProps {
     let Some(service) = view.service() else {
-        return ViewProps { automations: Vec::new(), selected: None, history: Vec::new(), cloud_jobs: Vec::new() };
+        return ViewProps {
+            automations: Vec::new(),
+            selected: None,
+            history: Vec::new(),
+            cloud_jobs: Vec::new(),
+            new_task: None,
+        };
     };
     let snapshot = service.snapshot();
     let automations: Vec<AutomationRowView> = snapshot
@@ -38,7 +47,12 @@ pub fn props(
     let cloud_jobs = cloud_jobs.iter().rev().map(|linked| cloud_view(linked, &followed)).collect();
     let history =
         runs.iter().rev().map(|run| RunHistoryRowView { run: run_view(run), label: slot_label(run) }).collect();
-    ViewProps { automations, selected: chosen, history, cloud_jobs }
+    let new_task = NewTaskView {
+        instructions: new.instructions,
+        schedules: NEW_SCHEDULES.iter().map(|schedule| schedule_label(schedule, locale)).collect(),
+        schedule: new.schedule,
+    };
+    ViewProps { automations, selected: chosen, history, cloud_jobs, new_task: Some(new_task) }
 }
 
 fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -> CloudJobRowView {
@@ -108,16 +122,24 @@ fn utc_offset(minutes: i16) -> String {
     }
 }
 
+/// An interval in the largest unit it is a whole number of.
+fn interval_label(every_minutes: u32, chinese: bool) -> String {
+    let units = [(7 * 24 * 60, "周", "week"), (24 * 60, "天", "day"), (60, "小时", "hour"), (1, "分钟", "min")];
+    let whole = units.into_iter().find(|(minutes, ..)| every_minutes.is_multiple_of(*minutes));
+    let (minutes, zh, en) = whole.unwrap_or((1, "分钟", "min"));
+    match (every_minutes / minutes, chinese) {
+        (1, true) => format!("每{zh}"),
+        (count, true) => format!("每 {count} {zh}"),
+        (1, false) => format!("Every {en}"),
+        (count, false) if minutes == 1 => format!("Every {count} {en}"),
+        (count, false) => format!("Every {count} {en}s"),
+    }
+}
+
 fn schedule_label(schedule: &ScheduleSpec, locale: Locale) -> String {
     let chinese = locale == Locale::ZhCn;
     match *schedule {
-        ScheduleSpec::Interval { every_minutes } => {
-            if chinese {
-                format!("每 {every_minutes} 分钟")
-            } else {
-                format!("Every {every_minutes} min")
-            }
-        }
+        ScheduleSpec::Interval { every_minutes } => interval_label(every_minutes, chinese),
         ScheduleSpec::DailyAt { hour, minute, tz_offset_minutes } => {
             let zone = utc_offset(tz_offset_minutes);
             if chinese {

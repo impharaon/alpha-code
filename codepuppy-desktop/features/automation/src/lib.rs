@@ -1,6 +1,7 @@
 //! Automations page: the list of automation tasks and, for the one selected, its schedule, its
 //! last run, the on/off switch, the run-now, cancel and open-report intents, the cloud jobs its last
-//! run started and its run history.
+//! run started and its run history. Below them the user makes a new task from the message the window
+//! writes and one of the schedules on offer.
 //!
 //! Opening a report is read-only: it names a finished run whose report the automation domain
 //! already holds, and never starts the task again. The page renders what it is given and decides
@@ -15,10 +16,18 @@ const TASKS_KEY: &str = "automation/tasks";
 const TASK_CHOICE_KEY: &str = "automation/task";
 const HISTORY_KEY: &str = "automation/history";
 const CLOUD_KEY: &str = "automation/cloud";
+const NEW_KEY: &str = "automation/new";
+const NEW_SCHEDULE_KEY: &str = "automation/new-schedule";
+/// Every schedule on offer shares this choice key; the renderer numbers the rows.
+const NEW_SCHEDULE_CHOICE_KEY: &str = "automation/new-schedule-choice";
 /// Command id of the selected task's on/off switch.
 pub const ENABLED_COMMAND: &str = "automation.enabled.toggle";
 /// Command id of the button that cancels the selected task's active run.
 pub const CANCEL_RUN_COMMAND: &str = "automation.cancel-run";
+/// Command id of the button that goes to where the instructions of a new task are written.
+pub const WRITE_COMMAND: &str = "automation.new.write";
+/// Command id of the button that makes the new task.
+pub const CREATE_COMMAND: &str = "automation.new.create";
 /// Command id of the button that opens the report of the selected task's last run.
 pub const VIEW_REPORT_COMMAND: &str = "automation.view-report";
 
@@ -131,6 +140,24 @@ pub struct CloudJobRowView {
     pub badge: Option<RunBadge>,
 }
 
+/// The task the user is about to make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewTaskView {
+    /// What the task is told to do: the message the window writes.
+    pub instructions: String,
+    /// The schedules on offer, worded in the page's locale by the caller.
+    pub schedules: Vec<String>,
+    /// Index of the chosen one.
+    pub schedule: usize,
+}
+
+impl NewTaskView {
+    /// The task can be made: it has something to do and a schedule.
+    fn is_complete(&self) -> bool {
+        !self.instructions.trim().is_empty() && self.schedule < self.schedules.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub automations: Vec<AutomationRowView>,
@@ -140,6 +167,8 @@ pub struct ViewProps {
     pub history: Vec<RunHistoryRowView>,
     /// The cloud jobs the selected task's last run started, newest first.
     pub cloud_jobs: Vec<CloudJobRowView>,
+    /// The task that can be made here; `None` while the tasks cannot be read.
+    pub new_task: Option<NewTaskView>,
 }
 
 impl ViewProps {
@@ -164,6 +193,15 @@ pub enum FeatureAction {
     CancelRun(AutomationRunId),
     /// Show the stored report of a finished run; starts nothing.
     OpenRunReport(AutomationRunId),
+    /// Go to where the instructions of a new task are written.
+    WriteInstructions,
+    /// Choose the schedule at this index of those on offer for the new task.
+    ChooseSchedule(usize),
+    /// Make the task shown: these instructions on the schedule at this index.
+    Create {
+        instructions: String,
+        schedule: usize,
+    },
 }
 
 /// The keys and command of one history row.
@@ -315,6 +353,39 @@ fn history(rows: &[RunHistoryRowView]) -> Vec<Node> {
     ]
 }
 
+/// The task that is about to be made: what it is told to do, when it runs and the button that makes it.
+fn new_task(new: &NewTaskView) -> Node {
+    let schedules =
+        new.schedules.iter().enumerate().map(|(index, schedule)| {
+            Choice::text(NEW_SCHEDULE_CHOICE_KEY, schedule.clone(), index == new.schedule, true)
+        });
+    Node::Section {
+        key: NEW_KEY,
+        title_message: Message::AutomationListLabel.key(),
+        children: vec![
+            Node::TextInput {
+                key: "automation/new-instructions",
+                label_message: Message::ConversationComposerLabel.key(),
+                value: new.instructions.clone(),
+                placeholder_message: Message::ConversationComposerPlaceholder.key(),
+                editable: false,
+            },
+            Node::Listbox {
+                key: NEW_SCHEDULE_KEY,
+                message: Message::AutomationScheduleLabel.key(),
+                choices: schedules.collect(),
+            },
+            Node::Row {
+                key: "automation/new-actions",
+                children: vec![
+                    button("automation/new-write", Message::ConversationComposerLabel, WRITE_COMMAND, true),
+                    button("automation/new-create", Message::AutomationEnabledLabel, CREATE_COMMAND, new.is_complete()),
+                ],
+            },
+        ],
+    }
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let mut children = vec![Node::Heading { key: "automation/title", message: Message::NavAutomations.key() }];
     let selected = props.selected_index();
@@ -331,6 +402,7 @@ pub fn view(props: &ViewProps) -> Node {
             }
         }
     }
+    children.extend(props.new_task.as_ref().map(new_task));
     Node::Column { key: "automation/root", children }
 }
 
@@ -340,6 +412,15 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
     match intent {
         UiIntent::Choose { listbox: TASKS_KEY, index } => {
             props.automations.get(index).map(|row| FeatureAction::Select(row.id.clone()))
+        }
+        UiIntent::Choose { listbox: NEW_SCHEDULE_KEY, index } => {
+            let offered = props.new_task.as_ref().is_some_and(|new| index < new.schedules.len());
+            offered.then_some(FeatureAction::ChooseSchedule(index))
+        }
+        UiIntent::Command(WRITE_COMMAND) => props.new_task.as_ref().map(|_| FeatureAction::WriteInstructions),
+        UiIntent::Command(CREATE_COMMAND) => {
+            let new = props.new_task.as_ref().filter(|new| new.is_complete())?;
+            Some(FeatureAction::Create { instructions: new.instructions.clone(), schedule: new.schedule })
         }
         UiIntent::Command(id) => {
             let row = props.selected_row()?;

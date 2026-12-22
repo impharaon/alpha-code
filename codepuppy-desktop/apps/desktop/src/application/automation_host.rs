@@ -8,17 +8,17 @@
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_automation::{
     AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask, BeginOutcome,
-    DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, Snapshot, StageRequest,
-    StagedProbe, TurnOutcome,
+    DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec, Snapshot,
+    StageRequest, StagedProbe, TurnOutcome,
 };
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
+    AutomationId, AutomationRunId, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef, WindowId,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
@@ -34,6 +34,22 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often the cloud is asked about the jobs a run waits for.
 pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
+
+/// The schedules a new automation can be made with: every hour, every day and every week from the
+/// moment it is made. They need no time zone, which the host does not know.
+pub(crate) const NEW_SCHEDULES: [ScheduleSpec; 3] = [
+    ScheduleSpec::Interval { every_minutes: 60 },
+    ScheduleSpec::Interval { every_minutes: 24 * 60 },
+    ScheduleSpec::Interval { every_minutes: 7 * 24 * 60 },
+];
+
+/// The automation a window is about to make.
+pub struct NewAutomation {
+    /// What it is told to do.
+    pub(crate) instructions: String,
+    /// Index of its schedule in [`NEW_SCHEDULES`].
+    pub(crate) schedule: usize,
+}
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -146,7 +162,12 @@ pub struct AutomationHost {
     on_demand: Option<Arc<LazyEngine>>,
     recovered: Vec<RecoveredRun>,
     watch: Arc<ScheduleWatch>,
+    chosen: ChosenSchedules,
 }
+
+/// The schedule each window chose for the automation it is about to make, as an index into
+/// [`NEW_SCHEDULES`]. Every copy of the state shares it.
+type ChosenSchedules = Arc<Mutex<BTreeMap<WindowId, usize>>>;
 
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
@@ -155,6 +176,7 @@ pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
     recovered: Vec<RecoveredRun>,
     watch: Arc<ScheduleWatch>,
+    chosen: ChosenSchedules,
 }
 
 impl AutomationHost {
@@ -178,8 +200,15 @@ impl AutomationHost {
         engine: Option<Arc<dyn AutomationEnginePort>>,
         on_demand: Option<Arc<LazyEngine>>,
     ) -> Self {
-        let watch = Arc::default();
-        Self { service: Ok(AutomationService::default()), storage, engine, on_demand, recovered: Vec::new(), watch }
+        Self {
+            service: Ok(AutomationService::default()),
+            storage,
+            engine,
+            on_demand,
+            recovered: Vec::new(),
+            watch: Arc::default(),
+            chosen: Arc::default(),
+        }
     }
 
     /// Reads the ledger and reconciles every unfinished run read-only. With an engine that starts on
@@ -210,6 +239,7 @@ impl AutomationHost {
             service: self.service.clone(),
             recovered: self.recovered.clone(),
             watch: Arc::clone(&self.watch),
+            chosen: Arc::clone(&self.chosen),
         }
     }
 
@@ -401,6 +431,16 @@ impl AutomationView {
     /// The ledger the view copied, or `None` while it is unreadable.
     pub fn service(&self) -> Option<&AutomationService> {
         self.service.as_ref().ok()
+    }
+
+    /// The schedule `window` chose for the automation it is about to make; the first one until it did.
+    pub(crate) fn chosen_schedule(&self, window: WindowId) -> usize {
+        self.chosen.lock().unwrap_or_else(PoisonError::into_inner).get(&window).copied().unwrap_or_default()
+    }
+
+    /// `window` chose the schedule at `index` of [`NEW_SCHEDULES`].
+    pub(crate) fn choose_schedule(&self, window: WindowId, index: usize) {
+        self.chosen.lock().unwrap_or_else(PoisonError::into_inner).insert(window, index);
     }
 
     /// Why nothing can run while the ledger is unreadable.

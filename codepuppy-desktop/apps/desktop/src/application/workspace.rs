@@ -296,23 +296,21 @@ impl HostCore {
         props
     }
 
-    /// What a press on the workspace page of `window` asks for, by the page it was made on. Rows that
-    /// another window or a listing moved since are not the ones pressed, and a page of a folder the
-    /// window has left asks for nothing in the one it is in: only its tab is the window's own.
-    fn workspace_press(&self, window: WindowId, intent: UiIntent) -> Result<Option<WorkspaceAction>, HostError> {
+    /// The workspace page a press in `window` was made on, and whether the window is still in its
+    /// folder. Rows that another window or a listing moved since are not the ones pressed. `None`
+    /// before the page was ever drawn.
+    fn pressed_page(&self, window: WindowId) -> Result<Option<(feature_workspace::ViewProps, bool)>, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         if !state.links_ready {
             // Without a first frame there is no drawn page: the call itself is about the live one.
-            return Ok(feature_workspace::intent_action(&self.workspace_page_props(window, state), intent));
+            return Ok(Some((self.workspace_page_props(window, state), true)));
         }
         let presented = || state.presented.as_ref().and_then(|presented| presented.workspace.as_ref());
         let Some(drawn) = state.workspace_on_screen.as_ref().or_else(presented) else { return Ok(None) };
         let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
         let typed = state.workspace_folder_input.clone();
-        let props = feature_workspace::ViewProps { typed, ..drawn.props.clone() };
-        let action = feature_workspace::intent_action(&props, intent);
-        Ok(action.filter(|action| stays || matches!(action, WorkspaceAction::SelectTab(_))))
+        Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
     }
 
     /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
@@ -880,12 +878,16 @@ impl DesktopHost {
         std::mem::take(&mut self.core.borrow_mut().previews.effects)
     }
 
-    /// A press on the workspace page as `window` drew it.
+    /// A press on the workspace page as `window` drew it. A page of a folder the window has left asks
+    /// for nothing in the one it is in: only its tab is the window's own.
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = self.core.borrow().workspace_press(window, intent)?;
-        match action {
-            Some(action) => self.workspace_action(window, action),
-            None => Ok(()),
+        let pressed = self.core.borrow().pressed_page(window)?;
+        let Some((page, stays)) = pressed else { return Ok(()) };
+        match feature_workspace::intent_action(&page, intent) {
+            Some(action) if stays || matches!(action, WorkspaceAction::SelectTab(_)) => {
+                self.workspace_action(window, action)
+            }
+            _ => Ok(()),
         }
     }
 

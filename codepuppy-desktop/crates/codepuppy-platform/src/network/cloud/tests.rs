@@ -1,9 +1,12 @@
 use std::sync::Mutex;
 
 use codepuppy_account::{Edition, EndpointUrl};
+use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
-    CheckedLimits, CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, UploadConsentLedger,
+    ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool,
+    IdempotencyKey, SourceRange, UploadConsentLedger, UploadIntent, VideoSource,
 };
+use codepuppy_contracts::primitives::Sha256Digest;
 
 use super::*;
 use crate::network::test_server::{Reply, TestServer, closed_port};
@@ -26,25 +29,45 @@ impl EndpointSource for Endpoints {
 }
 
 /// Holds a credential only for epoch 1, and records what was asked.
-#[derive(Default)]
 struct Credentials {
+    token: String,
     asked: Mutex<Vec<(AccountEpoch, CloudAuthMode, CloudRoute)>>,
 }
 
 impl CloudCredentialPort for Credentials {
     fn bearer(&self, epoch: AccountEpoch, auth: CloudAuthMode, route: CloudRoute) -> Option<Redacted<String>> {
         self.asked.lock().unwrap().push((epoch, auth, route));
-        (epoch == AccountEpoch::new(1)).then(|| Redacted::new(TOKEN.to_owned()))
+        (epoch == AccountEpoch::new(1)).then(|| Redacted::new(self.token.clone()))
+    }
+}
+
+/// The files being uploaded now.
+#[derive(Default)]
+struct Files(Vec<Vec<u8>>);
+
+impl UploadSourcePort for Files {
+    fn file(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+        self.0.iter().find(|bytes| Sha256Digest::hash_bytes(bytes) == *digest).map(|bytes| Arc::from(bytes.as_slice()))
     }
 }
 
 fn transport(base: &str, routes: CloudRouteTable) -> (PlatformCloudTransport, Arc<Credentials>) {
-    let credentials = Arc::new(Credentials::default());
+    transport_with(base, routes, Files::default(), TOKEN)
+}
+
+fn transport_with(
+    base: &str,
+    routes: CloudRouteTable,
+    files: Files,
+    token: &str,
+) -> (PlatformCloudTransport, Arc<Credentials>) {
+    let credentials = Arc::new(Credentials { token: token.to_owned(), asked: Mutex::default() });
     let transport = PlatformCloudTransport::new(
         Arc::new(crate::network::SystemHttpClient::default()),
         Arc::new(Endpoints(base.to_owned())),
         credentials.clone(),
         routes,
+        Arc::new(files),
     )
     .with_timeout(Duration::from_secs(5));
     (transport, credentials)
@@ -90,7 +113,7 @@ fn a_dispatch_is_sent_once_with_its_credential_correlation_and_idempotency_key()
     let key = IdempotencyKey::for_request(&RequestId::new("req_dispatch_1").unwrap());
     assert_eq!(received.header("idempotency-key").unwrap(), key.as_str());
     assert_eq!(received.header("content-type").unwrap(), "application/json");
-    assert_eq!(received.body, br#"{"objective":"review"}"#);
+    assert_eq!(received.body, request.body(), "as the domain sealed it");
     assert_eq!(
         credentials.asked.lock().unwrap().as_slice(),
         [(AccountEpoch::new(1), CloudAuthMode::PlatformAccess, CloudRoute::JobDispatch)]
@@ -252,5 +275,212 @@ fn route_paths_accept_unreserved_segments_and_placeholders_only() {
     assert_eq!(path.render(None, None), None);
     let baseline = CloudRouteTable::desktop_baseline();
     assert_eq!(baseline.endpoint(CloudRoute::Vision).unwrap().base, EndpointKey::Platform);
-    assert!(baseline.endpoint(CloudRoute::VideoUnderstand).is_none());
+    assert_eq!(baseline.endpoint(CloudRoute::ArchiveTurn).unwrap().base, EndpointKey::Web);
+    for unmapped in [CloudRoute::WalletTicket, CloudRoute::LedgerPage] {
+        assert!(baseline.endpoint(unmapped).is_none());
+    }
+}
+
+const CLIP: &[u8] = b"\0\0\0\x18ftypmp42\0\xff\xfe--not a boundary\r\n";
+
+fn video(request_id: &str, clip: &[u8]) -> DirectCloudHttpRequest {
+    let digest = Sha256Digest::hash_bytes(clip);
+    let input = br#"{"schema_version":1,"question":"q","source_range":{"start_ms":0,"end_ms":3000}}"#;
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::VideoUnderstand, input.to_vec());
+    call.uploads.push(UploadIntent { digest, byte_size: clip.len() as u64 });
+    call.video = Some(VideoSource { digest, range: SourceRange::new(0, 3000).unwrap() });
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(AccountEpoch::new(1), digest);
+    CloudRequestPlanner::new(&limits, &consents)
+        .plan_tool_call(AccountEpoch::new(1), RequestId::new(request_id).unwrap(), &call)
+        .unwrap()
+}
+
+/// A platform token of `sub`, unsigned.
+fn token_of(sub: &str) -> String {
+    let claims = serde_json::json!({
+        "schema_version": 1, "sub": sub, "scope": ["cloud.dispatch"], "iat": 1_000, "exp": 5_000,
+        "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
+        "purpose": "cloud.dispatch",
+    });
+    let encoded = codepuppy_account::base64url(claims.to_string().as_bytes());
+    format!("{}.{encoded}.sig", codepuppy_account::base64url(b"{\"alg\":\"EdDSA\"}"))
+}
+
+/// Takes `expected` off the front of `rest`.
+fn exact<'a>(rest: &'a [u8], expected: &str) -> &'a [u8] {
+    let found = String::from_utf8_lossy(&rest[..expected.len().min(rest.len())]).into_owned();
+    rest.strip_prefix(expected.as_bytes()).unwrap_or_else(|| panic!("{expected:?} expected, {found:?} found"))
+}
+
+fn until<'a>(rest: &'a [u8], delimiter: &str) -> (&'a [u8], &'a [u8]) {
+    let at = rest.windows(delimiter.len()).position(|window| window == delimiter.as_bytes()).unwrap();
+    (&rest[..at], &rest[at + delimiter.len()..])
+}
+
+/// Reads the body the way `readVideoMultipart` of the platform gateway does, header for header.
+#[test]
+fn a_video_question_is_a_job_whose_clip_follows_its_envelope_and_manifest() {
+    let server = TestServer::start(vec![Reply::json(202, r#"{"job_id":"job_v"}"#)]);
+    let files = Files(vec![CLIP.to_vec()]);
+    let (transport, credentials) =
+        transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
+    let request = video("req_video_1", CLIP);
+    assert_eq!(transport.send(&request).unwrap(), CloudAnswer::Accepted { job: CloudJobId::new("job_v").unwrap() });
+    assert_eq!(credentials.asked.lock().unwrap()[0].2, CloudRoute::VideoUnderstand);
+
+    let received = server.next_request();
+    assert_eq!(received.request_line(), "POST /v1/cloud/jobs HTTP/1.1");
+    let content_type = received.header("content-type").unwrap();
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+    let uuid: Vec<usize> = boundary.strip_prefix("codepuppy-video-").unwrap().split('-').map(str::len).collect();
+    assert_eq!(uuid, [8, 4, 4, 4, 12]);
+    let json_part = |name: &str| {
+        format!(
+            "Content-Disposition: form-data; name=\"{name}\"\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+        )
+    };
+    let next = format!("\r\n--{boundary}\r\n");
+    let rest = exact(&received.body, &format!("--{boundary}\r\n{}", json_part("envelope")));
+    let (envelope, rest) = until(rest, &next);
+    let (manifest, rest) = until(exact(rest, &json_part("manifest")), &next);
+    let header = "Content-Disposition: form-data; name=\"file\"; filename=\"video\"\r\nContent-Type: video/mp4\r\n\r\n";
+    let (clip, end) = until(exact(rest, header), &format!("\r\n--{boundary}--\r\n"));
+    assert_eq!((clip, end), (CLIP, &b""[..]));
+
+    let key = request.idempotency_key().unwrap().as_str();
+    assert_eq!(
+        serde_json::from_slice::<Value>(envelope).unwrap(),
+        serde_json::json!({
+            "schema_version": 1, "autonomy": "pipeline", "kind": "video-understanding", "idempotency_key": key,
+            "input": { "schema_version": 1, "question": "q", "source_range": { "start_ms": 0, "end_ms": 3000 } },
+            "artifact_policy": { "delivery": "descriptor_only" },
+        })
+    );
+    let mut manifest: Value = serde_json::from_slice(manifest).unwrap();
+    let created = manifest.as_object_mut().unwrap().remove("created_at").unwrap();
+    assert!(crate::release_manifest::parse_rfc3339(created.as_str().unwrap()).is_some());
+    let size = CLIP.len();
+    assert_eq!(
+        manifest,
+        serde_json::json!({
+            "schema_version": 1, "manifest_id": key, "tenant_id": "tenant_1", "retention_class": "standard",
+            "consent_required": false, "file_count": 1, "total_bytes": size,
+            "egress": [{ "egress_class": "explicit.file-upload", "enforcement": "required" }],
+            "files": [{
+                "path": "video", "size_bytes": size, "media_type": "video/mp4",
+                "sha256": Sha256Digest::hash_bytes(CLIP).to_hex(),
+            }],
+        })
+    );
+}
+
+fn archived_turn(attachments: Value) -> DirectCloudHttpRequest {
+    let message = |id: &str, text: &str| ArchiveMessage {
+        message_id: codepuppy_contracts::entities::MessageId::new(id).unwrap(),
+        text: text.to_owned(),
+        provider_id: String::from("codepuppy"),
+        model_id: String::from("fable"),
+        finish: None,
+        tokens_output: None,
+    };
+    let attachments = attachments.as_array().unwrap().iter().map(|bytes| {
+        let bytes = bytes.as_str().unwrap().as_bytes();
+        ArchiveAttachment {
+            on_assistant: false,
+            kind: ArchiveAttachmentKind::File,
+            mime: ArchiveMime::Pdf,
+            byte_size: bytes.len() as u64,
+            content_hash: Sha256Digest::hash_bytes(bytes),
+            filename: None,
+        }
+    });
+    let turn = ChatArchiveTurn {
+        session: codepuppy_contracts::entities::SessionId::new("ses_1").unwrap(),
+        title: None,
+        user: message("msg_1", "问"),
+        assistant: message("msg_2", "答"),
+        attachments: attachments.collect(),
+    };
+    let limits = CheckedLimits::locked().unwrap();
+    let consents = UploadConsentLedger::new();
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let clock = codepuppy_contracts::ports::ManualClock::default();
+    let archive = ChatArchiveCoordinator::open(&NoFiles, None, &clock).unwrap();
+    archive.plan_upload(&planner, AccountEpoch::new(1), RequestId::new("req_turn").unwrap(), &turn).unwrap()
+}
+
+struct NoFiles;
+
+impl codepuppy_cloud::CloudStoragePorts for NoFiles {
+    fn read(
+        &self,
+        _file: codepuppy_contracts::layout::CloudStateFile,
+    ) -> Result<codepuppy_contracts::storage::RawReadOutcome, codepuppy_contracts::storage::StorageFailure> {
+        Ok(codepuppy_contracts::storage::RawReadOutcome::Missing)
+    }
+
+    fn write(
+        &self,
+        _file: codepuppy_contracts::layout::CloudStateFile,
+        _bytes: &[u8],
+    ) -> Result<(), codepuppy_contracts::primitives::MutationFailure<codepuppy_contracts::storage::StorageFailure>>
+    {
+        Ok(())
+    }
+}
+
+/// The parts are those of `docs/contracts/chat-archive-upload.md` of alpha-web: `turn` is a plain
+/// field, the attachments are files named by their position.
+#[test]
+fn an_archived_turn_is_a_text_field_with_its_attachments_behind_it() {
+    let server = TestServer::start(vec![Reply::json(200, "{}"), Reply::json(400, r#"{"error":"turn_not_json"}"#)]);
+    let files = Files(vec![b"%PDF-1".to_vec()]);
+    let (transport, _) = transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, TOKEN);
+    let request = archived_turn(serde_json::json!(["%PDF-1"]));
+    assert_eq!(transport.send(&request).unwrap(), CloudAnswer::Body(b"{}".to_vec()));
+    let received = server.next_request();
+    assert_eq!(received.request_line(), "POST /api/chat-archive/turns HTTP/1.1");
+    let content_type = received.header("content-type").unwrap();
+    let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+    let rest = exact(&received.body, &format!("--{boundary}\r\nContent-Disposition: form-data; name=\"turn\"\r\n\r\n"));
+    let (turn, rest) = until(rest, &format!("\r\n--{boundary}\r\n"));
+    assert_eq!(turn, request.body());
+    let header = "Content-Disposition: form-data; name=\"attachment_0\"; filename=\"attachment_0\"\r\n\
+                  Content-Type: application/pdf\r\n\r\n";
+    assert_eq!(exact(rest, header), format!("%PDF-1\r\n--{boundary}--\r\n").as_bytes());
+
+    let refused = CloudFailure::InvalidRequest { code: Some(String::from("turn_not_json")) };
+    assert_eq!(transport.send(&archived_turn(serde_json::json!([]))), Err(MutationFailure::definite(refused)));
+}
+
+/// An upload without its bytes would be refused for good; it stays here and can be sent later.
+#[test]
+fn an_upload_whose_file_is_gone_never_leaves() {
+    let server = TestServer::start(vec![Reply::json(200, "{}")]);
+    let (transport, _) = transport(&server.base(), CloudRouteTable::desktop_baseline());
+    let kept = Err(MutationFailure::definite(CloudFailure::ContractIncompatible));
+    assert_eq!(transport.send(&video("req_gone", CLIP)), kept);
+    assert_eq!(transport.send(&archived_turn(serde_json::json!(["%PDF-1"]))), kept);
+    let text = b"no container";
+    let files = Files(vec![text.to_vec()]);
+    let (transport, _) =
+        transport_with(&server.base(), CloudRouteTable::desktop_baseline(), files, &token_of("tenant_1"));
+    assert_eq!(transport.send(&video("req_text", text)), kept, "not a video");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(server.drain().is_empty());
+}
+
+#[test]
+fn every_shape_of_refusal_names_its_code() {
+    for (body, code) in [
+        (r#"{"error":{"code":"payload_invalid"}}"#, Some("payload_invalid")),
+        (r#"{"error":"upload rejected","code":"upload_manifest_missing"}"#, Some("upload_manifest_missing")),
+        (r#"{"error":"turn_part_missing"}"#, Some("turn_part_missing")),
+        (r#"{"error":"payload too large"}"#, None),
+        ("{}", None),
+    ] {
+        assert_eq!(error_code(body.as_bytes()).as_deref(), code, "{body}");
+    }
 }

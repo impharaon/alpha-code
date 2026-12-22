@@ -441,10 +441,9 @@ impl HostCore {
 impl DesktopHost {
     /// Connects the editor of this data root's capability document (`config.jsonc`), the one
     /// [`crate::Composition::capability_service`] builds. Until then the settings page offers none.
+    /// Nothing is read here: the document is read when a window opens its section.
     pub fn connect_capability_editor(&self, service: DesktopCapabilities) {
-        let mut core = self.core.borrow_mut();
-        core.settings_writer.capability.connect(service);
-        core.observe_capability();
+        self.core.borrow_mut().settings_writer.capability.connect(service);
     }
 
     /// Re-reads the settings document (after a background requester committed) and republishes.
@@ -1046,7 +1045,6 @@ mod tests {
     /// A host over `root` with its capability editor connected, and two windows on the settings page.
     fn editing(root: &Root) -> (DesktopHost, [WindowId; 2]) {
         let host = crate::desktop_host(&root.0, None).unwrap();
-        host.connect_capability_editor(root.0.capability_service());
         let windows = [(); 2].map(|()| host.open_window(Surface::Settings).window());
         for window in windows {
             host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
@@ -1134,15 +1132,23 @@ mod tests {
     }
 
     #[test]
-    fn a_page_without_a_connected_capability_editor_offers_none_and_refuses_a_save_by_name() {
-        let root = Root::new("unconnected");
+    fn a_composed_host_edits_its_capability_document_and_reads_it_only_when_its_section_opens() {
+        const STORED: &str = "{ \"permission\": \"ask\" }";
+        let root = Root::new("connected");
+        root.0.capability_config.commit_config(STORED.as_bytes()).unwrap();
         let host = crate::desktop_host(&root.0, None).unwrap();
+        assert_eq!(host.pending_background_jobs(), 0, "building the host reads nothing");
         let window = host.open_window(Surface::Settings).window();
+        let refused = host.settings_action(window, SettingsAction::SaveCapability(String::from("{}")));
+        let unread = SettingsError::Write(SettingsWriteError::ReadFailed);
+        assert_eq!(refused, Err(HostError::Settings(unread)), "a document nobody saw is not replaced");
+
         host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
         host.flush_background();
-        assert_eq!(capability_text(&host, window), None);
-        let refused = host.settings_action(window, SettingsAction::SaveCapability(String::from("{}")));
-        assert_eq!(refused, Err(HostError::Settings(SettingsError::Write(SettingsWriteError::ReadFailed))));
+        assert_eq!(capability_text(&host, window).as_deref(), Some(STORED));
+        host.settings_action(window, SettingsAction::SaveCapability(String::from("{}"))).unwrap();
+        host.flush_background();
+        assert_eq!(root.config_text(), "{}");
     }
 
     #[test]

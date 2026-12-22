@@ -19,6 +19,8 @@ use codepuppy_engine::sidecar_wire::{
     CloudToolFailure, JsonDocument,
 };
 
+use codepuppy_platform::CatalogFetchError;
+
 use super::background::HostApply;
 use super::*;
 
@@ -39,6 +41,23 @@ impl codepuppy_cloud::AccountEpochPort for LiveEpoch {
             Self::Fixed(epoch) => *epoch,
         }
     }
+}
+
+/// Renews the credentials of `epoch` after one for `purpose` was refused in the generation `used`.
+/// Whether what was refused may be sent once more. An account that was never granted `purpose` is
+/// not granted it by asking again, so nothing is spent on that.
+fn renewed(
+    service: &AccountService,
+    gateway: &dyn AccountGateway,
+    epoch: AccountEpoch,
+    purpose: TokenPurpose,
+    used: CredentialGeneration,
+) -> bool {
+    let never_held = matches!(
+        service.credential_for(purpose),
+        Err(AccountError::Credential(codepuppy_account::CredentialError::NotHeld(_)))
+    );
+    !never_held && service.renew(gateway, epoch, purpose, used).is_ok() && service.current_epoch() == epoch
 }
 
 /// The cloud connection of one account. A request of another account does not leave. One refused for
@@ -74,9 +93,10 @@ impl CloudTransportPort for AccountLine {
         if answer != Err(refused) {
             return answer;
         }
-        match service.renew(gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
-            Ok(_) if service.current_epoch() == self.epoch => self.transport.send(request),
-            _ => answer,
+        if renewed(service, gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
+            self.transport.send(request)
+        } else {
+            answer
         }
     }
 
@@ -323,13 +343,48 @@ impl HostCore {
         // The status is free and not ledgered, so it is read even when the runs are not.
         let desk = self.cloud_desk_with(self.cloud.read().cloned().unwrap_or_default())?;
         self.submit_cloud(window, desk, CloudDesk::account_status, move |core, found| {
+            let reached = found != Err(CloudError::Unreachable);
             let failure = core.account_status_arrived(epoch, found).err();
             if window.is_none() {
                 // The runs were read before this on the same lane.
                 core.follow_account_cloud(None).ok();
             }
+            if reached {
+                // A network that just gave no answer is not asked for more; the next status asks again.
+                core.fetch_platform_catalog();
+            }
             failure.filter(|_| window.is_some())
         })
+    }
+
+    /// Asks the platform which models it offers this account and takes the answer into use, unless the
+    /// account changed meanwhile. Without an answer the catalog that is in use stays.
+    fn fetch_platform_catalog(&mut self) {
+        let (Some(feed), Some(account)) = (self.catalog_feed.clone(), &self.account.host) else { return };
+        let (service, gateway) = (Arc::clone(&account.service), Arc::clone(&account.gateway));
+        let (epoch, held) = (self.account.published_epoch, service.snapshot().credential_generation);
+        let queued = self.submit_lane_work(None, LaneName::Cloud, move || -> HostApply {
+            let used = service.snapshot().credential_generation;
+            let purpose = TokenPurpose::platform(PlatformPurposeScope::AccountRead);
+            let found = match feed.fetch(epoch) {
+                Err(CatalogFetchError::Unauthorized) if renewed(&service, gateway.as_ref(), epoch, purpose, used) => {
+                    feed.fetch(epoch)
+                }
+                found => found,
+            };
+            Box::new(move |core, _, _| {
+                core.credentials_used(Some(held));
+                if let Ok(bytes) = found
+                    && core.account.published_epoch == epoch
+                {
+                    // One this build does not read changes nothing.
+                    core.platform_catalog_arrived(&bytes).ok();
+                }
+                None
+            })
+        });
+        // The next status asks again.
+        queued.ok();
     }
 
     /// Hands the status to the account domain, which refuses one of an earlier account.
@@ -443,21 +498,29 @@ impl DesktopHost {
         clip: Vec<u8>,
         answer: impl FnOnce(Result<VideoAnswer, HostError>) + Send + 'static,
     ) {
-        let ask = move |desk: &CloudDesk| desk.run(|jobs, planner, ctx| jobs.ask_video(&call, &clip, planner, ctx));
+        let (shelf, clip) = (Arc::clone(&self.core.borrow().cloud.uploads), Arc::<[u8]>::from(clip));
+        let ask = move |desk: &CloudDesk| {
+            let _uploads = shelf.hold([Arc::clone(&clip)]);
+            desk.run(|jobs, planner, ctx| jobs.ask_video(&call, &clip, planner, ctx))
+        };
         self.cloud_work(window, ask, answer);
     }
 
-    /// Uploads a completed turn to the account's chat archive, once, away from the frame.
+    /// Uploads a completed turn to the account's chat archive, once, away from the frame. `files` are
+    /// the bytes of its attachments; a turn whose files are missing is not sent and stays due.
     pub fn archive_chat_turn(
         &self,
         turn: ChatArchiveTurn,
+        files: Vec<Vec<u8>>,
         completed_at: UtcTimestamp,
         answer: impl FnOnce(Result<ArchiveTurnOutcome, HostError>) + Send + 'static,
     ) {
         let Some(account) = self.account_snapshot().and_then(|snapshot| snapshot.account) else {
             return answer(Err(HostError::Account(AccountError::NotSignedIn)));
         };
+        let shelf = Arc::clone(&self.core.borrow().cloud.uploads);
         let archive = move |desk: &CloudDesk| {
+            let _uploads = shelf.hold(files.into_iter().map(Arc::from));
             desk.run(|jobs, planner, ctx| jobs.archive_turn(&account, &turn, completed_at, planner, ctx))
         };
         self.cloud_work(None, archive, answer);

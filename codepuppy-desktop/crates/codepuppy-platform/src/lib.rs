@@ -43,10 +43,10 @@ pub use hardening::{
     windows_owner_only_acl_args,
 };
 pub use network::{
-    BrowserError, BrowserOpener, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable, CurlHttpsClient,
-    EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient,
-    PlatformAccountGateway, PlatformCloudTransport, ReconcileEndpoint, SignInClient, SystemBrowserOpener,
-    SystemHttpClient, TransportFailure,
+    BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
+    CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
+    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
+    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort,
 };
 pub use process::{
     ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

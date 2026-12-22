@@ -102,6 +102,7 @@ fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
         .map(|choice| ModelOption {
             reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
             name: choice.name.clone(),
+            unavailable: choice.unavailable,
         })
         .collect()
 }

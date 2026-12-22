@@ -12,7 +12,9 @@ use codepuppy_contracts::settings::{
 };
 use std::collections::BTreeMap;
 
-use codepuppy_ui::{ActionListButton, Choice, Command, Message, Node, ShortcutReport, ThemeChoice, UiIntent};
+use codepuppy_ui::{
+    ActionListButton, Choice, ChoiceLabel, Command, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent,
+};
 
 use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 
@@ -24,6 +26,7 @@ const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
 const THEME_KEY: &str = "settings/theme";
 const NEW_CHAT_KEY: &str = "settings/new-chat";
+const NEW_CHAT_UNAVAILABLE_KEY: &str = "settings/new-chat-unavailable";
 const MEMORY_LIMIT_KEY: &str = "settings/memory-max-items";
 const KEYBINDS_RESET: &str = "settings.keybinds.reset";
 const FONTS_RESET: &str = "settings.fonts.reset";
@@ -1276,7 +1279,16 @@ fn models(ui: &CodePuppySettings, options: &[ModelOption]) -> Vec<Node> {
         let name = listed.map_or_else(|| reference.clone(), |option| option.name.clone());
         choices.push(Choice::text("settings/new-chat-option", name, committed == reference, listed.is_some()));
     }
-    vec![listbox(NEW_CHAT_KEY, Message::SettingsNewChatModelLabel, choices)]
+    let mut nodes = vec![listbox(NEW_CHAT_KEY, Message::SettingsNewChatModelLabel, choices)];
+    // The committed model stays the user's choice while it cannot be used; the page says why, in the
+    // words of the model picker.
+    let reason = options.iter().find(|option| option.reference == committed).and_then(|option| option.unavailable);
+    nodes.extend(reason.map(|reason| Node::Badge {
+        key: NEW_CHAT_UNAVAILABLE_KEY,
+        tone: Tone::Warning,
+        label: ChoiceLabel::Message(Message::selected_invalid(reason).key()),
+    }));
+    nodes
 }
 
 fn notifications(ui: &CodePuppySettings) -> Vec<Node> {

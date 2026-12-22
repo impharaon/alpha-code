@@ -42,6 +42,7 @@ pub use bootstrap::{
     ArgumentError, BUILD_CHANNEL, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE, desktop_host,
     headless_smoke, launch, launch_config, parse_arguments, production_host, run, run_at,
 };
+pub use composition::account_link::CatalogFeedPort;
 pub use composition::engine::{
     CommandEngineActivator, EngineActivatorPort, EngineLauncher, EngineRuntimePorts, LazyEngine,
 };
@@ -49,7 +50,7 @@ pub use composition::production::{HostSeams, ProductionPorts};
 pub use composition::profiles::{ComposedHost, CompositionProfile, compose_for_profile};
 pub use composition::{
     AccountEpochSink, Composition, CompositionError, HostConfig, HostEnvironment, PlatformWriteHardening,
-    SettingsPortsBox, StartOrder, compose, compose_with_sealer,
+    SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
 pub use runtime::TaskSubmitError;

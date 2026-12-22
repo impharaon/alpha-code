@@ -7,6 +7,7 @@
 //! data; [`intent_action`] maps a rendered control to its [`FeatureAction`].
 #![forbid(unsafe_code)]
 
+use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_ui::{Message, Node};
 
 mod full;
@@ -42,6 +43,8 @@ pub struct ModelOption {
     /// `provider/model`, the persisted form.
     pub reference: String,
     pub name: String,
+    /// Why it cannot be used now, as the model picker and a refused send say it; `None` when it can.
+    pub unavailable: Option<SelectedInvalidReason>,
 }
 
 fn health_notice(health: DocumentHealth) -> Option<Node> {

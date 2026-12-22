@@ -6,6 +6,7 @@ use codepuppy_engine::sidecar_wire::{
     WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteScopeReply, WriteScopeRequest,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 
 use super::approval_desk::{ApprovalAsker, ComputerUse, EgressDesk, SidecarWrites, WriteFence};
 use super::*;
@@ -92,17 +93,34 @@ impl HostCore {
     /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
     fn presented_card(&self, window: WindowId) -> Result<(SessionId, PresentedApproval), HostError> {
         let session = self.chat_session(window).ok_or(HostError::NoChatSession)?;
-        let target = match self.windows.get(&window).and_then(|state| state.presented.as_ref()) {
-            Some(presented) => presented.approval.clone().ok_or(ApprovalError::Unknown)?,
-            None => {
-                self.approvals.view.first_for(&session).map(PendingApproval::presented).ok_or(ApprovalError::Unknown)?
-            }
-        };
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        let target = match &state.presented {
+            Some(presented) => presented.approval.clone(),
+            None => self.approvals.view.shown_in(state).map(PendingApproval::presented),
+        }
+        .ok_or(ApprovalError::Unknown)?;
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
         if !target.fence.admits(&self.fence()) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
         Ok((session, target))
+    }
+
+    /// Collapses the approval card `window` shows, or shows what it collapsed again when it shows
+    /// none. Every request keeps waiting for its answer, and other windows keep their cards.
+    pub(super) fn collapse_approval(&mut self, window: WindowId) -> Result<(), HostError> {
+        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        let view = &self.approvals.view;
+        state.collapsed_approvals.retain(|request| view.pending.iter().any(|pending| &pending.request == request));
+        match view.shown_in(state).map(|card| card.request.clone()) {
+            Some(shown) => {
+                state.collapsed_approvals.insert(shown);
+            }
+            None if state.collapsed_approvals.is_empty() => return Err(ApprovalError::Unknown.into()),
+            None => state.collapsed_approvals.clear(),
+        }
+        self.generation += 1;
+        Ok(())
     }
 
     /// Queues the decision `choice` about `target` on the background lane.
@@ -263,6 +281,18 @@ impl DesktopHost {
         core.submit_decision(Some(window), target, ApprovalChoice::Session)
     }
 
+    /// What Escape does in `window` while it shows an approval card, with `focused` holding the
+    /// focus; `None` when it shows none.
+    pub(crate) fn approval_escape(&self, window: WindowId, focused: Option<&str>) -> Option<ApprovalEscapeOutcome> {
+        let core = self.core.borrow();
+        let state = core.windows.get(&window)?;
+        if state.summary.surface != Surface::Conversation {
+            return None;
+        }
+        core.approvals.view.shown_in(state)?;
+        Some(handle_approval_escape(focused == Some(feature_conversation::COMPOSER)))
+    }
+
     /// What the user allowed the computer-use driver. The driver asks it before every call, and
     /// stopping it takes effect at once. Take the handle once: it waits for no decision.
     pub fn computer_use(&self) -> ComputerUse {
@@ -346,5 +376,97 @@ impl DesktopHost {
     /// The approval receipts and pending requests of the permissions domain.
     pub fn permissions_snapshot(&self) -> codepuppy_permissions::Snapshot {
         self.core.borrow().approvals.view.snapshot.clone()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_ui::host::{Mods, Runtime};
+
+    use super::*;
+    use crate::shell::WindowShell;
+    use crate::windows::ChatSlot;
+
+    const CARD: &str = "conversation/approval";
+
+    /// A conversation window of `host` that shows the chat `session`.
+    fn chat_window(host: &DesktopHost, session: &SessionId) -> Runtime<WindowShell> {
+        let shell = host.open_window(Surface::Conversation);
+        host.core.borrow_mut().windows.get_mut(&shell.window()).unwrap().chat = Some(ChatSlot {
+            workspace: WorkspaceId::new("wsp_1").unwrap(),
+            directory: CanonicalDirectory::new("/project").unwrap(),
+            session: Some(session.clone()),
+        });
+        shell.headless((960.0, 800.0), Env::new(false, 1.0))
+    }
+
+    fn ask(host: &DesktopHost, session: &SessionId, request: &str) {
+        let facts = ApprovalFacts {
+            canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+            origin: ToolOrigin::Builtin,
+            namespace: None,
+            action: ApprovalAction::Shell { program: String::from("cargo") },
+            normalized_resources: vec![String::from("cargo")],
+            binding_evidence_digest: None,
+            workspace_directory: None,
+            target_identity: None,
+        };
+        host.approval_asked(ApprovalRequestId::new(request).unwrap(), session.clone(), facts, request).unwrap();
+    }
+
+    /// The title of the approval card on screen.
+    fn card(rt: &mut Runtime<WindowShell>) -> Option<String> {
+        rt.invalidate();
+        rt.frame(0.0);
+        match rt.state.host().page(rt.state.window()).unwrap().find(CARD) {
+            Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
+            _ => None,
+        }
+    }
+
+    fn escape(rt: &mut Runtime<WindowShell>) {
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn a_collapsed_card_leaves_that_window_only_and_its_request_keeps_waiting() {
+        let root = std::env::temp_dir().join("cp-approval-collapse");
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let host = crate::desktop_host(&composition, None).unwrap();
+        let session = SessionId::new("ses_1").unwrap();
+        let (mut rt, mut other) = (chat_window(&host, &session), chat_window(&host, &session));
+        let window = rt.state.window();
+        let collapse = || host.run_command(window, Command::ApprovalDismiss);
+        assert_eq!(collapse(), Err(ApprovalError::Unknown.into()), "nothing to collapse");
+
+        ask(&host, &session, "apr_1");
+        ask(&host, &session, "apr_2");
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+
+        // Escape first returns to the composer; from there it collapses the card, then the next one.
+        escape(&mut rt);
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+        assert!(rt.elements().iter().any(|info| info.focused && info.key.as_deref() == Some("conversation/composer")));
+        escape(&mut rt);
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_2"));
+        collapse().unwrap();
+        assert_eq!(card(&mut rt), None);
+        assert_eq!(host.pending_approvals().len(), 2, "both requests still wait");
+        assert_eq!(card(&mut other).as_deref(), Some("apr_1"), "another window keeps its card");
+        assert_eq!(host.submit_approval(window, ApprovalAnswer::Deny), Err(ApprovalError::Unknown.into()));
+
+        // The same command, or coming back to the page, shows them again.
+        collapse().unwrap();
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+        collapse().unwrap();
+        host.set_surface(window, Surface::Models);
+        host.set_surface(window, Surface::Conversation);
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+        assert_eq!(host.job_error(window), None);
     }
 }

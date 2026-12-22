@@ -1,7 +1,12 @@
 //! Input routing: keys and input-method events go to the focused text field or a bound command.
 
+use feature_models::CustomProviderField;
+
 use super::*;
 use crate::windows::PageTextField;
+
+/// Shown for each character composed into an API key.
+const KEY_DOT: &str = "•";
 
 /// Text arriving in a single-line field: it takes no line breaks.
 fn single_line(typed: &str) -> String {
@@ -67,6 +72,28 @@ impl DesktopHost {
         core.generation += 1;
     }
 
+    /// Keeps the composition the input method has open in the page text field or picker search keyed
+    /// `field`, for that field to show; a committed or abandoned one is gone. `false` for an event that
+    /// says nothing about a composition.
+    fn compose_in_page(&self, window: WindowId, field: &'static str, event: &Ime) -> bool {
+        let composition = match event {
+            Ime::Preedit(text, ..) => text.as_str(),
+            Ime::Commit(_) | Ime::Disabled => "",
+            _ => return false,
+        };
+        let shown = if field == CustomProviderField::ApiKey.key() {
+            KEY_DOT.repeat(composition.chars().count())
+        } else {
+            composition.to_owned()
+        };
+        let mut core = self.core.borrow_mut();
+        if let Some(state) = core.windows.get_mut(&window) {
+            state.page_composing = (!shown.is_empty()).then_some((field, shown));
+        }
+        core.generation += 1;
+        true
+    }
+
     /// Whether `focused` is the window's draft: the models page's draft box or the conversation
     /// composer. Both edit the same draft of the chat the window shows.
     pub(super) fn draft_focused(&self, window: WindowId, focused: Option<&str>) -> bool {
@@ -103,9 +130,8 @@ impl DesktopHost {
     }
 
     /// Routes an input method event to the focused text: the draft, a settings text field, the
-    /// picker's search or a page's own text field. The open composition shows in the draft and the
-    /// settings fields without being part of them, and committed text is appended to the focused
-    /// text. Any other event, or one while nothing editable has focus, is not this window's.
+    /// picker's search or a page's own text field. The open composition shows in the focused text
+    /// without being part of it, and committed text is appended to it. Any other event, or one while nothing editable has focus, is not this window's.
     pub fn handle_ime(&self, window: WindowId, event: &Ime, focused: Option<&str>) -> bool {
         if let Some((field, current)) = self.focused_settings_field(window, focused) {
             let composing = match event {
@@ -127,20 +153,18 @@ impl DesktopHost {
             return true;
         }
         if self.search_focused(window, focused) {
-            match event {
-                Ime::Commit(text) => self.edit_search(window, SearchEdit::Append(text.clone())),
-                Ime::Preedit(..) | Ime::Disabled => {}
-                _ => return false,
+            let taken = self.compose_in_page(window, feature_models::SEARCH_KEY, event);
+            if let Ime::Commit(text) = event {
+                self.edit_search(window, SearchEdit::Append(text.clone()));
             }
-            return true;
+            return taken;
         }
         if let Some((field, current)) = self.focused_page_text(window, focused) {
-            match event {
-                Ime::Commit(text) => self.edit_page_text(window, field, current + &single_line(text)),
-                Ime::Preedit(..) | Ime::Disabled => {}
-                _ => return false,
+            let taken = self.compose_in_page(window, field.key(), event);
+            if let Ime::Commit(text) = event {
+                self.edit_page_text(window, field, current + &single_line(text));
             }
-            return true;
+            return taken;
         }
         if !self.draft_focused(window, focused) {
             return false;
@@ -271,7 +295,7 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_ui::host::Mods;
     use feature_conversation::ATTACHMENT_INPUT;
-    use feature_models::{CustomProviderField, CustomProviderForm};
+    use feature_models::CustomProviderForm;
     use feature_workspace::FOLDER_INPUT_KEY;
 
     use super::*;
@@ -312,6 +336,47 @@ mod tests {
         assert!(press(&host, window, ATTACHMENT_INPUT, Key::Text(String::from("/图.png"))));
         assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/图.png");
         assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "/项目/a演示");
+    }
+
+    /// The open composition `window`'s page shows in the field keyed `key`.
+    fn composition(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
+        match host.page(window)?.find(key)? {
+            Node::Textbox { preedit, .. } => preedit.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_open_composition_shows_in_every_page_text_field_and_is_gone_once_committed_or_dropped() {
+        let host = host("composition");
+        let window = host.open_window(Surface::Workspace).window();
+        {
+            let mut core = host.core.borrow_mut();
+            let state = core.windows.get_mut(&window).unwrap();
+            state.custom_provider_form = Some(CustomProviderForm::default());
+            state.summary.picker_open = true;
+        }
+        let name = CustomProviderField::Name.key();
+        let api_key = CustomProviderField::ApiKey.key();
+        let fields = [
+            (Surface::Workspace, FOLDER_INPUT_KEY, "yan"),
+            (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
+            (Surface::Models, feature_models::SEARCH_KEY, "yan"),
+            (Surface::Models, name, "yan"),
+            // An API key is never on screen, not even while it is composed.
+            (Surface::Models, api_key, "•••"),
+        ];
+        let compose = |text: &str| Ime::Preedit(String::from(text), None, Vec::new());
+        for (surface, field, shown) in fields {
+            host.set_surface(window, surface);
+            for end in [Ime::Commit(String::from("演")), Ime::Disabled, compose("")] {
+                assert!(host.handle_ime(window, &compose("yan"), Some(field)));
+                assert_eq!(composition(&host, window, field).as_deref(), Some(shown), "{field}");
+                assert!(host.handle_ime(window, &end, Some(field)));
+                assert_eq!(composition(&host, window, field), None, "{field} after {end:?}");
+            }
+        }
+        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "演", "only the commit is kept");
     }
 
     #[test]

@@ -292,7 +292,7 @@ impl HostCore {
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let key = self.draft_key(window);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = session.and_then(|session| self.approvals.view.first_for(session));
+        let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
         props.attachment_input.clone_from(&state.attachment_input);

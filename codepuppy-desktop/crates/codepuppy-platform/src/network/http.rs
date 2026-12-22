@@ -1,7 +1,8 @@
 //! One HTTP exchange without external crates: a direct HTTP/1.1 client for loopback endpoints and
 //! the system `curl` for HTTPS. A bearer token is written only at the outgoing boundary: into the
 //! socket, or into the configuration `curl` reads from stdin (`--config -`), never into an argument
-//! list, an error or a log line.
+//! list, an error or a log line. A body that configuration cannot carry (an uploaded file) reaches
+//! `curl` in an owner-only temporary file that is gone when the exchange ends.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -12,11 +13,14 @@ use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
 
+use crate::crypto::{OsSecretSource, SecretSource};
+use crate::hardening::restrict_file_to_owner;
 use crate::subprocess::{RunError, ToolRun, run, windows_system_tool};
 
 /// Default cap of a response body.
 pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
-/// Largest request body `curl` receives inline in its stdin configuration.
+/// Largest request body `curl` receives inline in its stdin configuration; a larger one travels in a
+/// [`BodyFile`].
 const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
 /// Largest response head the loopback client parses.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -519,10 +523,42 @@ fn config_value(value: &str) -> Option<String> {
     Some(out)
 }
 
-/// The configuration curl reads from stdin for `request`. curl is never told to follow a redirect:
+/// A request body in a temporary file only this user can read, removed when it is dropped.
+struct BodyFile(PathBuf);
+
+impl BodyFile {
+    fn create(body: &[u8]) -> std::io::Result<Self> {
+        let mut nonce = [0_u8; 16];
+        OsSecretSource.fill(&mut nonce)?;
+        let name: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("codepuppy-upload-{name}"));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let held = Self(path);
+        // Nothing is in it before nobody else can read it.
+        restrict_file_to_owner(&held.0)?;
+        file.write_all(body)?;
+        Ok(held)
+    }
+}
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        // A file that is already gone is what this is for.
+        std::fs::remove_file(&self.0).ok();
+    }
+}
+
+/// `body` as a quoted value of the configuration, when it can carry it.
+fn inline_body(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok().filter(|_| body.len() <= CURL_INLINE_BODY_MAX)?;
+    config_value(text)
+}
+
+/// The configuration curl reads from stdin for `request`, whose body is in `file` when it is not
+/// carried here. curl is never told to follow a redirect:
 /// a followed 307 or 308 sends the body a second time and to another address, so the redirect is
 /// the answer and the caller decides, as with [`LoopbackHttpClient`].
-fn curl_config(request: &HttpRequest) -> Result<String, TransportFailure> {
+fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String, TransportFailure> {
     let value = |text: &str| config_value(text).ok_or(TransportFailure::NotPermitted);
     let seconds = request.timeout.as_secs_f64().max(0.001);
     let mut config = String::new();
@@ -546,14 +582,11 @@ fn curl_config(request: &HttpRequest) -> Result<String, TransportFailure> {
     if let Some(token) = &request.bearer {
         config.push_str(&format!("header = {}\n", value(&format!("Authorization: Bearer {}", token.expose_secret()))?));
     }
-    if !request.body.is_empty() {
-        if request.body.len() > CURL_INLINE_BODY_MAX {
-            return Err(TransportFailure::NotPermitted);
-        }
-        let body = std::str::from_utf8(&request.body).map_err(|_| TransportFailure::NotPermitted)?;
-        config.push_str(&format!("data-raw = {}\n", value(body)?));
-    } else if request.verb == HttpVerb::Post {
-        config.push_str("data-raw = \"\"\n");
+    if let Some(BodyFile(path)) = file {
+        config.push_str(&format!("data-binary = {}\n", value(&format!("@{}", path.display()))?));
+    } else if !request.body.is_empty() || request.verb == HttpVerb::Post {
+        let body = inline_body(&request.body).ok_or(TransportFailure::NotPermitted)?;
+        config.push_str(&format!("data-raw = {body}\n"));
     }
     Ok(config)
 }
@@ -586,7 +619,11 @@ impl HttpExchangePort for CurlHttpsClient {
         if !request.url.https {
             return Err(TransportFailure::NotPermitted);
         }
-        let config = curl_config(request)?;
+        let file = match inline_body(&request.body) {
+            Some(_) => None,
+            None => Some(BodyFile::create(&request.body).map_err(|_| TransportFailure::NotPermitted)?),
+        };
+        let config = curl_config(request, file.as_ref())?;
         let output = run(ToolRun {
             program: &self.program,
             // `--disable` must come first: no user `.curlrc` may add options.

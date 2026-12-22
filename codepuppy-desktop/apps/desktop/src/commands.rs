@@ -30,8 +30,8 @@ pub enum CommandRoute {
     SignIn,
     /// Sign out the account the window showed.
     SignOut,
-    /// The command's domain is not connected in this build: it is refused by name.
-    NotConnected,
+    /// Collapse the approval bar of the window, or show what it collapsed again. Answers nothing.
+    CollapseApproval,
 }
 
 /// The route of `command`.
@@ -65,7 +65,7 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::AccountSignOut => CommandRoute::SignOut,
         Command::WorkspaceChoose => CommandRoute::Workspace(WorkspaceAction::ChooseDirectory),
         Command::CustomizationRefresh => CommandRoute::Customization(CustomizationAction::RefreshCatalog),
-        Command::ApprovalDismiss => CommandRoute::NotConnected,
+        Command::ApprovalDismiss => CommandRoute::CollapseApproval,
     }
 }
 
@@ -95,7 +95,7 @@ mod tests {
             route(Command::CustomizationRefresh),
             CommandRoute::Customization(CustomizationAction::RefreshCatalog)
         );
-        assert_eq!(route(Command::ApprovalDismiss), CommandRoute::NotConnected);
+        assert_eq!(route(Command::ApprovalDismiss), CommandRoute::CollapseApproval);
         assert_eq!(
             route(Command::ConversationSendSteer),
             CommandRoute::Models(ModelsAction::SendWith(PromptDelivery::Steer))

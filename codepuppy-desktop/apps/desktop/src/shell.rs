@@ -7,8 +7,11 @@
 use std::time::Duration;
 
 use codepuppy_contracts::entities::WindowId;
-use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, KeyEvent, Runtime, Tx};
-use codepuppy_ui::{I18nCatalog, Message, NavTab, Node, RenderContext, UiIntent, app_frame, press_scope, render_node};
+use codepuppy_ui::host::{App, AppSpec, Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, Tx};
+use codepuppy_ui::{
+    ApprovalEscapeOutcome, Command, I18nCatalog, Message, NavTab, Node, RenderContext, UiIntent, app_frame,
+    press_scope, render_node,
+};
 
 use crate::application::{DesktopHost, Frame, OpenFrame};
 use crate::navigation::Surface;
@@ -140,9 +143,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 Some(status),
                 &theme,
             )
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
-                shell.host.handle_key(shell.window, event, tx.focused())
-            })
+            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
         }
     }
 }
@@ -161,5 +162,20 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
 
 /// Keys no focused control handled, or every key while nothing has focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
+    if event.key == Key::Escape && event.mods == Mods::NONE {
+        match shell.host.approval_escape(shell.window, tx.focused()) {
+            Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
+                tx.focus(feature_conversation::COMPOSER, true);
+                return true;
+            }
+            Some(ApprovalEscapeOutcome::Dismiss) => {
+                let taken = shell.host.run_command(shell.window, Command::ApprovalDismiss);
+                shell.host.record_intent_result(shell.window, taken);
+                return true;
+            }
+            None => {}
+        }
+    }
     shell.host.handle_key(shell.window, event, tx.focused())
 }

@@ -620,6 +620,21 @@ impl HostCore {
         self.models.apply(ModelsCommand::PlatformCatalogArrived(platform)).ok();
     }
 
+    /// Takes `bytes`, a platform catalog as `GET /v1/models` answers it, into use and keeps it for the
+    /// next start, which reads it back the same way. Anything else is refused and changes nothing.
+    pub(super) fn platform_catalog_arrived(&mut self, bytes: &[u8]) -> Result<(), HostError> {
+        let platform = platform_catalog(bytes)?;
+        let (path, bytes) = (self.platform_catalog_path(), bytes.to_vec());
+        self.submit_lane_work(None, LaneName::Host, move || {
+            // A catalog that could not be kept is fetched again; the file before stays whole.
+            codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
+            Box::new(|_, _, _| None)
+        })?;
+        self.take_platform_catalog(platform);
+        self.generation += 1;
+        Ok(())
+    }
+
     /// Reads the kept platform catalog back on the host lane. One that is fetched meanwhile is newer.
     fn restore_platform_catalog(&mut self) {
         let (path, before) = (self.platform_catalog_path(), self.catalog.clone());
@@ -740,16 +755,8 @@ impl DesktopHost {
     /// and changes nothing. A model the catalog no longer has stays chosen in the windows that chose
     /// it: they say why it cannot run.
     pub fn apply_platform_catalog_bytes(&self, bytes: &[u8]) -> Result<ModelsSnapshot, HostError> {
-        let platform = platform_catalog(bytes)?;
         let mut core = self.core.borrow_mut();
-        let (path, bytes) = (core.platform_catalog_path(), bytes.to_vec());
-        core.submit_lane_work(None, LaneName::Host, move || {
-            // A catalog that could not be kept is fetched again; the file before stays whole.
-            codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).ok();
-            Box::new(|_, _, _| None)
-        })?;
-        core.take_platform_catalog(platform);
-        core.generation += 1;
+        core.platform_catalog_arrived(bytes)?;
         Ok(core.models.snapshot().clone())
     }
 

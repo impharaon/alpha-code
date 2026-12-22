@@ -87,6 +87,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         new_chat_options: vec![ModelOption {
             reference: String::from("deepseek-byok/deepseek-chat"),
             name: String::from("deepseek-chat"),
+            unavailable: None,
         }],
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
         shortcuts,
@@ -253,6 +254,26 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
         w.intents.push(intent);
     })
+}
+
+#[test]
+fn the_default_model_that_cannot_be_used_says_why_and_stays_choosable() {
+    use codepuppy_contracts::models::SelectedInvalidReason as Reason;
+
+    let badge = |unavailable| {
+        let mut props = props_for(SettingsSectionTab::Models);
+        props.new_chat_options[0].unavailable = unavailable;
+        props.settings.as_mut().unwrap().models.new_chat = props.new_chat_options[0].reference.clone();
+        assert!(intent_action(&props, UiIntent::Choose { listbox: NEW_CHAT_KEY, index: 1 }).is_some());
+        match view(&props).find(NEW_CHAT_UNAVAILABLE_KEY) {
+            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some(*message),
+            _ => None,
+        }
+    };
+    assert_eq!(badge(None), None);
+    for reason in [Reason::NeedsLogin, Reason::NeedsCredit, Reason::ProviderGone] {
+        assert_eq!(badge(Some(reason)), Some(Message::selected_invalid(reason).key()));
+    }
 }
 
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {

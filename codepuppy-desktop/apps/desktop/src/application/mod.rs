@@ -67,15 +67,17 @@ use crate::bindings::settings::{self as settings_binding, DesktopSettings, Setti
 use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
-use crate::composition::account_link::AccountFactsSource;
+use crate::composition::account_link::{AccountFactsSource, CatalogFeedPort};
 use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
     SharedRegistration, WorkspaceRoots,
 };
+use crate::composition::uploads::UploadShelf;
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox, StartOrder,
+    WalletPagePort,
 };
 use crate::navigation::{self, Surface};
 use crate::runtime::{
@@ -177,8 +179,6 @@ pub enum HostError {
     UnknownWindow,
     #[error(transparent)]
     Session(#[from] SessionError),
-    #[error("the domain of {0:?} is not connected in this build")]
-    NotConnected(Command),
     #[error("no account domain is available")]
     AccountUnavailable,
     #[error(transparent)]
@@ -256,6 +256,8 @@ struct CloudHost {
     limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
     consents: codepuppy_cloud::UploadConsentLedger,
     recovery: Option<codepuppy_cloud::RecoveryReport>,
+    /// Where the transport finds the files a request uploads.
+    uploads: Arc<UploadShelf>,
 }
 
 /// The account epoch the cloud domain fences its runs with.
@@ -303,8 +305,11 @@ impl ApprovalsView {
         Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
     }
 
-    fn first_for(&self, session: &SessionId) -> Option<&PendingApproval> {
-        self.pending.iter().find(|pending| &pending.session == session)
+    /// The card a window shows: the oldest request of its chat that it has not collapsed.
+    fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
+        let session = state.chat.as_ref()?.session.as_ref()?;
+        let mut waiting = self.pending.iter().filter(|pending| &pending.session == session);
+        waiting.find(|pending| !state.collapsed_approvals.contains(&pending.request))
     }
 }
 
@@ -508,6 +513,7 @@ struct AccountScope {
     published_epoch: AccountEpoch,
     epoch_log: Vec<EpochPropagation>,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    wallet_page: Option<Arc<dyn WalletPagePort>>,
     egress: Option<Arc<EngineEgress>>,
 }
 
@@ -657,6 +663,8 @@ struct HostCore {
     registration: Arc<dyn RegistrationSource>,
     /// The catalog and start account facts the models domain is rebuilt with.
     catalog: CatalogFacts,
+    /// Where the platform's own catalog is read from.
+    catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
     start_account: AccountFacts,
     published_preference: Option<Option<EngineModelRef>>,
     custom: CustomEndpoints,
@@ -701,6 +709,9 @@ impl DesktopHost {
             app_state,
             wiper,
             web_surfaces,
+            wallet_page,
+            catalog_feed,
+            uploads,
             egress,
             engine_generation,
             engine_control,
@@ -799,6 +810,7 @@ impl DesktopHost {
             published_epoch: start_epoch,
             epoch_log: Vec::new(),
             web_surfaces,
+            wallet_page,
             egress,
         };
         let server = ServerScope {
@@ -828,6 +840,7 @@ impl DesktopHost {
             limits: codepuppy_cloud::CheckedLimits::locked(),
             consents: codepuppy_cloud::UploadConsentLedger::new(),
             recovery: None,
+            uploads,
         };
         if !staged {
             let restore = cloud.restore(Arc::clone(&ids), Arc::clone(&clock), start_epoch);
@@ -883,6 +896,7 @@ impl DesktopHost {
             models,
             registration,
             catalog,
+            catalog_feed,
             start_account: account,
             published_preference: None,
             custom: CustomEndpoints {

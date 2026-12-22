@@ -23,7 +23,9 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
-use codepuppy_platform::{OsSecretSource, PlatformError, PtySupervisor, SecretSource, SystemClock};
+use codepuppy_platform::{
+    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
+};
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
@@ -40,7 +42,7 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::DesktopHost;
-use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
+use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
 pub mod egress;
@@ -49,11 +51,13 @@ pub mod local;
 pub mod managed_engine;
 pub mod production;
 pub mod profiles;
+pub mod uploads;
 
-use self::account_link::AccountLink;
+use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
@@ -238,6 +242,9 @@ impl Composition {
             process_endpoints,
             tier,
             web_surfaces,
+            wallet_page,
+            catalog_feed,
+            uploads,
             egress,
             registration,
             settings,
@@ -277,6 +284,9 @@ impl Composition {
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
             web_surfaces,
+            wallet_page,
+            catalog_feed,
+            uploads,
             egress,
             engine_generation,
             engine_control,
@@ -302,7 +312,9 @@ impl Composition {
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
         };
-        DesktopHost::assemble(parts, config)
+        let host = DesktopHost::assemble(parts, config);
+        host.connect_capability_editor(self.capability_service());
+        host
     }
 }
 
@@ -315,6 +327,18 @@ pub trait AccountEpochSink: Send + Sync {
 impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
         self.on_account_epoch_changed(epoch)
+    }
+}
+
+/// Shows the wallet page of the signed-in account's website.
+pub trait WalletPagePort: Send + Sync {
+    /// Opens it in the user's browser. Never called from a frame.
+    fn open_wallet_page(&self) -> Result<(), GatewayError>;
+}
+
+impl WalletPagePort for PlatformAccountGateway {
+    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+        Self::open_wallet_page(self)
     }
 }
 
@@ -347,6 +371,12 @@ pub struct HostEnvironment {
     pub tier: EnvironmentTier,
     /// The web surface carrier whose wallet sessions belong to one account epoch.
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    /// Shows the wallet; `None` says that it is not available.
+    pub wallet_page: Option<Arc<dyn WalletPagePort>>,
+    /// Where the platform's model catalog comes from; `None` leaves the one of the last run.
+    pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    /// The files being uploaded, where the cloud transport looks for them.
+    pub uploads: Arc<UploadShelf>,
     /// The engines' egress proxies, fenced by account epoch and engine generation.
     pub egress: Option<Arc<EngineEgress>>,
     /// Registration facts standing in for this data root's engine models file (an engine replay);
@@ -399,6 +429,9 @@ impl HostEnvironment {
             process_endpoints: process_endpoints(read_variable),
             tier: EnvironmentTier::Prod,
             web_surfaces: None,
+            wallet_page: None,
+            catalog_feed: None,
+            uploads: Arc::default(),
             egress: None,
             registration: None,
             settings: None,
@@ -455,6 +488,9 @@ pub(crate) struct HostParts {
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
+    pub wallet_page: Option<Arc<dyn WalletPagePort>>,
+    pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
+    pub uploads: Arc<UploadShelf>,
     pub egress: Option<Arc<EngineEgress>>,
     pub engine_generation: EngineGeneration,
     pub engine_control: Option<Arc<dyn EngineControlPort>>,

@@ -7,8 +7,7 @@
 //! What a signed-in account has in the cloud (membership, balance, tasks) and its wallet session are
 //! asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 
-use codepuppy_account::{AuthState, WalletSession};
-use codepuppy_cloud::{WalletSessionGrant, WalletTicketExchange};
+use codepuppy_account::AuthState;
 use codepuppy_contracts::entities::EnginePurpose;
 use codepuppy_ui::Message;
 
@@ -187,48 +186,30 @@ impl HostCore {
         }
     }
 
-    /// Exchanges the sign-in for a wallet session of the current account and asks for its surface,
-    /// for a press of `window`. Whatever is missing for it shows there; nothing opens half.
+    /// Shows the wallet of the signed-in account in the user's browser, for a press of `window`. The
+    /// website is asked for a session first: it knows whether this sign-in is still good, and a page
+    /// opens only for the account that was pressed for. This build shows no page that could carry the
+    /// session, so it is dropped and the website asks for its own sign-in. Whatever is missing shows in
+    /// the window.
     fn open_wallet(&mut self, window: WindowId) -> Result<(), HostError> {
         self.require_sign_in()?;
         let AccountSeams { service, gateway, .. } = self.account_seams()?;
-        if self.account.web_surfaces.is_none() {
-            return Err(HostError::OperationRefused(Message::AccountWalletUnavailable));
-        }
+        let unavailable = || HostError::OperationRefused(Message::AccountWalletUnavailable);
+        let page = self.account.wallet_page.clone().ok_or_else(unavailable)?;
         let epoch = self.account.published_epoch;
         self.submit_lane_work(Some(window), LaneName::Cloud, move || -> HostApply {
-            let session = service.wallet_session(gateway.as_ref(), epoch);
-            Box::new(move |core, _, _| core.wallet_session_arrived(epoch, session).err())
+            let shown = match service.wallet_session(gateway.as_ref(), epoch) {
+                Ok(_) => page.open_wallet_page().map_err(|_| unavailable()),
+                // Nobody waits for the wallet of an account that is gone.
+                Err(AccountError::StaleEpoch) => Ok(()),
+                Err(AccountError::Gateway(GatewayError::Refused)) => {
+                    Err(HostError::OperationRefused(Message::AccountReauthRequired))
+                }
+                Err(_) => Err(unavailable()),
+            };
+            Box::new(move |_, _, _| shown.err())
         })?;
         Ok(())
-    }
-
-    /// A session of an account that is gone is dropped without a word: nobody waits for it.
-    fn wallet_session_arrived(
-        &self,
-        epoch: AccountEpoch,
-        session: Result<WalletSession, AccountError>,
-    ) -> Result<(), HostError> {
-        let account = CurrentEpoch(self.account.published_epoch);
-        let grant = match session {
-            Ok(WalletSession { ticket, expires_at }) => {
-                WalletTicketExchange::accept(epoch, ticket, expires_at, &account, self.clock.as_ref())
-            }
-            Err(AccountError::StaleEpoch) => Err(codepuppy_cloud::DomainError::StaleEpoch),
-            Err(_) => return Err(HostError::OperationRefused(Message::AccountWalletUnavailable)),
-        };
-        match grant {
-            Ok(grant) => self.show_wallet(&grant),
-            Err(codepuppy_cloud::DomainError::StaleEpoch) => Ok(()),
-            Err(_) => Err(HostError::OperationRefused(Message::AccountWalletUnavailable)),
-        }
-    }
-
-    /// The wallet surface of `grant`'s account. What the host has of the web surfaces
-    /// ([`AccountEpochSink`]) closes and wipes a wallet but opens none, so the user is told that the
-    /// built-in wallet is not available instead of being shown nothing.
-    fn show_wallet(&self, _grant: &WalletSessionGrant) -> Result<(), HostError> {
-        Err(HostError::OperationRefused(Message::AccountWalletUnavailable))
     }
 
     pub(super) fn account_props(&self, settings: &SettingsSnapshot) -> feature_account::ViewProps {

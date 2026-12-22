@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, AutomationId, CanonicalDirectory, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, SessionId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
 use codepuppy_contracts::primitives::{LeaseOwner, ResourceLease};
@@ -171,6 +172,17 @@ pub(crate) enum PageTextField {
     Attachment,
 }
 
+impl PageTextField {
+    /// The accessibility key of the field on its page.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::CustomProvider(field) => field.key(),
+            Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
+        }
+    }
+}
+
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
@@ -200,6 +212,9 @@ pub(crate) struct WindowState {
     pub(crate) text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition in a settings text field.
     pub(crate) composing: Option<(SettingsTextField, String)>,
+    /// The input method's open composition in a page text field or the picker's search, as it shows,
+    /// and the key of the field it is in.
+    pub(crate) page_composing: Option<(&'static str, String)>,
     /// The input method's open composition in this window's draft.
     pub(crate) preedit: Option<String>,
     /// The window took the deep-link stream on its first frame.
@@ -214,6 +229,8 @@ pub(crate) struct WindowState {
     pub(crate) settings_error: LastRefusal<SettingsWriteError>,
     pub(crate) presented: Option<Presented>,
     pub(crate) rendered_generation: u64,
+    /// The waiting approval requests whose card this window collapsed.
+    pub(crate) collapsed_approvals: BTreeSet<ApprovalRequestId>,
     /// What the window's last background approval decision ended in, until read.
     pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
     /// Why the window's last press, or the background work it queued, failed; until a later press
@@ -239,6 +256,7 @@ impl WindowState {
             workspace_view: WorkspaceWindow::default(),
             text_drafts: BTreeMap::new(),
             composing: None,
+            page_composing: None,
             preedit: None,
             links_ready: false,
             opening: VecDeque::new(),
@@ -247,6 +265,7 @@ impl WindowState {
             settings_error: LastRefusal::default(),
             presented: None,
             rendered_generation: 0,
+            collapsed_approvals: BTreeSet::new(),
             approval_outcome: None,
             job_error: None,
         }
@@ -296,10 +315,12 @@ impl WindowState {
         self.workspace_view = WorkspaceWindow::default();
         self.text_drafts.clear();
         self.composing = None;
+        self.page_composing = None;
         self.preedit = None;
         self.transient = None;
         self.settings_error.clear();
         self.presented = None;
+        self.collapsed_approvals.clear();
         self.approval_outcome = None;
         self.job_error = None;
         if let Some(chat) = self.chat.as_mut() {

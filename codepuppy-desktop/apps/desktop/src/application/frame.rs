@@ -6,7 +6,7 @@ impl HostCore {
     /// The page of `window`; `models` is its own resolution ([`HostCore::window_models`]).
     pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot, models: &ModelsSnapshot) -> Option<Node> {
         let state = self.windows.get(&window)?;
-        Some(match state.summary.surface {
+        let mut page = match state.summary.surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
             Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
             Surface::Workspace => feature_workspace::view(&self.workspace_page_props(window, state)),
@@ -14,7 +14,30 @@ impl HostCore {
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
             Surface::Settings => feature_settings::view(&self.settings_props(state, settings)),
             Surface::Account => feature_account::view(&self.account_props(settings)),
-        })
+        };
+        if let Some((field, preedit)) = &state.page_composing {
+            show_composition(&mut page, field, preedit);
+        }
+        Some(page)
+    }
+}
+
+/// Shows the input method's open composition after the text of the editable field keyed `field`.
+fn show_composition(node: &mut Node, field: &str, composition: &str) {
+    match node {
+        Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
+            children.iter_mut().for_each(|child| show_composition(child, field, composition));
+        }
+        Node::Textbox { key, preedit, .. } if *key == field => *preedit = Some(composition.to_owned()),
+        Node::TextInput { key, label_message, value, editable: true, .. } if *key == field => {
+            *node = Node::Textbox {
+                key,
+                message: label_message,
+                value: std::mem::take(value),
+                preedit: Some(composition.to_owned()),
+            };
+        }
+        _ => {}
     }
 }
 
@@ -76,9 +99,7 @@ impl DesktopHost {
         let approval = core
             .windows
             .get(&window)
-            .and_then(|state| state.chat.as_ref())
-            .and_then(|chat| chat.session.as_ref())
-            .and_then(|session| core.approvals.view.first_for(session))
+            .and_then(|state| core.approvals.view.shown_in(state))
             .map(PendingApproval::presented);
         let Some(state) = core.windows.get_mut(&window) else {
             let theme = DesktopTheme::for_env(ThemeChoice::System, env, ui.appearance.font_size);

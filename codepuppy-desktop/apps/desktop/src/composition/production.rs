@@ -26,21 +26,23 @@ use codepuppy_platform::web_surface::{
 use codepuppy_platform::{
     BrowserError, BrowserOpener, CloudRouteTable, EgressProxyHost, HttpExchangePort, HttpRequest, HttpResponse,
     HttpUrl, KeyStoreLabel, MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway,
-    PlatformCloudTransport, PlatformCredentialSealer, PlatformWorkspaceFs, ProxyFence, SecretSource, SignInClient,
-    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
+    PlatformCloudTransport, PlatformCredentialSealer, PlatformModelCatalog, PlatformWorkspaceFs, ProxyFence,
+    SecretSource, SignInClient, SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_session::EngineControlPort;
 use codepuppy_storage::{CredentialSealer, SealError, SettingsFileStore, resolve_data_layout};
 use codepuppy_workspace::WorkspaceFsPorts;
 
-use super::account_link::{AccountLink, SignInEndpoints};
+use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
 use super::egress::{EgressListener, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
 use super::local::{SharedRegistration, workspace_file_reader};
 use super::profiles::{ComposedHost, CompositionProfile};
+use super::uploads::UploadShelf;
 use super::{
-    AccountEpochSink, Composition, CompositionError, HostEnvironment, StartOrder, boot_id_mint, compose_with_sealer,
+    AccountEpochSink, Composition, CompositionError, HostEnvironment, StartOrder, WalletPagePort, boot_id_mint,
+    compose_with_sealer,
 };
 use crate::bindings::account::{AccountGateway, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
@@ -238,6 +240,9 @@ pub struct ProductionPorts {
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub account_link: Arc<AccountLink>,
     pub web_surfaces: Arc<dyn AccountEpochSink>,
+    pub wallet_page: Arc<dyn WalletPagePort>,
+    pub catalog_feed: Arc<dyn CatalogFeedPort>,
+    pub uploads: Arc<UploadShelf>,
     pub egress: Arc<EngineEgress>,
     pub settings: SettingsFileStore,
     pub account_gateway: Option<Wired<dyn AccountGateway>>,
@@ -342,6 +347,9 @@ impl HostEnvironment {
             process_endpoints: ports.process_endpoints,
             tier: EnvironmentTier::Prod,
             web_surfaces: Some(ports.web_surfaces),
+            wallet_page: Some(ports.wallet_page),
+            catalog_feed: Some(ports.catalog_feed),
+            uploads: ports.uploads,
             egress: Some(ports.egress),
             registration: ports
                 .registration
@@ -415,9 +423,11 @@ pub fn production_ports(
     let browser = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
-    let gateway = PlatformAccountGateway::new(Arc::clone(&http), browser, sign_in, sign_in_client());
+    let gateway = Arc::new(PlatformAccountGateway::new(Arc::clone(&http), browser, sign_in, sign_in_client()));
     let routes = CloudRouteTable::desktop_baseline();
-    let cloud = PlatformCloudTransport::new(http, link.clone(), link.clone(), routes);
+    let uploads = Arc::new(UploadShelf::default());
+    let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
+    let cloud = PlatformCloudTransport::new(http, link.clone(), link.clone(), routes, uploads.clone());
     let proxy = || {
         let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
         Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
@@ -454,11 +464,14 @@ pub fn production_ports(
         secrets,
         process_endpoints,
         diagnostics,
-        account_link: link,
         web_surfaces: Arc::new(web_surfaces),
+        wallet_page: gateway.clone(),
+        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
+        account_link: link,
+        uploads,
         egress,
         settings: composition.settings.clone(),
-        account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
+        account_gateway: Some(Wired::<dyn AccountGateway>::of(gateway)),
         credential_sealer,
         registration,
         prompts: engine.clone().map(Wired::<dyn codepuppy_session::Ports>::of),

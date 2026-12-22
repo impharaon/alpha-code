@@ -38,8 +38,8 @@ use codepuppy_contracts::primitives::{
 };
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_desktop::{
-    AccountEpochSink, AccountGateway, Composition, DesktopHost, GatewayError, LinkOutcome, StartOrder, Surface,
-    WindowShell,
+    AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, LinkOutcome, StartOrder, Surface,
+    WalletPagePort, WindowShell,
 };
 use codepuppy_engine::sidecar_wire::{
     CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
@@ -47,7 +47,7 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
-    EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
+    CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
 };
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
@@ -340,6 +340,10 @@ const KEYWORDS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
 );
 
+const MODEL_CATALOG: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+
 type Sent = Result<CloudAnswer, MutationFailure<CloudFailure>>;
 
 /// The `value` of a producer sample, changed by `edit`.
@@ -458,6 +462,34 @@ struct Website {
     wallets: Mutex<Vec<String>>,
     /// The website does not answer for a wallet session.
     offline: bool,
+    /// How often the wallet page was opened; `None` when the browser cannot be opened.
+    pages: Mutex<Option<usize>>,
+    /// What the platform answers for its catalog, in order; it gives no answer once they are used up.
+    catalogs: Mutex<VecDeque<Result<Vec<u8>, CatalogFetchError>>>,
+    /// Whose catalog was asked for.
+    catalogs_for: Mutex<Vec<AccountEpoch>>,
+    /// Holds the catalog's answer until the gate lets it go.
+    held_catalog: Mutex<Option<Arc<StepGate>>>,
+}
+
+impl WalletPagePort for Website {
+    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+        let mut pages = self.pages.lock().unwrap();
+        *pages = Some(pages.ok_or(GatewayError::Unreachable)? + 1);
+        Ok(())
+    }
+}
+
+impl CatalogFeedPort for Website {
+    fn fetch(&self, epoch: AccountEpoch) -> Result<Vec<u8>, CatalogFetchError> {
+        self.catalogs_for.lock().unwrap().push(epoch);
+        let answer = self.catalogs.lock().unwrap().pop_front().unwrap_or(Err(CatalogFetchError::Unavailable));
+        let held = self.held_catalog.lock().unwrap().clone();
+        if let Some(gate) = held {
+            gate.pass();
+        }
+        answer
+    }
 }
 
 impl AccountGateway for Website {
@@ -492,11 +524,8 @@ fn connected(composition: &Composition, website: &Arc<Website>, start: StartOrde
     environment.gateway = Arc::clone(website) as Arc<dyn AccountGateway>;
     environment.secrets = Arc::new(CountingSecrets::default());
     environment.cloud_transport = Some(Arc::clone(&website.cloud) as Arc<dyn CloudTransportPort>);
-    let origin = wallet.then(|| WebOrigin::parse("https://wallet.example.com").unwrap());
-    environment.web_surfaces = origin.map(|origin| {
-        let carrier = ManagedWebSurfaceCarrier::new(NullWebViews, Some(origin), AccountEpoch::new(1));
-        Arc::new(carrier) as Arc<dyn AccountEpochSink>
-    });
+    environment.wallet_page = wallet.then(|| Arc::clone(website) as Arc<dyn WalletPagePort>);
+    environment.catalog_feed = Some(Arc::clone(website) as Arc<dyn CatalogFeedPort>);
     environment.start = start;
     composition.desktop_host(signed_out_config(), environment)
 }
@@ -762,23 +791,98 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
 }
 
 #[test]
-fn the_wallet_is_asked_for_under_the_account_and_says_when_it_cannot_be_shown() {
-    let unavailable = Some(HostNotice::Says(Message::AccountWalletUnavailable));
+fn the_wallet_opens_for_the_account_and_says_when_it_cannot_be_shown() {
+    let unavailable = Some(Message::AccountWalletUnavailable);
     let cases = [
-        // No web surfaces: nothing is exchanged for a page that cannot open.
-        (false, false, 0),
-        (true, true, 1),
-        (true, false, 1),
+        // Nothing to show a page with: nothing is exchanged for a page that cannot open.
+        ("no page", false, false, Some(0), 0, Some(0), unavailable),
+        ("the website is offline", true, true, Some(0), 1, Some(0), unavailable),
+        ("the browser does not open", true, false, None, 1, None, unavailable),
+        ("opened", true, false, Some(0), 1, Some(1), None),
     ];
-    for (surfaces, offline, exchanged) in cases {
+    for (case, wallet, offline, browser, exchanged, opened, said) in cases {
         let root = TempRoot::new("w1-wallet", BuildChannel::Dev);
         let composition = sealed_composition(&root);
-        let website = Arc::new(Website { offline, ..Website::default() });
-        let mut rt = signed_in(&composition, &website, surfaces);
+        let website = Arc::new(Website { offline, pages: Mutex::new(browser), ..Website::default() });
+        let mut rt = signed_in(&composition, &website, wallet);
         press(&mut rt, "account/wallet");
-        assert_eq!(notice(&rt), unavailable, "surfaces {surfaces}, offline {offline}");
-        assert_eq!(*website.wallets.lock().unwrap(), vec![String::from("a-refresh"); exchanged]);
+        assert_eq!(notice(&rt), said.map(HostNotice::Says), "{case}");
+        assert_eq!(*website.wallets.lock().unwrap(), vec![String::from("a-refresh"); exchanged], "{case}");
+        assert_eq!(*website.pages.lock().unwrap(), opened, "{case}");
     }
+}
+
+/// The platform's catalog sample cut to `models`, as `GET /v1/models` answers it.
+fn platform_catalog(models: &[&str]) -> Vec<u8> {
+    let mut catalog = serde_json::from_str::<Value>(MODEL_CATALOG).unwrap()["value"].take();
+    catalog["data"].as_array_mut().unwrap().retain(|model| models.contains(&model["id"].as_str().unwrap()));
+    assert_eq!(catalog["data"].as_array().unwrap().len(), models.len());
+    catalog.to_string().into_bytes()
+}
+
+/// The platform models the picker offers for use.
+fn offered(host: &DesktopHost) -> Vec<String> {
+    let choices = host.models_snapshot().choices;
+    let usable = choices.iter().filter(|choice| choice.key.provider_id.as_str() == PLATFORM);
+    usable.filter(|choice| choice.unavailable.is_none()).map(|choice| choice.key.model_id.as_str().to_owned()).collect()
+}
+
+#[test]
+fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_renewed_once() {
+    let (flash, pro) = ("deepseek-v4-flash", "deepseek-v4-pro");
+    let root = TempRoot::new("w1-catalog", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    write_engine_models(&composition, &[(PLATFORM, flash), (PLATFORM, pro)]);
+    let website = Arc::new(Website::default());
+    website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&[flash])));
+    let mut rt = signed_in(&composition, &website, false);
+    assert_eq!(offered(host_of(&rt)), [flash]);
+    assert_eq!(*website.renewed.lock().unwrap(), Vec::<String>::new());
+
+    // The next read is refused for its credential: it is renewed once and the read repeated.
+    website
+        .catalogs
+        .lock()
+        .unwrap()
+        .extend([Err(CatalogFetchError::Unauthorized), Ok(platform_catalog(&[flash, pro]))]);
+    website.cloud.state.lock().unwrap().refused = 2;
+    website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
+    press(&mut rt, "account/refresh");
+    assert_eq!(offered(host_of(&rt)), [flash, pro]);
+    assert_eq!(*website.renewed.lock().unwrap(), vec![String::from("a-refresh")]);
+
+    // No answer, and one this build does not read, keep the catalog in use.
+    for answer in [Err(CatalogFetchError::Unavailable), Ok(b"{}".to_vec())] {
+        website.catalogs.lock().unwrap().push_back(answer);
+        website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
+        press(&mut rt, "account/refresh");
+        assert_eq!(offered(host_of(&rt)), [flash, pro]);
+        assert_eq!(notice(&rt), None);
+    }
+
+    // The answer for account a that arrives after a switch to account b is dropped.
+    let gate = Arc::new(StepGate::default());
+    *website.held_catalog.lock().unwrap() = Some(Arc::clone(&gate));
+    website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&[flash])));
+    website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
+    press_only(&mut rt, "account/refresh");
+    let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+    while gate.entered() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the catalog was not asked for");
+        host_of(&rt).poll_background();
+        std::thread::yield_now();
+    }
+    let epoch_a = host_of(&rt).account_snapshot().unwrap().epoch;
+    website.browser.will_grant(grant("b", Edition::Cn, None));
+    press_only(&mut rt, "account/switch");
+    let (_, nonce, _) = website.browser.last_authorized();
+    let link = format!("codepuppy://auth/callback?state={nonce}&code=code-b");
+    assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: true });
+    *website.held_catalog.lock().unwrap() = None;
+    gate.open();
+    refresh(&mut rt);
+    assert_eq!(offered(host_of(&rt)), [flash, pro]);
+    assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
 }
 
 #[test]

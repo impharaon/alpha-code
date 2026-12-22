@@ -7,6 +7,7 @@
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
+//! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`conversion`]: what must hold of an external plugin converted into a package (T08).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
@@ -20,6 +21,7 @@ pub mod admission;
 pub mod archive;
 pub mod catalog;
 pub mod catalog_trust;
+pub mod connection;
 pub mod conversion;
 pub mod definition;
 pub mod encoding;

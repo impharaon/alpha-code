@@ -43,7 +43,9 @@ fn the_published_catalog_reads_whole() {
     );
 
     let supabase = &find(&catalog, "package:supabase").definition.connectors[0];
-    assert!(matches!(&supabase.endpoint, ConnectorEndpoint::Http { url: Some(url) } if url.starts_with("https://")));
+    assert!(
+        matches!(&supabase.endpoint, ConnectorEndpoint::Http { url: Some(url), event_stream: false } if url.starts_with("https://"))
+    );
     assert!(supabase.needs.login.is_some() && supabase.needs.secrets.is_empty());
     let github = &find(&catalog, "package:github").definition.connectors[0];
     assert_eq!(github.needs.secrets, vec![String::from("GITHUB_PERSONAL_ACCESS_TOKEN")]);

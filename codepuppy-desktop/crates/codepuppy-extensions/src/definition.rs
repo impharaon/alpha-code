@@ -138,8 +138,8 @@ impl PackageDefinition {
 /// (an option, a secret, a package path) is `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectorEndpoint {
-    /// A remote server, over streamable HTTP or SSE.
-    Http { url: Option<String> },
+    /// A remote server, over streamable HTTP or, when it asks for it, the older event stream.
+    Http { url: Option<String>, event_stream: bool },
     /// A local process.
     Stdio { command: Vec<Option<String>> },
     /// A local process that works inside an app installed on this computer.
@@ -186,7 +186,8 @@ fn literal(text: &Value) -> Option<String> {
 
 fn endpoint(entry: &Value) -> ConnectorEndpoint {
     if let Some(url) = entry.get("url") {
-        return ConnectorEndpoint::Http { url: literal(url) };
+        let event_stream = entry.get("transport").and_then(Value::as_str) == Some("sse");
+        return ConnectorEndpoint::Http { url: literal(url), event_stream };
     }
     if let Some(image) = entry.pointer("/container/image").and_then(Value::as_str) {
         return ConnectorEndpoint::Container { image: image.to_owned() };

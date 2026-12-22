@@ -1,0 +1,377 @@
+//! A connector's authorization (writer `mcp-governance`): what the user connected, for which
+//! components, and until when. It is a fact of the ledger's `connections` rows, apart from whether
+//! an instance of the connector runs (ADR-059#runtime), and it outlives the package that uses it.
+//!
+//! The stored shape is `codepuppy.connection-record.v1` of the desktop client
+//! (`packages/ui-mac/src/shared/package-codepuppy-connection.ts`): an unknown field is refused and
+//! there is none for a credential, so neither side can put one into the ledger.
+
+use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::definition::{ConnectorNeeds, LoginNeed};
+use crate::encoding::{format_iso_utc, parse_iso_utc};
+
+const SCHEMA: &str = "codepuppy.connection-record.v1";
+const MAX_LABEL: usize = 120;
+
+/// Whether the authorization of a record still stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionState {
+    Ready,
+    Disconnected,
+}
+
+/// Why a connection record was not taken; names the field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the connection record's {0} is not valid")]
+pub struct ConnectionRefusal(pub &'static str);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordWire {
+    schema: String,
+    connection_id: String,
+    handler_id: String,
+    service_id: String,
+    account_label: String,
+    reuse_key: String,
+    state: ConnectionState,
+    package_bindings: Vec<String>,
+    created_at: String,
+    updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    expires_at: Option<String>,
+}
+
+/// What an authorizer connected. It names the account and never carries the credential, which stays
+/// where the authorizer keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedAccount {
+    /// Which authorizer answers for the connection (`mcp-oauth`, …).
+    pub handler_id: String,
+    pub service_id: String,
+    /// What the user recognizes the account by.
+    pub account_label: String,
+    /// Two authorizations of the same account at the same service share it.
+    pub reuse_key: String,
+    pub expires_at: Option<UtcTimestamp>,
+}
+
+/// One connector's request for the sign-in its definition requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizationRequest {
+    pub package: PackageId,
+    pub entry_id: String,
+    pub connector: String,
+    pub login: LoginNeed,
+}
+
+/// Why nothing was authorized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AuthorizationFailure {
+    #[error("the user did not finish the authorization")]
+    Cancelled,
+    #[error("the service refused the authorization")]
+    Refused,
+    #[error("the service could not be reached")]
+    Unreachable,
+}
+
+/// Asks the user to sign in with a connector's service and keeps the credential it gets.
+pub trait ConnectorAuthorizerPort: Send + Sync {
+    /// Runs off the frame and may wait for the user.
+    fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure>;
+}
+
+/// One connector authorization as the ledger stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionRecordV1 {
+    id: String,
+    account: AuthorizedAccount,
+    state: ConnectionState,
+    /// Entry ids of the components that use it, sorted.
+    components: Vec<String>,
+    created_at: UtcTimestamp,
+    updated_at: UtcTimestamp,
+}
+
+fn matches_text(text: &str, max: usize, first: impl Fn(u8) -> bool, rest: impl Fn(u8) -> bool) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() <= max && bytes.first().is_some_and(|byte| first(*byte)) && bytes.iter().all(|byte| rest(*byte))
+}
+
+fn is_name(text: &str) -> bool {
+    let lower = |byte: u8| byte.is_ascii_lowercase();
+    matches_text(text, 64, lower, |byte| lower(byte) || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn is_reuse_key(text: &str) -> bool {
+    let word = |byte: u8| byte.is_ascii_alphanumeric();
+    matches_text(text, 128, word, |byte| word(byte) || b"._:-".contains(&byte))
+}
+
+fn is_connection_id(text: &str) -> bool {
+    text.strip_prefix("c-").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// The id of the one connection an account has with a service through one authorizer: signing in
+/// again renews that record instead of leaving a second one beside it.
+fn connection_id(account: &AuthorizedAccount) -> String {
+    let AuthorizedAccount { handler_id, service_id, reuse_key, .. } = account;
+    let identity = Sha256Digest::hash_bytes(format!("{handler_id}\n{service_id}\n{reuse_key}").as_bytes()).to_hex();
+    format!("c-{}", &identity[..32])
+}
+
+fn sorted(components: impl IntoIterator<Item = String>) -> Vec<String> {
+    components.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+impl ConnectionRecordV1 {
+    /// A ready record of `account` for `component`.
+    pub fn ready(account: AuthorizedAccount, component: &str, at: UtcTimestamp) -> Result<Self, ConnectionRefusal> {
+        let record = Self {
+            id: connection_id(&account),
+            account,
+            state: ConnectionState::Ready,
+            components: vec![component.to_owned()],
+            created_at: at,
+            updated_at: at,
+        };
+        record.check()?;
+        Ok(record)
+    }
+
+    /// The same connection authorized again: it keeps when it was made and what else uses it.
+    #[must_use]
+    pub fn renewing(mut self, previous: &Self) -> Self {
+        if previous.id == self.id {
+            self.created_at = previous.created_at;
+            self.components = sorted(self.components.into_iter().chain(previous.components.iter().cloned()));
+        }
+        self
+    }
+
+    fn check(&self) -> Result<(), ConnectionRefusal> {
+        let AuthorizedAccount { handler_id, service_id, account_label, reuse_key, .. } = &self.account;
+        let label = account_label.trim();
+        let unique = sorted(self.components.iter().cloned()) == self.components;
+        for (holds, field) in [
+            (is_connection_id(&self.id), "connectionId"),
+            (is_name(handler_id), "handlerId"),
+            (is_name(service_id), "serviceId"),
+            (!label.is_empty() && account_label.chars().count() <= MAX_LABEL, "accountLabel"),
+            (is_reuse_key(reuse_key), "reuseKey"),
+            (unique && self.components.iter().all(|id| !id.trim().is_empty()), "packageBindings"),
+        ] {
+            if !holds {
+                return Err(ConnectionRefusal(field));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a stored record. One with an unknown field or another shape is refused as a whole.
+    pub fn read(json: &str) -> Result<Self, ConnectionRefusal> {
+        let wire: RecordWire = serde_json::from_str(json).map_err(|_| ConnectionRefusal("shape"))?;
+        if wire.schema != SCHEMA {
+            return Err(ConnectionRefusal("schema"));
+        }
+        let time = |text: &str, field| parse_iso_utc(text).ok_or(ConnectionRefusal(field));
+        let record = Self {
+            id: wire.connection_id,
+            account: AuthorizedAccount {
+                handler_id: wire.handler_id,
+                service_id: wire.service_id,
+                account_label: wire.account_label,
+                reuse_key: wire.reuse_key,
+                expires_at: wire.expires_at.as_deref().map(|text| time(text, "expiresAt")).transpose()?,
+            },
+            state: wire.state,
+            components: wire.package_bindings,
+            created_at: time(&wire.created_at, "createdAt")?,
+            updated_at: time(&wire.updated_at, "updatedAt")?,
+        };
+        record.check()?;
+        Ok(record)
+    }
+
+    /// The record as the ledger stores it.
+    pub fn to_json(&self) -> String {
+        let wire = RecordWire {
+            schema: SCHEMA.to_owned(),
+            connection_id: self.id.clone(),
+            handler_id: self.account.handler_id.clone(),
+            service_id: self.account.service_id.clone(),
+            account_label: self.account.account_label.clone(),
+            reuse_key: self.account.reuse_key.clone(),
+            state: self.state,
+            package_bindings: self.components.clone(),
+            created_at: format_iso_utc(self.created_at),
+            updated_at: format_iso_utc(self.updated_at),
+            expires_at: self.account.expires_at.map(format_iso_utc),
+        };
+        // Strings and a closed enum always encode.
+        serde_json::to_string(&wire).unwrap_or_default()
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub const fn account(&self) -> &AuthorizedAccount {
+        &self.account
+    }
+
+    pub const fn state(&self) -> ConnectionState {
+        self.state
+    }
+
+    /// Whether the record authorizes `component` at the service `login` names, at `now`.
+    pub fn authorizes(&self, component: &str, login: &LoginNeed, now: UtcTimestamp) -> bool {
+        self.state == ConnectionState::Ready
+            && self.account.service_id == login.service_id
+            && self.account.expires_at.is_none_or(|expires| now < expires)
+            && self.components.iter().any(|bound| bound == component)
+    }
+}
+
+/// What a connector still has to be given: the needs of its definition no authorization covers.
+/// `secrets` are the ids of the secrets the ledger holds a credential reference for, which is where
+/// the engine reads them from.
+pub fn outstanding<'a>(
+    component: &str,
+    needs: &ConnectorNeeds,
+    secrets: impl IntoIterator<Item = &'a String> + Clone,
+    connections: &[ConnectionRecordV1],
+    now: UtcTimestamp,
+) -> ConnectorNeeds {
+    let held = |id: &String| secrets.clone().into_iter().any(|held| held == id);
+    let signed_in = |login: &LoginNeed| connections.iter().any(|record| record.authorizes(component, login, now));
+    ConnectorNeeds {
+        secrets: needs.secrets.iter().filter(|id| !held(id)).cloned().collect(),
+        login: needs.login.clone().filter(|login| !signed_in(login)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const NOON: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_798_718_400_000);
+    const LATER: UtcTimestamp = UtcTimestamp::from_epoch_millis(1_798_722_000_000);
+
+    fn account() -> AuthorizedAccount {
+        AuthorizedAccount {
+            handler_id: String::from("mcp-oauth"),
+            service_id: String::from("notes"),
+            account_label: String::from("ada@example.test"),
+            reuse_key: String::from("notes:ada"),
+            expires_at: None,
+        }
+    }
+
+    fn login(service: &str) -> LoginNeed {
+        LoginNeed { service_id: service.to_owned(), server_url: String::from("https://notes.example.test/mcp") }
+    }
+
+    /// A record in the shape `package-codepuppy-connection.ts` writes.
+    fn stored() -> Value {
+        json!({
+            "schema": "codepuppy.connection-record.v1",
+            "connectionId": "c-0123456789abcdef0123456789abcdef",
+            "handlerId": "mcp-oauth",
+            "serviceId": "notes",
+            "accountLabel": "ada@example.test",
+            "reuseKey": "notes:ada",
+            "state": "ready",
+            "packageBindings": ["mcp:notes"],
+            "createdAt": "2026-12-31T12:00:00.000Z",
+            "updatedAt": "2026-12-31T12:00:00.000Z"
+        })
+    }
+
+    #[test]
+    fn a_record_round_trips_in_the_published_shape() {
+        let record = ConnectionRecordV1::read(&stored().to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&record.to_json()).unwrap(), stored());
+
+        let made = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        assert_eq!(ConnectionRecordV1::read(&made.to_json()).unwrap(), made);
+    }
+
+    #[test]
+    fn a_field_the_shape_does_not_have_such_as_a_credential_is_refused() {
+        for (field, value) in [
+            ("accessToken", json!("secret")),
+            ("schema", json!("codepuppy.connection-record.v2")),
+            ("connectionId", json!("c-0123")),
+            ("connectionId", json!("c-0123456789ABCDEF0123456789abcdef")),
+            ("handlerId", json!("MCP")),
+            ("serviceId", json!("")),
+            ("accountLabel", json!("  ")),
+            ("accountLabel", json!("a".repeat(121))),
+            ("reuseKey", json!("-notes")),
+            ("state", json!("expired")),
+            ("packageBindings", json!(["b", "a"])),
+            ("packageBindings", json!(["a", "a"])),
+            ("createdAt", json!("yesterday")),
+            ("expiresAt", json!(5)),
+        ] {
+            let mut record = stored();
+            record[field] = value.clone();
+            assert!(ConnectionRecordV1::read(&record.to_string()).is_err(), "{field}: {value}");
+        }
+    }
+
+    #[test]
+    fn signing_in_again_renews_the_one_record_and_keeps_what_else_uses_it() {
+        let first = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        let again = ConnectionRecordV1::ready(account(), "mcp:board", LATER).unwrap().renewing(&first);
+        assert_eq!(again.id(), first.id());
+        assert_eq!((again.created_at, again.updated_at), (NOON, LATER));
+        assert_eq!(again.components, ["mcp:board", "mcp:notes"]);
+
+        let other = AuthorizedAccount { reuse_key: String::from("notes:grace"), ..account() };
+        let other = ConnectionRecordV1::ready(other, "mcp:notes", LATER).unwrap();
+        assert_ne!(other.id(), first.id());
+        assert_eq!(other.clone().renewing(&first), other, "another account is another connection");
+    }
+
+    #[test]
+    fn only_a_ready_unexpired_record_of_the_same_service_and_component_authorizes() {
+        let ready = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        assert!(ready.authorizes("mcp:notes", &login("notes"), LATER));
+        assert!(!ready.authorizes("mcp:board", &login("notes"), LATER));
+        assert!(!ready.authorizes("mcp:notes", &login("board"), LATER));
+
+        let expiring = AuthorizedAccount { expires_at: Some(LATER), ..account() };
+        let expiring = ConnectionRecordV1::ready(expiring, "mcp:notes", NOON).unwrap();
+        assert!(expiring.authorizes("mcp:notes", &login("notes"), NOON));
+        assert!(!expiring.authorizes("mcp:notes", &login("notes"), LATER));
+
+        let mut gone = stored();
+        gone["state"] = json!("disconnected");
+        let gone = ConnectionRecordV1::read(&gone.to_string()).unwrap();
+        assert!(!gone.authorizes("mcp:notes", &login("notes"), NOON));
+    }
+
+    #[test]
+    fn a_secret_is_covered_by_its_credential_reference_and_a_sign_in_by_its_record() {
+        let needs = ConnectorNeeds { secrets: vec![String::from("API_KEY")], login: Some(login("notes")) };
+        let record = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        let held = [String::from("API_KEY")];
+
+        assert_eq!(outstanding("mcp:notes", &needs, [], &[], NOON), needs);
+        let signed_in = outstanding("mcp:notes", &needs, [], std::slice::from_ref(&record), NOON);
+        assert_eq!((signed_in.secrets.as_slice(), signed_in.login), (&held[..], None), "the key is still missing");
+        assert!(outstanding("mcp:notes", &needs, &held, &[record], NOON).is_empty());
+    }
+}

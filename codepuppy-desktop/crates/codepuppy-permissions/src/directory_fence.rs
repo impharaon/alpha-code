@@ -74,6 +74,12 @@ impl ProtectedRoots {
         })
     }
 
+    /// Whether `dir` holds a protected root: the user's home around the data root, say. Granting it
+    /// would open that root, though the directory itself is no protected place.
+    pub fn lies_above(&self, dir: &str) -> bool {
+        self.roots.iter().any(|root| root.as_str() != dir && path_within(root.as_str(), dir))
+    }
+
     /// True when granting `target` would let fenced code write a protected location: the target
     /// is flagged, lies inside `.git` (the directory itself, `hooks`, `config`), or lies inside or
     /// above a protected root.
@@ -126,6 +132,45 @@ pub struct DirectoryWriteDecision<'a> {
     pub fence: &'a EpochFence,
 }
 
+/// How a directory-write decision ended, in the words of the V1 card (`DirectoryWriteApprovalResult`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectoryWriteApprovalResult {
+    Granted,
+    /// The request is no longer waiting: answered elsewhere, timed out, or of an earlier identity.
+    Expired,
+    /// The directory, or what the card stated about it, is not what the user saw.
+    Conflict,
+    NoFence,
+    Failed(DirectoryWriteFailure),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DirectoryWriteFailure {
+    /// A protected location; no answer opens it.
+    Protected,
+    /// The grant, its rule or the reply did not take hold. The same decision can be made again.
+    GrantFailed,
+}
+
+impl DirectoryWriteApprovalResult {
+    pub fn of(decided: &Result<ApprovalReceipt, DomainError>) -> Self {
+        match decided {
+            Ok(_) => Self::Granted,
+            Err(DomainError::UnknownRequest | DomainError::StaleFence) => Self::Expired,
+            Err(
+                DomainError::FingerprintMismatch
+                | DomainError::TargetUnavailable
+                | DomainError::NotADirectoryTarget
+                | DomainError::DecisionReused
+                | DomainError::DecisionPendingReconciliation,
+            ) => Self::Conflict,
+            Err(DomainError::NoFence) => Self::NoFence,
+            Err(DomainError::ProtectedTarget) => Self::Failed(DirectoryWriteFailure::Protected),
+            Err(_) => Self::Failed(DirectoryWriteFailure::GrantFailed),
+        }
+    }
+}
+
 fn verify_identity(shown: &DirectoryTargetIdentity, directory: &dyn DirectoryApprovalPorts) -> Result<(), DomainError> {
     let now = directory.restat(&shown.requested_path).map_err(|_| DomainError::TargetUnavailable)?;
     if now.canonical_dir != shown.canonical_dir || now.device_id != shown.device_id || now.inode_id != shown.inode_id {
@@ -168,7 +213,12 @@ impl PermissionsService {
         if !replaying {
             match directory.grant_fence_directory(&shown.canonical_dir, decision.fence) {
                 Ok(()) => {}
-                Err(MutationFailure::Definite { .. }) => return Err(DomainError::FenceGrantFailed),
+                Err(MutationFailure::Definite { error: FenceGrantFailure::NoFence }) => {
+                    return Err(DomainError::NoFence);
+                }
+                Err(MutationFailure::Definite { error: FenceGrantFailure::Refused }) => {
+                    return Err(DomainError::FenceGrantFailed);
+                }
                 Err(MutationFailure::Ambiguous { .. }) => return Err(DomainError::FenceGrantUnconfirmed),
             }
             if is_persistent(decision.scope)

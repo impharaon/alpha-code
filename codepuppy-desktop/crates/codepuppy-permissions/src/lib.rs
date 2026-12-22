@@ -7,13 +7,14 @@
 //!
 //! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
 //! policy evaluator), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
-//! passes and computer-use grants) and [`approval_reply`] (the engine reply port and which answers
-//! a card may offer).
+//! passes and computer-use grants), [`egress_documents`] (the remembered sites and the pass log) and
+//! [`approval_reply`] (the engine reply port and which answers a card may offer).
 #![forbid(unsafe_code)]
 
 pub mod approval_reply;
 pub mod directory_fence;
 pub mod egress_cua;
+pub mod egress_documents;
 pub mod fingerprint;
 pub mod rules;
 
@@ -113,6 +114,9 @@ pub enum Command {
         request: ApprovalRequestId,
         fence: EpochFence,
     },
+    /// Nobody waits for `request` any more: it was answered elsewhere or its deadline passed. It can
+    /// no longer be decided, and nothing is replied.
+    Withdrawn(ApprovalRequestId),
     /// The account epoch, engine generation or workspace changed.
     FenceAdvanced(EpochFence),
 }
@@ -145,6 +149,8 @@ pub enum DomainError {
     TargetUnavailable,
     #[error("the fence refused the directory")]
     FenceGrantFailed,
+    #[error("the engine runs without a fence, so no directory can be granted")]
+    NoFence,
     #[error("the fence grant was sent but its effect is not confirmed")]
     FenceGrantUnconfirmed,
 }
@@ -232,6 +238,11 @@ impl PermissionsService {
             }
             Command::Reject { request, fence } => {
                 self.reject(&request, &fence, ports)?;
+                Ok(None)
+            }
+            Command::Withdrawn(request) => {
+                self.snapshot.pending.remove(&request);
+                self.snapshot.directory_writes.remove(&request);
                 Ok(None)
             }
             Command::FenceAdvanced(fence) => {

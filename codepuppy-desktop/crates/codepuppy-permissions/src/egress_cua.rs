@@ -335,6 +335,31 @@ impl EgressPolicy {
         Ok(self.revalidate())
     }
 
+    /// Whether the user approved this destination under the current identity and nothing ended that.
+    /// The approval covers the operation, not one connection: a page that opens four connections to
+    /// the host asks once.
+    pub fn is_approved(&self, destination: &EgressDestination) -> bool {
+        self.effective_effect(destination) != Some(RuleEffect::Deny)
+            && self
+                .passes
+                .values()
+                .any(|pass| pass.destination == *destination && matches!(pass.basis, PassBasis::Approval { .. }))
+    }
+
+    /// Takes back everything the user allowed for `host`, on every port: its host-wide rule and the
+    /// approvals of its destinations. Returns the leases whose tunnels must close.
+    pub fn withdraw_host(&mut self, host: &str) -> Result<Vec<LeaseId>, EgressError> {
+        let normal = normalize_egress_host(host)?;
+        let mut ended = self.revoke_rule(&normal, None)?;
+        let approved = self.passes.values().filter(|pass| pass.destination.host == normal);
+        let approved: Vec<LeaseId> = approved.map(|pass| pass.lease).collect();
+        for lease in approved {
+            self.passes.remove(&lease);
+            ended.push(lease);
+        }
+        Ok(ended)
+    }
+
     /// A new identity: every pass of the old one ends; returns their leases.
     pub fn advance_fence(&mut self, fence: EpochFence) -> Vec<LeaseId> {
         if fence == self.fence {
@@ -531,6 +556,11 @@ impl ComputerUsePolicy {
                 Ok(())
             }
         }
+    }
+
+    /// Ends one grant. Returns whether it was held.
+    pub fn revoke(&mut self, lease: LeaseId) -> bool {
+        self.grants.remove(&lease).is_some()
     }
 
     /// Emergency stop: every grant ends at once; returns their leases.

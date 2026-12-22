@@ -297,3 +297,397 @@ fn outbound(url: &str) -> Option<ApprovalAction> {
     let destination = EgressDestination::new(host, port).ok()?;
     Some(ApprovalAction::Outbound { destination, transport })
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
+    use codepuppy_contracts::entities::{
+        PartId, RiskClassification, ServerOwner, StagedPromptRef, ToolAuthority, ToolLocation,
+    };
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::models::EngineModelFacts;
+    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+    use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
+    use codepuppy_permissions::DomainError as Refusal;
+    use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
+    use codepuppy_session::timeline::{
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
+    };
+    use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+    use codepuppy_workspace::DeepLinkRoute;
+
+    use super::*;
+    use crate::composition::engine::{
+        EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart,
+    };
+    use crate::runtime::resource_registry::DataRootKey;
+    use crate::runtime::{StartFailure, StopReport};
+
+    // ── an engine that runs in this process ─────────────────────────────────────────────────
+
+    /// An engine that answers history reads with what `histories` holds, says what `says` holds and
+    /// keeps the answers it was given.
+    #[derive(Default)]
+    struct Engine {
+        generation: Mutex<Option<EngineGeneration>>,
+        histories: Mutex<VecDeque<Result<HistorySnapshot, EngineReadError>>>,
+        says: Mutex<VecDeque<EngineLiveNotification>>,
+        /// The requests it got an answer to, and whether they were allowed.
+        answers: Mutex<Vec<(String, bool)>>,
+    }
+
+    /// The engine as each of its ports.
+    struct Handle(Arc<Engine>);
+
+    fn unanswered<E>() -> MutationFailure<E> {
+        MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::Transport }
+    }
+
+    impl EngineActivatorPort for Handle {
+        fn engine_owner(&self) -> ServerOwner {
+            ServerOwner::Managed
+        }
+
+        fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+            *self.0.generation.lock().unwrap() = Some(start.generation);
+            let ports = Arc::new(Handle(Arc::clone(&self.0)));
+            Ok(EngineRuntimePorts {
+                instance: EngineInstanceId(1),
+                generation: start.generation,
+                prompts: ports.clone(),
+                control: ports.clone(),
+                approvals: ports.clone(),
+                registration: ports.clone(),
+                automation: ports.clone(),
+                live: ports,
+            })
+        }
+
+        fn deactivate_engine(&self, _: EngineInstanceId, _: u32) -> StopReport {
+            StopReport::Released
+        }
+
+        fn disconnect_engine(&self, _: EngineInstanceId) {}
+    }
+
+    impl codepuppy_session::PromptTransportPort for Handle {
+        fn submit(&self, _: &PromptSubmissionSnapshot) -> PromptAdmission {
+            PromptAdmission::Admitted
+        }
+    }
+
+    impl codepuppy_session::PromptReconcilePort for Handle {
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            ReconcileOutcome::StillUnknown
+        }
+    }
+
+    impl EngineControlPort for Handle {
+        fn control(&self, _: &EngineControl) -> Result<(), ControlFailure> {
+            Ok(())
+        }
+    }
+
+    impl ApprovalReplyPort for Handle {
+        fn reply_once(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), true));
+            Ok(())
+        }
+
+        fn reply_reject(&self, request: &ApprovalRequestId, _: &EpochFence) -> Result<(), MutationFailure<Refusal>> {
+            self.0.answers.lock().unwrap().push((request.as_str().to_owned(), false));
+            Ok(())
+        }
+    }
+
+    impl codepuppy_models::RegistrationSource for Handle {
+        fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+            let generation = self.0.generation.lock().unwrap().unwrap();
+            Ok(EngineModelsSnapshot { generation, facts: EngineModelFacts::Ready(Vec::new()) })
+        }
+    }
+
+    impl codepuppy_automation::AutomationEnginePort for Handle {
+        fn stage(&self, _: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn steer(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn cancel(&self, _: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            Err(unanswered())
+        }
+
+        fn probe(&self, _: &StagedPromptRef) -> StagedProbe {
+            StagedProbe::Unreachable { cause: AmbiguousCause::Transport }
+        }
+    }
+
+    impl EngineLivePort for Handle {
+        fn next_notification(&self) -> Option<EngineLiveNotification> {
+            self.0.says.lock().unwrap().pop_front()
+        }
+
+        fn history(&self, _: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+            let next = self.0.histories.lock().unwrap().pop_front();
+            let generation = self.0.generation.lock().unwrap().unwrap();
+            next.unwrap_or(Err(EngineReadError::Refused)).map(|history| HistorySnapshot { generation, ..history })
+        }
+
+        fn pending_approvals(&self, _: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An application whose engine is `engine`, started when it is first needed.
+    fn application(name: &str, engine: &Arc<Engine>) -> DesktopHost {
+        let folder = std::env::temp_dir().join(format!("cp-engine-events-{name}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let mut environment = crate::HostEnvironment::system(|_| None);
+        let site = EngineSite {
+            channel: BuildChannel::Dev,
+            data_root: DataRootKey::of_path(&folder),
+            account_epoch: AccountEpoch::new(1),
+            generation: EngineGeneration::new(1),
+        };
+        let (clock, ids) = (Arc::clone(&environment.clock), Arc::clone(&environment.ids));
+        let diagnostics = Arc::clone(&environment.diagnostics);
+        let lazy = Arc::new(LazyEngine::new(Arc::new(Handle(Arc::clone(engine))), site, clock, ids, diagnostics));
+        environment.prompts = Some(lazy.clone());
+        environment.approvals = Some(lazy.clone());
+        environment.engine_generation = EngineGeneration::new(1);
+        environment.engine = Some(lazy);
+        let config = crate::HostConfig {
+            workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
+            account: AccountFacts {
+                epoch: AccountEpoch::new(1),
+                logged_in: false,
+                account_usable: false,
+                verified: false,
+            },
+            catalog: CatalogFacts::default(),
+            locale: Locale::ZhCn,
+        };
+        composition.desktop_host(config, environment)
+    }
+
+    /// Everything queued lands, and the engine is heard.
+    fn settle(host: &DesktopHost) {
+        for _ in 0..3 {
+            host.flush_background();
+            host.poll_background();
+        }
+        host.flush_background();
+    }
+
+    fn session(id: &str) -> SessionId {
+        SessionId::new(id).unwrap()
+    }
+
+    // ── the history of a chat that is opened ────────────────────────────────────────────────
+
+    /// A history that holds one message, as of the event `seq`.
+    fn history(seq: u64) -> HistorySnapshot {
+        let text = PartPayload::Text(TextPart { text: String::from("hello") });
+        HistorySnapshot {
+            generation: EngineGeneration::new(1),
+            seq: EventSeq::new(seq),
+            messages: vec![HistoryMessage {
+                id: MessageId::new("msg_1").unwrap(),
+                role: MessageRole::User,
+                turn_id: None,
+                parts: vec![HistoryPart { id: PartId::new("prt_1").unwrap(), payload: text }],
+            }],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+        }
+    }
+
+    /// How a window comes to show a chat.
+    type Open = fn(&DesktopHost, WindowId, &str);
+
+    #[test]
+    fn a_chat_whose_history_cannot_be_read_says_so_where_it_was_opened_and_can_be_opened_again() {
+        let by_link = |host: &DesktopHost, window, id: &str| {
+            let route = DeepLinkRoute::OpenChat { directory: None, session_id: Some(session(id)), prompt: None };
+            host.core.borrow_mut().arrive(window, &route, None);
+        };
+        let by_press = |host: &DesktopHost, window, id: &str| {
+            host.open_chat_session(window, Some(session(id))).unwrap();
+        };
+        let ways: [(&str, Open); 2] = [("ses_link", by_link), ("ses_press", by_press)];
+        for (id, open) in ways {
+            let engine = Arc::<Engine>::default();
+            let host = application(id, &engine);
+            let (window, other) =
+                (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
+            let shown = || {
+                let core = host.core.borrow();
+                core.session.snapshot().timeline(&session(id)).map_or(0, |timeline| timeline.messages().len())
+            };
+            for (answer, said) in [
+                (
+                    Err(EngineReadError::SessionNotFound),
+                    HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone),
+                ),
+                (Err(EngineReadError::Malformed), ControlFailure::Refused.into()),
+                (
+                    Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(AmbiguousCause::Timeout))),
+                    ControlFailure::EngineOffline.into(),
+                ),
+            ] {
+                engine.histories.lock().unwrap().push_back(answer);
+                open(&host, window, id);
+                settle(&host);
+                assert_eq!((shown(), host.job_error(window)), (0, Some(said)), "{id}");
+                assert_eq!(host.job_error(other), None, "{id}: nobody asked for it there");
+                assert!(engine.histories.lock().unwrap().is_empty(), "{id}: it was read again");
+            }
+            // A turn that starts there says nothing of what was said before.
+            let generation = host.core.borrow().server.engine_generation;
+            let started = TimelineEvent::ExecutionStarted { turn_id: None };
+            host.session_live_event(session(id), LiveEvent { generation, seq: EventSeq::new(1), event: started });
+            engine.histories.lock().unwrap().push_back(Ok(history(2)));
+            open(&host, window, id);
+            settle(&host);
+            assert_eq!((shown(), host.job_error(window)), (1, None), "{id}");
+
+            // Shown once, it is not read again for each window that opens it.
+            open(&host, other, id);
+            settle(&host);
+            assert_eq!((shown(), host.job_error(other)), (1, None), "{id}");
+        }
+    }
+
+    // ── computer use ────────────────────────────────────────────────────────────────────────
+
+    /// The engine asks to run `action` in `session`, for the tool call `call` if it names one.
+    fn ask(host: &DesktopHost, engine: &Engine, request: &str, action: &str, call: Option<&str>) {
+        let core = host.core.borrow();
+        engine.says.lock().unwrap().push_back(EngineLiveNotification::ApprovalAsked(EngineApproval {
+            request: ApprovalRequestId::new(request).unwrap(),
+            session: session("ses_1"),
+            fence: core.fence(),
+            directory: Ok(core.workspace.service.snapshot().open[0].directory.clone()),
+            action: action.to_owned(),
+            resources: vec![String::from("*")],
+            source: call
+                .map(|call| ApprovalSource { message: MessageId::new("msg_1").unwrap(), call: call.to_owned() }),
+            metadata: serde_json::Value::Null,
+            message: None,
+        }));
+        drop(core);
+        settle(host);
+    }
+
+    /// The tool of the call `call` in the running turn, as its card names it.
+    fn call_tool(host: &DesktopHost, seq: u64, call: &str, canonical: &str, origin: ToolOrigin) {
+        let tool = ReportedToolCall {
+            canonical_id: CanonicalToolId::new(canonical).unwrap(),
+            origin,
+            claimed_authority: ToolAuthority::NotAsserted,
+            location: ToolLocation::Local,
+            risk: RiskClassification::Mid,
+            status: ToolCallStatus::Running,
+            title: String::from("tool"),
+            summary: String::new(),
+        };
+        let event = TimelineEvent::PartUpserted {
+            message_id: MessageId::new("msg_1").unwrap(),
+            part_id: PartId::new(format!("tool:{call}")).unwrap(),
+            part: PartPayload::ToolCall(tool),
+        };
+        let generation = host.core.borrow().server.engine_generation;
+        host.session_live_event(session("ses_1"), LiveEvent { generation, seq: EventSeq::new(seq), event });
+    }
+
+    /// An application that shows the chat `ses_1`, which its engine knows.
+    fn chat(name: &str) -> (DesktopHost, Arc<Engine>, WindowId) {
+        let engine = Arc::<Engine>::default();
+        engine.histories.lock().unwrap().push_back(Ok(history(1)));
+        let host = application(name, &engine);
+        let window = host.open_window(Surface::Conversation).window();
+        host.open_chat_session(window, Some(session("ses_1"))).unwrap();
+        settle(&host);
+        (host, engine, window)
+    }
+
+    #[test]
+    fn a_request_to_use_the_computer_is_shown_as_one_by_what_its_tool_does() {
+        use ComputerUseClass::{Act, Observe, Page};
+        let (host, engine, _) = chat("computer-class");
+        call_tool(&host, 2, "call_own", "mcp:codepuppy-computer-use:get_window_state", ToolOrigin::Mcp);
+        call_tool(&host, 3, "call_other", "mcp:remote:cua_click", ToolOrigin::Mcp);
+        for (index, (action, call, class)) in [
+            ("computer", None, Some(Act)),
+            ("computer_use", None, Some(Act)),
+            ("cua_click", None, Some(Act)),
+            ("cua_get_window_state", None, Some(Observe)),
+            ("codepuppy-computer-use_browser_click", None, Some(Page)),
+            ("codepuppy-computer-use_page", None, Some(Page)),
+            // One this build does not know may do anything.
+            ("codepuppy-computer-use_brand_new", None, Some(Act)),
+            ("codepuppy-computer-use_get_window_state", Some("call_own"), Some(Observe)),
+            // Another server's tool does not become the driver by its name.
+            ("remote_cua_click", Some("call_other"), None),
+            ("cua_click", Some("call_other"), None),
+            ("computers", None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = format!("per_{index}");
+            ask(&host, &engine, &request, action, call);
+            let asked = host.pending_approvals();
+            let asked = asked.iter().find(|pending| pending.request.as_str() == request).unwrap();
+            let expected = class.map_or(ApprovalAction::Tool, |class| ApprovalAction::ComputerUse { class });
+            assert_eq!(asked.facts.action, expected, "{action} {call:?}");
+        }
+    }
+
+    #[test]
+    fn computer_use_allowed_for_the_session_ends_at_once_when_the_user_stops() {
+        let (host, engine, window) = chat("computer-session");
+        let clock = Arc::clone(&host.core.borrow().clock);
+        let may_act = || host.computer_use().authorize(&session("ses_1"), clock.as_ref());
+        let answered = || engine.answers.lock().unwrap().clone();
+        let allowed = |request: &str| (request.to_owned(), true);
+        let offers_always = || match host.page(window).unwrap().find("conversation/approval") {
+            Some(Node::ApprovalBanner { allow_always_cmd, scope_detail, .. }) => {
+                Some((allow_always_cmd.is_some(), scope_detail.contains("本次会话内允许")))
+            }
+            _ => None,
+        };
+        assert_eq!(may_act(), Err(ComputerUseError::NoGrant));
+
+        ask(&host, &engine, "per_1", "computer_use", None);
+        assert_eq!(offers_always(), Some((true, true)), "it says how long it is allowed for");
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        settle(&host);
+        assert_eq!((host.job_error(window), may_act()), (None, Ok(())));
+        ask(&host, &engine, "per_2", "cua_click", None);
+        assert_eq!((answered(), offers_always()), (vec![allowed("per_1"), allowed("per_2")], None), "without asking");
+
+        host.run_command(window, Command::ConversationStop).ok();
+        assert_eq!(may_act(), Err(ComputerUseError::NoGrant), "before anything else happens");
+        ask(&host, &engine, "per_3", "cua_click", None);
+        assert_eq!((answered().len(), offers_always()), (2, Some((true, true))), "and the user is asked again");
+
+        // An answer that is still on its way when the user stops allows nothing afterwards either.
+        host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+        host.run_command(window, Command::ConversationStop).ok();
+        settle(&host);
+        assert_eq!(may_act(), Err(ComputerUseError::NoGrant));
+
+        // A single approval is for one call.
+        ask(&host, &engine, "per_4", "cua_click", None);
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert_eq!((may_act(), may_act()), (Ok(()), Err(ComputerUseError::NoGrant)));
+    }
+}

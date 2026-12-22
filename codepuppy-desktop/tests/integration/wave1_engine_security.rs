@@ -23,7 +23,6 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, ComponentKind, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ReleaseChannel,
-    SigningKeyId,
 };
 use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
@@ -36,9 +35,10 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_engine::{MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome, SettleReason, StartCommand};
 use codepuppy_extensions::catalog_trust::{
-    CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
+    BUILTIN_CATALOG_KEY, CatalogCandidate, CatalogStorePort, CatalogTrustError, CatalogTrustState, CoherentCatalogSet,
     SignatureVerifierPort, SignedDocument, TrustRoot,
 };
+use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_extensions::package_validator::{
     AdmissionDiagnosticCode, AdmissionRequest, ArchiveEntry, ArchiveNode, ComponentDecl, Distribution, Ownership,
     PluginPackageV2, ScopeKind, SupportTier, package_content_digest, validate_package,
@@ -318,24 +318,14 @@ impl SignatureVerifierPort for FakeEd25519 {
     }
 }
 
-#[derive(Clone)]
-struct Key {
-    id: String,
-    public: String,
+fn iso(millis: i64) -> String {
+    format_iso_utc(UtcTimestamp::from_epoch_millis(millis))
 }
 
-impl Key {
-    fn named(name: &str) -> Self {
-        let public = Sha256Digest::hash_bytes(name.as_bytes()).to_hex();
-        let raw = Sha256Digest::parse_hex(&public).unwrap();
-        let id = Sha256Digest::hash_bytes(raw.as_bytes()).to_hex();
-        Self { id, public }
-    }
-
-    fn sign(&self, value: &Value) -> SignedDocument {
-        let body = serde_json::to_vec(value).unwrap();
-        SignedDocument { signature_hex: signature(&self.public, &body), body }
-    }
+/// Signs `value` as the published catalog key would, for [`FakeEd25519`].
+fn sign(root: &TrustRoot, value: &Value) -> SignedDocument {
+    let body = serde_json::to_vec(value).unwrap();
+    SignedDocument { signature_hex: signature(&root.public_key_hex, &body), body }
 }
 
 #[derive(Default)]
@@ -355,63 +345,79 @@ impl CatalogStorePort for AcceptingStore {
     }
 }
 
-fn publication(key: &Key, trust: &SignedDocument, sequence: u64, version: &str) -> CatalogCandidate {
+/// One publication in the format alpha-web signs (`packages/ui-mac/src/main/catalog-channels.ts`).
+fn publication(root: &TrustRoot, trust: &SignedDocument, sequence: u64, version: &str) -> CatalogCandidate {
     let payload = format!("{{\"catalog\":\"{version}\"}}").into_bytes();
-    let advisories = key.sign(&json!({
-        "schema": "codepuppy.catalog.advisories.v1", "sequence": sequence, "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY, "keyId": key.id, "records": [],
-    }));
-    let metadata = key.sign(&json!({
-        "schema": "codepuppy.catalog.channel-metadata.v1", "channel": "stable", "sequence": sequence,
-        "publishedAt": T0, "expiresAt": T0 + 10 * DAY, "keyId": key.id,
-        "target": {
-            "catalogVersion": version, "sha256": Sha256Digest::hash_bytes(&payload).to_hex(), "bytes": payload.len(),
-            "url": "https://catalog.example/stable.json", "sigUrl": "https://catalog.example/stable.json.sig",
-        },
-    }));
-    let snapshot = key.sign(&json!({
-        "schema": "codepuppy.catalog.snapshot.v1", "channel": "stable", "sequence": sequence, "publishedAt": T0,
-        "expiresAt": T0 + 10 * DAY, "keyId": key.id,
-        "targets": {
-            "trust": { "sha256": trust.digest().to_hex(), "sequence": 1 },
-            "advisories": { "sha256": advisories.digest().to_hex(), "sequence": sequence },
-            "channel": { "sha256": metadata.digest().to_hex(), "sequence": sequence },
-        },
-    }));
+    let (published, expires) = (iso(T0), iso(T0 + 10 * DAY));
+    let advisories = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.advisories.v1", "sequence": sequence, "publishedAt": published,
+            "expires": expires, "keyId": root.key_id.as_str(), "records": [],
+        }),
+    );
+    let metadata = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.channel-metadata.v1", "channel": "stable", "sequence": sequence,
+            "publishedAt": published, "expires": expires, "keyId": root.key_id.as_str(),
+            "target": {
+                "catalogVersion": version, "sha256": Sha256Digest::hash_bytes(&payload).to_hex(), "bytes": payload.len(),
+                "url": "https://catalog.example/stable.json", "sigUrl": "https://catalog.example/stable.json.sig",
+            },
+        }),
+    );
+    let snapshot = sign(
+        root,
+        &json!({
+            "schema": "codepuppy.catalog.snapshot.v1", "sequence": sequence, "publishedAt": published,
+            "expires": expires, "keyId": root.key_id.as_str(),
+            "entries": {
+                "trust": { "sha256": trust.digest().to_hex(), "sequence": 1 },
+                "advisories": { "sha256": advisories.digest().to_hex(), "sequence": sequence },
+                "stable": { "sha256": metadata.digest().to_hex(), "sequence": sequence },
+            },
+        }),
+    );
     CatalogCandidate {
         channel: ReleaseChannel::Stable,
         trust: Some(trust.clone()),
         snapshot,
         advisories,
         metadata,
-        payload: SignedDocument { signature_hex: signature(&key.public, &payload), body: payload },
+        payload: SignedDocument { signature_hex: signature(&root.public_key_hex, &payload), body: payload },
     }
 }
 
 #[test]
 fn a_signed_catalog_that_rolls_back_is_refused_and_the_last_known_good_stays() {
-    let key = Key::named("catalog-key");
-    let trust = key.sign(&json!({
-        "schema": "codepuppy.catalog.trust.v1", "sequence": 1, "publishedAt": T0, "expiresAt": T0 + 10 * DAY,
-        "keyId": key.id,
-        "keys": [{ "keyId": key.id, "publicKeyHex": key.public, "notBefore": T0 - DAY, "expiresAt": T0 + 30 * DAY, "revoked": false }],
-        "revokedTargets": [],
-    }));
-    let root = TrustRoot { key_id: SigningKeyId::new(key.id.clone()).unwrap(), public_key_hex: key.public.clone() };
-    let mut state = CatalogTrustState::new(vec![root]);
+    let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap();
+    let trust = sign(
+        &root,
+        &json!({
+            "schema": "codepuppy.catalog.trust.v1", "sequence": 1, "publishedAt": iso(T0), "expires": iso(T0 + 10 * DAY),
+            "keyId": root.key_id.as_str(),
+            "keys": [{
+                "keyId": root.key_id.as_str(), "publicKey": BUILTIN_CATALOG_KEY, "status": "active",
+                "notBefore": iso(T0 - DAY), "notAfter": iso(T0 + 30 * DAY),
+            }],
+            "revokedTargets": [],
+        }),
+    );
+    let mut state = CatalogTrustState::new(vec![root.clone()]);
     let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(T0));
     let store = AcceptingStore;
 
-    let newer = publication(&key, &trust, 2, "2026-07-05.9");
+    let newer = publication(&root, &trust, 2, "2026-07-05.9");
     let committed = state.advance(&newer, &clock, &FakeEd25519, &store).unwrap();
-    let rollback = publication(&key, &trust, 1, "2026-07-01.1");
+    let rollback = publication(&root, &trust, 1, "2026-07-01.1");
     let refused = state.advance(&rollback, &clock, &FakeEd25519, &store).unwrap_err();
     assert!(matches!(refused, CatalogTrustError::RollbackDetected { committed: 2, candidate: 1, .. }), "{refused:?}");
     let lkg = state.last_known_good(ReleaseChannel::Stable, &clock, &FakeEd25519).unwrap();
     assert_eq!(lkg.payload_digest(), committed.payload_digest(), "the committed catalog stays in force");
 
     // A forged signature never gets as far as the sequence check.
-    let mut forged = publication(&key, &trust, 3, "2026-07-06.1");
+    let mut forged = publication(&root, &trust, 3, "2026-07-06.1");
     forged.snapshot.signature_hex = "0".repeat(64);
     assert!(state.advance(&forged, &clock, &FakeEd25519, &store).is_err());
 }

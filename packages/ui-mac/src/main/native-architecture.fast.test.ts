@@ -1091,7 +1091,7 @@ test.if(hasRealWorkspace)("impact: a public signature change of the settings wri
   for (const expected of ["codepuppy-settings", "codepuppy-storage", "settings_golden", "storage_durability", "multi_window_settings", "port_swap"]) {
     expect(targets).toContain(expected)
   }
-  for (const unrelated of ["t00_baseline", "channel_isolation", "wave1_engine_security"]) expect(targets).not.toContain(unrelated)
+  for (const unrelated of ["t00_baseline", "channel_isolation", "codepuppy-session"]) expect(targets).not.toContain(unrelated)
   expect(impact.tests.find(item => item.target === "settings_golden")?.reasons).toEqual(["names contract UserSettingsV1"])
   expect(impact.fallback).toContain("cargo test -p codepuppy-settings")
   expect(impact.difference).toEqual([])

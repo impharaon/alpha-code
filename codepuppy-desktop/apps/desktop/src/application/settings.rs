@@ -730,8 +730,8 @@ mod tests {
     }
 
     impl PtySupervisor for Terminals {
-        fn open(&self, _: &ResourceLease, _: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
-            Err(PtyError::UnknownSession)
+        fn open(&self, lease: &ResourceLease, _: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
+            Ok(PtySessionHandle::from(lease))
         }
 
         fn write(&self, _: PtySessionHandle, _: &[u8]) -> Result<(), PtyError> {

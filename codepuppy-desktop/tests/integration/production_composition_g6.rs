@@ -62,6 +62,7 @@ use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, directory_identity, host_target};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::WorkspaceFsPorts;
@@ -243,6 +244,15 @@ fn conversation_send(run: &Run) -> Acquired {
 fn conversation_approval(run: &Run) -> Acquired {
     let host = &run.host;
     let session = SessionId::new("ses_g6").unwrap();
+    // A chat this host shows already: opening it reads nothing, so only the answer needs the engine.
+    let history = HistorySnapshot {
+        generation: EngineGeneration::new(1),
+        seq: EventSeq::new(1),
+        messages: Vec::new(),
+        execution: HistoryExecution::Idle,
+        inbox: Vec::new(),
+    };
+    host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
     let directory = host.chat(run.window).ok_or("no chat")?.directory;
     let facts = ApprovalFacts {
@@ -257,6 +267,8 @@ fn conversation_approval(run: &Run) -> Acquired {
     };
     let request = ApprovalRequestId::new("apr_g6").unwrap();
     host.approval_asked(request.clone(), session, facts, "cargo test").map_err(failed("no card"))?;
+    host.flush_background();
+    ensure(run.outside.engine.start_count() == 0, "the engine ran before the answer needed it")?;
     // The user answers the card the window shows.
     run.redraw();
     let decided = host.answer_approval(run.window, ApprovalAnswer::AllowAlways);

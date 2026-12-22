@@ -1,0 +1,392 @@
+{
+  "schema": 1,
+  "task": "T12",
+  "criteria": [
+    "AC-03",
+    "AC-12",
+    "AC-17"
+  ],
+  "ac03Status": "isolated-verified-pending-adr037-production-switch",
+  "codepuppyRevision": "8c02e4feeabf334c2173e65704c4a108f71a7986",
+  "upstream": {
+    "source": "anomalyco/opencode",
+    "revision": "adc701182843aa571988547015c31c3117d3b82f",
+    "crate": "opencode-ai",
+    "version": "0.1.1",
+    "features": [
+      "openai-compatible",
+      "anthropic",
+      "google"
+    ],
+    "packages": 73,
+    "packagesOutsideUpstreamLock": 0
+  },
+  "host": "darwin-arm64",
+  "transport": {
+    "kind": "loopback-tcp",
+    "protocol": "HTTP/1.1 with chunked SSE",
+    "client": "a Transport of the probe on tokio TcpStream that dials 127.0.0.1 only; ReqwestTransport was not used",
+    "sendsToOtherHosts": 0
+  },
+  "harness": {
+    "scripts/native-sdk-probe/capability-inventory.ts": "e04007752d4eb35e4c4824d3d279ad9ff4176293d50389b5409d01a5406b0b26",
+    "scripts/native-sdk-probe/loopback-endpoint.ts": "60bf89243bc0a3739e67f1d4788219bc01e7c616f8c876634188d3f9f9f971ef",
+    "scripts/native-sdk-probe/t12-client.rs": "8dcb7c2187e82d6320f52d1d53404b3b043b7df54e6ae3ecf9a753012b37631f",
+    "scripts/native-sdk-probe/verify-t12.ts": "1e5bac7fe2b2f7f33e1d93e54d198ac7877b40d80553e6f14ef4a0137c1e8569"
+  },
+  "scenarios": {
+    "platformGateway": {
+      "outboundRequests": 1,
+      "connections": 1,
+      "sdkSends": 1,
+      "rewrittenFrom": "http://provider.invalid/v1/chat/completions",
+      "credentialBeforeRewrite": false,
+      "credentialOnTheWire": true,
+      "authorization": "Bearer <redacted>",
+      "correlationId": "corr-t12-platform-0001",
+      "correlationIdOnTheWire": true,
+      "ambientKeyOnTheWire": false,
+      "request": "POST /v1/chat/completions",
+      "text": "I'll look up the weather in Paris for you.",
+      "events": [
+        "text-start",
+        "text-delta",
+        "tool-input-start",
+        "tool-input-delta",
+        "text-end",
+        "tool-input-end",
+        "tool-call",
+        "finish"
+      ],
+      "finish": "tool-calls",
+      "usage": {
+        "input": 566,
+        "output": 156,
+        "total": 722
+      },
+      "toolInputDeltas": 1,
+      "toolCalls": [
+        {
+          "name": "get_weather",
+          "input": {
+            "city": "Paris"
+          }
+        }
+      ],
+      "answer": "packages/ai/test/fixtures/recordings/vercel-native/continues-chat-muse-reasoning-and-tools.json#0"
+    },
+    "byok": {
+      "anthropic": {
+        "explicitKey": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "credentialHeader": "x-api-key",
+          "credentialOnTheWire": true,
+          "ambientKeyOnTheWire": false,
+          "request": "POST /v1/messages?beta=true",
+          "text": "ready",
+          "events": [
+            "text-start",
+            "text-delta",
+            "text-end",
+            "finish"
+          ],
+          "finish": "stop",
+          "usage": {
+            "input": 15,
+            "output": 4,
+            "total": 19
+          },
+          "answer": "packages/ai/test/fixtures/recordings/examples/providers/built-in.json#2"
+        },
+        "authNone": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "credentialOnTheWire": false,
+          "ambientKeyOnTheWire": false,
+          "headersNamingACredential": []
+        },
+        "status429": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "status": 429,
+          "retryable": true,
+          "retryAfterMs": 1000,
+          "watchedMs": 1500
+        },
+        "status503": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "status": 503,
+          "retryable": true,
+          "retryAfterMs": null,
+          "watchedMs": 1500
+        }
+      },
+      "google": {
+        "explicitKey": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "credentialHeader": "x-goog-api-key",
+          "credentialOnTheWire": true,
+          "ambientKeyOnTheWire": false,
+          "request": "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+          "text": "ready",
+          "events": [
+            "text-start",
+            "text-delta",
+            "text-end",
+            "finish"
+          ],
+          "finish": "stop",
+          "usage": {
+            "input": 9,
+            "output": 1,
+            "total": 10
+          },
+          "answer": "packages/ai/test/fixtures/recordings/examples/providers/built-in.json#3"
+        },
+        "authNone": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "credentialOnTheWire": false,
+          "ambientKeyOnTheWire": false,
+          "headersNamingACredential": []
+        },
+        "status429": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "status": 429,
+          "retryable": true,
+          "retryAfterMs": 1000,
+          "watchedMs": 1500
+        },
+        "status503": {
+          "outboundRequests": 1,
+          "connections": 1,
+          "sdkSends": 1,
+          "status": 503,
+          "retryable": true,
+          "retryAfterMs": null,
+          "watchedMs": 1500
+        }
+      }
+    },
+    "customEndpoint": {
+      "outboundRequests": 1,
+      "connections": 1,
+      "sdkSends": 1,
+      "providerId": "my-lab",
+      "authorization": "Bearer <redacted>",
+      "credentialOnTheWire": true,
+      "ambientKeyOnTheWire": false,
+      "request": "POST /lab/v1/chat/completions",
+      "text": "Hello!",
+      "events": [
+        "text-start",
+        "text-delta",
+        "text-end",
+        "finish"
+      ],
+      "finish": "stop",
+      "usage": {
+        "input": 25,
+        "output": 3,
+        "total": 28
+      },
+      "answer": "packages/ai/test/fixtures/recordings/deepinfra-chat/deepinfra-llama-3-3-70b-text.json#0"
+    },
+    "cancellation": {
+      "midStream": {
+        "outboundRequests": 1,
+        "connections": 1,
+        "sdkSends": 1,
+        "textBeforeCancel": "I'll look up the weather in Paris for you.",
+        "chunk2Sent": false,
+        "serverObservedDisconnectBeforeChunk2": true,
+        "leakedSockets": 0,
+        "leakedTasks": 0
+      },
+      "beforeHeaders": {
+        "outboundRequests": 1,
+        "connections": 1,
+        "sdkSends": 1,
+        "serverObservedDisconnectBeforeHeaders": true,
+        "leakedSockets": 0,
+        "leakedTasks": 0
+      }
+    },
+    "reversal": {
+      "engineNativeRegistered": false,
+      "engineNativeManifests": 0,
+      "nativeReferences": 0,
+      "modelPath": "TypeScript @opencode/ai",
+      "callSite": [
+        "packages/core/src/session/runner/step.ts:110",
+        "packages/core/src/effect/app-node-platform.ts:27"
+      ],
+      "proof": {
+        "test": "foundation_proof_c5",
+        "passed": 4,
+        "engine": "from source on Bun, started by the desktop's production composition"
+      },
+      "engineStarts": 1,
+      "promptsSent": 3,
+      "turnRequests": 3,
+      "titleRequests": 1,
+      "outboundRequestsPerTurn": 1,
+      "duplicateTurnRequests": 0,
+      "undoingAnActiveNativeLayer": "not testable: there is no native layer to undo. The gate for that belongs to the switch (ADR-037#switch)."
+    }
+  },
+  "controls": {
+    "twoCalls": {
+      "shows": "the endpoint counts a second send",
+      "outboundRequests": 2,
+      "connections": 2,
+      "sdkSends": 2
+    },
+    "keyFromEnvironment": {
+      "shows": "a key of the environment is recognised on the wire; from_env() without a key sends it",
+      "outboundRequests": 1,
+      "connections": 1,
+      "sdkSends": 1,
+      "ambientKeyOnTheWire": true
+    },
+    "heldWithoutCancel": {
+      "shows": "a stream nobody drops stays connected and is read to its end",
+      "outboundRequests": 1,
+      "connections": 1,
+      "sdkSends": 1,
+      "serverObservedDisconnect": false,
+      "chunk2Sent": true,
+      "finish": "tool-calls"
+    }
+  },
+  "capabilityInventory": {
+    "rule": "ADR-037#switch",
+    "todayAt": "8c02e4feeabf334c2173e65704c4a108f71a7986",
+    "targetAt": "adc701182843aa571988547015c31c3117d3b82f",
+    "switchAllowed": false,
+    "axes": {
+      "credentials": {
+        "question": "Does the Rust SDK get the same credential, and only that one?",
+        "today": [
+          "packages/ext/src/plugin.ts:460",
+          "packages/ext/src/platform-credential-header.ts:48"
+        ],
+        "target": [
+          "packages/ai-rs/crates/opencode-ai/src/transport/mod.rs:207",
+          "packages/ai-rs/crates/opencode-ai/src/provider.rs:236"
+        ],
+        "shownBy": [
+          "platformGateway",
+          "byok",
+          "customEndpoint"
+        ],
+        "open": "No bridge carries the http.request hook into an HttpMiddleware. from_env() reads the keys of the environment, so a bridge has to pass an explicit key or AuthSource::None on every call."
+      },
+      "toolRuntime": {
+        "question": "Do tools still run in the one tool runtime of the engine?",
+        "today": [
+          "packages/core/src/session/runner/step.ts:98"
+        ],
+        "target": [
+          "packages/core/src/session/runner/step.ts:132",
+          "packages/ai-rs/crates/opencode-ai/src/schema/events.rs:529",
+          "packages/ai-rs/crates/opencode-ai/src/client.rs:418"
+        ],
+        "shownBy": [
+          "platformGateway"
+        ],
+        "open": "The tool call arrives whole, but the request that carries a tool result back was not sent through the SDK. agent_loop would run tools in Rust and must stay unused."
+      },
+      "pluginHooks": {
+        "question": "Do model.request, http.request and http.response still run once for every request?",
+        "today": [
+          "packages/core/src/session/model-request.ts:342",
+          "packages/core/src/session/model-request.ts:377",
+          "packages/ext/src/plugin.ts:468"
+        ],
+        "target": [
+          "packages/core/src/session/runner/step.ts:146",
+          "packages/server/src/process.ts:118"
+        ],
+        "shownBy": [],
+        "open": "start(), the entry of the managed engine, takes no layer replacement, so there is no seam at which the hooks could meet the SDK. Nothing of this axis ran with the SDK."
+      },
+      "events": {
+        "question": "Does the engine read the stream events of the SDK?",
+        "today": [
+          "packages/core/src/session/runner/publish-llm-event.ts:97"
+        ],
+        "target": [
+          "packages/core/src/session/runner/publish-stream-event.ts:113",
+          "packages/ai-rs/crates/opencode-ai/src/schema/events.rs:503"
+        ],
+        "shownBy": [
+          "platformGateway",
+          "byok",
+          "customEndpoint"
+        ],
+        "open": "Text, tool input, tool call and usage events were seen in Rust. That their JSON equals the events the TypeScript publisher reads was not compared."
+      },
+      "persistence": {
+        "question": "Does one writer keep the messages, and can the next request replay them?",
+        "today": [
+          "packages/core/src/session/projector.ts:253"
+        ],
+        "target": [
+          "packages/core/src/session/projector.ts:282",
+          "packages/core/src/session/runner/to-llm-message.ts:189"
+        ],
+        "shownBy": [],
+        "open": "The engine stays the only writer. That provider metadata, such as the signature of a thinking block, survives the way through Rust and back was not shown."
+      },
+      "approvals": {
+        "question": "Is a tool still approved before it runs?",
+        "today": [
+          "packages/core/src/session/model-request.ts:422"
+        ],
+        "target": [
+          "packages/core/src/session/model-request.ts:615"
+        ],
+        "shownBy": [],
+        "open": "Approval sits before executeTool, outside the SDK. A turn with an approval was not run with the SDK behind it."
+      }
+    },
+    "prerequisites": [
+      {
+        "rule": "ADR-037#switch",
+        "needs": "An Issue, a decision and a change of its own, with a gate at the user's entry that turns red when the switch is undone."
+      },
+      {
+        "rule": "ADR-048#sovereignty",
+        "needs": "The proofs of these authorities pass with the native layer in place.",
+        "authorities": [
+          "l1r-platform-credential-header",
+          "l1r-output-caps",
+          "provider-allowlist"
+        ]
+      },
+      {
+        "rule": "ADR-061#rust",
+        "needs": "codepuppy-engine-native is registered with its package, manifest and loader before it is created."
+      }
+    ]
+  },
+  "notVerified": [
+    "Production does not use the Rust SDK. No route of this receipt went through the managed engine, a Node-API module or the user's Send.",
+    "Windows, the packaged application and a real provider or gateway on the network",
+    "ReqwestTransport, TLS, proxies and redirects",
+    "The request that returns a tool result, OpenAI Responses, WebSocket, Bedrock and Vertex",
+    "Equality of the Rust and TypeScript request and event JSON"
+  ]
+}

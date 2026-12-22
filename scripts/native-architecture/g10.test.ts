@@ -83,7 +83,7 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
   const engine = (path: string) => `${ENGINE_DIRECTORY}/${path}`
   const refused: [string, string, string?][] = [
     ["an Electron archive", "Contents/Resources/app.asar"],
-    ["an Electron archive", "Contents/Resources/app.asar.unpacked/node.node"],
+    ["has no place", "Contents/Resources/app.asar.unpacked/node.node"],
     ["an Electron runtime", "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework"],
     ["an Electron runtime", "Contents/Frameworks/Squirrel.framework/Squirrel"],
     ["a Chromium runtime", "Contents/Frameworks/icudtl.dat"],
@@ -158,7 +158,7 @@ test("the bill names every crate and file, and depends on them alone", () => {
   expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
   expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
   expect(checkSbom(bill, { ...input, runtime: { ...runtime, files: [...runtime.files, { path: "more.js", bytes: 1, sha256: "0".repeat(64) }] } })).toEqual([expect.stringContaining("more.js")])
-  expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "."/, `checksum = "`) })).toHaveLength(1)
+  expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
 })
 
 test("the updater of today reads the feed and would fetch the archive", () => {

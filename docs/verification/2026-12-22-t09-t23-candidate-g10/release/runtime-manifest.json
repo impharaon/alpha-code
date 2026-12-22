@@ -1,0 +1,248 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "306c17cc0c6389d353e02d053a28bf0fbc91a7cd",
+  "node": "22.22.3",
+  "engine": "2.2.5",
+  "files": [
+    {
+      "path": "assets/@ff-labs/fff-bin-darwin-arm64/libfff_c.dylib",
+      "bytes": 9660064,
+      "sha256": "f5034b5d03ef088e12cb61929996f8f568d1873140675dbe859e7c613a6cbc13"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/LICENSE",
+      "bytes": 3326,
+      "sha256": "a3d60eaf32d2fb09c9d82ef39f14bd6e2c0f3ca7de30daa827486c0d6f8b6e9f"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/README.md",
+      "bytes": 91,
+      "sha256": "1c63fdded8b2b8b1b93e4f5581fbfdebc79ebad1d46afe8cfb14ddf3852efcb7"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/eventEmitter2.js",
+      "bytes": 1600,
+      "sha256": "f1c14613aa90c10def4ca7238329270871997eb26f919f7074dc25533e3e75dd"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/index.js",
+      "bytes": 2008,
+      "sha256": "c1b82c92c4c63aaa8e8441fc5a291c4727cd3f3550666d2fec7250e0f6d4b173"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/interfaces.js",
+      "bytes": 233,
+      "sha256": "56e4173f09aad26173f9d4c79800fda0b808c34424f987ef8d671cc931119a0a"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/terminal.js",
+      "bytes": 7454,
+      "sha256": "5ed5cd66a766afba4a04093284e999f8516d41936501839055800b10eca5d304"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/types.js",
+      "bytes": 228,
+      "sha256": "408bf8287717b6322cc380ea66caf1b5e366dcf697707ae2f3cc454e08f3b151"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/unixTerminal.js",
+      "bytes": 13734,
+      "sha256": "c3bb8dfceb9f99a5d7003041c0aff243eaa60f062538c88fc452c59ae516e74c"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/lib/utils.js",
+      "bytes": 1542,
+      "sha256": "6981b69ce5b162393f59f3a541f0e188b9e70bb8300786d1d6be83a231eac7ca"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/package.json",
+      "bytes": 375,
+      "sha256": "bbb0c2fa7bf69fa3bc8c34d0ffadcf5aed38cabcd2c4c09705192aeee51f0d52"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/prebuilds/darwin-arm64/pty.node",
+      "bytes": 86904,
+      "sha256": "30ac36647725b2402585781c8e81be39d76962bf79d03620a9763539d0fdbec8"
+    },
+    {
+      "path": "assets/@lydell/node-pty-darwin-arm64/prebuilds/darwin-arm64/spawn-helper",
+      "bytes": 50480,
+      "sha256": "2ee9dcf5337b78a258f20ed2872265ea5f7849eb82fc49a8e9d75e958168ae46"
+    },
+    {
+      "path": "assets/@opencode/ui/audio/bip-bop-01.mp3",
+      "bytes": 4574,
+      "sha256": "129765d4203f92ecb36ba17553b037ebf4daf28ebb56013b3896d3e7e36f2d74"
+    },
+    {
+      "path": "assets/@opencode/ui/audio/bip-bop-03.mp3",
+      "bytes": 4186,
+      "sha256": "82b992e5dc5cfdc4d7206e0cd12d3132fa76ae30f8af51ec4cc216ba15f1afcd"
+    },
+    {
+      "path": "assets/@opencode/ui/audio/nope-03.mp3",
+      "bytes": 3820,
+      "sha256": "9832805f84dcdb4a8ccb46a98cc75def72b52509610837938ed8343b2537df0c"
+    },
+    {
+      "path": "assets/@opencode/ui/audio/staplebops-06.mp3",
+      "bytes": 4971,
+      "sha256": "eb87d63312ac11b1ceb1a8b348057dfe4d1166d5a85dc79778fe69d458f4c097"
+    },
+    {
+      "path": "assets/@opencode/ui/audio/yup-01.mp3",
+      "bytes": 4418,
+      "sha256": "b227d0516dfa1eda3b250635cce19e040af3f9cee443a8bb4b5a80990bca3f58"
+    },
+    {
+      "path": "assets/@opentui/core-darwin-arm64/libopentui.dylib",
+      "bytes": 6591344,
+      "sha256": "410cf0cdde8090abeb48d3a99b822ccf10d47a5e8d7653446ee03550a9742dc7"
+    },
+    {
+      "path": "assets/@opentui/core/assets/javascript/highlights.scm",
+      "bytes": 2863,
+      "sha256": "c90e849891a3c8698992e10efdeaff7e7a8f98da47f941489566cb9e60f639b5"
+    },
+    {
+      "path": "assets/@opentui/core/assets/javascript/tree-sitter-javascript.wasm",
+      "bytes": 411770,
+      "sha256": "5fb488d0cabb4775a594bab85682de5ad6ce83c0d6ac997a9f82dd084d571240"
+    },
+    {
+      "path": "assets/@opentui/core/assets/markdown/highlights.scm",
+      "bytes": 3444,
+      "sha256": "f3b02df1a9213cfecfb6936bce8db2f777edd523fc23ed890695e6cb4552d556"
+    },
+    {
+      "path": "assets/@opentui/core/assets/markdown/injections.scm",
+      "bytes": 815,
+      "sha256": "a2bf8c052454acbe765970a4ad2706c60cad7b62a762b927e28f60af1a0ef516"
+    },
+    {
+      "path": "assets/@opentui/core/assets/markdown/tree-sitter-markdown.wasm",
+      "bytes": 421534,
+      "sha256": "3e13182f21373634c40653f170e6f2d2790914eb2c243927086d79023c534f7a"
+    },
+    {
+      "path": "assets/@opentui/core/assets/markdown_inline/highlights.scm",
+      "bytes": 2149,
+      "sha256": "ca9a109ddd21c5ffdc6b84f00c0a4b2eeb55ae36a0b8eeb9b02348269c5acd22"
+    },
+    {
+      "path": "assets/@opentui/core/assets/markdown_inline/tree-sitter-markdown_inline.wasm",
+      "bytes": 426020,
+      "sha256": "9bbd71a70a23f6d0193bb162a72eecf2a2bd9ce76910d7ad3da9c5f80f122671"
+    },
+    {
+      "path": "assets/@opentui/core/assets/typescript/highlights.scm",
+      "bytes": 9832,
+      "sha256": "8e823819058d480c450ca4ef377a05675f6ed6f7c0460a69b972cdbe940c0893"
+    },
+    {
+      "path": "assets/@opentui/core/assets/typescript/tree-sitter-typescript.wasm",
+      "bytes": 1413849,
+      "sha256": "778025db5a8be0e70f8ccc3671e486dfeddd048c25d9e8a70c26de2e1bf6f97d"
+    },
+    {
+      "path": "assets/@opentui/core/assets/typescriptreact/highlights.scm",
+      "bytes": 13049,
+      "sha256": "a5c4f80e3877362ede003c734f26539a7f603ef51945494d226bf4a46ce260d1"
+    },
+    {
+      "path": "assets/@opentui/core/assets/typescriptreact/tree-sitter-tsx.wasm",
+      "bytes": 1445638,
+      "sha256": "79e5da75ea62855a0cd67177685f0164eac87d5f630b3cbe1e0a099751ad30f8"
+    },
+    {
+      "path": "assets/@opentui/core/assets/zig/highlights.scm",
+      "bytes": 3479,
+      "sha256": "f2232f0fde717543e4541cec871dd8633cb9bc6b5d1686a56b2d469c1dd9e6b6"
+    },
+    {
+      "path": "assets/@opentui/core/assets/zig/tree-sitter-zig.wasm",
+      "bytes": 691726,
+      "sha256": "54b3b83dd9c62da5815f06132bc3fc914d9dcc780370b32416446a0b7969e8c6"
+    },
+    {
+      "path": "assets/@opentui/core/parser.worker.js",
+      "bytes": 172869,
+      "sha256": "4fb9e5b49cfe515d3a862a59798011bb66982f72a04aeeba67e4545d8a74d9c3"
+    },
+    {
+      "path": "assets/@parcel/watcher-darwin-arm64/watcher.node",
+      "bytes": 342608,
+      "sha256": "ea31618e251be57fdf7a8160bc2cb57d3131a430287681de2d321bbc3679e777"
+    },
+    {
+      "path": "assets/@silvia-odwyer/photon-node/photon_rs_bg.wasm",
+      "bytes": 1881634,
+      "sha256": "10468181565c56004c867f3a4af96f89a0ef5a63a72f2b5fb12c1f1992a3615c"
+    },
+    {
+      "path": "assets/@yuuang/ffi-rs-darwin-arm64/ffi-rs.darwin-arm64.node",
+      "bytes": 705384,
+      "sha256": "47b518f1ee334248b7bd7ce1d0788e9d9a0b8c759056b600e9d04da16fa542bc"
+    },
+    {
+      "path": "assets/opencode-pty/opencode-pty",
+      "bytes": 2563856,
+      "sha256": "a274eedcbaed5e38da8f9ed5c2db4a67ee361f03dc54841e18579e57437b114d"
+    },
+    {
+      "path": "assets/web-tree-sitter/tree-sitter.wasm",
+      "bytes": 205488,
+      "sha256": "f38dcc4b43b818f9a0785bc1c6d5611a75ac4cdd428ff3f02757c34ca4e46d7f"
+    },
+    {
+      "path": "codepuppy-ext/bundled-tools.json",
+      "bytes": 1631,
+      "sha256": "689e6e01150c44c790e5d2f140df540b9c5918bfbb7fda895ab6b121d7eaaa7c"
+    },
+    {
+      "path": "codepuppy-ext/photon_rs_bg-bq08arze.wasm",
+      "bytes": 1881634,
+      "sha256": "10468181565c56004c867f3a4af96f89a0ef5a63a72f2b5fb12c1f1992a3615c"
+    },
+    {
+      "path": "codepuppy-ext/server.js",
+      "bytes": 3657037,
+      "sha256": "814dd50d70f8d59cbd9e34f8409f8bb2d57698f6e417305b76ad626e9aae0976"
+    },
+    {
+      "path": "codepuppy-fence/codepuppy_fence.node",
+      "bytes": 175232,
+      "sha256": "7b82130782ee25fdfb1576c6538ad08d0f1ea43b540424cd9a9e0fa80bc01a09"
+    },
+    {
+      "path": "engine.mjs",
+      "bytes": 15827361,
+      "sha256": "bf2ec0b65985f095b4b49a5ad0aaf1694970ed7bd9d5bdf81b0379d41883c9aa"
+    },
+    {
+      "path": "execution-file-worker.js",
+      "bytes": 844464,
+      "sha256": "58a9ba77ed129f46b64d22849fff31f38dc39ad8169b8825c5f74ca469cc07f3"
+    },
+    {
+      "path": "node/LICENSE",
+      "bytes": 145485,
+      "sha256": "c738ae413cf561f174e34f6961f8ca458aae2369a73640dda6234c629b98bcc4"
+    },
+    {
+      "path": "node/bin/node",
+      "bytes": 112915776,
+      "sha256": "5d9d3872911e2340a43b707962e68143de8a4e8d54628845c0c4f2de1fb7cd5c"
+    },
+    {
+      "path": "office-mcp/tools.json",
+      "bytes": 20,
+      "sha256": "8b6787eea2b97aa101c3fcb4ba617e7d7490272855dc9502f8a0be238e1aa2a6"
+    },
+    {
+      "path": "sidecar.js",
+      "bytes": 3028023,
+      "sha256": "e440cf78dff9321bffc042d8b9435ada971cdc064991b1273eddd735e3b7fe74"
+    }
+  ]
+}

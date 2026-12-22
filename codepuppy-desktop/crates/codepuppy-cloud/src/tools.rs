@@ -7,10 +7,11 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, ProjectId, RequestId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
+use crate::envelope;
 use crate::limits::CheckedLimits;
 use crate::video_archive::VideoSource;
 use crate::{DomainError, limits::PayloadRejection};
@@ -249,10 +250,24 @@ pub struct UploadIntent {
     pub byte_size: u64,
 }
 
-/// Upload consents the user gave, each bound to one account epoch and one file digest.
+impl UploadIntent {
+    /// Refuses `bytes` that are no longer the file this upload was planned and agreed for.
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), DomainError> {
+        let same_size = u64::try_from(bytes.len()).is_ok_and(|size| size == self.byte_size);
+        if same_size && Sha256Digest::hash_bytes(bytes) == self.digest {
+            Ok(())
+        } else {
+            Err(DomainError::UploadChanged)
+        }
+    }
+}
+
+/// What the user agreed to send to the cloud: single files by digest, and the projects whose tasks
+/// may be dispatched (ADR-021#data). Each consent is bound to one account epoch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UploadConsentLedger {
     granted: BTreeSet<(AccountEpoch, Sha256Digest)>,
+    projects: BTreeSet<(AccountEpoch, ProjectId)>,
 }
 
 impl UploadConsentLedger {
@@ -265,13 +280,23 @@ impl UploadConsentLedger {
         self.granted.insert((epoch, digest));
     }
 
+    /// Records that the user agreed to dispatch tasks of `project` under `epoch`.
+    pub fn grant_project(&mut self, epoch: AccountEpoch, project: ProjectId) {
+        self.projects.insert((epoch, project));
+    }
+
     /// Forgets every consent given under another epoch.
     pub fn retain_epoch(&mut self, epoch: AccountEpoch) {
         self.granted.retain(|(granted, _)| *granted == epoch);
+        self.projects.retain(|(granted, _)| *granted == epoch);
     }
 
     pub fn covers(&self, epoch: AccountEpoch, digest: &Sha256Digest) -> bool {
         self.granted.contains(&(epoch, *digest))
+    }
+
+    pub fn covers_project(&self, epoch: AccountEpoch, project: &ProjectId) -> bool {
+        self.projects.contains(&(epoch, project.clone()))
     }
 }
 
@@ -289,12 +314,25 @@ pub struct CloudToolCall {
     pub video: Option<VideoSource>,
     /// The wall-clock budget a dispatched job asks for.
     pub wall_clock_s: Option<u64>,
+    /// The project the user explicitly dispatches a task of; its first dispatch needs consent.
+    pub project: Option<ProjectId>,
+    /// The kind of work an account status call asks the admission of.
+    pub task: Option<String>,
 }
 
 impl CloudToolCall {
     /// A call with only a body.
     pub fn new(tool: FirstPartyCloudTool, body: impl Into<Vec<u8>>) -> Self {
-        Self { tool, body: body.into(), uploads: Vec::new(), job: None, video: None, wall_clock_s: None }
+        Self {
+            tool,
+            body: body.into(),
+            uploads: Vec::new(),
+            job: None,
+            video: None,
+            wall_clock_s: None,
+            project: None,
+            task: None,
+        }
     }
 
     fn well_formed(&self) -> bool {
@@ -307,8 +345,10 @@ impl CloudToolCall {
             (Some(_), _) => false,
             (None, _) => true,
         };
-        let budget_ok = self.wall_clock_s.is_none() || self.tool == FirstPartyCloudTool::Dispatch;
-        job_ok && video_ok && budget_ok
+        let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
+        let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
+        job_ok && video_ok && dispatch_ok && task_ok
     }
 }
 
@@ -422,7 +462,8 @@ impl<'a> CloudRequestPlanner<'a> {
     }
 
     /// Plans one tool call under `epoch` as request `request_id`. Tools always use the
-    /// platform credential.
+    /// platform credential. A dispatched task is checked and completed here, so none leaves
+    /// without the ADR-021 checks.
     pub fn plan_tool_call(
         &self,
         epoch: AccountEpoch,
@@ -435,6 +476,14 @@ impl<'a> CloudRequestPlanner<'a> {
         if let Some(seconds) = call.wall_clock_s {
             self.limits.check_job_wall_clock(seconds)?;
         }
+        if call.project.as_ref().is_some_and(|project| !self.consents.covers_project(epoch, project)) {
+            return Err(DomainError::ProjectConsentMissing);
+        }
+        let body = if call.tool == FirstPartyCloudTool::Dispatch {
+            envelope::seal(&call.body, &IdempotencyKey::for_request(&request_id))?
+        } else {
+            call.body.clone()
+        };
         self.plan(RequestSpec {
             epoch,
             request_id,
@@ -442,8 +491,8 @@ impl<'a> CloudRequestPlanner<'a> {
             auth: CloudAuthMode::PlatformAccess,
             tool: Some(call.tool),
             job: call.job.clone(),
-            query: Vec::new(),
-            body: call.body.clone(),
+            query: call.task.iter().map(|task| ("task", task.clone())).collect(),
+            body,
             uploads: call.uploads.clone(),
         })
     }

@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, MessageId, RequestId, SessionId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
 use crate::limits::PayloadRejection;
 use crate::tools::{CloudRequestPlanner, CloudRoute, DirectCloudHttpRequest, RequestSpec};
 use crate::{CloudStoragePorts, DomainError};
@@ -80,6 +81,35 @@ pub fn classify_archive_response(status: Option<u16>, retry_after_s: Option<u64>
 pub enum CursorStep {
     Advanced,
     Unchanged,
+}
+
+/// What became of a turn handed to the archive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveTurnOutcome {
+    /// Sent before, or completed before the archive was enabled; nothing was sent.
+    NotDue,
+    /// The upload's answer; only a final one moved the cursor.
+    Sent(ArchiveResponseClass),
+}
+
+/// How the transport's answer to an upload counts. What never left this machine is not a final
+/// answer, so its turn is kept.
+fn classify_upload(answer: &Result<CloudAnswer, MutationFailure<CloudFailure>>) -> ArchiveResponseClass {
+    let status = match answer {
+        Ok(_) => Some(200),
+        Err(MutationFailure::Definite { error }) => match error {
+            CloudFailure::Unauthorized => Some(401),
+            CloudFailure::PaymentRequired => Some(402),
+            CloudFailure::Forbidden => Some(403),
+            CloudFailure::NotFound => Some(404),
+            CloudFailure::Conflict => Some(409),
+            CloudFailure::RateLimited => Some(429),
+            CloudFailure::InvalidRequest { .. } => Some(400),
+            CloudFailure::ContractIncompatible => None,
+        },
+        Err(MutationFailure::Ambiguous { .. }) => None,
+    };
+    classify_archive_response(status, None)
 }
 
 /// One message of an archived turn.
@@ -349,4 +379,32 @@ fn byte_len(text: &str) -> u64 {
 
 fn byte_len_bytes(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+impl CloudJobService {
+    /// Uploads a completed turn of `account` once. The cursor is opened first, so a turn it
+    /// already covers is not sent, and it is not moved by an answer that arrives after the account
+    /// changed.
+    pub fn archive_turn(
+        &self,
+        account: &AccountId,
+        turn: &ChatArchiveTurn,
+        completed_at: UtcTimestamp,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<ArchiveTurnOutcome, DomainError> {
+        let epoch = ctx.account.current_epoch();
+        let mut archive = ChatArchiveCoordinator::open(ctx.storage, Some(account), ctx.clock)?;
+        let assistant = &turn.assistant.message_id;
+        if !archive.should_upload(&turn.session, assistant, completed_at) {
+            return Ok(ArchiveTurnOutcome::NotDue);
+        }
+        let request = archive.plan_upload(planner, epoch, ctx.ids.mint_request_id()?, turn)?;
+        let class = classify_upload(&ctx.transport.send(&request));
+        if ctx.account.current_epoch() != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        archive.settle_upload(&turn.session, assistant, class, ctx.storage)?;
+        Ok(ArchiveTurnOutcome::Sent(class))
+    }
 }

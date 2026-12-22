@@ -76,13 +76,13 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
     let mut consents = UploadConsentLedger::new();
     consents.grant(epoch(1), clip().digest);
     let planner = CloudRequestPlanner::new(&limits, &consents);
-    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
     let outcome = jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
     assert!(matches!(outcome, DispatchOutcome::Accepted { .. }));
 
     let mut recovery = VideoCloudRecovery::new(8);
-    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     let resumable = recovery.resumable(&restarted, epoch(1));
     assert_eq!(resumable.len(), 1);
     assert_eq!((resumable[0].job.clone(), resumable[0].source), (job("job_video"), clip()));
@@ -91,12 +91,12 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
     let mismatched = VIDEO_RESULT.replace("\"end_ms\": 3000", "\"end_ms\": 1000");
     assert_eq!(
-        recovery.complete(&mut restarted, &job("job_video"), mismatched.as_bytes(), &h.ctx()),
+        recovery.complete(&restarted, &job("job_video"), mismatched.as_bytes(), &h.ctx()),
         Err(DomainError::ContractIncompatible)
     );
     assert_eq!(restarted.runs().len(), 1, "a result for another range does not settle the run");
 
-    let transcript = recovery.complete(&mut restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
+    let transcript = recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     assert!(restarted.runs().is_empty());
     assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::UseCached(transcript));
@@ -111,17 +111,17 @@ fn another_accounts_video_job_is_never_resumed() {
     let mut consents = UploadConsentLedger::new();
     consents.grant(epoch(1), clip().digest);
     let planner = CloudRequestPlanner::new(&limits, &consents);
-    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
     jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
     h.account.switch_to(2);
     let mut recovery = VideoCloudRecovery::new(1);
-    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     restarted.recover_on_startup(&h.ctx());
     assert!(recovery.resumable(&restarted, epoch(2)).is_empty());
     assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch);
     assert_eq!(
-        recovery.complete(&mut restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
+        recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
         Err(DomainError::StaleEpoch)
     );
     assert!(recovery.cached(epoch(1), &clip()).is_none());
@@ -142,7 +142,7 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
     let mut consents = UploadConsentLedger::new();
     consents.grant(epoch(1), clip().digest);
     let planner = CloudRequestPlanner::new(&limits, &consents);
-    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     // The submission and the lookup after it both time out: the platform may hold the request.
     h.transport.answer(ambiguous_timeout());
     h.transport.find(ReconcileFinding::Unreachable { cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout });
@@ -157,7 +157,7 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
 
     let recovery = VideoCloudRecovery::new(8);
     assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), reconcile, "asking again never mints a billable request");
-    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, epoch(1), &clip()), reconcile, "nor after a restart");
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
     assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
@@ -219,11 +219,11 @@ fn a_transcript_is_only_served_to_the_account_that_paid_for_it() {
     let mut consents = UploadConsentLedger::new();
     consents.grant(epoch(1), clip().digest);
     let planner = CloudRequestPlanner::new(&limits, &consents);
-    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
     jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
     let mut recovery = VideoCloudRecovery::new(8);
-    let transcript = recovery.complete(&mut jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
+    let transcript = recovery.complete(&jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
 
     assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), VideoPlan::UseCached(transcript.clone()));
     assert_eq!(
@@ -488,4 +488,124 @@ fn ledger_pages_decode_into_integer_money_and_page_by_sequence() {
         decode_ledger_page(LEDGER_PAGE.as_bytes(), &cursor, 3, cny, account.as_ref()),
         Err(DomainError::StaleEpoch)
     );
+}
+
+/// `value` of `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json`.
+const VIDEO_JOB_RESULT: &str = r#"{
+  "schema_version": 1,
+  "model": "gemini",
+  "model_revision": "a1d9bb3c1e8bbe73bc0454fd7e4016d4e8c5124e5d8b26b3ca7b2e3196b84b89",
+  "source_range": { "start_ms": 0, "end_ms": 3000 },
+  "usage": { "input_tokens": 0, "output_tokens": 0 },
+  "response": { "kind": "inline", "text": "仅用于平台 wire 序列化校验" }
+}"#;
+
+fn video_status(phase: &str, result: &str) -> Vec<u8> {
+    format!(
+        r#"{{"schema_version":1,"job_id":"job_video","status":"{phase}","progress":{{"phase":"{phase}"}},"artifact_ids":[],"result":{result},"error":null}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_video_job_that_outlived_the_app_is_followed_to_its_transcript_and_never_paid_for_twice() {
+    use crate::video_archive::VideoAnswer;
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    let clip_bytes = b"clip.mp4";
+    let mut call = video_call(clip());
+    call.uploads[0].byte_size = u64::try_from(clip_bytes.len()).unwrap();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let before = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(before.ask_video(&call, b"other footage", &planner, &h.ctx()), Err(DomainError::UploadChanged));
+    assert_eq!(h.transport.send_count(), 0, "a clip that changed is not uploaded");
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    let running = VideoAnswer::Running { job: job("job_video") };
+    assert_eq!(before.ask_video(&call, clip_bytes, &planner, &h.ctx()).unwrap(), running);
+
+    // The app starts again while the job runs.
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    jobs.recover_on_startup(&h.ctx());
+    assert_eq!(jobs.ask_video(&call, clip_bytes, &planner, &h.ctx()).unwrap(), running);
+    // A finished answer kept as an artifact cannot be read here: the run stays, and says so.
+    let elsewhere = VIDEO_JOB_RESULT.replace(
+        r#""kind": "inline", "text": "仅用于平台 wire 序列化校验""#,
+        r#""kind": "artifact", "artifact_id": "art_job_video_0_deadbeef""#,
+    );
+    assert_eq!(
+        jobs.record_status(&video_status("completed", &elsewhere), &h.ctx()),
+        Err(DomainError::ResultInArtifact { artifact_id: String::from("art_job_video_0_deadbeef") })
+    );
+    assert_eq!(jobs.runs().len(), 1);
+
+    jobs.record_status(&video_status("completed", VIDEO_JOB_RESULT), &h.ctx()).unwrap();
+    let transcript = jobs.transcript(epoch(1), &clip()).unwrap();
+    assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
+    let again = jobs.ask_video(&call, clip_bytes, &planner, &h.ctx()).unwrap();
+    assert_eq!(again, VideoAnswer::Transcript(transcript));
+    assert_eq!((h.transport.send_count(), jobs.runs().len()), (1, 0));
+
+    h.account.switch_to(2);
+    jobs.apply(crate::Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
+    assert_eq!(jobs.transcript(epoch(1), &clip()), None, "an earlier account's transcript is dropped");
+}
+
+#[test]
+fn keywords_are_read_with_the_archive_credential_and_belong_to_one_account() {
+    use crate::jobs::CloudFailure;
+    use codepuppy_contracts::primitives::MutationFailure;
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let body = || Ok(CloudAnswer::Body(KEYWORDS_RESPONSE.as_bytes().to_vec()));
+    assert_eq!(jobs.moderate(epoch(1), "合成词", None), ModerationVerdict::Clear, "nothing is blocked without a list");
+
+    h.transport.answer(body());
+    assert_eq!(jobs.sync_keywords(&planner, &h.ctx()), Ok(ModerationRefresh::Updated));
+    let sent = h.transport.sent(0);
+    assert_eq!((sent.route(), sent.auth()), (CloudRoute::ArchiveKeywords, CloudAuthMode::ArchiveAccess));
+    assert_ne!(jobs.moderate(epoch(1), "一个合成词", None), ModerationVerdict::Clear);
+    assert_eq!(jobs.moderate(epoch(2), "一个合成词", None), ModerationVerdict::Clear, "not another account's list");
+
+    h.transport.answer(ambiguous_timeout());
+    assert_eq!(jobs.sync_keywords(&planner, &h.ctx()), Ok(ModerationRefresh::Unavailable));
+    h.transport.answer(Ok(CloudAnswer::Body(b"{}".to_vec())));
+    assert_eq!(jobs.sync_keywords(&planner, &h.ctx()), Err(DomainError::ContractIncompatible));
+    assert!(jobs.moderation_keywords().is_some(), "no usable answer keeps the last list");
+    h.transport.answer(Err(MutationFailure::definite(CloudFailure::Unauthorized)));
+    assert_eq!(jobs.sync_keywords(&planner, &h.ctx()), Err(DomainError::Refused(CloudFailure::Unauthorized)));
+    assert_eq!(jobs.moderation_keywords(), None);
+
+    h.transport.switch_account_during_next_send();
+    h.transport.answer(body());
+    assert_eq!(jobs.sync_keywords(&planner, &h.ctx()), Err(DomainError::StaleEpoch));
+    assert_eq!(jobs.moderation_keywords(), None, "a late list of account A is not installed for B");
+}
+
+#[test]
+fn a_turn_is_archived_once_and_a_late_or_lost_answer_does_not_move_the_cursor() {
+    use crate::video_archive::ArchiveTurnOutcome;
+    let h = Harness::new(1);
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let account = AccountId::new("acc_a").unwrap();
+    let turn = turn("帮我看看这段代码");
+    let enabled = h.clock.now_utc();
+    let later = UtcTimestamp::from_epoch_millis(enabled.epoch_millis() + 1);
+    let archive = |at| jobs.archive_turn(&account, &turn, at, &planner, &h.ctx());
+
+    assert_eq!(archive(enabled), Ok(ArchiveTurnOutcome::NotDue), "history is not backfilled");
+    h.transport.answer(ambiguous_timeout());
+    let retry = ArchiveResponseClass::RetryLater { after_ms: None };
+    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(retry)));
+    h.transport.switch_account_during_next_send();
+    assert_eq!(archive(later), Err(DomainError::StaleEpoch));
+    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::Sent(ArchiveResponseClass::Archived)));
+    assert_eq!(archive(later), Ok(ArchiveTurnOutcome::NotDue));
+    assert_eq!(h.transport.send_count(), 3);
+    assert_eq!(h.transport.sent(2).auth(), CloudAuthMode::ArchiveAccess);
 }

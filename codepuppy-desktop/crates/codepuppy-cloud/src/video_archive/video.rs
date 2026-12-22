@@ -14,8 +14,8 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
-use crate::jobs::{CloudContext, CloudJobService, PendingRun, PendingState};
-use crate::tools::{FirstPartyCloudTool, IdempotencyKey};
+use crate::jobs::{CloudContext, CloudJobService, DispatchOutcome, PendingRun, PendingState};
+use crate::tools::{CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool, IdempotencyKey};
 
 /// A half-open range of the source video in milliseconds; `start_ms < end_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,14 +100,36 @@ pub struct ResumableVideoJob {
     pub source: VideoSource,
 }
 
-/// `VideoUnderstandingResultV1` (POSTEL_READ: unknown fields are ignored).
+/// How a video question was answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoAnswer {
+    /// The answer is known; nothing was sent for it now.
+    Transcript(VideoTranscript),
+    /// A job works on it; its answer arrives with the job's status.
+    Running { job: CloudJobId },
+    /// Anything else the submission, the lookup or the resend ended with.
+    Open(DispatchOutcome),
+}
+
+/// `VideoUnderstandingResultV1`, whose answer is `text`, or `VideoJobResultV1`, the result of a
+/// job, whose answer is its `response` (POSTEL_READ: unknown fields are ignored).
 #[derive(Deserialize)]
 struct VideoResultWire {
     schema_version: u32,
     model_revision: String,
     source_range: SourceRange,
     usage: VideoUsageWire,
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    response: Option<VideoResponseWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum VideoResponseWire {
+    Inline { text: String },
+    Artifact { artifact_id: String },
 }
 
 #[derive(Deserialize)]
@@ -122,9 +144,16 @@ pub fn decode_video_result(bytes: &[u8], range: SourceRange) -> Result<VideoTran
     if wire.schema_version != 1 || wire.source_range != range {
         return Err(DomainError::ContractIncompatible);
     }
+    let text = match (wire.text, wire.response) {
+        (Some(text), None) | (None, Some(VideoResponseWire::Inline { text })) => text,
+        (None, Some(VideoResponseWire::Artifact { artifact_id })) => {
+            return Err(DomainError::ResultInArtifact { artifact_id });
+        }
+        _ => return Err(DomainError::ContractIncompatible),
+    };
     Ok(VideoTranscript {
         model_revision: wire.model_revision,
-        text: wire.text,
+        text,
         input_tokens: wire.usage.input_tokens,
         output_tokens: wire.usage.output_tokens,
     })
@@ -166,9 +195,9 @@ impl VideoCloudRecovery {
         if let Some(transcript) = self.cached(epoch, source) {
             return VideoPlan::UseCached(transcript.clone());
         }
-        let runs: Vec<&PendingRun> = jobs
+        let runs: Vec<PendingRun> = jobs
             .runs()
-            .iter()
+            .into_iter()
             .filter(|run| run.epoch == epoch && run.tool == FirstPartyCloudTool::VideoUnderstand)
             .filter(|run| run.video.as_ref() == Some(source))
             .collect();
@@ -202,11 +231,11 @@ impl VideoCloudRecovery {
     /// Accepted video jobs of `epoch`. Runs of earlier accounts are frozen and never listed.
     pub fn resumable(&self, jobs: &CloudJobService, epoch: AccountEpoch) -> Vec<ResumableVideoJob> {
         jobs.runs()
-            .iter()
+            .into_iter()
             .filter(|run| run.epoch == epoch && run.tool == FirstPartyCloudTool::VideoUnderstand)
-            .filter_map(|run| match (&run.state, run.video) {
+            .filter_map(|run| match (run.state, run.video) {
                 (PendingState::Accepted { job, .. }, Some(source)) => {
-                    Some(ResumableVideoJob { request_id: run.request_id.clone(), job: job.clone(), source })
+                    Some(ResumableVideoJob { request_id: run.request_id, job, source })
                 }
                 _ => None,
             })
@@ -217,20 +246,22 @@ impl VideoCloudRecovery {
     /// transcript and removes the run. A result that does not decode keeps the run.
     pub fn complete(
         &mut self,
-        jobs: &mut CloudJobService,
+        jobs: &CloudJobService,
         job: &CloudJobId,
         result: &[u8],
         ctx: &CloudContext<'_>,
     ) -> Result<VideoTranscript, DomainError> {
-        let run = jobs.runs().iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+        let run = jobs.runs().into_iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
         let (epoch, source) = (run.epoch, run.video.ok_or(DomainError::InvalidCall)?);
         let transcript = decode_video_result(result, source.range)?;
         jobs.settle_job(job, ctx)?;
-        self.insert((epoch, source), transcript.clone());
+        self.keep(epoch, source, transcript.clone());
         Ok(transcript)
     }
 
-    fn insert(&mut self, key: CacheKey, transcript: VideoTranscript) {
+    /// Keeps the transcript `epoch`'s account paid for.
+    pub(crate) fn keep(&mut self, epoch: AccountEpoch, source: VideoSource, transcript: VideoTranscript) {
+        let key: CacheKey = (epoch, source);
         if self.transcripts.insert(key, transcript).is_none() {
             self.order.push_back(key);
         }
@@ -239,5 +270,46 @@ impl VideoCloudRecovery {
                 self.transcripts.remove(&oldest);
             }
         }
+    }
+}
+
+impl CloudJobService {
+    /// Answers a question about footage without ever paying twice for it: a kept transcript is
+    /// served, a job that already runs is followed, a request whose outcome is unknown is looked
+    /// up and one the cloud never received is sent again as it was. `clip` are the bytes the call
+    /// uploads; they are checked against its digest before anything is sent.
+    pub fn ask_video(
+        &self,
+        call: &CloudToolCall,
+        clip: &[u8],
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<VideoAnswer, DomainError> {
+        let source = call.video.ok_or(DomainError::InvalidCall)?;
+        let upload = call.uploads.iter().find(|upload| upload.digest == source.digest);
+        let verified = || upload.ok_or(DomainError::InvalidCall).and_then(|upload| upload.verify(clip));
+        let plan = self.video().plan(self, ctx.account.current_epoch(), &source);
+        let outcome = match plan {
+            VideoPlan::UseCached(transcript) => return Ok(VideoAnswer::Transcript(transcript)),
+            VideoPlan::AttachInflight { job } => return Ok(VideoAnswer::Running { job }),
+            VideoPlan::ReconcileByRequestId { request_id, .. } => self.reconcile(&request_id, ctx)?,
+            VideoPlan::ResendNotReceived { request_id, .. } => {
+                verified()?;
+                self.resend_not_received(&request_id, call, planner, ctx)?
+            }
+            VideoPlan::Dispatch => {
+                verified()?;
+                self.dispatch(call, planner, ctx)?
+            }
+        };
+        Ok(match outcome {
+            DispatchOutcome::Accepted { job, .. } => VideoAnswer::Running { job },
+            other => VideoAnswer::Open(other),
+        })
+    }
+
+    /// The transcript of `source` this account already has.
+    pub fn transcript(&self, epoch: AccountEpoch, source: &VideoSource) -> Option<VideoTranscript> {
+        self.video().cached(epoch, source).cloned()
     }
 }

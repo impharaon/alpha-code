@@ -663,3 +663,158 @@ fn debug_output_of_commands_actions_exchanges_and_errors_is_redacted() {
     }
     assert!(shown.contains("[REDACTED]"));
 }
+
+/// An issuer that counts how often it was asked and answers when the test lets it.
+struct Issuer {
+    asked: std::sync::atomic::AtomicUsize,
+    entered: std::sync::mpsc::SyncSender<String>,
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<Result<RenewalOutcome, crate::GatewayError>>>,
+}
+
+type Answers = std::sync::mpsc::Sender<Result<RenewalOutcome, crate::GatewayError>>;
+
+fn issuer() -> (Issuer, std::sync::mpsc::Receiver<String>, Answers) {
+    let (entered, waits) = std::sync::mpsc::sync_channel(8);
+    let (answer, answers) = std::sync::mpsc::channel();
+    let issuer = Issuer { asked: Default::default(), entered, answers: std::sync::Mutex::new(answers) };
+    (issuer, waits, answer)
+}
+
+impl Issuer {
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::AccountGateway for Issuer {
+    fn open_authorize(&self, _: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn exchange(&self, _: &crate::PkceExchange) -> Result<crate::SignInGrant, crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn refresh(
+        &self,
+        refresh_token: &codepuppy_contracts::primitives::Redacted<String>,
+    ) -> Result<RenewalOutcome, crate::GatewayError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.send(refresh_token.expose_secret().clone()).unwrap();
+        self.answers.lock().unwrap().recv().unwrap()
+    }
+}
+
+#[test]
+fn concurrent_401s_make_one_exchange_and_everyone_goes_on_with_its_result() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let observed = h.service.snapshot().credential_generation;
+    let (issuer, entered, answer) = issuer();
+    let renewed_to: Vec<_> = std::thread::scope(|scope| {
+        let report = || h.service.renew(&issuer, epoch, CLOUD, observed);
+        let first = scope.spawn(report);
+        assert_eq!(entered.recv().unwrap(), "a-refresh");
+        // The issuer has been asked and has not answered: these find the renewal open.
+        let joined: Vec<_> = (0..4).map(|_| scope.spawn(report)).collect();
+        answer.send(Ok(renewed("b"))).unwrap();
+        std::iter::once(first).chain(joined).map(|caller| caller.join().unwrap()).collect()
+    });
+    assert_eq!(renewed_to, vec![Ok(CredentialGeneration::new(2)); 5]);
+    assert_eq!(issuer.asked(), 1);
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+}
+
+#[test]
+fn a_switch_during_a_renewal_discards_it_for_everyone_who_waits() {
+    let h = harness();
+    let epoch_a = h.sign_in("a", None);
+    let observed = h.service.snapshot().credential_generation;
+    let (issuer, entered, answer) = issuer();
+    let ended: Vec<_> = std::thread::scope(|scope| {
+        let report = || h.service.renew(&issuer, epoch_a, CLOUD, observed);
+        let first = scope.spawn(report);
+        entered.recv().unwrap();
+        let joined = scope.spawn(report);
+        h.sign_in("b", None);
+        // Whoever joined is let go by the switch, before the issuer answers.
+        let joined = joined.join().unwrap();
+        answer.send(Ok(renewed("a-late"))).unwrap();
+        vec![first.join().unwrap(), joined]
+    });
+    assert_eq!(ended, vec![Err(DomainError::StaleEpoch); 2]);
+    assert_eq!(issuer.asked(), 1, "nothing is asked again under the new account");
+    assert_eq!(token_of(&h, CLOUD), "b-cloud.dispatch");
+}
+
+#[test]
+fn a_renewal_that_gets_no_answer_keeps_the_credential_and_a_refused_one_asks_to_sign_in_again() {
+    let h = harness();
+    let epoch = h.sign_in("a", None);
+    let observed = h.service.snapshot().credential_generation;
+    let (issuer, _entered, answer) = issuer();
+    let renew = |gateway: &dyn crate::AccountGateway| h.service.renew(gateway, epoch, CLOUD, observed);
+    assert_eq!(renew(&crate::UnavailableAccountGateway), Err(DomainError::RenewalFailed));
+    answer.send(Err(crate::GatewayError::Unreachable)).unwrap();
+    assert_eq!(renew(&issuer), Err(DomainError::RenewalFailed), "the ticket was released: the issuer is asked again");
+    assert_eq!((h.service.current_epoch(), token_of(&h, CLOUD).as_str()), (epoch, "a-cloud.dispatch"));
+
+    let refused = RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    answer.send(Ok(refused)).unwrap();
+    assert_eq!(renew(&issuer), Err(DomainError::ReauthRequired));
+    assert_eq!(h.service.snapshot().auth_state, AuthState::ReauthRequired);
+    assert_eq!(h.service.current_epoch(), epoch.next());
+}
+
+/// A website that opens a session, after whatever the test does in between.
+struct Website<'a> {
+    meanwhile: &'a (dyn Fn() + Sync),
+}
+
+impl crate::AccountGateway for Website<'_> {
+    fn open_authorize(&self, _: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn exchange(&self, _: &crate::PkceExchange) -> Result<crate::SignInGrant, crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn wallet_session(
+        &self,
+        refresh_token: &codepuppy_contracts::primitives::Redacted<String>,
+    ) -> Result<crate::WalletSession, crate::GatewayError> {
+        (self.meanwhile)();
+        let ticket =
+            codepuppy_contracts::primitives::Redacted::new(format!("{}-session", refresh_token.expose_secret()));
+        Ok(crate::WalletSession {
+            ticket,
+            expires_at: codepuppy_contracts::primitives::UtcTimestamp::from_epoch_millis(1),
+        })
+    }
+}
+
+#[test]
+fn a_wallet_session_belongs_to_the_account_that_asked_or_is_dropped() {
+    let h = harness();
+    let signed_out = h.service.current_epoch();
+    let website = Website { meanwhile: &|| {} };
+    assert_eq!(h.service.wallet_session(&website, signed_out), Err(DomainError::NotSignedIn));
+
+    let epoch_a = h.sign_in("a", None);
+    let session = h.service.wallet_session(&website, epoch_a).unwrap();
+    assert_eq!(session.ticket.expose_secret(), "a-refresh-session");
+    assert!(!format!("{session:?}").contains("a-refresh"), "a session is never printed");
+    assert_eq!(
+        h.service.wallet_session(&crate::UnavailableAccountGateway, epoch_a),
+        Err(DomainError::Gateway(crate::GatewayError::Unavailable))
+    );
+
+    // The user switches while the website answers.
+    let switch = || {
+        h.sign_in("b", None);
+    };
+    let switching = Website { meanwhile: &switch };
+    assert_eq!(h.service.wallet_session(&switching, epoch_a), Err(DomainError::StaleEpoch));
+    assert_eq!(h.service.wallet_session(&website, epoch_a), Err(DomainError::StaleEpoch), "nor asked for afterwards");
+}

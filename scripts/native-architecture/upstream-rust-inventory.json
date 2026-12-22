@@ -1,0 +1,558 @@
+{
+  "source": "anomalyco/opencode",
+  "revision": "adc701182843aa571988547015c31c3117d3b82f",
+  "ownership": "upstream",
+  "candidateRoots": [
+    "packages/desktop",
+    "packages/process-daemon",
+    "packages/ai-rs",
+    "packages/cli-rs"
+  ],
+  "manifests": [
+    {
+      "path": "packages/ai-rs/Cargo.toml",
+      "package": null,
+      "blob": "578d4b0864be605a2c2c87c5b101821b515d7057"
+    },
+    {
+      "path": "packages/ai-rs/crates/opencode-ai-bench/Cargo.toml",
+      "package": "opencode-ai-bench",
+      "blob": "fe97eab79809a47944198ab3ee84909b27a93871"
+    },
+    {
+      "path": "packages/ai-rs/crates/opencode-ai-replay/Cargo.toml",
+      "package": "opencode-ai-replay",
+      "blob": "2502531ab90087982576745d2035b4bc53fb7031"
+    },
+    {
+      "path": "packages/ai-rs/crates/opencode-ai/Cargo.toml",
+      "package": "opencode-ai",
+      "blob": "494797a92537d6f77188b3051b9d92dcd6bd7b88"
+    },
+    {
+      "path": "packages/ai-rs/fuzz/Cargo.toml",
+      "package": "opencode-ai-fuzz",
+      "blob": "2d3a589f82bacec006ece0f55950ceaee7dec52e"
+    },
+    {
+      "path": "packages/cli-rs/Cargo.toml",
+      "package": null,
+      "blob": "712c94485916990c809ac3751318f2f059041a48"
+    },
+    {
+      "path": "packages/cli-rs/crates/acp/Cargo.toml",
+      "package": "opencode-acp",
+      "blob": "82983127d3a8545f9e20f1b0c47750226e5562f6"
+    },
+    {
+      "path": "packages/cli-rs/crates/api-types/Cargo.toml",
+      "package": "opencode-api-types",
+      "blob": "97100d91e41068b44d30294b567ef633a0b579e5"
+    },
+    {
+      "path": "packages/cli-rs/crates/api/Cargo.toml",
+      "package": "opencode-api",
+      "blob": "d593e823a394c6672604f5f234e9c9dcec978b13"
+    },
+    {
+      "path": "packages/cli-rs/crates/cli/Cargo.toml",
+      "package": "opencode-cli",
+      "blob": "066e3df025466414fdd5e7626c6b4f6ff8127ee1"
+    },
+    {
+      "path": "packages/cli-rs/crates/drive/Cargo.toml",
+      "package": "opencode-drive",
+      "blob": "837e60ff1c0dc7502b0768f96add126b37c11349"
+    },
+    {
+      "path": "packages/cli-rs/crates/latex/Cargo.toml",
+      "package": "opencode-latex",
+      "blob": "daa6bacbad3c047daef37f59064891c5175d61b1"
+    },
+    {
+      "path": "packages/cli-rs/crates/local/Cargo.toml",
+      "package": "opencode-local",
+      "blob": "e2ebabe4960d21aec974fe2f25106541aa637f14"
+    },
+    {
+      "path": "packages/cli-rs/crates/mermaid/Cargo.toml",
+      "package": "opencode-mermaid",
+      "blob": "9e609fe68bc175b483820a14873ef40e52e3aeef"
+    },
+    {
+      "path": "packages/cli-rs/crates/mini/Cargo.toml",
+      "package": "opencode-mini",
+      "blob": "ece4d21e4289b33cf98874924c737cf27ecc511d"
+    },
+    {
+      "path": "packages/cli-rs/crates/parity/Cargo.toml",
+      "package": "opencode-parity",
+      "blob": "1b91eb951c771d12a8559c038d4344ca20d3d3c9"
+    },
+    {
+      "path": "packages/cli-rs/crates/plugin-abi/Cargo.toml",
+      "package": "opencode-plugin-abi",
+      "blob": "3635effd9d61c4725293dd81248dbf3afb9e4bd2"
+    },
+    {
+      "path": "packages/cli-rs/crates/plugin/Cargo.toml",
+      "package": "opencode-plugin",
+      "blob": "e006cf2fffd904291b0cb01ad42e28258f6d0a91"
+    },
+    {
+      "path": "packages/cli-rs/crates/service/Cargo.toml",
+      "package": "opencode-service",
+      "blob": "d3370ce4a53f66583a89c4dc6c8afd7f5fbc1de2"
+    },
+    {
+      "path": "packages/cli-rs/crates/store/Cargo.toml",
+      "package": "opencode-store",
+      "blob": "5b2983e4d51125eb330257eebf57f5332ee9985e"
+    },
+    {
+      "path": "packages/cli-rs/crates/tui/Cargo.toml",
+      "package": "opencode-tui",
+      "blob": "630097b9edeae793140428607edca71b0d3f4a51"
+    },
+    {
+      "path": "packages/cli-rs/crates/ui/Cargo.toml",
+      "package": "opencode-tui-ui",
+      "blob": "4df31595969b19463acace48508a9a3233a62b56"
+    },
+    {
+      "path": "packages/cli-rs/crates/util/Cargo.toml",
+      "package": "opencode-util",
+      "blob": "646084e76a6e967749ffa2286d5b03b8acd4bbf7"
+    },
+    {
+      "path": "packages/desktop/Cargo.toml",
+      "package": null,
+      "blob": "0df09b9b7ff4fe698a33f39fcf396a9f33364f7a"
+    },
+    {
+      "path": "packages/desktop/apps/browser-engine/Cargo.toml",
+      "package": "opencode-browser-engine",
+      "blob": "6807d7f3da36e142150f684017743d59682c5682"
+    },
+    {
+      "path": "packages/desktop/apps/desktop-library/Cargo.toml",
+      "package": "opencode-desktop-library",
+      "blob": "d29626f13a0514c7a95da17a7edda7c1f51b73f2"
+    },
+    {
+      "path": "packages/desktop/apps/desktop-thin/Cargo.toml",
+      "package": "opencode-desktop-thin",
+      "blob": "90b2bad31ba519d3155110793b0ca2a2fc552e2b"
+    },
+    {
+      "path": "packages/desktop/apps/desktop/Cargo.toml",
+      "package": "opencode-desktop",
+      "blob": "85d11d165258bd2d9c6b7a072ed64d4f53d5fd66"
+    },
+    {
+      "path": "packages/desktop/apps/installer/Cargo.toml",
+      "package": "opencode-rune-setup",
+      "blob": "76be7e137854c05fdfbb5feb2901d8f704a1d91d"
+    },
+    {
+      "path": "packages/desktop/apps/office-engine/Cargo.toml",
+      "package": "opencode-office-engine",
+      "blob": "fa56a51f6f5fe8afd0558132b7e1445c4ca6df9f"
+    },
+    {
+      "path": "packages/desktop/apps/web/Cargo.toml",
+      "package": "opencode-web",
+      "blob": "f8da924d61be3f12f363a019bc54bbadb4d41782"
+    },
+    {
+      "path": "packages/desktop/crates/authenticode/Cargo.toml",
+      "package": "authenticode",
+      "blob": "a6fbc579f99bfb8ee091f3e5e02b7be1c605ea96"
+    },
+    {
+      "path": "packages/desktop/crates/browser-extensions/Cargo.toml",
+      "package": "browser-extensions",
+      "blob": "39f8206f4fc99a30e1a48b3ec996fafb71cd9ffb"
+    },
+    {
+      "path": "packages/desktop/crates/browser-pane/Cargo.toml",
+      "package": "browser-pane",
+      "blob": "e6b2a8936aac87af67cd6757aaee26e101ce6feb"
+    },
+    {
+      "path": "packages/desktop/crates/browser-policy/Cargo.toml",
+      "package": "browser-policy",
+      "blob": "1703019419e7c515d72c1c0d40fb524d92e98339"
+    },
+    {
+      "path": "packages/desktop/crates/harness-log/Cargo.toml",
+      "package": "harness-log",
+      "blob": "934665ab0419754422dc510cf24dbd505aba8b24"
+    },
+    {
+      "path": "packages/desktop/crates/hex-client/Cargo.toml",
+      "package": "hex-client",
+      "blob": "2f2300eacf50dbe1cd08ba87b8a37e1c9b76fa60"
+    },
+    {
+      "path": "packages/desktop/crates/leveldb-ro/Cargo.toml",
+      "package": "leveldb-ro",
+      "blob": "ef5b1088b612c8a0d7b9423a1f0874b90fde1095"
+    },
+    {
+      "path": "packages/desktop/crates/net-trust/Cargo.toml",
+      "package": "net-trust",
+      "blob": "ce6cfa60d38d479de42f1f47d9ff00c2b8e1a137"
+    },
+    {
+      "path": "packages/desktop/crates/office-preview/Cargo.toml",
+      "package": "office-preview",
+      "blob": "162dcdd9af628e4f8e3eab125d1af27f79ed359d"
+    },
+    {
+      "path": "packages/desktop/crates/office-protocol/Cargo.toml",
+      "package": "office-protocol",
+      "blob": "ecee896d6a52928ce6e9d5d8e2e1dd564e3160f7"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-code-view/Cargo.toml",
+      "package": "opencode-code-view",
+      "blob": "b383d60101fa6b9b9e2274671afa8dd685dba343"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-i18n/Cargo.toml",
+      "package": "opencode-i18n",
+      "blob": "5b0b24146c44154a4646c234671dbf5506fd8cf4"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-kernel/Cargo.toml",
+      "package": "opencode-kernel",
+      "blob": "d6e5a866d34fc48a05ce8d9f07598196517000ab"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-kit/Cargo.toml",
+      "package": "opencode-kit",
+      "blob": "7caf7f30940316dc293aa4fe3c9b929967f89a2c"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-pickers/Cargo.toml",
+      "package": "opencode-pickers",
+      "blob": "20327d8db426954c52d2c7598bcb535ab9944bea"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-platform/Cargo.toml",
+      "package": "opencode-platform",
+      "blob": "05fb6f6f43ab4fb95670d2fb959d8db2cc71aff6"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-plugin-runtime/Cargo.toml",
+      "package": "opencode-plugin-runtime",
+      "blob": "c5172596817404781fa7e459eae5edfea6704a6e"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-plugin-spec/Cargo.toml",
+      "package": "opencode-plugin-spec",
+      "blob": "3622e95e15d26232a00f0ea2d07dbc6cdfea07a6"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-runtime/Cargo.toml",
+      "package": "opencode-runtime",
+      "blob": "1b528808bc94d6c72cc3cb9f665302c39a13f814"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-search/Cargo.toml",
+      "package": "opencode-search",
+      "blob": "bda2037bc0efd4c1bb21730a0929ad2235ba0b51"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-servers/Cargo.toml",
+      "package": "opencode-servers",
+      "blob": "ffa6e0b81e6ce1ec3783d299008c8ab8a6a349e6"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-storage/Cargo.toml",
+      "package": "opencode-storage",
+      "blob": "f2a016115f47c1589568f34a454364532bf6a3eb"
+    },
+    {
+      "path": "packages/desktop/crates/opencode-ui/Cargo.toml",
+      "package": "opencode-ui",
+      "blob": "037ac2679a12db206798a2595a44bf2bba997d1b"
+    },
+    {
+      "path": "packages/desktop/crates/otlp-lite/Cargo.toml",
+      "package": "otlp-lite",
+      "blob": "48fcb8ecccc051c016c1075555b35b109de68e93"
+    },
+    {
+      "path": "packages/desktop/crates/project-icon/Cargo.toml",
+      "package": "project-icon",
+      "blob": "fdb5d4b9f44293996c8740b2e643e301c7ef3cd0"
+    },
+    {
+      "path": "packages/desktop/crates/rune-drive/Cargo.toml",
+      "package": "rune-drive",
+      "blob": "b132f149e10733c58df3b020d6affe6d9e12bb72"
+    },
+    {
+      "path": "packages/desktop/crates/rune-parts/Cargo.toml",
+      "package": "rune-parts",
+      "blob": "bc677cdd60517dc7572c044af67c7444a4a8f3e1"
+    },
+    {
+      "path": "packages/desktop/crates/session-view/Cargo.toml",
+      "package": "session-view",
+      "blob": "a32e2148b3e7afe89161597debcbe9b65d84af29"
+    },
+    {
+      "path": "packages/desktop/crates/tar-zst/Cargo.toml",
+      "package": "tar-zst",
+      "blob": "cb9594ac47976482a84a05a965b35b96fcd2e696"
+    },
+    {
+      "path": "packages/desktop/crates/terminal/Cargo.toml",
+      "package": "terminal",
+      "blob": "641f2882533f0dc3f1bb4a92c10596d78aceefb8"
+    },
+    {
+      "path": "packages/desktop/crates/update-delta/Cargo.toml",
+      "package": "update-delta",
+      "blob": "182fcd1904360dc578577182dc221ae38477ecce"
+    },
+    {
+      "path": "packages/desktop/crates/ureq-web/Cargo.toml",
+      "package": "ureq-web",
+      "blob": "ad5fc33064e23901be839fef974f564b7c18600d"
+    },
+    {
+      "path": "packages/desktop/crates/win-install/Cargo.toml",
+      "package": "win-install",
+      "blob": "499725044c51d21e2b9906fa04cf55d2ee9c888d"
+    },
+    {
+      "path": "packages/desktop/features/annotations/Cargo.toml",
+      "package": "opencode-feature-annotations",
+      "blob": "6fbc3d82f6246b4bad3dbb94b562c2725de5798b"
+    },
+    {
+      "path": "packages/desktop/features/automations/Cargo.toml",
+      "package": "opencode-feature-automations",
+      "blob": "757ace7cdb07a01bbca5d5b42e7384cd6b4cac5c"
+    },
+    {
+      "path": "packages/desktop/features/browser/Cargo.toml",
+      "package": "opencode-feature-browser",
+      "blob": "23ae9effaa70ea07ab2eae4968ed8eaa46680448"
+    },
+    {
+      "path": "packages/desktop/features/cold-pack/Cargo.toml",
+      "package": "opencode-feature-cold-pack",
+      "blob": "489957e1a82e637f54f9c3d4fc730fb2efa2d013"
+    },
+    {
+      "path": "packages/desktop/features/composer-input/Cargo.toml",
+      "package": "opencode-feature-composer-input",
+      "blob": "bee714f95bdbf12b6225643aecbf67af4d58575a"
+    },
+    {
+      "path": "packages/desktop/features/connect/Cargo.toml",
+      "package": "opencode-feature-connect",
+      "blob": "48427464f523dc96345e390e05a17e85b7585ba6"
+    },
+    {
+      "path": "packages/desktop/features/diag/Cargo.toml",
+      "package": "opencode-feature-diag",
+      "blob": "6106b8581e6bd3942b55f1959c8bb7898db5f3a5"
+    },
+    {
+      "path": "packages/desktop/features/dictation/Cargo.toml",
+      "package": "opencode-feature-dictation",
+      "blob": "fc791c82057f7cdc60a8a1494a6fc9e5e47a4792"
+    },
+    {
+      "path": "packages/desktop/features/egg/Cargo.toml",
+      "package": "opencode-feature-egg",
+      "blob": "353ea3f1a719f35112980f220712cbc1516b6a82"
+    },
+    {
+      "path": "packages/desktop/features/export-logs/Cargo.toml",
+      "package": "opencode-feature-export-logs",
+      "blob": "c30ee35e16ab76b0f88c265bd9eb489c497aac7d"
+    },
+    {
+      "path": "packages/desktop/features/files/Cargo.toml",
+      "package": "opencode-feature-files",
+      "blob": "ef29220ea193a993ee137857d0f5317945211d4a"
+    },
+    {
+      "path": "packages/desktop/features/find/Cargo.toml",
+      "package": "opencode-feature-find",
+      "blob": "2f62b05ff8f1c5f1299484f7a638976b62a6dd55"
+    },
+    {
+      "path": "packages/desktop/features/history/Cargo.toml",
+      "package": "opencode-feature-history",
+      "blob": "eb53e4dfd567431e23d25386dd0545b2da8c67fd"
+    },
+    {
+      "path": "packages/desktop/features/inbox/Cargo.toml",
+      "package": "opencode-feature-inbox",
+      "blob": "8d9038b672ab2121cbd8daa72ff18768882384c5"
+    },
+    {
+      "path": "packages/desktop/features/mcp-apps/Cargo.toml",
+      "package": "opencode-feature-mcp-apps",
+      "blob": "8f29db6afca7243a79cfc94b67279c4cdc364916"
+    },
+    {
+      "path": "packages/desktop/features/mcp/Cargo.toml",
+      "package": "opencode-feature-mcp",
+      "blob": "77e0e5568ff225a70ff6ea079b48720cb77c8fbd"
+    },
+    {
+      "path": "packages/desktop/features/mentions/Cargo.toml",
+      "package": "opencode-feature-mentions",
+      "blob": "ea20b8c85b08888a7912fd398f81d178fc572461"
+    },
+    {
+      "path": "packages/desktop/features/narrow/Cargo.toml",
+      "package": "opencode-feature-narrow",
+      "blob": "dd79eb02237e08fd4a2bf0d9b9bf2bfcd0afd2fc"
+    },
+    {
+      "path": "packages/desktop/features/notifications/Cargo.toml",
+      "package": "opencode-feature-notifications",
+      "blob": "b3eb55b017962a8da60b6c28b7032b81c09ed9d1"
+    },
+    {
+      "path": "packages/desktop/features/office/Cargo.toml",
+      "package": "opencode-feature-office",
+      "blob": "019137319b5ca63157056e4e5f3fa2ff3ff5c6ef"
+    },
+    {
+      "path": "packages/desktop/features/open-in/Cargo.toml",
+      "package": "opencode-feature-open-in",
+      "blob": "5ba011d763f3149e0e7492cee95053cbc0466a3c"
+    },
+    {
+      "path": "packages/desktop/features/panels/Cargo.toml",
+      "package": "opencode-feature-panels",
+      "blob": "24302809bf340ab8fd82842e7d885ed97bbbe7df"
+    },
+    {
+      "path": "packages/desktop/features/plugin-boot/Cargo.toml",
+      "package": "opencode-feature-plugin-boot",
+      "blob": "94e163f201a0aa73b0ca7422c251ac75a8a248f8"
+    },
+    {
+      "path": "packages/desktop/features/plugin-dormancy/Cargo.toml",
+      "package": "opencode-feature-plugin-dormancy",
+      "blob": "db3faa00445cfa53b15e8b01640cd17b28c52c2b"
+    },
+    {
+      "path": "packages/desktop/features/projects/Cargo.toml",
+      "package": "opencode-feature-projects",
+      "blob": "ae3ad7f6bee6cd5c13ea2f5b7c38df31aa387875"
+    },
+    {
+      "path": "packages/desktop/features/restore/Cargo.toml",
+      "package": "opencode-feature-restore",
+      "blob": "a83849721dae7ff7daad36aedf0e95a3284ebda8"
+    },
+    {
+      "path": "packages/desktop/features/review/Cargo.toml",
+      "package": "opencode-feature-review",
+      "blob": "402d11cd068a530d332a8303f8d4d61111501462"
+    },
+    {
+      "path": "packages/desktop/features/session-menu/Cargo.toml",
+      "package": "opencode-feature-session-menu",
+      "blob": "c64acd785d4d0bf0cf579c736917cd9fd8b9011f"
+    },
+    {
+      "path": "packages/desktop/features/settings/Cargo.toml",
+      "package": "opencode-feature-settings",
+      "blob": "edad1524a1da9cf084f7ac9d9137e7bb765ca476"
+    },
+    {
+      "path": "packages/desktop/features/subagents/Cargo.toml",
+      "package": "opencode-feature-subagents",
+      "blob": "72c691e4b4732ebeb703fb0df94ba6079a23fa82"
+    },
+    {
+      "path": "packages/desktop/features/switcher/Cargo.toml",
+      "package": "opencode-feature-switcher",
+      "blob": "7a1fbe58ca56101f3ea9819309fb4ddba8687bd9"
+    },
+    {
+      "path": "packages/desktop/features/tab-preview/Cargo.toml",
+      "package": "opencode-feature-tab-preview",
+      "blob": "a4fce66714ce684f884a5a16aa8328f9ae7bd45a"
+    },
+    {
+      "path": "packages/desktop/features/terminal-surface/Cargo.toml",
+      "package": "opencode-feature-terminal-surface",
+      "blob": "6969cc8f41ebf5a78de21b37861e1f8d1236e1c1"
+    },
+    {
+      "path": "packages/desktop/features/tick-cadence/Cargo.toml",
+      "package": "opencode-feature-tick-cadence",
+      "blob": "5c3f7b58aff275234bd6232352fed1376f14065c"
+    },
+    {
+      "path": "packages/desktop/features/timeline-extras/Cargo.toml",
+      "package": "opencode-feature-timeline-extras",
+      "blob": "d0b7348ab7decc877305e9eb11f3bb9f43aa1fc8"
+    },
+    {
+      "path": "packages/desktop/features/tips/Cargo.toml",
+      "package": "opencode-feature-tips",
+      "blob": "e1c206e405376f8db6f3bb9edaade37c26e2b10c"
+    },
+    {
+      "path": "packages/desktop/features/updater/Cargo.toml",
+      "package": "opencode-feature-updater",
+      "blob": "50b1d3fcd51b181c4466e6d9750b45d7ee38989b"
+    },
+    {
+      "path": "packages/desktop/features/windows/Cargo.toml",
+      "package": "opencode-feature-windows",
+      "blob": "09c32695bf4c77d78ab06d8bb3167756afe04df5"
+    },
+    {
+      "path": "packages/desktop/features/workspace-tools/Cargo.toml",
+      "package": "opencode-feature-workspace-tools",
+      "blob": "4a99fc1b3c5925f4f48786fadac1a269cc70e0ae"
+    },
+    {
+      "path": "packages/desktop/tools/terminal-wasm/Cargo.toml",
+      "package": "terminal-wasm",
+      "blob": "bb11f35cbd4df334f0fde14807e30038e3527212"
+    },
+    {
+      "path": "packages/desktop/tools/terminal-wasm/rune-shim/Cargo.toml",
+      "package": "terminal-rune-shim",
+      "blob": "96e65a5ab0f5e1f79b0b47561abf966687ff99e6"
+    },
+    {
+      "path": "packages/desktop/vendor/libmimalloc-sys/Cargo.toml",
+      "package": "libmimalloc-sys",
+      "blob": "db1d6f65d11e5466c6ef9c0d87784c682b7f16ff"
+    },
+    {
+      "path": "packages/process-daemon/Cargo.toml",
+      "package": "opencode-pty",
+      "blob": "2243931e86426ae00a95b2185662daaa7c1a549a"
+    },
+    {
+      "path": "packages/process-daemon/tests/ghostty-effects/Cargo.toml",
+      "package": "ghostty-effects-miri",
+      "blob": "685fc2f48b55d3c5b107db4cc8b4f1cc490085e9"
+    },
+    {
+      "path": "packages/process-daemon/tests/transport-retained/Cargo.toml",
+      "package": "transport-retained-miri",
+      "blob": "a077a418024a4775af9ad7ad84aff0a6c7ae3a05"
+    }
+  ]
+}

@@ -1,10 +1,16 @@
 ---
 id: ADR-007
 title: 前端品牌化走 build-time transform,不原地改 upstream 字符串
-status: accepted
+kind: adr
+status: partially_superseded
 date: 2026-06-15
 related: [ADR-005, ADR-006]
+paths: [".claude/rules/adrs/ADR-007-brand-transform.md"]
+active_clauses: {"brand":{"scope":"shared","rule":"产品外观和本地化由自有界面控制，保护上游源码。"}}
+retired_clauses: {"brand-transform":"ADR-056"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · partially_superseded。仅按索引的有效条款及适用范围执行。 接替依据为 ADR-056。
 
 ## 背景
 "OpenCode"→"alpha-code" 的文案几乎全在 upstream(i18n + ~245 组件);app `LanguageProvider` 无运行时 override。原地改 = merge 冲突;bun `patches/` 改不了 workspace 源码包。且很多 "OpenCode" 是真实事物名(Zen 网关 / `opencode.json` / CLI / 团队)不能盲替。

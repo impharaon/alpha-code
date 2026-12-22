@@ -9,7 +9,13 @@ owners:
 last_reviewed: 2026-07-19
 review_after: 2027-01-19
 related: [ADR-025, ADR-029, ADR-036, ADR-045, "alpha-work:REQ-121"]
+paths: [".claude/rules/adrs/ADR-031-hybrid-user-memory.md"]
+active_clauses: {}
+retired_clauses: {}
+review_note: "混合记忆提案不单独新增约束，按已批准的记忆需求与适用引擎核对。"
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · proposed。下文仅供追溯，不作为当前开发约束。
 
 # 混合用户记忆
 

@@ -1,11 +1,16 @@
 ---
 id: ADR-008
 title: Codex 风格左边栏 — AppInterface children + Portal 注入,数据走 SDK,CSS 接缝替换 V2 chrome
+kind: adr
 status: superseded
 date: 2026-06-17
 related: [ADR-003, ADR-007]
-superseded_by: ADR-056
+paths: [".claude/rules/adrs/ADR-008-sidebar.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-056"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-056。
 
 > **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。整体替代。Portal 挂载、单列项目树、CSS 接缝与构建补丁不再是新实现要求。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
 

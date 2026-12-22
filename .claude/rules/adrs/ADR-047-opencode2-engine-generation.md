@@ -1,12 +1,18 @@
 ---
 id: ADR-047
 title: Code Puppy 引擎整体切到 OpenCode 2 —— 单一代次;树按上游重建、历史照常合并;主权层改挂 OpenCode 2 插件钩子;取代 ADR-036
+kind: adr
 status: proposed
 date: 2026-11-08
-supersedes: ADR-036
 related: [ADR-005, ADR-015, ADR-029, ADR-033, ADR-034, ADR-037, ADR-041, ADR-043, ADR-044, ADR-046]
 issue: https://github.com/impharaon/alpha-code/issues/1662
+paths: [".claude/rules/adrs/ADR-047-opencode2-engine-generation.md"]
+active_clauses: {}
+retired_clauses: {"frontend-adapter":"ADR-056","shared-root":"ADR-053"}
+review_note: "换代提案本身不授权切换，按已批准的换代规格执行。"
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · proposed。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-056、ADR-053。
 
 > **2026-12-04 局部取代说明**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md) 局部替代本文中「权威划分」第 1 层界面段与「决策 1」冻结前端/pin/`engine-adapter` 唯一通路及禁止原生 `@opencode/client` 的条款；本文件其余引擎换代条款、能力清点表与既有 `status: proposed` 基线保持不变。
 

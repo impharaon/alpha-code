@@ -1,10 +1,17 @@
 ---
 id: ADR-004
 title: 升级隔离纪律 — CI 守卫 opencode 源码零改动
+kind: adr
 status: trial
 date: 2026-06-14
 related: [ADR-005]
+paths: [".claude/rules/adrs/ADR-004-upgrade-isolation-ci.md"]
+active_clauses: {}
+retired_clauses: {}
+review_note: "早期隔离方案处于试验记录，现行上游保护由 029、043、044、048 和实际守卫确定。"
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · trial。下文仅供追溯，不作为当前开发约束。
 
 ## 决策
 1. CI / pre-push 守卫 opencode 源码零改动。ADR-005 fork pivot 后,守卫形态从"submodule diff 为空"变为"**alpha 相对 dev 的 diff 只含新增文件**",**修改类 allowlist 仅 `bun.lock`**(见后果)。

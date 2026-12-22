@@ -1,3 +1,14 @@
+---
+id: ADR-030
+title: 收回项目范围 catalog 与 seed 受管安装，保留清理及 MCP 例外
+kind: adr
+status: accepted
+date: 2026-07-15
+paths: [".claude/rules/adrs/ADR-030-project-scope-generation-recall.md"]
+active_clauses: {"project-install":{"scope":"shared","rule":"项目范围的受管安装按正文限制执行，保留 MCP 专项例外及遗留清理边界。"}}
+retired_clauses: {}
+---
+
 # ADR-030:收回 project-scope catalog/seed 受管安装(保留遗留清理通道)
 
 - 状态:accepted(2026-07-15,Codex 裁决 + #362 DECIDE 收口)

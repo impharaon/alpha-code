@@ -7,8 +7,10 @@ status: accepted
 date: 2026-12-04
 owners: [owner]
 last_reviewed: 2026-12-04
-supersedes: []
 related: [ADR-048, ADR-056, ADR-058]
+paths: [".claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md"]
+active_clauses: {"ui":{"scope":"shared","rule":"统一设计系统、交互语义和可验证性，旧组件库不限定原生实现。"}}
+retired_clauses: {}
 ---
 
 # 无头设计系统与机械棘轮门禁

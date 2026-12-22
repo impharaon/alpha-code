@@ -1,11 +1,17 @@
 ---
 id: ADR-036
 title: 会话发送保持单一引擎代次:全部走 v1 promptAsync,v2 durable 迁移推迟到上游补齐 MCP 运行时与插件钩子
-status: accepted
+kind: adr
+status: partially_superseded
 date: 2026-07-28
 related: [ADR-002, ADR-029, ADR-033]
 issue: https://github.com/impharaon/alpha-code/issues/652
+paths: [".claude/rules/adrs/ADR-036-single-engine-generation-for-session-send.md"]
+active_clauses: {"generation":{"scope":"shared","rule":"同一会话发送链保持单一引擎代次，历史 v1 路径只说明当时版本，生产换代另行决策。"}}
+retired_clauses: {"forced-v1":"SPEC-opencode-generation-switch"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · accepted。仅按索引的有效条款及适用范围执行。 换代依据见[已批准规格](../../../docs/specs/opencode-generation-switch/spec.md)。
 
 > **状态:accepted(owner 2026-07-28 拍板)。** 本 ADR 记录的是一个**方向裁决**,不是一次实现细节:
 > alpha 的会话发送在**任何入口**都只使用一个引擎代次;今天那个代次是 v1

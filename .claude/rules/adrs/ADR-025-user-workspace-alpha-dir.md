@@ -1,9 +1,13 @@
 ---
 id: ADR-025
 title: ~/Alpha 用户默认工作目录 — 可见数据主目录的目录契约与写入治理(lazy 供给 + 无项目态默认落点 + 总结/记忆规范 + 出厂 skill 配合)
-status: accepted
+kind: adr
+status: partially_superseded
 date: 2026-07-09
 related: [ADR-019, ADR-021, ADR-022, ADR-031, REQ-065, REQ-071]
+paths: [".claude/rules/adrs/ADR-025-user-workspace-alpha-dir.md"]
+active_clauses: {"workspace":{"scope":"shared","rule":"按修订维护用户可见工作目录，新会话保留未选项目语义，不能用应用数据根代替。"}}
+retired_clauses: {"global-root":"ADR-052"}
 ---
 
 ## 背景

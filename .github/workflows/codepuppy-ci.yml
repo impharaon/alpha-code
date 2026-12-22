@@ -290,6 +290,10 @@ jobs:
           DETECT_RESULT: ${{ needs.detect.result }}
           DETECT_CODE: ${{ needs.detect.outputs.code }}
         run: bash scripts/assert-detect-classified.sh
+      - name: G11 effective architecture decisions
+        run: |
+          source scripts/docs-gates.sh
+          docs_gate_adr
       - name: Relative-link validity in changed Markdown
         # MD (attacker-controllable filenames on a fork PR) enters via env, never via ${{ }}
         # interpolation into the script text. A shell variable expansion is not re-parsed for

@@ -1,9 +1,13 @@
 ---
 id: ADR-017
 title: 桌面授权深链:scheme 必须进 Info.plist + PKCE 落盘抗冷启动
+kind: adr
 status: accepted
 date: 2026-06-25
 related: [ADR-012, ADR-002]
+paths: [".claude/rules/adrs/ADR-017-desktop-auth-deeplink.md"]
+active_clauses: {"callback":{"scope":"shared","rule":"桌面授权回调核对系统注册、PKCE 和请求归属。"}}
+retired_clauses: {}
 ---
 
 ## 背景

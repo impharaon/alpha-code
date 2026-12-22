@@ -1,12 +1,16 @@
 ---
 id: ADR-020
 title: 前端冻结:packages/{app,ui} 钉在 frontend-freeze-base,只同步引擎层
+kind: adr
 status: superseded
-superseded-by: ADR-034
 date: 2026-07-03
 related: ADR-016, ADR-004, ADR-005, ADR-034
-superseded_by: ADR-056
+paths: [".claude/rules/adrs/ADR-020-frontend-freeze.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-034"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-034。
 
 > **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。最终由 ADR-056 替代；ADR-034 曾取代本 ADR 的冻结机制，现 pin/patch 亦退役。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
 

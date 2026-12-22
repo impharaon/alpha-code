@@ -1,11 +1,16 @@
 ---
 id: ADR-028
 title: Extension Package & Registry v2:ManifestV2/InstallRecordV2 严格 schema + main-only 安装计划 + 项目作用域闭环(Phase 0 最小信任修复 / Phase 1 ManifestV2 分期)
-status: accepted
-superseded_by: ADR-052
+kind: adr
+status: partially_superseded
 date: 2026-07-12
 related: [ADR-014, ADR-019, ADR-023, ADR-024, ADR-029, REQ-098, REQ-099, REQ-100, REQ-101, REQ-102]
+paths: [".claude/rules/adrs/ADR-028-extension-registry-v2.md"]
+active_clauses: {"source":{"scope":"shared","rule":"保留来源校验、严格解码、安装事实派生和项目隔离。"}}
+retired_clauses: {"manifest":"ADR-052","receipt":"ADR-052","layout":"ADR-052","ledger-compat":"ADR-052"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · partially_superseded。仅按索引的有效条款及适用范围执行。 接替依据为 ADR-052。
 
 > **2026-11-30 局部取代：** [ADR-052](ADR-052-plugin-package-v2-and-config-4layer.md) 取代本文的旧清单/receipt 格式与 §4/§5 落盘及相关兼容安排；main 派生事实、严格校验、来源与作用域隔离仍有效。`superseded_by` 指这些条款，历史正文保留。
 

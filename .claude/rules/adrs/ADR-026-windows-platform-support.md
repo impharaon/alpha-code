@@ -1,9 +1,13 @@
 ---
 id: ADR-026
 title: Windows 平台支持 — 桌面平台扩展(macOS+Windows)与平台差异收敛(路径全平台同构 + platform seam 单点分发 + 安全诚实降级)
+kind: adr
 status: accepted
 date: 2026-07-09
 related: [ADR-005, ADR-012, ADR-019, ADR-020, ADR-025, REQ-076]
+paths: [".claude/rules/adrs/ADR-026-windows-platform-support.md"]
+active_clauses: {"platforms":{"scope":"shared","rule":"支持 macOS 与 Windows，各自核验系统接缝及产物。"}}
+retired_clauses: {}
 ---
 
 ## 背景
@@ -62,7 +66,7 @@ related: [ADR-005, ADR-012, ADR-019, ADR-020, ADR-025, REQ-076]
 - ⚠️ Windows 安全基线低于 mac(无公证;0600 无效需 ACL 决策;SmartScreen 信誉冷启动)——逐项诚实标注,不许 placebo。
 - ⚠️ CI 无 Windows runner:typecheck/单测平台无关照旧,Windows 构建验证初期靠手工/VM 真机;CI matrix 后议(YAGNI)。
 - ⚠️ WSL 深度功能受冻结前端限制(§8),需求出现时按 ADR-020 §5 re-freeze 路径评估。
-- 🔭 执行载体 [[REQ-076]](分期 T1 出包冒烟 / T2 功能对齐 / T3 安全与发布);待拍板点(Authenticode 证书形态、密钥 ACL vs 明示降级、Windows on ARM)入 BACKLOG 待拍板队列。
+- 🔭 执行载体 [[REQ-076]]（分期 T1 出包冒烟 / T2 功能对齐 / T3 安全与发布）;待拍板点(Authenticode 证书形态、密钥 ACL vs 明示降级、Windows on ARM)入 BACKLOG 待拍板队列。
 
 ## 修订(2026-07-20,#428 环境根退役)
 

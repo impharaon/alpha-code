@@ -1,20 +1,19 @@
 ---
+id: UI-legacy-surface-replacement
+summary: 旧客户端逐面替换方法及当前前端权威边界。
 title: replacing opencode (逐步替换上游前端的方法论)
 kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-07-21
+last_reviewed: 2026-12-22
 review_after: 2027-01-16
 ---
 
 # Replacing opencode — 逐步替换上游前端的方法论
 
-alpha-code 是 opencode 的 fork:`packages/ui-mac`(Electron 壳,alpha 自有)挂载
-上游 `packages/app`,再逐面地覆盖/接管。ADR-034(前端滚动 pin)之后,alpha **持续
-白嫖上游前端更新**——所以替换是**选择性**的:alpha 只接管它想拥有的面/组件,其余
-继续吃上游。本文是"如何把一个 opencode 面变成 alpha 面"的稳定方法论;它不持有任何
-排期/优先级/进度(那些归 GitHub Issues + Alpha Delivery Project)。
+现行前端主权按 ADR-056。原生桌面按 ADR-060 及 [贡献规范](contributing.md) 中适用的设计原则。
+以下步骤仅供理解旧 Electron 客户端的逐面替换历史。上游挂载、滚动 pin 和旧接缝不得作为新端开发、排序或验收条件。
 
 先读 [`principles.md`](principles.md)(设计宪法)与 [`patterns.md`](patterns.md)
 (四种组合手法)——本文是它们的**操作层**,不重复其内容。
@@ -97,6 +96,4 @@ rollout 是**状态**不是 flag day——上游路径一直可达,直到 alpha 
 | 组件库缺口/新增 | [`components.md`](components.md) + [`gallery.html`](gallery.html) + `codepuppy-ui/` | 设计系统资产 |
 | **先替谁、排期、优先级、进度** | **GitHub Issues + Alpha Delivery Project** | **活的交付状态,不进 Markdown** |
 
-方向承 ADR-016(前端接管)/ADR-027(AppSurfaces seam)/ADR-029(主权阶梯)/
-ADR-034(滚动 pin,持续白嫖上游)。更干净的终局(C:app/ui 零 delta、定制全走
-ui-mac 组合)可在替换稳定后滑行过去。
+历史方案参见[原始版本](https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/docs/design/system/replacing-opencode.md)。当前上游保护按 ADR-029、ADR-044。

@@ -8,6 +8,9 @@ date: 2026-11-27
 owners: [owner]
 last_reviewed: 2026-11-27
 related: [ADR-029, ADR-047, ADR-048]
+paths: [".claude/rules/adrs/ADR-050-secrets-output-capture.md"]
+active_clauses: {"redact":{"scope":"shared","rule":"在引擎发布输出前遮盖敏感值，验证实际发布链。"}}
+retired_clauses: {}
 ---
 
 # 密钥输出在引擎发布前由扩展遮盖

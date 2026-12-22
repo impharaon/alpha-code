@@ -7,8 +7,8 @@ summary: "CI 规范（Code Puppy）"
 ---
 # CI 规范（Code Puppy）
 
-> 一句话:**本地先跑,CI 兜底**。CI 不是你第一次看到失败的地方——它是 merge 前的强制关卡。
-> 权威触发定义在 `.github/workflows/codepuppy-ci.yml`;北极星守卫语义见 ADR-004,fork 纪律见 ADR-005。
+> 合并以本地签名门为准。`codepuppy-ci` 工作流目前手动停用，以下 GitHub 步骤说明与本地的对应关系，实际执行状态查仓库设置。
+> 本地门按 ADR-029、ADR-043、ADR-044 与 ADR-005 核对上游保护。G11 按 ADR-062 校验规则入口、设计导航、本文和决策索引。只改索引也会执行。脚本与反例均通过才放行。
 
 ## 0. TL;DR — PR 门在 push 时跑一次
 
@@ -22,7 +22,7 @@ gate run
 
 **轻量门(只改文档类文件的 push)**:一次 push 的全部改动都落在 [`.gate-light`](../../.gate-light) 圈定的文档类路径里(外加 `*.md`,扣除 `!` 行标出的 PR 测试输入)时,`gate` 跑 [`bin/check-light`](../../bin/check-light)(约 10 秒)而不是全量门,通过后照样签 `check`。它跑三件事:NUL 字节闸、改动 Markdown 的相对链接(这两个的函数体在 [`scripts/docs-gates.sh`](../../scripts/docs-gates.sh),全量门的 `[3/14]` / `[8/14]` 调的是同一份),以及四个输入在文档或旧名登记表里的测试(`old-name-scan`、`naming-migration-wiring`、`local-gate-parity`、`network-egress-disclosure`;清单在同一个文件里)。`.gate-light` 的收录规则:一个非 `.md` 文件只有在读它的每个测试、脚本与门步骤都在 `bin/check-light` 里时才收;只被便宜的文档锚定测试读的,文件与那几个测试一起收。控制门本身、产品行为或发版信任的文件留在全量门(模块体积棘轮、注入库存快照、锁文件、`package.json`、发版清单)。所以它只收文档类,不含 `scripts/` `.github/` `packages/` `frontend/` 与根配置,唯一例外是旧名登记表 `scripts/old-name-exceptions.tsv`(它跟着文档编辑走,读它的两个测试 `old-name-scan` 与 `naming-migration-wiring` 都在上面那份清单里);`docs/` 里被门的测试在运行时按名字读取的非 `.md` 文件(`docs/architecture/codepuppy-authority-registry.json`,所以 `docs/architecture` 只收 `diagrams/`;`docs/contracts/desktop-release-manifest.trust.json`;`docs/verification/` 下被点名的 json / html / tsv / txt)故意不收,照常走全量门。被 PR 门 `plugin-search-layout.browser.test.ts` 读的 `docs/design/2026-11-15-plugin-package-install-and-card/frame.html` 用 `.gate-light` 里的 `!` 行留在全量门。改了 `.gate-light` 或 `bin/check-light` 本身的 push 永远走全量门。新增一个被测试读取的 docs 文件时,先看它该不该排除在 `.gate-light` 之外。
 
-**测试分层与选择(ADR-0014)**:唯一声明是根 [`.gate-tests`](../../.gate-tests):`*.scenario.test.ts(x)` = scenario,`*.fast.test.ts(x)` = fast,其余 `*.test.ts(x)` = integration。共享 `affected-tests` 校验每个文件恰好一层;`bin/check` 调 `affected-tests run`,只跑相对 origin/alpha 分叉点的改动经导入、字面路径或声明的 `reads` 可达的 fast / integration 文件;`bin/check --full` 调 `affected-tests run --full`,跑三层。锁文件、依赖清单、runner / 编译配置、全局准备或门自身改动才保守跑全部 PR 层,范围行由工具写入 `$GATE_SCOPE_FILE`。缺工具时先在 agent-config-sync 执行 `./sync.sh pull`。`affected-tests check` 给出七类真实文件探针;`affected-tests --list` 只列选择结果。ui-mac 保留并行组、真引擎串行组和 `--parallel=1` 浏览器组;ext 保持串行。每次调用的 JUnit 仍拆为 `$GATE_REPORT_DIR/<step>.<layer>.xml`。原 `[6/14]` 精确条数登记簿已退役(INT-test-suite-health I-13;该步号现由前端设计系统门接用,见下表):不再有手写的逐文件精确条数登记簿,某个测试文件是否被收集只由 `.gate-tests` 的 runner 根决定,新增测试文件落在已声明的根下即被 PR 门(按可达性)与夜间 `--full` 收集;新增一个根外的位置(新包 / 新目录)必须同时往 `.gate-tests` 加 runner。新测试放在最低能抓住缺陷的层、模块已有文件里,读取输入使用 import、字面路径或 `.gate-tests` 的 `reads`;被 PR 测试读取的 Markdown 必须用 `.gate-light` 的 `!` 行走 PR 门。慢而必要的场景放 scenario 层。
+**测试分层与选择（交付工具的 test-layers 规范）**:唯一声明是根 [`.gate-tests`](../../.gate-tests):`*.scenario.test.ts(x)` = scenario,`*.fast.test.ts(x)` = fast,其余 `*.test.ts(x)` = integration。共享 `affected-tests` 校验每个文件恰好一层;`bin/check` 调 `affected-tests run`,只跑相对 origin/alpha 分叉点的改动经导入、字面路径或声明的 `reads` 可达的 fast / integration 文件;`bin/check --full` 调 `affected-tests run --full`,跑三层。锁文件、依赖清单、runner / 编译配置、全局准备或门自身改动才保守跑全部 PR 层,范围行由工具写入 `$GATE_SCOPE_FILE`。缺工具时先在 agent-config-sync 执行 `./sync.sh pull`。`affected-tests check` 给出七类真实文件探针;`affected-tests --list` 只列选择结果。ui-mac 保留并行组、真引擎串行组和 `--parallel=1` 浏览器组;ext 保持串行。每次调用的 JUnit 仍拆为 `$GATE_REPORT_DIR/<step>.<layer>.xml`。原 `[6/14]` 精确条数登记簿已退役(INT-test-suite-health I-13;该步号现由前端设计系统门接用,见下表):不再有手写的逐文件精确条数登记簿,某个测试文件是否被收集只由 `.gate-tests` 的 runner 根决定,新增测试文件落在已声明的根下即被 PR 门(按可达性)与夜间 `--full` 收集;新增一个根外的位置(新包 / 新目录)必须同时往 `.gate-tests` 加 runner。新测试放在最低能抓住缺陷的层、模块已有文件里,读取输入使用 import、字面路径或 `.gate-tests` 的 `reads`;被 PR 测试读取的 Markdown 必须用 `.gate-light` 的 `!` 行走 PR 门。慢而必要的场景放 scenario 层。
 
 **ext 进真引擎的两条选择与静态规则(`#1804`)**:真引擎从磁盘按路径装 ext(`packages/ext/src/plugin.ts`),cases 文件又由宿主按路径串起子进程,导入图里两段都看不见。所以 `.gate-tests` 的 `reads` 声明:ext 的生产 `.ts`(不含 `*.test.ts` / `*.cases.ts`)改了,选中装真 ext 的 PR 层宿主 —— `packages/ui-mac/src/main/engine-cases.test.ts` 与 `packages/ui-mac/src/main/*.engine.test.ts`;代价是改 ext 生产代码的 PR 都会跑这几个慢宿主。静态的一半在 [`packages/ext/src/ext-imports.test.ts`](../../packages/ext/src/ext-imports.test.ts):ext 生产代码不得以运行期相对路径 import 会载入 `packages/schema/src/tool.ts` 的 schema 模块(直接,或经 schema 内的相对 import,如 `session-message.ts` 的 `./tool.js`)—— 引擎里会出现第二个 `Tool.Error`,只读拒绝丢原因、无人值守运行记成 ok(#1783、#1812、#1776)。改用 `import type` 或包名 `@opencode/schema/<模块>`;它也由 `reads` 在改 ext 或 schema 源码时选中。
 
@@ -70,7 +70,8 @@ gate run
 | 关 | 本地步骤 | CI job | 失败含义 |
 |---|---|---|---|
 | **bun 版本前置步**(`#1662`) | `[preflight]` PATH 上 `bun --version` 必须等于根 `package.json` 的 `packageManager`(`bun@<版本>`);不符、PATH 上没有 bun、或读不出钉的版本 ⇒ 两个版本都点名后**当场退出**,后面十四关一关不跑 | 无(本地 PATH 才有这个问题) | 用错了 bun:后面的结论不可信(实测 1.3.14 藏住过一处真红)。修法:把钉的版本的 bun 放到 PATH 最前面 |
-| **北极星守卫**(零改上游) | `[1/14]` `scripts/north-star-guard.sh`;等价 `git diff --no-renames --diff-filter=DMR --name-only origin/alpha...HEAD -- <上游 8 包>` 去掉 ADR-043 判为 alpha 自有的路径之后必须空 | `north-star guard (zero upstream edits)` | 改了上游文件 → 下次 fork-sync 冲突,破北极星 |
+| **北极星守卫** | `[1/14]` `scripts/north-star-guard.sh` 覆盖上游 packages 全树，按 ADR-043、ADR-044 区分自有文件与已登记接管 | `north-star guard (zero upstream edits)` | 未登记的上游偏离 |
+| **G11 决策效力** | `python3 scripts/adr.py --check` 与 `python3 scripts/test-adr.py` | `G11 effective architecture decisions` | 核对原文及批准依据后用 `python3 scripts/adr.py --write` 再生索引，修正错误引用 |
 | ~~前端 SOT round-trip~~(已退役) | ~~`[2/14]` `scripts/assert-frontend-patch-roundtrip.sh`~~ | — | ADR-056(`#1911`):冻结前端 `packages/codepuppy-{app,ui,session-ui,sdk-v1,core-util}`、`frontend/` 的 pin + SOT 补丁与引擎适配器一并删除,前端只有 `packages/ui-mac/src/renderer` 一份,没有可重建的投影了。编号保留,其余各关的引用不漂移。 |
 | **NUL 字节闸** | `[3/14]` `scripts/assert-no-nul-bytes.py` | 同上 job | 字面 NUL 让 `grep` 对整个文件静默失明(`#760`) |
 | **typecheck**(三个 alpha 包) | `[4/14]` contracts-consumer + ext + ui-mac | `typecheck (alpha packages)` | 类型不过 |
@@ -105,8 +106,8 @@ gate run
   `not-elapsed` 只给扫描器过报。**不许**登记进 `scripts/known-fails.tsv`(`#1094` AC3/AC4),**不许**把上界
   放宽成更大的数(形态不变,只是掷骰子的赢面大了)。
   `bun packages/ui-mac/scripts/wall-clock-assertions.ts --list` 打印全部命中与轴;`--write` 重生签名(新行 TODO)。
-- **上游包** = `packages/{opencode,core,server,tui,sdk,protocol,schema,client}`(**8 个**;`app`/`ui`
-  已按 ADR-020 移出守卫,`protocol`/`schema`/`client` 按 ADR-033 补入)。这份清单与 ADR-033 收编
+- **上游保护范围**按 ADR-044 覆盖 packages 全树。自有文件按 ADR-043 识别，接管按 ADR-029 登记。
+  覆盖范围和接管
   白名单的**唯一真源**是 [`scripts/north-star-guard.sh`](../../scripts/north-star-guard.sh) ——
   CI 与本地 `codepuppy-check.sh` 调用的是同一份字节(`#889`;此前是两份内联副本靠 `local-gate-parity.test.ts`
   逐行比对维持,`#637` 咬过一次)。workflow 里再出现第二份副本即红,同样由该文件判。
@@ -133,7 +134,7 @@ gate run
   之前的行为,守卫会说出来);②该 ref 陈旧时因子①会误判**新来的**上游文件,这正是因子②必须存在
   的理由(fetch 失败时守卫会报出镜像的 sha 与年龄);③上游删掉、alpha 留着的文件仍需②才拿得到
   豁免;④谓词判的是**路径**,不回答「这次改动对不对」。
-  它**不是一次收编**:`UPSTREAM_EXCLUDES`(ADR-033/035/038/041/042 那张表)一条未动,真正的接管
+  这项判定没有改变 `UPSTREAM_EXCLUDES`，真正的接管
   仍逐条走 ADR-029 §3。行为判据在 `packages/ui-mac/src/main/north-star-guard.test.ts`(八条,
   两个因子各有反例,改名那条自带控制组)。
 - **本地跑时看到 `(warn: could not fetch origin/alpha …)` 怎么读**(`#913`)。守卫开跑前那条
@@ -244,7 +245,7 @@ sha256 并立刻上传为 artifact;`sync-upstream-push`(`permissions: contents: 
 ## 4. 提交纪律
 
 1. push 前 `bash scripts/codepuppy-check.sh` **必须绿**。
-2. 需要新增能力 → 走 alpha 自有文件(`packages/ext`、`packages/ui-mac`)或接缝(tool/plugin/MCP/sidecar,ADR-002/005),**绝不改上游 7 包**(改了北极星守卫本地就红)。
+2. 新增能力优先用自有文件或官方接缝，例外按 ADR-002、ADR-029、ADR-044 核验。
 3. 短命 `feat/*` / `fix/*` 分支 → PR → squash 合回 `alpha` → **合后即删分支**(ADR-005)。
    **唯一例外:受审上游集成**(`#1566`)。每日同步的 `Takeover intake check` 以
    「takeover upgrade review required」失败时,人工把上游改动移植进接管文件,这次集成必须落在一个
@@ -253,7 +254,7 @@ sha256 并立刻上传为 artifact;`sync-upstream-push`(`permissions: contents: 
    **禁止 squash / rebase** —— squash 不保留上游祖先,merge-base 不前移,下一次同步会再次命中同一批
    接管路径。机制见 [`docs/architecture/upstream-integration.md`](../architecture/upstream-integration.md)。
 4. 想把 local-first 变**强制** → 装 §6 的 pre-push 钩子。
-5. 任何上游更新(同步、升版本、换代、前端钉版前移)都按 [`upstream-update.md`](upstream-update.md) 核对 Code Puppy 权威一项不丢(ADR-048)。
+5. 任何上游更新(同步、升版本、换代、前端钉版前移)都按 [`upstream-update.md`](upstream-update.md) 核对 Code Puppy 权威一项不丢(ADR-048#sovereignty)。
 
 ## 5. CI 卡住了怎么办(排查手册)
 
@@ -294,7 +295,7 @@ linked worktree 的 `git push` 会把 `GIT_DIR` 注入钩子,而它压过测试�
 `codepuppy-check` 的自愈块,同时钉住反向污染与 shipped hook 的 HEAD/config 文件身份零变化。
 
 为什么不能用上游 husky 门(此前「配置过又失效」的根因,REQ-015):
-- `.husky/pre-push` 跑**全量** `bun turbo typecheck`,在 ADR-020 冻结偏斜下 `session-ui` 恒红(上游叶子包,alpha 不 ship,权威门 codepuppy-ci 不含)→ 逼出 `--no-verify` 习惯;
+- `.husky/pre-push` 跑**全量** `bun turbo typecheck`,在历史冻结偏斜下 `session-ui` 恒红(上游叶子包,alpha 不 ship,权威门 codepuppy-ci 不含)→ 逼出 `--no-verify` 习惯;
 - husky 的 `prepare` 在每次 `bun install` 后把 `core.hooksPath` 重置回 `.husky/_` → 手动 `git config` 一次性开启会被静默冲掉。codepuppy-check 的自愈重挂即对策;残余窗口(install 后、首次 codepuppy-check 前直接 push)会撞上游红门 → 跑一次 codepuppy-check 即恢复,**永不劣于旧状**。
   **在 worktree 里跑 `bun install` 更糟一格(`#916` 实测)**:`core.hooksPath` 是 repository-local 的,
   所以那次写落在**所有 worktree 共享的** `.git/config` 上 —— 受害的不是你,是下一个在别的 lane 里

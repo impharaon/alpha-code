@@ -1,13 +1,17 @@
 ---
 id: ADR-009
 title: web search 默认策略 —— 登出/BYOK keyless 放开;登录态云优先权威 + 逃生开关跨本地/云
+kind: adr
 status: superseded
 date: 2026-06-18
 amended: 2026-08-03
-superseded-by: ADR-046
 related: [ADR-002, ADR-005, ADR-006, ADR-018, ADR-029, ADR-035]
-supersedes_premise: "2026-06-18 的『桌面默认对所有 provider 放开 keyless websearch』现被登录态门控收窄为登出/BYOK 兜底"
+paths: [".claude/rules/adrs/ADR-009-websearch-default.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-046"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-046。 决策 A 的继承范围见后继原文。
 
 ## 背景
 opencode `websearch`(Exa/Parallel)默认只给官方 `opencode`(Zen)provider(`packages/opencode/src/tool/registry.ts` 的 `webSearchEnabled()` 闸门)。第三方 provider(DeepSeek 等)只有 `webfetch`。该工具由 sidecar **直连** Exa/Parallel、不带 opencode 鉴权,key 为可选(仅避公共端点限流)。

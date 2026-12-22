@@ -503,6 +503,9 @@ struct ApplicationScope {
     clear: DataClearCoordinator,
     /// Keeps the questions of engines out while a clear begun by [`DesktopHost::begin_clear`] runs.
     answers_shut: Option<ShutAnswers>,
+    /// What [`HostCore::submitted`] was as the last wipe was queued; `None` when other work was still
+    /// on its way then.
+    wiped_at: Option<u64>,
     /// Links from the operating system waiting for, or delivered to, a ready window.
     deep_links: DeepLinkQueue,
     /// Memory reads and writes run on this lane, off the frame and input path.
@@ -649,6 +652,9 @@ struct HostCore {
     engine_reads: SerialLane<HostOutcome, JobTicket>,
     /// The sign-ins with the services of connectors.
     connector_sign_ins: SerialLane<HostOutcome, JobTicket>,
+    /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
+    /// its last wipe.
+    submitted: u64,
     /// What the start still has to restore.
     start: StagedStart,
     diagnostics: Arc<RuntimeDiagnostics>,
@@ -818,6 +824,7 @@ impl DesktopHost {
             wiper,
             clear: DataClearCoordinator::default(),
             answers_shut: None,
+            wiped_at: None,
             deep_links: DeepLinkQueue::default(),
             memory: MemoryWorker::start(memory),
             memory_scope: MemoryScope::UserPrivate,
@@ -894,6 +901,7 @@ impl DesktopHost {
             folders: SerialLane::start("codepuppy-folder-worker", crate::runtime::DEFAULT_CAPACITY),
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),
             connector_sign_ins: SerialLane::start("codepuppy-connector-sign-in", crate::runtime::DEFAULT_CAPACITY),
+            submitted: 0,
             start: StagedStart::new(order, credential_files),
             diagnostics,
             clock,

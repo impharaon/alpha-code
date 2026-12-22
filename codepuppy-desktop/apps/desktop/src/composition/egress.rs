@@ -59,9 +59,9 @@ pub struct WayOut {
 pub struct EngineEgress {
     interactive: Arc<EgressProxyHost>,
     automation: Arc<EgressProxyHost>,
-    /// The user's own terminals: no change of the account or the engine moves this one.
+    /// The user's own terminals: no change of the account or the engine moves this one, only a data clear.
     terminals: Arc<EgressProxyHost>,
-    /// Opened with the first terminal, for all of this run.
+    /// Opened with the first terminal, for all of this run or until a data clear.
     terminals_out: Mutex<Option<WayOut>>,
     listener: Option<Arc<dyn EgressListener>>,
     /// Held while a fence moves: the UI thread moves them with the account, a start with its engine.
@@ -123,6 +123,24 @@ impl EngineEgress {
             _ => unavailable(),
         })?;
         Ok(Some(WayOut { port, credential: minted.token }))
+    }
+
+    /// Forgets everything the user allowed: the remembered sites, and what the terminals were let
+    /// through for once, whose connections end. What the engines were let through for once is their
+    /// account's and ends as that one changes. The document of the sites is written here, so this runs
+    /// before the data root is emptied. Not from a frame.
+    pub fn reset(&self) {
+        if let Some(desk) = self.desk() {
+            desk.set_pass_basis(None);
+            // A document that cannot be read allowed nothing.
+            for record in desk.sites().unwrap_or_default() {
+                desk.forget_site(&record.site).ok();
+            }
+        }
+        let mut opened = self.terminals_out.lock().unwrap_or_else(PoisonError::into_inner);
+        let fence = self.terminals.current_fence();
+        self.terminals.advance_fence(ProxyFence { engine_generation: fence.engine_generation.next(), ..fence });
+        *opened = None;
     }
 
     /// How the terminals leave. `None` without a listener.

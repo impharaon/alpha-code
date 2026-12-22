@@ -1110,6 +1110,23 @@ impl EgressDialer for ToTestServer {
     }
 }
 
+/// Asks the proxy of `out` for `authority`.
+fn connect(out: &WayOut, authority: &str) -> TcpStream {
+    let mut client = TcpStream::connect(("127.0.0.1", out.port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let bearer = out.credential.expose_secret();
+    write!(client, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n")
+        .unwrap();
+    client
+}
+
+/// The first line the proxy answers `client`, up to its status.
+fn proxied(client: &mut TcpStream, dialer: &ToTestServer) -> String {
+    let mut head = [0; 12];
+    client.read_exact(&mut head).unwrap_or_else(|error| panic!("{error} after {:?}", dialer.dialled));
+    String::from_utf8(head.to_vec()).unwrap()
+}
+
 /// The proxy of Production knows the engine it was opened for by the credential that engine was
 /// started with, for as long as the account is the same. The engine reaches what the user or the
 /// application set up without a question; everything else waits for a card.
@@ -1153,22 +1170,7 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
         let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
         egress.way_out(&EngineStart { purpose, account_epoch: epoch, generation, cancel }).unwrap().unwrap()
     };
-    let connect = |out: &WayOut, authority: &str| {
-        let mut client = TcpStream::connect(("127.0.0.1", out.port)).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let bearer = out.credential.expose_secret();
-        write!(
-            client,
-            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {bearer}\r\n\r\n"
-        )
-        .unwrap();
-        client
-    };
-    let status = |client: &mut TcpStream| {
-        let mut head = [0; 12];
-        client.read_exact(&mut head).unwrap_or_else(|error| panic!("{error} after {:?}", dialer.dialled));
-        String::from_utf8(head.to_vec()).unwrap()
-    };
+    let status = |client: &mut TcpStream| proxied(client, &dialer);
     let engine = way_out(host.account_snapshot().unwrap().epoch);
     let set_up =
         ["registry.npmjs.org:443", "platform.example.test:443", "relay.example.test:8443", "notes.example.test:443"];
@@ -1191,6 +1193,101 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     assert_eq!(status(&mut connect(&guessed, set_up[0])), "HTTP/1.1 407");
     egress.account_changed(AccountEpoch::new(9));
     assert_eq!(status(&mut connect(&engine, set_up[0])), "HTTP/1.1 407", "its account is gone");
+}
+
+/// What the user allowed the engines and the terminals to reach is part of what a data clear takes. The
+/// proxies outlive it: the next connection to the same place is held for a card of its own.
+#[test]
+fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
+    const ALWAYS: &str = "docs.example.test:443";
+    const ONCE: &str = "files.example.test:443";
+    let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
+    let (ids, policy) = (Arc::new(SequentialIdMint::default()), root.compose().policy);
+    let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
+    let seams = HostSeams { egress_listener: Some(desk.clone()), ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    // How the engine of the current account and the terminals leave now. The conversation is opened
+    // first: it is read from an engine, and an engine that starts has a way out of its own.
+    let ways_out = || {
+        host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
+        poll_until(&host, "the conversation", |host| host.pending_background_jobs() == 0);
+        let generation = egress.proxy(EnginePurpose::Interactive).current_fence().engine_generation;
+        let account_epoch = host.account_snapshot().unwrap().epoch;
+        let (purpose, cancel) = (EnginePurpose::Interactive, CancelFlag::default());
+        let engine = egress.way_out(&EngineStart { purpose, account_epoch, generation, cancel }).unwrap().unwrap();
+        (engine, egress.terminals_way_out().unwrap().unwrap())
+    };
+    // Connects, answers the one card that asks about it and returns what the proxy says then.
+    let mut asked = |out: &WayOut, authority: &str, answer: ApprovalAnswer| {
+        let mut held = connect(out, authority);
+        poll_until(&host, "the card of the held connection", |host| {
+            host.pending_approvals().iter().any(|card| card.title == authority)
+        });
+        refresh(&mut rt);
+        host.conversation_action(window, ConversationAction::AnswerApproval(answer)).unwrap();
+        proxied(&mut held, &dialer)
+    };
+    let (engine, terminal) = ways_out();
+    assert_eq!(asked(&engine, ALWAYS, ApprovalAnswer::AllowAlways), "HTTP/1.1 200");
+    assert_eq!(asked(&terminal, ONCE, ApprovalAnswer::AllowOnce), "HTTP/1.1 200");
+    for (out, authority) in [(&engine, ALWAYS), (&terminal, ALWAYS), (&terminal, ONCE)] {
+        assert_eq!(proxied(&mut connect(out, authority), &dialer), "HTTP/1.1 200", "{authority} is not asked twice");
+    }
+    let dialled = dialer.dialled.lock().unwrap().len();
+
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    assert_eq!(desk.sites().unwrap(), []);
+    for earlier in [&engine, &terminal] {
+        assert_eq!(proxied(&mut connect(earlier, ALWAYS), &dialer), "HTTP/1.1 407", "it is known no more");
+    }
+    let (engine, terminal) = ways_out();
+    assert_eq!(asked(&engine, ALWAYS, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(asked(&terminal, ALWAYS, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(asked(&terminal, ONCE, ApprovalAnswer::Deny), "HTTP/1.1 403");
+    assert_eq!(dialer.dialled.lock().unwrap().len(), dialled, "nothing left on an answer of before the clear");
+}
+
+/// A data clear pressed in a window empties the data root and reads every domain again without the
+/// thread that draws the windows ever touching the disk.
+#[test]
+fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
+    let (root, outside) = (TempRoot::new("g6-clear", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let host = outside.start(&root);
+    let (window, rt) = open_drawn(&host, Surface::Settings);
+    let rt = RefCell::new(rt);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    // A database, a document, and what the account brought along.
+    let guard = host_code("guard");
+    host.install_package(&install(&guard, false, true)).unwrap();
+    host.settings_action(window, SettingsAction::SetFontSize(17)).unwrap();
+    host.flush_background();
+    let entries = || std::fs::read_dir(&root.path).map_or(0, Iterator::count);
+    assert!(entries() > 2 && host.package_state(&pid("acme:guard"), &InstallScope::Global).is_some());
+    let on_frame = || host.runtime_diagnostics().frame().blocking_io();
+    let before = on_frame();
+
+    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    poll_until(&host, "the clear", |host| {
+        rt.borrow_mut().frame(0.0);
+        matches!(host.clear_phase(), ClearPhase::Completed { .. })
+    });
+    poll_until(&host, "what the pages read again", |host| host.pending_background_jobs() == 0);
+    assert_eq!(on_frame(), before, "the thread that draws did none of it");
+    assert_eq!(entries(), 0);
+    assert_eq!(host.package_state(&pid("acme:guard"), &InstallScope::Global), None);
+    assert!(host.settings_snapshot().ui.is_none_or(|ui| ui.value.appearance.font_size != 17));
+    assert_eq!(account_of(&host), None);
 }
 
 /// The terminal of Production is a real shell in the folder it was opened in: it writes there, and it

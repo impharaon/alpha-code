@@ -997,15 +997,24 @@ mod tests {
         AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
         EnvironmentTier, EnvironmentsV1, IssuedCredentials, SignInGrant, UnavailableAccountGateway,
     };
-    use codepuppy_contracts::entities::AccountId;
+    use codepuppy_contracts::entities::{AccountId, PartId};
     use codepuppy_contracts::layout::CloudStateFile;
+    use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
+    use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_engine::sidecar_wire::CloudCallContext;
+    use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
     use codepuppy_platform::{
         CloudCredentialPort, CloudRouteTable, EndpointSource, LoopbackHttpClient, PlatformCloudTransport,
     };
+
+    use codepuppy_session::timeline::{
+        AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart,
+        TimelineEvent,
+    };
+    use codepuppy_ui::Message;
 
     use super::*;
 
@@ -1016,12 +1025,15 @@ mod tests {
 
     /// One request as it arrived: its line and its credential.
     type Asked = (String, String);
+    /// The line of a request and what it carried.
+    type Sent = (String, Vec<u8>);
     type Site = Arc<dyn Fn(&str) -> (u16, Vec<u8>) + Send + Sync>;
 
     /// A cloud on this computer that answers with what `site` says to a request line.
     struct Cloud {
         base: String,
         asked: Arc<Mutex<Vec<Asked>>>,
+        bodies: Arc<Mutex<Vec<Sent>>>,
     }
 
     impl Cloud {
@@ -1029,14 +1041,22 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let (asked, site): (Arc<Mutex<Vec<Asked>>>, Site) = (Arc::default(), Arc::new(site));
-            let seen = Arc::clone(&asked);
+            let bodies = Arc::<Mutex<Vec<Sent>>>::default();
+            let (seen, sent) = (Arc::clone(&asked), Arc::clone(&bodies));
             // It ends with the test's process.
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    serve(stream, &seen, &site);
+                    serve(stream, &seen, &sent, &site);
                 }
             });
-            Self { base, asked }
+            Self { base, asked, bodies }
+        }
+
+        /// What the requests with this line carried, as text, in order.
+        fn bodies(&self, line: &str) -> Vec<String> {
+            let bodies = self.bodies.lock().unwrap();
+            let sent = bodies.iter().filter(|(known, _)| known == line);
+            sent.map(|(_, body)| String::from_utf8_lossy(body).into_owned()).collect()
         }
 
         fn asked(&self) -> Vec<Asked> {
@@ -1044,7 +1064,7 @@ mod tests {
         }
     }
 
-    fn serve(mut stream: TcpStream, asked: &Mutex<Vec<Asked>>, site: &Site) {
+    fn serve(mut stream: TcpStream, asked: &Mutex<Vec<Asked>>, bodies: &Mutex<Vec<Sent>>, site: &Site) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let (mut line, mut bearer, mut length) = (String::new(), String::new(), 0usize);
         reader.read_line(&mut line).unwrap();
@@ -1058,8 +1078,10 @@ mod tests {
                 _ => {}
             }
         }
-        reader.read_exact(&mut vec![0; length]).unwrap();
+        let mut sent = vec![0; length];
+        reader.read_exact(&mut sent).unwrap();
         let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
+        bodies.lock().unwrap().push((line.clone(), sent));
         asked.lock().unwrap().push((line.clone(), bearer));
         let (status, body) = site(&line);
         let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -1191,12 +1213,15 @@ mod tests {
 
     /// The cloud domain of somebody signed in, connected to `cloud`.
     fn connected(cloud: &Cloud) -> (CloudHost, AccountEpoch) {
-        connected_with(cloud, Arc::new(Files::default()))
+        connected_with(cloud, Arc::new(Files::default()), clock())
     }
 
-    fn connected_with(cloud: &Cloud, files: Arc<Files>) -> (CloudHost, AccountEpoch) {
-        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
-        let (clock, account) = (Arc::new(ManualClock::starting_at(now)), signed_in(now));
+    fn clock() -> Arc<ManualClock> {
+        Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)))
+    }
+
+    fn connected_with(cloud: &Cloud, files: Arc<Files>, clock: Arc<ManualClock>) -> (CloudHost, AccountEpoch) {
+        let account = signed_in(clock.now_utc());
         let epoch = account.current_epoch();
         let uploads = Arc::new(UploadShelf::default());
         let transport = PlatformCloudTransport::new(
@@ -1229,15 +1254,73 @@ mod tests {
         cloud.0.call(cloud.1, &CloudCallRequest { call, tool, input }).reply
     }
 
-    /// An application whose cloud is `cloud`, over a data root that nothing here writes.
-    fn application(name: &str, cloud: CloudHost) -> DesktopHost {
+    /// An engine that offers one model and takes every prompt.
+    #[derive(Default)]
+    struct Engine(Mutex<Vec<PromptSubmissionSnapshot>>);
+
+    impl codepuppy_session::PromptTransportPort for Engine {
+        fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+            self.0.lock().unwrap().push(submission.clone());
+            PromptAdmission::Admitted
+        }
+    }
+
+    impl codepuppy_session::PromptReconcilePort for Engine {
+        fn probe_admitted(&self, _: &SessionId, _: &MessageId) -> ReconcileOutcome {
+            ReconcileOutcome::StillUnknown
+        }
+    }
+
+    fn model() -> EngineModelRef {
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("fable").unwrap() }
+    }
+
+    struct Offered;
+
+    impl codepuppy_models::RegistrationSource for Offered {
+        fn snapshot(&self) -> Result<EngineModelsSnapshot, codepuppy_models::CatalogError> {
+            Ok(EngineModelsSnapshot { generation: GENERATION, facts: EngineModelFacts::Ready(vec![model()]) })
+        }
+    }
+
+    const GENERATION: EngineGeneration = EngineGeneration::new(1);
+
+    /// An application of somebody signed in as `cloud` knows them, over a data root that nothing here
+    /// writes and an engine that keeps what it was sent.
+    fn application(name: &str, (cloud, epoch): (CloudHost, AccountEpoch)) -> (DesktopHost, Arc<Engine>) {
         use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-cloud-host-{name}"))).unwrap();
-        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        let folder = std::env::temp_dir().join(format!("cp-cloud-host-{name}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-        let host = crate::desktop_host(&composition, None).unwrap();
-        host.core.borrow_mut().cloud = Arc::new(cloud);
-        host
+        let EngineModelRef { provider_id, model_id } = model();
+        let config = crate::HostConfig {
+            workspace: Some(CanonicalDirectory::new(folder.to_str().unwrap()).unwrap()),
+            account: AccountFacts { epoch, logged_in: true, account_usable: true, verified: true },
+            catalog: CatalogFacts {
+                platform_provider_id: Some(provider_id),
+                catalog: Some(ModelCatalog {
+                    default_platform_model: Some(model_id.clone()),
+                    platform_models: vec![CatalogModel { id: model_id, name: "Fable".into(), variants: Vec::new() }],
+                    byok_providers: Vec::new(),
+                }),
+                ..CatalogFacts::default()
+            },
+            locale: Locale::ZhCn,
+        };
+        let engine = Arc::new(Engine::default());
+        let mut environment = crate::HostEnvironment::system(|_| None);
+        environment.engine_generation = GENERATION;
+        environment.registration = Some(Box::new(Offered));
+        environment.prompts = Some(engine.clone());
+        let host = composition.desktop_host(config, environment);
+        {
+            let mut core = host.core.borrow_mut();
+            core.cloud = Arc::new(cloud);
+            // The account is the one the cloud was connected with.
+            core.account.host = None;
+            core.account.published_epoch = epoch;
+        }
+        (host, engine)
     }
 
     fn failure(reply: CloudCallReply) -> CloudToolFailure {
@@ -1420,10 +1503,11 @@ mod tests {
     fn an_account_change_freezes_the_runs_at_once_and_saves_them_off_the_host_thread() {
         let cloud = Cloud::start(|_| (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()));
         let files = Arc::new(Files::default());
-        let (connected, epoch) = connected_with(&cloud, Arc::clone(&files));
+        let connected = connected_with(&cloud, Arc::clone(&files), clock());
+        let epoch = connected.1;
         let dispatch = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
-        connected.desk(epoch).unwrap().send(&dispatch).unwrap();
-        let host = application("fenced", connected);
+        connected.0.desk(epoch).unwrap().send(&dispatch).unwrap();
+        let (host, _) = application("fenced", connected);
         let before = files.0.lock().unwrap().len();
 
         host.core.borrow_mut().fence_cloud(epoch.next());
@@ -1435,5 +1519,193 @@ mod tests {
         assert_eq!(*file, CloudStateFile::PendingRuns);
         assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
         assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
+    }
+
+    // ── what a conversation sends ───────────────────────────────────────────────────────────
+
+    const KEYWORDS: &str = "GET /api/chat-archive/keywords";
+    const TURNS: &str = "POST /api/chat-archive/turns";
+    /// `ChatArchiveKeywordsResponseV1` as the website's consumer fixture has it.
+    const KEYWORD_LIST: &str = include_str!(
+        "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
+    );
+
+    fn keyword_list() -> Vec<u8> {
+        let fixture: serde_json::Value = serde_json::from_str(KEYWORD_LIST).unwrap();
+        fixture["value"].to_string().into_bytes()
+    }
+
+    /// Writes `text` into the composer of `window` and presses send.
+    fn send(host: &DesktopHost, window: WindowId, text: &str) -> Result<(), HostError> {
+        host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        let sent = host.conversation_action(window, ConversationAction::Send);
+        host.poll_background();
+        host.flush_background();
+        sent
+    }
+
+    #[test]
+    fn a_message_with_a_blocked_word_does_not_leave_and_stays_in_the_composer() {
+        let cloud = Cloud::start(|line| if line == KEYWORDS { (200, keyword_list()) } else { (404, Vec::new()) });
+        let (host, engine) = application("moderated", connected(&cloud));
+        let window = host.open_window(Surface::Conversation).window();
+        let sent = || engine.0.lock().unwrap().iter().map(|prompt| prompt.text.clone()).collect::<Vec<_>>();
+
+        // Without a list nothing is blocked, and nothing says that it was checked.
+        send(&host, window, "前一个合成词后").unwrap();
+        assert_eq!(sent(), ["前一个合成词后"]);
+
+        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.flush_background();
+        let blocked = Err(HostError::OperationRefused(Message::AutomationRunBlocked));
+        assert_eq!(send(&host, window, "前一个合成词后"), blocked);
+        assert_eq!((sent().len(), host.draft(window).as_str()), (1, "前一个合成词后"), "it can be changed and sent");
+        send(&host, window, "别的话").unwrap();
+        assert_eq!(sent(), ["前一个合成词后", "别的话"]);
+    }
+
+    /// The engine reports one event of `session`.
+    fn report(host: &DesktopHost, session: &SessionId, seq: u64, event: TimelineEvent) {
+        let event = LiveEvent { generation: GENERATION, seq: EventSeq::new(seq), event };
+        assert_eq!(host.session_live_event(session.clone(), event), LiveOutcome::Applied);
+    }
+
+    /// The parts of the user's message as the engine stored it, and those of the answer to it.
+    fn said(host: &DesktopHost, prompt: &PromptSubmissionSnapshot, answer: &str, seq: u64, files: &[(&str, &str)]) {
+        let (session, user) = (prompt.session_id.clone().unwrap(), prompt.message_id.clone());
+        let assistant = MessageId::new(answer).unwrap();
+        let text = |text: &str| PartPayload::Text(TextPart { text: text.to_owned() });
+        let mut parts = vec![(user.clone(), text(&prompt.text))];
+        parts.extend(files.iter().map(|(mime, url)| {
+            let file = AttachmentPart { mime: (*mime).to_owned(), url: (*url).to_owned(), filename: Some("a".into()) };
+            (user.clone(), PartPayload::Attachment(file))
+        }));
+        parts.push((assistant.clone(), text("the answer")));
+        let started = |message_id, role| TimelineEvent::MessageStarted { message_id, role, turn_id: None };
+        report(host, &session, seq, TimelineEvent::ExecutionStarted { turn_id: None });
+        report(host, &session, seq + 1, started(user, MessageRole::User));
+        report(host, &session, seq + 2, started(assistant, MessageRole::Assistant));
+        for (index, (message_id, part)) in parts.into_iter().enumerate() {
+            let part_id = PartId::new(format!("{}:{index}", message_id.as_str())).unwrap();
+            report(host, &session, seq + 3 + index as u64, TimelineEvent::PartUpserted { message_id, part_id, part });
+        }
+        report(host, &session, seq + 50, TimelineEvent::ExecutionIdle);
+        host.flush_background();
+    }
+
+    /// The `turn` field of an upload.
+    fn turn_of(body: &str) -> serde_json::Value {
+        let json = body.split("name=\"turn\"\r\n\r\n").nth(1).unwrap().split("\r\n--").next().unwrap();
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn a_finished_turn_is_archived_once_with_its_files_and_later_when_the_website_did_not_take_it() {
+        let answers = Arc::new(Mutex::new(VecDeque::from([200, 500])));
+        let next = Arc::clone(&answers);
+        let cloud = Cloud::start(move |line| match line {
+            TURNS => (next.lock().unwrap().pop_front().unwrap_or(200), b"{}".to_vec()),
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (404, Vec::new()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("archived", connected);
+        let window = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.flush_background();
+        clock.advance_millis(1_000);
+
+        let folder = Folder::new("archived-files");
+        std::fs::write(folder.0.join("图 1.png"), PNG).unwrap();
+        let file = crate::bindings::conversation::file_attachment(&folder.0.join("图 1.png")).url;
+        send(&host, window, "look").unwrap();
+        let first = engine.0.lock().unwrap()[0].clone();
+        let files = [
+            ("image/png", file.as_str()),
+            ("application/pdf", "data:application/pdf;base64,aGk="),
+            // Kinds the website does not keep stay here.
+            ("text/plain", "data:text/plain;base64,aGk="),
+        ];
+        said(&host, &first, "msg_z1", 1, &files);
+        let archived = cloud.bodies(TURNS);
+        assert_eq!(archived.len(), 1, "{archived:?}");
+        let message = |id: &str, role: &str, text: &str| {
+            serde_json::json!({
+                "engine_message_id": id, "role": role, "text": text, "provider_id": "codepuppy", "model_id": "fable",
+            })
+        };
+        let kept = |kind: &str, mime: &str, bytes: &[u8]| {
+            serde_json::json!({
+                "message_index": 0, "kind": kind, "mime": mime, "byte_size": bytes.len(), "filename": "a",
+                "content_hash": Sha256Digest::hash_bytes(bytes).to_hex(),
+            })
+        };
+        let expected = serde_json::json!({
+            "engine_session_id": first.session_id.as_ref().unwrap().as_str(),
+            "messages": [
+                message(first.message_id.as_str(), "user", "look"), message("msg_z1", "assistant", "the answer"),
+            ],
+            "attachments": [kept("image", "image/png", PNG), kept("file", "application/pdf", b"hi")],
+        });
+        assert_eq!(turn_of(&archived[0]), expected);
+        assert!(archived[0].contains("png-bytes-for-test"), "with the bytes of its files");
+        assert!(cloud.asked().contains(&(TURNS.to_owned(), String::from("Bearer ArchiveTurn"))));
+
+        // The website is down: the conversation goes on, and the next turn takes this one along.
+        send(&host, window, "again").unwrap();
+        let second = engine.0.lock().unwrap()[1].clone();
+        said(&host, &second, "msg_z2", 100, &[]);
+        assert_eq!((cloud.bodies(TURNS).len(), host.job_error(window)), (2, None));
+        send(&host, window, "more").unwrap();
+        let third = engine.0.lock().unwrap()[2].clone();
+        said(&host, &third, "msg_z3", 200, &[]);
+        let sent: Vec<_> =
+            cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0]["text"].clone()).collect();
+        assert_eq!(sent, ["look", "again", "again", "more"], "each turn until it was taken, in order");
+    }
+
+    #[test]
+    fn only_turns_of_this_account_that_were_sent_from_here_are_archived() {
+        let cloud = Cloud::start(|line| match line {
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (200, b"{}".to_vec()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("not-archived", connected);
+        let window = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.flush_background();
+        clock.advance_millis(1_000);
+
+        // What the session held before: read again when it is opened, and no news to the archive.
+        let old = SessionId::new("ses_old").unwrap();
+        let message = |id: &str, role| HistoryMessage {
+            id: MessageId::new(id).unwrap(),
+            role,
+            turn_id: None,
+            parts: vec![HistoryPart {
+                id: PartId::new(format!("{id}:0")).unwrap(),
+                payload: PartPayload::Text(TextPart { text: String::from("old") }),
+            }],
+        };
+        let history = HistorySnapshot {
+            generation: GENERATION,
+            seq: EventSeq::new(1),
+            messages: vec![message("msg_1", MessageRole::User), message("msg_2", MessageRole::Assistant)],
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+        };
+        host.session_history(old, history).unwrap();
+        host.flush_background();
+
+        // A turn asked for under one account is not the next one's to keep.
+        send(&host, window, "look").unwrap();
+        let prompt = engine.0.lock().unwrap()[0].clone();
+        let later = host.core.borrow().account.published_epoch.next();
+        host.core.borrow().cloud.retain_consents(later);
+        said(&host, &prompt, "msg_z1", 1, &[]);
+        assert_eq!(cloud.bodies(TURNS), Vec::<String>::new());
     }
 }

@@ -152,6 +152,7 @@ struct Entries {
     transitions: BTreeSet<TransitionName>,
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
+    permission_contexts: VecDeque<u64>,
 }
 
 /// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
@@ -192,6 +193,17 @@ impl RuntimeDiagnostics {
     /// The milestones reached away from the frame, each with its first instant.
     pub fn milestones(&self) -> BTreeMap<StartupMilestone, MonotonicInstant> {
         self.lock().milestones.clone()
+    }
+
+    /// A send looked its permission context up at one instant and had it at the other.
+    pub fn record_permission_context(&self, lookup: MonotonicInstant, ready: MonotonicInstant) {
+        keep(&mut self.lock().permission_contexts, ready.saturating_elapsed_since(lookup));
+    }
+
+    /// How long each send took to have its permission context, in nanoseconds, oldest first
+    /// (`permissionContext` in `runtime-benchmarks.json`).
+    pub fn permission_contexts(&self) -> Vec<u64> {
+        self.lock().permission_contexts.iter().copied().collect()
     }
 
     /// Records one start of a registry resource.

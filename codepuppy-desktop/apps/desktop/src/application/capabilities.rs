@@ -103,6 +103,7 @@ impl HostCore {
     /// Takes the capability snapshot of a send from `window`'s chat. It never holds up the send: the
     /// engine reads the published runtime snapshot itself.
     pub(super) fn capabilities_for_send(&mut self, window: WindowId) {
+        let lookup = self.clock.monotonic();
         let account = self.account.host.as_ref().map(|account| account.service.snapshot());
         let chat = self.chat_project(window);
         let versions = SnapshotVersions {
@@ -117,5 +118,6 @@ impl HostCore {
         let project = chat.as_ref().map(|(project, ..)| project);
         let rows = CommittedRows { view: &self.extensions.view, project };
         self.capabilities.snapshot_for_send(&versions, &rows).ok();
+        self.diagnostics.record_permission_context(lookup, self.clock.monotonic());
     }
 }

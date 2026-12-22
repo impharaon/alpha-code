@@ -131,3 +131,7 @@ workspace = true
 [[test]]
 name = "t22_candidate_journey"
 path = "../../tests/scenarios/t22_candidate_journey.rs"
+
+[[test]]
+name = "t25_runtime_benchmarks"
+path = "../../tests/scenarios/t25_runtime_benchmarks.rs"

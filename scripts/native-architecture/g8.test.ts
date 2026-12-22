@@ -506,6 +506,25 @@ test("a use case that is gone or cannot be read is not taken for one that acts",
   expect(messagesOf(unread(complete()))).toContainEqual(expect.stringMatching(/automation\.rs:\d+: feature-action: automation_action cannot be read/))
 })
 
+test("a page that matches on ranges is read, and what its arms draw is still judged", () => {
+  const file = "features/account/src/page.rs"
+  const helper = (last: string) => `
+fn sized(bytes: u64) -> Node {
+    const KB: u64 = 1024;
+    match bytes {
+        0..KB => button("account/small", PICK_COMMAND),
+        KB..=9_999 | 20_000..=29_999 => button("account/middle", PICK_COMMAND),
+        size @ 10_000..20_000 if size > KB => button("account/large", PICK_COMMAND),
+        ..=u64::MAX => ${last},
+    }
+}
+`
+  const drawn = (last: string) => chain(edit(file, "    column(props)\n", "    column(props, sized(props.names.len() as u64))\n"), append(file, helper(last)))(complete())
+  expect(messagesOf(drawn('button("account/huge", PICK_COMMAND)'))).toEqual([])
+  expect(messagesOf(drawn('Node::Button { key: "account/huge", command: "account.gone" }')))
+    .toEqual([expect.stringMatching(/page\.rs:\d+: feature-action: the page of feature-account draws a control for account\.gone/)])
+})
+
 test("a page of unkeyed or foreign nodes fails", () => {
   const file = "features/models/src/page.rs"
   const cases: Array<[Mutation, string]> = [

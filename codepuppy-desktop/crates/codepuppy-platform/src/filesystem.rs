@@ -10,7 +10,7 @@
 //! still resolve to the authorised path below it, and the file opened must be the one resolved. A
 //! symlink or rename swapped in at any point after authorisation reads nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
@@ -168,10 +168,11 @@ impl PreviewReadPort for PlatformPreviewReader {
     }
 }
 
-/// Entries of one folder kept for the tree; the rest is counted.
-const FOLDER_ENTRIES: usize = 2_000;
-/// Rows of one tree over all its expanded folders.
-const TREE_ROWS: usize = 20_000;
+/// Entries of one folder that are listed until more are asked for, and how many each further batch
+/// holds; the rest is counted.
+pub const FOLDER_ENTRIES: usize = 2_000;
+/// Rows of one tree over all its expanded folders, first and with each further batch.
+pub const TREE_ROWS: usize = 20_000;
 /// Names no tree shows: version control's own storage and what the Finder leaves behind.
 const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
 
@@ -179,8 +180,12 @@ const HIDDEN_NAMES: [&str; 2] = [".git", ".DS_Store"];
 pub enum TreeRowKind {
     Folder,
     File,
-    /// Stands for this many entries of the folder that are not listed.
-    Omitted(usize),
+    /// Stands for `count` entries of the folder that are not listed. A larger limit lists more of
+    /// them, unless all that is left are names the contracts cannot carry.
+    Omitted {
+        count: usize,
+        more: bool,
+    },
 }
 
 /// One row of a workspace's file tree, in display order.
@@ -213,26 +218,30 @@ fn contained_folder(root: &CanonicalDirectory, relative: &str) -> Result<PathBuf
     Ok(folder)
 }
 
-/// The entries of one folder, folders first, and how many more there are.
-fn folder_entries(
-    root: &CanonicalDirectory,
-    relative: &str,
-) -> Result<(Vec<(String, TreeRowKind)>, usize), ContainmentError> {
+/// The first entries of one folder, folders first.
+#[derive(Default)]
+struct FolderEntries {
+    listed: Vec<(String, TreeRowKind)>,
+    /// Entries past the limit.
+    beyond: usize,
+    /// Entries whose name the contracts cannot carry, so that they could not be opened either.
+    unnamed: usize,
+}
+
+/// Every name is read, so the entries come in the same order whatever `limit` is, and no more than
+/// `limit` of them are kept.
+fn folder_entries(root: &CanonicalDirectory, relative: &str, limit: usize) -> Result<FolderEntries, ContainmentError> {
     let folder = contained_folder(root, relative)?;
-    let mut entries = Vec::new();
-    let mut omitted = 0;
+    let mut found = FolderEntries::default();
+    // Ordered as they are listed, the last one on top.
+    let mut first = BinaryHeap::new();
     for entry in std::fs::read_dir(&folder)? {
         let entry = entry?;
-        // A name the contracts cannot carry could not be opened either.
         let Ok(name) = entry.file_name().into_string() else {
-            omitted += 1;
+            found.unnamed += 1;
             continue;
         };
         if HIDDEN_NAMES.contains(&name.as_str()) {
-            continue;
-        }
-        if entries.len() >= TREE_ROWS {
-            omitted += 1;
             continue;
         }
         let kind = entry.file_type()?;
@@ -240,49 +249,70 @@ fn folder_entries(
         let inside =
             || canonical_path(&entry.path()).is_ok_and(|real| real.starts_with(root.as_str()) && real.is_dir());
         let is_folder = kind.is_dir() || (kind.is_symlink() && inside());
-        entries.push((name, if is_folder { TreeRowKind::Folder } else { TreeRowKind::File }));
+        first.push((!is_folder, name.to_lowercase(), name));
+        if first.len() > limit {
+            first.pop();
+            found.beyond += 1;
+        }
     }
-    entries.sort_by_cached_key(|(name, kind)| (*kind != TreeRowKind::Folder, name.to_lowercase(), name.clone()));
-    omitted += entries.len().saturating_sub(FOLDER_ENTRIES);
-    entries.truncate(FOLDER_ENTRIES);
-    Ok((entries, omitted))
+    let listed = |(is_file, _, name)| (name, if is_file { TreeRowKind::File } else { TreeRowKind::Folder });
+    found.listed = first.into_sorted_vec().into_iter().map(listed).collect();
+    Ok(found)
 }
 
 /// The file tree of the workspace `root` with the folders in `expanded` open. An expanded folder
 /// that has gone, cannot be read or leads out of the workspace shows as a folder without entries;
 /// only the root itself has to be readable.
 pub fn list_tree(root: &CanonicalDirectory, expanded: &BTreeSet<String>) -> Result<Vec<TreeRow>, ContainmentError> {
-    let mut rows = Vec::new();
-    push_folder(root, "", 0, expanded, &mut rows)?;
-    Ok(rows)
+    list_tree_with_limits(root, expanded, &BTreeMap::new(), TREE_ROWS)
 }
 
-fn push_folder(
+/// [`list_tree`] with room for more: `folder_limits` entries of the folders it names (by their path,
+/// the root by an empty one) instead of [`FOLDER_ENTRIES`], and `tree_rows` rows over all of them.
+pub fn list_tree_with_limits(
     root: &CanonicalDirectory,
-    folder: &str,
-    depth: u16,
     expanded: &BTreeSet<String>,
-    rows: &mut Vec<TreeRow>,
-) -> Result<(), ContainmentError> {
-    let (entries, mut omitted) = folder_entries(root, folder)?;
-    // The one place a path is made: the folder's own path and the entry's name, joined once.
-    let below = |name: &str| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
-    for (name, kind) in entries {
-        if rows.len() >= TREE_ROWS {
-            omitted += 1;
-            continue;
+    folder_limits: &BTreeMap<String, usize>,
+    tree_rows: usize,
+) -> Result<Vec<TreeRow>, ContainmentError> {
+    let mut listing = TreeListing { root, expanded, folder_limits, tree_rows, rows: Vec::new() };
+    listing.push_folder("", 0)?;
+    Ok(listing.rows)
+}
+
+struct TreeListing<'a> {
+    root: &'a CanonicalDirectory,
+    expanded: &'a BTreeSet<String>,
+    folder_limits: &'a BTreeMap<String, usize>,
+    tree_rows: usize,
+    rows: Vec<TreeRow>,
+}
+
+impl TreeListing<'_> {
+    fn push_folder(&mut self, folder: &str, depth: u16) -> Result<(), ContainmentError> {
+        let limit = self.folder_limits.get(folder).copied().unwrap_or(FOLDER_ENTRIES);
+        let FolderEntries { listed, mut beyond, unnamed } = folder_entries(self.root, folder, limit)?;
+        // The one place a path is made: the folder's own path and the entry's name, joined once.
+        let below = |name: &str| if folder.is_empty() { name.to_owned() } else { format!("{folder}/{name}") };
+        for (name, kind) in listed {
+            if self.rows.len() >= self.tree_rows {
+                beyond += 1;
+                continue;
+            }
+            let path = below(&name);
+            let opens = kind == TreeRowKind::Folder && self.expanded.contains(&path);
+            self.rows.push(TreeRow { path: path.clone(), name, depth, kind });
+            if opens {
+                self.push_folder(&path, depth.saturating_add(1)).ok();
+            }
         }
-        let path = below(&name);
-        let opens = kind == TreeRowKind::Folder && expanded.contains(&path);
-        rows.push(TreeRow { path: path.clone(), name, depth, kind });
-        if opens {
-            push_folder(root, &path, depth.saturating_add(1), expanded, rows).ok();
+        let count = beyond + unnamed;
+        if count > 0 {
+            let kind = TreeRowKind::Omitted { count, more: beyond > 0 };
+            self.rows.push(TreeRow { path: below(""), name: String::new(), depth, kind });
         }
+        Ok(())
     }
-    if omitted > 0 {
-        rows.push(TreeRow { path: below(""), name: String::new(), depth, kind: TreeRowKind::Omitted(omitted) });
-    }
-    Ok(())
 }
 
 /// The bytes of the regular file `relative` of the workspace `root`, as a prompt that names it with

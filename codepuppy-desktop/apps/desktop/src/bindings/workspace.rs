@@ -29,6 +29,21 @@ const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_worksp
     }
 }
 
+fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_workspace::PreviewBodyView {
+    use codepuppy_preview::OfficeAdvisory;
+    let page = |page: &codepuppy_preview::RenderedPage| feature_workspace::DocumentPageView {
+        title: page.title.clone(),
+        text: page.text.clone(),
+    };
+    let is_cut = |advisory: &OfficeAdvisory| {
+        matches!(advisory, OfficeAdvisory::PagesTruncated { .. } | OfficeAdvisory::TextOmitted)
+    };
+    feature_workspace::PreviewBodyView::Document {
+        pages: rendition.pages.iter().map(page).collect(),
+        more: rendition.advisories.iter().any(is_cut),
+    }
+}
+
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
@@ -51,7 +66,14 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
             }),
             body: match &ready.body {
                 PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
-                PreviewBody::Image | PreviewBody::Office(_) => PreviewBodyView::Canvas,
+                PreviewBody::Office(rendition) => document_body(rendition),
+                PreviewBody::Image(image) => PreviewBodyView::Image(feature_workspace::ImageView {
+                    media_type: image.media_type,
+                    size: image.size,
+                    bytes: ready.content.map(|content| content.byte_len).unwrap_or_default(),
+                    words: image.words.clone(),
+                    more: image.truncated,
+                }),
                 PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
             },
         },
@@ -70,7 +92,7 @@ pub fn tree_items(rows: Vec<TreeRow>) -> Vec<FileTreeItemView> {
         let (name, kind) = match row.kind {
             TreeRowKind::Folder => (row.name, FileNodeKind::Folder { expanded: false }),
             TreeRowKind::File => (row.name, FileNodeKind::File),
-            TreeRowKind::Omitted(count) => (format!("… +{count}"), FileNodeKind::Omitted),
+            TreeRowKind::Omitted { count, more } => (format!("… +{count}"), FileNodeKind::Omitted { more }),
         };
         FileTreeItemView { path: row.path, name, depth: row.depth, kind, dirty: false, protected: false }
     };
@@ -209,7 +231,7 @@ mod tests {
             row("src", 0, TreeRowKind::Folder),
             row("src/src", 1, TreeRowKind::Folder),
             row("src/src/main.rs", 2, TreeRowKind::File),
-            row("src/", 1, TreeRowKind::Omitted(3)),
+            row("src/", 1, TreeRowKind::Omitted { count: 3, more: true }),
             row("README.md", 0, TreeRowKind::File),
         ]);
         let seen = |expanded: &[&str]| -> Vec<String> {

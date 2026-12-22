@@ -7,7 +7,7 @@
 //! through [`Ports::authorise`] before anything is shown, and a refusal clears what was shown.
 //! Bytes are read only through a read-only [`Effect::Fetch`] and verified chunk by chunk; nothing
 //! here can run a tool or a cloud job again. Office documents are converted by the bundled port
-//! under bounds and cached by their verified digest. One native web view per window is
+//! under bounds and cached by their verified digest ([`convert_office`]). One native web view per window is
 //! coordinated by [`NativePlacementCoordinator`], hidden whenever window UI covers it.
 //!
 //! The domain is pure: it performs no I/O and reads no clock. Adapters answer
@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 mod content;
+mod convert;
+mod image;
 mod integrity;
 mod office;
 mod path;
@@ -25,6 +27,8 @@ mod service;
 pub use content::{
     Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, kind_of_extension, kind_of_media_type,
 };
+pub use convert::{ConversionError, ConvertedDocument, convert_office};
+pub use image::ImageSummary;
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -83,8 +87,8 @@ pub enum PreviewFailure {
 pub enum PreviewBody {
     /// Verified text; `truncated` when only its first [`MAX_TEXT_PREVIEW_BYTES`] are shown.
     Text { text: String, truncated: bool },
-    /// A verified image, drawn natively from the bytes of `content`.
-    Image,
+    /// A verified image, drawn natively from the bytes of `content`, and what they say of it.
+    Image(ImageSummary),
     /// Pages converted by the bundled Office port.
     Office(OfficeRendition),
     /// Content hosted in an isolated web surface placed through the native coordinator.

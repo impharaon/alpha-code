@@ -13,6 +13,7 @@ use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PreviewResou
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
 use crate::content::{Carrier, ContentKind, classify};
+use crate::image::ImageSummary;
 use crate::integrity::{IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache, RenderedPage,
@@ -423,21 +424,24 @@ impl PreviewService {
                 return;
             }
         };
-        let text = if kind.is_text() {
-            kept
+        let (mut text, mut image) = (Vec::new(), ImageSummary::default());
+        if kind.is_text() {
+            text = kept;
         } else {
+            if kind == ContentKind::ImageMedia {
+                image = ImageSummary::of(&kept);
+            }
             if let Some(pane) = self.panes.get_mut(&window) {
                 pane.document = Some((content.digest, Arc::from(kept)));
             }
-            Vec::new()
-        };
+        }
         let ready = |body| PreviewStatus::Ready(ReadyPreview { kind, content: Some(content), body });
         let status = match kind.carrier() {
             Carrier::Native if kind.is_text() => match decode_text(text, truncated) {
                 Some(text) => ready(PreviewBody::Text { text, truncated }),
                 None => PreviewStatus::Unsupported,
             },
-            Carrier::Native => ready(PreviewBody::Image),
+            Carrier::Native => ready(PreviewBody::Image(image)),
             Carrier::Web(profile) => {
                 ready(PreviewBody::Web { profile, target: NativeTarget::Document { resource, digest: content.digest } })
             }

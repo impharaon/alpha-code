@@ -198,7 +198,7 @@ fn tree(scratch: &Scratch, expanded: &[&str]) -> Vec<String> {
     let row = |row: TreeRow| match row.kind {
         TreeRowKind::Folder => format!("{} {}/", row.depth, row.path),
         TreeRowKind::File => format!("{} {}", row.depth, row.path),
-        TreeRowKind::Omitted(count) => format!("{} … +{count}", row.depth),
+        TreeRowKind::Omitted { count, .. } => format!("{} … +{count}", row.depth),
     };
     rows.into_iter().map(row).collect()
 }
@@ -229,7 +229,34 @@ fn a_long_folder_is_cut_and_says_how_much_is_missing() {
     }
     let rows = list_tree(&root(&scratch), &BTreeSet::new()).unwrap();
     assert_eq!(rows.len(), FOLDER_ENTRIES + 1);
-    assert_eq!(rows.last().unwrap().kind, TreeRowKind::Omitted(3));
+    assert_eq!(rows.last().unwrap().kind, TreeRowKind::Omitted { count: 3, more: true });
+}
+
+#[test]
+fn larger_limits_list_the_rest_in_the_same_order_until_nothing_is_left_out() {
+    let scratch = Scratch::new("batches");
+    for index in 0..7 {
+        put(&scratch, &format!("many/{index}"), "");
+    }
+    put(&scratch, "last", "");
+    let expanded = BTreeSet::from([String::from("many")]);
+    let listed = |folder: usize, rows: usize| {
+        let limits = BTreeMap::from([(String::from("many"), folder)]);
+        let rows = list_tree_with_limits(&root(&scratch), &expanded, &limits, rows).unwrap();
+        let shown = |row: TreeRow| match row.kind {
+            TreeRowKind::Omitted { count, more: true } => format!("{}+{count}", row.path),
+            _ => row.path,
+        };
+        rows.into_iter().map(shown).collect::<Vec<_>>()
+    };
+    // Cut by the folder's own limit.
+    assert_eq!(listed(2, 100), ["many", "many/0", "many/1", "many/+5", "last"]);
+    assert_eq!(listed(4, 100), ["many", "many/0", "many/1", "many/2", "many/3", "many/+3", "last"]);
+    // Cut by the rows of the whole tree: every folder says what it lacks.
+    assert_eq!(listed(7, 3), ["many", "many/0", "many/1", "many/+5", "+1"]);
+    let whole = listed(7, 9);
+    assert_eq!((whole.len(), whole.last().unwrap().as_str()), (9, "last"));
+    assert_eq!(listed(usize::MAX, usize::MAX), whole);
 }
 
 #[cfg(unix)]

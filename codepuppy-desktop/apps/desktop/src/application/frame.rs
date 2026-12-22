@@ -1,6 +1,7 @@
 //! Frame projection: what one window draws now, recorded as what it showed.
 
 use super::*;
+use crate::windows::PresentedWorkspace;
 
 /// Why the last send from the chat of a window went nowhere. The conversation page itself shows only
 /// what became of a prompt that left; the models page has a notice of its own for this.
@@ -14,13 +15,26 @@ fn unsent(state: &WindowState, models: &ModelsSnapshot) -> Option<HostError> {
 }
 
 impl HostCore {
-    /// The page of `window`; `models` is its own resolution ([`HostCore::window_models`]).
-    pub(super) fn page(&self, window: WindowId, settings: &SettingsSnapshot, models: &ModelsSnapshot) -> Option<Node> {
+    /// The page of `window` and, of the workspace page, what it is drawn from; `models` is its own
+    /// resolution ([`HostCore::window_models`]).
+    fn page(
+        &self,
+        window: WindowId,
+        settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
+    ) -> Option<(Node, Option<PresentedWorkspace>)> {
         let state = self.windows.get(&window)?;
+        let mut workspace = None;
         let mut page = match state.summary.surface {
             Surface::Conversation => feature_conversation::view(&self.conversation_props(window, state)),
             Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
-            Surface::Workspace => feature_workspace::view(&self.workspace_page_props(window, state)),
+            Surface::Workspace => {
+                let props = self.workspace_page_props(window, state);
+                let page = feature_workspace::view(&props);
+                let shown = state.chat.as_ref().map(|chat| chat.workspace.clone());
+                workspace = Some(PresentedWorkspace { workspace: shown, props });
+                page
+            }
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
             Surface::Automations => feature_automation::view(&self.automation_props(state)),
             Surface::Settings => feature_settings::view(&self.settings_props(state, settings)),
@@ -29,7 +43,7 @@ impl HostCore {
         if let Some((field, preedit)) = &state.page_composing {
             show_composition(&mut page, field, preedit);
         }
-        Some(page)
+        Some((page, workspace))
     }
 }
 
@@ -57,7 +71,7 @@ impl DesktopHost {
     pub fn page(&self, window: WindowId) -> Option<Node> {
         let core = self.core.borrow();
         let settings = core.settings.shared_snapshot();
-        core.page(window, &settings, &core.window_models(window))
+        core.page(window, &settings, &core.window_models(window)).map(|(page, _)| page)
     }
 }
 
@@ -104,7 +118,7 @@ impl DesktopHost {
         let state = core.windows.get(&window);
         let failure = state.and_then(|state| state.job_error.clone().or_else(|| unsent(state, &models)));
         let status = status_binding::view(&status_binding::summary(&models, &settings), failure.as_ref());
-        let page = core.page(window, &settings, &models);
+        let (page, workspace) = core.page(window, &settings, &models).unzip();
         let generation = core.generation;
         let account_epoch = core.account.host.as_ref().map(|account| account.service.snapshot().epoch);
         let published_epoch = core.account.published_epoch;
@@ -132,6 +146,7 @@ impl DesktopHost {
             page: page.clone(),
             status: status.clone(),
             approval,
+            workspace: workspace.flatten().map(Arc::new),
         });
         state.rendered_generation = generation;
         Frame::Open(Box::new(OpenFrame { summary, theme, page, status, account_epoch }))

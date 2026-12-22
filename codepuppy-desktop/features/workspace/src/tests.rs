@@ -134,7 +134,12 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Ready {
             format: PreviewFormat::Office(OfficeKindView::Docx),
             integrity: Some(IntegrityBadge::Verified),
-            body: PreviewBodyView::Canvas,
+            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true },
+        },
+        PreviewPaneState::Ready {
+            format: PreviewFormat::Image,
+            integrity: Some(IntegrityBadge::Verified),
+            body: PreviewBodyView::Image(ImageView::default()),
         },
         PreviewPaneState::Ready {
             format: PreviewFormat::HtmlSandbox,
@@ -419,6 +424,41 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("MCP"));
     assert!(!has(&rt, "workspace/preview-integrity"), "a live view claims no verification");
 
+    let ready = |format, body| ViewProps {
+        preview: PreviewPaneView {
+            state: PreviewPaneState::Ready { format, integrity: Some(IntegrityBadge::Verified), body },
+            ..PreviewPaneView::default()
+        },
+        ..page()
+    };
+    // The surface holds what is shown, so an accessibility client finds it there too.
+    let in_surface = |rt: &Runtime<Window>, key: &str| {
+        let nodes = rt.accessibility_tree().nodes;
+        let child = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().0;
+        let surface = nodes.iter().find(|(_, node)| node.author_id() == Some(PREVIEW_SURFACE_KEY));
+        assert!(surface.is_none_or(|(_, node)| node.children().contains(&child)), "{key}");
+        assert!(rt.find(key).is_some() && rt.find(PREVIEW_SURFACE_KEY).is_some(), "{key}");
+    };
+    let sheet =
+        |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
+    let pages = vec![sheet(Some("预算"), "Item\tCost"), sheet(None, "")];
+    let office = PreviewFormat::Office(OfficeKindView::Xlsx);
+    let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
+    in_surface(&rt, "workspace/preview-pages");
+    assert_eq!(a11y(&rt, "workspace/preview-pages").value(), Some("1 · 预算\nItem\tCost\n\n2\n—\n\n…"));
+    assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
+
+    let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
+    let drawing = ImageView { bytes: 80, words: String::from("title"), more: true, ..ImageView::default() };
+    let shown = |image| runtime(view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image))), Locale::EnUs);
+    let rt = shown(png);
+    in_surface(&rt, "workspace/preview-image");
+    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("image/png · 48 × 32 · 1.5 KB"));
+    assert!(!has(&rt, "workspace/preview-image-words"));
+    let rt = shown(drawing);
+    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("80 B"));
+    assert_eq!(a11y(&rt, "workspace/preview-image-words").value(), Some("title\n…"));
+
     let empty = ViewProps::for_directory(None);
     let rt = runtime(view(&empty), Locale::EnUs);
     assert_eq!(a11y(&rt, "workspace/preview-empty").label(), Some("Choose a file to preview it here"));
@@ -528,14 +568,26 @@ fn a_terminal_that_ended_says_so_keeps_its_text_and_takes_nothing() {
 }
 
 #[test]
-fn the_row_that_counts_unlisted_entries_opens_nothing() {
+fn the_row_that_counts_unlisted_entries_lists_the_next_batch_while_there_is_one() {
     let mut props = page();
-    props.files.push(item("+12", 0, FileNodeKind::Omitted));
+    let omitted = |path: &str, name: &str, more| FileTreeItemView {
+        name: name.to_owned(),
+        ..item(path, 1, FileNodeKind::Omitted { more })
+    };
+    let rows = [omitted("src/", "… +12", true), omitted("", "… +7", true), omitted("docs/", "… +1", false)];
+    props.files.extend(rows);
     let choices: Vec<Choice> =
         props.files.iter().map(|row| Choice::text(FILE_OPTION_KEY, file_label(row), false, true)).collect();
     let mut rt = runtime(view(&props), Locale::ZhCn);
-    let row = a11y(&rt, &option_key(&choices, 3));
-    assert_eq!((row.label(), row.is_disabled()), (Some("+12"), true));
-    assert_eq!(press(&mut rt, &option_key(&choices, 3)), None);
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 3 }), None);
+    for (index, label, folder) in [(3, "  … +12", "src"), (4, "  … +7", "")] {
+        let row = a11y(&rt, &option_key(&choices, index));
+        assert_eq!((row.label(), row.is_disabled()), (Some(label), false));
+        let intent = press(&mut rt, &option_key(&choices, index)).unwrap();
+        let more = FeatureAction::LoadMoreFiles { folder: folder.to_owned() };
+        assert_eq!(intent_action(&props, intent), Some(more));
+    }
+    // What no listing can name offers nothing.
+    assert!(a11y(&rt, &option_key(&choices, 5)).is_disabled());
+    assert_eq!(press(&mut rt, &option_key(&choices, 5)), None);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: FILES_KEY, index: 5 }), None);
 }

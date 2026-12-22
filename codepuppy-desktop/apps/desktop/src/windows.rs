@@ -5,6 +5,7 @@
 //! window types or selects never reaches another.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, SessionId, WindowId,
@@ -103,6 +104,10 @@ pub struct WorkspaceWindow {
     pub tab: feature_workspace::WorkspaceTab,
     /// Paths of the folders the window expanded in the file tree.
     pub expanded_folders: BTreeSet<String>,
+    /// Entries the window asked to list of long folders, by path; the others keep the first batch.
+    pub folder_limits: BTreeMap<String, usize>,
+    /// Rows the window asked the whole tree to hold; less than the first batch asks for nothing.
+    pub tree_row_limit: usize,
     pub selected_file: Option<String>,
     pub selected_change: Option<String>,
     pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
@@ -126,6 +131,15 @@ pub struct WindowSummary {
     pub picker_open: bool,
 }
 
+/// The workspace page a window drew. A press on it means the rows and terminals drawn here, whatever
+/// another window changed since, and nothing of a folder the window went to since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedWorkspace {
+    /// The workspace the window was in; `None` without one.
+    pub workspace: Option<WorkspaceId>,
+    pub props: feature_workspace::ViewProps,
+}
+
 /// What a window showed in its last frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Presented {
@@ -145,6 +159,8 @@ pub struct Presented {
     pub status: Node,
     /// The approval card the window drew, if any: its buttons decide exactly this request.
     pub approval: Option<PresentedApproval>,
+    /// What the page was drawn from while it was the workspace page.
+    pub workspace: Option<Arc<PresentedWorkspace>>,
 }
 
 /// The chat a window shows: its workspace, that workspace's directory and the session slot
@@ -228,6 +244,10 @@ pub(crate) struct WindowState {
     /// Why the window's last settings edit was refused, until a later edit commits.
     pub(crate) settings_error: LastRefusal<SettingsWriteError>,
     pub(crate) presented: Option<Presented>,
+    /// The workspace page on the screen when the window's frame began. What the frame's poll brings
+    /// is drawn, and so presented, before the frame hands on the press that waits: the press was
+    /// made on this page and finds its row by position.
+    pub(crate) workspace_on_screen: Option<Arc<PresentedWorkspace>>,
     pub(crate) rendered_generation: u64,
     /// The waiting approval requests whose card this window collapsed.
     pub(crate) collapsed_approvals: BTreeSet<ApprovalRequestId>,
@@ -264,6 +284,7 @@ impl WindowState {
             transient: None,
             settings_error: LastRefusal::default(),
             presented: None,
+            workspace_on_screen: None,
             rendered_generation: 0,
             collapsed_approvals: BTreeSet::new(),
             approval_outcome: None,
@@ -320,6 +341,7 @@ impl WindowState {
         self.transient = None;
         self.settings_error.clear();
         self.presented = None;
+        self.workspace_on_screen = None;
         self.collapsed_approvals.clear();
         self.approval_outcome = None;
         self.job_error = None;

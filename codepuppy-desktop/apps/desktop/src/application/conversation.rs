@@ -9,11 +9,29 @@ impl HostCore {
         for control in approval_desk::controls_of(effects) {
             // Each outcome is kept in the control log; a refused or unconfirmed control is
             // reconciled from the engine's own next snapshot, never retried blind.
-            self.send_control(control).ok();
+            self.send_control(None, control).ok();
         }
     }
 
-    pub(super) fn send_control(&mut self, control: EngineControl) -> Result<(), ControlFailure> {
+    /// Hands `control` to the engine and keeps its outcome. An engine that starts on demand is asked
+    /// on the prompt lane, after the prompts before it; `window` is told when that fails.
+    pub(super) fn send_control(
+        &mut self,
+        window: Option<WindowId>,
+        control: EngineControl,
+    ) -> Result<(), ControlFailure> {
+        if let Some(engine) = self.server.engine.clone() {
+            let asked = control.clone();
+            let queued = self.submit_job(window, HostJob::Control(control.clone()), move || {
+                let result = engine.control(&asked);
+                HostOutcome::Control { control: asked, result }
+            });
+            // Nothing reached the engine.
+            return queued.map_err(|_| {
+                self.server.controls.push((control, Err(ControlFailure::EngineOffline)));
+                ControlFailure::EngineOffline
+            });
+        }
         let result = match &self.server.engine_control {
             Some(engine) => engine.control(&control),
             None => Err(ControlFailure::EngineOffline),
@@ -88,7 +106,7 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                if core.server.engine_control.is_none() {
+                if !core.engine_reachable() {
                     return Err(ControlFailure::EngineOffline.into());
                 }
                 core.mark(StartupMilestone::InputReady);
@@ -100,7 +118,7 @@ impl DesktopHost {
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
-                if core.server.engine_control.is_none() {
+                if !core.engine_reachable() {
                     return Err(ControlFailure::EngineOffline.into());
                 }
                 core.generation += 1;
@@ -113,7 +131,7 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
                 core.generation += 1;
-                core.send_control(EngineControl::CancelQueued { session, item })?;
+                core.send_control(Some(window), EngineControl::CancelQueued { session, item })?;
                 return Ok(());
             }
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
@@ -143,6 +161,7 @@ impl DesktopHost {
     pub fn session_live_event(&self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
+        core.follow_turn(&session, &event.event);
         let outcome = core.session.apply_live_event(session, event);
         core.drain_session_effects();
         outcome
@@ -168,6 +187,9 @@ impl DesktopHost {
     /// The event stream is back under `generation`.
     pub fn session_stream_reconnected(&self, generation: EngineGeneration) {
         let mut core = self.core.borrow_mut();
+        if let Some(engine) = &core.server.engine {
+            engine.generation_seen(generation);
+        }
         core.advance_engine_generation(generation);
         core.generation += 1;
         core.session.apply(codepuppy_session::Command::StreamReconnected { generation }).ok();

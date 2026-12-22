@@ -55,6 +55,8 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
+        core.diagnostics.frame().watch_current_thread();
+        core.diagnostics.enter_phase(codepuppy_contracts::runtime::StartupPhase::L1);
         if let Some(state) = core.windows.get_mut(&window)
             && !state.links_ready
         {

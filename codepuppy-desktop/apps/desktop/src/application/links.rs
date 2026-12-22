@@ -70,7 +70,8 @@ impl HostCore {
 
 impl DesktopHost {
     /// Hands a `codepuppy://` link from the operating system (a cold-start argument, a second
-    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow;
+    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow
+    /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
         let ingested = self.core.borrow_mut().app.deep_links.ingest(link)?;

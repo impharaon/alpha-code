@@ -1,0 +1,197 @@
+//! How the host uses an engine that starts on demand (ADR-059, design §4.9 RT-04).
+//!
+//! A prompt is prepared first and the engine asked for without waiting. While it starts nothing is
+//! recorded: the draft stays as it is, and an engine that does not come up leaves a prompt that was
+//! never sent, which the window says. Once it runs, the prompt goes the way every prompt goes.
+
+use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+use codepuppy_session::timeline::TimelineEvent;
+use codepuppy_session::{Draft, PreparedPrompt};
+
+use super::*;
+use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
+use crate::runtime::AcquireError;
+
+/// A prompt that waits for the engine to start.
+pub(super) struct StartingSend {
+    starting: StartingEngine,
+    window: WindowId,
+    key: DraftKey,
+    directory: CanonicalDirectory,
+    prepared: PreparedPrompt,
+    /// The draft it was prepared from.
+    draft: Option<Draft>,
+    /// Send was pressed again on another draft: that one follows this prompt.
+    again: Option<PromptDelivery>,
+}
+
+impl HostCore {
+    /// Whether the draft of `key` is already waiting for the engine. A draft changed since then is
+    /// sent after the one that waits.
+    pub(super) fn is_waiting_to_send(&mut self, key: &DraftKey, delivery: PromptDelivery) -> bool {
+        let draft = self.session.snapshot().drafts.get(key);
+        let Some(waiting) = self.server.starting.iter_mut().find(|send| &send.key == key) else { return false };
+        if waiting.draft.as_ref() != draft {
+            waiting.again = Some(delivery);
+        }
+        true
+    }
+
+    /// Sends `prepared` on the engine, which starts if it does not run. Returns at once.
+    pub(super) fn send_on_demand(
+        &mut self,
+        engine: Arc<LazyEngine>,
+        window: WindowId,
+        key: DraftKey,
+        directory: CanonicalDirectory,
+        prepared: PreparedPrompt,
+    ) -> Result<(), HostError> {
+        let demand = EngineDemand::user("conversation.send");
+        match engine.request(LeaseOwner::Window { id: window }, demand) {
+            Ok(EngineAnswer::Ready(held)) => self.begin_send(EngineHold::new(engine, held), window, key, prepared),
+            Ok(EngineAnswer::Starting(starting)) => {
+                let draft = self.session.snapshot().drafts.get(&key).cloned();
+                self.server.starting.push(StartingSend {
+                    starting,
+                    window,
+                    key,
+                    directory,
+                    prepared,
+                    draft,
+                    again: None,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.not_sent(window, &error);
+                Ok(())
+            }
+        }
+    }
+
+    /// Hands `prepared` to the prompt lane with the engine it goes to.
+    fn begin_send(
+        &mut self,
+        engine: EngineHold,
+        window: WindowId,
+        key: DraftKey,
+        prepared: PreparedPrompt,
+    ) -> Result<(), HostError> {
+        let submission = prepared.submission().clone();
+        let message_id = submission.message_id.clone();
+        let job = HostJob::Prompt { key: key.clone(), message_id: message_id.clone() };
+        self.submit_job(Some(window), job, move || HostOutcome::Prompt {
+            key,
+            message_id,
+            receipt: engine.send(&submission),
+        })?;
+        self.session.begin_prompt_submission(prepared);
+        Ok(())
+    }
+
+    /// The engine did not come up: nothing was sent and the draft is as it was.
+    fn not_sent(&mut self, window: WindowId, _error: &AcquireError) {
+        self.generation += 1;
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.transient = Some(SendNotice::EngineOffline);
+        }
+    }
+
+    /// Settles one waiting prompt by how its request for the engine ended.
+    fn engine_answered(&mut self, engine: &Arc<LazyEngine>, send: StartingSend, answer: EnginePoll) {
+        let StartingSend { starting, window, key, directory, prepared, draft, again } = send;
+        self.generation += 1;
+        let held = match answer {
+            EnginePoll::Ready(held) => held,
+            EnginePoll::Failed(error) => return self.not_sent(window, &error),
+            EnginePoll::Starting => {
+                self.server.starting.push(StartingSend { starting, window, key, directory, prepared, draft, again });
+                return;
+            }
+        };
+        let hold = EngineHold::new(Arc::clone(engine), held);
+        let mut sent = self.begin_send(hold, window, key.clone(), prepared);
+        if let (Ok(()), Some(delivery)) = (&sent, again) {
+            sent = self.submit_prompt(window, key, directory, delivery);
+        }
+        if let (Err(error), Some(state)) = (sent, self.windows.get_mut(&window)) {
+            state.job_error = Some(error);
+        }
+    }
+
+    /// Follows the engine without waiting: prompts it became ready for go out, a new generation is
+    /// taken over with what it registered, and what is idle for long enough is stopped. Returns
+    /// whether anything shown changed.
+    pub(super) fn follow_engine(&mut self) -> bool {
+        let Some(engine) = self.server.engine.clone() else { return false };
+        engine.registry().tick();
+        let before = self.generation;
+        for send in std::mem::take(&mut self.server.starting) {
+            match engine.poll(&send.starting) {
+                EnginePoll::Starting => self.server.starting.push(send),
+                answer => self.engine_answered(&engine, send, answer),
+            }
+        }
+        let running = engine.running_generation();
+        if running != self.server.registered {
+            self.server.registered = running;
+            if let Some(generation) = running {
+                self.generation += 1;
+                self.advance_engine_generation(generation);
+                self.registrations += 1;
+                // A failed read leaves the facts unknown, which the snapshot says.
+                self.models.refresh().ok();
+            }
+        }
+        self.generation != before
+    }
+
+    /// Waits for the engine on behalf of every waiting prompt and sends it. Off the frame only.
+    pub(super) fn finish_starting_sends(&mut self) {
+        let Some(engine) = self.server.engine.clone() else { return };
+        while !self.server.starting.is_empty() {
+            let send = self.server.starting.remove(0);
+            let answer = match engine.wait(&send.starting) {
+                Ok(held) => EnginePoll::Ready(held),
+                Err(error) => EnginePoll::Failed(error),
+            };
+            self.engine_answered(&engine, send, answer);
+        }
+        self.follow_engine();
+    }
+
+    /// Starts the engine to learn which models it offers, when no run of it ever said. Its answer
+    /// arrives with [`Self::follow_engine`].
+    pub(super) fn discover_models(&self) {
+        let unknown =
+            matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady);
+        let Some(engine) = self.server.engine.as_ref().filter(|_| unknown) else { return };
+        let demand = EngineDemand {
+            purpose: EnginePurpose::Interactive,
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::CapabilityDiscovery,
+            subject: "models.discover",
+        };
+        // Without an engine the page keeps saying that no model is known.
+        engine.prewarm(demand).ok();
+    }
+
+    /// Whether an engine runs that a control could reach.
+    pub(super) fn engine_reachable(&self) -> bool {
+        match &self.server.engine {
+            Some(engine) => engine.is_running(EnginePurpose::Interactive),
+            None => self.server.engine_control.is_some(),
+        }
+    }
+
+    /// Keeps the engine for as long as a turn of `session` runs on it.
+    pub(super) fn follow_turn(&self, session: &SessionId, event: &TimelineEvent) {
+        let Some(engine) = &self.server.engine else { return };
+        match event {
+            TimelineEvent::ExecutionStarted { .. } => engine.turn_started(session, EnginePurpose::Interactive),
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => engine.turn_ended(session),
+            _ => {}
+        }
+    }
+}

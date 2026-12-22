@@ -790,7 +790,8 @@ export function expandUseBindings(tokens: RustToken[], file: string): UseBinding
   const cur = { idx: 0 }
   while (cur.idx < tokens.length) {
     const tok = tokens[cur.idx]!
-    if (tok.kind === "ident" && tok.value === "use") {
+    // `impl Trait + use<'a, T>` names what a return type captures; it imports nothing.
+    if (tok.kind === "ident" && tok.value === "use" && tokens[cur.idx + 1]?.value !== "<") {
       const semi = findTopLevelSemicolon(tokens, cur.idx + 1, file)
       bindings.push(...parseUseTree(tokens.slice(cur.idx + 1, semi), [], file))
       cur.idx = semi + 1

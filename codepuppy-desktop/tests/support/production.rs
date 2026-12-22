@@ -1,0 +1,447 @@
+//! Shared fixtures of the runtime tests: what lies outside a composed host (the engine, the
+//! network, the browser and the key store) as doubles that count what they were asked, and the host
+//! of any profile over them. Everything between these seams and the host is the build's own. Each
+//! test binary uses part of it.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, WindowId,
+};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
+use codepuppy_desktop::composition::CompositionError;
+use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
+use codepuppy_desktop::runtime::{StartFailure, StopReport};
+use codepuppy_desktop::{
+    ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface, compose_for_profile,
+};
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
+use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionsError};
+use codepuppy_platform::{
+    BrowserError, BrowserOpener, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, InMemoryMasterKeyStore,
+    KeyStoreLabel, MasterKey, MasterKeyStore, SecretSource, TransportFailure,
+};
+use codepuppy_storage::SealError;
+use codepuppy_ui::host::Env;
+use codepuppy_ui::host::Runtime;
+use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
+use feature_conversation::FeatureAction as ConversationAction;
+use feature_models::FeatureAction as ModelsAction;
+use serde_json::{Map, Value, json};
+
+use crate::fixtures::{CountingSecrets, NOW_MS, signed_out_config};
+use crate::support::{PLATFORM, ScriptedTransport, StepGate, TempRoot, VIEWPORT, clock, model_key, model_ref};
+use crate::wave2::{ModelInbox, RecordingControls};
+
+// ── the engine ──────────────────────────────────────────────────────────────────────────────
+
+/// Replies the engine received, in order: `(request, allowed once)`.
+#[derive(Default)]
+pub struct RecordedReplies(pub Mutex<Vec<(ApprovalRequestId, bool)>>);
+
+impl ApprovalReplyPort for RecordedReplies {
+    fn reply_once(
+        &self,
+        request: &ApprovalRequestId,
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionsError>> {
+        self.0.lock().unwrap().push((request.clone(), true));
+        Ok(())
+    }
+
+    fn reply_reject(
+        &self,
+        request: &ApprovalRequestId,
+        _fence: &EpochFence,
+    ) -> Result<(), MutationFailure<PermissionsError>> {
+        self.0.lock().unwrap().push((request.clone(), false));
+        Ok(())
+    }
+}
+
+/// What a started engine registered.
+struct Registered {
+    generation: EngineGeneration,
+    models: Vec<(String, String)>,
+}
+
+impl RegistrationSource for Registered {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        let models = self.models.iter().map(|(provider, model)| model_ref(provider, model)).collect();
+        Ok(EngineModelsSnapshot { generation: self.generation, facts: EngineModelFacts::Ready(models) })
+    }
+}
+
+/// An engine that counts its starts, stops and disconnects. Its ports outlive one instance, so a
+/// test reads everything any instance received.
+pub struct CountingEngine {
+    owner: ServerOwner,
+    pub starts: Mutex<Vec<EngineStart>>,
+    pub stops: AtomicUsize,
+    pub disconnects: AtomicUsize,
+    /// While set, every start waits its turn here.
+    gate: Mutex<Option<Arc<StepGate>>>,
+    /// Failures of the next starts, in order.
+    failures: Mutex<VecDeque<StartFailure>>,
+    /// Stops are not confirmed while this is set.
+    pub unconfirmed_stops: AtomicBool,
+    pub models: Mutex<Vec<(String, String)>>,
+    pub prompts: Arc<ScriptedTransport>,
+    pub controls: Arc<RecordingControls>,
+    pub approvals: Arc<RecordedReplies>,
+    pub inbox: Arc<ModelInbox>,
+}
+
+impl CountingEngine {
+    pub fn managed() -> Arc<Self> {
+        Self::owned_by(ServerOwner::Managed)
+    }
+
+    /// An engine someone else runs.
+    pub fn external() -> Arc<Self> {
+        Self::owned_by(ServerOwner::External)
+    }
+
+    fn owned_by(owner: ServerOwner) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            starts: Mutex::default(),
+            stops: AtomicUsize::new(0),
+            disconnects: AtomicUsize::new(0),
+            gate: Mutex::default(),
+            failures: Mutex::default(),
+            unconfirmed_stops: AtomicBool::new(false),
+            models: Mutex::default(),
+            prompts: ScriptedTransport::new(Vec::new(), Vec::new()),
+            controls: Arc::default(),
+            approvals: Arc::default(),
+            inbox: Arc::default(),
+        })
+    }
+
+    /// Holds every later start at a gate the test steps.
+    pub fn hold_starts(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    pub fn fail_next_start(&self, code: &str) {
+        self.failures.lock().unwrap().push_back(StartFailure::clean(code));
+    }
+
+    pub fn registers(&self, models: &[(&str, &str)]) {
+        *self.models.lock().unwrap() =
+            models.iter().map(|(provider, model)| ((*provider).to_owned(), (*model).to_owned())).collect();
+    }
+
+    pub fn start_count(&self) -> usize {
+        self.starts.lock().unwrap().len()
+    }
+
+    pub fn starts_for(&self, purpose: EnginePurpose) -> usize {
+        self.starts.lock().unwrap().iter().filter(|start| start.purpose == purpose).count()
+    }
+
+    pub fn stop_count(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    pub fn disconnect_count(&self) -> usize {
+        self.disconnects.load(Ordering::SeqCst)
+    }
+}
+
+impl EngineActivatorPort for CountingEngine {
+    fn engine_owner(&self) -> ServerOwner {
+        self.owner.clone()
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        let instance = {
+            let mut starts = self.starts.lock().unwrap();
+            starts.push(start.clone());
+            EngineInstanceId(starts.len() as u64)
+        };
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+            return Err(failure);
+        }
+        let models = self.models.lock().unwrap().clone();
+        Ok(EngineRuntimePorts {
+            instance,
+            generation: start.generation,
+            prompts: self.prompts.clone(),
+            control: self.controls.clone(),
+            approvals: self.approvals.clone(),
+            registration: Arc::new(Registered { generation: start.generation, models }),
+            automation: self.inbox.clone(),
+        })
+    }
+
+    fn deactivate_engine(&self, _instance: EngineInstanceId, _within_ms: u32) -> StopReport {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        if self.unconfirmed_stops.load(Ordering::SeqCst) { StopReport::Unconfirmed } else { StopReport::Released }
+    }
+
+    fn disconnect_engine(&self, _instance: EngineInstanceId) {
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+// ── the network, the browser and the key store ──────────────────────────────────────────────
+
+/// One request that left the host. Of a credential only its presence is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentRequest {
+    pub verb: &'static str,
+    pub url: String,
+    pub bearer: bool,
+}
+
+/// The network: answers are scripted in order; without one the network is unreachable.
+#[derive(Default)]
+pub struct ScriptedHttp {
+    answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
+    pub sent: Mutex<Vec<SentRequest>>,
+    /// While set, every request waits its turn here before it is answered.
+    gate: Mutex<Option<Arc<StepGate>>>,
+}
+
+impl ScriptedHttp {
+    pub fn answer(&self, status: u16, body: &Value) {
+        let body = body.to_string().into_bytes();
+        self.answers.lock().unwrap().push_back(Ok(HttpResponse { status, headers: Vec::new(), body }));
+    }
+
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    pub fn sent(&self) -> Vec<SentRequest> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl HttpExchangePort for ScriptedHttp {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.sent.lock().unwrap().push(SentRequest {
+            verb: request.verb().as_str(),
+            url: request.url().as_str().to_owned(),
+            bearer: request.has_bearer(),
+        });
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        self.answers.lock().unwrap().pop_front().unwrap_or(Err(TransportFailure::Unreachable))
+    }
+}
+
+/// The browser: keeps every address it was asked to open.
+#[derive(Default)]
+pub struct RecordingBrowser(pub Mutex<Vec<String>>);
+
+impl RecordingBrowser {
+    pub fn opened(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// The state nonce of the authorize page opened last.
+    pub fn last_state(&self) -> String {
+        let url = self.opened().pop().expect("no authorize page was opened");
+        let query = url.split_once('?').unwrap().1;
+        query.split('&').find_map(|pair| pair.strip_prefix("state=")).unwrap().to_owned()
+    }
+}
+
+impl BrowserOpener for RecordingBrowser {
+    fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
+        self.0.lock().unwrap().push(url.as_str().to_owned());
+        Ok(())
+    }
+}
+
+/// A key store in memory that counts how often it was asked.
+#[derive(Default)]
+pub struct CountingKeys {
+    keys: InMemoryMasterKeyStore,
+    pub asked: AtomicUsize,
+}
+
+impl CountingKeys {
+    pub fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl MasterKeyStore for CountingKeys {
+    fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.keys.load_key(label)
+    }
+
+    fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.keys.load_or_create_key(label, source)
+    }
+}
+
+/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
+fn access_token(subject: &str, purpose: &str) -> String {
+    let payload = json!({
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW_MS / 1000, "exp": NOW_MS / 1000 + 3_600,
+        "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
+        "purpose": purpose, "edition": "intl",
+    });
+    format!("{}.{}.sig", base64url(b"{\"alg\":\"EdDSA\"}"), base64url(payload.to_string().as_bytes()))
+}
+
+/// The token endpoint's answer to a completed sign-in of `subject`.
+pub fn token_response(subject: &str) -> Value {
+    let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE
+        .iter()
+        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire()))))
+        .collect();
+    json!({
+        "platform_access_tokens": tokens,
+        "refresh_token": "test-refresh",
+        "email": format!("{subject}@example.test"),
+    })
+}
+
+// ── the host ────────────────────────────────────────────────────────────────────────────────
+
+/// Everything outside one data root. It outlives a restart of the host, like the real one does.
+pub struct Outside {
+    /// The folder the user works in: a real directory, which is what Production identifies it by.
+    pub folder: TempRoot,
+    pub engine: Arc<CountingEngine>,
+    pub http: Arc<ScriptedHttp>,
+    pub browser: Arc<RecordingBrowser>,
+    pub keys: Arc<CountingKeys>,
+    pub clock: Arc<ManualClock>,
+}
+
+impl Outside {
+    pub fn new(engine: Arc<CountingEngine>) -> Self {
+        let folder = TempRoot::new("folder", BuildChannel::Dev);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        Self { folder, engine, http: Arc::default(), browser: Arc::default(), keys: Arc::default(), clock: clock() }
+    }
+
+    /// A first start in [`Self::folder`] with nobody signed in.
+    pub fn config(&self) -> HostConfig {
+        let folder = std::fs::canonicalize(&self.folder.path).unwrap();
+        let workspace = CanonicalDirectory::new(folder.to_str().unwrap().replace('\\', "/")).unwrap();
+        HostConfig { workspace: Some(workspace), ..signed_out_config() }
+    }
+
+    pub fn seams(&self) -> HostSeams {
+        HostSeams {
+            clock: self.clock.clone(),
+            ids: Arc::new(SequentialIdMint::default()),
+            secrets: Arc::new(CountingSecrets::default()),
+            key_store: self.keys.clone(),
+            http: self.http.clone(),
+            browser: self.browser.clone(),
+            engine: Some(self.engine.clone()),
+            process_endpoints: ProcessEndpointOverrides::default(),
+        }
+    }
+
+    pub fn compose(&self, root: &TempRoot, profile: CompositionProfile) -> Result<ComposedHost, CompositionError> {
+        compose_for_profile(profile, &root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot, self.seams())
+    }
+
+    /// The Production host of `root`, as the application starts it. No window is open yet.
+    pub fn start(&self, root: &TempRoot) -> DesktopHost {
+        self.compose(root, CompositionProfile::Production).unwrap().desktop_host(self.config())
+    }
+
+    /// Moves the clock past every idle limit.
+    pub fn idle(&self) {
+        self.clock.advance_millis(3_600_000);
+    }
+}
+
+/// Opens a window on `surface` and draws its first frame, without waiting for background work.
+pub fn open_drawn(host: &DesktopHost, surface: Surface) -> (WindowId, Runtime<codepuppy_desktop::WindowShell>) {
+    let shell = host.open_window(surface);
+    let window = shell.window();
+    let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
+    rt.frame(0.0);
+    (window, rt)
+}
+
+/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(host) {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Picks the platform model in `window`. An account whose credit is not known yet has no default.
+pub fn pick_platform_model(host: &DesktopHost, window: WindowId) {
+    let model = model_key(ModelSource::Platform, PLATFORM, "fable");
+    host.models_action(window, ModelsAction::Select(model)).unwrap();
+}
+
+/// Types `text` into `window`'s draft and presses send. Returns at once, as a press does.
+pub fn press_send(host: &DesktopHost, window: WindowId, text: &str) {
+    host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+    host.models_action(window, ModelsAction::Send).unwrap();
+}
+
+/// Signs `subject` in the way a user does: a press opens the authorize page, the operating system
+/// hands the callback link back and the token endpoint answers. Waits until the account is known.
+pub fn sign_in(host: &DesktopHost, outside: &Outside, window: WindowId, subject: &str) {
+    let opened = outside.browser.opened().len();
+    host.account_action(window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
+    poll_until(host, "the authorize page", |_| outside.browser.opened().len() > opened);
+    outside.http.answer(200, &token_response(subject));
+    let link = callback_link(outside, "code-1");
+    assert_eq!(host.ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn, "the exchange never holds up the link");
+    poll_until(host, "the sign-in", |host| published_account(host).as_deref() == Some(subject));
+}
+
+/// Signs out the account that is signed in and waits until everybody heard it.
+pub fn sign_out(host: &DesktopHost, window: WindowId) {
+    let epoch = host.account_snapshot().unwrap().epoch;
+    host.account_action(window, AccountAction::SignOut { epoch }).unwrap();
+    poll_until(host, "the sign-out", |host| {
+        account_of(host).is_none() && host.epoch_log().last().is_some_and(|change| change.epoch > epoch)
+    });
+}
+
+/// The link the browser hands back for the authorize page opened last.
+pub fn callback_link(outside: &Outside, code: &str) -> String {
+    format!("codepuppy://auth/callback?state={}&code={code}", outside.browser.last_state())
+}
+
+/// The id of the signed-in account.
+pub fn account_of(host: &DesktopHost) -> Option<String> {
+    host.account_snapshot().unwrap().account.map(|account| account.as_str().to_owned())
+}
+
+/// The signed-in account once the host told every domain about it.
+pub fn published_account(host: &DesktopHost) -> Option<String> {
+    let known = host.models_snapshot().account_epoch == host.account_snapshot().unwrap().epoch;
+    account_of(host).filter(|_| known && host.pending_background_jobs() == 0)
+}

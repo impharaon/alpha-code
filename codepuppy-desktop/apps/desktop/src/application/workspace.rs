@@ -24,9 +24,9 @@ impl HostCore {
         self.workspace.roots.replace(open.into_iter().map(|open| (open.id, open.directory)));
     }
 
-    /// Applies a preview command and keeps the effects for the native view and read adapters. With
-    /// the production preview authority the host reads an authorised workspace file itself, on the
-    /// background worker; every other effect is left for its adapter.
+    /// Applies a preview command and keeps the effects for the native view and read adapters. An
+    /// authorised workspace file is read through the preview reader, on the background worker; every
+    /// other effect is left for its adapter.
     pub(super) fn preview(
         &mut self,
         command: codepuppy_preview::Command,
@@ -34,21 +34,20 @@ impl HostCore {
         let outcome = self.previews.service.apply(command, self.previews.authority.as_ref())?;
         let mut refused = Vec::new();
         for effect in &outcome.effects {
-            match effect {
-                codepuppy_preview::Effect::Fetch { window, request, grant }
-                    if self.previews.local_reads
-                        && grant.location.is_some()
+            match (effect, self.previews.reader.clone()) {
+                (codepuppy_preview::Effect::Fetch { window, request, grant }, Some(reader))
+                    if grant.location.is_some()
                         && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. }) =>
                 {
                     let (window, request, grant) = (*window, *request, grant.clone());
-                    let read = move || HostOutcome::PreviewRead { window, request, read: read_workspace_file(&grant) };
+                    let read = move || HostOutcome::PreviewRead { window, request, read: reader.read_chunks(&grant) };
                     // A read the background lane cannot take now fails at once; the pane says so.
                     let job = HostJob::PreviewRead { window, request };
                     if self.submit_job(Some(window), job, read).is_err() {
                         refused.push((window, request));
                     }
                 }
-                other => self.previews.effects.push(other.clone()),
+                (other, _) => self.previews.effects.push(other.clone()),
             }
         }
         for (window, request) in refused {

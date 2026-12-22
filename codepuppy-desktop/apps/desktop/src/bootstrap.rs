@@ -4,17 +4,26 @@
 //! link or a later choice in a window.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, IdError, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
+use codepuppy_platform::ProcessSpec;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Env;
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
+use crate::composition::engine::{
+    CommandEngineActivator, EngineActivatorPort, EngineChild, EngineInstanceId, EngineLauncher, EngineRuntimePorts,
+    EngineStart,
+};
+use crate::composition::production::HostSeams;
+use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
 use crate::navigation::Surface;
+use crate::runtime::StartFailure;
 use crate::windows::WINDOW_SIZE;
 
 /// Channel of this build.
@@ -151,11 +160,51 @@ pub fn run() -> Result<Composition, CompositionError> {
 
 /// Composes this build's channel at `data_root`, or at the platform default when absent.
 pub fn run_at(data_root: Option<&Path>) -> Result<Composition, CompositionError> {
-    let layout = match data_root {
+    compose(&channel_layout(data_root)?, &EngineStorageRoots::IsolatedUnderDataRoot)
+}
+
+/// The layout of this build's channel at `data_root`, or at the platform default when absent.
+fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, CompositionError> {
+    Ok(match data_root {
         Some(root) => DataRootLayout { channel: BUILD_CHANNEL, root: DataRoot::new(root.to_path_buf())? },
         None => codepuppy_platform::default_data_root(BUILD_CHANNEL)?,
-    };
-    compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot)
+    })
+}
+
+/// What starts the engine of this build when something first needs it. The engine adapter plugs in
+/// here: as the [`EngineLauncher`] of a supervised command, or as an [`EngineActivatorPort`] of its
+/// own.
+fn engine_activator() -> Arc<dyn EngineActivatorPort> {
+    Arc::new(CommandEngineActivator::command(Arc::new(EngineClientMissing)))
+}
+
+/// This build does not carry the engine client yet. Every request for the engine is answered with
+/// that, and nothing is started; the next request asks again.
+struct EngineClientMissing;
+
+impl EngineLauncher for EngineClientMissing {
+    fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
+        Err(StartFailure::clean("engine-client-missing"))
+    }
+
+    fn connect_engine(
+        &self,
+        _start: &EngineStart,
+        _instance: EngineInstanceId,
+        _child: Option<EngineChild<'_>>,
+    ) -> Result<EngineRuntimePorts, StartFailure> {
+        Err(StartFailure::clean("engine-client-missing"))
+    }
+}
+
+/// Builds the desktop host of a real window: the Production profile on this computer's key store,
+/// browser and network. Nothing of them is used before the first frame.
+pub fn production_host(data_root: Option<&Path>, workspace: Option<&Path>) -> Result<DesktopHost, LaunchError> {
+    let layout = channel_layout(data_root)?;
+    let seams = HostSeams::system(&layout, engine_activator(), |_| None)?;
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams)?;
+    Ok(composed.desktop_host(launch_config(workspace)?))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
@@ -167,11 +216,11 @@ pub fn launch_config(workspace: Option<&Path>) -> Result<HostConfig, LaunchError
     Ok(HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::ZhCn })
 }
 
-/// Builds the desktop host of this build's data root, through the one composition path every
-/// host takes: the data root's settings, credentials, discovery, app state and memory files and
-/// its data clear, with this build's environment (no engine and no sign-in network connection
-/// yet, so a send reports that nothing was sent and a sign-in is refused by name). Process
-/// endpoint pins are not read in this build: the composition root has no environment reader.
+/// Builds the desktop host of the headless smoke run, through the one composition path every host
+/// takes: the data root's settings, credentials, discovery, app state and memory files and its data
+/// clear, without an engine, a key store or a network, so the run touches nothing outside its data
+/// root. A send reports that nothing was sent and a sign-in is refused by name. Process endpoint
+/// pins are not read in this build: the composition root has no environment reader.
 pub fn desktop_host(composition: &Composition, workspace: Option<&Path>) -> Result<DesktopHost, LaunchError> {
     let config = launch_config(workspace)?;
     Ok(composition.desktop_host(config, HostEnvironment::system(|_| None)))
@@ -239,8 +288,7 @@ pub fn headless_smoke(options: &LaunchOptions) -> Result<HeadlessSummary, Launch
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
-            let composition = run_at(options.data_root.as_deref())?;
-            let host = desktop_host(&composition, options.workspace.as_deref())?;
+            let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;
             // A refused link changes nothing; the window still opens.
             hand_over_links(&host, &options.deep_links);
             host.open_window(Surface::Models).app(WINDOW_TITLE).run();

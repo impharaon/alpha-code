@@ -283,6 +283,13 @@ test("G4 R5 & E6: paths through a `use ... as` alias are judged by the path the 
     aliased.set("crates/codepuppy-models/src/lib.rs", snippet)
     expect(() => checkManifests(aliased, rules), snippet).toThrow("G4 E6")
   }
+  // `use<..>` in a return type captures parameters; it is no import and hides none that follows.
+  const captures = declarations()
+  const capturing = "pub fn job(&self) -> impl FnOnce() -> u8 + Send + use<> {\n    || 1\n}\n"
+  captures.set("features/settings/src/lib.rs", capturing)
+  expect(() => checkManifests(captures, rules)).not.toThrow()
+  captures.set("features/settings/src/lib.rs", capturing + 'use std::fs as f;\nfn g() { let _ = f::read("a"); }')
+  expect(() => checkManifests(captures, rules)).toThrow("G4 R5")
   // An alias of an allowed path stays allowed, and `as _` binds nothing.
   const harmless = declarations()
   harmless.set(

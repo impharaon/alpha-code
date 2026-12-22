@@ -12,8 +12,9 @@
 //! that have not ended yet.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Work items one lane holds at once before it refuses more.
 pub const DEFAULT_CAPACITY: usize = 64;
@@ -114,6 +115,21 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
             match self.done.recv() {
                 Ok(result) => self.complete(result, &mut ended),
                 Err(_) => self.abort_rest(&mut ended),
+            }
+        }
+        ended
+    }
+
+    /// Waits at most `within` for the accepted work and returns how what ended did. The rest stays
+    /// accepted. For the end of the application.
+    pub fn finish_within(&mut self, within: Duration) -> Vec<LaneOutcome<T, M>> {
+        let deadline = Instant::now() + within;
+        let mut ended = Vec::new();
+        while !self.accepted.is_empty() {
+            match self.done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(result) => self.complete(result, &mut ended),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => self.abort_rest(&mut ended),
             }
         }
         ended

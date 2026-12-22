@@ -13,7 +13,10 @@ use codepuppy_automation::{
 };
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId, PreviewResourceRef, StagedPromptRef};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, LeaseOwner, MutationFailure};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
+
+use crate::composition::engine::{EngineDemand, LazyEngine};
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -51,7 +54,10 @@ impl AutomationEnginePort for NoEngine {
 pub struct AutomationHost {
     service: Result<AutomationService, DomainError>,
     storage: Box<dyn AutomationStoragePort>,
+    /// The engine of scheduled runs and recovery.
     engine: Option<Arc<dyn AutomationEnginePort>>,
+    /// The engine behind it when it starts on demand.
+    on_demand: Option<Arc<LazyEngine>>,
     recovered: Vec<RecoveredRun>,
 }
 
@@ -72,13 +78,34 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Self {
-        let service = AutomationService::load(storage.as_ref());
-        let mut host = Self { service, storage, engine, recovered: Vec::new() };
-        if let (Ok(service), Some(engine)) = (host.service.as_mut(), host.engine.as_ref()) {
-            let ctx = AutomationContext { engine: engine.as_ref(), storage: host.storage.as_ref(), ids, clock };
-            host.recovered = service.recover_on_startup(&ctx);
-        }
+        let mut host = Self::unread(storage, engine, None);
+        host.restore(ids, clock);
         host
+    }
+
+    /// A host that has not read its ledger yet; [`Self::restore`] does, before anything else runs on
+    /// it. `on_demand` is the engine behind `engine` when it starts on first use.
+    pub(crate) fn unread(
+        storage: Box<dyn AutomationStoragePort>,
+        engine: Option<Arc<dyn AutomationEnginePort>>,
+        on_demand: Option<Arc<LazyEngine>>,
+    ) -> Self {
+        Self { service: Ok(AutomationService::default()), storage, engine, on_demand, recovered: Vec::new() }
+    }
+
+    /// Reads the ledger and reconciles every unfinished run read-only. With an engine that starts on
+    /// demand, only an unfinished run starts it.
+    pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
+        self.service = AutomationService::load(self.storage.as_ref());
+        if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
+            let ctx = AutomationContext { engine: engine.as_ref(), storage: self.storage.as_ref(), ids, clock };
+            self.recovered = service.recover_on_startup(&ctx);
+        }
+    }
+
+    /// Whether an automation is switched on, so the schedule has something to run.
+    pub(crate) fn has_enabled_schedule(&self) -> bool {
+        self.service.as_ref().is_ok_and(|service| service.snapshot().tasks.iter().any(|task| task.enabled))
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
@@ -148,7 +175,21 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<BeginOutcome, AutomationError> {
-        self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx))
+        let Some(on_demand) = self.on_demand.clone() else {
+            return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
+        };
+        // An unreadable ledger is no reason to start an engine.
+        let service = self.service.as_mut().map_err(|error| AutomationError::LedgerUnreadable(error.clone()))?;
+        // A run is recorded before it is staged. An engine that does not start is found out before
+        // that, so the press is refused and nothing is left to reconcile.
+        let demand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
+        let held =
+            on_demand.request_blocking(LeaseOwner::Application, demand).map_err(|_| AutomationError::EngineOffline)?;
+        let engine = on_demand.automation(demand.policy, demand.reason);
+        let ctx = AutomationContext { engine: &engine, storage: self.storage.as_ref(), ids, clock };
+        let started = service.run_now(id, &ctx);
+        on_demand.give_back(held);
+        Ok(started?)
     }
 
     /// Starts every due slot; the scheduler's poll calls it.
@@ -172,7 +213,12 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx))
+        let phase = self.with(false, ids, clock, |service, ctx| service.settle(run, outcome, ctx))?;
+        if let (Some(on_demand), Some(record)) = (&self.on_demand, self.run(run)) {
+            // The turn is over: the engine it held may be reclaimed.
+            on_demand.turn_ended(&record.staged.session_id);
+        }
+        Ok(phase)
     }
 
     pub fn cancel(

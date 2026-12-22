@@ -609,6 +609,8 @@ function useSpans(tokens: RustToken[], file: string) {
   const spans: Array<[number, number]> = []
   for (let idx = 0; idx < tokens.length; idx += 1) {
     if (!ident(tokens[idx], "use") || punct(tokens[idx - 1], ".") || punct(tokens[idx - 1], "::")) continue
+    // `impl Trait + use<'a, T>` names what a return type captures; it imports nothing.
+    if (punct(tokens[idx + 1], "<")) continue
     const semi = findTopLevelSemicolon(tokens, idx + 1, file)
     spans.push([idx, semi + 1])
     idx = semi

@@ -1,7 +1,10 @@
 //! Adapter construction for one channel data root, and the one place a [`DesktopHost`] is built.
 //! Swapping a port (replay or file registration, in-memory or file settings) is a composition-root
-//! decision only: no domain, feature or binding changes with it. [`local`] holds the adapters that
-//! need nothing but this machine and the data root.
+//! decision only: no domain, feature or binding changes with it.
+//!
+//! [`profiles`] names the four compositions, [`production`] wires every capability to its real
+//! adapter and refuses one that is missing, [`engine`] holds the engine as an on-demand resource and
+//! [`local`] the adapters that need nothing but this machine and the data root.
 
 use std::io;
 use std::path::Path;
@@ -20,6 +23,7 @@ use codepuppy_engine::{
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
 use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
@@ -28,7 +32,7 @@ use codepuppy_storage::{
     PolicyJsonStores, SettingsFileStore, UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
-use codepuppy_workspace::MemoryPorts;
+use codepuppy_workspace::{MemoryPorts, WorkspaceFsPorts};
 
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -37,9 +41,16 @@ use codepuppy_session::EngineControlPort;
 use crate::application::DesktopHost;
 use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
 
+pub mod account_link;
+pub mod engine;
 pub mod local;
+pub mod production;
+pub mod profiles;
 
-use self::local::{LocalPreviewAuthority, WorkspaceRoots};
+use self::account_link::AccountLink;
+use self::engine::LazyEngine;
+use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use crate::runtime::RuntimeDiagnostics;
 
 /// Storage hardening backed by the platform adapter (storage may not use OS APIs itself).
 #[derive(Clone, Copy, Debug, Default)]
@@ -65,6 +76,11 @@ pub enum CompositionError {
     EngineStorage(#[from] EngineStorageError),
     #[error(transparent)]
     EngineConfig(#[from] EngineConfigPathError),
+    /// Production serves every capability or is not composed at all.
+    #[error("{capability}: no provider for {port}")]
+    MissingProvider { capability: &'static str, port: &'static str },
+    #[error("{capability}: {adapter} is not the production adapter of {port}")]
+    NotAProductionAdapter { capability: &'static str, port: &'static str, adapter: &'static str },
 }
 
 /// Adapters composed for one data root.
@@ -180,11 +196,6 @@ impl Composition {
         CapabilityEditService::new(self.capability_config.clone())
     }
 
-    /// Builds the desktop host of this data root. Every store the host keeps (settings,
-    /// credentials, discovery, app state, memory) and the data-clear wipe are this data root's;
-    /// `environment` supplies only what lies outside it. The credential files are read once here,
-    /// without changing them, and a stored sign-in is restored before the first frame. The binary
-    /// and every test build their host here: there is no second way to assemble one.
     /// The data root as no directory-write approval may reach it.
     fn protected_roots(&self) -> ProtectedRoots {
         let root = self.layout.root();
@@ -195,12 +206,20 @@ impl Composition {
         ProtectedRoots::new(CanonicalDirectory::new(canonical).into_iter().collect())
     }
 
+    /// Builds the desktop host of this data root. Every store the host keeps (settings,
+    /// credentials, discovery, app state, memory) and the data-clear wipe are this data root's;
+    /// `environment` supplies only what lies outside it and says whether the stored state is
+    /// restored here, before the first frame, or right after it. Credential files are read without
+    /// changing them. The binary and every test build their host here: there is no second way to
+    /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let report = self.credentials.read_restored();
-        // The extensions ledger opens here, not in `compose`. Only an existing one is opened (and
-        // recovered) at startup; a fresh data root gets its ledger from the first install.
         let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
-        let packages = packages_source.open();
+        // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
+        // gets its ledger from the first install.
+        let (report, packages) = match environment.start {
+            StartOrder::BeforeFirstFrame => (Some(self.credentials.read_restored()), packages_source.open()),
+            StartOrder::AfterFirstFrame => (None, packages_source.unopened()),
+        };
         let roots = WorkspaceRoots::default();
         let HostEnvironment {
             clock,
@@ -220,10 +239,18 @@ impl Composition {
             automation_engine,
             cloud_transport,
             preview_authority,
+            engine,
+            workspace_fs,
+            preview_reader,
+            account_link,
+            diagnostics,
+            start,
         } = environment;
-        // Only the production preview authority hands out real workspace paths for the host itself to
-        // read; an injected authority comes with its own read adapter.
-        let local_reads = preview_authority.is_none();
+        // The host's own preview authority names real workspace files, so they are read here too; an
+        // injected authority comes with its own reader, or leaves the reads to its adapter.
+        let preview_reader = preview_reader.or_else(|| {
+            preview_authority.is_none().then(|| Arc::new(workspace_file_reader()) as Arc<dyn PreviewReadPort>)
+        });
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -232,8 +259,8 @@ impl Composition {
             clock,
             ids,
             credentials: Box::new(self.credentials.clone()),
-            restored: report.restored,
-            unreadable_credentials: report.unreadable,
+            credential_files: self.credentials.clone(),
+            restored: report.map(|report| (report.restored, report.unreadable)),
             tier,
             process_endpoints,
             gateway,
@@ -251,7 +278,12 @@ impl Composition {
             preview_authority: preview_authority.unwrap_or_else(|| Arc::new(LocalPreviewAuthority::new(roots.clone()))),
             packages,
             packages_source,
-            local_reads,
+            preview_reader,
+            engine,
+            workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
+            account_link,
+            diagnostics,
+            start,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
@@ -259,7 +291,7 @@ impl Composition {
             approval_journal: self.approval_journal.clone(),
             protected: self.protected_roots(),
             roots,
-            cloud_state: Box::new(self.cloud_state.clone()),
+            cloud_state: Arc::new(self.cloud_state.clone()),
         };
         DesktopHost::assemble(parts, config)
     }
@@ -275,6 +307,17 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     fn account_epoch_changed(&self, epoch: AccountEpoch) -> EpochWipeReport {
         self.on_account_epoch_changed(epoch)
     }
+}
+
+/// When a host restores what the data root holds: the stored sign-in, the extensions ledger, the
+/// automations and the pending cloud runs (ADR-059, L0 to L2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartOrder {
+    /// Before the first window, on the calling thread.
+    #[default]
+    BeforeFirstFrame,
+    /// On the background lanes once the first frame is drawn. The first frame waits for none of it.
+    AfterFirstFrame,
 }
 
 /// What a desktop host takes from outside its data root: time, identities, the engine and the
@@ -312,8 +355,21 @@ pub struct HostEnvironment {
     /// The direct cloud transport; `None` refuses a dispatch by name and leaves pending runs as
     /// they are.
     pub cloud_transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
-    /// Who may read a preview resource now; `None` authorises nothing.
+    /// Who may read a preview resource now; `None` is the host's own authority over the files of its
+    /// open workspaces.
     pub preview_authority: Option<Arc<dyn codepuppy_preview::Ports>>,
+    /// The engine behind the engine ports above when it starts on demand; `None` when they reach an
+    /// engine that is always there.
+    pub engine: Option<Arc<LazyEngine>>,
+    /// How a chosen directory becomes a workspace; `None` takes its spelling as it is.
+    pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
+    /// Reads the bytes of what the preview authority granted; `None` reads the host's own workspace
+    /// files and leaves the grants of an injected authority to its adapter.
+    pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
+    /// Where the network adapters ask the account domain, bound when the host is assembled.
+    pub account_link: Option<Arc<AccountLink>>,
+    pub diagnostics: Arc<RuntimeDiagnostics>,
+    pub start: StartOrder,
 }
 
 impl HostEnvironment {
@@ -339,6 +395,12 @@ impl HostEnvironment {
             automation_engine: None,
             cloud_transport: None,
             preview_authority: None,
+            engine: None,
+            workspace_fs: None,
+            preview_reader: None,
+            account_link: None,
+            diagnostics: Arc::new(RuntimeDiagnostics::default()),
+            start: StartOrder::BeforeFirstFrame,
         }
     }
 
@@ -367,10 +429,11 @@ pub(crate) struct HostParts {
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdMintPort>,
     pub credentials: Box<dyn codepuppy_account::Ports>,
-    /// What the credential files held at start.
-    pub restored: RestoredAccount,
-    /// Credential files that exist but could not be read; kept as they are.
-    pub unreadable_credentials: Vec<LayoutKey>,
+    /// The same files, for a restore after the first frame.
+    pub credential_files: CredentialFileStore,
+    /// What the credential files held at start, and the ones that exist but could not be read (kept
+    /// as they are); `None` when they are read after the first frame.
+    pub restored: Option<(RestoredAccount, Vec<LayoutKey>)>,
     pub tier: EnvironmentTier,
     pub process_endpoints: ProcessEndpointOverrides,
     pub gateway: Arc<dyn AccountGateway>,
@@ -391,13 +454,18 @@ pub(crate) struct HostParts {
     pub packages: PackagesLedger,
     /// Opens the extensions ledger of this data root again (after a data clear emptied it).
     pub packages_source: PackagesLedgerSource,
-    /// Whether the host reads the bytes of an authorised workspace file itself.
-    pub local_reads: bool,
+    /// Reads the bytes of an authorised workspace file; `None` leaves them to the authority's adapter.
+    pub preview_reader: Option<Arc<dyn PreviewReadPort>>,
+    pub engine: Option<Arc<LazyEngine>>,
+    pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
+    pub account_link: Option<Arc<AccountLink>>,
+    pub diagnostics: Arc<RuntimeDiagnostics>,
+    pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,
     pub policy: PolicyJsonStores,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
-    pub cloud_state: Box<dyn codepuppy_cloud::CloudStoragePorts>,
+    pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     /// The write-ahead record of approval decisions whose reply is unconfirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// Locations no directory-write approval may reach: the data root itself.

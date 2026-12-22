@@ -8,9 +8,10 @@
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::{
-    ArchiveTurnOutcome, ChatArchiveTurn, CloudAnswer, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner,
-    CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError,
-    FirstPartyCloudTool, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer,
+    ArchiveTurnOutcome, ArtifactRef, ChatArchiveTurn, CloudAnswer, CloudContext, CloudFailure, CloudJobService,
+    CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome,
+    DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict,
+    ReconcileFinding, VideoAnswer,
 };
 use codepuppy_contracts::entities::{CloudAuthMode, CloudJobId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -20,6 +21,7 @@ use codepuppy_engine::sidecar_wire::{
 };
 
 use codepuppy_platform::CatalogFetchError;
+use codepuppy_platform::network::cloud::output::{OutputRefusal, ProjectFolder, ProjectOutput};
 
 use super::background::HostApply;
 use super::*;
@@ -101,6 +103,27 @@ const fn renewed_with(route: CloudRoute) -> TokenPurpose {
         CloudAuthMode::ArchiveAccess => TokenPurpose::ArchiveAccess,
         CloudAuthMode::PlatformAccess | CloudAuthMode::None => {
             TokenPurpose::platform(PlatformPurposeScope::AccountRead)
+        }
+    }
+}
+
+impl AccountLine {
+    /// The bytes of `artifact`, read for the account of the line. A refused credential is renewed and
+    /// the read made once more; it changes nothing in the cloud and costs nothing.
+    fn read(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        let refused = MutationFailure::definite(CloudFailure::Unauthorized);
+        let Some((service, gateway)) = &self.account else { return Err(refused) };
+        let purpose = TokenPurpose::platform(PlatformPurposeScope::ArtifactRead);
+        let used = service.snapshot().credential_generation;
+        let read = || match service.credential_for(purpose) {
+            Ok(lease) if lease.epoch == self.epoch => self.transport.artifact(artifact, lease.token.access_token),
+            _ => Err(refused.clone()),
+        };
+        let bytes = read();
+        if bytes.as_ref().err() == Some(&refused) && renewed(service, gateway.as_ref(), self.epoch, purpose, used) {
+            read()
+        } else {
+            bytes
         }
     }
 }
@@ -383,11 +406,45 @@ impl CloudHost {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error))),
         };
+        // An image that could not be put where it is wanted is not paid for.
+        let place = (tool == FirstPartyCloudTool::ImageGenerate)
+            .then(|| ImagePlace::find(&request.call.directory, call.save_to.as_deref()));
+        let place = match place.transpose() {
+            Ok(place) => place,
+            Err(refusal) => return refused(no_place(refusal)),
+        };
         let outcome = desk.send(&call).map_err(HostError::Cloud);
         EngineCloudCall {
             news: outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome)),
-            reply: sidecar_reply(tool, outcome),
+            reply: match (place, outcome) {
+                (Some(place), Ok(DispatchOutcome::Answered { request_id, body })) => {
+                    image_reply(&desk, &place, &request_id, &body)
+                }
+                (_, outcome) => sidecar_reply(tool, outcome),
+            },
             credentials_moved: desk.credentials_moved(),
+        }
+    }
+}
+
+/// Where a generated image goes in the project of the session that asked for it.
+struct ImagePlace {
+    project: ProjectFolder,
+    /// The file the caller named; without one the image goes under the project's own run folder.
+    named: Option<ProjectOutput>,
+}
+
+impl ImagePlace {
+    fn find(directory: &str, named: Option<&str>) -> Result<Self, OutputRefusal> {
+        let project = ProjectFolder::open(std::path::Path::new(directory))?;
+        let named = named.map(|path| project.output(path)).transpose()?;
+        Ok(Self { project, named })
+    }
+
+    fn of(&self, artifact: &ArtifactRef) -> Result<ProjectOutput, OutputRefusal> {
+        match &self.named {
+            Some(named) => Ok(named.clone()),
+            None => self.project.output(&format!(".codepuppy/runs/{}/artifacts/image.png", artifact.id())),
         }
     }
 }
@@ -762,6 +819,61 @@ fn signed_out() -> CloudCallReply {
         "Code Puppy is not signed in, or the sign-in is still recovering.",
         CloudFailureNext::CodepuppyAccess,
     )
+}
+
+/// Why an image has no place to go. Nothing was asked for and nothing charged.
+fn no_place(refusal: OutputRefusal) -> CloudCallReply {
+    match refusal {
+        OutputRefusal::Outside => failed(
+            "output-path-outside-project",
+            "output_path must stay inside the session project",
+            CloudFailureNext::None,
+        ),
+        refusal => failed("output-path-unavailable", refusal.to_string(), CloudFailureNext::None),
+    }
+}
+
+/// Reads the image the cloud generated and puts it where it belongs; the model gets the path of the
+/// file. An image that cannot be saved stays in the cloud and is never generated a second time here.
+fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
+    let unusable = || lost("contract-incompatible", "the cloud answer does not match its contract", id, false);
+    let Ok(GeneratedImage { width, height, artifact }) = GeneratedImage::decode(body) else { return unusable() };
+    let unsaved = |code: &str, why: String| {
+        let kept = artifact.id();
+        let message =
+            format!("the image was generated and charged, but not saved: {why}; the cloud keeps it as {kept}");
+        lost(code, &message, id, false)
+    };
+    let misplaced = |refusal: OutputRefusal| match refusal {
+        OutputRefusal::Outside => unsaved("output-path-outside-project", refusal.to_string()),
+        refusal => unsaved("disk", refusal.to_string()),
+    };
+    if let Err(refusal) = artifact.check_size() {
+        return unsaved(refusal.code(), refusal.to_string());
+    }
+    let output = match place.of(&artifact) {
+        Ok(output) => output,
+        Err(refusal) => return misplaced(refusal),
+    };
+    let bytes = match desk.line.read(&artifact) {
+        Ok(bytes) => bytes,
+        Err(MutationFailure::Definite { error: CloudFailure::Unauthorized }) => {
+            return unsaved("not-authenticated", CloudFailure::Unauthorized.to_string());
+        }
+        Err(MutationFailure::Definite { error }) => return unsaved("not-found", error.to_string()),
+        Err(MutationFailure::Ambiguous { .. }) => return unsaved("network", String::from("the cloud did not answer")),
+    };
+    if let Err(refusal) = artifact.verify(&bytes) {
+        return unsaved(refusal.code(), refusal.to_string());
+    }
+    if let Err(refusal) = output.write(&bytes) {
+        return misplaced(refusal);
+    }
+    let saved = serde_json::json!({
+        "saved_path": output.path(), "width": width, "height": height,
+        "sha256": codepuppy_contracts::primitives::Sha256Digest::hash_bytes(&bytes).to_hex(),
+    });
+    JsonDocument::from_json_text(&saved.to_string()).map_or_else(|_| unusable(), CloudCallReply::succeeded)
 }
 
 /// A failure of the request `id`, and whether the same call may be made again.

@@ -39,15 +39,13 @@ impl CloudToolCall {
             | FirstPartyCloudTool::Vision
             | FirstPartyCloudTool::Decide => Ok(Self::new(tool, body(&input)?)),
             FirstPartyCloudTool::ImageGenerate => {
-                if input.remove("output_path").is_some_and(|path| !path.is_null() && path != "") {
-                    // Nothing is generated, and nothing charged, that could not be put there.
-                    return Err(InputRefusal {
-                        code: "output-path-unavailable",
-                        message: "this build cannot save the generated image; call without output_path",
-                    });
-                }
+                let save_to = match input.remove("output_path") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(path)) => Some(path).filter(|path| !path.is_empty()),
+                    Some(_) => return Err(invalid("output_path must be a string")),
+                };
                 input.retain(|name, _| name == "prompt");
-                Ok(Self::new(tool, body(&input)?))
+                Ok(Self { save_to, ..Self::new(tool, body(&input)?) })
             }
             FirstPartyCloudTool::AccountStatus => {
                 let task = match input.remove("task") {

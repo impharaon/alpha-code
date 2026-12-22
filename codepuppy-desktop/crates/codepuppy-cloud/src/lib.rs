@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod activity;
+pub mod artifact;
 pub mod envelope;
 pub mod jobs;
 pub mod limits;
@@ -27,6 +28,7 @@ pub mod tools;
 pub mod video_archive;
 
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
@@ -47,7 +49,7 @@ pub use video_archive::{
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
-use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::primitives::{MutationFailure, Redacted};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 /// Immutable view published to windows.
@@ -174,6 +176,15 @@ pub trait CloudTransportPort: Send + Sync {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
     /// Read-only lookup of what the cloud recorded for `request` under `epoch`'s credential.
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding;
+    /// Reads the bytes of `artifact` once with `bearer`, a credential for `artifact.read`. Reading
+    /// charges nothing. An adapter that reads no artifacts refuses.
+    fn artifact(
+        &self,
+        _artifact: &ArtifactRef,
+        _bearer: Redacted<String>,
+    ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+        Err(MutationFailure::definite(CloudFailure::ContractIncompatible))
+    }
 }
 
 /// Storage, transport and account-epoch operations the cloud domain needs.

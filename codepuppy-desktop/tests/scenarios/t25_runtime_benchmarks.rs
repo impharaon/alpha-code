@@ -375,9 +375,11 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     rt.frame(0.0);
     let first_frame = Instant::now();
     let scans_at_first_frame = host.capability_counters().manifest_scans;
-    // The first press in the window a start opens, and the frame that shows the page it asked for.
-    go(&mut rt, Surface::Settings);
+    // The first press in the window a start opens, and the frame that shows the page it asked for. What the
+    // start still brings back in the background is not waited for: a user does not either.
+    press_only(&mut rt, Surface::Settings.tab_key());
     let input_ready = Instant::now();
+    assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Settings);
     until(&mut rt, "the restore", |rt| host_of(rt).schedule_l2_restore() && host_of(rt).pending_background_jobs() == 0);
     let restored = Instant::now();
 
@@ -396,7 +398,7 @@ fn measure(order: &Order) -> (RuntimeInvariantReport, Value) {
     assert_eq!(host.resource_states(ResourceKind::Engine), [], "nothing so far needed an engine");
     go(&mut rt, Surface::Models);
     let picker = Instant::now();
-    press(&mut rt, "models/picker");
+    press_only(&mut rt, "models/picker");
     until_within(&mut rt, ENGINE_PATIENCE, "the platform's models", |rt| {
         offers(rt, "models/picker-option-platform", FLASH).is_some()
     });

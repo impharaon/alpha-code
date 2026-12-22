@@ -11,6 +11,9 @@
 // dropped from the memory of the operating system. The computer is not restarted. `warm` is the next start on the same data root,
 // after the first one ended with none of its processes left. The cells take turns, so what else the computer does falls on all.
 //
+// macOS looks at a program file it has not seen once, before the program runs, and that is most of a `cold` frame. So the first start
+// of a new copy and the next one from the disk are timed by themselves as well (`programFileMs`), with programs that do next to nothing.
+//
 // A broken invariant, a failed run or a missing sample fails this script. No time does: the targets are not calibrated.
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
@@ -65,10 +68,27 @@ async function main() {
   const raw: Array<Run & { population: Population; start: Start }> = []
   const programs: Array<{ population: Population; start: Start; run: number; tookMs: number }> = []
   const evicted: Array<{ bytes: number; residentBytes: number }> = []
+  const files = Object.fromEntries(["candidate", "testProgram"].map((name) => [name, { firstStartOfACopy: [] as number[], nextStartFromDisk: [] as number[] }]))
   let driver: string | undefined
   try {
     const unpacked = unpack(archive, bundle, join(folder, "unpacked"))
-    for (let run = 0; run < runs; run++)
+    for (let run = 0; run < runs; run++) {
+      const copies = join(folder, `${run}-copies`)
+      mkdirSync(copies, { recursive: true })
+      cpSync(unpacked, join(copies, "CodePuppyNative.app"), { recursive: true })
+      const nothing = {
+        candidate: [executable(join(copies, "CodePuppyNative.app")), "--headless-smoke", "--data-root", join(copies, "data")],
+        testProgram: [place(built, join(copies, "driver")).path, "--list"],
+      }
+      for (const [name, command] of Object.entries(nothing))
+        for (const samples of [files[name]!.firstStartOfACopy, files[name]!.nextStartFromDisk]) {
+          evicted.push(dropFromMemory(copies))
+          const { code, out, err, tookMs } = await start(command, copies)
+          if (code !== 0) throw new Error(`${name} ended with ${code}: ${out}${err}`)
+          samples.push(tookMs)
+        }
+      rmSync(copies, { recursive: true, force: true })
+
       for (const population of POPULATIONS) {
         const here = join(folder, `${run}-${cellName(population)}`)
         // One process fills the data root; the measured ones are of another copy.
@@ -106,6 +126,7 @@ async function main() {
         }
         rmSync(here, { recursive: true, force: true })
       }
+    }
   } finally {
     rmSync(folder, { recursive: true, force: true })
   }
@@ -128,8 +149,12 @@ async function main() {
     /** The other builds the contract lists. Nothing here stands in for them. */
     notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: "only this candidate, with engine 2.2.5, was built and run" },
     cold: { restarted: false, droppedFromMemory: evicted },
+    /** From the start of a program to its end. The candidate draws two frames, the test program lists its tests. */
+    programFileMs: Object.fromEntries(
+      Object.entries(files).map(([name, { firstStartOfACopy, nextStartFromDisk }]) => [name, { firstStartOfACopy: summary(firstStartOfACopy), nextStartFromDisk: summary(nextStartFromDisk) }]),
+    ),
     cells: each.map(({ population, begins }) => cell(population, begins, of(raw, population, begins))),
-    /** From the start of the candidate's own program to its end: two frames without a window. */
+    /** From the start of the candidate's own program to its end: two frames without a window. macOS knew the application already. */
     candidateProgramMs: each.map(({ population, begins }) => ({ population, start: begins, ...summary(of(programs, population, begins).map((one) => one.tookMs)) })),
     raw,
   }
@@ -148,6 +173,7 @@ async function main() {
       zeroPerRun: Object.values(one.zeroPerRun).flat().every((count) => count === 0) ? "all 0" : "BROKEN",
     })),
   )
+  console.log(JSON.stringify({ programFileMs: report.programFileMs }))
   console.log(JSON.stringify({ runs: raw.length, failures: raw.filter((one) => one.failure).length, timingGate: report.timingGate, tookSeconds: report.tookSeconds }))
   if (problems.length > 0) throw new Error(`the matrix does not hold:\n${problems.join("\n")}`)
 }

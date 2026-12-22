@@ -50,10 +50,11 @@ use codepuppy_desktop::{
     AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, HostEnvironment, LinkOutcome, StartOrder,
     Surface, WalletPagePort, WindowShell,
 };
+use codepuppy_engine::multiplexer::InboundControl;
 use codepuppy_engine::sidecar_wire::{
     CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
 };
-use codepuppy_engine::{HostReply, SidecarInbound};
+use codepuppy_engine::{HostReply, SidecarInbound, decode_inbound};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
@@ -64,7 +65,7 @@ use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use fixtures::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::*;
 use wave2::ModelInbox;
 
@@ -818,6 +819,59 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
     assert_eq!(cloud.lookups(), looked_up + 1);
     assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_found"));
     assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "one charge, no second send");
+}
+
+/// A question a model asks about a clip of its project, as the engine puts it on the pipe: the clip
+/// goes to the cloud once, and the answer comes back over the same pipe.
+#[test]
+fn an_engine_asks_about_a_clip_over_the_pipe_and_is_told_what_is_said_in_it() {
+    // A real clip of 40 ms (`platform-sample.provenance.json`).
+    const CLIP: &[u8] = include_bytes!("../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    let root = TempRoot::new("w1-clip", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let rt = signed_in(&composition, &website, false);
+    let (host, cloud) = (host_of(&rt), Arc::clone(&website.cloud));
+    let project = root.path.join("clip-project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("a.mp4"), CLIP).unwrap();
+    let ask = |request_id: u64, tool: &str, input: Value| {
+        let message = json!({
+            "v": 1, "generation": 1, "requestId": request_id, "kind": "codepuppy.cloud.call",
+            "type": "codepuppy.cloud.call", "id": request_id, "tool": tool, "input": input,
+            "call": { "directory": project, "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1" },
+        });
+        let generation = EngineGeneration::new(1);
+        let control = InboundControl {
+            generation,
+            request_id,
+            kind: String::from("codepuppy.cloud.call"),
+            payload: message.to_string().into_bytes(),
+        };
+        let asked = decode_inbound(&control).expect("the host serves this tool");
+        match host.sidecar_answers().answer(&engine_of(host), &asked.message) {
+            Some(HostReply::CloudCall(CloudCallReply::Succeeded { output, .. })) => {
+                serde_json::from_str::<Value>(&output.to_json_text()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let about = || json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": "what is said?" });
+    cloud.answer(CloudRoute::VideoUnderstand, accepted("job_clip"));
+    assert_eq!(ask(1, "cloud_video_understand", about())["job_id"], "job_clip");
+    cloud.answer(
+        CloudRoute::JobStatus,
+        sample(JOB_STATUS, |status| {
+            status["job_id"] = "job_clip".into();
+            let mut result = serde_json::from_str::<Value>(VIDEO_RESULT).unwrap()["value"].take();
+            result["source_range"] = json!({ "start_ms": 0, "end_ms": 40 });
+            status["result"] = result;
+        }),
+    );
+    ask(2, "cloud_status", json!({ "job_id": "job_clip" }));
+    assert_eq!(ask(3, "cloud_video_understand", about())["text"], "仅用于平台 wire 序列化校验");
+    let sent = cloud.sent(CloudRoute::VideoUnderstand);
+    assert_eq!(sent.len(), 1, "the clip was paid for once");
 }
 
 /// What an automation's turn hands to the cloud is part of the run: the engine learns that the job

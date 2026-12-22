@@ -24,7 +24,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -61,8 +61,8 @@ use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngin
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
 use codepuppy_desktop::{
-    AccountEpochSink, ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome, Surface,
-    WindowShell, compose_for_profile,
+    AccountEpochSink, ComposedHost, CompositionProfile, DesktopHost, HostConfig, HostSeams, LinkOutcome,
+    PlatformWriteHardening, Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::sidecar_wire::{
     CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest,
@@ -84,6 +84,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, ThemeChoice, action_list_key, approval_part_key};
 use codepuppy_workspace::ClearPhase;
@@ -484,8 +485,8 @@ struct EngineState {
     lose_next_answer: bool,
     /// Its connectors by name, with the state each is in.
     connectors: BTreeMap<String, &'static str>,
-    /// Requests that had a connector connect.
-    connected: usize,
+    /// Those of them that are a process on this computer: there is no service to sign in with.
+    local: BTreeSet<String>,
     /// The engine does not come up.
     broken: bool,
 }
@@ -588,7 +589,13 @@ impl Engine {
             }
             ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
             ("GET", ["mcp"]) => {
-                let row = |(name, status): (&String, &&str)| json!({ "name": name, "status": { "status": status }, "integrationID": name });
+                let row = |(name, status): (&String, &&str)| {
+                    let mut listed = json!({ "name": name, "status": { "status": status } });
+                    if !state.local.contains(name) {
+                        listed["integrationID"] = json!(name);
+                    }
+                    listed
+                };
                 data(state.connectors.iter().map(row).collect())
             }
             ("PUT", ["experimental", "mcp", name]) => {
@@ -596,10 +603,13 @@ impl Engine {
                 Reply::Json(204, Value::Null)
             }
             ("POST", ["experimental", "mcp", name, "connect"]) => {
-                state.connected += 1;
                 if let Some(status) = state.connectors.get_mut(*name).filter(|status| **status != "needs_auth") {
                     *status = "connected";
                 }
+                Reply::Json(204, Value::Null)
+            }
+            ("POST", ["experimental", "mcp", name, "disconnect"]) => {
+                state.connectors.insert((*name).to_owned(), "disabled");
                 Reply::Json(204, Value::Null)
             }
             ("GET", ["integration", id]) => data(json!({ "id": id, "methods": [{ "type": "oauth", "id": "oauth" }] })),
@@ -712,6 +722,18 @@ impl Engine {
 
     fn state(&self) -> std::sync::MutexGuard<'_, EngineState> {
         self.state.lock().unwrap()
+    }
+
+    /// The engine has the connector `name`, a process on this computer, and it is switched off.
+    fn offers_local(&self, name: &str) {
+        let mut state = self.state();
+        state.local.insert(name.to_owned());
+        state.connectors.insert(name.to_owned(), "disabled");
+    }
+
+    /// How often the engine was asked for `line`.
+    fn asked(&self, line: &str) -> usize {
+        self.state().served.iter().filter(|served| *served == line).count()
     }
 
     /// The models of the endpoints the user stored.
@@ -992,6 +1014,20 @@ impl World {
     /// Nothing asked for an address outside this computer.
     fn nothing_left_this_computer(&self) {
         assert_eq!(*self.network.refused.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// What the user agreed to, as `packages.db` has it now: the packages with their grants, and the
+    /// sign-ins of their connectors.
+    fn agreed(&self) -> String {
+        let composed = self.root.compose();
+        let ledger = PackagesDb::open_existing(&composed.layout, Arc::new(PlatformWriteHardening)).unwrap().unwrap();
+        let inputs = RuntimeSnapshotInputs {
+            plugin_data: &composed.engine_storage.interactive.data_home,
+            platform: None,
+            trust_prompt_version: 1,
+            unavailable_entries: &HashSet::new(),
+        };
+        format!("{:?} {:?}", ledger.runtime_snapshot(&inputs).unwrap().packages, ledger.connections().unwrap())
     }
 }
 
@@ -1830,10 +1866,30 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let status = |rt: &Runtime<WindowShell>| badge(rt, "customization/detail-status").unwrap();
     install_offered(&mut rt, "Audio and video", &video);
     assert_eq!(state_of(&host, &video), Some(PackageRuntimeState::PendingReload));
-    world.engine.state().connectors.insert("codepuppy-video".into(), "disabled");
+    world.engine.offers_local("codepuppy-video");
     press(&mut rt, "customization/detail-test");
     let healthy = Some(Message::CustomizationConnectorHealthy.key());
     assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+
+    // Nobody uses it for longer than an idle connector is kept: the engine ends its transport, what
+    // the user agreed to stays in the ledger, and the next use connects it anew.
+    let (started, stopped) = (|| watched.started.load(SeqCst), || watched.stopped.load(SeqCst));
+    let asked = |what: &str| world.engine.asked(&format!("POST /api/experimental/mcp/codepuppy-video/{what}"));
+    let agreed = world.agreed();
+    assert!(agreed.contains(video.as_str()), "{agreed}");
+    world.clock.advance_millis(300_000);
+    until(&mut rt, "the end of the idle connector", |rt| {
+        world.clock.advance_millis(1_000);
+        host_of(rt).poll_background();
+        asked("disconnect") == 1
+    });
+    assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
+    assert!(!watched.last().answers());
+    assert_eq!((asked("connect"), world.agreed()), (1, agreed));
+    until(&mut rt, "the connector to be let go of", |_| stopped() == 1);
+    press(&mut rt, "customization/detail-test");
+    assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+    assert_eq!((asked("connect"), started()), (2, 2), "the next use connected it once more");
     press(&mut rt, "customization/detail-enabled");
     assert_eq!(status(&rt), Message::CustomizationStatusDisabled.key());
     press(&mut rt, "customization/detail-uninstall");
@@ -1855,20 +1911,20 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
 
     // Nobody uses it for longer than an idle connector is kept: it goes, the sign-in stays, and the
     // next test starts it again without one.
-    let (started, stopped) = (|| watched.started.load(SeqCst), || watched.stopped.load(SeqCst));
-    until(&mut rt, "the end of the removed connector", |_| stopped() == 1);
-    assert_eq!(started(), 2, "one instance for each connector that was tried");
+    until(&mut rt, "the end of the removed connector", |_| stopped() == 2);
+    assert_eq!(started(), 3);
     world.clock.advance_millis(300_000);
     until(&mut rt, "the end of the idle connector", |rt| {
         world.clock.advance_millis(1_000);
         host_of(rt).poll_background();
-        stopped() == 2
+        stopped() == 3
     });
+    assert_eq!(world.engine.asked("POST /api/experimental/mcp/supabase/disconnect"), 0, "that would sign it out");
     assert_eq!(status(&rt), Message::CustomizationStatusPendingReload.key(), "never back to the sign-in");
     assert!(element(&rt, "customization/detail-authorize").is_none());
     press(&mut rt, "customization/detail-test");
     assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
-    assert_eq!(started(), 3, "the next use started it once more");
+    assert_eq!(started(), 4, "the next use started it once more");
     assert_eq!(world.browser.opened().len(), 1, "nobody had to sign in again");
 
     // A plugin takes the engine down while it loads: it is not loaded again until the user lets it,
@@ -1936,6 +1992,7 @@ struct Watched {
     launcher: Arc<dyn ConnectorLauncher>,
     started: AtomicUsize,
     stopped: Arc<AtomicUsize>,
+    last: Mutex<Option<Arc<dyn ConnectorInstance>>>,
 }
 
 struct WatchedConnector {
@@ -1945,7 +2002,12 @@ struct WatchedConnector {
 
 impl Watched {
     fn over(launcher: Arc<dyn ConnectorLauncher>) -> Watched {
-        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default() }
+        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default(), last: Mutex::default() }
+    }
+
+    /// The connector that was started last.
+    fn last(&self) -> Arc<dyn ConnectorInstance> {
+        self.last.lock().unwrap().clone().expect("a connector was started")
     }
 }
 
@@ -1957,6 +2019,7 @@ impl ConnectorLauncher for Watched {
     ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
         let connector = self.launcher.launch(launch, start)?;
         self.started.fetch_add(1, SeqCst);
+        *self.last.lock().unwrap() = Some(Arc::clone(&connector));
         Ok(Arc::new(WatchedConnector { connector, stopped: Arc::clone(&self.stopped) }))
     }
 }

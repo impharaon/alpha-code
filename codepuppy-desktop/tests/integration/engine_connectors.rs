@@ -53,6 +53,10 @@ struct Said {
     connects_to: &'static str,
     /// The states of the sign-in, one for each time it is asked; the last one stays.
     sign_in: Vec<&'static str>,
+    /// The connector is a process of the engine's: there is no service to sign in with.
+    local: bool,
+    /// A request to disconnect is refused.
+    keeps: bool,
     done: Vec<String>,
 }
 
@@ -69,7 +73,11 @@ impl Said {
             "GET /api/mcp" if self.state.is_empty() => json!({ "data": [] }),
             "GET /api/mcp" => {
                 let status = json!({ "status": self.state, "error": "said by the engine" });
-                json!({ "data": [{ "name": "notes", "status": status, "integrationID": "mcp_1" }] })
+                let mut listed = json!({ "name": "notes", "status": status });
+                if !self.local {
+                    listed["integrationID"] = json!("mcp_1");
+                }
+                json!({ "data": [listed] })
             }
             "PUT /api/experimental/mcp/notes" => {
                 if *body != json!({ "config": { "type": "remote", "url": ADDRESS } }) {
@@ -80,6 +88,11 @@ impl Said {
             }
             "POST /api/experimental/mcp/notes/connect" => {
                 self.state = self.connects_to;
+                Value::Null
+            }
+            "POST /api/experimental/mcp/notes/disconnect" if self.keeps => return None,
+            "POST /api/experimental/mcp/notes/disconnect" => {
+                self.state = "disabled";
                 Value::Null
             }
             "GET /api/integration/mcp_1" => {
@@ -294,11 +307,8 @@ fn a_later_sign_in_ends_the_one_whose_page_was_closed() {
     assert_eq!(engine.done().last().map(String::as_str), Some(given_up));
 }
 
-#[test]
-fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
-    let engine = Engine::start(Said::default());
-    let desk = desk("launch", &engine);
-    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+/// What a test of the connector `notes` is started from.
+fn launch_of(desk: &Desk) -> (ConnectorLaunch, StartContext) {
     let held = RuntimeEntry {
         entry: entry(),
         host_name: Some("notes".into()),
@@ -342,6 +352,15 @@ fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
         generation: LeaseGeneration::new(1),
         cancel: CancelFlag::default(),
     };
+    (launch, context)
+}
+
+#[test]
+fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("launch", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
     let refused = || launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
     assert_eq!(refused().as_deref(), Some(CONNECTOR_OUT_OF_REACH), "the engine does not have it yet");
     for (state, code) in [("needs_auth", CONNECTOR_NEEDS_SIGN_IN), ("failed", "connector-not-connected")] {
@@ -354,4 +373,54 @@ fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
     engine.said.lock().unwrap().state = "failed";
     assert!(!instance.answers());
     assert_eq!(engine.done(), ["POST /api/experimental/mcp/notes/connect"]);
+}
+
+const CONNECT: &str = "POST /api/experimental/mcp/notes/connect";
+const DISCONNECT: &str = "POST /api/experimental/mcp/notes/disconnect";
+/// How long the registry lets a connector take to end.
+const STOP_WITHIN_MS: u32 = 5_000;
+
+#[test]
+fn a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_it() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("idle", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    let use_it = || launcher.launch(&launch, &context).unwrap();
+    let first = use_it();
+    assert!(first.answers());
+    assert_eq!(first.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert_eq!(engine.done(), [CONNECT, DISCONNECT]);
+    assert!(!first.answers(), "its transport is gone");
+
+    // The next use connects it again; it goes with the last of those who use it.
+    let (second, third) = (use_it(), use_it());
+    assert!(second.answers() && third.answers());
+    assert_eq!(second.stop(STOP_WITHIN_MS), StopReport::Released);
+    assert!(third.answers(), "somebody still uses it");
+    assert_eq!(engine.done(), [CONNECT]);
+
+    // An engine that is there and does not end it leaves it running, and that is said.
+    engine.said.lock().unwrap().keeps = true;
+    assert_eq!(third.stop(STOP_WITHIN_MS), StopReport::Unconfirmed);
+    assert!(third.answers());
+}
+
+#[test]
+fn a_connector_the_engine_runs_by_itself_or_is_signed_in_to_stays_connected() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("not-ours", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    // Its conversations have the tools of the first two. The engine signs out of the last one when
+    // it is disconnected (`packages/core/src/mcp/index.ts`).
+    for (state, local, asked) in
+        [("connected", true, &[][..]), ("failed", true, &[CONNECT][..]), ("disabled", false, &[CONNECT][..])]
+    {
+        *engine.said.lock().unwrap() = Said { state, connects_to: "connected", local, ..Said::default() };
+        let instance = launcher.launch(&launch, &context).unwrap();
+        assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
+        assert!(instance.answers(), "{state}");
+        assert_eq!(engine.done(), asked, "{state}");
+    }
 }

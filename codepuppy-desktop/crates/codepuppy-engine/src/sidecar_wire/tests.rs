@@ -837,6 +837,18 @@ fn write_scope_and_cloud_call_round_trip_through_typed_bodies() {
     let SidecarInbound::CloudCall(request) = &call.message else { panic!() };
     assert_eq!(request.tool, CloudCallTool::CloudWebSearch);
     assert_eq!(request.input.to_json_text(), r#"{"query":"rust"}"#);
+    let about_a_clip = json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": "q" });
+    let video = decode_inbound(&inbound(
+        1,
+        23,
+        "codepuppy.cloud.call",
+        json!({ "type": "codepuppy.cloud.call", "id": 23, "tool": "cloud_video_understand", "input": about_a_clip,
+            "call": { "directory": "/w", "sessionID": "ses_1", "agent": "build", "callID": "c2", "messageID": "m1" } }),
+    ))
+    .expect("a question about a clip is a cloud call");
+    assert!(
+        matches!(&video.message, SidecarInbound::CloudCall(request) if request.input.to_json_text().contains("a.mp4"))
+    );
     let ticket = ledger.admit(&call).unwrap();
     let failure =
         CloudToolFailure::new("account_allowance_exhausted", "no allowance", CloudFailureNext::CloudAccountStatus);

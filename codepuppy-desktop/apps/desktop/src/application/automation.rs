@@ -1573,6 +1573,39 @@ mod tests {
         assert_eq!(only_run(&host).automation, tasks[0].id);
     }
 
+    /// What is typed on the page itself becomes the task, before the message the window writes
+    /// elsewhere, which stays as it is.
+    #[test]
+    fn an_automation_is_written_and_made_without_leaving_the_automations_page() {
+        const FIELD: &str = "automation/new-instructions";
+        let world = World::new("made-on-the-page");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        type_into(&mut rt, FIELD, "summarise ");
+        for event in [Ime::Preedit(String::from("jin tian"), None, Vec::new()), Ime::Commit(String::from("今天的进展"))]
+        {
+            rt.ime(event);
+            redraw(&mut rt);
+        }
+        let shown = |host: &DesktopHost| match host.page(window).unwrap().find(FIELD) {
+            Some(Node::TextInput { value, editable, .. }) => (value.clone(), *editable),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(shown(&host), (String::from("summarise 今天的进展"), true));
+        press(&mut rt, "automation/new-schedule-choice#1");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !host.automation_snapshot().unwrap().tasks.is_empty());
+        let tasks = host.automation_snapshot().unwrap().tasks;
+        assert_eq!((tasks.len(), tasks[0].prompt.as_str()), (1, "summarise 今天的进展"));
+        assert_eq!(tasks[0].schedule, ScheduleSpec::Interval { every_minutes: 24 * 60 });
+        assert_eq!(host.window(window).unwrap().surface, Surface::Automations, "the page was never left");
+        assert_eq!(shown(&host).0, "", "what was typed became the task");
+        redraw(&mut rt);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(host.automation_snapshot().unwrap().tasks.len(), 1, "one press, one task");
+    }
+
     // ── cloud jobs and reports ──────────────────────────────────────────────────────────────
 
     fn job(name: &str) -> CloudJobId {

@@ -2568,6 +2568,22 @@ mod tests {
         let blocked = Err(HostError::OperationRefused(Message::AutomationRunBlocked));
         assert_eq!(send(&host, window, "前一个合成词后"), blocked);
         assert_eq!((sent().len(), host.draft(window).as_str()), (1, "前一个合成词后"), "it can be changed and sent");
+
+        // The keys that send say the same, on both pages that share the draft.
+        let mods = codepuppy_ui::host::Mods::CMD;
+        let keys = KeyEvent { key: Key::Enter, mods };
+        let pages =
+            [(Surface::Conversation, feature_conversation::COMPOSER), (Surface::Models, feature_models::DRAFT_KEY)];
+        for (surface, composer) in pages {
+            host.set_surface(window, surface);
+            host.record_intent_result(window, Ok(()));
+            assert!(host.handle_key(window, &keys, Some(composer)));
+            host.poll_background();
+            host.flush_background();
+            assert_eq!(sent().len(), 1, "{surface:?} sent the blocked message");
+            assert_eq!(host.job_error(window), blocked.clone().err(), "{surface:?} says why");
+            assert_eq!(host.draft(window), "前一个合成词后");
+        }
         send(&host, window, "别的话").unwrap();
         assert_eq!(sent(), ["前一个合成词后", "别的话"]);
     }

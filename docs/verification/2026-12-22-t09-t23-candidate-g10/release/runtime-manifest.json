@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sourceCommit": "ce0321a641194778fb2b3021d8a2d91a85709e06",
+  "sourceCommit": "8bf262fca14f11d371a4e35b3dac8c75dad683e8",
   "node": "22.22.3",
   "engine": "2.2.5",
   "files": [
@@ -197,7 +197,7 @@
     {
       "path": "codepuppy-ext/bundled-tools.json",
       "bytes": 1631,
-      "sha256": "689e6e01150c44c790e5d2f140df540b9c5918bfbb7fda895ab6b121d7eaaa7c"
+      "sha256": "820a44f6a100376e8ebfd4eeaf0aee348b282869069f231ac1f60ae5d7d0cde8"
     },
     {
       "path": "codepuppy-ext/photon_rs_bg-bq08arze.wasm",
@@ -207,12 +207,12 @@
     {
       "path": "codepuppy-ext/server.js",
       "bytes": 3657037,
-      "sha256": "814dd50d70f8d59cbd9e34f8409f8bb2d57698f6e417305b76ad626e9aae0976"
+      "sha256": "3eec8ec4ee6284b04158f980d4b8d10df2232a69b6414eb3cc7e927d9e5076fc"
     },
     {
       "path": "codepuppy-fence/codepuppy_fence.node",
       "bytes": 175232,
-      "sha256": "31061b8c2b439e4a6bed618b7064566ce172f7e58683d69c7e8e19d4da43fd30"
+      "sha256": "044e2372cb37d25c0ea6747047a90c9f24aee4d2f308b5c9e55728ee866a734d"
     },
     {
       "path": "engine.mjs",

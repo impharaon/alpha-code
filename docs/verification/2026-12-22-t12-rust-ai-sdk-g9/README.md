@@ -1,6 +1,6 @@
 # T12：本地 Rust AI SDK 隔离验证与 G9 门禁
 
-日期 2026-12-22，macOS arm64。产品基线 `alpha-code@8c02e4feea`，规格 `alpha-work@624bdac`，固定上游 OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f` 的 `opencode-ai` 0.1.1。前置探针见 [T06 / T07](../2026-12-22-t06-t07-opencode-267-probe/README.md)。机器可读回执见 [t12-evidence.json](t12-evidence.json)。
+日期 2026-12-22，macOS arm64。产品基线 `alpha-code@8c02e4feea`，回执已在第四批的提交上重跑，具体提交见其中的 `codepuppyRevision`。规格 `alpha-work@624bdac`，固定上游 OpenCode v2.6.7 `adc701182843aa571988547015c31c3117d3b82f` 的 `opencode-ai` 0.1.1。前置探针见 [T06 / T07](../2026-12-22-t06-t07-opencode-267-probe/README.md)。机器可读回执见 [t12-evidence.json](t12-evidence.json)。
 
 ## 结论
 
@@ -94,7 +94,7 @@ bun scripts/native-architecture/g9.ts                 # 只跑门禁
 | `desktop-model-dispatch` | 桌面的非测试代码出现模型调用路径。`/v1/models`、`/v1/cloud/jobs`、`/v1/tools/*` 不受限 |
 | `t12-evidence` | 回执缺失、过期、含凭据、任一场景不是恰好一次，或在未登记时声称生产已切换 |
 
-G9 是静态检查，看不出运行时拼出来的路径。它还没有接入 `check.ts`，由 `c6-batch4` 汇合时接入：`checkG9(readG9Options(root))`。
+G9 是静态检查，看不出运行时拼出来的路径。它已接入 `check.ts`，随每次原生架构检查运行。`native-architecture.fast.test.ts` 用改坏的真实工作区确认它会拒绝。
 
 ## 没有证明的
 

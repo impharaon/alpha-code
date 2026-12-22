@@ -1,0 +1,291 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "checkedAt": "2026-12-22T23:11:13.359Z",
+  "machine": {
+    "platform": "macOS-arm64",
+    "model": "Mac16,11",
+    "chip": "Apple M4 Pro",
+    "cores": 14,
+    "memoryBytes": 51539607552,
+    "macOS": "26.3.1",
+    "kernel": "25.3.0",
+    "power": "AC Power",
+    "loadAverage": [
+      4.96,
+      3.39,
+      3.38
+    ]
+  },
+  "candidate": {
+    "schemaVersion": 1,
+    "platform": "macOS-arm64",
+    "channel": "dev",
+    "version": "0.1.0",
+    "bundleId": "com.tide.codepuppy.native.dev",
+    "sourceCommit": "8bf262fca14f11d371a4e35b3dac8c75dad683e8",
+    "modified": [],
+    "node": "22.22.3",
+    "engine": "2.2.5",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "bun": "1.4.4",
+    "desktopBytes": 45000336,
+    "bundleBytes": 211446702,
+    "files": 55,
+    "sbom": {
+      "components": 175,
+      "sha256": "c7f5654e8d2470fada8cb3de70084e30f3e11ae48900ccbca8116663d128375f"
+    },
+    "manifest": {
+      "keyId": "7744a9f9a76b11b668686f598d4ac18fe05ad0282d55ff918aa095ffd6aaba6c",
+      "testKey": true
+    },
+    "macSigning": {
+      "signed": false,
+      "identity": null,
+      "teamId": null,
+      "notarized": false,
+      "stapled": false
+    }
+  },
+  "journey": {
+    "test": "codepuppy-desktop/tests/scenarios/t22_candidate_journey.rs",
+    "testProgramSha256": "230baee71b101348bdfeb53078453031895c18bff1c37145b396ec322b5e4eff",
+    "exit": 0,
+    "seconds": 9.4,
+    "environment": [
+      "CODEPUPPY_CANDIDATE_APP",
+      "HOME",
+      "PATH",
+      "TMPDIR"
+    ],
+    "programs": [
+      "/Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/node/bin/node",
+      "/runner/t22_candidate_journey",
+      "/usr/sbin/lsof"
+    ],
+    "samples": 65,
+    "openedFiles": 35,
+    "openedOutsideItsOwnFolder": [
+      "/",
+      "/Library/Preferences/Logging",
+      "/System/Library/Fonts",
+      "/dev/null",
+      "/private/var/db",
+      "/usr/lib/dyld",
+      "/usr/share/icu"
+    ],
+    "developerFiles": 0,
+    "electronFiles": 0,
+    "ownedChildrenAfterExit": 0
+  },
+  "trace": [
+    {
+      "ids": {
+        "entry": "Applications/CodePuppyNative.app/Contents/Resources/runtimes/engine/sidecar.js",
+        "source": "candidate"
+      },
+      "step": "engine"
+    },
+    {
+      "ids": {
+        "accountEpoch": 2,
+        "before": 1
+      },
+      "step": "sign-in"
+    },
+    {
+      "ids": {
+        "approval": {
+          "messageId": "msg_2a005e403001T91nuXI1yIJvFw",
+          "requestId": "per_2a005e44f0019vJDT92chP2fAz",
+          "toolCall": "call_once"
+        },
+        "engine": {
+          "endpoint": "http://127.0.0.1:54822",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000014",
+          "prompts": 1
+        },
+        "model": {
+          "request": 2,
+          "toolCall": "call_once",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000014",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "first prompt, allowed once"
+    },
+    {
+      "ids": {
+        "approval": {
+          "messageId": "msg_2a005e4ac001eNkHaMHO25gw9o",
+          "requestId": "per_2a005e4c6001zH3O39qS12KIRw",
+          "toolCall": "call_always"
+        },
+        "engine": {
+          "endpoint": "http://127.0.0.1:54822",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000026",
+          "prompts": 2
+        },
+        "model": {
+          "request": 4,
+          "toolCall": "call_always",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000026",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "second prompt, allowed for good"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:54822",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000034",
+          "prompts": 3
+        },
+        "model": {
+          "request": 6,
+          "toolCall": "call_ruled",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000034",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "third prompt, allowed by the rule"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:54822",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000042",
+          "prompts": 4
+        },
+        "model": {
+          "request": 7,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000042",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "fourth prompt, stopped"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:54822",
+          "generation": 3,
+          "historyMessageId": "msg_01a29be7f600_0000000000000000_000000000049",
+          "prompts": 5
+        },
+        "model": {
+          "request": 8,
+          "toolCall": null,
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000000_000000000049",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 2
+        }
+      },
+      "step": "fifth prompt, over a broken stream"
+    },
+    {
+      "ids": {
+        "answered": false,
+        "model": "lab-large",
+        "tunnel": "lab.example.test:443"
+      },
+      "step": "a custom model"
+    },
+    {
+      "ids": {
+        "answered": false,
+        "model": "deepseek-flash",
+        "tunnel": "api.deepseek.com:443"
+      },
+      "step": "a byok model"
+    },
+    {
+      "ids": {
+        "enginePid": 12042,
+        "ownedChildrenAfterExit": 0
+      },
+      "step": "shutdown"
+    },
+    {
+      "ids": {
+        "approval": null,
+        "engine": {
+          "endpoint": "http://127.0.0.1:55108",
+          "generation": 1,
+          "historyMessageId": "msg_01a29be7f600_0000000000000001_000000000012",
+          "prompts": 8
+        },
+        "model": {
+          "request": 10,
+          "toolCall": "call_later",
+          "x-opencode-session-id": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "submission": {
+          "messageId": "msg_01a29be7f600_0000000000000001_000000000012",
+          "sessionId": "ses_01a29be7f600_0000000000000000_000000000013"
+        },
+        "ui": {
+          "action": "conversation/send",
+          "window": 1
+        }
+      },
+      "step": "a prompt after the next start"
+    },
+    {
+      "ids": {
+        "enginePid": 12338,
+        "ownedChildrenAfterExit": 0
+      },
+      "step": "shutdown"
+    }
+  ],
+  "notShown": [
+    "a window on a screen: every frame was drawn without one",
+    "the program of the application as the desktop: its library ran inside the test program, over a key store, a browser and an account service of the test",
+    "an answer of a custom or a BYOK model: only that the request leaves for the right server through the application's proxy"
+  ]
+}

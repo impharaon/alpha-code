@@ -48,7 +48,7 @@
     },
     "macOS-arm64": {
       "status": "verified-detached-candidate",
-      "checkedAt": "2026-12-22T21:43:09.749Z",
+      "checkedAt": "2026-12-22T21:49:06.771Z",
       "host": {
         "platform": "darwin",
         "arch": "arm64",
@@ -60,7 +60,7 @@
         "channel": "dev",
         "version": "0.1.0",
         "bundleId": "com.tide.codepuppy.native.dev",
-        "sourceCommit": "63a4d4bc5de0e7d16aa8a2b11c7876015f7b408e",
+        "sourceCommit": "ce0321a641194778fb2b3021d8a2d91a85709e06",
         "modified": [],
         "node": "22.22.3",
         "engine": "2.2.5",
@@ -71,10 +71,10 @@
         "files": 55,
         "sbom": {
           "components": 175,
-          "sha256": "92ca239a5bfe5a792aa2131b52dbf14038cc2095e9e63c9a45b648e2850c1175"
+          "sha256": "5312a4e237e35cf1465ae51458a2f23da728c486fa57068710033777845c5f56"
         },
         "manifest": {
-          "keyId": "50468d86b7ae5ae290bf674047faeecb352f5b91502b9db445c4ee42599b5c46",
+          "keyId": "048231204d047c1ba8ea264f6dd669ba1575bb8531bef221d3e49c063dfd711f",
           "testKey": true
         },
         "macSigning": {
@@ -93,19 +93,19 @@
         "node": "Contents/Resources/runtimes/engine/node/bin/node"
       },
       "release": {
-        "manifestSha256": "1e83984d6c8c170d084c4239fc9d8701324021f185defff5cc4487c24ed779b8",
-        "sbomSha256": "92ca239a5bfe5a792aa2131b52dbf14038cc2095e9e63c9a45b648e2850c1175",
+        "manifestSha256": "8824de214552a17d1dd9cc9b78d09e48473ecbf529448eb8e7bac6da66203a25",
+        "sbomSha256": "5312a4e237e35cf1465ae51458a2f23da728c486fa57068710033777845c5f56",
         "cargoLockSha256": "024fa0461508f647fea7fb9c35ee932b510c9c1139daad5b9a24e4566c9dce6e",
         "artifacts": [
           {
             "filename": "CodePuppyNative-0.1.0-mac-arm64.dmg",
-            "size": 72515188,
-            "sha256": "699005186ed34c18f7c1c2d3c86c7dc53a4cb2a9ce9fe9f32f20aac9f3ec716c"
+            "size": 72534986,
+            "sha256": "ac86e87dbb2baf29d02b31bb168623487068f224dd9abcde887c6097dc7a53d0"
           },
           {
             "filename": "CodePuppyNative-0.1.0-mac-arm64.zip",
-            "size": 72905153,
-            "sha256": "23d9b4d060a24c2b4801f385905939cf9ee0afbe354dbf03e480f781f8d47211"
+            "size": 72905155,
+            "sha256": "55d091cf6e816872d7b7ffa47f4c20d76a5f4119846af362c3ee7481ebf3b524"
           }
         ],
         "acceptedByTestTrust": true,
@@ -206,7 +206,7 @@
         "olderClient": {
           "dataRoot": "Library/Application Support/com.tide.codepuppy.dev",
           "filesChanged": 0,
-          "ledgerWritesMeanwhile": 109,
+          "ledgerWritesMeanwhile": 110,
           "ledgerIntegrity": "ok"
         },
         "ownedChildrenAfterExit": 0

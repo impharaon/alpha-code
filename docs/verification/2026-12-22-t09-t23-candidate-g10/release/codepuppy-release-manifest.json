@@ -4,17 +4,17 @@
   "version": "0.1.0",
   "releaseTag": "v0.1.0",
   "repo": "impharaon/alpha-code",
-  "publishedAt": "2026-12-22T21:42:30.000Z",
-  "keyId": "50468d86b7ae5ae290bf674047faeecb352f5b91502b9db445c4ee42599b5c46",
+  "publishedAt": "2026-12-22T21:48:05.000Z",
+  "keyId": "048231204d047c1ba8ea264f6dd669ba1575bb8531bef221d3e49c063dfd711f",
   "artifacts": [
     {
       "filename": "CodePuppyNative-0.1.0-mac-arm64.dmg",
       "platform": "darwin",
       "arch": "arm64",
       "kind": "installer",
-      "size": 72515188,
-      "sha512": "kdxCK3pIAqG+1hIcwwjIO8z5fmUFXL5NiiwLvo5WABPerAEDL+3Zy/Fy7+UPJW6Un3hn9JKkp1tFWf8Oe3osNg==",
-      "sha256": "699005186ed34c18f7c1c2d3c86c7dc53a4cb2a9ce9fe9f32f20aac9f3ec716c",
+      "size": 72534986,
+      "sha512": "1rCHced7XpGwwl5e8FeNiNCTc17nuLUoCdJEvLCbhyFWRN90RgrNp/t45Z8rNX/yScgVlDig8XQpJL8wGQ7kOQ==",
+      "sha256": "ac86e87dbb2baf29d02b31bb168623487068f224dd9abcde887c6097dc7a53d0",
       "signing": {
         "type": "apple",
         "signed": false,
@@ -29,9 +29,9 @@
       "platform": "darwin",
       "arch": "arm64",
       "kind": "updater-archive",
-      "size": 72905153,
-      "sha512": "NjEh27+Ayc8hOXfiGAiVllCaqpDzSF/SQdKfIF8cafnFTp/Nc2h4v78S8Vnnqvav0I1RAXcsPUx6smyxZkJrHQ==",
-      "sha256": "23d9b4d060a24c2b4801f385905939cf9ee0afbe354dbf03e480f781f8d47211",
+      "size": 72905155,
+      "sha512": "hwux0FwgGxDUKloV2NGfpzAjnhjuhiig4Tpieb0OplrMI5+lbMbwCnWWDnoAM2gGTNOOpBFzAAAQfHGnhcXNEA==",
+      "sha256": "55d091cf6e816872d7b7ffa47f4c20d76a5f4119846af362c3ee7481ebf3b524",
       "signing": {
         "type": "apple",
         "signed": false,
@@ -47,7 +47,7 @@
       {
         "filename": "latest-mac.yml",
         "size": 392,
-        "sha256": "79ce651a3380d4bba09903eb06f8f8dc27df65a68f1cc372074bcd5aa8ee2fd8",
+        "sha256": "a0becc6956d8648fdee6fd8e756fd0b62287ba56315f034d6a41ef0cac52a7e9",
         "version": "0.1.0"
       }
     ]
@@ -55,7 +55,7 @@
   "sbom": {
     "filename": "sbom.cdx.json",
     "size": 60887,
-    "sha256": "92ca239a5bfe5a792aa2131b52dbf14038cc2095e9e63c9a45b648e2850c1175",
+    "sha256": "5312a4e237e35cf1465ae51458a2f23da728c486fa57068710033777845c5f56",
     "format": "CycloneDX-1.6",
     "componentCount": 175
   }

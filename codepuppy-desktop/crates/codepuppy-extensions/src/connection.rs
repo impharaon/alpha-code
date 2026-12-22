@@ -7,7 +7,7 @@
 //! there is none for a credential, so neither side can put one into the ledger.
 
 use codepuppy_contracts::entities::{InstallScope, PackageId};
-use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::definition::{ConnectorNeeds, LoginNeed};
@@ -84,6 +84,10 @@ pub enum AuthorizationFailure {
 pub trait ConnectorAuthorizerPort: Send + Sync {
     /// Runs off the frame and may wait for the user.
     fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure>;
+
+    /// The credential held for `account`, for one request to its own service. `None` when it is gone
+    /// or is not a bearer token. It is never written to the ledger.
+    fn bearer(&self, account: &AuthorizedAccount) -> Option<Redacted<String>>;
 }
 
 /// One connector authorization as the ledger stores it.

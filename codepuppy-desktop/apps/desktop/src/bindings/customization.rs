@@ -4,14 +4,18 @@
 //! decides nothing.
 
 use codepuppy_contracts::entities::{InstallScope, ProjectId};
+use codepuppy_extensions::admission::LedgerEntryKind;
+use codepuppy_extensions::conversion::ConversionNotice;
+use codepuppy_extensions::definition::PackageDefinition;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
+use codepuppy_ui::Message;
 use feature_customization::{
-    CatalogItemCard, ConnectorRowView, ConnectorTransport, CustomizationChannel, ItemRef, QuarantineBannerView,
-    QuarantinedEntry, RuntimeStatus, ViewProps,
+    CatalogItemCard, ConnectorRowView, ConnectorTransport, ConsentPrompt, CustomizationChannel, ItemRef,
+    QuarantineBannerView, QuarantinedEntry, RuntimeStatus, ViewProps,
 };
 
-use crate::application::extensions_host::{ExtensionsView, PackageView};
+use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
 use crate::windows::CustomizationWindow;
 
 const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> RuntimeStatus {
@@ -26,8 +30,21 @@ const fn status(state: PackageRuntimeState, awaits_project_trust: bool) -> Runti
     }
 }
 
-/// The Customization Center of `window`, for the project open in its chat.
-pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Option<&ProjectId>) -> ViewProps {
+/// One line for something a conversion could not carry over: where it was and what it was about.
+fn note(notice: &ConversionNotice) -> String {
+    let about = if notice.message.trim().is_empty() { &notice.code } else { &notice.message };
+    if notice.path.trim().is_empty() { about.clone() } else { format!("{}: {about}", notice.path) }
+}
+
+/// The Customization Center of `window`, for the project open in its chat and what the window was
+/// `asked` to agree to. Package texts are shown in `language`.
+pub fn props(
+    view: &ExtensionsView,
+    window: &CustomizationWindow,
+    project: Option<&ProjectId>,
+    asked: Option<&ConsentView>,
+    language: &str,
+) -> ViewProps {
     let item = |package: &LedgerPackage| ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() };
     let wanted = |package: &LedgerPackage| {
         let kind = match window.channel {
@@ -42,11 +59,12 @@ pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Optio
         package.components.iter().map(|component| component.name.as_str()).collect::<Vec<_>>().join(" · ")
     };
     let mut props = ViewProps { channel: window.channel, selected: window.selected.clone(), ..ViewProps::default() };
-    for PackageView { package, state, connector, awaits_project_trust, .. } in
+    for PackageView { package, state, connector, transport, awaits_project_trust, .. } in
         view.packages.iter().filter(|row| wanted(&row.package))
     {
         if window.channel == CustomizationChannel::Connectors {
-            let transport = connector.map_or(ConnectorTransport::Stdio, |facts| facts.transport);
+            let reported = connector.map(|facts| facts.transport);
+            let transport = transport.or(reported).unwrap_or(ConnectorTransport::Stdio);
             props.connectors.push(ConnectorRowView {
                 item: item(package),
                 name: package.key.id.as_str().to_owned(),
@@ -63,6 +81,40 @@ pub fn props(view: &ExtensionsView, window: &CustomizationWindow, project: Optio
             });
         }
     }
+    let offered = |definition: &PackageDefinition| {
+        let kind = match window.channel {
+            CustomizationChannel::Skills => LedgerEntryKind::Skill,
+            CustomizationChannel::Agents => LedgerEntryKind::Agent,
+            CustomizationChannel::Connectors => LedgerEntryKind::Mcp,
+            CustomizationChannel::Packages => return true,
+        };
+        definition.entries.iter().any(|entry| entry.kind == kind)
+    };
+    props.catalog = view
+        .catalog
+        .iter()
+        .map(|offer| &offer.definition)
+        .filter(|definition| offered(definition))
+        .map(|definition| {
+            let text = definition.text(language);
+            CatalogItemCard {
+                item: ItemRef { id: definition.id.clone(), scope: InstallScope::Global },
+                name: text.name.clone(),
+                description: text.description.clone(),
+                status: if definition.host_code { RuntimeStatus::NeedsConsent } else { RuntimeStatus::Disabled },
+            }
+        })
+        .collect();
+    props.notice = window.notice.as_deref().and_then(Message::from_key);
+    props.consent = asked.map(|asked| {
+        let text = asked.definition.text(language);
+        ConsentPrompt {
+            item: ItemRef { id: asked.key.id.clone(), scope: asked.key.scope.clone() },
+            name: text.name.clone(),
+            description: text.description.clone(),
+            notes: asked.notices.iter().map(note).collect(),
+        }
+    });
     props.quarantine = QuarantineBannerView {
         entries: view
             .packages

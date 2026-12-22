@@ -1,7 +1,6 @@
-//! The shipped seed payloads are read whole; the hostile archives are built here entry by entry.
+//! Archives built here entry by entry. The shipped seed payloads are read whole by the desktop (`application::customization`).
 
 use codepuppy_contracts::primitives::Sha256Digest;
-use serde_json::Value;
 
 use super::*;
 use crate::encoding::decode_base64;
@@ -73,40 +72,6 @@ fn zip(entries: &[Packed<'_>]) -> Vec<u8> {
     out.extend([long(directory.len()), long(start)].concat());
     out.extend([0; 2]);
     out
-}
-
-/// `packages/ui-mac/resources/catalog-v2/`: the payloads alpha-web packed for the preinstall seed.
-#[test]
-fn every_shipped_seed_payload_reads_as_the_tree_its_definition_signs() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/resources/catalog-v2");
-    let seed: Value = serde_json::from_slice(&std::fs::read(root.join("preinstall-seed.json")).unwrap()).unwrap();
-    let packages = seed["packages"].as_array().unwrap();
-    assert!(!packages.is_empty());
-    for package in packages {
-        let tree: Vec<ArchiveEntry> = package["manifest"]["tree"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|node| {
-                let path = node["path"].as_str().unwrap().to_owned();
-                let mode = u32::try_from(node["mode"].as_u64().unwrap()).unwrap();
-                let node = match node["kind"].as_str().unwrap() {
-                    "directory" => ArchiveNode::Directory { mode },
-                    "file" => ArchiveNode::File {
-                        mode,
-                        bytes: node["bytes"].as_u64().unwrap(),
-                        digest: Sha256Digest::parse_prefixed(node["digest"].as_str().unwrap()).unwrap(),
-                    },
-                    other => panic!("{other}"),
-                };
-                ArchiveEntry { path, node }
-            })
-            .collect();
-        let zip = std::fs::read(root.join(package["zipRelPath"].as_str().unwrap())).unwrap();
-        let files = read_package_archive(&zip, &tree).unwrap();
-        let listed = tree.iter().filter(|entry| matches!(entry.node, ArchiveNode::File { .. })).count();
-        assert_eq!(files.len(), listed, "{}", package["id"]);
-    }
 }
 
 #[test]

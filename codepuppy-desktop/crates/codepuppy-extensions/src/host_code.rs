@@ -20,6 +20,8 @@ use crate::package_validator::{ArchiveEntry, ArchiveNode, package_content_digest
 const HOST_PLUGIN: &str = "opencode-plugin";
 const RUNTIME_DIRECTORY_MODE: u32 = 0o555;
 const RUNTIME_FILE_MODE: u32 = 0o444;
+/// The module the engine loads from the directory the runtime snapshot names for an entry.
+pub const LOAD_SHIM: &str = "server.mjs";
 const DEFAULT_PACKAGE_JSON: &[u8] = br#"{"private":true,"type":"module"}"#;
 
 /// Why a package's host code cannot be prepared here.
@@ -114,7 +116,7 @@ pub fn prepare_runtime(
             return Err(HostCodeRefusal::MissingTarget { path: target.to_owned() });
         }
         let id = Sha256Digest::hash_bytes(text("/id").as_bytes()).to_hex();
-        runtime.insert(format!(".entries/{}/server.mjs", &id[..32]), shim(target));
+        runtime.insert(format!(".entries/{}/{LOAD_SHIM}", &id[..32]), shim(target));
     }
     // A dependency tree beside the files would have to be installed, not copied.
     let manifest = runtime.get("package.json").and_then(|text| serde_json::from_slice::<Value>(text).ok());

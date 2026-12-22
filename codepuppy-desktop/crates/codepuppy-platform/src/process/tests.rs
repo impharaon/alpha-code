@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read};
 
 use super::*;
@@ -153,4 +154,115 @@ fn a_missing_program_is_a_spawn_error() {
     let missing = ProcessSpec::new("/nonexistent/codepuppy-engine", std::env::temp_dir());
     assert!(matches!(supervisor.spawn_managed(&missing), Err(SuperviseError::Spawn(_))));
     assert!(supervisor.is_empty());
+}
+
+/// A child whose exit and whose tree signals are scripted.
+#[derive(Debug)]
+struct Scripted {
+    /// Exits on its own at this check of its status; never when `None`.
+    exits_at_check: Option<u32>,
+    exits_when_killed: bool,
+    /// What a forced signal of the tree does.
+    forced: TreeSignal,
+    checks: u32,
+    killed: bool,
+    calls: std::sync::Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl ProcessTree for Scripted {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.checks += 1;
+        let exited =
+            self.exits_at_check.is_some_and(|check| self.checks >= check) || (self.killed && self.exits_when_killed);
+        Ok(exited.then(ExitStatus::default))
+    }
+
+    fn kill_leader(&mut self) -> io::Result<()> {
+        self.killed = true;
+        self.calls.lock().unwrap().push("kill leader");
+        Ok(())
+    }
+
+    fn signal(&mut self, force: bool, _timeout: Duration) -> TreeSignal {
+        self.calls.lock().unwrap().push(if force { "kill tree" } else { "ask tree" });
+        // Asking a windowless process is refused on Windows; only the forced kill counts.
+        if force { self.forced } else { TreeSignal::Failed }
+    }
+}
+
+type Calls = std::sync::Arc<Mutex<Vec<&'static str>>>;
+
+fn scripted(exits_at_check: Option<u32>, exits_when_killed: bool, forced: TreeSignal) -> (ManagedChild, Calls) {
+    let calls = Calls::default();
+    let tree = Scripted { exits_at_check, exits_when_killed, forced, checks: 0, killed: false, calls: calls.clone() };
+    let child = ManagedChild {
+        tree: Box::new(tree),
+        pid: 1,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        exited: None,
+        tree_ended: false,
+    };
+    (child, calls)
+}
+
+const SHORT: Duration = Duration::from_millis(30);
+
+#[test]
+fn a_child_that_is_never_reaped_holds_neither_its_stop_nor_its_drop() {
+    let (mut child, calls) = scripted(None, false, TreeSignal::Delivered);
+    let started = Instant::now();
+    assert_eq!(child.stop_within(SHORT, SHORT), StopOutcome::Unreaped);
+    drop(child);
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    let expected = ["ask tree", "kill tree", "kill leader", "kill tree", "kill leader"];
+    assert_eq!(*calls.lock().unwrap(), expected, "dropping kills once more, without waiting for the exit");
+
+    let (unstopped, calls) = scripted(None, false, TreeSignal::Failed);
+    let started = Instant::now();
+    drop(unstopped);
+    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert_eq!(*calls.lock().unwrap(), ["kill tree", "kill leader"]);
+}
+
+#[test]
+fn a_child_that_exited_is_not_reported_stopped_while_its_tree_may_run() {
+    let status = ExitStatus::default();
+    // Exited before the stop, within the grace period, and only when killed.
+    let exits = [
+        (Some(1), StopOutcome::AlreadyExited(status)),
+        (Some(3), StopOutcome::Drained(status)),
+        (None, StopOutcome::Killed),
+    ];
+    for (exits_at_check, stopped) in exits {
+        for (forced, expected) in
+            [(TreeSignal::Delivered, stopped), (TreeSignal::Gone, stopped), (TreeSignal::Failed, StopOutcome::Unreaped)]
+        {
+            let (mut child, _) = scripted(exits_at_check, true, forced);
+            assert_eq!(child.stop_within(SHORT, SHORT), expected, "{exits_at_check:?} {forced:?}");
+            assert_eq!(child.try_status().unwrap(), Some(status), "the child itself is reaped");
+            assert_eq!(child.stop_within(SHORT, SHORT) == StopOutcome::Unreaped, forced == TreeSignal::Failed);
+        }
+    }
+}
+
+#[test]
+fn only_success_and_no_such_process_count_as_an_ended_windows_tree() {
+    assert_eq!(taskkill_signal(Some(0)), TreeSignal::Delivered);
+    assert_eq!(taskkill_signal(Some(128)), TreeSignal::Gone);
+    for failed in [None, Some(1), Some(5), Some(255), Some(-1)] {
+        assert_eq!(taskkill_signal(failed), TreeSignal::Failed, "{failed:?}");
+    }
+}
+
+#[test]
+fn the_windows_orphan_script_ends_only_children_of_this_leader_and_confirms_it() {
+    let script = windows_orphan_script(4242, 1_766_275_200_123);
+    assert!(script.contains("-Filter 'ParentProcessId=4242'"));
+    assert!(script.contains("FromUnixTimeMilliseconds(1766275200123)") && script.contains("-ge $since"));
+    assert!(script.contains("'\\System32\\taskkill.exe') /PID $child.ProcessId /T /F"));
+    assert!(script.contains("if (@(Left).Count -eq 0) { exit 0 }") && script.ends_with("exit 1"));
+    assert!(script.starts_with("$ErrorActionPreference='Stop';"), "a failed query is not an empty answer");
+    assert!(!script.contains('"') && !script.contains('\n'), "one argument without quoting of its own");
 }

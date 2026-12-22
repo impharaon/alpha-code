@@ -28,7 +28,7 @@ impl HostCore {
             self.session.apply(SessionCommand::SetDraftModel { key: key.clone(), model, variant }).ok();
             self.session.apply(SessionCommand::SetDraftAgent { key, agent: left.agent }).ok();
             self.session.apply(SessionCommand::DiscardDraft { key: sent_from.clone() }).ok();
-            self.drain_session_effects();
+            self.drain_session_effects(None).ok();
         }
         self.generation += 1;
     }
@@ -58,13 +58,18 @@ impl HostCore {
     /// Sends the draft of `key` on the model `window` shows. What stops it is decided here and
     /// nothing is queued then; the engine itself is called on the prompt lane, once. The draft stays
     /// until the engine admitted it, so a full or stopped lane loses nothing.
-    fn submit_prompt(
+    pub(super) fn submit_prompt(
         &mut self,
         window: WindowId,
         key: DraftKey,
         directory: CanonicalDirectory,
         delivery: PromptDelivery,
     ) -> Result<(), HostError> {
+        let HeldSend { window, key, directory, delivery } =
+            match self.start.hold(HeldSend { window, key, directory, delivery }) {
+                Ok(()) => return Ok(()),
+                Err(send) => send,
+            };
         let models = self.window_models(window);
         let draft = models_binding::draft_text(self.session.snapshot(), &key);
         let checked = models_binding::check_send(&models, draft);
@@ -78,6 +83,7 @@ impl HostCore {
             state.transient = stopped;
         }
         let (SendCheck::Ready { model, variant }, Some(prompts)) = (checked, self.server.prompts.clone()) else {
+            self.discover_models();
             return Ok(());
         };
         self.session.apply(codepuppy_session::Command::SetDraftModel {
@@ -85,13 +91,21 @@ impl HostCore {
             model: Some(model),
             variant,
         })?;
+        if self.is_waiting_to_send(&key, delivery) {
+            return Ok(());
+        }
         let origin = PromptOrigin::for_followup(delivery);
-        let prepared = match self.session.prepare_prompt_submission(&key, directory, origin, self.ids.as_ref()) {
+        let prepared = self.session.prepare_prompt_submission(&key, directory.clone(), origin, self.ids.as_ref());
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             // Pressed again while this very prompt is on its way.
             Err(SessionError::SubmissionInFlight) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
+        if let Some(engine) = self.server.engine.clone() {
+            return self.send_on_demand(engine, window, key, directory, prepared);
+        }
+        self.capabilities_for_send(window);
         let submission = prepared.submission().clone();
         let message_id = submission.message_id.clone();
         let job = HostJob::Prompt { key: key.clone(), message_id: message_id.clone() };
@@ -200,7 +214,7 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let base = match (&self.custom.pending, self.custom.list) {
             (Some(pending), _) => pending.clone(),
-            (None, CustomListState::StoredUnread | CustomListState::Unreadable) => {
+            (None, CustomListState::NotRead | CustomListState::StoredUnread | CustomListState::Unreadable) => {
                 return Err(HostError::CustomProvidersUnreadable);
             }
             (None, CustomListState::Loaded) => self.models.snapshot().custom_providers.clone().unwrap_or_default(),
@@ -292,8 +306,49 @@ impl HostCore {
     /// engine's registrations in charge; a document that cannot be read or admitted is reported and
     /// left as it is (see [`CustomListState`]).
     pub(super) fn load_custom_providers(&mut self) {
+        self.diagnostics.frame().note_blocking();
+        self.take_custom_document(self.custom.store.read_document());
+    }
+
+    /// Takes what the start read of the last run. Models an engine registered meanwhile are newer.
+    pub(super) fn models_restored(
+        &mut self,
+        engine: Result<EngineModelsSnapshot, CatalogError>,
+        custom: StoredCustomProviders,
+    ) {
+        if self.models_unknown()
+            && let Ok(engine) = engine
+        {
+            // Facts of an older engine than the last one that ran are refused.
+            self.models.apply(ModelsCommand::EngineFactsArrived(engine)).ok();
+        }
+        self.take_custom_document(custom);
+        self.models_known();
+    }
+
+    /// What is stored is known, or it is known that it cannot be read. Whoever asked for models or
+    /// sent on one before gets the answer now.
+    pub(super) fn models_known(&mut self) {
+        let (asked, held) = self.start.models_restored();
+        if asked {
+            self.discover_models();
+        }
+        for HeldSend { window, key, directory, delivery } in held {
+            if let Err(error) = self.submit_prompt(window, key, directory, delivery)
+                && let Some(state) = self.windows.get_mut(&window)
+            {
+                state.job_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn models_unknown(&self) -> bool {
+        matches!(self.models.snapshot().engine.facts, codepuppy_contracts::models::EngineModelFacts::NotReady)
+    }
+
+    fn take_custom_document(&mut self, stored: StoredCustomProviders) {
         let keyed = self.keyed_providers();
-        self.custom.list = match self.custom.store.read_document() {
+        self.custom.list = match stored {
             Ok(None) => CustomListState::NotStored,
             Ok(Some(document)) => match models_binding::custom_list_of(&document, &keyed) {
                 Ok(list) => {
@@ -395,6 +450,8 @@ impl DesktopHost {
     pub fn edit_custom_providers(&self, edit: CustomProviderEdit) -> Result<ModelsSnapshot, HostError> {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
+        // The edit changes the stored list, so that is read first.
+        core.finish_models()?;
         match edit {
             CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
             CustomProviderEdit::SetCredential { .. } => {
@@ -437,6 +494,7 @@ impl DesktopHost {
                 if let Some(state) = core.windows.get_mut(&window) {
                     state.summary.picker_open = !state.summary.picker_open;
                 }
+                core.discover_models();
                 return Ok(());
             }
             ModelsAction::Select(model) => {

@@ -1,8 +1,154 @@
 //! Account use cases: sign-in and sign-out, epoch propagation to every subscriber and routing.
+//!
+//! A sign-in reads the key store, opens the browser and asks the token endpoint, so in a staged
+//! start every change of the sign-in runs on the account lane, in the order it was asked for and
+//! after the stored sign-in was restored. Without one it runs where it was asked.
+
+use codepuppy_contracts::entities::EnginePurpose;
 
 use super::*;
 
+/// A change of the sign-in.
+enum AccountChange {
+    Start(AccountEditionChoice),
+    Cancel,
+    /// Signs out the account of this epoch; another one is left alone.
+    SignOut(AccountEpoch),
+    Callback(PkceCallback),
+}
+
+/// What a change of the sign-in, or the restore of the stored one, came to.
+pub(super) enum AccountDone {
+    Restored { unreadable: Vec<LayoutKey>, pending_nonce: Option<String> },
+    Started { edition: AccountEditionChoice, nonce: String },
+    Cancelled,
+    SignedOut,
+    SignedIn { stored: bool },
+}
+
+/// What a change of the sign-in works with, on whichever thread it runs.
+struct AccountSeams {
+    service: Arc<AccountService>,
+    gateway: Arc<dyn AccountGateway>,
+    secrets: Arc<dyn SecretSource>,
+}
+
+impl AccountSeams {
+    fn run(self, change: AccountChange) -> Result<AccountDone, HostError> {
+        match change {
+            AccountChange::Start(edition) => self.start(edition),
+            AccountChange::Cancel => {
+                // Removing the stored challenge is best effort; the in-memory one is gone.
+                let _ = self.service.cancel_pkce_sign_in();
+                Ok(AccountDone::Cancelled)
+            }
+            AccountChange::SignOut(shown) => {
+                if shown == self.service.snapshot().epoch {
+                    // The tokens are gone in memory even when the file could not be removed.
+                    let _ = self.service.sign_out();
+                }
+                Ok(AccountDone::SignedOut)
+            }
+            AccountChange::Callback(callback) => {
+                let exchange = self.service.accept_pkce_callback(callback)?;
+                let grant = self.gateway.exchange(&exchange)?;
+                let applied = self.service.complete_sign_in(exchange.expected_epoch, grant)?;
+                Ok(AccountDone::SignedIn { stored: applied.persisted.is_ok() })
+            }
+        }
+    }
+
+    fn start(self, edition: AccountEditionChoice) -> Result<AccountDone, HostError> {
+        let mut verifier = [0u8; VERIFIER_BYTES];
+        let mut nonce = [0u8; NONCE_BYTES];
+        self.secrets.fill(&mut verifier).map_err(|_| HostError::RandomSource)?;
+        self.secrets.fill(&mut nonce).map_err(|_| HostError::RandomSource)?;
+        let verifier = account_binding::base64url(&verifier);
+        let nonce = account_binding::base64url(&nonce);
+        let challenge = account_binding::code_challenge(&verifier);
+        self.service.begin_pkce_sign_in(nonce.clone(), Redacted::new(verifier), PKCE_LIFETIME_MS)?;
+        if let Err(error) = self.gateway.open_authorize(account_binding::edition_of(edition), &nonce, &challenge) {
+            // Nothing waits for a browser that never opened.
+            let _ = self.service.cancel_pkce_sign_in();
+            return Err(error.into());
+        }
+        Ok(AccountDone::Started { edition, nonce })
+    }
+}
+
 impl HostCore {
+    fn account_seams(&self) -> Result<AccountSeams, HostError> {
+        let account = self.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
+        Ok(AccountSeams {
+            service: Arc::clone(&account.service),
+            gateway: Arc::clone(&account.gateway),
+            secrets: Arc::clone(&account.secrets),
+        })
+    }
+
+    /// Queues the restore of the stored sign-in on the account lane, once.
+    pub(super) fn restore_account(&mut self) -> Result<(), TaskSubmitError> {
+        let Some(files) = self.start.take_account() else { return Ok(()) };
+        let Some(service) = self.account.host.as_ref().map(|account| Arc::clone(&account.service)) else {
+            self.start.account_restored();
+            return Ok(());
+        };
+        self.note_restore("stored-sign-in");
+        let source = files.clone();
+        let queued = self.queue_job(None, HostJob::Account, move || {
+            let report = source.read_restored();
+            let pending_nonce = report.restored.pending_sign_in.as_ref().map(|pending| pending.state_nonce.clone());
+            service.restore_signed_in(report.restored);
+            HostOutcome::Account(Ok(AccountDone::Restored { unreadable: report.unreadable, pending_nonce }))
+        });
+        if queued.is_err() {
+            self.start.account_due(files);
+        }
+        queued
+    }
+
+    /// Takes over how a change of the sign-in ended and tells every subscriber.
+    pub(super) fn account_ended(
+        &mut self,
+        ended: Result<AccountDone, HostError>,
+    ) -> Result<Option<LinkOutcome>, HostError> {
+        self.generation += 1;
+        let Some(account) = self.account.host.as_mut() else { return Err(HostError::AccountUnavailable) };
+        let snapshot = account.service.snapshot();
+        let outcome = match ended {
+            Ok(AccountDone::Started { edition, nonce }) => {
+                account.edition = edition;
+                account.pending_nonce = Some(nonce);
+                return Ok(None);
+            }
+            Ok(AccountDone::Restored { unreadable, pending_nonce }) => {
+                account.unreadable = unreadable;
+                account.pending_nonce = pending_nonce;
+                None
+            }
+            Ok(AccountDone::SignedIn { stored }) => Some(LinkOutcome::SignedIn { stored }),
+            Ok(AccountDone::Cancelled) => {
+                account.pending_nonce = None;
+                return Ok(None);
+            }
+            Ok(AccountDone::SignedOut) => None,
+            Err(error) => {
+                if !snapshot.sign_in_pending {
+                    account.pending_nonce = None;
+                }
+                return Err(error);
+            }
+        };
+        if !snapshot.sign_in_pending {
+            account.pending_nonce = None;
+        }
+        if let Some(edition) = snapshot.edition {
+            account.edition = account_binding::choice_of(edition);
+        }
+        self.publish_account();
+        Ok(outcome)
+    }
+
     pub(super) fn account_props(&self, settings: &SettingsSnapshot) -> feature_account::ViewProps {
         let manual = account_binding::manual_endpoints(settings.endpoints.as_ref());
         match &self.account.host {
@@ -47,28 +193,22 @@ impl HostCore {
                 .as_ref()
                 .map(|sink| sink.account_epoch_changed(snapshot.epoch))
                 .unwrap_or_default();
-            let fence = ProxyFence { account_epoch: snapshot.epoch, engine_generation: self.server.engine_generation };
-            let revoked_tunnels = self.account.egress.as_ref().map_or(0, |egress| egress.advance_fence(fence).len());
+            let revoked_tunnels =
+                self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
             let withdrawn_approvals = self.approvals.view.pending.len();
             self.advance_approval_fence(fence);
+            // Engines started for the earlier account stop, and prompts waiting for one are not sent.
+            if let Some(engine) = &self.server.engine {
+                engine.account_changed(snapshot.epoch);
+            }
             // An upload consent belongs to the account that gave it.
             self.cloud.consents.retain_epoch(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
-            if let Ok(service) = self.cloud.service.as_mut() {
-                let epoch = CurrentEpoch(snapshot.epoch);
-                let ctx = codepuppy_cloud::CloudContext {
-                    transport: &NoCloud,
-                    storage: self.cloud.storage.as_ref(),
-                    ids: self.ids.as_ref(),
-                    clock: self.clock.as_ref(),
-                    account: &epoch,
-                };
-                // Fencing only freezes runs of other accounts; it sends nothing.
-                service.apply(codepuppy_cloud::Command::AccountChanged(snapshot.epoch), &ctx).ok();
-            }
+            // Runs not read yet are fenced when they are.
+            self.fence_cloud(snapshot.epoch);
             let frozen_cloud_runs = self.cloud_frozen().saturating_sub(frozen_before);
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
@@ -99,7 +239,8 @@ impl HostCore {
         let account_epoch = self.account.published_epoch;
         let proxy = ProxyFence { account_epoch, engine_generation: generation };
         if let Some(egress) = self.account.egress.as_ref() {
-            egress.advance_fence(proxy);
+            // A start that is further on already moved it.
+            egress.advance(EnginePurpose::Interactive, proxy);
         }
         let fence = self.fence();
         self.advance_approval_fence(fence);
@@ -184,90 +325,65 @@ impl DesktopHost {
     /// Forwards an account page action to the account domain. A press carrying an earlier
     /// account epoch is dropped: it belongs to an account that is gone.
     pub fn account_action(&self, window: WindowId, action: AccountAction) -> Result<(), HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        if !core.windows.contains_key(&window) {
-            return Err(HostError::UnknownWindow);
-        }
-        core.mark(StartupMilestone::InputReady);
-        let account = core.account.host.as_mut().ok_or(HostError::AccountUnavailable)?;
-        let epoch = account.service.snapshot().epoch;
-        let edition = match action {
-            AccountAction::ChooseEdition(edition) => {
-                account.edition = edition;
-                core.generation += 1;
-                return Ok(());
+        let change = {
+            let mut guard = self.core.borrow_mut();
+            let core = &mut *guard;
+            if !core.windows.contains_key(&window) {
+                return Err(HostError::UnknownWindow);
             }
-            AccountAction::CancelSignIn => {
-                // Removing the stored challenge is best effort; the in-memory one is gone.
-                let _ = account.service.cancel_pkce_sign_in();
-                account.pending_nonce = None;
-                core.generation += 1;
-                return Ok(());
-            }
-            AccountAction::SignOut { epoch: shown } => {
-                if shown == epoch {
-                    // The tokens are gone in memory even when the file could not be removed.
-                    let _ = account.service.sign_out();
-                    account.pending_nonce = None;
-                    core.publish_account();
-                }
-                return Ok(());
-            }
-            AccountAction::SignIn(edition) => edition,
-            AccountAction::SwitchAccount { epoch: shown } | AccountAction::Reauthenticate { epoch: shown } => {
-                if shown != epoch {
+            core.mark(StartupMilestone::InputReady);
+            let account = core.account.host.as_mut().ok_or(HostError::AccountUnavailable)?;
+            let epoch = account.service.snapshot().epoch;
+            match action {
+                AccountAction::ChooseEdition(edition) => {
+                    account.edition = edition;
+                    core.generation += 1;
                     return Ok(());
                 }
-                account.edition
+                AccountAction::CancelSignIn => AccountChange::Cancel,
+                AccountAction::SignIn(edition) => AccountChange::Start(edition),
+                // A press of a window drawn for an earlier account is dropped.
+                AccountAction::SignOut { epoch: shown }
+                | AccountAction::SwitchAccount { epoch: shown }
+                | AccountAction::Reauthenticate { epoch: shown }
+                    if shown != epoch =>
+                {
+                    return Ok(());
+                }
+                AccountAction::SignOut { epoch: shown } => AccountChange::SignOut(shown),
+                AccountAction::SwitchAccount { .. } | AccountAction::Reauthenticate { .. } => {
+                    AccountChange::Start(account.edition)
+                }
             }
         };
-        let mut verifier = [0u8; VERIFIER_BYTES];
-        let mut nonce = [0u8; NONCE_BYTES];
-        account.secrets.fill(&mut verifier).map_err(|_| HostError::RandomSource)?;
-        account.secrets.fill(&mut nonce).map_err(|_| HostError::RandomSource)?;
-        let verifier = account_binding::base64url(&verifier);
-        let nonce = account_binding::base64url(&nonce);
-        let challenge = account_binding::code_challenge(&verifier);
-        account.service.begin_pkce_sign_in(nonce.clone(), Redacted::new(verifier), PKCE_LIFETIME_MS)?;
-        if let Err(error) = account.gateway.open_authorize(account_binding::edition_of(edition), &nonce, &challenge) {
-            // Nothing waits for a browser that never opened.
-            let _ = account.service.cancel_pkce_sign_in();
-            account.pending_nonce = None;
-            core.generation += 1;
-            return Err(error.into());
-        }
-        account.edition = edition;
-        account.pending_nonce = Some(nonce);
-        core.generation += 1;
-        Ok(())
+        self.change_account(Some(window), change).map(|_| ())
+    }
+
+    /// Runs `change` on the account lane of a staged start, else here. The host is not borrowed
+    /// while the browser or the token endpoint is asked.
+    fn change_account(
+        &self,
+        window: Option<WindowId>,
+        change: AccountChange,
+    ) -> Result<Option<LinkOutcome>, HostError> {
+        let seams = {
+            let mut core = self.core.borrow_mut();
+            let seams = core.account_seams()?;
+            if core.start.is_staged() {
+                core.submit_job(window, HostJob::Account, move || HostOutcome::Account(seams.run(change)))?;
+                return Ok(None);
+            }
+            seams
+        };
+        let ended = seams.run(change);
+        self.core.borrow_mut().account_ended(ended)
     }
 
     pub(super) fn complete_sign_in(&self, route: DeepLinkRoute) -> Result<LinkOutcome, HostError> {
         let DeepLinkRoute::AuthCallback { state, code } = route else {
             return Err(HostError::DeepLink(DeepLinkError::UnknownRoute));
         };
-        let (service, gateway) = {
-            let core = self.core.borrow();
-            let account = core.account.host.as_ref().ok_or(HostError::AccountUnavailable)?;
-            (Arc::clone(&account.service), Arc::clone(&account.gateway))
-        };
-        let exchange = service.accept_pkce_callback(PkceCallback { state_nonce: state, code })?;
-        let mut core = self.core.borrow_mut();
-        if let Some(account) = core.account.host.as_mut() {
-            account.pending_nonce = None;
-        }
-        core.generation += 1;
-        drop(core);
-        let grant = gateway.exchange(&exchange)?;
-        let applied = service.complete_sign_in(exchange.expected_epoch, grant)?;
-        let mut core = self.core.borrow_mut();
-        if let Some(account) = core.account.host.as_mut()
-            && let Some(edition) = applied.snapshot.edition
-        {
-            account.edition = account_binding::choice_of(edition);
-        }
-        core.publish_account();
-        Ok(LinkOutcome::SignedIn { stored: applied.persisted.is_ok() })
+        let callback = AccountChange::Callback(PkceCallback { state_nonce: state, code });
+        Ok(self.change_account(None, callback)?.unwrap_or(LinkOutcome::SigningIn))
     }
 }

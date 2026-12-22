@@ -89,5 +89,21 @@ path = "../../tests/scenarios/wave2_extensions_automation_cloud.rs"
 name = "host_convergence"
 path = "../../tests/scenarios/host_convergence.rs"
 
+[[test]]
+name = "engine_on_demand"
+path = "../../tests/scenarios/engine_on_demand.rs"
+
+[[test]]
+name = "staged_start"
+path = "../../tests/scenarios/staged_start.rs"
+
+[[test]]
+name = "production_composition_g6"
+path = "../../tests/integration/production_composition_g6.rs"
+
+[[test]]
+name = "runtime_lifecycle_g7"
+path = "../../tests/integration/runtime_lifecycle_g7.rs"
+
 [lints]
 workspace = true

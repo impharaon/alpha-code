@@ -14,6 +14,8 @@ import runtimeTransitions from "../../../../scripts/native-architecture/baseline
 import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rust-workspaces.json"
 import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
+import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
+import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
 import {
   checkG11Native,
   collectG11Violations,
@@ -283,6 +285,13 @@ test("G4 R5 & E6: paths through a `use ... as` alias are judged by the path the 
     aliased.set("crates/codepuppy-models/src/lib.rs", snippet)
     expect(() => checkManifests(aliased, rules), snippet).toThrow("G4 E6")
   }
+  // `use<..>` in a return type captures parameters; it is no import and hides none that follows.
+  const captures = declarations()
+  const capturing = "pub fn job(&self) -> impl FnOnce() -> u8 + Send + use<> {\n    || 1\n}\n"
+  captures.set("features/settings/src/lib.rs", capturing)
+  expect(() => checkManifests(captures, rules)).not.toThrow()
+  captures.set("features/settings/src/lib.rs", capturing + 'use std::fs as f;\nfn g() { let _ = f::read("a"); }')
+  expect(() => checkManifests(captures, rules)).toThrow("G4 R5")
   // An alias of an allowed path stays allowed, and `as _` binds nothing.
   const harmless = declarations()
   harmless.set(
@@ -1359,3 +1368,405 @@ print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
   expect(lines.filter((_, index) => native[index] !== python[index])).toEqual([])
   expect(new Set(native).size).toBe(2)
 })
+
+// ---------------------------------------------------------------------------------------------------------------
+// G6 and G7 judge the real composition and runtime sources: every case below mutates a copy of the real tree.
+
+const PRODUCTION = "apps/desktop/src/composition/production.rs"
+const PROFILES = "apps/desktop/src/composition/profiles.rs"
+const COMPOSITION = "apps/desktop/src/composition/mod.rs"
+const BOOTSTRAP = "apps/desktop/src/bootstrap.rs"
+const DESKTOP_MANIFEST = "apps/desktop/Cargo.toml"
+const G6_TESTS = "tests/integration/production_composition_g6.rs"
+const G7_TESTS = "tests/integration/runtime_lifecycle_g7.rs"
+type Mutation = (tree: Tree) => Tree
+const chain = (...steps: Mutation[]): Mutation => tree => steps.reduce((current, apply) => apply(current), tree)
+const g6Of = (tree: Tree) => collectG6Violations(tree, rules, capabilityWiring, moduleStandards).violations
+const builtPorts = "    let environment = HostEnvironment::production(ports)?;"
+
+test.if(hasRealWorkspace)("G6: the real Production profile stands on real adapters", () => {
+  expect(checkG6(realSources(), rules, capabilityWiring, moduleStandards)).toEqual({ capabilities: 10, ports: 15 })
+})
+
+test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it is written", () => {
+  const cases: Array<[name: string, file: string, code: string]> = [
+    ["a direct call", "apps/desktop/src/shell.rs", "fn other(parts: P, config: C) -> DesktopHost {\n    DesktopHost::assemble(parts, config)\n}"],
+    ["a renamed import passed on as a function", "apps/desktop/src/shell.rs", "use crate::application::DesktopHost as Kept;\nfn other(parts: P, config: C) -> Kept {\n    let build = Kept::assemble;\n    build(parts, config)\n}"],
+    ["through Self in the application", "apps/desktop/src/application/links.rs", "impl DesktopHost {\n    fn other(parts: P, config: C) -> Self {\n        Self::assemble(parts, config)\n    }\n}"],
+    ["in the tests of a module", "apps/desktop/src/shell.rs", "#[cfg(test)]\nmod second {\n    fn other(parts: P, config: C) {\n        super::DesktopHost::assemble(parts, config);\n    }\n}"],
+  ]
+  for (const [name, file, code] of cases) {
+    const found = g6Of(appendSource(file, code)(realSources()))
+    expect(found.map(item => item.rule), name).toEqual(["assembly-site"])
+    expect(found[0]!.message, name).toMatch(new RegExp("G6 " + file.replaceAll(".", "\\.") + ":\\d+: DesktopHost::assemble is used outside composition/"))
+  }
+  const twice = g6Of(appendSource(COMPOSITION, "fn second(parts: HostParts, config: HostConfig) -> DesktopHost {\n    DesktopHost::assemble(parts, config)\n}")(realSources()))
+  expect(twice.map(item => item.message)).toEqual([expect.stringMatching(/mod\.rs:\d+: a second DesktopHost::assemble; the first is at apps\/desktop\/src\/composition\/mod\.rs:\d+/)])
+}, 20_000)
+
+/** Production on another activator, and what that activator is made of. */
+const activatedBy = (activator: string, ...items: string[]) =>
+  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
+const byCommand = (launcher: string) => "crate::composition::engine::CommandEngineActivator::command(Arc::new(" + launcher + "))"
+const launcher = (type: string, connects: string) => `impl crate::composition::engine::EngineLauncher for ${type} {
+    fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
+        Err(StartFailure::clean("engine-client-missing"))
+    }
+    fn connect_engine(&self, start: &EngineStart, _instance: EngineInstanceId, _child: Option<EngineChild<'_>>) -> Result<EngineRuntimePorts, StartFailure> {
+        ${connects}
+    }
+}`
+const activator = (type: string, activates: string) => `impl EngineActivatorPort for ${type} {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        ${activates}
+    }
+}`
+const refusal = 'Err(StartFailure::clean("engine-client-missing"))'
+
+const g6Mutations: Array<{ name: string; capability: string; file: string; expected: string; apply: Mutation }> = [
+  // The ports are lazy, so what may never start an engine has to be found behind them.
+  ...["the required port PromptTransportPort starts its engine through EngineClientMissing, which only refuses", "EngineClientMissing only refuses what codepuppy_desktop::composition::engine::EngineLauncher asks"].map(expected => ({
+    name: "a launcher that only says there is no engine", capability: "conversation.send", file: BOOTSTRAP, expected,
+    apply: activatedBy(byCommand("EngineClientMissing"), "struct EngineClientMissing;", launcher("EngineClientMissing", refusal)),
+  })),
+  {
+    name: "an activator that owns engines and never starts one",
+    capability: "conversation.send", file: BOOTSTRAP, expected: "starts its engine through NoEngine, which only refuses",
+    apply: activatedBy("NoEngine", "struct NoEngine;", activator("NoEngine", refusal)),
+  },
+  {
+    name: "a refusing launcher that carries the real supervisor along",
+    capability: "automation.run", file: BOOTSTRAP, expected: "starts its engine through Carrier, which only refuses",
+    apply: activatedBy(byCommand("Carrier { connections: codepuppy_engine::EngineConnections::new() }"), "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Carrier", refusal)),
+  },
+  {
+    name: "an activator of processes that are not the engine adapter's",
+    capability: "conversation.approval", file: BOOTSTRAP, expected: "starts its engine through AnyProcess, which reaches no type of codepuppy-engine",
+    apply: activatedBy("AnyProcess { supervisor: codepuppy_platform::ProcessSupervisor::new() }", "struct AnyProcess {\n    supervisor: codepuppy_platform::ProcessSupervisor,\n}", activator("AnyProcess", "self.supervisor.start(start)")),
+  },
+  {
+    name: "the account gateway of a build without a network",
+    capability: "account.sign-in", file: PRODUCTION, expected: "stands on UnavailableAccountGateway, which only refuses",
+    apply: edit(PRODUCTION, "Wired::<dyn AccountGateway>::of(Arc::new(gateway))", "Wired::<dyn AccountGateway>::of(Arc::new(crate::bindings::account::UnavailableAccountGateway))"),
+  },
+  {
+    name: "the sealer of a build without a key store, behind the helper that builds it",
+    capability: "account.sign-in", file: PRODUCTION, expected: "stands on UnavailableSealer, which only refuses",
+    apply: edit(PRODUCTION, "Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))", "Ok(Arc::new(codepuppy_storage::UnavailableSealer))"),
+  },
+  {
+    name: "a sealer that only the credential files receive",
+    capability: "account.sign-in", file: COMPOSITION, expected: "stands on UnavailableSealer, which only refuses",
+    apply: edit(PRODUCTION, "compose_with_sealer(layout, engine_roots, sealer.clone())?", "super::compose(layout, engine_roots)?"),
+  },
+  {
+    name: "workspaces named by their spelling, under another name",
+    capability: "workspace.files", file: PRODUCTION, expected: "stands on LexicalWorkspaces (codepuppy-desktop), which reaches no adapter of codepuppy-platform",
+    apply: chain(
+      edit(PRODUCTION, "use super::local::{", "use super::local::LexicalWorkspaces as RealWorkspaces;\nuse super::local::{"),
+      edit(PRODUCTION, "of(Arc::new(PlatformWorkspaceFs))", "of(Arc::new(RealWorkspaces))")),
+  },
+  {
+    name: "a transport of our own that answers without an adapter",
+    capability: "automation.cloud", file: PRODUCTION, expected: "stands on NoCloud (codepuppy-desktop), which reaches no adapter of codepuppy-platform, codepuppy-storage",
+    apply: chain(
+      edit(PRODUCTION, "of(Arc::new(cloud))", "of(Arc::new(NoCloud))"),
+      appendSource(PRODUCTION, "struct NoCloud;\nimpl CloudTransportPort for NoCloud {\n    fn exchange(&self) -> CloudAnswer {\n        CloudAnswer::Unreachable\n    }\n}")),
+  },
+  {
+    name: "previews nobody may open",
+    capability: "workspace.preview", file: PRODUCTION, expected: "DenyPreviews only refuses what codepuppy_preview::Ports asks",
+    apply: edit(PRODUCTION, "preview_authority: None,", "preview_authority: Some(Arc::new(super::DenyPreviews)),"),
+  },
+  {
+    name: "a port that is missing where the ports are built",
+    capability: "workspace.files", file: PRODUCTION, expected: "the required port WorkspaceFsPorts is None",
+    apply: edit(PRODUCTION, "workspace_fs: Some(Wired::<dyn WorkspaceFsPorts>::of(Arc::new(PlatformWorkspaceFs)))", "workspace_fs: None"),
+  },
+  {
+    name: "a port the host would quietly replace by its default",
+    capability: "models.custom", file: PRODUCTION, expected: "the required port RegistrationSource is None",
+    apply: edit(PRODUCTION, "        registration,\n        prompts", "        registration: None,\n        prompts"),
+  },
+  {
+    name: "a port lost between the ports and the environment",
+    capability: "automation.cloud", file: PRODUCTION, expected: "the required port CloudTransportPort is None",
+    apply: edit(PRODUCTION, "cloud_transport: ports.cloud_transport.map(Wired::into_port)", "cloud_transport: None"),
+  },
+  {
+    name: "a port lost on the way into the host",
+    capability: "automation.run", file: COMPOSITION, expected: "the required port AutomationEnginePort is None",
+    apply: edit(COMPOSITION, "            automation_engine,\n            cloud_transport,\n            preview_authority: preview", "            automation_engine: None,\n            cloud_transport,\n            preview_authority: preview"),
+  },
+  {
+    name: "a port taken away after it was wired",
+    capability: "conversation.approval", file: PRODUCTION, expected: "the required port ApprovalReplyPort is None",
+    apply: edit(PRODUCTION, builtPorts, "    let mut ports = ports;\n    ports.approvals = None;\n" + builtPorts),
+  },
+  {
+    name: "a port that only some channels have",
+    capability: "workspace.preview", file: PRODUCTION, expected: "the required port PreviewReadPort is None",
+    apply: edit(PRODUCTION, builtPorts, "    let mut ports = ports;\n    if layout.channel == BuildChannel::Dev {\n        ports.preview_reader.take();\n    }\n" + builtPorts),
+  },
+  {
+    name: "no activator for the engine",
+    capability: "conversation.send", file: PRODUCTION, expected: "the required port PromptTransportPort is None",
+    apply: edit(PRODUCTION, "engine: Some(engine),", "engine: None,"),
+  },
+  {
+    name: "a store the gate cannot follow",
+    capability: "settings.save", file: PRODUCTION, expected: "the required port Ports::commit_document cannot be followed to an adapter",
+    apply: edit(PRODUCTION, "settings: composition.settings.clone(),", "settings: choose_settings!(composition),"),
+  },
+]
+
+test.if(hasRealWorkspace)("G6: a stand-in or a missing port in Production fails with its place and capability", () => {
+  for (const { name, capability, file, expected, apply } of g6Mutations) {
+    const found = g6Of(apply(realSources()))
+    const named = found.find(item => item.capability === capability && item.message.includes(expected))
+    expect(named?.message ?? found.map(item => item.message).join("\n"), name).toMatch(new RegExp("^G6 " + file.replaceAll(".", "\\.") + ":\\d+: \\[" + capability.replace(".", "\\.") + "\\] "))
+    // One defect names one place; only the engine serves several capabilities at once.
+    expect(new Set(found.map(item => item.location)).size, name).toBe(1)
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G6: the window of the application runs Production and nothing else", () => {
+  const production = "CompositionProfile::Production => production::compose_production(layout, engine_roots, seams)"
+  for (const apply of [
+    edit(BOOTSTRAP, "compose_for_profile(CompositionProfile::Production,", "compose_for_profile(CompositionProfile::Development,"),
+    edit(PROFILES, production, "CompositionProfile::Production => compose_development(layout, engine_roots, seams)"),
+    edit(PROFILES, production, "CompositionProfile::Production => compose_test(layout, engine_roots, seams)"),
+  ]) {
+    expect(g6Of(apply(realSources())).map(item => item.message)).toContainEqual(expect.stringContaining("production_host composes a profile other than Production"))
+  }
+  const headless = edit(BOOTSTRAP, "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;", "let host = desktop_host(&run()?, None)?;")
+  expect(g6Of(headless(realSources())).map(item => item.message)).toEqual([expect.stringContaining("the window of the application is not opened on production_host")])
+}, 20_000)
+
+test.if(hasRealWorkspace)("G6: building the Production host is not enough, the window has to run on it", () => {
+  const built = "let host = production_host(options.data_root.as_deref(), options.workspace.as_deref())?;"
+  const shown = "host.open_window(Surface::Models).app(WINDOW_TITLE).run();"
+  const other = "desktop_host(&run()?, None)?"
+  const cases: Array<[string, Mutation]> = [
+    ["built and dropped", edit(BOOTSTRAP, built, `let _ = ${built.slice("let host = ".length)}\n            let host = ${other};`)],
+    ["built under another name", edit(BOOTSTRAP, built, `${built.replace("host", "_production")}\n            let host = ${other};`)],
+    ["shadowed by a second host", edit(BOOTSTRAP, built, `${built}\n            let host = ${other};`)],
+    ["replaced after it was built", edit(BOOTSTRAP, built, `${built.replace("let host", "let mut host")}\n            host = ${other};`)],
+    ["only one of two answers", edit(BOOTSTRAP, built, `let host = if options.deep_links.is_empty() { ${built.slice("let host = ".length, -1)} } else { ${other} };`)],
+    ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n            ${shown}`)],
+    ["another host beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = ${other};`)],
+    ["a host of the composition beside it", edit(BOOTSTRAP, shown, `${shown}\n            let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());`)],
+    ["opened and never run", edit(BOOTSTRAP, shown, "host.open_window(Surface::Models).app(WINDOW_TITLE);")],
+    ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n            ${other}.open_window(Surface::Models).app(WINDOW_TITLE).run();`)],
+    ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
+    ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `${shown}\n            choose_host!(options).open_window(Surface::Models);`)],
+    ["no window at all", edit(BOOTSTRAP, "        LaunchMode::Window => {", "        LaunchMode::Window => headless_smoke(options).map(|_| ()),\n        _ if false => {")],
+  ]
+  for (const [name, apply] of cases) {
+    const found = g6Of(apply(realSources()))
+    expect(found.map(item => item.rule), name).toEqual(["production-entry"])
+    expect(found[0]!.message, name).toMatch(/^G6 apps\/desktop\/src\/bootstrap\.rs:\d+: the window of the application is not opened on production_host/)
+  }
+  const renamed = chain(
+    edit(BOOTSTRAP, built, `use self::production_host as build;\n            let app = build(options.data_root.as_deref(), options.workspace.as_deref())?;\n            let kept = app;`),
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n            " + shown, "hand_over_links(&kept, &options.deep_links);\n            let window = kept.open_window(Surface::Models);\n            window.app(WINDOW_TITLE).run();"))
+  expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
+}, 20_000)
+
+test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that starts on demand pass", () => {
+  const cases: Array<[string, Mutation]> = [
+    ["names in a comment", edit(PRODUCTION, "// ── construction", "// UnavailableAccountGateway, UnavailableSealer, LexicalWorkspaces, None\n// ── construction")],
+    ["a stand-in in the Test profile", edit(PROFILES, "HostEnvironment { clock, ids, secrets, process_endpoints, ..", "HostEnvironment { clock, ids, secrets, process_endpoints, workspace_fs: Some(Arc::new(super::local::LexicalWorkspaces)), ..")],
+    ["a missing port in the Development profile", edit(PROFILES, "let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);", "let mut ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);\n    ports.cloud_transport = None;")],
+    ["a stand-in in a unit test", appendSource(PRODUCTION, "#[cfg(test)]\nmod doubles {\n    fn sealer() -> codepuppy_storage::UnavailableSealer {\n        codepuppy_storage::UnavailableSealer\n    }\n}")],
+    ["an adapter built in other steps", edit(PRODUCTION, "    let gateway = PlatformAccountGateway::new(", "    let gateway = {\n        use codepuppy_platform::PlatformAccountGateway as Gateway;\n        Some(Gateway::new(Arc::clone(&http), Arc::clone(&browser), Arc::clone(&sign_in), sign_in_client()))\n    };\n    let gateway = if let Some(gateway) = gateway { gateway } else { return refused() };\n    let _unused = PlatformAccountGateway::new(")],
+    ["another activator on the engine adapter", activatedBy(
+      "Engines { connections: codepuppy_engine::EngineConnections::new() }",
+      "struct Engines {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Engines", "self.connections.start(start)"))],
+    ["a launcher on the engine adapter", activatedBy(
+      byCommand("Launcher { connections: codepuppy_engine::EngineConnections::new() }"),
+      "struct Launcher {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Launcher", "self.connections.start(start)"))],
+  ]
+  for (const [name, apply] of cases) expect(g6Of(apply(realSources())).map(item => item.message), name).toEqual([])
+}, 20_000)
+
+test.if(hasRealWorkspace)("G6: its behaviour tests stay registered, unskipped and complete", () => {
+  const registered = '[[test]]\nname = "production_composition_g6"\n'
+  const cases: Array<[string, Mutation, string]> = [
+    ["unregistered", edit(DESKTOP_MANIFEST, registered, '[[test]]\nname = "production_composition"\n'), "the test target production_composition_g6 is not registered"],
+    ["switched off", edit(DESKTOP_MANIFEST, registered, registered + "test = false\n"), "the test target production_composition_g6 is not run by default"],
+    ["ignored", edit(G6_TESTS, "#[test]\nfn every_capability", "#[test]\n#[ignore]\nfn every_capability"), "a gate test may not be #[ignore]d"],
+    ["without the listed capabilities", edit(G6_TESTS, "/baseline/capability-wiring.json", "/baseline/capabilities.json"), "no test compares the capabilities it takes through Production"],
+    ["deleted", tree => { const copy = new Map(tree); copy.delete(G6_TESTS); return copy }, "the test file is missing"],
+  ]
+  for (const [name, apply, expected] of cases) {
+    expect(() => checkG6(apply(realSources()), rules, capabilityWiring, moduleStandards), name).toThrow(expected)
+  }
+}, 20_000)
+
+const runtimeInputs: RuntimeInputs = { transitions: runtimeTransitions, resources: runtimeResources, components: runtimeComponents, benchmarks: runtimeBenchmarks }
+const RUNTIME_CONTRACT = "crates/codepuppy-contracts/src/runtime.rs"
+const REGISTRY = "apps/desktop/src/runtime/resource_registry.rs"
+const CACHE = "apps/desktop/src/runtime/capability_cache.rs"
+const DIAGNOSTICS = "apps/desktop/src/runtime/diagnostics.rs"
+// The lifecycle lives in the contract crate and the application; the mutations below need no other part of the tree.
+let lifecycleTree: Tree | undefined
+const lifecycleSources = () => (lifecycleTree ??= new Map([...realSources()].filter(([file]) =>
+  file.startsWith("crates/codepuppy-contracts/") || file.startsWith("apps/desktop/") || file === G7_TESTS)))
+const g7Of = (tree: Tree) => collectG7Violations(tree, rules, runtimeInputs).violations.map(item => item.message)
+const pascal = (name: string) => name[0]!.toUpperCase() + name.slice(1).replace(/IO$/, "Io")
+/** Replaces every match of `from`, which must be there. */
+function rewrite(file: string, from: RegExp, to: string): Mutation {
+  return tree => {
+    const raw = tree.get(file) ?? ""
+    const changed = raw.replace(from, to)
+    expect(changed !== raw, file + " matches " + from).toBe(true)
+    return new Map(tree).set(file, changed)
+  }
+}
+
+test.if(hasRealWorkspace)("G7: the real runtime lifecycle is the listed one and its tests prove it", () => {
+  expect(checkG7(realSources(), rules, runtimeInputs)).toMatchObject({ transitions: 24, kinds: 15, axes: 10, invariants: 13, races: 9 })
+})
+
+test.if(hasRealWorkspace)("G7: every one of the 24 transitions is missed when step_runtime_state no longer takes it", () => {
+  for (const { from, event, to, guard } of runtimeTransitions.transitions) {
+    const stopping = /^Stop(?:Failed|Timeout)$/.test(event)
+    const apply = stopping
+      ? edit(RUNTIME_CONTRACT, "E::StopFailed | E::StopTimeout", event === "StopFailed" ? "E::StopTimeout" : "E::StopFailed")
+      : rewrite(RUNTIME_CONTRACT, new RegExp(`^        \\(S::${from}, E::${event}\\b[^\\n]*=> (?:\\{\\n[\\s\\S]*?^        \\}|[^\\n]*,)\\n`, "gm"), "")
+    const row = `${from} --${event}--> ${to} [${guard}]`
+    expect(g7Of(apply(lifecycleSources())), row).toEqual([
+      expect.stringMatching(new RegExp(`^G7 ${RUNTIME_CONTRACT.replaceAll(".", "\\.")}:\\d+: the listed transition ${row.replace(/[[\]]/g, "\\$&")} is not taken`)),
+    ])
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: a transition with another end, another guard or no place in the list fails", () => {
+  const start = "(S::Dormant, E::Acquire) => Ok((S::Starting, G::AdmittedAndUnoccupied))"
+  const cases: Array<[Mutation, string]> = [
+    [edit(RUNTIME_CONTRACT, start, "(S::Dormant, E::Acquire) => Ok((S::Ready, G::AdmittedAndUnoccupied))"), "takes Dormant --Acquire--> Ready [AdmittedAndUnoccupied], which runtime-transitions.json does not list"],
+    [edit(RUNTIME_CONTRACT, start, "(S::Dormant, E::Acquire) => Ok((S::Starting, G::SameShareableKey))"), "takes Dormant --Acquire--> Starting [SameShareableKey], which"],
+    [edit(RUNTIME_CONTRACT, "        _ => Err(illegal),", "        (S::Dormant, E::Fault) => Ok((S::Degraded, G::IsolateAndNotify)),\n        _ => Err(illegal),"), "takes Dormant --Fault--> Degraded [IsolateAndNotify], which"],
+    [edit(RUNTIME_CONTRACT, "        _ => Err(illegal),", "        _ => Ok((S::Dormant, G::ReleaseConfirmed)),"), "which runtime-transitions.json does not list"],
+    [edit(RUNTIME_CONTRACT, "if confirmed { Ok((to, G::ReleaseConfirmed)) } else { Err(TransitionError::UnconfirmedRelease) }", "decide(confirmed, to)"), "cannot be followed"],
+  ]
+  for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: a resource kind that is renamed, unlisted, unscoped or shared otherwise fails by its name", () => {
+  const cases: Array<[Mutation, string]> = [
+    ...Object.keys(runtimeResources.resources).map((kind): [Mutation, string] =>
+      [edit(REGISTRY, `Self::${pascal(kind)} => "${kind}"`, `Self::${pascal(kind)} => "other"`), kind + " of runtime-resources.json is missing in ResourceKind"]),
+    [edit(REGISTRY, "        ResourceKind::Plugin,\n", ""), "ResourceKind::ALL does not hold Plugin"],
+    [edit(REGISTRY, "Self::Engine => &[F::ServerId, F::Projection],", "Self::Engine => &[F::ServerId],"), "the scope of engine must be [serverId, projection], found [serverId]"],
+    [edit(REGISTRY, "Self::Terminal | Self::Document", "Self::Document"), "is_shared of terminal must be false"],
+  ]
+  for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: each of the 10 invalidation axes must be named, acted on and proven", () => {
+  for (const axis of runtimeComponents.invalidateOn) {
+    const variant = pascal(axis)
+    const unnamed = rewrite(CACHE, new RegExp(`(Self::${variant}(?:\\(_\\))? => )"${axis}"`), '$1"other"')
+    expect(g7Of(unnamed(lifecycleSources())), axis).toContainEqual(expect.stringContaining(axis + " of runtime-components.json invalidateOn is missing in InvalidateReason"))
+    const unhandled = rewrite(CACHE, new RegExp(`(pub fn invalidate[\\s\\S]*?)InvalidateReason::${variant}\\b`), "$1InvalidateReason::Other")
+    expect(g7Of(unhandled(lifecycleSources())), axis).toEqual([expect.stringContaining("CapabilityCache::invalidate has no arm that acts on " + axis)])
+    const unproven = rewrite(G7_TESTS, new RegExp(`InvalidateReason::${variant}\\b`, "g"), "InvalidateReason::Other")
+    expect(g7Of(unproven(lifecycleSources())), axis).toEqual([expect.stringContaining("no test sends after a change of " + axis)])
+  }
+  const swallowed = edit(CACHE, "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => self.snapshots.clear(),", "InvalidateReason::PolicyRevision | InvalidateReason::CredentialEpoch => {}")
+  expect(g7Of(swallowed(lifecycleSources()))).toEqual(["policyRevision", "credentialEpoch"].map(axis => expect.stringContaining("no arm that acts on " + axis)))
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: each of the 13 per-run invariants must be named, counted and refused", () => {
+  for (const invariant of runtimeBenchmarks.zeroPerRun) {
+    const variant = pascal(invariant)
+    const uncounted = rewrite(G7_TESTS, new RegExp(`^            \\.count\\(ZeroPerRun::${variant}, [^\\n]*\\n`, "m"), "")
+    expect(g7Of(uncounted(lifecycleSources())), invariant).toEqual([expect.stringContaining("no test counts " + invariant + " in a run")])
+    const unproven = edit(G7_TESTS, `    (ZeroPerRun::${variant}, "${invariant}"),\n`, "")
+    expect(g7Of(unproven(lifecycleSources())), invariant).toEqual([expect.stringContaining("a run breaking " + invariant + " is refused by that name")])
+    const renamed = edit(DIAGNOSTICS, `"${invariant}"`, '"other"')
+    expect(g7Of(renamed(lifecycleSources())), invariant).toContainEqual(expect.stringContaining(invariant + " of runtime-benchmarks.json zeroPerRun is missing in ZeroPerRun"))
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: a skipped, conditional or unregistered lifecycle test fails", () => {
+  const source = lifecycleSources().get(G7_TESTS)!
+  const tests = [...source.matchAll(/^#\[test\]\nfn (\w+)/gm)].map(match => match[1]!)
+  expect(tests.length).toBeGreaterThanOrEqual(15)
+  for (const name of tests) {
+    const ignored = edit(G7_TESTS, "#[test]\nfn " + name, "#[test]\n#[ignore]\nfn " + name)
+    expect(g7Of(ignored(lifecycleSources())), name).toEqual([expect.stringMatching(/runtime_lifecycle_g7\.rs:\d+: a gate test may not be #\[ignore\]d/)])
+  }
+  const first = "#[test]\nfn " + tests[0]
+  const entry = '[[test]]\nname = "runtime_lifecycle_g7"\n'
+  const cases: Array<[Mutation, string]> = [
+    [edit(G7_TESTS, first, '#[test]\n#[ignore = "slow"]\nfn ' + tests[0]), "a gate test may not be #[ignore]d"],
+    [edit(G7_TESTS, first, '#[test]\n#[cfg_attr(target_os = "macos", ignore)]\nfn ' + tests[0]), "a gate test may not be #[ignore]d"],
+    [edit(G7_TESTS, first, "#[cfg(windows)]\n#[test]\nfn " + tests[0]), "a gate test may not be compiled conditionally (cfg windows)"],
+    [tree => new Map(tree).set(G7_TESTS, "#![cfg(windows)]\n" + source), "a gate test may not be compiled conditionally (cfg windows)"],
+    [edit(DESKTOP_MANIFEST, entry, '[[test]]\nname = "runtime_lifecycle"\n'), "the test target runtime_lifecycle_g7 is not registered"],
+    [edit(DESKTOP_MANIFEST, entry, entry + "test = false\n"), "the test target runtime_lifecycle_g7 is not run by default"],
+    [edit(DESKTOP_MANIFEST, entry, entry + "harness = false\n"), "the test target runtime_lifecycle_g7 is not run by default"],
+    [edit(DESKTOP_MANIFEST, entry, entry + 'required-features = ["slow"]\n'), "the test target runtime_lifecycle_g7 is not run by default"],
+    [rewrite(G7_TESTS, /^#\[test\]\n/gm, ""), "the file has no test"],
+  ]
+  for (const [apply, expected] of cases) expect(() => checkG7(apply(lifecycleSources()), rules, runtimeInputs), expected).toThrow(expected)
+  // Not named anywhere, but a proof in a step only some builds compile is none.
+  const partly = rewrite(G7_TESTS, /^(    let listed = baseline\(TRANSITIONS\);)/m, "    #[cfg(windows)]\n$1")
+  expect(g7Of(partly(lifecycleSources()))).toEqual([expect.stringContaining("no test compares the transitions a run took with runtime-transitions.json")])
+}, 20_000)
+
+const REGISTRY_TESTS = "apps/desktop/src/runtime/resource_registry/tests.rs"
+/** Each race the runtime has to settle, the test that proves it, and an assertion that proof cannot do without. */
+const races: Array<[race: string, file: string, test: string, assertion: string]> = [
+  ["single-flight-shared-acquire", REGISTRY_TESTS, "real_threads_share_one_start_and_shutdown_leaves_nothing_behind", "assert_eq!(handles, [1; 8]);"],
+  ["waiter-cancel-partial", G7_TESTS, "two_windows_share_one_start_and_either_may_leave", 'assert_eq!(bench.steps.waiting(), 1, "however many ask, one start runs");'],
+  ["waiter-cancel-last", G7_TESTS, "a_start_its_only_waiter_gave_up_ends_dormant_and_its_late_instance_is_disposed_of", 'assert_eq!(bench.leases(&key), 0, "nobody gets it");'],
+  ["idle-expiry-atomic-recheck", REGISTRY_TESTS, "an_idle_timer_of_an_older_generation_changes_nothing", "assert_eq!(bench.registry.expire_idle(&key, again.lease.generation), Err(TransitionError::StaleGeneration));"],
+  ["stop-timeout-quarantine-no-dual-start", G7_TESTS, "a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_is_known", "assert_eq!(bench.ask(&key, window(id)).unwrap_err(), AcquireError::Quarantined);"],
+  ["account-fence-revokes-late-and-unclaimed", G7_TESTS, "a_late_result_of_the_earlier_account_changes_nothing_of_the_new_one", "assert_eq!(bench.registry.poll(waited), WaiterPoll::Failed(AcquireError::Fenced));"],
+  ["window-close-scoped-lease-release", REGISTRY_TESTS, "closing_one_window_releases_its_leases_and_requests_only", "assert_eq!((view.state(), view.occupancy.leases), (RuntimeState::Ready, 1));"],
+  ["external-server-disconnect-only", G7_TESTS, "quitting_stops_everything_of_ours_and_only_leaves_what_someone_else_runs", "assert_eq!(bench.adapter.disconnects(), 1);"],
+  ["warm-cache-invalidation-scan-bound", G7_TESTS, "one_changed_axis_costs_its_own_partition_and_nothing_else", 'assert_eq!(cache.counters().full_scans_in_sends, 0, "{axis}: no send reads every manifest");'],
+]
+const missingRace = (race: string, file: string) => expect.stringMatching(new RegExp(`^G7 ${file.replaceAll(".", "\\.")}: no test of its own proves ${race}\\b`))
+
+test.if(hasRealWorkspace)("G7: each race the runtime settles is missed by its name without the test that proves it", () => {
+  for (const [race, file, name, assertion] of races) {
+    const deleted = rewrite(file, new RegExp(`^#\\[test\\]\\nfn ${name}\\(\\) \\{\\n[\\s\\S]*?^\\}\\n`, "m"), "")
+    const named = g7Of(deleted(lifecycleSources())).filter(message => message.includes("no test of its own proves"))
+    expect(named, race).toEqual([missingRace(race, file)])
+    // The name of a test proves nothing, nor does doing it without looking at the outcome.
+    const hollow = edit(file, assertion, assertion.replace(/^assert_eq!(.*);$/, "drop($1);"))
+    expect(g7Of(hollow(lifecycleSources())), race).toEqual([missingRace(race, file)])
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G7: a proof counts for one race, in the test that makes it, and only where it runs", () => {
+  const [last, stop, close] = ["waiter-cancel-last", "stop-timeout-quarantine-no-dual-start", "window-close-scoped-lease-release"].map(race => races.find(row => row[0] === race)!)
+  // Two proofs in one function are one test: when it stops early, both are gone.
+  const merged = rewrite(G7_TESTS, new RegExp(`^\\}\\n\\n// [^\\n]*\\n\\n#\\[test\\]\\nfn ${stop[2]}\\(\\) \\{\\n`, "m"), "")
+  expect(g7Of(merged(lifecycleSources()))).toEqual([missingRace(stop[0], G7_TESTS)])
+  // An assertion of a helper is not one of the tests that call it.
+  const helped = chain(
+    edit(G7_TESTS, last[3], "nobody_holds(&bench, &key);"),
+    appendSource(G7_TESTS, `fn nobody_holds(bench: &Bench, key: &ResourceKey) {\n    ${last[3].replace("&key", "key")}\n}`))
+  expect(g7Of(helped(lifecycleSources()))).toEqual([missingRace(last[0], G7_TESTS)])
+  const fn = "#[test]\nfn " + close[2]
+  for (const attribute of ["#[ignore]", "#[cfg(windows)]"]) {
+    expect(g7Of(edit(REGISTRY_TESTS, fn, attribute + "\n" + fn)(lifecycleSources())), attribute).toEqual([missingRace(close[0], REGISTRY_TESTS)])
+  }
+  const partly = edit(G7_TESTS, last[3], "#[cfg(windows)]\n    " + last[3])
+  expect(g7Of(partly(lifecycleSources()))).toEqual([missingRace(last[0], G7_TESTS)])
+  // Tests of a module nobody declares are never compiled.
+  const undeclared = rewrite(REGISTRY, /^#\[cfg\(test\)\]\n#\[allow[^\n]*\nmod tests;\n/m, "")
+  const ofRegistry = races.filter(row => row[1] === REGISTRY_TESTS)
+  expect(g7Of(undeclared(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
+  const silent = edit(DESKTOP_MANIFEST, "[dependencies]\n", "[lib]\ntest = false\n\n[dependencies]\n")
+  expect(g7Of(silent(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
+}, 20_000)

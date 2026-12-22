@@ -30,11 +30,17 @@ impl DesktopHost {
         // A new window composes in the workspace named on the command line; without one it starts
         // with no chat (a chat link can still open one in it) and a chat action says that no
         // workspace is open. The data root is never a workspace.
-        let chosen = core.workspace.default_directory.clone();
-        let chat = chosen
-            .and_then(|directory| core.attach(directory.as_str(), window))
+        // A staged start looks the folder up once the window drew its first frame.
+        let (now, later) = match core.workspace.default_directory.clone() {
+            Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
+            chosen => (chosen, None),
+        };
+        let chat = now
+            .and_then(|directory| core.attach(&directory, window).ok())
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
-        core.windows.insert(window, WindowState::new(summary, chat));
+        let mut state = WindowState::new(summary, chat);
+        state.opening.extend(later.map(Opening::Folder));
+        core.windows.insert(window, state);
         core.generation += 1;
         core.observe_memory(Some(window));
         let workspace =
@@ -54,11 +60,7 @@ impl DesktopHost {
         core.app.deep_links.window_gone(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
-        // Detaching a closed window from every workspace cannot fail.
-        if let Ok(outcome) = core.workspace.service.handle(WorkspaceCommand::CloseWindow { window }) {
-            core.forget_released(&outcome.released);
-        }
-        core.sync_roots();
+        core.leave_workspaces(window);
         let keys: Vec<DraftKey> =
             core.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
         for key in keys {

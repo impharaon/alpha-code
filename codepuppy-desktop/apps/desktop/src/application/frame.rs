@@ -55,13 +55,14 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         core.mark(StartupMilestone::FirstFrame);
+        core.diagnostics.frame().watch_current_thread();
+        core.diagnostics.enter_phase(codepuppy_contracts::runtime::StartupPhase::L1);
         if let Some(state) = core.windows.get_mut(&window)
             && !state.links_ready
         {
             state.links_ready = true;
-            for route in core.app.deep_links.mark_ready(window) {
-                core.land(window, route);
-            }
+            state.opening.extend(core.app.deep_links.mark_ready(window).into_iter().map(Opening::Link));
+            core.open_waiting(window);
         }
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);

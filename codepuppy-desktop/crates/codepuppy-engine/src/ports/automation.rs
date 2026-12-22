@@ -1,0 +1,186 @@
+//! Two-phase admission of automation runs. The staged prompt is found again by its minted message
+//! id: in the inbox while it waits, as a message once the engine took it, and its turn is over at
+//! the first idle mark after it.
+
+use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_contracts::entities::{MessageId, PartId, PreviewResourceRef, StagedPromptRef, TurnId};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::session::PromptDelivery;
+use serde_json::{Value, json};
+
+use super::{Effect, Located, PromptRefusal, SessionRefusal};
+use crate::client::{ExchangeFailure, NotSentReason};
+use crate::connection::EngineConnectionHandle;
+use crate::connection::history::{EngineReadError, read_messages};
+use crate::session_shapes::{delivery_name, delivery_of, text};
+
+/// Marks a prompt as the start of an automation run; the desktop's session list and the engine's
+/// extension read it (docs/specs/desktop-execution-feedback/design.md).
+const RUN_METADATA_KEY: &str = "codepuppyAutomationRunId";
+/// Messages read per page when a turn is looked for; an automation's own turn is recent.
+const PAGE: &str = "50";
+const MAX_PAGES: usize = 1_000;
+/// The error a provider's content filter ends a turn with.
+const CONTENT_FILTER: &str = "provider.content-filter";
+
+impl From<PromptRefusal> for EngineRefusal {
+    fn from(refusal: PromptRefusal) -> Self {
+        match refusal {
+            PromptRefusal::SessionNotFound => Self::SessionNotFound,
+            PromptRefusal::Invalid => Self::InvalidRequest,
+            PromptRefusal::Conflict | PromptRefusal::Offline => Self::Conflict,
+        }
+    }
+}
+
+/// The outcome of a steering, cancelling or interrupting request.
+fn settle(effect: Effect, message: &MessageId) -> Result<(), MutationFailure<EngineRefusal>> {
+    match effect {
+        Effect::Done(_) => Ok(()),
+        Effect::Refused { status: 404, .. } => Err(MutationFailure::definite(EngineRefusal::SessionNotFound)),
+        Effect::Refused { status: 409, .. } => Err(MutationFailure::definite(EngineRefusal::Conflict)),
+        Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => {
+            Err(MutationFailure::definite(EngineRefusal::InvalidRequest))
+        }
+        Effect::NotSent(_) => Err(MutationFailure::definite(EngineRefusal::Conflict)),
+        Effect::Unconfirmed(cause) => Err(ambiguous(message, cause)),
+    }
+}
+
+fn ambiguous(message: &MessageId, cause: AmbiguousCause) -> MutationFailure<EngineRefusal> {
+    MutationFailure::Ambiguous { correlation_id: message.as_str().to_owned(), cause }
+}
+
+const fn read_cause(error: EngineReadError) -> AmbiguousCause {
+    match error {
+        EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause)) => cause,
+        EngineReadError::Unavailable(ExchangeFailure::NotSent(_)) => AmbiguousCause::Transport,
+        EngineReadError::SessionNotFound | EngineReadError::Refused | EngineReadError::Malformed => {
+            AmbiguousCause::ServerError
+        }
+    }
+}
+
+/// The report of a finished turn: the last text of its newest answer.
+fn report_of(answer: &Value) -> Option<PreviewResourceRef> {
+    let id = text(answer, "id")?;
+    let content = answer.get("content").and_then(Value::as_array)?;
+    let texts = content.iter().filter(|part| text(part, "type") == Some("text")).count();
+    Some(PreviewResourceRef::RichBlock {
+        message_id: MessageId::new(id).ok()?,
+        part_id: PartId::new(format!("{id}:text:{}", texts.saturating_sub(1))).ok()?,
+    })
+}
+
+/// The turn `message` opened, from its messages newest first; `None` when they do not reach it.
+fn turn_probe(newest_first: &[Value], message: &MessageId) -> Option<StagedProbe> {
+    let opened = newest_first.iter().position(|entry| text(entry, "id") == Some(message.as_str()))?;
+    let after = || newest_first.iter().take(opened).rev();
+    let turn = TurnId::new(message.as_str()).ok()?;
+    let Some(ended) = after().position(|entry| text(entry, "type") == Some("idle")) else {
+        return Some(StagedProbe::Running { turn });
+    };
+    let idle = after().nth(ended)?;
+    let answer = after().take(ended).rfind(|entry| text(entry, "type") == Some("assistant"));
+    let outcome = match text(idle, "outcome") {
+        Some("succeeded") => TurnOutcome::Completed {
+            report: answer.and_then(report_of).or_else(|| {
+                let part_id = PartId::new(format!("{message}:text:0")).ok()?;
+                Some(PreviewResourceRef::RichBlock { message_id: message.clone(), part_id })
+            })?,
+        },
+        Some("interrupted") => TurnOutcome::Cancelled,
+        _ => {
+            let error = idle.get("error").or_else(|| answer.and_then(|answer| answer.get("error")));
+            match error.and_then(|error| text(error, "type")) {
+                Some(CONTENT_FILTER) => TurnOutcome::BlockedByModeration,
+                _ => TurnOutcome::Failed,
+            }
+        }
+    };
+    Some(StagedProbe::Finished { turn, outcome })
+}
+
+impl EngineConnectionHandle {
+    /// Where the turn of a delivered prompt stands.
+    fn read_turn(&self, staged: &StagedPromptRef) -> Result<StagedProbe, EngineReadError> {
+        let mut messages = Vec::new();
+        let mut cursor = None;
+        for _ in 0..MAX_PAGES {
+            let (page, next) = read_messages(self, &staged.session_id, PAGE, cursor.as_deref())?;
+            messages.extend(page);
+            if let Some(probe) = turn_probe(&messages, &staged.message_id) {
+                return Ok(probe);
+            }
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // It was a message a moment ago: a revert took it back.
+        Ok(StagedProbe::Absent)
+    }
+}
+
+impl AutomationEnginePort for EngineConnectionHandle {
+    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        let staged = &request.staged;
+        // The run minted its session's id, and a repeated create returns the same session.
+        let directory = self.default_directory().map(|directory| self.directories().to_engine(directory)).transpose();
+        let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
+        self.create_session(&staged.session_id, directory.as_deref()).map_err(|refusal| {
+            MutationFailure::definite(match refusal {
+                SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
+                SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {
+                    EngineRefusal::Conflict
+                }
+            })
+        })?;
+        let body = json!({
+            "id": staged.message_id.as_str(),
+            "text": request.prompt,
+            "delivery": delivery_name(request.delivery),
+            "resume": request.resume,
+            "metadata": { RUN_METADATA_KEY: staged.run_id.as_str() },
+        });
+        self.post_prompt(&staged.session_id, &body).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => MutationFailure::definite(error.into()),
+            MutationFailure::Ambiguous { correlation_id, cause } => {
+                MutationFailure::Ambiguous { correlation_id, cause }
+            }
+        })
+    }
+
+    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        let message = &staged.message_id;
+        settle(self.set_delivery(&staged.session_id, message.as_str(), PromptDelivery::Steer), message)
+    }
+
+    fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        let message = &staged.message_id;
+        settle(self.cancel_item(&staged.session_id, message.as_str()), message)?;
+        // The engine accepts withdrawing an item it already took, so what is left decides.
+        match self.probe(staged) {
+            StagedProbe::Absent | StagedProbe::Finished { .. } => Ok(()),
+            StagedProbe::Running { .. } => settle(self.interrupt(&staged.session_id), message),
+            StagedProbe::Pending { .. } => Err(MutationFailure::definite(EngineRefusal::Conflict)),
+            StagedProbe::Unreachable { cause } => Err(ambiguous(message, cause)),
+        }
+    }
+
+    fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
+        let found = self.locate(&staged.session_id, &staged.message_id).and_then(|located| match located {
+            Located::Absent => Ok(StagedProbe::Absent),
+            Located::Queued(item) => {
+                let delivery = delivery_of(&item).ok_or(EngineReadError::Malformed)?;
+                Ok(StagedProbe::Pending { delivery })
+            }
+            Located::Message => self.read_turn(staged),
+        });
+        match found {
+            Ok(probe) => probe,
+            Err(EngineReadError::SessionNotFound) => StagedProbe::Absent,
+            Err(error) => StagedProbe::Unreachable { cause: read_cause(error) },
+        }
+    }
+}

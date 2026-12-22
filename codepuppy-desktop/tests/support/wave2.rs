@@ -40,18 +40,33 @@ use crate::support::{StepGate, environment};
 #[derive(Default)]
 pub struct RecordingControls {
     pub sent: Mutex<Vec<EngineControl>>,
+    /// While set, every control waits its turn here before it is answered.
+    gate: Mutex<Option<Arc<StepGate>>>,
+    /// Failures of the next controls, in order.
+    pub failures: Mutex<VecDeque<ControlFailure>>,
 }
 
 impl RecordingControls {
     pub fn sent(&self) -> Vec<EngineControl> {
         self.sent.lock().unwrap().clone()
     }
+
+    /// Holds every later control at a gate the test steps.
+    pub fn hold(&self) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        *self.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
 }
 
 impl EngineControlPort for RecordingControls {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         self.sent.lock().unwrap().push(request.clone());
-        Ok(())
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        self.failures.lock().unwrap().pop_front().map_or(Ok(()), Err)
     }
 }
 

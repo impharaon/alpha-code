@@ -287,6 +287,11 @@ impl ApprovalDesk {
         Ok(())
     }
 
+    /// The engine no longer waits for `request`: it was answered, here or by another client.
+    pub fn settled_by_engine(&mut self, request: &ApprovalRequestId) {
+        self.pending.retain(|pending| &pending.request != request);
+    }
+
     /// Records where the pending `request` came from.
     pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {

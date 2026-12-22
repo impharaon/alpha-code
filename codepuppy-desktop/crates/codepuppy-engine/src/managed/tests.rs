@@ -1,0 +1,1080 @@
+//! Live tests: real child processes, real pipes and real sockets. `fixtures/protocol-engine.mjs`
+//! speaks the engine's protocol; `fixtures/tree-engine.ts` runs the engine of this repository.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use codepuppy_automation::{AutomationEnginePort, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_contracts::entities::{
+    ApprovalRequestId, AutomationId, AutomationRunId, HostCodeAttemptId, MessageId, PreviewResourceRef, SessionId,
+    StagedPromptRef,
+};
+use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::pipe_frame::{PipeFrame, StreamCloseReason};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
+use codepuppy_contracts::session::{
+    DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
+};
+use codepuppy_models::RegistrationSource;
+use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
+use codepuppy_platform::{ProcessSpec, SystemClock};
+use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
+use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::client::{EngineHttpClient, EngineRequest};
+use crate::connection::{ConnectionPhase, StopAuthority};
+use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
+use crate::ports::LiveEngineRegistrationSource;
+use crate::sidecar_wire::tests::{bootstrap_input, storage};
+use crate::sidecar_wire::{
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsSnapshot, HostCodeBeginReply,
+    HostReply, HubView, HubViewReply, SidecarInbound, kind,
+};
+use crate::sse::EngineLiveNotification;
+use crate::test_support::{LoopbackServer, Reply, eventually};
+
+const SOON: Duration = Duration::from_secs(5);
+
+// ── the bench ───────────────────────────────────────────────────────────────────────────────
+
+fn on_path(program: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let found = std::env::split_paths(&path).map(|folder| folder.join(program)).find(|file| file.is_file());
+    found.unwrap_or_else(|| panic!("the live tests need `{program}` on PATH"))
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/managed/fixtures").join(name)
+}
+
+/// One inline credential.
+fn credentials(value: &str) -> CredentialsTable {
+    let value = Redacted::new(value.to_owned());
+    CredentialsTable::new(vec![CredentialRefEntry::new("/u/key", value, CredentialUse::Inline).unwrap()]).unwrap()
+}
+
+/// A start of the protocol server with everything below `root`.
+pub(super) fn spec(root: &str) -> ManagedEngineSpec {
+    let mut bootstrap = bootstrap_input();
+    bootstrap.paths.user_data = root.to_owned();
+    bootstrap.paths.initial_directory = format!("{root}/repo");
+    bootstrap.paths.engine_storage = storage(root);
+    bootstrap.egress_proxy_port = None;
+    ManagedEngineSpec {
+        runtime: ManagedNodeRuntime::Node("node".into()),
+        entry: fixture("protocol-engine.mjs"),
+        home: format!("{root}/home").into(),
+        working_directory: root.into(),
+        generation: EngineGeneration::new(1),
+        account_epoch: AccountEpoch::new(2),
+        bootstrap,
+        package_manager_environment: PackageManagerEnvironment::default(),
+        credentials: credentials("first-key"),
+        fence_required: false,
+        seatbelt_profile: None,
+        fence_runtime: None,
+        default_directory: Some(CanonicalDirectory::new("/work/repo").unwrap()),
+        timeouts: ClientTimeouts { answer: Duration::from_secs(5), ..ClientTimeouts::DEFAULT },
+        limits: ManagedLimits { start: Duration::from_secs(20), drain: Duration::from_secs(5) },
+    }
+}
+
+/// The host side the desktop would provide.
+#[derive(Default)]
+struct Host {
+    /// Keep requests instead of answering them.
+    holds: AtomicBool,
+    held: Mutex<Vec<SidecarReply>>,
+    received: Mutex<Vec<SidecarInbound>>,
+    streams: Mutex<Vec<EngineStreamChannel>>,
+    lost: Mutex<Vec<EngineLost>>,
+}
+
+impl SidecarHost for Host {
+    fn receive(&self, call: SidecarCall) {
+        let reply = call.reply.expect("only requests are expected");
+        let answer = match &call.message {
+            SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
+                view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
+            }),
+            SidecarInbound::CloudAccess => {
+                HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
+            }
+            SidecarInbound::HostCodeBegin(_) => {
+                HostReply::HostCodeBegin(HostCodeBeginReply::admitted(HostCodeAttemptId::new("attempt-1").unwrap()))
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        lock(&self.received).push(call.message);
+        if self.holds.load(Ordering::SeqCst) {
+            lock(&self.held).push(reply);
+        } else {
+            reply.send(&answer).unwrap();
+        }
+    }
+
+    fn stream_opened(&self, stream: EngineStreamChannel) {
+        lock(&self.streams).push(stream);
+    }
+
+    fn engine_lost(&self, lost: EngineLost) {
+        lock(&self.lost).push(lost);
+    }
+}
+
+struct Bench {
+    root: PathBuf,
+    connections: Arc<EngineConnections>,
+    host: Arc<Host>,
+    supervisor: ManagedEngineSupervisor,
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let root = root.join(format!("cp-managed-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        let (connections, host) = (Arc::new(EngineConnections::new()), Arc::new(Host::default()));
+        let supervisor = ManagedEngineSupervisor::new(
+            Arc::clone(&connections),
+            Arc::clone(&host) as Arc<dyn SidecarHost>,
+            Arc::new(SystemClock::new()),
+        );
+        Self { root, connections, host, supervisor }
+    }
+
+    fn spec(&self) -> ManagedEngineSpec {
+        ManagedEngineSpec {
+            runtime: ManagedNodeRuntime::Node(on_path("node")),
+            ..spec(self.root.to_str().expect("a UTF-8 temporary folder"))
+        }
+    }
+
+    fn start(&self) -> StartedEngine {
+        self.supervisor.start(&self.spec()).unwrap()
+    }
+
+    /// An entry of its own, written for one test.
+    fn entry(&self, source: &str) -> PathBuf {
+        let path = self.root.join("entry.mjs");
+        std::fs::write(&path, source).unwrap();
+        path
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        self.supervisor.stop_all();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Whether any process of the group `leader` led is left.
+fn group_runs(leader: u32) -> bool {
+    Command::new("/bin/kill").args(["-0", "--", &format!("-{leader}")]).output().unwrap().status.success()
+}
+
+fn listens(connection: &EngineConnectionHandle) -> bool {
+    let port = connection.identity().key.endpoint.as_str().rsplit(':').next().unwrap().parse::<u16>().unwrap();
+    std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+fn in_test(connection: &EngineConnectionHandle, route: &str) -> Value {
+    connection.send(&EngineRequest::get(&["test", route])).unwrap().json().unwrap()
+}
+
+/// How often the server received `METHOD /path`.
+fn received(connection: &EngineConnectionHandle, line: &str) -> usize {
+    let log = in_test(connection, "log");
+    log["requests"].as_array().unwrap().iter().filter(|known| known.as_str() == Some(line)).count()
+}
+
+fn next(events: &EngineEventStream) -> EngineLiveNotification {
+    events.recv_timeout(SOON).expect("a notification")
+}
+
+fn session() -> SessionId {
+    SessionId::new("ses_1").unwrap()
+}
+
+fn message(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
+}
+
+fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
+    PromptSubmissionSnapshot {
+        message_id: message(id),
+        session_id: Some(session()),
+        directory: CanonicalDirectory::new("/work/repo").unwrap(),
+        delivery: PromptDelivery::Queue,
+        text: text.to_owned(),
+        parts: Vec::new(),
+        agent: None,
+        model: None,
+        variant: None,
+    }
+}
+
+// ── starting ────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
+    let bench = Bench::new("ready");
+    let mut runtimes = vec![ManagedNodeRuntime::Node(on_path("node"))];
+    // The Node inside Electron, wherever this checkout has it.
+    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
+    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
+    runtimes.extend(electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron)));
+    for (runtime, generation) in runtimes.into_iter().zip(1..) {
+        let generation = EngineGeneration::new(generation);
+        let started = bench.supervisor.start(&ManagedEngineSpec { runtime, generation, ..bench.spec() }).unwrap();
+        let connection = &started.connection;
+        assert_eq!((started.process.state(), started.info.version.as_str()), (RuntimeState::Ready, "2.2.5"));
+        assert_eq!((connection.generation(), connection.stop_authority()), (generation, StopAuthority::OwnsProcess));
+
+        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+
+        let others = [connection.subscribe(), connection.clone().subscribe()];
+        assert!(others.iter().all(|events| next(events) == EngineLiveNotification::Connected));
+        let log = in_test(connection, "log");
+        assert_eq!(log["streams"], json!({ "open": 1, "opened": 1 }));
+
+        // Cargo gave this process many variables that no engine asked for.
+        let inherited = |name: &str| log["environment"].as_array().unwrap().iter().any(|known| known == name);
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
+        assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
+
+        eventually("a heartbeat", || started.process.heartbeat().is_some());
+        // All were printed to stdout, which is the pipe.
+        let output = started.process.output();
+        for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
+            assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_start_says_why_and_leaves_no_process() {
+    let bench = Bench::new("failed");
+    let quick = ManagedLimits { start: Duration::from_millis(600), drain: Duration::from_millis(200) };
+    let start = |generation: u64, change: &dyn Fn(&mut ManagedEngineSpec)| {
+        let mut spec = ManagedEngineSpec { generation: EngineGeneration::new(generation), ..bench.spec() };
+        change(&mut spec);
+        let failure = bench.supervisor.start(&spec).unwrap_err();
+        let process = bench.supervisor.process(EnginePurpose::Interactive).unwrap();
+        assert_eq!((process.generation(), process.state()), (spec.generation, RuntimeState::Dormant));
+        assert!(!group_runs(process.pid()), "{failure:?}");
+        assert!(bench.connections.is_empty(), "{failure:?}");
+        failure
+    };
+    let folder = |name: &'static str| {
+        let folder = bench.root.join(name).to_str().unwrap().to_owned();
+        move |spec: &mut ManagedEngineSpec| spec.bootstrap.paths.initial_directory.clone_from(&folder)
+    };
+
+    let refused = start(1, &folder("refused"));
+    let said = FatalStartupError { code: "engine-start-failed".into(), message: "no such folder".into() };
+    assert_eq!(refused.cause, StartError::Fatal(said));
+    assert!(refused.output.contains(&String::from("printed")), "{refused:?}");
+
+    let missing = start(2, &|spec| spec.entry = bench.root.join("missing.mjs"));
+    assert!(matches!(&missing.cause, StartError::Fatal(error) if error.code == "entry-load-failed"), "{missing:?}");
+
+    let silent = bench.entry("process.parentPort.on('message', () => process.exit(7))");
+    assert_eq!(start(3, &|spec| spec.entry.clone_from(&silent)).cause, StartError::Exited);
+
+    // Writes its own frame: the bridge announces no address but the one of the start.
+    let elsewhere = bench.entry(
+        "import { writeSync } from 'node:fs'\n\
+         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9' }\n\
+         const payload = Buffer.from(JSON.stringify(ready))\n\
+         const head = Buffer.from([1, 0, 0, 0, payload.length])\n\
+         process.parentPort.on('message', () => writeSync(1, Buffer.concat([head, payload])))",
+    );
+    let other = start(4, &|spec| {
+        spec.entry.clone_from(&elsewhere);
+        spec.limits.drain = quick.drain;
+    });
+    assert_eq!(other.cause, StartError::OtherAddress);
+
+    let hanging = folder("hangs");
+    let timed_out = start(5, &|spec| {
+        hanging(spec);
+        spec.limits = quick;
+    });
+    assert_eq!(timed_out.cause, StartError::TimedOut);
+}
+
+#[test]
+fn a_stop_ends_a_start_under_way() {
+    let bench = Bench::new("cancelled");
+    let mut hanging = bench.spec();
+    hanging.bootstrap.paths.initial_directory = bench.root.join("hangs").to_str().unwrap().to_owned();
+    thread::scope(|scope| {
+        let starting = scope.spawn(|| bench.supervisor.start(&hanging));
+        let process = || bench.supervisor.process(EnginePurpose::Interactive);
+        eventually("the engine prints", || process().is_some_and(|process| !process.output().is_empty()));
+        let asked = Instant::now();
+        assert!(bench.supervisor.stop(EnginePurpose::Interactive).unwrap().is_released());
+        assert_eq!(starting.join().unwrap().unwrap_err().cause, StartError::Cancelled);
+        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+        assert!(!group_runs(process().unwrap().pid()));
+    });
+}
+
+#[test]
+fn a_late_stop_of_a_replaced_engine_leaves_its_successor_running() {
+    let bench = Bench::new("late-stop");
+    let first = bench.start().process;
+    let second = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    let second = bench.supervisor.start(&second).unwrap().process;
+    assert!(!group_runs(first.pid()), "the replaced engine ended before its successor started");
+    let stop = |generation| {
+        bench.supervisor.stop_generation(EnginePurpose::Interactive, EngineGeneration::new(generation), SOON)
+    };
+    assert_eq!(stop(1), None);
+    assert_eq!(second.state(), RuntimeState::Ready);
+    assert!(stop(2).unwrap().is_released());
+    assert!(!group_runs(second.pid()));
+}
+
+// ── working ─────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_prompt_is_sent_once_whatever_becomes_of_its_answer() {
+    let bench = Bench::new("prompt");
+    let engine = bench.start().connection;
+    let prompts = || received(&engine, "POST /api/session/ses_1/prompt");
+
+    assert_eq!(engine.submit(&submission("msg_1", "fix it")), PromptAdmission::Admitted);
+    let invalid = SendFailure::definite(DefiniteSendError::InvalidRequest);
+    assert_eq!(engine.submit(&submission("wrong_1", "x")), PromptAdmission::Rejected { failure: invalid });
+    assert_eq!(prompts(), 2);
+
+    let cut = SendFailure::Ambiguous { correlation_id: "msg_2".into(), cause: AmbiguousCause::Transport };
+    let failure = PromptAdmission::Rejected { failure: cut };
+    assert_eq!(engine.submit(&submission("msg_2", "drop the answer")), failure);
+    assert_eq!(engine.probe_admitted(&session(), &message("msg_2")), ReconcileOutcome::Accepted);
+    assert_eq!(engine.probe_admitted(&session(), &message("msg_3")), ReconcileOutcome::Absent);
+    assert_eq!(prompts(), 3, "looked up, not sent again");
+    let history = engine.fetch_history_snapshot(&session()).unwrap();
+    let sent = history.messages.iter().filter(|known| known.id == message("msg_2")).count();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn an_approval_is_answered_once_and_only_in_its_own_generation_and_epoch() {
+    let bench = Bench::new("approval");
+    let StartedEngine { connection: engine, events, .. } = bench.start();
+    assert_eq!(engine.submit(&submission("msg_1", "list files")), PromptAdmission::Admitted);
+    let request = ApprovalRequestId::new("per_1").unwrap();
+    for (decision, answer) in [("once", true), ("reject", false)] {
+        in_test(&engine, "ask");
+        let asked = loop {
+            if let EngineLiveNotification::ApprovalAsked(asked) = next(&events) {
+                break asked;
+            }
+        };
+        assert_eq!((&asked.request, &asked.fence), (&request, &engine.fence()));
+        for stale in [
+            EpochFence { engine_generation: EngineGeneration::new(9), ..engine.fence() },
+            EpochFence { account_epoch: AccountEpoch::new(9), ..engine.fence() },
+        ] {
+            let refused = Err(MutationFailure::definite(PermissionError::StaleFence));
+            assert_eq!(engine.reply_once(&request, &stale), refused);
+            assert_eq!(engine.reply_reject(&request, &stale), refused);
+        }
+        let replied = if answer {
+            engine.reply_once(&request, &asked.fence)
+        } else {
+            engine.reply_reject(&request, &asked.fence)
+        };
+        assert_eq!(replied, Ok(()));
+        assert_eq!(in_test(&engine, "log")["decisions"].as_array().unwrap().last().unwrap(), decision);
+    }
+    assert_eq!(received(&engine, "POST /api/session/ses_1/permission/per_1/reply"), 2, "a stale one never leaves");
+}
+
+#[test]
+fn an_automation_prompt_waits_until_it_is_steered() {
+    let bench = Bench::new("automation");
+    let engine = bench.start().connection;
+    let staged = StagedPromptRef {
+        run_id: AutomationRunId::new("run_1").unwrap(),
+        session_id: session(),
+        message_id: message("msg_1"),
+    };
+    let request = StageRequest {
+        automation: AutomationId::new("auto_1").unwrap(),
+        staged: staged.clone(),
+        prompt: "report".into(),
+        delivery: PromptDelivery::Queue,
+        resume: false,
+    };
+    engine.stage(&request).unwrap();
+    assert_eq!(engine.probe(&staged), StagedProbe::Pending { delivery: PromptDelivery::Queue });
+    engine.steer(&staged).unwrap();
+    let StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } = engine.probe(&staged) else {
+        panic!("{:?}", engine.probe(&staged));
+    };
+    assert!(matches!(report, PreviewResourceRef::RichBlock { .. }), "{report:?}");
+    assert_eq!(received(&engine, "POST /api/session/ses_1/prompt"), 1);
+}
+
+#[test]
+fn a_cut_event_stream_comes_back_with_the_history_to_read() {
+    let bench = Bench::new("reconnect");
+    let StartedEngine { connection: engine, events, .. } = bench.start();
+    assert_eq!(next(&events), EngineLiveNotification::Connected);
+    in_test(&engine, "cut");
+    assert!(matches!(next(&events), EngineLiveNotification::Disconnected { cursor: Some(_) }));
+    // Sent while nobody listened.
+    assert_eq!(engine.submit(&submission("msg_1", "fix it")), PromptAdmission::Admitted);
+    let reopened = [next(&events), next(&events)];
+    assert!(reopened.iter().any(|event| matches!(event, EngineLiveNotification::GapDetected { cursor: Some(_) })));
+    let history = engine.fetch_history_snapshot(&session()).unwrap();
+    assert!(history.messages.iter().any(|known| known.id == message("msg_1")));
+    assert_eq!(in_test(&engine, "log")["streams"], json!({ "open": 1, "opened": 2 }));
+}
+
+#[test]
+fn requesters_that_all_count_from_one_each_get_their_own_answer() {
+    let bench = Bench::new("requests");
+    let StartedEngine { process, connection, .. } = bench.start();
+    let renewed = CredentialsSnapshot { revision: 1, credentials: credentials("second-key") };
+    process.notify(&HostNotice::Credentials(renewed)).unwrap();
+    let printed = || process.output().iter().filter(|line| *line == "keys [REDACTED]").count();
+    eventually("the engine has the renewed credential", || printed() == 2);
+    let answered = in_test(&connection, "host");
+    let of = |kind: &str| {
+        let received = answered["received"].as_array().unwrap();
+        received.iter().find(|message| message["type"] == kind).unwrap_or_else(|| panic!("{kind}: {answered}")).clone()
+    };
+    assert_eq!(
+        of("codepuppy.hub.view.reply"),
+        json!({ "type": "codepuppy.hub.view.reply", "id": 1,
+            "view": { "directory": "/work/repo", "rows": [], "warnings": [] } })
+    );
+    assert_eq!(
+        of("codepuppy.cloud.access"),
+        json!({ "type": "codepuppy.cloud.access", "id": 1, "state": "logged-out" })
+    );
+    assert_eq!(
+        of("host-code.begin.reply"),
+        json!({ "type": "host-code.begin.reply", "requestId": "begin-1", "result": { "ok": true, "attemptId": "attempt-1" } })
+    );
+    let current = json!({ "/u/key": { "value": "second-key", "use": { "kind": "inline" } } });
+    assert_eq!(of("credentials"), json!({ "type": "credentials", "id": 1, "credentials": current }));
+    assert_eq!(of("package-manager-environment.result")["id"], 1);
+    assert_eq!(lock(&bench.host.received).len(), 3, "the engine's own copies answered the other two");
+
+    let probe = json!({ "directory": "/work/repo", "targetPath": "/work/repo" });
+    let pending = process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).unwrap();
+    let Some(RequestOutcome::Replied { payload }) = pending.wait(SOON) else { panic!("no answer") };
+    let answer: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!((&answer["outcome"], &answer["detail"]), (&json!("writable"), &json!("/work/repo")));
+}
+
+// ── ending ──────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_stopped_engine_is_gone_and_its_open_requests_are_not_confirmed() {
+    let bench = Bench::new("stop");
+    let StartedEngine { process, connection, events, .. } = bench.start();
+    assert!(listens(&connection) && group_runs(process.pid()));
+    let probe = json!({ "directory": "/work/hangs", "targetPath": "/work/hangs" });
+    let open = process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).unwrap();
+
+    let asked = Instant::now();
+    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(2), "it closed by itself: {:?}", asked.elapsed());
+    assert!(matches!(report.process, StopOutcome::AlreadyExited(status) if status.success()), "{report:?}");
+    assert_eq!((report.unconfirmed_requests, report.unconfirmed_messages), (0, 1));
+    let ended = RequestOutcome::Ambiguous { cause: AmbiguousCause::Transport, reason: SettleReason::SidecarStopped };
+    assert_eq!(open.wait(Duration::ZERO), Some(ended));
+
+    assert!(!group_runs(process.pid()) && !listens(&connection));
+    assert_eq!((process.state(), connection.phase()), (RuntimeState::Dormant, ConnectionPhase::Retired));
+    assert!(process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).is_err());
+    eventually("the stream says so", || {
+        matches!(events.recv_timeout(SOON), Some(EngineLiveNotification::Closed { .. })) || events.is_ended()
+    });
+    assert!(lock(&bench.host.lost).is_empty(), "a stop that was asked for is no loss");
+    assert_eq!(bench.supervisor.stop(EnginePurpose::Interactive), Some(report), "stopping again changes nothing");
+}
+
+#[test]
+fn an_engine_that_ignores_the_stop_is_ended_when_the_drain_time_is_over() {
+    let bench = Bench::new("stubborn");
+    let entry = bench.entry(&format!(
+        "process.on('SIGTERM', () => {{}})\n\
+         process.parentPort.setMaxListeners(1)\n\
+         const on = process.parentPort.on.bind(process.parentPort)\n\
+         process.parentPort.on = (name, listener) =>\n\
+           on(name, (event) => {{ if (event.data.type !== 'stop') listener(event) }})\n\
+         await import({:?})",
+        format!("file://{}", fixture("protocol-engine.mjs").display())
+    ));
+    let limits = ManagedLimits { drain: Duration::from_millis(300), ..bench.spec().limits };
+    let started = bench.supervisor.start(&ManagedEngineSpec { entry, limits, ..bench.spec() }).unwrap();
+    let probe = json!({ "directory": "/work/hangs", "targetPath": "/work/hangs" });
+    let open = started.process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).unwrap();
+
+    let asked = Instant::now();
+    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+    assert_eq!((report.process, report.unconfirmed_messages), (StopOutcome::Killed, 1));
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    let reason = SettleReason::DrainDeadlineExpired;
+    let expired = RequestOutcome::Ambiguous { cause: AmbiguousCause::Transport, reason };
+    assert_eq!(open.wait(Duration::ZERO), Some(expired));
+    assert!(!group_runs(started.process.pid()));
+}
+
+#[test]
+fn a_new_generation_starts_after_the_old_one_is_gone_and_refuses_what_the_old_one_held() {
+    let bench = Bench::new("replace");
+    let old = bench.start();
+    bench.host.holds.store(true, Ordering::SeqCst);
+    let asking = thread::spawn({
+        let connection = old.connection.clone();
+        move || connection.send(&EngineRequest::get(&["test", "host"])).is_err()
+    });
+    eventually("three requests wait", || lock(&bench.host.held).len() == 3);
+
+    let newer = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    let new = bench.supervisor.start(&newer).unwrap();
+    assert!(!group_runs(old.process.pid()));
+    assert!(asking.join().unwrap(), "an unanswered request fails");
+    for reply in lock(&bench.host.held).drain(..) {
+        let late = reply.send(&HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::Ready, host: None }));
+        assert!(matches!(late, Err(WireError::Mux(MuxError::Retired) | WireError::Ledger(_))), "{late:?}");
+    }
+    let refused = SendFailure::definite(DefiniteSendError::Conflict);
+    let submission = submission("msg_1", "fix it");
+    assert_eq!(old.connection.submit(&submission), PromptAdmission::Rejected { failure: refused });
+    assert_eq!(received(&new.connection, "POST /api/session/ses_1/prompt"), 0);
+    let replied = new.connection.reply_once(&ApprovalRequestId::new("per_1").unwrap(), &old.connection.fence());
+    assert_eq!(replied, Err(MutationFailure::definite(PermissionError::StaleFence)));
+    assert_eq!(in_test(&new.connection, "log")["streams"], json!({ "open": 1, "opened": 1 }));
+    assert_eq!(bench.supervisor.start(&newer).unwrap_err().cause, StartError::Retired, "a generation is used once");
+    assert_eq!(new.process.state(), RuntimeState::Ready);
+}
+
+#[test]
+fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
+    let bench = Bench::new("crash");
+    let started = bench.start();
+    assert!(started.connection.send(&EngineRequest::get(&["test", "exit"])).is_err());
+    eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
+    let lost = lock(&bench.host.lost).pop().unwrap();
+    assert!(matches!(lost.report.process, StopOutcome::AlreadyExited(status) if status.code() == Some(3)), "{lost:?}");
+    assert!(lost.output.contains(&String::from("printed")), "{lost:?}");
+    assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
+    assert!(bench.connections.is_empty(), "nothing reconnects to a port that may be another program's by now");
+    assert!(!group_runs(started.process.pid()));
+
+    let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+}
+
+#[test]
+fn an_engine_ends_itself_when_the_desktop_is_gone() {
+    let bench = Bench::new("orphan");
+    let spec = bench.spec();
+    let launch = prepare(&spec).unwrap();
+    let mut child = ManagedChild::spawn(&environment::process(&spec, PARENT_PORT_BRIDGE)).unwrap();
+    let pipes = Pipes {
+        stdin: child.take_stdin().unwrap(),
+        stdout: child.take_stdout().unwrap(),
+        stderr: child.take_stderr().unwrap(),
+    };
+    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    link.start(&launch.command).unwrap();
+    eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
+    // Closes the engine's input, as the end of this process would.
+    link.end();
+    eventually("it exits", || matches!(child.try_status(), Ok(Some(status)) if status.success()));
+}
+
+#[test]
+fn a_server_of_others_is_only_left() {
+    let bench = Bench::new("external");
+    let port = free_port().unwrap();
+    let command = ProcessSpec::new(on_path("node"), &bench.root)
+        .arg(fixture("protocol-engine.mjs"))
+        .arg(port.to_string())
+        .arg("their-password");
+    let mut theirs = ManagedChild::spawn(&command).unwrap();
+    let identity = ConnectionIdentity {
+        key: ServerConnectionKey {
+            endpoint: ServerEndpoint::new(format!("http://127.0.0.1:{port}")).unwrap(),
+            owner: ServerOwner::External,
+            generation: EngineGeneration::new(1),
+        },
+        account_epoch: AccountEpoch::new(2),
+        purpose: EnginePurpose::Interactive,
+    };
+    let password = || Some(Redacted::new(String::from("their-password")));
+    let connection = bench.connections.open(ConnectionSpec::new(identity.clone(), password())).unwrap();
+    eventually("their server answers", || connection.handshake().is_ok());
+    let _events = connection.subscribe();
+    assert!(connection.subscription().wait_connected(SOON));
+
+    // Moving to an engine of this desktop leaves the other server as it is.
+    let ours = bench.start();
+    let left = bench.connections.disconnect(&connection, SOON);
+    assert_eq!((left.authority, left.unconfirmed), (StopAuthority::DisconnectOnly, 0));
+    let refused = SendFailure::definite(DefiniteSendError::Conflict);
+    let late = connection.submit(&submission("msg_1", "fix it"));
+    assert_eq!(late, PromptAdmission::Rejected { failure: refused });
+    assert_eq!(bench.supervisor.stop_all().len(), 1);
+    assert!(!group_runs(ours.process.pid()));
+
+    assert!(theirs.try_status().unwrap().is_none(), "their process still runs");
+    let key = ServerConnectionKey { generation: EngineGeneration::new(2), ..identity.key.clone() };
+    let again = ConnectionSpec::new(ConnectionIdentity { key, ..identity }, password());
+    let again = bench.connections.open(again).unwrap();
+    eventually("the stream is closed on their side", || {
+        in_test(&again, "log")["streams"] == json!({ "open": 0, "opened": 1 })
+    });
+    assert_eq!(received(&again, "POST /api/session/ses_1/prompt"), 0);
+}
+
+// ── streams over the pipe ───────────────────────────────────────────────────────────────────
+
+/// The bridge under one entry, with every byte of the host's side written and read by the test.
+struct RawBridge {
+    child: std::process::Child,
+    frames: std::sync::mpsc::Receiver<PipeFrame>,
+}
+
+impl RawBridge {
+    fn start(entry: &Path) -> Self {
+        let mut child = Command::new(on_path("node"))
+            .args(["--eval", PARENT_PORT_BRIDGE, "--"])
+            .arg(entry)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (sender, frames) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut unread, mut chunk) = (Vec::new(), [0; 4096]);
+            while let Ok(read @ 1..) = io::Read::read(&mut stdout, &mut chunk) {
+                unread.extend_from_slice(&chunk[..read]);
+                while let Some((frame, length)) = PipeFrame::decode_prefix(&unread).unwrap() {
+                    unread.drain(..length);
+                    let _ = sender.send(frame);
+                }
+            }
+        });
+        let bridge = Self { child, frames };
+        let start = json!({ "v": 1, "generation": 7, "requestId": 1, "kind": "start" });
+        bridge.write(&PipeFrame::control(start.to_string().into_bytes()).unwrap().encode().unwrap());
+        bridge
+    }
+
+    fn write(&self, bytes: &[u8]) {
+        io::Write::write_all(&mut self.child.stdin.as_ref().unwrap(), bytes).unwrap();
+    }
+
+    fn send(&self, frame: &PipeFrame) {
+        self.write(&frame.encode().unwrap());
+    }
+
+    fn next(&self) -> PipeFrame {
+        self.frames.recv_timeout(SOON).expect("a frame")
+    }
+}
+
+impl Drop for RawBridge {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn data(channel_id: u32, bytes: &[u8]) -> PipeFrame {
+    PipeFrame::StreamData { generation: 7, channel_id, bytes: bytes.to_vec() }
+}
+
+fn credit(channel_id: u32, granted_bytes: u32) -> PipeFrame {
+    PipeFrame::StreamCredit { generation: 7, channel_id, granted_bytes }
+}
+
+#[test]
+fn the_engine_side_of_a_stream_keeps_to_the_credit_and_ends_only_the_channel_that_breaks_it() {
+    const WINDOW: u32 = 256 * 1024;
+    let bench = Bench::new("raw-stream");
+    let bridge = RawBridge::start(&bench.entry(
+        "globalThis.__codepuppyPipeStreams?.onStream((stream) => {
+           stream.on('message', ({ data }) => {
+             stream.postMessage(data)
+             if (data.toString() === 'last!') stream.close()
+           })
+           stream.start()
+         })",
+    ));
+    let open = |channel_id, window_bytes| PipeFrame::StreamOpen { generation: 7, channel_id, window_bytes };
+    let closed = |channel_id, reason| PipeFrame::StreamClose { generation: 7, channel_id, reason };
+
+    // Six bytes over a window of four: the last two wait for more credit.
+    bridge.send(&open(1, 4));
+    assert_eq!(bridge.next(), credit(1, WINDOW), "the stream is taken, not cancelled");
+    bridge.send(&data(1, b"abcdef"));
+    assert_eq!([bridge.next(), bridge.next()], [data(1, b"abcd"), credit(1, 6)]);
+    bridge.send(&credit(1, 2));
+    assert_eq!(bridge.next(), data(1, b"ef"));
+
+    // Closed by the engine while a byte waits: that one still leaves, nothing more is handed on, and
+    // the host gets its credit back, for it may be waiting for that before it reads.
+    bridge.send(&open(5, 4));
+    assert_eq!(bridge.next(), credit(5, WINDOW));
+    bridge.send(&data(5, b"last!"));
+    assert_eq!([bridge.next(), bridge.next()], [data(5, b"last"), credit(5, 5)]);
+    bridge.send(&data(5, b"unwanted"));
+    assert_eq!(bridge.next(), credit(5, 8));
+    bridge.send(&credit(5, 9));
+    assert_eq!([bridge.next(), bridge.next()], [data(5, b"!"), closed(5, StreamCloseReason::Eof)]);
+
+    // Of another generation, or for a channel that is not open: nothing answers.
+    bridge.send(&PipeFrame::StreamData { generation: 6, channel_id: 1, bytes: b"old".to_vec() });
+    bridge.send(&data(9, b"nobody"));
+    // More than was granted, and a channel opened twice: only that channel ends.
+    bridge.send(&open(3, 4));
+    assert_eq!(bridge.next(), credit(3, WINDOW));
+    bridge.send(&data(3, &vec![0; WINDOW as usize + 1]));
+    assert_eq!(bridge.next(), closed(3, StreamCloseReason::ProtocolError));
+    bridge.send(&credit(1, 1));
+    bridge.send(&data(1, b"g"));
+    assert_eq!([bridge.next(), bridge.next()], [data(1, b"g"), credit(1, 1)], "the first stream goes on");
+    bridge.send(&open(1, 4));
+    assert_eq!(bridge.next(), closed(1, StreamCloseReason::ProtocolError));
+
+    // The reserved channel and a frame of the wrong length: the pipe itself is broken.
+    for (name, frame) in
+        [("reserved", [2, 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4].as_slice()), ("short", &[5, 0, 0, 0, 1, 0])]
+    {
+        let mut bridge = RawBridge::start(&bench.entry(""));
+        bridge.write(frame);
+        let PipeFrame::ControlJson { payload } = bridge.next() else { panic!("{name}: no report") };
+        let report: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            (&report["kind"], &report["code"]),
+            (&json!("fatal-startup-error"), &json!("pipe-protocol")),
+            "{name}"
+        );
+        assert_eq!(bridge.child.wait().unwrap().code(), Some(1), "{name}");
+    }
+}
+
+/// The protocol server with `source` beside it, which finds the bridge's streams as `streams`, the
+/// parent port as `port`, and `told(what, act)` for what [`tell`] says.
+fn start_with(bench: &Bench, supervisor: &ManagedEngineSupervisor, source: &str) -> ManagedEngineProcess {
+    let entry = bench.entry(&format!(
+        "import {:?}
+         const [streams, port] = [globalThis.__codepuppyPipeStreams, process.parentPort]
+         const told = (what, act) => port.on('message', ({{ data, ports }}) => data.told === what && act(...ports))
+         {source}",
+        format!("file://{}", fixture("protocol-engine.mjs").display()),
+    ));
+    supervisor.start(&ManagedEngineSpec { entry, ..bench.spec() }).unwrap().process
+}
+
+fn tell(process: &ManagedEngineProcess, what: &str, stream: Option<&EngineStreamChannel>) {
+    let stream = stream.map(|stream| json!({ "channelId": stream.channel_id() }));
+    process.request("codepuppy.test", "none", &json!({ "told": what, "stream": stream })).unwrap();
+}
+
+/// How often the engine printed `line`.
+fn printed(process: &ManagedEngineProcess, line: &str) -> usize {
+    process.output().iter().filter(|known| *known == line).count()
+}
+
+/// No two neighbouring windows of it are alike.
+fn long_bytes(length: usize) -> Vec<u8> {
+    (0..length).map(|index| u8::try_from((index + index / 251) % 251).unwrap()).collect()
+}
+
+/// Like `recv`, but fails when nothing comes.
+fn brought(stream: &EngineStreamChannel) -> Result<Vec<u8>, StreamEnded> {
+    let mut brought = Ok(None);
+    eventually("the stream brings something", || {
+        brought = stream.try_recv();
+        brought != Ok(None)
+    });
+    brought.map(Option::unwrap)
+}
+
+fn read(stream: &EngineStreamChannel, length: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while bytes.len() < length {
+        bytes.extend(brought(stream).unwrap());
+    }
+    bytes
+}
+
+/// Sends `pieces` from a thread of its own, which the end of the stream ends. Tells how many left.
+fn send_all(stream: &Arc<EngineStreamChannel>, pieces: Vec<Vec<u8>>) -> Arc<AtomicUsize> {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (stream, counted) = (Arc::clone(stream), Arc::clone(&sent));
+    thread::spawn(move || {
+        for piece in pieces {
+            stream.send(&piece).unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    sent
+}
+
+const PIECE: usize = 64 * 1024;
+
+#[test]
+fn a_stream_of_the_host_waits_for_the_engine_and_brings_every_byte_back() {
+    let bench = Bench::new("host-stream");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        "streams.onStream((stream) => {
+           stream.on('message', ({ data }) => stream.postMessage(data))
+           stream.on('close', (reason) => console.log('closed', reason))
+           told('start', () => stream.start())
+         })",
+    );
+    let stream = Arc::new(engine.open_stream().unwrap());
+    let bytes = long_bytes(16 * PIECE + 13);
+    let sent = send_all(&stream, bytes.chunks(PIECE).map(<[u8]>::to_vec).collect());
+    // A window of four pieces, which the engine has not begun to read.
+    eventually("the window is full", || sent.load(Ordering::SeqCst) == 4);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!((sent.load(Ordering::SeqCst), stream.try_recv()), (4, Ok(None)));
+    tell(&engine, "start", None);
+    assert!(read(&stream, bytes.len()) == bytes, "the bytes came back changed");
+    assert_eq!((sent.load(Ordering::SeqCst), stream.try_recv()), (17, Ok(None)));
+
+    stream.close(StreamCloseReason::Eof);
+    stream.close(StreamCloseReason::Cancelled);
+    let ended = StreamEnded(StreamCloseReason::Eof);
+    assert_eq!((stream.recv(), stream.send(b"late")), (Err(ended), Err(ended)));
+    drop(stream);
+    eventually("the engine sees the end", || printed(&engine, "closed eof") == 1);
+
+    // A stream still open when the engine stops ends with it, for both sides and whoever waits.
+    let open = engine.open_stream().unwrap();
+    tell(&engine, "start", None);
+    open.send(b"x").unwrap();
+    assert_eq!(open.recv(), Ok(b"x".to_vec()));
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| open.recv());
+        bench.supervisor.stop_all();
+        assert_eq!(waiting.join().unwrap(), Err(StreamEnded(StreamCloseReason::GenerationEnded)));
+    });
+    assert_eq!(engine.open_stream().unwrap_err(), WireError::Mux(MuxError::Retired));
+    let closes = engine.output().into_iter().filter(|line| line.starts_with("closed")).collect::<Vec<_>>();
+    assert_eq!(closes, ["closed eof", "closed generation-ended"]);
+}
+
+#[test]
+fn a_stream_of_the_engine_keeps_to_its_small_window_and_ends_behind_its_last_byte() {
+    let bench = Bench::new("engine-stream");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        "const stream = streams.openStream(5)
+         stream.on('message', ({ data }) => console.log('got', data.toString()))
+         stream.on('drain', () => console.log('drained'))
+         stream.on('close', (reason) => console.log('closed', reason))
+         told('start', () => stream.start())
+         told('send', () => {
+           const bytes = Buffer.from(Array.from({ length: 600_000 }, (_, index) => (index + Math.floor(index / 251)) % 251))
+           console.log('all left', stream.postMessage(bytes))
+           stream.on('drain', () => { stream.postMessage('end'); stream.close(); stream.close() })
+         })",
+    );
+    eventually("the host is given the stream", || lock(&bench.host.streams).len() == 1);
+    let stream = Arc::new(lock(&bench.host.streams).pop().unwrap());
+    let sent = send_all(&stream, vec![b"0123456789ab".to_vec()]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "twelve bytes do not fit a window of five");
+    tell(&engine, "start", None);
+    eventually("the engine reads", || printed(&engine, "got ab") == 1);
+    assert_eq!((printed(&engine, "got 01234"), printed(&engine, "got 56789")), (1, 1));
+
+    // More than the host's window, so the engine keeps the rest until the host reads.
+    tell(&engine, "send", None);
+    eventually("the engine waits", || printed(&engine, "all left false") == 1);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(printed(&engine, "drained"), 0);
+    let expected = [long_bytes(600_000), b"end".to_vec()].concat();
+    assert!(read(&stream, expected.len()) == expected, "the bytes arrived changed");
+    assert_eq!(brought(&stream), Err(StreamEnded(StreamCloseReason::Eof)));
+    drop(stream);
+    bench.supervisor.stop_all();
+    assert_eq!((printed(&engine, "drained"), printed(&engine, "closed eof")), (1, 1));
+}
+
+#[test]
+fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled() {
+    /// Takes no streams, as a host that does not mention them.
+    struct NoStreams;
+    impl SidecarHost for NoStreams {
+        fn receive(&self, _: SidecarCall) {}
+        fn engine_lost(&self, _: EngineLost) {}
+    }
+    let bench = Bench::new("named-stream");
+    let clock = Arc::new(SystemClock::new());
+    let supervisor = ManagedEngineSupervisor::new(Arc::clone(&bench.connections), Arc::new(NoStreams), clock);
+    // The entry uses the port as `portChannel` in `connector-launch-sidecar.ts` does.
+    let engine = start_with(
+        &bench,
+        &supervisor,
+        "const refused = streams.openStream()
+         refused.on('close', (reason) => console.log('refused', reason))
+         refused.start()
+         told('take', (lines) => {
+           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('close', () => console.log('lines closed'))
+           lines.start()
+         })",
+    );
+    eventually("the host refuses", || printed(&engine, "refused cancelled") == 1);
+
+    let [unnamed, named] = std::array::from_fn(|_| engine.open_stream().unwrap());
+    // Before the message that names it.
+    named.send(b"early\r\nin tw").unwrap();
+    tell(&engine, "take", Some(&named));
+    for part in ["o parts\n\n", "caf\u{e9}\n"] {
+        named.send(part.as_bytes()).unwrap();
+    }
+    let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
+    assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
+    assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
+    named.send(b"bye\n").unwrap();
+    assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    supervisor.stop_all();
+    assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
+}
+
+// ── the engine of this repository ───────────────────────────────────────────────────────────
+
+/// An OpenAI-compatible model that answers "done" to everything.
+fn model_stub() -> LoopbackServer {
+    LoopbackServer::start(|_| {
+        let chunk = |delta: Value, finish: Value| {
+            let choice = json!({ "index": 0, "delta": delta, "finish_reason": finish });
+            let chunk = json!({ "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [choice] });
+            format!("data: {chunk}\n\n")
+        };
+        let answer = chunk(json!({ "role": "assistant", "content": "done" }), Value::Null)
+            + &chunk(json!({}), json!("stop"))
+            + "data: [DONE]\n\n";
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        Reply::Raw(format!("{head}{answer}").into_bytes())
+    })
+}
+
+/// Set to run the engine of this repository, which starts from its sources. The other
+/// tests here cover the same ports with the protocol server.
+const FULL_ENGINE: &str = "CODEPUPPY_TEST_FULL_ENGINE";
+
+#[test]
+fn the_engine_of_this_repository_works_through_every_port() {
+    if std::env::var_os(FULL_ENGINE).is_none() {
+        // Written past the harness, which keeps what a passing test prints to itself.
+        let _ = io::Write::write_all(
+            &mut io::stderr(),
+            format!("\nNOT RUN: the engine of this repository; set {FULL_ENGINE}=1 to run it\n").as_bytes(),
+        );
+        return;
+    }
+    let bench = Bench::new("tree");
+    let model = model_stub();
+    let mut spec = bench.spec();
+    spec.runtime = ManagedNodeRuntime::Node(on_path("bun"));
+    spec.entry = fixture("tree-engine.ts");
+    spec.limits.start = Duration::from_secs(60);
+    spec.default_directory = Some(CanonicalDirectory::new(bench.root.join("repo").to_str().unwrap()).unwrap());
+    let key_file = bench.root.join("model-key").to_str().unwrap().to_owned();
+    spec.bootstrap.platform.credential_file.clone_from(&key_file);
+    spec.bootstrap.platform.model_proxy_base_url = Some(format!("{}/v1", model.url()));
+    let key = Redacted::new(String::from("key-from-the-table"));
+    let entry = CredentialRefEntry::new(key_file, key, CredentialUse::Inline).unwrap();
+    spec.credentials = CredentialsTable::new(vec![entry]).unwrap();
+
+    let directory = spec.default_directory.clone().unwrap();
+    let started = bench.supervisor.start(&spec).unwrap_or_else(|failure| panic!("{failure:?}"));
+    let StartedEngine { process, connection: engine, events, .. } = started;
+    let registered = LiveEngineRegistrationSource::new(engine.clone(), Some(directory.clone())).snapshot().unwrap();
+    let selected =
+        EngineModelRef { provider_id: ProviderId::new("stub").unwrap(), model_id: ModelId::new("m").unwrap() };
+    assert_eq!(registered.generation, spec.generation);
+    eventually("a heartbeat", || process.heartbeat().is_some_and(|beat| beat.active_turns == 0));
+    assert!(
+        matches!(&registered.facts, EngineModelFacts::Ready(models) if models.contains(&selected)),
+        "{registered:?}"
+    );
+
+    // The engine must hand back exactly what was typed, or a sent prompt would look like another.
+    let typed = "  first line\n\n\u{a0}zweite Zeile 🐶\t\n ";
+    let first = PromptSubmissionSnapshot {
+        directory: directory.clone(),
+        model: Some(selected),
+        ..submission("msg_01first", typed)
+    };
+    assert_eq!(engine.submit(&first), PromptAdmission::Admitted);
+    let mut finished = false;
+    while !finished {
+        finished = matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
+            if event.event == TimelineEvent::ExecutionIdle);
+    }
+    let history = engine.fetch_history_snapshot(&session()).unwrap();
+    let texts: Vec<_> = history.messages.iter().flat_map(|message| &message.parts).map(|part| &part.payload).collect();
+    let text = |text: &str| PartPayload::Text(TextPart { text: text.to_owned() });
+    assert!(texts.contains(&&text(typed)) && texts.contains(&&text("done")), "{texts:?}");
+    let asked = model.requests();
+    assert!(asked.iter().all(|request| request.header("authorization") == Some("Bearer key-from-the-table")));
+    assert!(!asked.is_empty());
+
+    let reused = PromptSubmissionSnapshot { text: "something else".into(), ..first.clone() };
+    let conflict = SendFailure::definite(DefiniteSendError::Conflict);
+    assert_eq!(engine.submit(&reused), PromptAdmission::Rejected { failure: conflict });
+    let wrong = PromptSubmissionSnapshot { message_id: message("wrong_1"), ..first };
+    let invalid = SendFailure::definite(DefiniteSendError::InvalidRequest);
+    assert_eq!(engine.submit(&wrong), PromptAdmission::Rejected { failure: invalid });
+    assert_eq!(engine.probe_admitted(&session(), &message("msg_01first")), ReconcileOutcome::Accepted);
+    assert_eq!(engine.probe_admitted(&session(), &message("msg_01other")), ReconcileOutcome::Absent);
+
+    let staged = StagedPromptRef {
+        run_id: AutomationRunId::new("run_1").unwrap(),
+        session_id: SessionId::new("ses_automation").unwrap(),
+        message_id: message("msg_02staged"),
+    };
+    let request = StageRequest {
+        automation: AutomationId::new("auto_1").unwrap(),
+        staged: staged.clone(),
+        prompt: "report".into(),
+        delivery: PromptDelivery::Queue,
+        resume: false,
+    };
+    engine.stage(&request).unwrap();
+    assert_eq!(engine.probe(&staged), StagedProbe::Pending { delivery: PromptDelivery::Queue });
+    engine.steer(&staged).unwrap();
+    eventually("the automation's turn ends", || {
+        matches!(engine.probe(&staged), StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. })
+    });
+
+    let nobody = engine.reply_reject(&ApprovalRequestId::new("per_nobody").unwrap(), &engine.fence());
+    assert!(matches!(nobody, Err(MutationFailure::Definite { .. })), "{nobody:?}");
+
+    let report = bench.supervisor.stop(EnginePurpose::Interactive).unwrap();
+    assert!(matches!(report.process, StopOutcome::AlreadyExited(status) if status.success()), "{report:?}");
+    assert!(!group_runs(process.pid()) && !listens(&engine));
+}

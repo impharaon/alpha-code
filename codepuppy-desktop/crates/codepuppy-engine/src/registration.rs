@@ -1,5 +1,5 @@
 //! Registration fact sources for the models domain. The replay source serves recorded
-//! facts; the live source over the engine session client arrives with T11.
+//! facts; [`crate::ports::LiveEngineRegistrationSource`] reads them from a connected engine.
 
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 

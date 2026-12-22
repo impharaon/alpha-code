@@ -1,0 +1,513 @@
+//! The engine's live events: an incremental `text/event-stream` parser and the one subscription a
+//! connection has.
+//!
+//! A dedicated thread reads the stream, projects each event once and hands it to every subscriber
+//! through a bounded queue. It reconnects by itself with a growing pause and asks to resume after
+//! the last event seen. The engine keeps no backlog to resume from, so every reconnect is reported
+//! as a gap: the consumer reads the history before it trusts later events.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::primitives::EpochFence;
+use codepuppy_session::timeline::LiveEvent;
+
+use crate::client::wire::lock;
+use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
+use crate::connection::DirectoryRefusal;
+
+pub(crate) mod projector;
+
+use self::projector::EventProjector;
+
+/// Longest event accepted, in bytes.
+const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Notifications a subscriber may leave unread before the reader waits for it.
+const QUEUE_CAPACITY: usize = 1024;
+/// How long the reader waits for a full subscriber before it drops that subscriber's backlog.
+const BACKPRESSURE_WAIT: Duration = Duration::from_millis(500);
+/// First pause before reconnecting; doubled after each failed attempt up to the longest one.
+const FIRST_RETRY: Duration = Duration::from_millis(100);
+const LONGEST_RETRY: Duration = Duration::from_secs(5);
+/// How long stopping waits for the reader thread, whose socket is already closed.
+const READER_EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// One dispatched event of a `text/event-stream`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseFrame {
+    /// The stream's last event id, which stays in force until another `id:` line.
+    pub id: Option<String>,
+    pub event: Option<String>,
+    /// The `data:` lines joined with newlines.
+    pub data: String,
+}
+
+/// An event longer than the reader accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an event of the stream exceeds {MAX_EVENT_BYTES} bytes")]
+pub struct OversizedEvent;
+
+/// Incremental parser: bytes in any split, complete events out.
+#[derive(Debug, Default)]
+pub struct SseParser {
+    line: Vec<u8>,
+    /// The last byte was a carriage return, so a following newline ends the same line.
+    after_return: bool,
+    started: bool,
+    id: Option<String>,
+    event: Option<String>,
+    data: Option<String>,
+}
+
+impl SseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes the next bytes and returns the events they complete.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, OversizedEvent> {
+        let mut frames = Vec::new();
+        for &byte in bytes {
+            let continues_line_end = byte == b'\n' && std::mem::take(&mut self.after_return);
+            if continues_line_end {
+                continue;
+            }
+            self.after_return = byte == b'\r';
+            if byte == b'\n' || byte == b'\r' {
+                let line = std::mem::take(&mut self.line);
+                frames.extend(self.end_line(&line));
+            } else {
+                self.line.push(byte);
+            }
+            if self.line.len() + self.data.as_ref().map_or(0, String::len) > MAX_EVENT_BYTES {
+                return Err(OversizedEvent);
+            }
+        }
+        Ok(frames)
+    }
+
+    fn end_line(&mut self, line: &[u8]) -> Option<SseFrame> {
+        let line = String::from_utf8_lossy(line);
+        let line = if std::mem::replace(&mut self.started, true) { &line } else { line.trim_start_matches('\u{feff}') };
+        if line.is_empty() {
+            let event = self.event.take();
+            // An event without data is not dispatched.
+            return self.data.take().map(|data| SseFrame { id: self.id.clone(), event, data });
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            },
+            "event" => self.event = Some(value.to_owned()),
+            "id" if !value.contains('\0') => self.id = Some(value.to_owned()).filter(|id| !id.is_empty()),
+            // A comment has an empty field name; `retry` and unknown fields are ignored.
+            _ => {}
+        }
+        None
+    }
+}
+
+/// An approval the engine waits for, with the raw facts it stated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineApproval {
+    pub request: ApprovalRequestId,
+    pub session: SessionId,
+    /// The account and generation a reply must still belong to.
+    pub fence: EpochFence,
+    /// Where the session runs, in this host's terms. A directory that cannot be named here is
+    /// reported as such; the request still needs its answer.
+    pub directory: Result<CanonicalDirectory, DirectoryRefusal>,
+    pub action: String,
+    pub resources: Vec<String>,
+    /// The tool call that asks.
+    pub source: Option<ApprovalSource>,
+    /// What the tool added, as the engine sent it.
+    pub metadata: serde_json::Value,
+    pub message: Option<String>,
+}
+
+/// The tool call behind an approval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalSource {
+    pub message: MessageId,
+    pub call: String,
+}
+
+/// Why a subscription ended for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionEnd {
+    /// The connection was stopped or replaced.
+    Stopped,
+    /// The engine no longer accepts the credential.
+    Unauthorized,
+}
+
+/// What the live stream reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineLiveNotification {
+    Connected,
+    /// The stream broke; it is being reopened after `cursor`.
+    Disconnected {
+        cursor: Option<EventCursor>,
+    },
+    /// Events after `cursor` may be missing: read the history before applying later ones.
+    GapDetected {
+        cursor: Option<EventCursor>,
+    },
+    SessionEvent {
+        session: SessionId,
+        directory: Result<CanonicalDirectory, DirectoryRefusal>,
+        event: LiveEvent,
+    },
+    /// The stored history of this session changed in a way its events do not describe.
+    HistoryRequired {
+        session: SessionId,
+    },
+    ApprovalAsked(EngineApproval),
+    /// The request was answered, here or by another client.
+    ApprovalSettled {
+        request: ApprovalRequestId,
+        session: SessionId,
+    },
+    /// The registered models may have changed.
+    ModelsChanged,
+    /// Nothing follows.
+    Closed {
+        reason: SubscriptionEnd,
+    },
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    items: VecDeque<EngineLiveNotification>,
+    /// Nothing is added any more.
+    closed: bool,
+}
+
+/// The bounded queue of one subscriber.
+#[derive(Debug, Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+impl Queue {
+    /// Adds an item, waiting up to `wait` for room. Without room the backlog is dropped and the
+    /// subscriber is told that events are missing.
+    fn push(&self, item: EngineLiveNotification, wait: Duration, cursor: Option<&EventCursor>) {
+        let deadline = Instant::now() + wait;
+        let mut state = lock(&self.state);
+        while state.items.len() >= QUEUE_CAPACITY && !state.closed {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                state.items.clear();
+                state.items.push_back(EngineLiveNotification::GapDetected { cursor: cursor.cloned() });
+                break;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        if !state.closed {
+            state.items.push_back(item);
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn close(&self, last: Option<EngineLiveNotification>) {
+        let mut state = lock(&self.state);
+        if !state.closed {
+            state.items.extend(last);
+            state.closed = true;
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
+/// One subscriber's view of the live stream. Dropping it unsubscribes.
+#[derive(Debug)]
+pub struct EngineEventStream {
+    queue: Arc<Queue>,
+}
+
+impl EngineEventStream {
+    /// The next notification, waiting up to `timeout`. `None` when none came or none will.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<EngineLiveNotification> {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.queue.state);
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                drop(state);
+                self.queue.changed.notify_all();
+                return Some(item);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if state.closed || left.is_zero() {
+                return None;
+            }
+            state = self.queue.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// True once everything was read and nothing follows.
+    pub fn is_ended(&self) -> bool {
+        let state = lock(&self.queue.state);
+        state.closed && state.items.is_empty()
+    }
+}
+
+impl Drop for EngineEventStream {
+    fn drop(&mut self) {
+        self.queue.close(None);
+    }
+}
+
+#[derive(Debug, Default)]
+struct StreamState {
+    connected: bool,
+    ended: Option<SubscriptionEnd>,
+    cursor: Option<EventCursor>,
+    subscribers: Vec<Weak<Queue>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// What the reader thread and the subscription share.
+struct Shared {
+    client: EngineHttpClient,
+    projector: Arc<Mutex<EventProjector>>,
+    /// Holds the one open stream, so stopping ends its read at once.
+    streams: Arc<Exchanges>,
+    state: Mutex<StreamState>,
+    changed: Condvar,
+}
+
+/// The single event subscription of a connection (ADR-059#runtime). Subscribers share its stream.
+pub struct EngineSubscription {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for EngineSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineSubscription").field("connected", &self.is_connected()).finish_non_exhaustive()
+    }
+}
+
+impl EngineSubscription {
+    pub(crate) fn new(client: EngineHttpClient, projector: Arc<Mutex<EventProjector>>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                client,
+                projector,
+                streams: Arc::default(),
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Joins the live stream; the first subscriber opens it. Never waits for the engine. A
+    /// subscriber that joins an open stream is told it is connected first.
+    pub fn subscribe(&self) -> EngineEventStream {
+        let queue = Arc::new(Queue::default());
+        let mut state = lock(&self.shared.state);
+        if let Some(reason) = state.ended {
+            queue.close(Some(EngineLiveNotification::Closed { reason }));
+            return EngineEventStream { queue };
+        }
+        if state.connected {
+            queue.push(EngineLiveNotification::Connected, Duration::ZERO, None);
+        }
+        state.subscribers.push(Arc::downgrade(&queue));
+        if state.reader.is_none() {
+            let shared = Arc::clone(&self.shared);
+            match thread::Builder::new().name(String::from("engine-events")).spawn(move || shared.read_until_ended()) {
+                Ok(reader) => state.reader = Some(reader),
+                // Without a thread there is no stream; the next subscriber tries again.
+                Err(_) => queue.close(Some(EngineLiveNotification::Disconnected { cursor: None })),
+            }
+        }
+        EngineEventStream { queue }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        lock(&self.shared.state).connected
+    }
+
+    /// The last event seen.
+    pub fn cursor(&self) -> Option<EventCursor> {
+        lock(&self.shared.state).cursor.clone()
+    }
+
+    /// Waits until the stream is open. False when it ended or `timeout` passed.
+    pub fn wait_connected(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.shared.state);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if state.connected || state.ended.is_some() || left.is_zero() {
+                return state.connected;
+            }
+            state = self.shared.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Ends the stream for good: the socket is closed, which breaks a waiting read, and every
+    /// subscriber is told. Returns once the reader is gone, or after a short bounded wait.
+    pub fn stop(&self) {
+        self.shared.end(SubscriptionEnd::Stopped);
+        self.shared.streams.drain(Duration::ZERO);
+        let reader = lock(&self.shared.state).reader.take();
+        let Some(reader) = reader else { return };
+        let deadline = Instant::now() + READER_EXIT_WAIT;
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for EngineSubscription {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Shared {
+    fn is_ended(&self) -> bool {
+        lock(&self.state).ended.is_some()
+    }
+
+    fn queues(&self) -> Vec<Arc<Queue>> {
+        let mut state = lock(&self.state);
+        state.subscribers.retain(|queue| queue.strong_count() > 0);
+        state.subscribers.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    fn publish(&self, item: &EngineLiveNotification) {
+        let cursor = lock(&self.state).cursor.clone();
+        for queue in self.queues() {
+            queue.push(item.clone(), BACKPRESSURE_WAIT, cursor.as_ref());
+        }
+    }
+
+    fn end(&self, reason: SubscriptionEnd) {
+        let queues = {
+            let mut state = lock(&self.state);
+            if state.ended.is_some() {
+                return;
+            }
+            state.ended = Some(reason);
+            state.connected = false;
+            std::mem::take(&mut state.subscribers)
+        };
+        self.changed.notify_all();
+        for queue in queues.iter().filter_map(Weak::upgrade) {
+            queue.close(Some(EngineLiveNotification::Closed { reason }));
+        }
+    }
+
+    /// Pauses before the next attempt; ends early when the subscription does.
+    fn pause(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut state = lock(&self.state);
+        while state.ended.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn read_until_ended(&self) {
+        let mut retry = FIRST_RETRY;
+        let mut reconnect = false;
+        while !self.is_ended() {
+            let cursor = lock(&self.state).cursor.clone();
+            match self.client.open_events(cursor.as_ref(), &self.streams) {
+                Ok(mut stream) => {
+                    if self.read_stream(&mut stream, reconnect) {
+                        reconnect = true;
+                        retry = FIRST_RETRY;
+                    }
+                }
+                Err(StreamRefusal::Unauthorized) => return self.end(SubscriptionEnd::Unauthorized),
+                Err(StreamRefusal::Unavailable) => {}
+            }
+            self.pause(retry);
+            retry = (retry * 2).min(LONGEST_RETRY);
+        }
+    }
+
+    /// Reads one stream to its end. True when it had delivered anything.
+    fn read_stream(&self, stream: &mut crate::client::EventByteStream, reconnect: bool) -> bool {
+        let mut parser = SseParser::new();
+        let mut buffer = vec![0; 16 * 1024];
+        let mut connected = false;
+        loop {
+            let count = match stream.read(&mut buffer) {
+                Ok(count) if count > 0 => count,
+                _ => break,
+            };
+            if !connected {
+                // The engine opens with an event once the subscription is in place.
+                connected = true;
+                let cursor = {
+                    let mut state = lock(&self.state);
+                    if state.ended.is_some() {
+                        return true;
+                    }
+                    state.connected = true;
+                    state.cursor.clone()
+                };
+                self.changed.notify_all();
+                self.publish(&EngineLiveNotification::Connected);
+                if reconnect {
+                    self.publish(&EngineLiveNotification::GapDetected { cursor });
+                }
+            }
+            let Ok(frames) = parser.push(buffer.get(..count).unwrap_or_default()) else { break };
+            for frame in frames {
+                self.deliver(&frame);
+            }
+        }
+        let cursor = {
+            let mut state = lock(&self.state);
+            state.connected = false;
+            state.cursor.clone()
+        };
+        self.changed.notify_all();
+        if connected && !self.is_ended() {
+            self.publish(&EngineLiveNotification::Disconnected { cursor });
+        }
+        connected
+    }
+
+    fn deliver(&self, frame: &SseFrame) {
+        let event = serde_json::from_str::<serde_json::Value>(&frame.data).unwrap_or_default();
+        // The engine sends no `id:` lines today; its events carry their id themselves.
+        let id = frame.id.as_deref().or_else(|| event.get("id").and_then(serde_json::Value::as_str));
+        let projected = lock(&self.projector).project(&event);
+        if let Some(cursor) = id.and_then(EventCursor::new) {
+            lock(&self.state).cursor = Some(cursor);
+        }
+        for item in &projected {
+            self.publish(item);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests;

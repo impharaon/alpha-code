@@ -1,0 +1,527 @@
+//! The engine Production starts: the sidecar that hosts it, run and stopped by the engine adapter's
+//! own supervisor (ADR-059#runtime, ADR-061#rust, design §4.9 RT-04, RT-07..RT-11).
+//!
+//! Building the activator looks at nothing and writes nothing. A start looks for the installed
+//! files each time, so an installation that arrives later is found by the next request; it then
+//! prepares the engine's own directories, compiles the fence of this data root and hands both to
+//! [`ManagedEngineSupervisor`]. The connection that comes back is every engine port at once.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration, EnginePurpose, ServerOwner, SessionId};
+use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_engine::sidecar_wire::{
+    BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
+    CloudFailureNext, CloudToolFailure, CredentialsTable, ExtPluginPaths, FenceRuntime, HostCodeBeginReply,
+    HostCodeError, HostCodeSettleReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
+    NativeFileSyncFailure, NativeFileSyncReply, PackageManagerEnvironment, PinnedFileFailure, PinnedFileResult,
+    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
+    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+};
+use codepuppy_engine::{
+    ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
+    EngineLiveNotification, EngineLost, EngineReadError, EngineStorageSet, HostReply, LiveEngineRegistrationSource,
+    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
+    SidecarHost, SidecarInbound, StartError, StartedEngine, prepare_engine_directory, resolve_engine_storage,
+};
+use codepuppy_platform::{
+    FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
+    xdg_environment,
+};
+use codepuppy_session::timeline::HistorySnapshot;
+use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
+
+use super::egress::EngineEgress;
+use super::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
+use super::local::granted_write_locations;
+use super::{CompositionError, PlatformWriteHardening};
+use crate::runtime::{StartFailure, StopReport};
+
+/// How often a start under way looks whether anybody still waits for it.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// The user's own working folder in their home, where work without a project runs
+/// (ADR-025#workspace).
+const USER_WORKSPACE: &str = "code-puppy";
+
+/// The configuration of an engine the user installed themselves, in their home. Named so the engine
+/// tells it from its own.
+const STANDALONE_CONFIG: &str = ".config/opencode";
+
+/// The system's temporary folders, which the engine and the tools it runs write (rows W11 and W12
+/// of `packages/ui-mac/src/main/process-fence-profile.ts`).
+const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
+
+// ── the installation ─────────────────────────────────────────────────────────────────────────
+
+/// The files of one engine installation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineInstall {
+    /// The Node that runs the entry.
+    pub runtime: ManagedNodeRuntime,
+    /// The sidecar script that hosts the engine.
+    pub entry: PathBuf,
+    /// The native module with which the sidecar enters its fence on macOS.
+    pub fence_addon: PathBuf,
+    /// The folder of the ext plugin; a sidecar without it refuses to report ready.
+    pub ext_plugin: Option<PathBuf>,
+    pub office_manifest: PathBuf,
+}
+
+impl EngineInstall {
+    /// The installation in the data root's `runtimes/`, under the names the packaged desktop gives
+    /// its resources.
+    pub fn bundled(layout: &ResolvedDataLayout) -> Self {
+        let engine = layout.path(LayoutKey::Runtimes).join("engine");
+        let node = match host_target() {
+            HostTarget::Windows => engine.join("node").join("node.exe"),
+            HostTarget::MacOs | HostTarget::Linux | HostTarget::Other => engine.join("node").join("bin").join("node"),
+        };
+        Self {
+            runtime: ManagedNodeRuntime::Node(node),
+            entry: engine.join("sidecar.js"),
+            fence_addon: engine.join("codepuppy-fence").join("codepuppy_fence.node"),
+            ext_plugin: Some(engine.join("codepuppy-ext")),
+            office_manifest: engine.join("office-mcp").join("tools.json"),
+        }
+    }
+
+    /// Whether everything a start needs is there now.
+    fn is_materialized(&self) -> bool {
+        let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &self.runtime;
+        program.is_file()
+            && self.entry.is_file()
+            && (host_target() != HostTarget::MacOs || self.fence_addon.is_file())
+            && self.ext_plugin.as_ref().is_none_or(|ext| ext.join("server.js").is_file())
+    }
+}
+
+/// What an activator is told about this computer.
+#[derive(Clone, Debug)]
+pub struct ManagedEngineConfig {
+    pub install: EngineInstall,
+    /// The user's home directory; `None` asks the operating system when an engine starts.
+    pub home: Option<PathBuf>,
+    pub limits: ManagedLimits,
+}
+
+impl ManagedEngineConfig {
+    /// The installation the data root carries, for the user who runs this process.
+    pub fn bundled(layout: &ResolvedDataLayout) -> Self {
+        Self { install: EngineInstall::bundled(layout), home: None, limits: ManagedLimits::DEFAULT }
+    }
+}
+
+// ── the host's side of a running engine ──────────────────────────────────────────────────────
+
+/// Answers what a running engine asks its host. The services behind these questions (extensions,
+/// cloud tools, host code, pinned files) have no provider for a managed engine yet: each is told so
+/// in its own words at once, so the engine never waits for an answer that will not come, and
+/// nothing is reported as done.
+#[derive(Default)]
+struct EngineDesk {
+    watcher: Mutex<Option<Arc<dyn EngineLossWatcher>>>,
+}
+
+const NOT_SERVED: &str = "this host does not serve the request";
+
+fn not_served(message: &SidecarInbound) -> Option<HostReply> {
+    let error = || NOT_SERVED.to_owned();
+    Some(match message {
+        SidecarInbound::WriteProbe(_) => HostReply::WriteProbe(WorkspaceWriteProbeReply {
+            outcome: WriteProbeOutcome::Unknown,
+            detail: Some(error()),
+        }),
+        // Untrusted: nothing executable of a project is let through unasked (ADR-049#project-trust).
+        SidecarInbound::ProjectConfigView(asked) => HostReply::ProjectConfigView(ProjectConfigViewReply::new(
+            asked.directory.clone(),
+            false,
+            ProjectConfigSections::default(),
+        )),
+        SidecarInbound::HostCodeBegin(_) => {
+            HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
+        }
+        SidecarInbound::HostCodeSettle(_) => HostReply::HostCodeSettle(HostCodeSettleReply { ok: false }),
+        SidecarInbound::HubView(_) => HostReply::HubView(HubViewReply::Failed { error: error() }),
+        SidecarInbound::HubStatus(_) => HostReply::HubStatus(HubStatusReply::Failed { error: error() }),
+        SidecarInbound::HubInstallSubject(_) => {
+            HostReply::HubInstallSubject(HubInstallSubjectReply::failed(InstallSubjectFailure::Unavailable))
+        }
+        SidecarInbound::WriteScope(_) => HostReply::WriteScope(WriteScopeReply {
+            result: WriteScopeResult::Failed { error: WriteScopeUnavailable::Unavailable },
+        }),
+        SidecarInbound::CloudAccess => {
+            HostReply::CloudAccess(CloudAccessReply { state: CloudAccessState::LoggedOut, host: None })
+        }
+        SidecarInbound::CloudCall(_) => HostReply::CloudCall(CloudCallReply::failed(
+            CloudToolFailure::new("unavailable", NOT_SERVED, CloudFailureNext::None),
+            None,
+        )),
+        SidecarInbound::PackageSource(_) => HostReply::PackageSource(NativeFileSyncReply::Failed {
+            code: NativeFileSyncFailure::Unavailable,
+            message: error(),
+        }),
+        SidecarInbound::PinnedFile(_) => {
+            HostReply::PinnedFile(PinnedFileResult::Failed { failure: PinnedFileFailure::Other, detail: error() })
+        }
+        SidecarInbound::Ready(_)
+        | SidecarInbound::Heartbeat(_)
+        | SidecarInbound::FatalStartup(_)
+        | SidecarInbound::UnattendedAck(_) => return None,
+    })
+}
+
+impl SidecarHost for EngineDesk {
+    fn receive(&self, call: SidecarCall) {
+        if let (Some(reply), Some(answer)) = (call.reply, not_served(&call.message)) {
+            // An engine that ended meanwhile needs no answer.
+            reply.send(&answer).ok();
+        }
+    }
+
+    fn engine_lost(&self, lost: EngineLost) {
+        let watcher = lock(&self.watcher).clone();
+        if let Some(watcher) = watcher {
+            watcher.engine_lost(lost.report.generation);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ── the activator ────────────────────────────────────────────────────────────────────────────
+
+/// Starts the engines of one data root as processes of their own, on [`ManagedEngineSupervisor`].
+pub struct ManagedEngineActivator {
+    supervisor: ManagedEngineSupervisor,
+    desk: Arc<EngineDesk>,
+    layout: ResolvedDataLayout,
+    storage: EngineStorageSet,
+    policy: PolicyJsonStores,
+    config: ManagedEngineConfig,
+    /// The proxies its engines leave through, once the composition handed them over.
+    egress: OnceLock<Arc<EngineEgress>>,
+    next: AtomicU64,
+    running: Mutex<HashMap<EngineInstanceId, (EnginePurpose, EngineGeneration)>>,
+}
+
+/// The directories one engine works in, as they really are.
+struct Prepared {
+    home: PathBuf,
+    data_root: CanonicalDirectory,
+    /// Where the engine keeps its data, cache and state.
+    storage: Vec<CanonicalDirectory>,
+    scratch: CanonicalDirectory,
+    workspace: CanonicalDirectory,
+}
+
+fn text(path: &Path) -> Result<String, StartFailure> {
+    path.to_str().map(str::to_owned).ok_or_else(|| StartFailure::clean("engine-path-not-unicode"))
+}
+
+/// What a start that failed is called in the diagnostics; the engine's own words stay out of them.
+const fn failure_code(cause: &StartError) -> &'static str {
+    match cause {
+        StartError::Retired => "engine-start-superseded",
+        StartError::Cancelled => "engine-start-cancelled",
+        StartError::PredecessorRunning => "engine-predecessor-running",
+        StartError::Command(_) => "engine-start-refused",
+        StartError::Launch(_) => "engine-spawn-failed",
+        StartError::Fatal(_) => "engine-startup-failed",
+        StartError::Exited => "engine-exited",
+        StartError::TimedOut => "engine-start-timed-out",
+        StartError::OtherAddress => "engine-other-address",
+        StartError::Connection(_) | StartError::Handshake(_) => "engine-connect-failed",
+        StartError::NoEvents => "engine-no-events",
+    }
+}
+
+impl ManagedEngineActivator {
+    /// The activator of the installation the data root carries.
+    pub fn bundled(layout: &DataRootLayout, roots: &EngineStorageRoots) -> Result<Self, CompositionError> {
+        let config = ManagedEngineConfig::bundled(&resolve_data_layout(layout)?);
+        Self::new(layout, roots, config)
+    }
+
+    /// The activator of an explicitly configured installation.
+    pub fn new(
+        layout: &DataRootLayout,
+        roots: &EngineStorageRoots,
+        config: ManagedEngineConfig,
+    ) -> Result<Self, CompositionError> {
+        let layout = resolve_data_layout(layout)?;
+        let desk = Arc::new(EngineDesk::default());
+        let supervisor = ManagedEngineSupervisor::new(
+            Arc::new(EngineConnections::new()),
+            Arc::clone(&desk) as Arc<dyn SidecarHost>,
+            Arc::new(SystemClock::new()),
+        );
+        Ok(Self {
+            supervisor,
+            desk,
+            storage: resolve_engine_storage(&layout, roots, None)?,
+            policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
+            layout,
+            config,
+            egress: OnceLock::new(),
+            next: AtomicU64::new(0),
+            running: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The process of the engine that serves `purpose`, while it is not confirmed gone.
+    pub fn process(&self, purpose: EnginePurpose) -> Option<ManagedEngineProcess> {
+        self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
+    }
+
+    fn prepare(&self, purpose: EnginePurpose) -> Result<Prepared, StartFailure> {
+        let home = match &self.config.home {
+            Some(home) => home.clone(),
+            None => xdg_environment().map_err(|_| StartFailure::clean("engine-home-unknown"))?.home,
+        };
+        prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
+        let directory = |path: &Path| {
+            prepare_engine_directory(path).map_err(|_| StartFailure::clean("engine-directory-unavailable"))
+        };
+        let storage = self.storage.for_purpose(purpose);
+        for own in [&storage.data, &storage.cache, &storage.state, &storage.config] {
+            directory(own)?;
+        }
+        Ok(Prepared {
+            data_root: directory(self.layout.root())?,
+            storage: [&storage.data_home, &storage.cache_home, &storage.state_home]
+                .into_iter()
+                .map(|home| directory(home))
+                .collect::<Result<_, _>>()?,
+            scratch: directory(self.layout.path(LayoutKey::EngineScratchCwd))?,
+            workspace: directory(&home.join(USER_WORKSPACE))?,
+            home,
+        })
+    }
+
+    /// The Seatbelt profile of an engine: it writes its own storage, its scratch folder, the user's
+    /// working folder and the folders the user granted. The rest of the data root stays read-only
+    /// and the credential files are out of reach (ADR-051#sandbox). `proxy_port` is the one way to
+    /// the network.
+    fn fence_profile(&self, prepared: &Prepared, proxy_port: Option<u16>) -> Result<String, StartFailure> {
+        let refused = |_| StartFailure::clean("engine-fence-refused");
+        let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
+        let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().map_err(refused)?;
+        writable_roots.push(prepared.workspace.clone());
+        writable_roots.extend(granted_write_locations(&self.policy));
+        let credentials = self.layout.path(LayoutKey::Credentials);
+        let credentials = credentials.strip_prefix(self.layout.root()).unwrap_or(credentials);
+        let credentials = text(&Path::new(prepared.data_root.as_str()).join(credentials))?;
+        let spec = FencePolicySpec {
+            writable_roots,
+            engine_storage: prepared.storage.clone(),
+            scratch: prepared.scratch.clone(),
+            protected: Vec::new(),
+            desktop_data_root: Some(prepared.data_root.clone()),
+            credential_stores: vec![FenceTarget::Subtree(credentials)],
+            loopback_egress_proxy_port: proxy_port,
+            unix_sockets: Vec::new(),
+        };
+        let profile = compile_seatbelt_profile(&spec).map_err(|_| StartFailure::clean("engine-fence-refused"))?;
+        Ok(profile.text)
+    }
+
+    fn bootstrap(
+        &self,
+        purpose: EnginePurpose,
+        prepared: &Prepared,
+        proxy_port: Option<u16>,
+    ) -> Result<BootstrapInput, StartFailure> {
+        let at = |key| text(self.layout.path(key));
+        let install = &self.config.install;
+        let ext = install.ext_plugin.as_ref().map(|ext| -> Result<ExtPluginPaths, StartFailure> {
+            Ok(ExtPluginPaths { plugin: text(ext)?, bundled_manifest: text(&ext.join("bundled-tools.json"))? })
+        });
+        Ok(BootstrapInput {
+            purpose,
+            paths: BootstrapPaths {
+                user_data: text(self.layout.root())?,
+                global_root: text(self.layout.root())?,
+                runtime_snapshot: Some(at(LayoutKey::RuntimeSnapshot)?),
+                user_config: Some(at(LayoutKey::Config)?),
+                initial_directory: prepared.workspace.as_str().to_owned(),
+                engine_storage: self.storage.for_purpose(purpose).clone(),
+                standalone_config_directory: text(&prepared.home.join(STANDALONE_CONFIG))?,
+                ext: ext.transpose()?,
+                office_mcp_manifest: text(&install.office_manifest)?,
+            },
+            registry_channel: None,
+            filewatcher: true,
+            platform: PlatformBootstrap {
+                credential_file: text(&self.layout.path(LayoutKey::Secrets).join("CODEPUPPY_API_KEY"))?,
+                model_proxy_base_url: None,
+                direct_model_proxy_base_url: None,
+                route_file: None,
+                default_model_override: None,
+            },
+            web_search_kill_switch: false,
+            factory_skill_dirs: Vec::new(),
+            policy_account: None,
+            permission_ask_timeout_ms: None,
+            egress_proxy_port: proxy_port,
+            switches: BootstrapSwitches::default(),
+            // The supervisor's own to fill in.
+            sidecar_generation: None,
+            model_timeouts: None,
+            memory_inject_disabled: false,
+        })
+    }
+
+    /// Everything the engine for `start` is started with. The engine never runs without its fence
+    /// where there is one, and is told of the same proxy port that fence lets it reach.
+    pub fn spec(&self, start: &EngineStart) -> Result<ManagedEngineSpec, StartFailure> {
+        let install = &self.config.install;
+        if !install.is_materialized() {
+            return Err(StartFailure::clean("engine-not-installed"));
+        }
+        let prepared = self.prepare(start.purpose)?;
+        let proxy_port = match self.egress.get() {
+            Some(egress) => egress.port_for(start)?,
+            None => None,
+        };
+        let (seatbelt_profile, fence_runtime) = if host_target() == HostTarget::MacOs {
+            let runtime = FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new())
+                .map_err(|_| StartFailure::clean("engine-fence-refused"))?;
+            (Some(self.fence_profile(&prepared, proxy_port)?), Some(runtime))
+        } else {
+            (None, None)
+        };
+        Ok(ManagedEngineSpec {
+            runtime: install.runtime.clone(),
+            entry: install.entry.clone(),
+            working_directory: prepared.scratch.as_str().into(),
+            generation: start.generation,
+            account_epoch: start.account_epoch,
+            bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port)?,
+            package_manager_environment: PackageManagerEnvironment::default(),
+            credentials: CredentialsTable::default(),
+            fence_required: true,
+            seatbelt_profile,
+            fence_runtime,
+            default_directory: Some(prepared.workspace),
+            timeouts: ClientTimeouts::DEFAULT,
+            limits: self.config.limits,
+            home: prepared.home,
+        })
+    }
+
+    /// Starts `spec` and ends the start as soon as nobody waits for it any more.
+    fn start_unless_cancelled(
+        &self,
+        spec: &ManagedEngineSpec,
+        start: &EngineStart,
+    ) -> Result<StartedEngine, StartFailure> {
+        let ended = thread::scope(|scope| {
+            let starting = scope.spawn(|| self.supervisor.start(spec));
+            while !starting.is_finished() {
+                if start.cancel.is_cancelled() {
+                    self.supervisor.stop_generation(start.purpose, start.generation, self.config.limits.drain);
+                }
+                thread::sleep(CANCEL_POLL);
+            }
+            starting.join()
+        });
+        let code = match ended {
+            Ok(Ok(started)) => return Ok(started),
+            Ok(Err(failure)) => failure_code(&failure.cause),
+            Err(_) => "engine-start-broke",
+        };
+        // The supervisor ended the process; one it could not confirm gone is said to be left.
+        let left = self.process(start.purpose).is_some_and(|process| process.generation() == start.generation);
+        Err(if left { StartFailure::with_leftovers(code) } else { StartFailure::clean(code) })
+    }
+}
+
+/// The one event stream of a connection and the reads beside it. Ending the connection, which every
+/// stop does, ends the thread that reads the stream.
+struct LiveConnection {
+    connection: EngineConnectionHandle,
+    events: Option<EngineEventStream>,
+}
+
+impl EngineLivePort for LiveConnection {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        self.events.as_ref()?.recv_timeout(Duration::ZERO)
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.connection.fetch_history_snapshot(session)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        self.connection.fetch_pending_approvals(session)
+    }
+}
+
+impl EngineActivatorPort for ManagedEngineActivator {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        let spec = self.spec(start)?;
+        let StartedEngine { connection, events, .. } = self.start_unless_cancelled(&spec, start)?;
+        // Automation runs are looked up, never followed: a queue nobody reads would only fill up.
+        let events = (start.purpose == EnginePurpose::Interactive).then_some(events);
+        let live = Arc::new(LiveConnection { connection: connection.clone(), events });
+        let connection = Arc::new(connection);
+        let registration =
+            LiveEngineRegistrationSource::new(connection.as_ref().clone(), spec.default_directory.clone())
+                .with_models_file(&self.layout);
+        let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
+        lock(&self.running).insert(instance, (start.purpose, start.generation));
+        Ok(EngineRuntimePorts {
+            instance,
+            generation: start.generation,
+            prompts: connection.clone(),
+            control: connection.clone(),
+            approvals: connection.clone(),
+            registration: Arc::new(registration),
+            automation: connection,
+            live,
+        })
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+        let known = lock(&self.running).get(&instance).copied();
+        let Some((purpose, generation)) = known else { return StopReport::Released };
+        let within = Duration::from_millis(u64::from(within_ms));
+        // An engine that is not the supervisor's any more was replaced, and stopped for that.
+        let stopped = self.supervisor.stop_generation(purpose, generation, within);
+        if stopped.is_none_or(|report| report.is_released()) {
+            lock(&self.running).remove(&instance);
+            StopReport::Released
+        } else {
+            StopReport::Unconfirmed
+        }
+    }
+
+    /// Never asked of a managed engine; there is no connection to someone else's here.
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        lock(&self.running).remove(&instance);
+    }
+
+    fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+        *lock(&self.desk.watcher) = Some(watcher);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        // The composition hands them over once.
+        self.egress.set(egress).ok();
+    }
+}

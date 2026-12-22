@@ -1,0 +1,775 @@
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AutomationId, AutomationRunId, EngineGeneration, EnginePurpose, PartId, PreviewResourceRef,
+    ServerConnectionKey, ServerEndpoint, ServerOwner, StagedPromptRef, TurnId, WorkspaceId, WslPathMapping,
+};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+use codepuppy_contracts::models::ReasoningVariantId;
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_session::{MediaKind, PrefetchKey};
+use codepuppy_storage::resolve_data_layout;
+
+use super::*;
+use crate::client::ClientTimeouts;
+use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnections};
+use crate::test_support::{LoopbackServer, Reply, Request, error};
+
+// Statuses and bodies below are the ones the in-tree engine (2.2.5) answered when probed.
+
+const QUICK: ClientTimeouts = ClientTimeouts {
+    connect: Duration::from_millis(500),
+    write: Duration::from_millis(500),
+    answer: Duration::from_millis(250),
+    stream_idle: Duration::from_secs(5),
+};
+
+fn spec(url: &str, owner: ServerOwner) -> ConnectionSpec {
+    let identity = ConnectionIdentity {
+        key: ServerConnectionKey {
+            endpoint: ServerEndpoint::new(url).unwrap(),
+            owner,
+            generation: EngineGeneration::new(4),
+        },
+        account_epoch: AccountEpoch::new(2),
+        purpose: EnginePurpose::Interactive,
+    };
+    ConnectionSpec { timeouts: QUICK, ..ConnectionSpec::new(identity, None) }
+}
+
+/// A connection and the authority that keeps it open.
+struct Connected {
+    connections: EngineConnections,
+    handle: EngineConnectionHandle,
+}
+
+impl std::ops::Deref for Connected {
+    type Target = EngineConnectionHandle;
+    fn deref(&self) -> &EngineConnectionHandle {
+        &self.handle
+    }
+}
+
+fn connect(spec: ConnectionSpec) -> Connected {
+    let connections = EngineConnections::new();
+    let handle = connections.open(spec).unwrap();
+    Connected { connections, handle }
+}
+
+fn external(server: &LoopbackServer) -> Connected {
+    connect(spec(&server.url(), ServerOwner::External))
+}
+
+fn ok(data: Value) -> Reply {
+    Reply::Json(200, json!({ "data": data }))
+}
+
+fn no_content() -> Reply {
+    Reply::Json(204, Value::Null)
+}
+
+/// The engine's answer to an admitted prompt: the queued item.
+fn admitted(request: &Request) -> Reply {
+    let body = request.json();
+    ok(json!({ "id": body["id"], "sessionID": "ses_1", "type": "user", "time": { "created": 1 },
+        "payload": { "text": body["text"], "metadata": body["metadata"] }, "delivery": body["delivery"] }))
+}
+
+fn submission() -> PromptSubmissionSnapshot {
+    PromptSubmissionSnapshot {
+        message_id: MessageId::new("msg_1").unwrap(),
+        session_id: Some(SessionId::new("ses_1").unwrap()),
+        directory: CanonicalDirectory::new("/work/repo").unwrap(),
+        delivery: PromptDelivery::Queue,
+        text: String::from("fix it"),
+        parts: Vec::new(),
+        agent: None,
+        model: None,
+        variant: None,
+    }
+}
+
+fn definite(error: DefiniteSendError) -> PromptAdmission {
+    PromptAdmission::Rejected { failure: SendFailure::definite(error) }
+}
+
+/// A server that has session `ses_1` and answers prompts with `prompt`.
+fn prompting(prompt: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
+    LoopbackServer::start(move |request| match request.line().as_str() {
+        "GET /api/session/ses_1" => ok(json!({ "id": "ses_1" })),
+        "POST /api/session/ses_1/prompt" => prompt(request),
+        _ => error(404, "MessageNotFoundError"),
+    })
+}
+
+fn count(server: &LoopbackServer, line: &str) -> usize {
+    server.lines().iter().filter(|known| known.as_str() == line).count()
+}
+
+// ── sending ─────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_new_session_is_created_and_configured_before_its_one_prompt() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1" => error(404, "SessionNotFoundError"),
+        "POST /api/session" => ok(json!({ "id": "ses_1", "location": { "directory": "/work/repo" } })),
+        "POST /api/session/ses_1/prompt" => admitted(request),
+        _ => no_content(),
+    });
+    let submission = PromptSubmissionSnapshot {
+        parts: vec![
+            PromptPartSnapshotV1::File {
+                mime: String::from("image/png"),
+                url: String::from("data:image/png;base64,AA=="),
+                filename: Some(String::from("a.png")),
+            },
+            PromptPartSnapshotV1::Text { text: String::from("transcript") },
+        ],
+        agent: Some(String::from("plan")),
+        model: Some(EngineModelRef {
+            provider_id: ProviderId::new("codepuppy").unwrap(),
+            model_id: ModelId::new("claude-opus-5-5").unwrap(),
+        }),
+        variant: Some(ReasoningVariantId::new("high").unwrap()),
+        delivery: PromptDelivery::Steer,
+        ..submission()
+    };
+    assert_eq!(external(&server).submit(&submission), PromptAdmission::Admitted);
+    let requests = server.requests();
+    let lines: Vec<_> = requests.iter().map(Request::line).collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /api/session/ses_1",
+            "POST /api/session",
+            "POST /api/session/ses_1/agent",
+            "POST /api/session/ses_1/model",
+            "POST /api/session/ses_1/prompt",
+        ]
+    );
+    assert_eq!(requests[1].json(), json!({ "id": "ses_1", "location": { "directory": "/work/repo" } }));
+    assert_eq!(requests[2].json(), json!({ "agent": "plan" }));
+    let model = json!({ "providerID": "codepuppy", "id": "claude-opus-5-5", "variant": "high" });
+    assert_eq!(requests[3].json(), json!({ "model": model }));
+    assert_eq!(
+        requests[4].json(),
+        json!({ "id": "msg_1", "text": "fix it\ntranscript", "delivery": "steer",
+            "files": [{ "uri": "data:image/png;base64,AA==", "name": "a.png" }] })
+    );
+}
+
+#[test]
+fn a_selection_already_in_force_is_not_repeated_and_a_failed_one_sends_no_prompt() {
+    let selected = PromptSubmissionSnapshot {
+        agent: Some(String::from("build")),
+        model: Some(EngineModelRef {
+            provider_id: ProviderId::new("p").unwrap(),
+            model_id: ModelId::new("m").unwrap(),
+        }),
+        ..submission()
+    };
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1" => {
+            ok(json!({ "id": "ses_1", "agent": "build", "model": { "id": "m", "providerID": "p" } }))
+        }
+        _ => admitted(request),
+    });
+    assert_eq!(external(&server).submit(&selected), PromptAdmission::Admitted);
+    assert_eq!(server.lines(), ["GET /api/session/ses_1", "POST /api/session/ses_1/prompt"]);
+
+    for (reply, expected) in [
+        (400, DefiniteSendError::SelectionFailed),
+        (500, DefiniteSendError::SelectionFailed),
+        (404, DefiniteSendError::SessionNotFound),
+    ] {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1" })),
+            _ => error(reply, "SessionNotFoundError"),
+        });
+        assert_eq!(external(&server).submit(&selected), definite(expected), "{reply}");
+        assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 0);
+    }
+}
+
+#[test]
+fn a_session_that_was_deleted_is_not_created_again() {
+    let gone = std::sync::atomic::AtomicBool::new(false);
+    let server = LoopbackServer::start(move |request| match request.line().as_str() {
+        "GET /api/session/ses_1" if gone.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+            error(404, "SessionNotFoundError")
+        }
+        "GET /api/session/ses_1" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let engine = external(&server);
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    assert_eq!(engine.submit(&submission()), definite(DefiniteSendError::SessionNotFound));
+    assert_eq!(count(&server, "POST /api/session"), 0);
+    assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 1);
+}
+
+#[test]
+fn a_refusal_the_engine_stated_is_definite() {
+    for (status, tag, expected) in [
+        (400, "InvalidRequestError", DefiniteSendError::InvalidRequest),
+        (404, "SessionNotFoundError", DefiniteSendError::SessionNotFound),
+        (404, "RouteNotFound", DefiniteSendError::InvalidRequest),
+        (409, "ConflictError", DefiniteSendError::Conflict),
+        (413, "PayloadTooLarge", DefiniteSendError::InvalidRequest),
+    ] {
+        let server = prompting(move |_| error(status, tag));
+        assert_eq!(external(&server).submit(&submission()), definite(expected), "{status} {tag}");
+        assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 1);
+    }
+    // For an id it already has the engine returns what it has, not what was sent.
+    let server = prompting(|_| ok(json!({ "id": "msg_1", "payload": { "text": "something else" } })));
+    assert_eq!(external(&server).submit(&submission()), definite(DefiniteSendError::Conflict));
+}
+
+#[test]
+fn an_unanswered_prompt_is_ambiguous_and_only_ever_looked_up() {
+    type Prompt = fn(&Request) -> Reply;
+    let unanswered: [(Prompt, AmbiguousCause); 6] = [
+        (|_| Reply::Drop, AmbiguousCause::Transport),
+        (|_| Reply::Hang, AmbiguousCause::Timeout),
+        (|_| error(500, "UnknownError"), AmbiguousCause::ServerError),
+        (|_| Reply::Json(302, Value::Null), AmbiguousCause::ServerError),
+        (|_| ok(json!({ "id": "msg_other", "payload": { "text": "fix it" } })), AmbiguousCause::ServerError),
+        (|_| Reply::Json(200, json!("proxy page")), AmbiguousCause::ServerError),
+    ];
+    for (prompt, cause) in unanswered {
+        let server = prompting(prompt);
+        let engine = external(&server);
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Rejected { failure });
+        let sent = server.lines().len();
+        engine.probe_admitted(&SessionId::new("ses_1").unwrap(), &MessageId::new("msg_1").unwrap());
+        assert_eq!(count(&server, "POST /api/session/ses_1/prompt"), 1, "never sent again");
+        assert!(server.lines()[sent..].iter().all(|line| line.starts_with("GET ")), "{:?}", server.lines());
+    }
+}
+
+#[test]
+fn nothing_is_sent_once_the_connection_is_closed_or_when_no_engine_listens() {
+    let server = prompting(admitted);
+    let engine = external(&server);
+    engine.connections.disconnect(&engine.handle, Duration::ZERO);
+    assert_eq!(engine.submit(&submission()), definite(DefiniteSendError::Conflict));
+    let staged = staged();
+    assert!(matches!(engine.steer(&staged), Err(MutationFailure::Definite { .. })));
+    assert_eq!(engine.control(&interrupt()), Err(ControlFailure::EngineOffline));
+    assert!(server.lines().is_empty());
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let away = connect(spec(&format!("http://127.0.0.1:{port}"), ServerOwner::External));
+    assert_eq!(away.submit(&submission()), definite(DefiniteSendError::Conflict));
+    assert_eq!(away.control(&interrupt()), Err(ControlFailure::EngineOffline));
+    let session = SessionId::new("ses_1").unwrap();
+    assert_eq!(away.probe_admitted(&session, &staged.message_id), ReconcileOutcome::StillUnknown);
+}
+
+#[test]
+fn a_wsl_engine_receives_its_own_paths_or_nothing() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "GET /api/session/ses_1" => error(404, "SessionNotFoundError"),
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let mut spec = spec(&server.url(), ServerOwner::Wsl { distro: String::from("Ubuntu") });
+    let mapping = |distro: &str, linux: &str, host: &str| WslPathMapping {
+        distro: distro.to_owned(),
+        linux_path: linux.to_owned(),
+        host_path: CanonicalDirectory::new(host).unwrap(),
+    };
+    spec.path_mappings = vec![mapping("Ubuntu", "/mnt/c", r"C:\"), mapping("Debian", "/mnt/d", r"D:\")];
+    let engine = connect(spec);
+    let within = |directory: &str, file: &str| PromptSubmissionSnapshot {
+        directory: CanonicalDirectory::new(directory).unwrap(),
+        parts: vec![PromptPartSnapshotV1::File { mime: String::new(), url: file.to_owned(), filename: None }],
+        ..submission()
+    };
+    let refused = definite(DefiniteSendError::InvalidRequest);
+    assert_eq!(engine.submit(&within(r"C:\repo", "file:///E:/x.png")), refused, "an unmapped file");
+    assert!(server.lines().is_empty());
+    assert_eq!(engine.submit(&within(r"D:\repo", "file:///C:/x.png")), refused, "another distribution");
+    assert_eq!(engine.submit(&within(r"E:\repo", "file:///C:/x.png")), refused, "an unmapped directory");
+    assert!(server.lines().is_empty(), "refused before the session is even looked at");
+    assert_eq!(engine.submit(&within(r"C:\repo", "file:///C:/x.png")), PromptAdmission::Admitted);
+    let requests = server.requests();
+    assert_eq!(requests[1].json()["location"]["directory"], "/mnt/c/repo");
+    assert_eq!(requests[2].json()["files"], json!([{ "uri": "file:///mnt/c/x.png" }]));
+}
+
+#[test]
+fn a_prompt_only_reaches_a_session_of_its_own_directory() {
+    let wsl = || ServerOwner::Wsl { distro: String::from("Ubuntu") };
+    // Whose engine, the directory of the prompt, what the engine reports, and whether they agree.
+    let cases = [
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/other" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo/nested" }), false),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo" }), true),
+        (ServerOwner::External, "/work/repo", json!({ "directory": "/work/repo/" }), true),
+        (ServerOwner::External, r"C:\work\repo", json!({ "directory": "c:/work/repo" }), true),
+        (ServerOwner::External, r"C:\work\repo", json!({ "directory": r"D:\work\repo" }), false),
+        (ServerOwner::External, r"\\host\share\repo", json!({ "directory": r"\\HOST\Share\repo" }), true),
+        // Sessions of an earlier version may carry no directory.
+        (ServerOwner::External, "/work/repo", json!({ "directory": "" }), true),
+        (ServerOwner::External, "/work/repo", Value::Null, true),
+        // The engine of a distribution names its own directories, not the desktop's.
+        (wsl(), r"C:\repo", json!({ "directory": "/mnt/c/repo" }), true),
+        (wsl(), r"C:\repo", json!({ "directory": "/mnt/c/other" }), false),
+    ];
+    for (owner, directory, location, agree) in cases {
+        let named = format!("{directory} in {location}");
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "location": location })),
+            "POST /api/session/ses_1/prompt" => admitted(request),
+            _ => no_content(),
+        });
+        let mut spec = spec(&server.url(), owner);
+        spec.path_mappings = vec![WslPathMapping {
+            distro: String::from("Ubuntu"),
+            linux_path: String::from("/mnt/c"),
+            host_path: CanonicalDirectory::new(r"C:\").unwrap(),
+        }];
+        let prompt = PromptSubmissionSnapshot {
+            directory: CanonicalDirectory::new(directory).unwrap(),
+            agent: Some(String::from("plan")),
+            ..submission()
+        };
+        let expected = if agree { PromptAdmission::Admitted } else { definite(DefiniteSendError::InvalidRequest) };
+        assert_eq!(connect(spec).submit(&prompt), expected, "{named}");
+        let mut requests = vec!["GET /api/session/ses_1"];
+        if agree {
+            requests.extend(["POST /api/session/ses_1/agent", "POST /api/session/ses_1/prompt"]);
+        }
+        assert_eq!(server.lines(), requests, "{named}");
+    }
+}
+
+#[test]
+fn a_session_that_gave_no_answer_leaves_the_prompt_unsent_and_unconfirmed() {
+    // An earlier attempt under this id may have been admitted, which only a probe can tell.
+    let silent: [(fn() -> Reply, AmbiguousCause); 2] =
+        [(|| Reply::Drop, AmbiguousCause::Transport), (|| Reply::Hang, AmbiguousCause::Timeout)];
+    for (reply, cause) in silent {
+        let server = LoopbackServer::start(move |_| reply());
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(external(&server).submit(&submission()), PromptAdmission::Rejected { failure });
+        assert_eq!(server.lines(), ["GET /api/session/ses_1"]);
+    }
+}
+
+// ── reconciling ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_probe_finds_a_prompt_wherever_it_is_and_never_guesses() {
+    let message = "GET /api/session/ses_1/message/msg_1";
+    let inbox = "GET /api/session/ses_1/inbox";
+    let probe = |answers: Vec<Reply>| {
+        let answers = Mutex::new(answers.into_iter());
+        let server = LoopbackServer::start(move |_| answers.lock().unwrap().next().unwrap_or(Reply::Drop));
+        let found =
+            external(&server).probe_admitted(&SessionId::new("ses_1").unwrap(), &MessageId::new("msg_1").unwrap());
+        (found, server.lines())
+    };
+    let missing = || error(404, "MessageNotFoundError");
+    let queued = |id: &str| ok(json!([{ "id": id, "type": "user", "payload": { "text": "" }, "delivery": "queue" }]));
+
+    let (found, lines) = probe(vec![ok(json!({ "id": "msg_1", "type": "user" }))]);
+    assert_eq!((found, lines.as_slice()), (ReconcileOutcome::Accepted, [message.to_owned()].as_slice()));
+    let (found, lines) = probe(vec![missing(), queued("msg_1")]);
+    assert_eq!((found, lines), (ReconcileOutcome::Accepted, vec![message.to_owned(), inbox.to_owned()]));
+    let (found, lines) = probe(vec![missing(), queued("msg_2"), ok(json!({ "id": "msg_1" }))]);
+    assert_eq!(found, ReconcileOutcome::Accepted, "delivered between the two reads");
+    assert_eq!(lines, [message, inbox, message]);
+    assert_eq!(probe(vec![missing(), ok(json!([])), missing()]).0, ReconcileOutcome::Absent);
+    assert_eq!(probe(vec![error(404, "SessionNotFoundError")]).0, ReconcileOutcome::Absent);
+
+    for (index, unanswered) in [
+        vec![Reply::Drop],
+        vec![missing(), Reply::Drop],
+        vec![missing(), ok(json!([])), Reply::Drop],
+        vec![error(401, "UnauthorizedError")],
+        vec![error(404, "RouteNotFound")],
+        vec![missing(), ok(json!("no list"))],
+        // An answer that does not name this message of this session says nothing about it.
+        vec![Reply::Json(200, json!({}))],
+        vec![Reply::Json(200, json!("proxy page"))],
+        vec![Reply::Raw(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n{\"data\":".to_vec())],
+        vec![ok(json!({}))],
+        vec![ok(json!([{ "id": "msg_1" }]))],
+        vec![ok(json!({ "id": 1 }))],
+        vec![ok(json!({ "id": "msg_2" }))],
+        vec![ok(json!({ "id": "msg_1", "sessionID": "ses_2" }))],
+        vec![ok(json!({ "id": "msg_1", "sessionId": "ses_2" }))],
+        vec![missing(), ok(json!([{ "id": "msg_1", "sessionID": "ses_2" }]))],
+        vec![missing(), ok(json!([])), ok(json!({ "id": "msg_2" }))],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(probe(unanswered).0, ReconcileOutcome::StillUnknown, "answers {index}");
+    }
+    for named in [json!({ "id": "msg_1", "sessionID": "ses_1" }), json!({ "id": "msg_1", "sessionId": "ses_1" })] {
+        assert_eq!(probe(vec![ok(named)]).0, ReconcileOutcome::Accepted);
+    }
+}
+
+// ── controls ────────────────────────────────────────────────────────────────────────────────
+
+fn interrupt() -> EngineControl {
+    EngineControl::Interrupt { session: SessionId::new("ses_1").unwrap(), turn: None }
+}
+
+#[test]
+fn controls_reach_their_routes_and_report_what_became_of_them() {
+    let session = SessionId::new("ses_1").unwrap();
+    let item = InboxItemId::new("msg_1").unwrap();
+    let steer =
+        EngineControl::SetDelivery { session: session.clone(), item: item.clone(), delivery: PromptDelivery::Steer };
+    let cancel = EngineControl::CancelQueued { session, item };
+    let server = LoopbackServer::start(|_| no_content());
+    let engine = external(&server);
+    for control in [&interrupt(), &steer, &cancel] {
+        assert_eq!(engine.control(control), Ok(()));
+    }
+    assert_eq!(
+        server.lines(),
+        [
+            "POST /api/session/ses_1/interrupt",
+            "PATCH /api/session/ses_1/inbox/msg_1",
+            "DELETE /api/session/ses_1/inbox/msg_1",
+        ]
+    );
+    assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
+
+    let outcome = |control: &EngineControl, reply: fn() -> Reply| {
+        let server = LoopbackServer::start(move |_| reply());
+        let result = external(&server).control(control);
+        assert_eq!(server.lines().len(), 1, "sent once");
+        result
+    };
+    let conflict = || error(409, "ConflictError");
+    let gone = || error(404, "SessionNotFoundError");
+    assert_eq!(outcome(&steer, conflict), Err(ControlFailure::Refused), "no longer queued");
+    assert_eq!(outcome(&steer, gone), Err(ControlFailure::Refused));
+    assert_eq!(outcome(&cancel, gone), Ok(()), "nothing is queued in a session that is gone");
+    assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
+    assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
+    assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
+}
+
+#[test]
+fn a_transcript_request_is_refused_without_reaching_the_engine() {
+    let server = LoopbackServer::start(|_| no_content());
+    let engine = external(&server);
+    let key = PrefetchKey { workspace: WorkspaceId::new("ws").unwrap(), digest: Sha256Digest::hash_bytes(b"clip") };
+    let start =
+        EngineControl::StartTranscript { key: key.clone(), kind: MediaKind::Audio, url: String::from("file:///a.m4a") };
+    let cancel = EngineControl::CancelTranscript { key, job: None };
+    assert_eq!(engine.control(&start), Err(ControlFailure::Refused));
+    assert_eq!(engine.control(&cancel), Err(ControlFailure::Refused));
+    engine.connections.disconnect(&engine.handle, Duration::ZERO);
+    assert_eq!(engine.control(&start), Err(ControlFailure::EngineOffline));
+    assert!(server.lines().is_empty());
+}
+
+// ── approvals ───────────────────────────────────────────────────────────────────────────────
+
+/// A session waiting for two approvals, whose replies are answered with `reply`.
+fn asking(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
+    LoopbackServer::start(move |request| match request.line().as_str() {
+        "GET /api/session/ses_1" => ok(json!({ "location": { "directory": "/work" } })),
+        "GET /api/session/ses_1/permission" => ok(json!([
+            { "id": "per_1", "sessionID": "ses_1", "action": "shell", "resources": ["ls"] },
+            { "id": "per_2", "sessionID": "ses_1", "action": "shell", "resources": ["rm"] },
+        ])),
+        _ => reply(request),
+    })
+}
+
+fn approval(id: &str) -> ApprovalRequestId {
+    ApprovalRequestId::new(id).unwrap()
+}
+
+#[test]
+fn an_approval_is_answered_once_and_never_for_good() {
+    let server = asking(|_| no_content());
+    let engine = external(&server);
+    let session = SessionId::new("ses_1").unwrap();
+    assert_eq!(engine.fetch_pending_approvals(&session).unwrap().len(), 2);
+    assert_eq!(engine.reply_once(&approval("per_1"), &engine.fence()), Ok(()));
+    assert_eq!(engine.reply_reject(&approval("per_2"), &engine.fence()), Ok(()));
+    let replies: Vec<_> =
+        server.requests().iter().filter(|request| request.method == "POST").map(|r| (r.line(), r.json())).collect();
+    let route = |id: &str| format!("POST /api/session/ses_1/permission/{id}/reply");
+    assert_eq!(
+        replies,
+        [(route("per_1"), json!({ "decision": "once" })), (route("per_2"), json!({ "decision": "reject" }))]
+    );
+    let unknown = Err(MutationFailure::definite(PermissionError::UnknownRequest));
+    assert_eq!(engine.reply_once(&approval("per_1"), &engine.fence()), unknown, "already answered");
+    assert_eq!(server.requests().iter().filter(|request| request.method == "POST").count(), 2);
+}
+
+#[test]
+fn a_reply_under_another_account_or_generation_never_leaves() {
+    let server = asking(|_| no_content());
+    let engine = external(&server);
+    engine.fetch_pending_approvals(&SessionId::new("ses_1").unwrap()).unwrap();
+    let before = server.lines().len();
+    let fence = engine.fence();
+    let stale = [
+        EpochFence { engine_generation: EngineGeneration::new(3), ..fence.clone() },
+        EpochFence { account_epoch: AccountEpoch::new(1), ..fence.clone() },
+    ];
+    for old in &stale {
+        let refused = Err(MutationFailure::definite(PermissionError::StaleFence));
+        assert_eq!(engine.reply_once(&approval("per_1"), old), refused);
+        assert_eq!(engine.reply_reject(&approval("per_1"), old), refused);
+    }
+    assert_eq!(server.lines().len(), before);
+    let elsewhere = EpochFence { workspace_id: Some(WorkspaceId::new("ws").unwrap()), ..fence };
+    assert_eq!(engine.reply_once(&approval("per_1"), &elsewhere), Ok(()), "the workspace is the domain's to check");
+}
+
+#[test]
+fn an_unanswered_reply_stays_open_for_reconciliation() {
+    type Answer = fn(&Request) -> Reply;
+    let ambiguous = |cause| MutationFailure::Ambiguous { correlation_id: String::from("per_1"), cause };
+    let cases: [(Answer, MutationFailure<PermissionError>); 5] = [
+        (|_| Reply::Drop, ambiguous(AmbiguousCause::Transport)),
+        (|_| Reply::Hang, ambiguous(AmbiguousCause::Timeout)),
+        (|_| error(500, "UnknownError"), ambiguous(AmbiguousCause::ServerError)),
+        (|_| error(400, "InvalidRequestError"), MutationFailure::definite(PermissionError::ReplyRefused)),
+        (|_| error(404, "PermissionNotFoundError"), MutationFailure::definite(PermissionError::UnknownRequest)),
+    ];
+    for (answer, expected) in cases {
+        let server = asking(answer);
+        let engine = external(&server);
+        engine.fetch_pending_approvals(&SessionId::new("ses_1").unwrap()).unwrap();
+        assert_eq!(engine.reply_once(&approval("per_1"), &engine.fence()), Err(expected));
+        assert_eq!(count(&server, "POST /api/session/ses_1/permission/per_1/reply"), 1);
+    }
+}
+
+// ── registration ────────────────────────────────────────────────────────────────────────────
+
+fn models(references: &[(&str, &str)]) -> EngineModelFacts {
+    let reference = |(provider, model): &(&str, &str)| EngineModelRef {
+        provider_id: ProviderId::new(*provider).unwrap(),
+        model_id: ModelId::new(*model).unwrap(),
+    };
+    EngineModelFacts::Ready(references.iter().map(reference).collect())
+}
+
+#[test]
+fn registered_models_are_read_live_and_tagged_with_the_connected_generation() {
+    let server = LoopbackServer::start(|_| {
+        ok(json!([
+            { "id": "z", "providerID": "codepuppy", "modelID": "native-z", "enabled": true },
+            { "id": "a", "providerID": "codepuppy", "modelID": "a", "enabled": true },
+            { "id": "a", "providerID": "byok", "modelID": "a", "enabled": true },
+        ]))
+    });
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/a b").unwrap();
+    let source = LiveEngineRegistrationSource::new(engine.handle.clone(), Some(directory));
+    let expected = EngineModelsSnapshot {
+        generation: EngineGeneration::new(4),
+        facts: models(&[("byok", "a"), ("codepuppy", "a"), ("codepuppy", "z")]),
+    };
+    assert_eq!(source.snapshot(), Ok(expected));
+    assert_eq!(server.lines(), ["GET /api/model?location%5Bdirectory%5D=%2Fwork%2Fa%20b"]);
+    engine.connections.disconnect(&engine.handle, Duration::ZERO);
+    assert_eq!(source.snapshot(), Err(CatalogError::Stale), "a retired engine registers nothing any more");
+}
+
+#[test]
+fn the_models_file_answers_only_for_a_running_engine_that_does_not() {
+    let root = std::env::temp_dir().join(format!("cp-engine-ports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() };
+    let layout = resolve_data_layout(&layout).unwrap();
+    let file = layout.path(LayoutKey::EngineModels);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, r#"{ "codepuppy": { "models": { "m": {} } } }"#).unwrap();
+
+    let failing = LoopbackServer::start(|_| error(500, "UnknownError"));
+    let engine = external(&failing);
+    let source = LiveEngineRegistrationSource::new(engine.handle.clone(), None);
+    assert_eq!(source.snapshot(), Err(CatalogError::Unavailable));
+    let snapshot = source.with_models_file(&layout).snapshot().unwrap();
+    assert_eq!((snapshot.generation, snapshot.facts), (EngineGeneration::new(4), models(&[("codepuppy", "m")])));
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let away = connect(spec(&format!("http://127.0.0.1:{port}"), ServerOwner::External));
+    let source = LiveEngineRegistrationSource::new(away.handle.clone(), None).with_models_file(&layout);
+    assert_eq!(source.snapshot().unwrap().facts, EngineModelFacts::NotReady, "no engine runs yet");
+
+    let foreign = LoopbackServer::start(|_| ok(json!([{ "id": "m" }])));
+    let source = LiveEngineRegistrationSource::new(external(&foreign).handle.clone(), None);
+    assert_eq!(source.snapshot(), Err(CatalogError::Stale), "its registry is gone");
+    let engine = external(&foreign);
+    let source = LiveEngineRegistrationSource::new(engine.handle.clone(), None).with_models_file(&layout);
+    assert_eq!(source.snapshot(), Err(CatalogError::Invalid), "a wrong answer is not covered up");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// ── automation ──────────────────────────────────────────────────────────────────────────────
+
+fn staged() -> StagedPromptRef {
+    StagedPromptRef {
+        run_id: AutomationRunId::new("run_1").unwrap(),
+        session_id: SessionId::new("ses_1").unwrap(),
+        message_id: MessageId::new("msg_1").unwrap(),
+    }
+}
+
+#[test]
+fn staging_queues_the_prompt_once_without_resuming_the_session() {
+    let server = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => admitted(request),
+    });
+    let mut spec = spec(&server.url(), ServerOwner::External);
+    spec.default_directory = Some(CanonicalDirectory::new("/automations").unwrap());
+    let request = StageRequest {
+        staged: staged(),
+        automation: AutomationId::new("daily").unwrap(),
+        prompt: String::from("summarise"),
+        delivery: PromptDelivery::Queue,
+        resume: false,
+    };
+    assert_eq!(connect(spec).stage(&request), Ok(()));
+    let requests = server.requests();
+    assert_eq!(server.lines(), ["POST /api/session", "POST /api/session/ses_1/prompt"]);
+    assert_eq!(requests[0].json(), json!({ "id": "ses_1", "location": { "directory": "/automations" } }));
+    assert_eq!(
+        requests[1].json(),
+        json!({ "id": "msg_1", "text": "summarise", "delivery": "queue", "resume": false,
+            "metadata": { "codepuppyAutomationRunId": "run_1" } })
+    );
+
+    let dropping = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session" => ok(json!({ "id": "ses_1" })),
+        _ => Reply::Drop,
+    });
+    let ambiguous =
+        MutationFailure::Ambiguous { correlation_id: String::from("msg_1"), cause: AmbiguousCause::Transport };
+    assert_eq!(external(&dropping).stage(&request), Err(ambiguous));
+    assert_eq!(count(&dropping, "POST /api/session/ses_1/prompt"), 1);
+
+    let refusing = LoopbackServer::start(|_| Reply::Drop);
+    let refused = Err(MutationFailure::definite(EngineRefusal::Conflict));
+    assert_eq!(external(&refusing).stage(&request), refused, "without a session no prompt was sent");
+    assert_eq!(refusing.lines(), ["POST /api/session"]);
+}
+
+/// Answers lookups of `msg_1` from its place: queued with a delivery, or in `messages` (oldest first).
+fn holding(queued: Option<&'static str>, messages: Vec<Value>) -> impl Fn(&Request) -> Reply + Send + Sync {
+    move |request| match request.target.split('?').next().unwrap() {
+        "/api/session/ses_1/message/msg_1" => {
+            let known = messages.iter().find(|message| message["id"] == "msg_1");
+            known.map_or_else(|| error(404, "MessageNotFoundError"), |message| ok(message.clone()))
+        }
+        "/api/session/ses_1/inbox" => {
+            let item = |delivery| json!({ "id": "msg_1", "type": "user", "payload": {}, "delivery": delivery });
+            ok(queued.map(item).into_iter().collect())
+        }
+        "/api/session/ses_1/message" => {
+            let newest: Vec<_> = messages.iter().rev().cloned().collect();
+            Reply::Json(200, json!({ "data": newest, "cursor": { "previous": null, "next": null } }))
+        }
+        _ => no_content(),
+    }
+}
+
+fn prompt_message() -> Value {
+    json!({ "id": "msg_1", "type": "user", "text": "summarise" })
+}
+
+#[test]
+fn a_staged_run_is_followed_from_the_inbox_to_the_end_of_its_turn() {
+    let probe = |queued, messages| external(&LoopbackServer::start(holding(queued, messages))).probe(&staged());
+    let turn = TurnId::new("msg_1").unwrap();
+    assert_eq!(probe(Some("queue"), Vec::new()), StagedProbe::Pending { delivery: PromptDelivery::Queue });
+    assert_eq!(probe(Some("steer"), Vec::new()), StagedProbe::Pending { delivery: PromptDelivery::Steer });
+    assert_eq!(probe(None, Vec::new()), StagedProbe::Absent);
+
+    let answer = |id: &str, texts: usize| {
+        let mut content = vec![json!({ "type": "reasoning", "text": "hm" })];
+        content.extend((0..texts).map(|index| json!({ "type": "text", "text": format!("{index}") })));
+        json!({ "id": id, "type": "assistant", "content": content })
+    };
+    let idle =
+        |outcome: &str, error: Value| json!({ "id": "msg_9", "type": "idle", "outcome": outcome, "error": error });
+    let earlier = json!({ "id": "msg_0", "type": "idle", "outcome": "failed" });
+    let running = vec![earlier.clone(), prompt_message(), answer("msg_2", 1)];
+    assert_eq!(probe(None, running.clone()), StagedProbe::Running { turn: turn.clone() }, "an older turn's end");
+
+    let finished = |tail: Vec<Value>| match probe(None, running.iter().cloned().chain(tail).collect()) {
+        StagedProbe::Finished { turn: ended, outcome } => {
+            assert_eq!(ended, turn);
+            outcome
+        }
+        other => panic!("{other:?}"),
+    };
+    let report = |message: &str, part: &str| TurnOutcome::Completed {
+        report: PreviewResourceRef::RichBlock {
+            message_id: MessageId::new(message).unwrap(),
+            part_id: PartId::new(part).unwrap(),
+        },
+    };
+    let later = [json!({ "id": "msg_10", "type": "user" }), answer("msg_11", 1), idle("failed", Value::Null)];
+    let mut tail = vec![answer("msg_3", 2), idle("succeeded", Value::Null)];
+    tail.extend(later);
+    assert_eq!(finished(tail), report("msg_3", "msg_3:text:1"), "a later turn is not this run's");
+    assert_eq!(finished(vec![idle("interrupted", Value::Null)]), TurnOutcome::Cancelled);
+    assert_eq!(finished(vec![idle("failed", json!({ "type": "provider.auth" }))]), TurnOutcome::Failed);
+    let filtered = idle("failed", json!({ "type": "provider.content-filter" }));
+    assert_eq!(finished(vec![filtered]), TurnOutcome::BlockedByModeration);
+
+    let unreachable = external(&LoopbackServer::start(|_| Reply::Drop)).probe(&staged());
+    assert_eq!(unreachable, StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+}
+
+#[test]
+fn steering_an_item_that_is_no_longer_queued_is_a_conflict() {
+    let steer = |reply: fn(&Request) -> Reply| {
+        let server = LoopbackServer::start(reply);
+        let result = external(&server).steer(&staged());
+        assert_eq!(server.lines(), ["PATCH /api/session/ses_1/inbox/msg_1"]);
+        assert_eq!(server.requests()[0].json(), json!({ "delivery": "steer" }));
+        result
+    };
+    assert_eq!(steer(|_| no_content()), Ok(()));
+    let conflict = Err(MutationFailure::definite(EngineRefusal::Conflict));
+    assert_eq!(steer(|_| error(409, "ConflictError")), conflict);
+    let missing = Err(MutationFailure::definite(EngineRefusal::SessionNotFound));
+    assert_eq!(steer(|_| error(404, "SessionNotFoundError")), missing);
+    let lost = MutationFailure::Ambiguous { correlation_id: String::from("msg_1"), cause: AmbiguousCause::Timeout };
+    assert_eq!(steer(|_| Reply::Hang), Err(lost));
+}
+
+#[test]
+fn cancelling_withdraws_a_waiting_run_and_interrupts_a_running_one() {
+    let cancel = |queued, messages| {
+        let server = LoopbackServer::start(holding(queued, messages));
+        let result = external(&server).cancel(&staged());
+        let writes: BTreeSet<_> = server.lines().into_iter().filter(|line| !line.starts_with("GET ")).collect();
+        (result, writes)
+    };
+    let withdraw = String::from("DELETE /api/session/ses_1/inbox/msg_1");
+    let interrupt = String::from("POST /api/session/ses_1/interrupt");
+    assert_eq!(cancel(None, Vec::new()), (Ok(()), BTreeSet::from([withdraw.clone()])));
+    let running = vec![prompt_message()];
+    assert_eq!(cancel(None, running), (Ok(()), BTreeSet::from([withdraw.clone(), interrupt])));
+    let still_there = (Err(MutationFailure::definite(EngineRefusal::Conflict)), BTreeSet::from([withdraw]));
+    assert_eq!(cancel(Some("queue"), Vec::new()), still_there, "an accepted request is not proof");
+}

@@ -19,9 +19,6 @@ impl HostCore {
         settings_binding::props(settings, self.models.snapshot(), window)
     }
 
-    /// The in-memory state of a data root that was just emptied: the settings document and the
-    /// engine facts are read again (nothing is there), every typed draft and memory view goes and
-    /// the memory is read again.
     /// Rebuilds every domain after the data root was wiped, from what is on disk now: settings,
     /// models, account (by the caller's publish), cloud, session, permissions, extensions,
     /// workspace, preview and automation. Nothing held from before the clear is written back.
@@ -61,7 +58,7 @@ impl HostCore {
             host.view()
         };
         self.automation.view = view;
-        self.cloud.service = codepuppy_cloud::CloudJobService::load(self.cloud.storage.as_ref());
+        self.cloud.service = Some(codepuppy_cloud::CloudJobService::load(self.cloud.storage.as_ref()));
         self.cloud.consents = codepuppy_cloud::UploadConsentLedger::new();
         self.cloud.recovery = None;
         // Workspace and preview: facts, local listings, terminals and open previews go.

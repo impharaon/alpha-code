@@ -3,18 +3,39 @@
 use super::*;
 
 impl HostCore {
+    /// Opens the page a delivered link asks for in `window`. The folder of a chat link is looked up
+    /// on this thread; one that is not a canonical absolute path changes nothing.
+    pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute) -> LinkOutcome {
+        let folder = match route {
+            DeepLinkRoute::OpenChat { directory: Some(raw), .. } if self.windows.contains_key(&window) => {
+                CanonicalDirectory::new(raw.as_str()).ok().and_then(|directory| self.attach(&directory, window).ok())
+            }
+            _ => None,
+        };
+        self.arrive(window, route, folder)
+    }
+
     /// Opens the page a delivered link asks for in `window`, with what it names selected: the chat's
     /// directory, session and prompt, the Customization Center's channel and package, the automation
-    /// or the settings section.
-    pub(super) fn land(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
-        let Some((surface, section)) = navigation::landing(&route) else {
+    /// or the settings section. `folder` is what the lookup of the link's directory attached the
+    /// window to; a chat link without a directory opens in the window's own folder.
+    pub(super) fn arrive(
+        &mut self,
+        window: WindowId,
+        route: &DeepLinkRoute,
+        folder: Option<(WorkspaceId, CanonicalDirectory)>,
+    ) -> LinkOutcome {
+        let Some((surface, section)) = navigation::landing(route) else {
             return LinkOutcome::NotConnected(window);
         };
-        match &route {
+        match route {
             DeepLinkRoute::OpenChat { directory, session_id, prompt } => {
-                if !self.open_chat(window, directory.as_deref(), session_id.clone()) {
-                    return LinkOutcome::Refused(window);
-                }
+                let own = || {
+                    let chat = self.windows.get(&window)?.chat.as_ref().filter(|_| directory.is_none())?;
+                    Some((chat.workspace.clone(), chat.directory.clone()))
+                };
+                let Some((workspace, directory)) = folder.or_else(own) else { return LinkOutcome::Refused(window) };
+                self.enter_chat(window, workspace, directory, session_id.clone());
                 if let (Some(prompt), Some(key)) = (prompt, self.draft_key(window)) {
                     // A refused edit leaves the draft as it was; the page still opens.
                     models_binding::append_draft(&mut self.session, &key, prompt).ok();
@@ -66,17 +87,34 @@ impl HostCore {
         self.generation += 1;
         LinkOutcome::Delivered(window)
     }
+
+    /// Lands a link in a ready window, after whatever the window is still opening.
+    fn deliver(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
+        let link = Opening::Link(route);
+        match self.windows.get_mut(&window) {
+            Some(state) if self.start.is_staged() && (!state.opening.is_empty() || link.folder().is_some()) => {
+                state.opening.push_back(link);
+                self.open_waiting(window);
+                LinkOutcome::Opening(window)
+            }
+            _ => match link {
+                Opening::Link(route) => self.land(window, &route),
+                Opening::Folder(_) => LinkOutcome::Refused(window),
+            },
+        }
+    }
 }
 
 impl DesktopHost {
     /// Hands a `codepuppy://` link from the operating system (a cold-start argument, a second
-    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow;
+    /// instance or open-url) to the host. The sign-in callback goes straight to the account flow
+    /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
         let ingested = self.core.borrow_mut().app.deep_links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
-            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().land(window, route)),
+            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().deliver(window, route)),
             Ingested::Auth(route) => self.complete_sign_in(route),
         }
     }

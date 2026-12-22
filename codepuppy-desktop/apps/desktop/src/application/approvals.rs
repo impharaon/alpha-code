@@ -1,5 +1,7 @@
 //! Approval use cases: the desk takes engine requests and decides presses on the background lane.
 
+use codepuppy_permissions::fingerprint::ApprovalFacts;
+
 use super::*;
 
 impl HostCore {
@@ -51,9 +53,23 @@ impl HostCore {
         }
     }
 
+    /// Whether a request with `facts` from the engine of `source` can be decided here: that engine is
+    /// the current one and the workspace the request names is open.
+    pub(super) fn admit_request(&self, source: EngineGeneration, facts: &ApprovalFacts) -> Result<(), HostError> {
+        let elsewhere = |directory| !self.workspace.roots.is_open(directory);
+        if source != self.server.engine_generation || facts.workspace_directory.as_ref().is_some_and(elsewhere) {
+            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
+        }
+        Ok(())
+    }
+
     /// The open workspace a request of `session` came from: the one its facts name, else the one
     /// every window showing the session agrees on.
-    fn approval_origin(&self, session: &SessionId, directory: Option<&CanonicalDirectory>) -> Option<ApprovalOrigin> {
+    pub(super) fn approval_origin(
+        &self,
+        session: &SessionId,
+        directory: Option<&CanonicalDirectory>,
+    ) -> Option<ApprovalOrigin> {
         let open = self.workspace.service.snapshot().open;
         let from = match directory {
             Some(directory) => open.into_iter().find(|open| &open.directory == directory),
@@ -152,10 +168,11 @@ impl DesktopHost {
         let desk = Arc::clone(&core.approvals.desk);
         let policy = core.approvals.policy.clone();
         let replies = core.approvals.replies.clone();
-        let protected = core.approvals.protected.clone();
+        let protected = Arc::clone(&core.approvals.protected);
         let (clock, ids) = (Arc::clone(&core.clock), Arc::clone(&core.ids));
         let request = target.request.clone();
         core.submit_job(Some(window), HostJob::Approval, move || {
+            let protected = protected();
             let mut desk = desk.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = LocalDirectoryApprovals { stores: &policy, account: account.clone() };
             let context = DecisionContext { account };
@@ -184,7 +201,7 @@ impl DesktopHost {
         &self,
         request: ApprovalRequestId,
         session: SessionId,
-        facts: codepuppy_permissions::fingerprint::ApprovalFacts,
+        facts: ApprovalFacts,
         title: &str,
     ) -> Result<(), HostError> {
         let generation = self.core.borrow().server.engine_generation;
@@ -199,17 +216,11 @@ impl DesktopHost {
         source: EngineGeneration,
         request: ApprovalRequestId,
         session: SessionId,
-        facts: codepuppy_permissions::fingerprint::ApprovalFacts,
+        facts: ApprovalFacts,
         title: &str,
     ) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
-        if source != core.server.engine_generation {
-            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
-        }
-        // A request naming a workspace that is not open came from a session of another workspace.
-        if facts.workspace_directory.as_ref().is_some_and(|directory| !core.workspace.roots.is_open(directory)) {
-            return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
-        }
+        core.admit_request(source, &facts)?;
         // Every queued decision lands before the desk takes a new request.
         core.finish_jobs();
         let fence = core.fence();

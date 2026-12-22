@@ -1,0 +1,500 @@
+//! The Production profile: every capability on its real adapter (ADR-060, `capability-wiring.json`).
+//!
+//! [`production_ports`] constructs the adapters, [`HostEnvironment::production`] refuses a set in
+//! which a capability has no provider or stands on something other than its production adapter, and
+//! names the capability. Building it starts nothing: no process, no connection, no key store read.
+//! Those happen when a capability is first used, off the UI thread.
+
+use std::any::type_name;
+use std::sync::Arc;
+
+use codepuppy_account::{EnvironmentTier, ProcessEndpointOverrides};
+use codepuppy_automation::AutomationEnginePort;
+use codepuppy_cloud::CloudTransportPort;
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::layout::{BuildChannel, DataRootLayout, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_engine::FileRegistrationSource;
+use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
+use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::web_surface::{
+    BackendFailure, ManagedWebSurfaceCarrier, NativeWebViewBackend, PartitionSpec, SurfacePlacement, SurfacePolicy,
+    WebOrigin, WebSurfaceHandle,
+};
+use codepuppy_platform::{
+    BrowserError, BrowserOpener, CloudRouteTable, EgressProxyHost, HttpExchangePort, HttpRequest, HttpResponse,
+    HttpUrl, KeyStoreLabel, MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway,
+    PlatformCloudTransport, PlatformCredentialSealer, PlatformWorkspaceFs, ProxyFence, SecretSource, SignInClient,
+    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure,
+};
+use codepuppy_preview::PreviewReadPort;
+use codepuppy_session::EngineControlPort;
+use codepuppy_storage::{CredentialSealer, SealError, SettingsFileStore, resolve_data_layout};
+use codepuppy_workspace::WorkspaceFsPorts;
+
+use super::account_link::{AccountLink, SignInEndpoints};
+use super::egress::{EgressListener, EngineEgress};
+use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
+use super::local::{SharedRegistration, workspace_file_reader};
+use super::profiles::{ComposedHost, CompositionProfile};
+use super::{
+    AccountEpochSink, Composition, CompositionError, HostEnvironment, StartOrder, boot_id_mint, compose_with_sealer,
+};
+use crate::bindings::account::{AccountGateway, process_endpoints};
+use crate::runtime::RuntimeDiagnostics;
+use crate::runtime::resource_registry::DataRootKey;
+
+/// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
+const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
+const FIRST_EPOCH: AccountEpoch = AccountEpoch::new(1);
+
+// ── what lies outside ────────────────────────────────────────────────────────────────────────
+
+/// Everything a composition takes from outside this process: the operating system, the network and
+/// the engine. The adapters above these seams are the same in a test and in the application.
+pub struct HostSeams {
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdMintPort>,
+    pub secrets: Arc<dyn SecretSource>,
+    /// Where the key that seals the login credentials is filed.
+    pub key_store: Arc<dyn MasterKeyStore>,
+    pub http: Arc<dyn HttpExchangePort>,
+    pub browser: Arc<dyn BrowserOpener>,
+    /// What starts an engine when one is first needed.
+    pub engine: Option<Arc<dyn EngineActivatorPort>>,
+    /// What serves the engines' egress proxies on loopback ports; `None` leaves a fenced engine
+    /// without a network.
+    pub egress_listener: Option<Arc<dyn EgressListener>>,
+    pub process_endpoints: ProcessEndpointOverrides,
+}
+
+impl HostSeams {
+    /// The seams of this computer: its key store (the macOS keychain, DPAPI on Windows), its
+    /// browser and its network. Nothing is opened yet. Process endpoint pins come from
+    /// `read_variable`.
+    pub fn system(
+        layout: &DataRootLayout,
+        engine: Arc<dyn EngineActivatorPort>,
+        read_variable: impl Fn(&str) -> Option<String>,
+    ) -> Result<HostSeams, CompositionError> {
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let sealed_key = resolve_data_layout(layout)?.path(LayoutKey::Credentials).to_path_buf();
+        Ok(HostSeams {
+            ids: Arc::new(boot_id_mint(clock.as_ref())),
+            clock,
+            secrets: Arc::new(OsSecretSource),
+            key_store: Arc::new(OsMasterKeyStore::for_host(None, Some(sealed_key))),
+            http: Arc::new(SystemHttpClient::default()),
+            browser: Arc::new(SystemBrowserOpener::default()),
+            engine: Some(engine),
+            // The platform crate has no listener for its proxy yet.
+            egress_listener: None,
+            process_endpoints: process_endpoints(read_variable),
+        })
+    }
+
+    /// The same computer without its network: requests fail as unreachable and no browser opens.
+    pub(super) fn without_network(self) -> HostSeams {
+        HostSeams { http: Arc::new(NoNetwork), browser: Arc::new(NoNetwork), egress_listener: None, ..self }
+    }
+}
+
+/// The network of the Offline profile. Every request fails the way it does without a connection.
+struct NoNetwork;
+
+impl HttpExchangePort for NoNetwork {
+    fn exchange(&self, _request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        Err(TransportFailure::Unreachable)
+    }
+}
+
+impl BrowserOpener for NoNetwork {
+    fn open(&self, _url: &HttpUrl) -> Result<(), BrowserError> {
+        Err(BrowserError::Unavailable)
+    }
+}
+
+/// Counts a seam's use on the UI thread, where none of these may run (ADR-059, zero per run).
+struct Watched<S: ?Sized> {
+    seam: Arc<S>,
+    diagnostics: Arc<RuntimeDiagnostics>,
+}
+
+impl HttpExchangePort for Watched<dyn HttpExchangePort> {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.diagnostics.frame().note_network();
+        self.seam.exchange(request)
+    }
+}
+
+impl BrowserOpener for Watched<dyn BrowserOpener> {
+    fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.open(url)
+    }
+}
+
+impl MasterKeyStore for Watched<dyn MasterKeyStore> {
+    fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.load_key(label)
+    }
+
+    fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.load_or_create_key(label, source)
+    }
+}
+
+impl WorkspaceFsPorts for Watched<dyn WorkspaceFsPorts> {
+    fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.resolve_realpath(raw)
+    }
+}
+
+impl RegistrationSource for Watched<dyn RegistrationSource> {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.snapshot()
+    }
+}
+
+/// This build has no native web view: the carrier around it keeps the wallet policy and the account
+/// fence, and opening a surface is refused by the backend.
+struct NoNativeWebViews;
+
+impl NativeWebViewBackend for NoNativeWebViews {
+    fn create(&self, _: WebSurfaceHandle, _: &SurfacePolicy) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
+
+    fn load(&self, _: WebSurfaceHandle, _: &str) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
+
+    fn place(&self, _: WebSurfaceHandle, _: SurfacePlacement) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
+
+    fn destroy(&self, _: WebSurfaceHandle) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
+
+    fn wipe_partition(&self, _: &PartitionSpec) -> Result<(), BackendFailure> {
+        Err(BackendFailure)
+    }
+}
+
+// ── the ports and what provides them ─────────────────────────────────────────────────────────
+
+/// A port together with the name of the adapter behind it.
+pub struct Wired<P: ?Sized> {
+    port: Arc<P>,
+    adapter: &'static str,
+}
+
+impl<P: ?Sized> Wired<P> {
+    fn into_port(self) -> Arc<P> {
+        self.port
+    }
+}
+
+/// `Wired::<dyn Port>::of(adapter)` for each port: the name is the adapter's own type, so nothing can
+/// pass for another adapter.
+macro_rules! wired {
+    ($($port:path),+ $(,)?) => {
+        $(impl Wired<dyn $port> {
+            pub fn of<A: $port + 'static>(adapter: Arc<A>) -> Self {
+                Self { port: adapter, adapter: type_name::<A>() }
+            }
+        })+
+    };
+}
+
+wired!(
+    AccountGateway,
+    CredentialSealer,
+    RegistrationSource,
+    codepuppy_session::Ports,
+    EngineControlPort,
+    ApprovalReplyPort,
+    AutomationEnginePort,
+    WorkspaceFsPorts,
+    PreviewReadPort,
+    CloudTransportPort,
+);
+
+/// The ports of one host. `None` is a capability without a provider, which Production refuses. The
+/// stores of the data root (settings, policy, approval journal, extensions ledger) are the
+/// composition's own types and cannot be replaced here.
+pub struct ProductionPorts {
+    pub clock: Arc<dyn ClockPort>,
+    pub ids: Arc<dyn IdMintPort>,
+    pub secrets: Arc<dyn SecretSource>,
+    pub process_endpoints: ProcessEndpointOverrides,
+    pub diagnostics: Arc<RuntimeDiagnostics>,
+    pub account_link: Arc<AccountLink>,
+    pub web_surfaces: Arc<dyn AccountEpochSink>,
+    pub egress: Arc<EngineEgress>,
+    pub settings: SettingsFileStore,
+    pub account_gateway: Option<Wired<dyn AccountGateway>>,
+    pub credential_sealer: Option<Wired<dyn CredentialSealer>>,
+    /// The engine every engine port below starts on first use.
+    pub engine: Option<Arc<LazyEngine>>,
+    pub registration: Option<Wired<dyn RegistrationSource>>,
+    pub prompts: Option<Wired<dyn codepuppy_session::Ports>>,
+    pub engine_control: Option<Wired<dyn EngineControlPort>>,
+    pub approvals: Option<Wired<dyn ApprovalReplyPort>>,
+    pub automation_engine: Option<Wired<dyn AutomationEnginePort>>,
+    pub workspace_fs: Option<Wired<dyn WorkspaceFsPorts>>,
+    pub preview_reader: Option<Wired<dyn PreviewReadPort>>,
+    pub cloud_transport: Option<Wired<dyn CloudTransportPort>>,
+}
+
+/// What one capability runs on in Production.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provider {
+    pub capability: &'static str,
+    pub port: &'static str,
+    /// The production adapter of the port.
+    pub expected: &'static str,
+    /// The adapter that is wired, by its type; `None` when there is none.
+    pub wired: Option<&'static str>,
+}
+
+/// The last segment of a type path, without its generic arguments.
+fn short_name(path: &str) -> &str {
+    let plain = path.split('<').next().unwrap_or(path);
+    plain.rsplit("::").next().unwrap_or(plain)
+}
+
+impl ProductionPorts {
+    /// Every replaceable port with the adapter behind it, by capability.
+    pub fn providers(&self) -> Vec<Provider> {
+        fn of<P: ?Sized>(
+            capability: &'static str,
+            port: &'static str,
+            expected: &'static str,
+            wired: Option<&Wired<P>>,
+        ) -> Provider {
+            Provider { capability, port, expected, wired: wired.map(|wired| wired.adapter) }
+        }
+        vec![
+            of("account.sign-in", "AccountGateway", "PlatformAccountGateway", self.account_gateway.as_ref()),
+            of("account.sign-in", "CredentialSealer", "PlatformCredentialSealer", self.credential_sealer.as_ref()),
+            of("models.custom", "RegistrationSource", "LazyRegistration", self.registration.as_ref()),
+            of("conversation.send", "PromptTransportPort", "LazyEngine", self.prompts.as_ref()),
+            of("conversation.send", "PromptReconcilePort", "LazyEngine", self.prompts.as_ref()),
+            of("conversation.send", "EngineControlPort", "LazyEngine", self.engine_control.as_ref()),
+            of("conversation.approval", "ApprovalReplyPort", "LazyEngine", self.approvals.as_ref()),
+            of("workspace.files", "WorkspaceFsPorts", "PlatformWorkspaceFs", self.workspace_fs.as_ref()),
+            of("workspace.preview", "PreviewReadPort", "PlatformPreviewReader", self.preview_reader.as_ref()),
+            of("automation.run", "AutomationEnginePort", "LazyAutomation", self.automation_engine.as_ref()),
+            of("automation.cloud", "CloudTransportPort", "PlatformCloudTransport", self.cloud_transport.as_ref()),
+        ]
+    }
+
+    /// Refuses the first capability without its production adapter.
+    pub fn verify(&self) -> Result<(), CompositionError> {
+        for Provider { capability, port, expected, wired } in self.providers() {
+            match wired {
+                None => return Err(CompositionError::MissingProvider { capability, port }),
+                Some(adapter) if short_name(adapter) != expected => {
+                    return Err(CompositionError::NotAProductionAdapter { capability, port, adapter });
+                }
+                Some(_) => {}
+            }
+        }
+        // The engine ports are lazy: without what they start, each of them could only refuse.
+        if self.engine.is_none() {
+            return Err(CompositionError::MissingProvider {
+                capability: "conversation.send",
+                port: "EngineActivatorPort",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl HostEnvironment {
+    /// The Production environment over `ports`, refused when a capability is not on its production
+    /// adapter.
+    pub fn production(ports: ProductionPorts) -> Result<HostEnvironment, CompositionError> {
+        ports.verify()?;
+        HostEnvironment::connected(ports)
+    }
+
+    /// The environment over `ports` as they are.
+    pub(super) fn connected(ports: ProductionPorts) -> Result<HostEnvironment, CompositionError> {
+        let gateway = ports
+            .account_gateway
+            .ok_or(CompositionError::MissingProvider { capability: "account.sign-in", port: "AccountGateway" })?;
+        Ok(HostEnvironment {
+            clock: ports.clock,
+            ids: ports.ids,
+            engine_generation: FIRST_GENERATION,
+            prompts: ports.prompts.map(Wired::into_port),
+            gateway: gateway.into_port(),
+            secrets: ports.secrets,
+            process_endpoints: ports.process_endpoints,
+            tier: EnvironmentTier::Prod,
+            web_surfaces: Some(ports.web_surfaces),
+            egress: Some(ports.egress),
+            registration: ports
+                .registration
+                .map(|source| Box::new(SharedRegistration(source.into_port())) as Box<dyn RegistrationSource>),
+            settings: Some(Box::new(ports.settings)),
+            engine_control: ports.engine_control.map(Wired::into_port),
+            approvals: ports.approvals.map(Wired::into_port),
+            automation_engine: ports.automation_engine.map(Wired::into_port),
+            cloud_transport: ports.cloud_transport.map(Wired::into_port),
+            // The host's own authority: only files below the real directory of an open workspace.
+            preview_authority: None,
+            engine: ports.engine,
+            workspace_fs: ports.workspace_fs.map(|folders| {
+                let watched = Watched { seam: folders.into_port(), diagnostics: Arc::clone(&ports.diagnostics) };
+                Arc::new(watched) as Arc<dyn WorkspaceFsPorts>
+            }),
+            preview_reader: ports.preview_reader.map(Wired::into_port),
+            account_link: Some(ports.account_link),
+            diagnostics: ports.diagnostics,
+            start: StartOrder::AfterFirstFrame,
+        })
+    }
+}
+
+// ── construction ─────────────────────────────────────────────────────────────────────────────
+
+/// The key store entry of `channel`: channels never share a key.
+fn key_label(channel: BuildChannel) -> Result<KeyStoreLabel, CompositionError> {
+    let account = match channel {
+        BuildChannel::Dev => "dev",
+        BuildChannel::Beta => "beta",
+        BuildChannel::Prod => "prod",
+    };
+    KeyStoreLabel::new("com.tide.codepuppy.desktop", account)
+        .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })
+}
+
+/// This application as the platform's sign-in page knows it (ADR-017#callback).
+fn sign_in_client() -> SignInClient {
+    SignInClient {
+        client_id: "codepuppy".to_owned(),
+        redirect_uri: "codepuppy://auth/callback".to_owned(),
+        scope: "openid profile platform".to_owned(),
+    }
+}
+
+/// The sealer of this data root's login credentials.
+pub(super) fn credential_sealer(
+    layout: &DataRootLayout,
+    seams: &HostSeams,
+    diagnostics: &Arc<RuntimeDiagnostics>,
+) -> Result<Arc<PlatformCredentialSealer>, CompositionError> {
+    let keys = Watched { seam: Arc::clone(&seams.key_store), diagnostics: Arc::clone(diagnostics) };
+    let label = key_label(layout.channel)?;
+    Ok(Arc::new(PlatformCredentialSealer::new(Arc::new(keys), label, Arc::clone(&seams.secrets))))
+}
+
+/// Constructs the adapter of every capability over `seams`. Starts and opens nothing.
+pub fn production_ports(
+    composition: &Composition,
+    channel: BuildChannel,
+    credential_sealer: Option<Wired<dyn CredentialSealer>>,
+    seams: HostSeams,
+    diagnostics: Arc<RuntimeDiagnostics>,
+) -> ProductionPorts {
+    let HostSeams { clock, ids, secrets, key_store: _, http, browser, engine, egress_listener, process_endpoints } =
+        seams;
+    let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
+    let browser = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
+    let link = Arc::new(AccountLink::default());
+    let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
+    let gateway = PlatformAccountGateway::new(Arc::clone(&http), browser, sign_in, sign_in_client());
+    let routes = CloudRouteTable::desktop_baseline();
+    let cloud = PlatformCloudTransport::new(http, link.clone(), link.clone(), routes);
+    let proxy = || {
+        let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
+        Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence))
+    };
+    let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
+    let engine = engine.map(|activator| {
+        activator.leave_through(Arc::clone(&egress));
+        let site = EngineSite {
+            channel,
+            data_root: DataRootKey::of_path(composition.layout.root()),
+            account_epoch: FIRST_EPOCH,
+            generation: FIRST_GENERATION,
+        };
+        Arc::new(LazyEngine::new(activator, site, Arc::clone(&clock), Arc::clone(&ids), Arc::clone(&diagnostics)))
+    });
+    let registration = engine.clone().map(|engine| {
+        let file: Arc<dyn RegistrationSource> =
+            Arc::new(FileRegistrationSource::new(&composition.layout, FIRST_GENERATION));
+        let at_rest = Watched { seam: file, diagnostics: Arc::clone(&diagnostics) };
+        Wired::<dyn RegistrationSource>::of(Arc::new(LazyRegistration::new(engine, Box::new(at_rest))))
+    });
+    let automation_engine = engine.as_ref().map(|engine| {
+        let scheduled = engine.automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+        Wired::<dyn AutomationEnginePort>::of(Arc::new(scheduled))
+    });
+    // Wallet pages come from the locked registry's own web origin and from nowhere else.
+    let wallet = HostEnvironment::registry()
+        .and_then(|registry| WebOrigin::parse(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str()).ok());
+    let web_surfaces = ManagedWebSurfaceCarrier::new(NoNativeWebViews, wallet, FIRST_EPOCH);
+    ProductionPorts {
+        clock,
+        ids,
+        secrets,
+        process_endpoints,
+        diagnostics,
+        account_link: link,
+        web_surfaces: Arc::new(web_surfaces),
+        egress,
+        settings: composition.settings.clone(),
+        account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
+        credential_sealer,
+        registration,
+        prompts: engine.clone().map(Wired::<dyn codepuppy_session::Ports>::of),
+        engine_control: engine.clone().map(Wired::<dyn EngineControlPort>::of),
+        approvals: engine.clone().map(Wired::<dyn ApprovalReplyPort>::of),
+        automation_engine,
+        engine,
+        workspace_fs: Some(Wired::<dyn WorkspaceFsPorts>::of(Arc::new(PlatformWorkspaceFs))),
+        preview_reader: Some(Wired::<dyn PreviewReadPort>::of(Arc::new(workspace_file_reader()))),
+        cloud_transport: Some(Wired::<dyn CloudTransportPort>::of(Arc::new(cloud))),
+    }
+}
+
+/// Composes the Production profile.
+pub(super) fn compose_production(
+    layout: &DataRootLayout,
+    engine_roots: &EngineStorageRoots,
+    seams: HostSeams,
+) -> Result<ComposedHost, CompositionError> {
+    let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    diagnostics.enter_phase(StartupPhase::L0);
+    // The thread that composes the application is the one that draws it.
+    diagnostics.frame().watch_current_thread();
+    let sealer = credential_sealer(layout, &seams, &diagnostics)?;
+    let composition = compose_with_sealer(layout, engine_roots, sealer.clone())?;
+    let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
+    let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);
+    let environment = HostEnvironment::production(ports)?;
+    Ok(ComposedHost { profile: CompositionProfile::Production, composition, environment })
+}
+
+impl CompositionError {
+    /// Whether the refusal names a capability that Production cannot serve.
+    pub const fn capability(&self) -> Option<&'static str> {
+        match self {
+            Self::MissingProvider { capability, .. } | Self::NotAProductionAdapter { capability, .. } => {
+                Some(capability)
+            }
+            _ => None,
+        }
+    }
+}

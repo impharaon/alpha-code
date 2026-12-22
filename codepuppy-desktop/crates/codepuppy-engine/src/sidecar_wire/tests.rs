@@ -105,7 +105,7 @@ fn windows_launches_under_a_job_object_without_a_seatbelt_profile() {
     assert!(body(&unfenced.encode(&mut mux()).unwrap()).get("fence").is_none());
 }
 
-fn storage(root: &str) -> codepuppy_contracts::layout::EngineStoragePaths {
+pub(crate) fn storage(root: &str) -> codepuppy_contracts::layout::EngineStoragePaths {
     let at = |tail: &str| std::path::PathBuf::from(format!("{root}/{tail}"));
     codepuppy_contracts::layout::EngineStoragePaths {
         data_home: at("data"),
@@ -119,7 +119,7 @@ fn storage(root: &str) -> codepuppy_contracts::layout::EngineStoragePaths {
     }
 }
 
-fn bootstrap_input() -> BootstrapInput {
+pub(crate) fn bootstrap_input() -> BootstrapInput {
     BootstrapInput {
         purpose: codepuppy_contracts::entities::EnginePurpose::Interactive,
         paths: BootstrapPaths {
@@ -172,8 +172,7 @@ fn fence_runtime() -> FenceRuntime {
     FenceRuntime::new("/app/Resources/native/codepuppy-fence.node", proxies).unwrap()
 }
 
-/// The body a launched macOS start carries: the `StartCommand` of `sidecar-protocol.ts`. The
-/// same JSON was fed to the real `parseSidecarCommand` (lane evidence) and parsed as a `start`.
+/// The body a launched macOS start carries: the `StartCommand` of `sidecar-protocol.ts`.
 fn launched_start_golden() -> Value {
     json!({
         "type": "start",
@@ -263,6 +262,58 @@ fn a_launched_start_is_the_sidecar_protocol_start_command() {
     let mut expected = launched_start_golden();
     expected.as_object_mut().unwrap().remove("fence");
     assert_eq!(sent, expected);
+}
+
+/// What the published `parseSidecarCommand` makes of each message. It parses the bootstrap with the
+/// parser of the engine. Bun is found through `BUN`, else on the `PATH`.
+fn parsed_by_the_sidecar(messages: &Value) -> Vec<Value> {
+    use std::io::Write;
+    let script = "import { parseSidecarCommand } from './src/main/sidecar-protocol'\n\
+                  console.log(JSON.stringify((await Bun.stdin.json()).map(parseSidecarCommand)))";
+    let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
+    let mut child = std::process::Command::new(bun)
+        .args(["-e", script])
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ui-mac"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the published parser needs Bun");
+    child.stdin.take().unwrap().write_all(messages.to_string().as_bytes()).unwrap();
+    serde_json::from_slice(&child.wait_with_output().unwrap().stdout).expect("the parser's answers")
+}
+
+#[test]
+fn the_published_sidecar_parser_accepts_every_command_the_host_sends() {
+    let mut mux = mux();
+    let fenced = StartCommand::build(start_input(HostTarget::MacOs, true, Some("(version 1)(deny default)"))).unwrap();
+    let fenced = fenced.with_launch(launch(Some(fence_runtime()))).unwrap();
+    let mut least = bootstrap_input();
+    least.purpose = codepuppy_contracts::entities::EnginePurpose::Automation;
+    (least.paths.runtime_snapshot, least.paths.user_config, least.paths.ext) = (None, None, None);
+    (least.registry_channel, least.policy_account, least.permission_ask_timeout_ms) = (None, None, None);
+    (least.egress_proxy_port, least.sidecar_generation, least.model_timeouts) = (None, None, None);
+    let platform = &mut least.platform;
+    (platform.model_proxy_base_url, platform.direct_model_proxy_base_url) = (None, None);
+    (platform.route_file, platform.default_model_override) = (None, None);
+    let least = EngineLaunch { bootstrap: CodePuppyBootstrap::new(least).unwrap(), ..launch(None) };
+    let least = StartCommand::build(start_input(HostTarget::Windows, true, None)).unwrap().with_launch(least).unwrap();
+    let credential = CredentialRefEntry::new("/u/key", Redacted::new("value".into()), CredentialUse::Inline).unwrap();
+    let credentials = CredentialsTable::new(vec![credential]).unwrap();
+    let mut sent = json!([
+        ts_body(&fenced.encode(&mut mux).unwrap()),
+        ts_body(&least.encode(&mut mux).unwrap()),
+        ts_body(&HostNotice::Credentials(CredentialsSnapshot { revision: 1, credentials }).encode(&mut mux).unwrap()),
+        ts_body(&HostNotice::Stop.encode(&mut mux).unwrap()),
+    ]);
+    let parsed = parsed_by_the_sidecar(&sent);
+    // The parser keeps everything but the kind of the only fence there is.
+    sent[0]["fence"].as_object_mut().unwrap().remove("kind");
+    let accepted: Vec<_> =
+        sent.as_array().unwrap().iter().map(|sent| json!({ "kind": "command", "command": sent })).collect();
+    assert_eq!(parsed, accepted);
+
+    sent[1]["bootstrap"]["v"] = json!(4);
+    assert_eq!(parsed_by_the_sidecar(&json!([sent[1]]))[0]["kind"], "invalid-start", "the parser does check");
 }
 
 #[test]

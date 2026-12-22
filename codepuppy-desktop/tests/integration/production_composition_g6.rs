@@ -1,0 +1,835 @@
+//! G6 (C4, ADR-060#boundaries, ADR-059#runtime, AC-04, AC-15, AC-18..AC-20, HC-04, HC-05): the
+//! Production composition reaches a real provider for each of the ten capabilities of
+//! `capability-wiring.json`, and only when something uses it. Each capability is used the way the
+//! user or the schedule uses it, through the one entry the application starts with, and counts as
+//! acquired when its effect is seen outside the host: a file in the data root, a request on the
+//! wire, a page in the browser, a call at the engine. The same journeys over defective compositions
+//! fail and name the capability, so a stand-in cannot pass for a provider.
+//!
+//! `scripts/native-architecture/g6.ts` checks the same wiring in the source.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::cell::RefCell;
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
+
+use codepuppy_contracts::entities::{
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
+    EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
+};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
+use codepuppy_desktop::composition::engine::EngineStart;
+use codepuppy_desktop::composition::local::LexicalWorkspaces;
+use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::composition::production::{Wired, production_ports};
+use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
+use codepuppy_desktop::runtime::resource_registry::CancelFlag;
+use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
+use codepuppy_desktop::{
+    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams, LinkOutcome,
+    ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
+    production_host,
+};
+use codepuppy_engine::{
+    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedEngineSpec,
+    ManagedLimits, ManagedNodeRuntime,
+};
+use codepuppy_models::custom_providers::CustomProviderEdit;
+use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, host_target};
+use codepuppy_preview::{PreviewBody, PreviewStatus};
+use codepuppy_storage::{CredentialSealer, UnavailableSealer};
+use codepuppy_ui::host::Runtime;
+use codepuppy_workspace::WorkspaceFsPorts;
+use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
+use feature_automation::FeatureAction as AutomationAction;
+use feature_conversation::ApprovalAnswer;
+use feature_models::FeatureAction as ModelsAction;
+use feature_settings::FeatureAction as SettingsAction;
+use fixtures::endpoint;
+use packages::{definition, install, pid};
+use production::*;
+use serde_json::{Value, json};
+use support::*;
+
+const WIRING: &str = include_str!("../../../scripts/native-architecture/baseline/capability-wiring.json");
+const SUBJECT: &str = "acct_g6";
+
+// ── one capability, used the way it is used ─────────────────────────────────────────────────
+
+/// What a journey needs of the world, and what is wrong with the composition it runs on.
+#[derive(Clone, Copy, Default)]
+struct Setup {
+    /// Changes the data root before the host is composed.
+    root: Option<fn(&TempRoot)>,
+    /// Replaces something in the composed Production environment.
+    environment: Option<fn(&mut HostEnvironment)>,
+}
+
+struct Run {
+    root: TempRoot,
+    outside: Outside,
+    host: DesktopHost,
+    window: WindowId,
+    rt: RefCell<Runtime<WindowShell>>,
+}
+
+/// The answer of a journey: `Err` says what the capability did not do.
+type Acquired = Result<(), String>;
+
+fn ensure(holds: bool, what: impl Into<String>) -> Acquired {
+    if holds { Ok(()) } else { Err(what.into()) }
+}
+
+fn failed<E: std::fmt::Debug>(what: &str) -> impl Fn(E) -> String + '_ {
+    move |error| format!("{what}: {error:?}")
+}
+
+impl Run {
+    /// The Production host with the defects of `setup`, its first window drawn and L2 restored.
+    fn new(setup: Setup) -> Run {
+        let root = TempRoot::new("g6", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        // What the last engine run registered, so a prompt can be sent without discovering it.
+        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+        outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+        if let Some(prepare) = setup.root {
+            prepare(&root);
+        }
+        let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+        if let Some(change) = setup.environment {
+            change(&mut composed.environment);
+        }
+        let host = composed.desktop_host(outside.config());
+        let (window, rt) = open_drawn(&host, Surface::Models);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        Run { root, outside, host, window, rt: RefCell::new(rt) }
+    }
+
+    fn at(&self, key: LayoutKey) -> PathBuf {
+        self.root.compose().layout.path(key).to_path_buf()
+    }
+
+    /// Draws the window again, as it is after a change.
+    fn redraw(&self) {
+        let mut rt = self.rt.borrow_mut();
+        rt.invalidate();
+        rt.frame(0.0);
+    }
+
+    /// `what` did not happen, with what the window says about it.
+    fn not(&self, what: &str) -> String {
+        format!("{what}: {:?}", self.host.job_error(self.window))
+    }
+
+    /// Whether the engine was started once, for the user's own action, by the request that waited
+    /// for it, and not before.
+    fn engine_started_for(&self, purpose: EnginePurpose, subject: &str) -> Acquired {
+        let starts: Vec<EngineStart> = self.outside.engine.starts.lock().unwrap().clone();
+        ensure(starts.len() == 1 && starts[0].purpose == purpose, format!("engine starts: {starts:?}"))?;
+        let diagnostics = self.host.runtime_diagnostics();
+        let entries = diagnostics.activations();
+        let entry = entries.iter().find(|entry| entry.kind == Some(ResourceKind::Engine));
+        let entry = entry.ok_or("the engine's start was not recorded")?;
+        ensure(entry.record.subject.as_str() == subject, format!("started for {}", entry.record.subject.as_str()))?;
+        ensure(diagnostics.unintended_activations() == 0, "it started although nobody asked")?;
+        let spans = diagnostics.spans_of(&entry.record.trigger_id);
+        ensure(
+            spans.iter().any(|span| span.cache_hit == Some(false) && span.error_code.is_none()),
+            format!("no receipt of the request that started it: {spans:?}"),
+        )
+    }
+
+    fn send(&self, text: &str) {
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        self.host.models_action(self.window, ModelsAction::Select(model)).unwrap();
+        press_send(&self.host, self.window, text);
+        self.host.flush_background();
+    }
+}
+
+fn settings_save(run: &Run) -> Acquired {
+    let action = SettingsAction::SetFontSize(17);
+    run.host.settings_action(run.window, action).map_err(failed("the font size was refused"))?;
+    run.host.flush_settings();
+    let saved = std::fs::read(run.at(LayoutKey::Settings)).map_err(failed("no settings file"))?;
+    ensure(String::from_utf8_lossy(&saved).contains("17"), "the settings file does not hold the font size")?;
+    let next = run.outside.start(&run.root);
+    ensure(next.settings_snapshot() == run.host.settings_snapshot(), "the next start does not know it")
+}
+
+fn account_sign_in(run: &Run) -> Acquired {
+    let (host, outside) = (&run.host, &run.outside);
+    let before = outside.browser.opened().len();
+    let press = AccountAction::SignIn(AccountEditionChoice::Intl);
+    host.account_action(run.window, press).map_err(failed("the press was refused"))?;
+    host.flush_background();
+    ensure(outside.browser.opened().len() > before, run.not("no authorize page was opened"))?;
+    let opened = outside.browser.opened().pop().unwrap_or_default();
+    ensure(
+        opened.contains("code_challenge=") && opened.contains("code_challenge_method=S256"),
+        format!("no PKCE challenge in {opened}"),
+    )?;
+    outside.http.answer(200, &token_response(SUBJECT));
+    host.ingest_deep_link(&callback_link(outside, "code-g6")).map_err(failed("the callback was refused"))?;
+    host.flush_background();
+    ensure(published_account(host).as_deref() == Some(SUBJECT), run.not("nobody is signed in"))?;
+    // The credentials are kept, and only sealed.
+    let folder = run.at(LayoutKey::Credentials);
+    let stored: Vec<Vec<u8>> = files_below(&folder);
+    ensure(!stored.is_empty(), "no credentials were stored")?;
+    let plain = |bytes: &Vec<u8>| String::from_utf8_lossy(bytes).contains("test-refresh");
+    ensure(!stored.iter().any(plain), "a credential was stored unsealed")?;
+    ensure(outside.keys.asked() > 0, "the key store was never asked")
+}
+
+fn files_below(folder: &std::path::Path) -> Vec<Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
+    entries
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() { files_below(&path) } else { vec![std::fs::read(path).unwrap()] }
+        })
+        .collect()
+}
+
+fn models_custom(run: &Run) -> Acquired {
+    let add = CustomProviderEdit::Add(endpoint("acme", "https://api.acme.test/v1"));
+    run.host.edit_custom_providers(add).map_err(failed("the endpoint was refused"))?;
+    let document = run.root.compose().custom_providers.path().to_path_buf();
+    let saved = std::fs::read_to_string(document).map_err(failed("no endpoint document"))?;
+    ensure(saved.contains("https://api.acme.test/v1"), "the endpoint document does not hold it")?;
+    // What the engine registers reaches the picker once it runs.
+    run.outside.engine.registers(&[(BYOK, "deepseek-chat"), ("acme", "m1")]);
+    run.send("use the engine");
+    match run.host.models_snapshot().engine.facts {
+        EngineModelFacts::Ready(models) if models.contains(&model_ref("acme", "m1")) => Ok(()),
+        facts => Err(format!("the engine's registrations did not arrive: {facts:?}")),
+    }
+}
+
+fn conversation_send(run: &Run) -> Acquired {
+    ensure(run.outside.engine.start_count() == 0, "the engine ran before anyone needed it")?;
+    run.send("hello");
+    ensure(run.outside.engine.prompts.submitted().len() == 1, "the engine received no prompt")?;
+    ensure(run.host.draft(run.window).is_empty(), "an admitted prompt is still a draft")?;
+    run.engine_started_for(EnginePurpose::Interactive, "conversation.send")
+}
+
+fn conversation_approval(run: &Run) -> Acquired {
+    let host = &run.host;
+    let session = SessionId::new("ses_g6").unwrap();
+    host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
+    let directory = host.chat(run.window).ok_or("no chat")?.directory;
+    let facts = ApprovalFacts {
+        canonical_tool_id: CanonicalToolId::new("builtin:shell").unwrap(),
+        origin: ToolOrigin::Builtin,
+        namespace: None,
+        action: ApprovalAction::Shell { program: String::from("cargo") },
+        normalized_resources: vec![String::from("cargo"), String::from("cargo test")],
+        binding_evidence_digest: None,
+        workspace_directory: Some(directory),
+        target_identity: None,
+    };
+    let request = ApprovalRequestId::new("apr_g6").unwrap();
+    host.approval_asked(request.clone(), session, facts, "cargo test").map_err(failed("no card"))?;
+    // The user answers the card the window shows.
+    run.redraw();
+    let decided = host.answer_approval(run.window, ApprovalAnswer::AllowAlways);
+    decided.map_err(failed("the decision failed"))?.ok_or("nothing was decided")?;
+    ensure(*run.outside.engine.approvals.0.lock().unwrap() == [(request, true)], "the engine received no reply")?;
+    let policy = files_below(&run.root.path).iter().any(|bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        text.contains("cargo test") && text.contains("allow")
+    });
+    ensure(policy, "the rule was not saved")?;
+    run.engine_started_for(EnginePurpose::Interactive, "conversation.approval")
+}
+
+fn workspace_files(run: &Run) -> Acquired {
+    let real = run.outside.config().workspace.unwrap();
+    let missing = CanonicalDirectory::new(format!("{}/never-created", real.as_str())).unwrap();
+    let link = |directory: &CanonicalDirectory| -> Result<CanonicalDirectory, String> {
+        let link = format!("codepuppy://chat?directory={}", directory.as_str().replace('/', "%2F"));
+        let taken = run.host.ingest_deep_link(&link).map_err(failed("the link was refused"))?;
+        ensure(taken == LinkOutcome::Opening(run.window), format!("the folder was not looked up: {taken:?}"))?;
+        poll_until(&run.host, "the link", |host| host.pending_background_jobs() == 0);
+        Ok(run.host.chat(run.window).ok_or("no chat")?.directory)
+    };
+    ensure(run.host.chat(run.window).ok_or("no chat")?.directory == real, "the folder is not attached")?;
+    #[cfg(unix)]
+    {
+        // Another way to the same folder is the same workspace.
+        let way = run.root.path.join("way-in");
+        std::os::unix::fs::symlink(real.as_str(), &way).map_err(failed("no link"))?;
+        let way = CanonicalDirectory::new(way.to_string_lossy().into_owned()).unwrap();
+        ensure(link(&way)? == real, "a linked folder became a workspace of its own")?;
+        ensure(run.host.workspaces_snapshot().open.len() == 1, "one folder, one workspace")?;
+    }
+    ensure(link(&missing)? == real, "a folder that does not exist was attached")?;
+    let said = run.host.job_error(run.window);
+    ensure(matches!(said, Some(HostError::Workspace(_))), format!("the window does not say so: {said:?}"))
+}
+
+fn workspace_preview(run: &Run) -> Acquired {
+    let chat = run.host.chat(run.window).ok_or("no chat")?;
+    let folder = PathBuf::from(chat.directory.as_str());
+    std::fs::write(folder.join("report.txt"), "inside").unwrap();
+    std::fs::write(run.root.path.join("secret.txt"), "outside").unwrap();
+    let show = |path: &str| -> PreviewStatus {
+        let resource =
+            PreviewResourceRef::WorkspaceFile { workspace_id: chat.workspace.clone(), relative_path: path.into() };
+        run.host.open_preview(run.window, resource).ok();
+        run.host.flush_background();
+        run.host.preview_pane(run.window).map(|pane| pane.status).unwrap_or_default()
+    };
+    let shown = |status: &PreviewStatus| match status {
+        PreviewStatus::Ready(ready) => match &ready.body {
+            PreviewBody::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let inside = show("report.txt");
+    ensure(shown(&inside).as_deref() == Some("inside"), format!("the file is not shown: {inside:?}"))?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(run.root.path.join("secret.txt"), folder.join("escape.txt")).unwrap();
+        let escaped = show("escape.txt");
+        ensure(shown(&escaped).is_none(), "a link out of the workspace was read")?;
+    }
+    let above = show("../secret.txt");
+    ensure(shown(&above).as_deref() != Some("outside"), "a path out of the workspace was read")
+}
+
+fn customization_install(run: &Run) -> Acquired {
+    ensure(!run.at(LayoutKey::PackagesDb).is_file(), "a start created the ledger")?;
+    let kit = definition("kit");
+    run.host.install_package(&install(&kit, false, false)).map_err(failed("the install failed"))?;
+    ensure(run.at(LayoutKey::PackagesDb).is_file(), "there is no ledger file")?;
+    let next = run.outside.start(&run.root);
+    let (_, _rt) = open_drawn(&next, Surface::Customization);
+    poll_until(&next, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    ensure(next.package_state(&pid("acme:kit"), &InstallScope::Global).is_some(), "the next start does not know it")
+}
+
+fn automation_run(run: &Run) -> Acquired {
+    let id = AutomationId::new("brief").unwrap();
+    let task = AutomationTask {
+        id: id.clone(),
+        name: String::from("brief"),
+        prompt: String::from("brief me"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor: clock().now_utc(),
+        next_due: None,
+        queued: None,
+    };
+    run.host.upsert_automation(task).map_err(failed("the automation was not saved"))?;
+    let running = || {
+        let runs = run.host.automation_snapshot().map(|snapshot| snapshot.runs).unwrap_or_default();
+        runs.iter().find(|one| matches!(one.phase, RunPhase::Running { .. })).map(|one| one.run_id.clone())
+    };
+    // The schedule is due.
+    run.outside.clock.advance_millis(3_600_000);
+    let due = run.host.tick_automations().map_err(failed("the due slot did not start"))?;
+    let scheduled = running().ok_or_else(|| run.not("the due slot does not run"))?;
+    ensure(due == 1, format!("{due} slots started"))?;
+    let starts = run.outside.engine.starts_for(EnginePurpose::Automation);
+    ensure(starts == 1, format!("{starts} engines started for it"))?;
+    let separate = run.host.runtime_diagnostics().separate_activations();
+    ensure(separate.get(&ActivationReason::ScheduledTask) == Some(&1), format!("started for {separate:?}"))?;
+    // A minute later the user runs it again by hand, on the same engine.
+    run.outside.clock.advance_millis(60_000);
+    run.host.settle_automation(&scheduled, TurnOutcome::Cancelled).map_err(failed("the run did not end"))?;
+    run.host.automation_action(run.window, AutomationAction::RunNow(id)).map_err(failed("the press was refused"))?;
+    run.host.flush_background();
+    ensure(running().is_some_and(|by_hand| by_hand != scheduled), run.not("nothing runs by hand"))?;
+    ensure(run.outside.engine.start_count() == 1, "a second engine started")
+}
+
+fn automation_cloud(run: &Run) -> Acquired {
+    account_sign_in(run)?;
+    // The gateway's answer to a queued job, as the transport's own contract test records it.
+    run.outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_1", "status": "queued" }));
+    let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+    let outcome = run.host.cloud_dispatch(&call).map_err(failed("the dispatch failed"))?;
+    ensure(matches!(outcome, DispatchOutcome::Accepted { .. }), format!("not accepted: {outcome:?}"))?;
+    let sent = run.outside.http.sent();
+    let last = sent.last().ok_or("nothing was sent")?;
+    ensure(
+        (last.verb, last.bearer) == ("POST", true) && last.url.ends_with("/v1/cloud/jobs"),
+        format!("sent something else: {last:?}"),
+    )
+}
+
+type Journey = fn(&Run) -> Acquired;
+
+/// Takes something out of a set of ports, or puts something else in.
+type Defect = fn(&mut ProductionPorts);
+
+const JOURNEYS: [(&str, Journey); 10] = [
+    ("account.sign-in", account_sign_in),
+    ("models.custom", models_custom),
+    ("conversation.send", conversation_send),
+    ("conversation.approval", conversation_approval),
+    ("workspace.files", workspace_files),
+    ("workspace.preview", workspace_preview),
+    ("customization.install", customization_install),
+    ("automation.run", automation_run),
+    ("automation.cloud", automation_cloud),
+    ("settings.save", settings_save),
+];
+
+/// Uses every capability on its own Production host with the defects of `setup`; the ones that did
+/// not reach a provider, each with why.
+fn unacquired(setup: Setup) -> Vec<(&'static str, String)> {
+    JOURNEYS
+        .into_iter()
+        .filter_map(|(capability, journey)| journey(&Run::new(setup)).err().map(|why| (capability, why)))
+        .collect()
+}
+
+#[test]
+fn every_capability_reaches_its_real_provider_through_production() {
+    let wiring: Value = serde_json::from_str(WIRING).unwrap();
+    let listed: Vec<&str> =
+        wiring["capabilities"].as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
+    assert_eq!(JOURNEYS.map(|(capability, _)| capability).to_vec(), listed, "every capability has a journey");
+    assert_eq!(unacquired(Setup::default()), []);
+}
+
+#[test]
+fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
+    let environment = |change: fn(&mut HostEnvironment)| Setup { environment: Some(change), ..Setup::default() };
+    // The ledger's file cannot be opened: the same as a composition without `PackagesDb`.
+    let no_ledger = Setup {
+        root: Some(|root| std::fs::create_dir_all(root.compose().layout.path(LayoutKey::PackagesDb)).unwrap()),
+        ..Setup::default()
+    };
+    let defects: [(&str, Setup, &[&str]); 10] = [
+        (
+            "UnavailableAccountGateway",
+            environment(|environment| environment.gateway = Arc::new(UnavailableAccountGateway)),
+            // A cloud run is paid by the account that is signed in.
+            &["account.sign-in", "automation.cloud"],
+        ),
+        ("no RegistrationSource", environment(|environment| environment.registration = None), &["models.custom"]),
+        (
+            "no engine activator",
+            environment(|environment| {
+                environment.engine = None;
+                environment.prompts = None;
+                environment.approvals = None;
+                environment.automation_engine = None;
+            }),
+            &["models.custom", "conversation.send", "conversation.approval", "automation.run"],
+        ),
+        ("no ApprovalReplyPort", environment(|environment| environment.approvals = None), &["conversation.approval"]),
+        (
+            "LexicalWorkspaces",
+            environment(|environment| environment.workspace_fs = Some(Arc::new(LexicalWorkspaces))),
+            &["workspace.files"],
+        ),
+        (
+            "DenyPreviews",
+            environment(|environment| environment.preview_authority = Some(Arc::new(DenyPreviews))),
+            &["workspace.preview"],
+        ),
+        ("no PackagesDb", no_ledger, &["customization.install"]),
+        (
+            "no AutomationEnginePort",
+            environment(|environment| environment.automation_engine = None),
+            &["automation.run"],
+        ),
+        ("no CloudTransportPort", environment(|environment| environment.cloud_transport = None), &["automation.cloud"]),
+        (
+            "settings in memory",
+            environment(|environment| environment.settings = Some(Box::new(MemorySettings::default()))),
+            &["settings.save"],
+        ),
+    ];
+    for (defect, setup, expected) in defects {
+        let refused = unacquired(setup);
+        let named: Vec<&str> = refused.iter().map(|(capability, _)| *capability).collect();
+        assert_eq!(named, expected, "{defect}: {refused:?}");
+    }
+}
+
+// ── the composition refuses a defective set itself ──────────────────────────────────────────
+
+#[test]
+fn production_refuses_a_port_without_its_adapter_by_capability() {
+    let root = TempRoot::new("g6-verify", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let ports = || -> ProductionPorts {
+        let sealer = Arc::new(codepuppy_platform::PlatformCredentialSealer::new(
+            outside.keys.clone(),
+            codepuppy_platform::KeyStoreLabel::new("g6", "dev").unwrap(),
+            Arc::new(fixtures::CountingSecrets::default()),
+        ));
+        let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
+        let composition = compose_with_sealer(&root.layout(), &roots, sealer.clone()).unwrap();
+        let sealer = Some(Wired::<dyn CredentialSealer>::of(sealer));
+        let diagnostics = Arc::new(RuntimeDiagnostics::default());
+        production_ports(&composition, BuildChannel::Dev, sealer, outside.seams(), diagnostics)
+    };
+    assert!(HostEnvironment::production(ports()).is_ok());
+
+    let missing: [(&str, &str, Defect); 11] = [
+        ("account.sign-in", "AccountGateway", |ports| ports.account_gateway = None),
+        ("account.sign-in", "CredentialSealer", |ports| ports.credential_sealer = None),
+        ("models.custom", "RegistrationSource", |ports| ports.registration = None),
+        ("conversation.send", "PromptTransportPort", |ports| ports.prompts = None),
+        ("conversation.send", "EngineControlPort", |ports| ports.engine_control = None),
+        ("conversation.send", "EngineActivatorPort", |ports| ports.engine = None),
+        ("conversation.approval", "ApprovalReplyPort", |ports| ports.approvals = None),
+        ("workspace.files", "WorkspaceFsPorts", |ports| ports.workspace_fs = None),
+        ("workspace.preview", "PreviewReadPort", |ports| ports.preview_reader = None),
+        ("automation.run", "AutomationEnginePort", |ports| ports.automation_engine = None),
+        ("automation.cloud", "CloudTransportPort", |ports| ports.cloud_transport = None),
+    ];
+    for (capability, port, remove) in missing {
+        let mut ports = ports();
+        remove(&mut ports);
+        match HostEnvironment::production(ports).err() {
+            Some(CompositionError::MissingProvider { capability: named, port: at }) => {
+                assert_eq!((named, at), (capability, port));
+            }
+            other => panic!("{capability} without {port}: {other:?}"),
+        }
+    }
+
+    let stand_ins: [(&str, &str, Defect); 3] = [
+        ("account.sign-in", "UnavailableAccountGateway", |ports| {
+            ports.account_gateway = Some(Wired::<dyn AccountGateway>::of(Arc::new(UnavailableAccountGateway)));
+        }),
+        ("account.sign-in", "UnavailableSealer", |ports| {
+            ports.credential_sealer = Some(Wired::<dyn CredentialSealer>::of(Arc::new(UnavailableSealer)));
+        }),
+        ("workspace.files", "LexicalWorkspaces", |ports| {
+            ports.workspace_fs = Some(Wired::<dyn WorkspaceFsPorts>::of(Arc::new(LexicalWorkspaces)));
+        }),
+    ];
+    for (capability, stand_in, replace) in stand_ins {
+        let mut ports = ports();
+        replace(&mut ports);
+        let refused = HostEnvironment::production(ports).err().expect(stand_in);
+        assert_eq!(refused.capability(), Some(capability));
+        assert!(
+            matches!(refused, CompositionError::NotAProductionAdapter { adapter, .. } if adapter.ends_with(stand_in))
+        );
+    }
+
+    // Nothing that could ever start an engine: the application does not start pretending otherwise.
+    let seams = codepuppy_desktop::HostSeams { engine: None, ..outside.seams() };
+    let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
+    let refused = codepuppy_desktop::compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams);
+    assert!(matches!(refused.err(), Some(CompositionError::MissingProvider { .. })));
+}
+
+// ── the profiles ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn no_profile_starts_anything_on_demand_by_starting() {
+    let profiles = [
+        CompositionProfile::Production,
+        CompositionProfile::Offline,
+        CompositionProfile::Development,
+        CompositionProfile::Test,
+    ];
+    for profile in profiles {
+        let root = TempRoot::new("g6-profile", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let composed = outside.compose(&root, profile).unwrap();
+        assert_eq!(composed.profile, profile);
+        let host = composed.desktop_host(outside.config());
+        let idle = |when: &str| {
+            // The engine and its models, plug-ins, connectors, Docker, Office, media and computer
+            // use, terminals and pages are each a category of their own.
+            for kind in ResourceKind::ALL {
+                assert_eq!(host.resource_states(kind), [], "{profile:?}: {kind:?} {when}");
+            }
+            assert_eq!(outside.engine.start_count(), 0, "{profile:?} {when}");
+            assert_eq!(outside.http.sent(), [], "{profile:?} {when}");
+            assert!(outside.browser.opened().is_empty() && outside.keys.asked() == 0, "{profile:?} {when}");
+        };
+        idle("before a window");
+        let shell = host.open_window(Surface::Conversation);
+        idle("with a window");
+        let _rt = runtime(shell, false);
+        assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
+        poll_until(&host, "the restore", |host| {
+            host.poll_background();
+            host.pending_background_jobs() == 0
+        });
+        idle("after its first frame");
+        assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
+    }
+}
+
+#[test]
+fn a_missing_account_or_network_is_said_by_name_and_passes() {
+    let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+    let run = Run::new(Setup::default());
+    // Nobody is signed in: the cloud is refused for want of a credential, not for want of a cloud.
+    let refused = run.host.cloud_dispatch(&call);
+    let unauthorized = match &refused {
+        Ok(DispatchOutcome::Refused { failure, .. }) => *failure == CloudFailure::Unauthorized,
+        Err(HostError::Cloud(codepuppy_cloud::DomainError::Refused(failure))) => *failure == CloudFailure::Unauthorized,
+        _ => false,
+    };
+    assert!(unauthorized, "{refused:?}");
+    assert_eq!(run.outside.http.sent(), [], "nothing left without a credential");
+
+    // The network is down while the user signs in.
+    let press = || run.host.account_action(run.window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
+    press();
+    run.host.flush_background();
+    run.host.ingest_deep_link(&callback_link(&run.outside, "code-down")).unwrap();
+    run.host.flush_background();
+    assert_eq!(run.host.job_error(run.window), Some(HostError::Gateway(GatewayError::Unreachable)));
+    assert_eq!(account_of(&run.host), None);
+
+    // It is back: the same host signs in and reaches the cloud.
+    assert_eq!(automation_cloud(&run), Ok(()));
+
+    // Without a network at all the browser cannot open, and everything local still works.
+    let root = TempRoot::new("g6-offline", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let host = outside.compose(&root, CompositionProfile::Offline).unwrap().desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Account);
+    host.account_action(window, AccountAction::SignIn(AccountEditionChoice::Intl)).unwrap();
+    host.flush_background();
+    assert_eq!(host.job_error(window), Some(HostError::Gateway(GatewayError::BrowserFailed)));
+    host.settings_action(window, SettingsAction::SetFontSize(17)).unwrap();
+    host.flush_settings();
+    assert_eq!(host.job_error(window), Some(HostError::Gateway(GatewayError::BrowserFailed)), "only that failed");
+    let saved = std::fs::read(root.compose().layout.path(LayoutKey::Settings)).unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("17"));
+}
+
+// ── the engine as a process ─────────────────────────────────────────────────────────────────
+
+/// The Nodes of this machine: the one on `PATH` and the one inside this checkout's Electron.
+fn nodes() -> Vec<ManagedNodeRuntime> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
+    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
+    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
+    let electron = electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron));
+    node.map(ManagedNodeRuntime::Node).into_iter().chain(electron).collect()
+}
+
+/// How many processes of this machine run `entry`.
+fn processes_of(entry: &Path) -> usize {
+    let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
+    String::from_utf8_lossy(&listed.stdout).matches(entry.to_str().unwrap()).count()
+}
+
+/// The live proof behind the wiring: Production on the activator the application uses, whose
+/// installation is the server that speaks the engine's protocol (`protocol-engine.mjs`).
+#[test]
+fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it() {
+    let nodes = nodes();
+    assert!(!nodes.is_empty(), "the live test needs `node` on PATH or this checkout's Electron");
+    for runtime in nodes {
+        let root = TempRoot::new("g6-live", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+        let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+        let entry = folder.join("engine.mjs");
+        let install = EngineInstall {
+            runtime,
+            entry: entry.clone(),
+            // This server enters no fence; that the module is there is all a start looks for.
+            fence_addon: entry.clone(),
+            ext_plugin: None,
+            office_manifest: folder.join("office-tools.json"),
+        };
+        let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+        let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+        let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+        let host = composed.desktop_host(outside.config());
+
+        let dormant = |phase: StartupPhase| {
+            assert_eq!(host.runtime_diagnostics().phase(), phase);
+            assert_eq!(host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+            assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
+            assert_eq!(processes_of(&entry), 0, "{phase:?}");
+        };
+        dormant(StartupPhase::L0);
+        let (window, _rt) = open_drawn(&host, Surface::Models);
+        dormant(StartupPhase::L1);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        dormant(StartupPhase::L2);
+
+        // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(window, ModelsAction::Select(model)).unwrap();
+        press_send(&host, window, "hello engine");
+        host.flush_background();
+        assert_eq!(host.draft(window), "hello engine");
+        assert_eq!(processes_of(&entry), 0);
+        let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+
+        host.models_action(window, ModelsAction::Send).unwrap();
+        host.flush_background();
+        assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+        assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
+        assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+        assert_eq!(processes_of(&entry), 1);
+
+        // What the engine says about it: one stream, one prompt, and only for who has its password.
+        let process = activator.process(EnginePurpose::Interactive).unwrap();
+        let connection = process.connection().unwrap().clone();
+        assert_eq!(connection.phase(), ConnectionPhase::Open);
+        assert_eq!(connection.handshake().unwrap().version, "2.2.5");
+        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+        let admitted = host.session_snapshot().admitted;
+        let (session, messages) = admitted.first_key_value().expect("no prompt was admitted");
+        assert_eq!((admitted.len(), messages.len()), (1, 1), "{admitted:?}");
+        let history = connection.fetch_history_snapshot(session).unwrap();
+        let received = history.messages.iter().filter(|message| message.id == messages[0]).count();
+        assert_eq!(received, 1, "the engine holds the prompt once, under the id it was sent with");
+        let output = process.output();
+        let served = |line: &str| output.iter().filter(|known| **known == format!("served {line}")).count();
+        assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
+        assert_eq!(served("GET /api/event"), 1, "{output:?}");
+        assert!(served("GET /api/info") >= 1, "{output:?}");
+        let diagnostics = host.runtime_diagnostics();
+        assert_eq!(diagnostics.unintended_activations(), 0);
+        assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
+
+        let report = host.shutdown(Duration::from_secs(20));
+        assert_eq!((report.stopped, report.owned_children_remaining), (1, 0));
+        assert!(activator.process(EnginePurpose::Interactive).is_none());
+        assert_eq!(processes_of(&entry), 0);
+        // The server started a process of its own, which must not outlive it either.
+        let group = format!("-{}", process.pid());
+        let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
+        assert!(!left.status.success(), "a process of the engine's group is left");
+    }
+}
+
+/// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.
+#[derive(Default)]
+struct LoopbackPorts(Mutex<Vec<(Arc<EgressProxyHost>, TcpListener)>>);
+
+impl EgressListener for LoopbackPorts {
+    fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
+        assert_eq!(proxy.current_fence(), fence, "the proxy knows the engine before it serves it");
+        let mut ports = self.0.lock().unwrap();
+        if let Some((_, open)) = ports.iter().find(|(served, _)| Arc::ptr_eq(served, proxy)) {
+            return Ok(open.local_addr().unwrap().port());
+        }
+        let open = TcpListener::bind("127.0.0.1:0").map_err(|_| NotListening)?;
+        let port = open.local_addr().unwrap().port();
+        ports.push((Arc::clone(proxy), open));
+        Ok(port)
+    }
+}
+
+/// The engine is told of exactly the proxy its fence lets it reach, and that one listens before the
+/// engine is started.
+#[test]
+fn the_fence_and_the_engine_know_the_same_listening_proxy() {
+    let (root, outside) = (TempRoot::new("g6-egress", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let app = root.path.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let file = |name: &str| {
+        std::fs::write(app.join(name), "").unwrap();
+        app.join(name)
+    };
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(file("node")),
+        entry: file("sidecar.js"),
+        fence_addon: file("codepuppy_fence.node"),
+        ext_plugin: None,
+        office_manifest: file("tools.json"),
+    };
+    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let listener = Arc::new(LoopbackPorts::default());
+    let seams =
+        HostSeams { engine: Some(activator.clone()), egress_listener: Some(listener.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
+
+    let start = |purpose, epoch, generation| EngineStart {
+        purpose,
+        account_epoch: AccountEpoch::new(epoch),
+        generation: EngineGeneration::new(generation),
+        cancel: CancelFlag::default(),
+    };
+    let ways_out = |spec: &ManagedEngineSpec| -> Option<Vec<String>> {
+        let lines = spec.seatbelt_profile.as_ref()?.lines().filter(|line| line.contains("allow network-outbound"));
+        Some(lines.map(str::to_owned).collect())
+    };
+    let mut ports = Vec::new();
+    for (purpose, generation) in [(EnginePurpose::Interactive, 2), (EnginePurpose::Automation, 3)] {
+        let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
+        let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
+        TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
+        if host_target() == HostTarget::MacOs {
+            let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
+            assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");
+        }
+        assert_eq!(egress.proxy(purpose).current_fence().engine_generation, EngineGeneration::new(generation));
+        ports.push(port);
+    }
+    assert_ne!(ports[0], ports[1], "each engine has a proxy of its own");
+    let interactive = egress.proxy(EnginePurpose::Interactive);
+    assert_eq!(interactive.current_fence().engine_generation, EngineGeneration::new(2), "the automation left it alone");
+
+    // The next engine finds the same port; a start the account left behind takes nothing back.
+    let next = activator.spec(&start(EnginePurpose::Interactive, 1, 4)).unwrap();
+    assert_eq!(next.bootstrap.egress_proxy_port, Some(ports[0]));
+    egress.account_changed(AccountEpoch::new(2));
+    let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
+    assert_eq!(late.code.as_str(), "engine-start-superseded");
+    assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+}
+
+#[test]
+fn the_application_itself_starts_on_the_production_profile() {
+    let root = TempRoot::new("g6-application", BuildChannel::Dev);
+    // The real seams of this computer. Building the host reads no key and opens no connection, and
+    // nothing is written before a window is drawn.
+    let host = production_host(Some(&root.path), None).unwrap();
+    assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
+    for kind in ResourceKind::ALL {
+        assert_eq!(host.resource_states(kind), []);
+    }
+    assert!(!root.path.exists(), "building the host wrote into the data root");
+}

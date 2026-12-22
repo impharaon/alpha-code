@@ -96,17 +96,40 @@ impl HostCore {
         true
     }
 
-    /// Hands `work` to the lane of `job`, tagged with `window` and the current fence. A full or
-    /// stopped lane refuses at once; the work never runs on this thread.
+    /// Hands `work` to the lane of `job`, tagged with `window` and the current fence, after whatever
+    /// the start still has to restore on that lane. A full or stopped lane refuses at once; the work
+    /// never runs on this thread.
     pub(super) fn submit_job(
         &mut self,
         window: Option<WindowId>,
         job: HostJob,
         work: impl FnOnce() -> HostOutcome + Send + 'static,
     ) -> Result<(), TaskSubmitError> {
+        self.restore_before(job.lane())?;
+        self.queue_job(window, job, work)
+    }
+
+    /// Hands `work` to the lane of `job` as it is.
+    pub(super) fn queue_job(
+        &mut self,
+        window: Option<WindowId>,
+        job: HostJob,
+        work: impl FnOnce() -> HostOutcome + Send + 'static,
+    ) -> Result<(), TaskSubmitError> {
         let tag = ReceiptTag { window, fence: self.fence() };
-        let lane = if job.is_prompt() { &mut self.prompts } else { &mut self.tasks };
-        lane.submit((tag, job), work)
+        self.lane(job.lane()).submit((tag, job), work)
+    }
+
+    pub(super) const fn lane(&mut self, name: LaneName) -> &mut SerialLane<HostOutcome, JobTicket> {
+        match name {
+            LaneName::Host => &mut self.tasks,
+            LaneName::Prompt => &mut self.prompts,
+            LaneName::Control => &mut self.controls,
+            LaneName::Account => &mut self.accounts,
+            LaneName::Cloud => &mut self.clouds,
+            LaneName::Folder => &mut self.folders,
+            LaneName::Engine => &mut self.engine_reads,
+        }
     }
 
     /// Applies the background jobs that ended, in submission order. Returns whether any did.
@@ -168,7 +191,7 @@ impl HostCore {
                 if !current {
                     return;
                 }
-                self.extensions.view = view;
+                self.show_extensions(view);
                 result.err().map(HostError::from)
             }
             HostOutcome::PreviewRead { window, request, read } => {
@@ -184,6 +207,46 @@ impl HostCore {
             }
             HostOutcome::Reconcile { key, message_id, outcome } => {
                 self.reconcile_ended(&tag, &key, &message_id, outcome);
+                None
+            }
+            HostOutcome::Control { control, result } => self.control_ended(control, result, current),
+            HostOutcome::Account(ended) => {
+                self.start.account_restored();
+                if let Err(error) = self.account_ended(ended) {
+                    // A callback belongs to no window: the newest one says why the sign-in failed.
+                    let window = tag.window.or_else(|| self.windows.ids().last().copied());
+                    if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
+                        state.job_error = Some(error);
+                    }
+                }
+                self.restore_cloud();
+                None
+            }
+            HostOutcome::Cloud { service, recovery, epoch } => {
+                self.cloud.service = Some(*service);
+                self.cloud.recovery = recovery;
+                if epoch != self.account.published_epoch {
+                    // The account changed while they were read.
+                    self.fence_cloud(self.account.published_epoch);
+                }
+                None
+            }
+            HostOutcome::Models { engine, custom } => {
+                self.models_restored(engine, custom);
+                None
+            }
+            HostOutcome::Folder(found) => {
+                if let Some(window) = tag.window {
+                    self.folder_found(window, found);
+                }
+                None
+            }
+            HostOutcome::SessionRead { session, read } => {
+                self.session_read(session, current.then_some(read).flatten().map(|read| *read));
+                None
+            }
+            HostOutcome::Registration => {
+                self.registration_read(current);
                 None
             }
             HostOutcome::Aborted(job) => self.job_aborted(&tag, job, desk_current),
@@ -222,7 +285,7 @@ impl HostCore {
             }
             HostJob::Extensions => {
                 let view = self.extensions_host().view();
-                self.extensions.view = view;
+                self.show_extensions(view);
             }
             HostJob::PreviewRead { window, request } => {
                 // A read the pane no longer waits for is refused by the preview domain itself.
@@ -236,6 +299,33 @@ impl HostCore {
             }
             // The prompt is as unconfirmed as before; it can be checked again.
             HostJob::Reconcile => {}
+            HostJob::Control(control) => {
+                let current = tag.fence == self.fence();
+                self.control_ended(control, Err(ControlFailure::Unconfirmed), current);
+            }
+            // What the account domain holds is what happened.
+            HostJob::Account => self.publish_account(),
+            // The runs stay unread, and a dispatch says that the cloud is not available.
+            HostJob::Cloud => {}
+            // The stored endpoints are not known, so no edit may replace them.
+            HostJob::Models => {
+                self.custom.list = CustomListState::Unreadable;
+                self.models_known();
+            }
+            HostJob::Folder => {
+                if let Some(window) = tag.window {
+                    self.folder_found(window, Err(HostError::Interrupted));
+                }
+                return None;
+            }
+            HostJob::SessionRead { session } => {
+                self.session_read(session, None);
+                return None;
+            }
+            HostJob::Registration => {
+                self.registration_read(false);
+                return None;
+            }
         }
         Some(HostError::Interrupted)
     }
@@ -246,7 +336,7 @@ impl HostCore {
         &mut self,
         window: WindowId,
         request: codepuppy_preview::PreviewRequestId,
-        read: Result<Vec<Vec<u8>>, PreviewReadFailure>,
+        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
     ) {
         let Ok(chunks) = read else {
             self.preview(codepuppy_preview::Command::FetchFailed { window, request }).ok();
@@ -265,21 +355,48 @@ impl HostCore {
         let HostViews { approvals, automation, extensions } = views;
         self.approvals.view = approvals;
         self.automation.view = automation;
-        self.extensions.view = extensions;
+        self.show_extensions(extensions);
     }
 
-    /// Waits for every prompt on its way, then for every other queued job. For a data clear, tests
-    /// and shutdown: engine events use [`Self::finish_jobs`], so a slow prompt never holds them up.
+    /// Waits for every prompt on its way, then for every other queued job and for what the start
+    /// still restores. For a data clear, tests and shutdown: engine events use
+    /// [`Self::finish_jobs`], so a slow prompt never holds them up.
     pub(super) fn finish_all(&mut self) {
-        let ended = self.prompts.finish();
-        self.absorb_jobs(ended);
+        self.finish_folders();
+        // Sends that wait for the stored models go out before the ones on their way are waited for.
+        self.finish_models().ok();
+        self.finish_starting_sends();
+        for lane in [LaneName::Prompt, LaneName::Control] {
+            let ended = self.lane(lane).finish();
+            self.absorb_jobs(ended);
+        }
+        self.finish_engine_reads();
         self.finish_jobs();
+        self.finish_start();
+        let ended = self.accounts.finish();
+        self.absorb_jobs(ended);
+        // What an account change handed to the host lane.
+        self.finish_jobs();
+    }
+
+    /// Waits until every window opened what it was asked to.
+    fn finish_folders(&mut self) {
+        loop {
+            for window in self.windows.ids() {
+                self.open_waiting(window);
+            }
+            let ended = self.folders.finish();
+            if !self.absorb_jobs(ended) {
+                return;
+            }
+        }
     }
 
     /// Waits for every queued job of the host lane and applies the results. Never from a press
     /// handler: programmatic calls, engine events, a data clear, tests and shutdown use it, so
     /// nothing they do can overtake a queued job.
     pub(super) fn finish_jobs(&mut self) {
+        self.finish_ledgers();
         self.submit_due_fence();
         let ended = self.tasks.finish();
         self.absorb_jobs(ended);
@@ -323,16 +440,24 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
+        core.restore_after_frame();
         // A fence advance the lane refused earlier is offered again first.
         core.submit_due_fence();
+        for window in core.windows.ids() {
+            if core.windows.get(&window).is_some_and(|state| state.links_ready) {
+                core.open_waiting(window);
+            }
+        }
         let ready = core.settings_writer.drain();
         let settings = core.absorb(ready);
         let ready = core.app.memory.drain();
         let memory = core.absorb_memory(ready);
-        let ended = core.tasks.drain();
-        let jobs = core.absorb_jobs(ended);
-        let ended = core.prompts.drain();
-        core.absorb_jobs(ended) || jobs || memory || settings
+        let mut changed = settings | memory;
+        for lane in LaneName::ALL {
+            let ended = core.lane(lane).drain();
+            changed |= core.absorb_jobs(ended);
+        }
+        core.follow_engine() | changed
     }
 
     /// Waits for every queued memory job and absorbs the results. Never called from a frame.
@@ -355,11 +480,14 @@ impl DesktopHost {
         self.core.borrow().app.memory.pending()
     }
 
-    /// Approval, automation, extensions, custom endpoint and preview jobs, prompts and their checks
-    /// accepted and not yet absorbed.
+    /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
+    /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        core.tasks.pending() + core.prompts.pending()
+        let host = [&core.tasks, &core.folders, &core.engine_reads];
+        let lanes = [&core.prompts, &core.controls, &core.accounts, &core.clouds].into_iter().chain(host);
+        let queued: usize = lanes.map(SerialLane::pending).sum();
+        queued + core.server.starting.len() + core.server.news.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it

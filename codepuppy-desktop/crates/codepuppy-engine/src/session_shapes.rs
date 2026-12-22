@@ -1,0 +1,428 @@
+//! The engine's session messages in the timeline's shapes. The history reader and the live event
+//! projection share it, so a message has the same id, parts and part ids whichever way it arrives.
+//!
+//! Part ids: `<message>:text:<n>` and `<message>:reasoning:<n>` count the parts of that kind, which
+//! is the `ordinal` of the live events; `tool:<call>` names a tool call; `<message>:file:<n>`,
+//! `<message>:error` and `<message>:compaction` the rest.
+//!
+//! A shape this module does not know is left out; it never fails a whole history.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{
+    CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
+    TurnId,
+};
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_session::QueuedPrompt;
+use codepuppy_session::timeline::{
+    AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart,
+    TextPart, TurnErrorPart,
+};
+use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The member of a tool call's metadata the shipped extension writes its provenance to.
+pub(crate) const DISPLAY_KEY: &str = "codepuppyDisplay";
+/// Most tool calls whose provenance is remembered while they run.
+const MAX_REMEMBERED_TOOLS: usize = 4096;
+
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+pub(crate) fn delivery_of(value: &Value) -> Option<PromptDelivery> {
+    match text(value, "delivery")? {
+        "queue" => Some(PromptDelivery::Queue),
+        "steer" => Some(PromptDelivery::Steer),
+        _ => None,
+    }
+}
+
+pub(crate) const fn delivery_name(delivery: PromptDelivery) -> &'static str {
+    match delivery {
+        PromptDelivery::Queue => "queue",
+        PromptDelivery::Steer => "steer",
+    }
+}
+
+/// The message id the engine derives from an event: `evt_…` becomes `msg_…`.
+pub(crate) fn message_id_of_event(event_id: &str) -> Option<String> {
+    event_id.strip_prefix("evt_").map(|rest| format!("msg_{rest}"))
+}
+
+/// A user prompt waiting in the inbox. Other queued items are the engine's own work.
+pub(crate) fn queued_prompt(id: &str, item: &Value) -> Option<QueuedPrompt> {
+    if text(item, "type")? != "user" {
+        return None;
+    }
+    Some(QueuedPrompt {
+        id: InboxItemId::new(id).ok()?,
+        text: item.get("payload").and_then(|payload| text(payload, "text")).unwrap_or_default().to_owned(),
+        delivery: delivery_of(item)?,
+    })
+}
+
+/// The message a delivered inbox item becomes: its payload under the item's id. `None` when it
+/// becomes none (a compaction or a move).
+pub(crate) fn delivered_message(id: &str, item: &Value) -> Option<Value> {
+    let kind = text(item, "type").filter(|kind| matches!(*kind, "user" | "synthetic"))?;
+    let mut message = item.get("payload")?.as_object()?.clone();
+    message.insert(String::from("id"), Value::from(id));
+    message.insert(String::from("type"), Value::from(kind));
+    Some(Value::Object(message))
+}
+
+fn part(id: String, payload: PartPayload) -> Option<HistoryPart> {
+    Some(HistoryPart { id: PartId::new(id).ok()?, payload })
+}
+
+pub(crate) fn text_payload(text: &str) -> PartPayload {
+    PartPayload::Text(TextPart { text: text.to_owned() })
+}
+
+pub(crate) fn reasoning_payload(text: &str) -> PartPayload {
+    PartPayload::Reasoning(ReasoningPart { summary: text.to_owned() })
+}
+
+/// The error of a turn or step, unless it only says that the user stopped it.
+pub(crate) fn error_payload(error: Option<&Value>) -> Option<PartPayload> {
+    let error = error?;
+    let kind = text(error, "type").unwrap_or_default().to_ascii_lowercase();
+    if kind.contains("abort") || kind.contains("interrupt") {
+        return None;
+    }
+    Some(PartPayload::TurnError(TurnErrorPart { message: text(error, "message").unwrap_or_default().to_owned() }))
+}
+
+pub(crate) fn error_part_id(message: &str) -> String {
+    format!("{message}:error")
+}
+
+fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
+    let files = message.get("files").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let attachment = |(index, file): (usize, &Value)| {
+        let mime = text(file, "mime").unwrap_or("application/octet-stream").to_owned();
+        let url = match file.get("source").and_then(|source| text(source, "uri")) {
+            Some(uri) => uri.to_owned(),
+            None => format!("data:{mime};base64,{}", text(file, "data")?),
+        };
+        let filename = text(file, "name").map(str::to_owned);
+        part(format!("{message_id}:file:{index}"), PartPayload::Attachment(AttachmentPart { mime, url, filename }))
+    };
+    files.iter().enumerate().filter_map(attachment).collect()
+}
+
+/// The provenance snapshot the shipped extension writes for a tool call.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolDisplay {
+    identity: ToolIdentity,
+    technical_id: String,
+    authority: ToolAuthority,
+    #[serde(default)]
+    location: Option<ToolLocation>,
+    #[serde(default)]
+    readable: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+struct ToolIdentity {
+    source: ToolOrigin,
+    origin: String,
+    name: String,
+}
+
+/// One segment of a canonical tool id, with the characters permission patterns use escaped.
+fn identity_segment(value: &str) -> String {
+    value.chars().fold(String::with_capacity(value.len()), |mut out, ch| {
+        match ch {
+            '%' | ':' | '*' | '?' | '\\' | '/' => out.push_str(&format!("%{:02X}", u32::from(ch))),
+            ch => out.push(ch),
+        }
+        out
+    })
+}
+
+const fn origin_name(origin: ToolOrigin) -> &'static str {
+    match origin {
+        ToolOrigin::Builtin => "builtin",
+        ToolOrigin::BuiltinV2 => "builtin-v2",
+        ToolOrigin::Plugin => "plugin",
+        ToolOrigin::Mcp => "mcp",
+        ToolOrigin::Host => "host",
+    }
+}
+
+fn canonical_tool_id(origin: ToolOrigin, namespace: &str, name: &str) -> Option<CanonicalToolId> {
+    let id = format!("{}:{}:{}", origin_name(origin), identity_segment(namespace), identity_segment(name));
+    CanonicalToolId::new(id).ok()
+}
+
+impl ToolDisplay {
+    pub fn of_metadata(metadata: Option<&Value>) -> Option<Self> {
+        Self::deserialize(metadata?.get(DISPLAY_KEY)?).ok()
+    }
+}
+
+/// The provenance of calls that are still running. The engine keeps it out of the stored history
+/// until a call ends, and a card's first provenance is final.
+#[derive(Debug, Default)]
+pub(crate) struct ToolDisplays {
+    known: BTreeMap<String, ToolDisplay>,
+}
+
+impl ToolDisplays {
+    pub fn remember(&mut self, call: &str, display: ToolDisplay) {
+        if self.known.len() < MAX_REMEMBERED_TOOLS || self.known.contains_key(call) {
+            self.known.insert(call.to_owned(), display);
+        }
+    }
+
+    pub fn forget(&mut self, call: &str) {
+        self.known.remove(call);
+    }
+
+    pub fn get(&self, call: &str) -> Option<&ToolDisplay> {
+        self.known.get(call)
+    }
+}
+
+/// What a card says about the call's input: the first member that names its subject.
+fn input_summary(input: Option<&Value>) -> String {
+    const SUBJECTS: [&str; 9] =
+        ["command", "filePath", "path", "pattern", "query", "url", "description", "name", "prompt"];
+    let input = input.unwrap_or(&Value::Null);
+    SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
+}
+
+/// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
+/// tool, so it is reported as third-party code and its card shows metadata only.
+pub(crate) fn tool_payload(
+    name: &str,
+    display: Option<&ToolDisplay>,
+    input: Option<&Value>,
+    status: ToolCallStatus,
+    error: Option<&Value>,
+) -> Option<PartPayload> {
+    let summary = match error.and_then(|error| text(error, "message")) {
+        Some(message) => message.to_owned(),
+        None => input_summary(input),
+    };
+    let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
+        (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
+    });
+    Some(PartPayload::ToolCall(ReportedToolCall {
+        canonical_id: canonical_tool_id(origin, namespace, tool)?,
+        origin,
+        claimed_authority: display.map_or(ToolAuthority::NotAsserted, |display| display.authority.clone()),
+        location: display.and_then(|display| display.location.clone()).unwrap_or(ToolLocation::Local),
+        // The engine rates no risk; the permissions domain classifies the request it asks about.
+        risk: RiskClassification::Mid,
+        status,
+        title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
+        summary,
+    }))
+}
+
+pub(crate) fn tool_part_id(call: &str) -> String {
+    format!("tool:{call}")
+}
+
+/// A tool call as the engine stores it.
+#[derive(Deserialize)]
+struct StoredTool {
+    id: String,
+    name: String,
+    state: StoredToolState,
+}
+
+#[derive(Deserialize)]
+struct StoredToolState {
+    status: StoredToolStatus,
+    #[serde(default)]
+    input: Value,
+    #[serde(default)]
+    metadata: Value,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredToolStatus {
+    Streaming,
+    Running,
+    Completed,
+    Error,
+}
+
+/// A stored tool call. One that still runs and whose provenance is not known yet is left out: the
+/// live stream adds it once it is.
+fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
+    let StoredTool { id, name, state } = StoredTool::deserialize(tool).ok()?;
+    let status = match state.status {
+        StoredToolStatus::Streaming => ToolCallStatus::Pending,
+        StoredToolStatus::Running => ToolCallStatus::Running,
+        StoredToolStatus::Completed => ToolCallStatus::Completed,
+        StoredToolStatus::Error => ToolCallStatus::Error,
+    };
+    let stored = ToolDisplay::of_metadata(Some(&state.metadata));
+    let display = stored.as_ref().or_else(|| displays.get(&id));
+    if display.is_none() && !status.is_terminal() {
+        return None;
+    }
+    let payload = tool_payload(&name, display, Some(&state.input), status, state.error.as_ref())?;
+    part(tool_part_id(&id), payload)
+}
+
+fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<HistoryPart> {
+    let content = message.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    // A part still being written is stored empty; its text follows on the live stream.
+    let open = message.get("time").is_none_or(|time| time.get("completed").is_none());
+    let (mut texts, mut reasonings) = (0_u32, 0_u32);
+    let mut parts: Vec<_> = content
+        .iter()
+        .filter_map(|item| match text(item, "type")? {
+            "text" => {
+                let ordinal = texts;
+                texts += 1;
+                let body = text(item, "text").filter(|body| open || !body.trim().is_empty())?;
+                part(format!("{id}:text:{ordinal}"), text_payload(body))
+            }
+            "reasoning" => {
+                let ordinal = reasonings;
+                reasonings += 1;
+                let body = text(item, "text").filter(|body| open || !body.trim().is_empty())?;
+                part(format!("{id}:reasoning:{ordinal}"), reasoning_payload(body))
+            }
+            "tool" => tool_part(item, displays),
+            _ => None,
+        })
+        .collect();
+    parts.extend(error_payload(message.get("error")).and_then(|error| part(error_part_id(id), error)));
+    parts
+}
+
+/// The timeline messages one stored message becomes, in order.
+pub(crate) fn project_message(message: &Value, turn: Option<&TurnId>, displays: &ToolDisplays) -> Vec<HistoryMessage> {
+    let (Some(id), Some(kind)) = (text(message, "id"), text(message, "type")) else { return Vec::new() };
+    let entry = |id: String, role: MessageRole, parts: Vec<HistoryPart>| {
+        Some(HistoryMessage { id: MessageId::new(id).ok()?, role, turn_id: turn.cloned(), parts })
+    };
+    let first_text = |body: &str| part(format!("{id}:text:0"), text_payload(body));
+    let projected = match kind {
+        "user" => {
+            let mut parts: Vec<_> =
+                text(message, "text").filter(|body| !body.is_empty()).and_then(first_text).into_iter().collect();
+            parts.extend(file_parts(id, message));
+            vec![entry(id.to_owned(), MessageRole::User, parts)]
+        }
+        // Shown only when the engine gave it a description; the rest is context for the model.
+        "synthetic" => {
+            let Some(description) = text(message, "description").filter(|body| !body.trim().is_empty()) else {
+                return Vec::new();
+            };
+            vec![entry(id.to_owned(), MessageRole::User, first_text(description).into_iter().collect())]
+        }
+        "shell" => {
+            let command = first_text(text(message, "command").unwrap_or_default());
+            let mut entries = vec![entry(id.to_owned(), MessageRole::User, command.into_iter().collect())];
+            if let Some(output) = message.get("output").and_then(|output| text(output, "output")) {
+                let reply = format!("{id}:assistant");
+                let output = part(format!("{reply}:text:0"), text_payload(output));
+                entries.push(entry(reply, MessageRole::Assistant, output.into_iter().collect()));
+            }
+            entries
+        }
+        "assistant" => {
+            vec![entry(id.to_owned(), MessageRole::Assistant, assistant_parts(id, message, displays))]
+        }
+        "compaction" => {
+            let payload = match text(message, "status") {
+                Some("completed") => {
+                    let summary = text(message, "summary").unwrap_or_default().to_owned();
+                    Some(PartPayload::CompactionSummary(CompactionSummaryPart { summary }))
+                }
+                Some("failed") => error_payload(message.get("error")),
+                _ => None,
+            };
+            let Some(payload) = payload else { return Vec::new() };
+            let parts = part(format!("{id}:compaction"), payload).into_iter().collect();
+            vec![entry(id.to_owned(), MessageRole::Assistant, parts)]
+        }
+        "idle" => {
+            let Some(error) = error_payload(message.get("error")) else { return Vec::new() };
+            let parts = part(error_part_id(id), error).into_iter().collect();
+            vec![entry(id.to_owned(), MessageRole::Assistant, parts)]
+        }
+        _ => Vec::new(),
+    };
+    projected.into_iter().flatten().collect()
+}
+
+/// Follows the turns through a session: the first prompt after the session went idle opens one,
+/// and prompts steered in while it runs belong to it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnTracker {
+    current: Option<TurnId>,
+    /// True once an assistant message of the current turn reported an error.
+    error_shown: bool,
+}
+
+impl TurnTracker {
+    pub const fn current(&self) -> Option<&TurnId> {
+        self.current.as_ref()
+    }
+
+    /// A prompt became a message. True when it opened a turn.
+    pub fn prompt(&mut self, id: &str) -> bool {
+        if self.current.is_some() {
+            return false;
+        }
+        self.current = TurnId::new(id).ok();
+        self.current.is_some()
+    }
+
+    pub const fn error_reported(&mut self) {
+        self.error_shown = true;
+    }
+
+    /// The session went idle. True when an error of the turn is already on one of its messages.
+    pub fn idle(&mut self) -> bool {
+        self.current = None;
+        std::mem::take(&mut self.error_shown)
+    }
+}
+
+/// A whole stored history, oldest message first, and the turn it leaves open.
+pub(crate) fn project_history(messages: &[Value], displays: &ToolDisplays) -> (Vec<HistoryMessage>, TurnTracker) {
+    let mut turns = TurnTracker::default();
+    let mut projected = Vec::with_capacity(messages.len());
+    for message in messages {
+        let turn = turns.current().cloned();
+        match text(message, "type") {
+            Some("idle") => {
+                if !turns.idle() {
+                    projected.extend(project_message(message, turn.as_ref(), displays));
+                }
+                continue;
+            }
+            Some("user" | "synthetic") => {
+                let entries = project_message(message, None, displays);
+                if !entries.is_empty() {
+                    turns.prompt(text(message, "id").unwrap_or_default());
+                }
+                projected.extend(
+                    entries.into_iter().map(|entry| HistoryMessage { turn_id: turns.current().cloned(), ..entry }),
+                );
+                continue;
+            }
+            Some("assistant") if error_payload(message.get("error")).is_some() => turns.error_reported(),
+            _ => {}
+        }
+        projected.extend(project_message(message, turn.as_ref(), displays));
+    }
+    (projected, turns)
+}

@@ -1,0 +1,55 @@
+//! External networking: one HTTP exchange ([`http`]), the browser launcher ([`browser`]), and the
+//! two domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
+//! cloud domain's direct HTTP transport ([`cloud`]). URLs and paths are this layer's; the domains
+//! name routes and editions only.
+
+pub mod account;
+pub mod browser;
+pub mod cloud;
+pub mod http;
+#[cfg(test)]
+pub(crate) mod test_server;
+
+pub use account::{
+    DEFAULT_EXCHANGE_TIMEOUT, EndpointSource, PlatformAccountGateway, SignInClient, decode_token_response,
+};
+pub use browser::{BrowserError, BrowserOpener, SystemBrowserOpener, check_browser_url};
+pub use cloud::{
+    CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable, DEFAULT_CLOUD_TIMEOUT, PlatformCloudTransport,
+    ReconcileEndpoint, RouteError,
+};
+pub use http::{
+    CurlHttpsClient, DEFAULT_RESPONSE_CAP, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
+    LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
+};
+
+/// Percent-encodes everything outside RFC 3986's unreserved set, for a query value or a path
+/// segment.
+pub(crate) fn percent_encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encoding_keeps_only_unreserved_characters() {
+        assert_eq!(percent_encode("abc-_.~09"), "abc-_.~09");
+        assert_eq!(percent_encode("codepuppy://auth/callback"), "codepuppy%3A%2F%2Fauth%2Fcallback");
+        assert_eq!(percent_encode("openid profile"), "openid%20profile");
+        assert_eq!(percent_encode("ü&="), "%C3%BC%26%3D");
+    }
+}

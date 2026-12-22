@@ -28,7 +28,7 @@ bun scripts/native-package/verify-candidate.ts --bundle <该目录>/CodePuppyNat
 bun test ./scripts/native-architecture/g10.test.ts
 ```
 
-依赖已编译时，构建约 20 秒，校验 5 到 20 秒（系统首次扫描新程序较慢）。
+依赖已编译时，构建约半分钟，校验 5 到 20 秒（系统首次扫描新程序较慢）。
 
 ## 候选包
 

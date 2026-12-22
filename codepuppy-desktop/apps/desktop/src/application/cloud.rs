@@ -842,3 +842,375 @@ fn sidecar_reply(tool: FirstPartyCloudTool, outcome: Result<DispatchOutcome, Hos
         Err(error) => failed("cloud_failed", error.to_string(), CloudFailureNext::None),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+
+    use codepuppy_account::{
+        AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
+        EnvironmentTier, EnvironmentsV1, IssuedCredentials, SignInGrant, UnavailableAccountGateway,
+    };
+    use codepuppy_contracts::entities::AccountId;
+    use codepuppy_contracts::layout::CloudStateFile;
+    use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
+    use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+    use codepuppy_engine::sidecar_wire::CloudCallContext;
+    use codepuppy_platform::{
+        CloudCredentialPort, CloudRouteTable, EndpointSource, LoopbackHttpClient, PlatformCloudTransport,
+    };
+
+    use super::*;
+
+    const PNG: &[u8] = b"png-bytes-for-test";
+    const ARTIFACT: &str = "art_tool_image_generate_00000000000000000000000000000000";
+
+    // ── the cloud on the wire ───────────────────────────────────────────────────────────────
+
+    /// One request as it arrived: its line and its credential.
+    type Asked = (String, String);
+    type Site = Arc<dyn Fn(&str) -> (u16, Vec<u8>) + Send + Sync>;
+
+    /// A cloud on this computer that answers with what `site` says to a request line.
+    struct Cloud {
+        base: String,
+        asked: Arc<Mutex<Vec<Asked>>>,
+    }
+
+    impl Cloud {
+        fn start(site: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let (asked, site): (Arc<Mutex<Vec<Asked>>>, Site) = (Arc::default(), Arc::new(site));
+            let seen = Arc::clone(&asked);
+            // It ends with the test's process.
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    serve(stream, &seen, &site);
+                }
+            });
+            Self { base, asked }
+        }
+
+        fn asked(&self) -> Vec<Asked> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    fn serve(mut stream: TcpStream, asked: &Mutex<Vec<Asked>>, site: &Site) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (mut line, mut bearer, mut length) = (String::new(), String::new(), 0usize);
+        reader.read_line(&mut line).unwrap();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            let Some((name, value)) = header.trim_end().split_once(": ") else { break };
+            match name.to_ascii_lowercase().as_str() {
+                "authorization" => bearer = value.to_owned(),
+                "content-length" => length = value.parse().unwrap(),
+                _ => {}
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
+        asked.lock().unwrap().push((line.clone(), bearer));
+        let (status, body) = site(&line);
+        let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    struct At(String);
+
+    impl EndpointSource for At {
+        fn endpoints(&self, _: Option<codepuppy_account::Edition>) -> Option<EndpointSet> {
+            let url = EndpointUrl::parse_override(&self.0).ok()?;
+            let (web, platform, account, cloud) = (url.clone(), url.clone(), url.clone(), url.clone());
+            Some(EndpointSet { web, platform, account, cloud, mcp: url })
+        }
+    }
+
+    /// Names the route a request goes to as its credential.
+    struct PerRoute;
+
+    impl CloudCredentialPort for PerRoute {
+        fn bearer(&self, _: AccountEpoch, _: CloudAuthMode, route: CloudRoute) -> Option<Redacted<String>> {
+            Some(Redacted::new(format!("{route:?}")))
+        }
+    }
+
+    // ── what lies on this computer ──────────────────────────────────────────────────────────
+
+    /// The cloud's state files, kept in memory.
+    #[derive(Default)]
+    struct Files(Mutex<Vec<(CloudStateFile, Vec<u8>)>>);
+
+    impl codepuppy_cloud::CloudStoragePorts for Files {
+        fn read(&self, file: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+            let files = self.0.lock().unwrap();
+            let found = files.iter().rev().find(|(known, _)| *known == file);
+            Ok(found.map_or(RawReadOutcome::Missing, |(_, bytes)| RawReadOutcome::Bytes(bytes.clone())))
+        }
+
+        fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+            self.0.lock().unwrap().push((file, bytes.to_vec()));
+            Ok(())
+        }
+    }
+
+    /// Credentials that are not kept.
+    struct Forgets;
+
+    impl codepuppy_account::Ports for Forgets {
+        fn store(&self, _: CredentialRecord<'_>) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
+        fn clear(&self, _: CredentialSlot) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+
+        fn store_discovery(&self, _: &DiscoveredEndpoints) -> codepuppy_account::Persisted {
+            Ok(())
+        }
+    }
+
+    /// Someone who signed in, with one credential per purpose.
+    fn signed_in(now: UtcTimestamp) -> Arc<AccountService> {
+        let service = AccountService::new(
+            Box::new(Forgets),
+            Box::new(ManualClock::starting_at(now)),
+            EnvironmentsV1::locked().unwrap(),
+            EnvironmentTier::Dev,
+            AccountEpoch::new(1),
+        );
+        let expires = UtcTimestamp::from_epoch_millis(now.epoch_millis() + 3_600_000);
+        let token = |name: &str| AccessToken::new(Redacted::new(name.to_owned()), expires).unwrap();
+        let credentials = IssuedCredentials {
+            platform: PlatformPurposeScope::ROUTE_BUNDLE
+                .into_iter()
+                .map(|scope| (scope, token(scope.wire())))
+                .collect(),
+            archive: Some(token("archive")),
+            refresh_token: Redacted::new(String::from("refresh")),
+        };
+        let identity = AccountIdentity {
+            account_id: AccountId::new("acct_a").unwrap(),
+            display_name: String::from("a"),
+            masked_phone_or_email: String::from("a@example.test"),
+        };
+        let grant = SignInGrant { identity, edition: None, credentials, discovery: None };
+        service.complete_sign_in(AccountEpoch::new(1), grant).unwrap();
+        Arc::new(service)
+    }
+
+    /// A folder of its own under the system's temporary folder, gone with the test.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("cp-cloud-{name}-{}", std::process::id()));
+            std::fs::remove_dir_all(&path).ok();
+            std::fs::create_dir_all(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+
+        /// Every file below it, as paths relative to it.
+        fn files(&self) -> Vec<String> {
+            fn walk(folder: &Path, root: &Path, found: &mut Vec<String>) {
+                for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                    if entry.file_type().unwrap().is_dir() {
+                        walk(&entry.path(), root, found);
+                    } else {
+                        found.push(entry.path().strip_prefix(root).unwrap().to_str().unwrap().to_owned());
+                    }
+                }
+            }
+            let mut found = Vec::new();
+            walk(&self.0, &self.0, &mut found);
+            found.sort();
+            found
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// The cloud domain of somebody signed in, connected to `cloud`.
+    fn connected(cloud: &Cloud) -> (CloudHost, AccountEpoch) {
+        let now = UtcTimestamp::from_epoch_millis(1_765_000_000_000);
+        let (clock, account) = (Arc::new(ManualClock::starting_at(now)), signed_in(now));
+        let epoch = account.current_epoch();
+        let uploads = Arc::new(UploadShelf::default());
+        let transport = PlatformCloudTransport::new(
+            Arc::new(LoopbackHttpClient::default()),
+            Arc::new(At(cloud.base.clone())),
+            Arc::new(PerRoute),
+            CloudRouteTable::desktop_baseline(),
+            uploads.clone(),
+        );
+        let host = CloudHost {
+            storage: Arc::new(Files::default()),
+            transport: Some(Arc::new(transport)),
+            limits: codepuppy_cloud::CheckedLimits::locked(),
+            uploads,
+            account: Some((account, Arc::new(UnavailableAccountGateway))),
+            ids: Arc::new(SequentialIdMint::default()),
+            clock,
+            held: Mutex::default(),
+        };
+        host.restored(host.restore(epoch)());
+        (host, epoch)
+    }
+
+    /// What the engine is told after its session in `directory` called `tool`.
+    fn called(cloud: &(CloudHost, AccountEpoch), directory: &Path, tool: CloudCallTool, input: &str) -> CloudCallReply {
+        let id = || String::from("id");
+        let directory = directory.to_str().unwrap().to_owned();
+        let call = CloudCallContext { directory, session_id: id(), agent: id(), call_id: id(), message_id: id() };
+        let input = JsonDocument::from_json_text(input).unwrap();
+        cloud.0.call(cloud.1, &CloudCallRequest { call, tool, input }).reply
+    }
+
+    fn failure(reply: CloudCallReply) -> CloudToolFailure {
+        match reply {
+            CloudCallReply::Failed { failure, .. } => failure,
+            CloudCallReply::Succeeded { output, .. } => panic!("it succeeded: {}", output.to_json_text()),
+        }
+    }
+
+    // ── generated images ────────────────────────────────────────────────────────────────────
+
+    /// The answer of `/v1/tools/image_generate` as `cloud-native-tools.test.ts` has it, for an image
+    /// that hashes to `sha256`.
+    fn generated(sha256: &str) -> Vec<u8> {
+        serde_json::json!({
+            "provider": "openai", "model": "gpt-image-2.5-flare", "width": 1024, "height": 1024, "image_count": 1,
+            "reservation_id": "res_fixture", "input_tokens": 10, "output_tokens": 20,
+            "artifacts": [{
+                "schemaVersion": 1, "id": ARTIFACT, "source": "cloud", "name": "image.png", "size": PNG.len(),
+                "claimedMime": "image/png", "detectedMime": "image/png", "sha256": sha256, "trust": "platform",
+                "role": "primary",
+                "contentRef": {
+                    "kind": "http-stream", "url": format!("/v1/cloud/artifacts/{ARTIFACT}/content"), "auth": "bearer",
+                },
+                "verification": { "status": "verified" },
+                "provenance": { "producer": "tool", "tool": "image_generate" },
+            }],
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn png_digest() -> String {
+        Sha256Digest::hash_bytes(PNG).to_hex()
+    }
+
+    const GENERATE: &str = "POST /v1/tools/image_generate";
+
+    fn is_generate(asked: &[Asked]) -> usize {
+        asked.iter().filter(|(line, _)| line == GENERATE).count()
+    }
+
+    #[test]
+    fn a_generated_image_is_charged_once_and_saved_where_the_model_asked() {
+        let cloud =
+            Cloud::start(|line| if line == GENERATE { (200, generated(&png_digest())) } else { (200, PNG.to_vec()) });
+        let (host, project) = (connected(&cloud), Folder::new("saved"));
+        let own = format!(".codepuppy/runs/{ARTIFACT}/artifacts/image.png");
+        for (input, file) in [
+            (r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#, "assets/cat.png"),
+            (r#"{"prompt":"a cat"}"#, own.as_str()),
+        ] {
+            let before = cloud.asked().len();
+            let reply = called(&host, &project.0, CloudCallTool::CloudImageGenerate, input);
+            let CloudCallReply::Succeeded { output, .. } = reply else { panic!("{input}: {reply:?}") };
+            let saved: serde_json::Value = serde_json::from_str(&output.to_json_text()).unwrap();
+            let path = project.0.join(file);
+            let said = serde_json::json!({ "saved_path": path, "width": 1024, "height": 1024, "sha256": png_digest() });
+            assert_eq!(saved, said, "{input}");
+            assert_eq!(std::fs::read(path).unwrap(), PNG, "{input}");
+            let read = format!("GET /v1/cloud/artifacts/{ARTIFACT}/content");
+            let expected = [
+                (String::from(GENERATE), String::from("Bearer ImageGenerate")),
+                (read, String::from("Bearer artifact.read")),
+            ];
+            assert_eq!(cloud.asked()[before..], expected, "{input}: made once and read once");
+        }
+        assert_eq!(project.files(), [own.as_str(), "assets/cat.png"], "and nothing else is left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_would_leave_the_project_is_neither_charged_nor_written() {
+        let cloud =
+            Cloud::start(|line| if line == GENERATE { (200, generated(&png_digest())) } else { (200, PNG.to_vec()) });
+        let (host, project, outside) = (connected(&cloud), Folder::new("escape"), Folder::new("escape-outside"));
+        std::os::unix::fs::symlink(&outside.0, project.0.join("away")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("cat.png"), project.0.join("link.png")).unwrap();
+        std::fs::create_dir(project.0.join("folder")).unwrap();
+        let absolute = outside.0.join("cat.png").to_str().unwrap().to_owned();
+        for (path, code) in [
+            ("../cat.png", "output-path-outside-project"),
+            ("a/../../cat.png", "output-path-outside-project"),
+            (absolute.as_str(), "output-path-outside-project"),
+            ("away/cat.png", "output-path-outside-project"),
+            ("link.png", "output-path-outside-project"),
+            ("folder", "output-path-unavailable"),
+        ] {
+            let input = serde_json::json!({ "prompt": "a cat", "output_path": path }).to_string();
+            let refused = failure(called(&host, &project.0, CloudCallTool::CloudImageGenerate, &input));
+            assert_eq!(refused.code, code, "{path}");
+        }
+        assert_eq!((cloud.asked(), outside.files()), (Vec::new(), Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_becomes_a_link_while_the_image_is_made_gets_nothing() {
+        for while_reading in [false, true] {
+            let (project, outside) = (Folder::new("swapped"), Folder::new("swapped-outside"));
+            let (assets, away) = (project.0.join("assets"), outside.0.clone());
+            std::fs::create_dir(&assets).unwrap();
+            let cloud = Cloud::start(move |line| {
+                if (line == GENERATE) != while_reading {
+                    std::fs::remove_dir_all(&assets).unwrap();
+                    std::os::unix::fs::symlink(&away, &assets).unwrap();
+                }
+                if line == GENERATE { (200, generated(&png_digest())) } else { (200, PNG.to_vec()) }
+            });
+            let input = r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#;
+            let refused = failure(called(&connected(&cloud), &project.0, CloudCallTool::CloudImageGenerate, input));
+            assert_eq!(refused.code, "output-path-outside-project", "{while_reading}");
+            assert_eq!((outside.files(), is_generate(&cloud.asked())), (Vec::new(), 1), "{while_reading}");
+        }
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_saved_is_not_made_again_and_leaves_nothing_behind() {
+        let wrong = "b".repeat(64);
+        for (sha256, content, code) in [
+            (png_digest(), (404, Vec::new()), "not-found"),
+            (png_digest(), (500, Vec::new()), "network"),
+            (wrong, (200, PNG.to_vec()), "sha256-mismatch"),
+            (png_digest(), (200, b"png".to_vec()), "size-mismatch"),
+        ] {
+            let answer = generated(&sha256);
+            let cloud =
+                Cloud::start(move |line| if line == GENERATE { (200, answer.clone()) } else { content.clone() });
+            let project = Folder::new(&format!("unsaved-{code}"));
+            let input = r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#;
+            let unsaved = failure(called(&connected(&cloud), &project.0, CloudCallTool::CloudImageGenerate, input));
+            assert_eq!((unsaved.code.as_str(), unsaved.retryable), (code, Some(false)));
+            assert!(unsaved.message.contains(ARTIFACT), "{code}: {}", unsaved.message);
+            assert_eq!((is_generate(&cloud.asked()), project.files()), (1, Vec::new()), "{code}");
+        }
+    }
+}

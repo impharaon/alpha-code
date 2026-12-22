@@ -174,8 +174,12 @@ fn model_input_becomes_the_call_of_its_tool() {
 
     let image = call(FirstPartyCloudTool::ImageGenerate, json!({ "prompt": "a cat", "extra": 1 })).unwrap();
     assert_eq!(image.body, br#"{"prompt":"a cat"}"#);
-    let saved = json!({ "prompt": "a cat", "output_path": "cat.png" });
-    assert_eq!(code(FirstPartyCloudTool::ImageGenerate, saved), "output-path-unavailable");
+    // Where the image is saved is the host's to check; the cloud is not told.
+    let saved =
+        call(FirstPartyCloudTool::ImageGenerate, json!({ "prompt": "a cat", "output_path": "cat.png" })).unwrap();
+    assert_eq!(saved.body, br#"{"prompt":"a cat"}"#);
+    let unnamed = json!({ "prompt": "a cat", "output_path": 7 });
+    assert_eq!(code(FirstPartyCloudTool::ImageGenerate, unnamed), "invalid-input");
     let as_task = json!({ "kind": "image-generation" });
     assert_eq!(code(FirstPartyCloudTool::Dispatch, as_task), "image_generation_is_sync");
     let mut long = task();

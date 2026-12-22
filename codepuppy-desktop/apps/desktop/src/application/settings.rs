@@ -13,6 +13,7 @@ use codepuppy_settings::CapabilityDocument;
 use codepuppy_workspace::WipeAuthorization;
 
 use super::settings_writer::DesktopCapabilities;
+use super::sidecar_answers::ShutAnswers;
 use super::*;
 use crate::runtime::ResourceKind;
 
@@ -38,17 +39,21 @@ struct PressedClear {
     engine: Option<Arc<LazyEngine>>,
     /// Only a data clear ends the terminals; signing out leaves the user's shells alone.
     pty: Option<Arc<dyn PtySupervisor>>,
+    /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
+    /// before that is still answered, and the answer may write.
+    answers: Option<Arc<ShutAnswers>>,
     /// Whether the credentials are gone; `None` until they were asked to go.
     credentials: Option<bool>,
 }
 
 impl PressedClear {
-    /// Ends the engines and terminals and waits for their end until the step gives up. Returns whether
-    /// none is left. Off the frame only.
+    /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
+    /// given, until the step gives up. Returns whether none is left. Off the frame only.
     fn quiesce(&self) -> bool {
         let engines = self.engine.as_ref().is_none_or(|engine| engines_ended(engine, self.until));
         let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(self.until) == 0);
-        engines && terminals
+        let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(self.until));
+        engines && terminals && answers
     }
 }
 
@@ -204,6 +209,7 @@ impl HostCore {
             until: Instant::now() + CLEAR_WITHIN,
             engine: self.server.engine.clone(),
             pty: self.workspace.pty.clone().filter(|_| level == ClearLevel::Data),
+            answers: (level == ClearLevel::Data).then(|| Arc::new(self.answering.shut())),
             credentials: None,
         };
         self.generation += 1;
@@ -267,6 +273,9 @@ impl HostCore {
             // The turns ended with their engines and hold nothing any more.
             engine.running_turns().iter().for_each(|session| engine.work_settled(session));
         }
+        if let Some(answers) = &clear.answers {
+            answers.data_root_emptied();
+        }
         let clear = PressedClear { until: Instant::now() + CLEAR_WITHIN, ..clear };
         self.wipe_for(clear, Arc::new(Mutex::new(Some(authorization))), Duration::ZERO)
     }
@@ -282,6 +291,7 @@ impl HostCore {
         let account = self.account.host.as_ref().map(|account| Arc::clone(&account.service));
         let (wiper, wiping, ending, window) =
             (self.app.wiper.clone(), Arc::clone(&held), Arc::clone(&held), clear.window);
+        let answers = clear.answers.clone();
         let step = move || -> HostApply {
             std::thread::sleep(pause);
             let quiet = clear.quiesce();
@@ -299,6 +309,7 @@ impl HostCore {
         };
         let ended = move |core: &mut HostCore, _: &ReceiptTag| {
             core.settle_clear(&ending, false, false);
+            drop(answers);
         };
         let queued = self.submit_lane_work_or(Some(window), LaneName::Engine, ended, step);
         queued.is_err().then(|| self.settle_clear(&held, false, false)).flatten()
@@ -350,7 +361,15 @@ impl HostCore {
         self.generation += 1;
         let phase = self.app.clear.finish(authorization, wiped)?.clone();
         self.publish_account();
+        self.answer_after_clear();
         Ok(phase)
+    }
+
+    /// Lets engines ask again once no clear of [`DesktopHost::begin_clear`] runs any more.
+    fn answer_after_clear(&mut self) {
+        if !self.is_clearing() {
+            self.app.answers_shut = None;
+        }
     }
 
     /// Gives back the terminals of every window, each ending what runs in it.
@@ -520,11 +539,23 @@ impl DesktopHost {
     }
 
     /// Starts a clear of `level`. The host's own background writers (settings and memory) are
-    /// drained here; the engine and the package store report for themselves before `deadline_ms`.
+    /// drained here; the engine and the package store report for themselves before `deadline_ms`. What
+    /// an engine asked before a data clear is answered first: an answer that is not given before
+    /// `deadline_ms` may still write, so the clear ends there with nothing removed.
     pub fn begin_clear(&self, level: ClearLevel, deadline_ms: u64) -> Result<ClearGeneration, HostError> {
+        let until = Instant::now() + Duration::from_millis(deadline_ms);
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
+        if level == ClearLevel::Data {
+            let shut = core.answering.shut();
+            if !shut.drained(until) {
+                core.app.clear.report_failed(generation, ClearSubsystem::EngineSidecars)?;
+                core.generation += 1;
+                return Err(CLEAR_FAILED);
+            }
+            core.app.answers_shut = Some(shut);
+        }
         // Every queued settings, memory, policy, approval, automation, extensions and endpoint
         // write lands before the writers count as drained, and every accepted prompt has been
         // handed to the engine, which reports for itself.
@@ -533,8 +564,11 @@ impl DesktopHost {
         let ready = core.app.memory.finish();
         core.absorb_memory(ready);
         core.finish_all();
-        core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, core.clock.monotonic())?;
+        let now = core.clock.monotonic();
+        let reported = core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, now).map(|_| ());
+        core.answer_after_clear();
         core.generation += 1;
+        reported?;
         Ok(generation)
     }
 
@@ -548,13 +582,15 @@ impl DesktopHost {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
         let now = core.clock.monotonic();
-        let phase = if drained {
-            core.app.clear.report_drained(generation, subsystem, now)?.clone()
+        let reported = if drained {
+            core.app.clear.report_drained(generation, subsystem, now)
         } else {
-            core.app.clear.report_failed(generation, subsystem)?.clone()
+            core.app.clear.report_failed(generation, subsystem)
         };
+        let reported = reported.cloned();
+        core.answer_after_clear();
         core.generation += 1;
-        Ok(phase)
+        Ok(reported?)
     }
 
     /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
@@ -566,7 +602,9 @@ impl DesktopHost {
         let core = &mut *guard;
         let now = core.clock.monotonic();
         core.app.clear.check_deadline(now);
-        let authorization = core.app.clear.authorize_wipe(generation)?;
+        let authorized = core.app.clear.authorize_wipe(generation);
+        core.answer_after_clear();
+        let authorization = authorized?;
         let credentials_gone = match &core.account.host {
             Some(account) => account.service.forget_all_credentials().persisted.is_ok(),
             None => false,
@@ -578,6 +616,9 @@ impl DesktopHost {
             let ready = core.app.memory.finish();
             core.absorb_memory(ready);
             core.finish_all();
+            if let Some(shut) = &core.app.answers_shut {
+                shut.data_root_emptied();
+            }
         }
         core.wipe_and_publish(authorization, credentials_gone, true)
     }

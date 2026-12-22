@@ -99,7 +99,7 @@ use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
-use self::sidecar_answers::AnswerNotes;
+use self::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState, ShutAnswers};
 use self::startup::{ExtensionsRestore, HeldSend, StagedStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
@@ -129,7 +129,7 @@ mod window;
 mod workspace;
 
 pub(crate) use frame::{Frame, OpenFrame};
-pub use sidecar_answers::{AskingEngine, SidecarAnswers};
+pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -501,6 +501,8 @@ struct ApplicationScope {
     /// The one-click data clear of the data root.
     wiper: DataRootWiper,
     clear: DataClearCoordinator,
+    /// Keeps the questions of engines out while a clear begun by [`DesktopHost::begin_clear`] runs.
+    answers_shut: Option<ShutAnswers>,
     /// Links from the operating system waiting for, or delivered to, a ready window.
     deep_links: DeepLinkQueue,
     /// Memory reads and writes run on this lane, off the frame and input path.
@@ -684,6 +686,8 @@ struct HostCore {
     cloud: Arc<CloudHost>,
     /// What engines were told that a page may show.
     answered: Arc<AnswerNotes>,
+    /// What engines are being told, which a data clear waits for.
+    answering: Arc<AnswerGate>,
     previews: PreviewScope,
     /// What the installed packages offer, for sends.
     capabilities: CapabilityCache,
@@ -813,6 +817,7 @@ impl DesktopHost {
             app_state,
             wiper,
             clear: DataClearCoordinator::default(),
+            answers_shut: None,
             deep_links: DeepLinkQueue::default(),
             memory: MemoryWorker::start(memory),
             memory_scope: MemoryScope::UserPrivate,
@@ -852,8 +857,9 @@ impl DesktopHost {
             automations.restore(ids.as_ref(), clock.as_ref());
         }
         let automation_view = automations.view();
+        let answering = Arc::<AnswerGate>::default();
         let cloud = Arc::new(CloudHost {
-            storage: cloud_state,
+            storage: Arc::new(FencedCloudState { files: cloud_state, gate: Arc::clone(&answering) }),
             transport: cloud_transport,
             limits: codepuppy_cloud::CheckedLimits::locked(),
             uploads,
@@ -940,6 +946,7 @@ impl DesktopHost {
             },
             cloud,
             answered: Arc::default(),
+            answering,
             previews: PreviewScope {
                 service: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
                 authority: preview_authority,

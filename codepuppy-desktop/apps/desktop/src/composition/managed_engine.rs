@@ -54,7 +54,7 @@ use super::local::data_root_fence;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening};
 use crate::application::approval_desk::WriteFence;
-use crate::application::{AskingEngine, SidecarAnswers};
+use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{StartFailure, StopReport};
 
 /// How often a start under way looks whether anybody still waits for it.
@@ -150,7 +150,9 @@ struct EngineDesk {
 
 /// One question on its way, with everything its answer needs.
 struct Question {
-    answers: Option<SidecarAnswers>,
+    /// The host's answers and their leave to answer this question; `None` before the host took over
+    /// and while its data root is cleared.
+    answers: Option<(SidecarAnswers, AdmittedAnswer)>,
     engine: Option<AskingEngine>,
     pinned: PinnedFiles,
     message: SidecarInbound,
@@ -161,7 +163,7 @@ impl Question {
     fn answer(self) {
         let known = match (&self.message, &self.answers, &self.engine) {
             (SidecarInbound::PinnedFile(asked), ..) => Some(HostReply::PinnedFile(self.pinned.deliver(&asked.file_id))),
-            (asked, Some(answers), Some(engine)) => answers.answer(engine, asked),
+            (asked, Some((answers, admitted)), Some(engine)) => answers.answer_admitted(admitted, engine, asked),
             _ => None,
         };
         self.send(known);
@@ -241,12 +243,20 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
 }
 
 impl EngineDesk {
+    /// The host's answers, with the leave to give one now. It is taken on the thread that was asked, so
+    /// a data clear knows of every answer from the moment its question arrived.
+    fn admitted(&self) -> Option<(SidecarAnswers, AdmittedAnswer)> {
+        let answers = self.answers.get()?;
+        Some((answers.clone(), answers.admit()?))
+    }
+
     /// The engine of `generation` broke. Whether a package it had loaded is to blame is the host's to
     /// find out.
     fn broke(&self, generation: EngineGeneration, reason: TripReason) {
         lock(&self.engines).remove(&generation);
-        if let Some(answers) = self.answers.get().cloned() {
-            aside(answers, move |answers| answers.engine_broke(generation, reason)).ok();
+        if let Some(admitted) = self.admitted() {
+            aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
+                .ok();
         }
     }
 }
@@ -257,7 +267,7 @@ impl SidecarHost for EngineDesk {
     fn receive(&self, call: SidecarCall) {
         let SidecarCall { generation, message, reply: Some(reply) } = call else { return };
         let engine = lock(&self.engines).get(&generation).cloned();
-        let (answers, pinned) = (self.answers.get().cloned(), self.pinned.clone());
+        let (answers, pinned) = (self.admitted(), self.pinned.clone());
         if let Err(question) = aside(Question { answers, engine, pinned, message, reply }, Question::answer) {
             question.send(None);
         }

@@ -39,13 +39,14 @@ use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EngineGeneration,
     EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease, Sha256Digest};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
@@ -59,9 +60,10 @@ use codepuppy_desktop::{
     ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
     production_host,
 };
+use codepuppy_engine::sidecar_wire::{CloudCallContext, CloudCallRequest, CloudCallTool, JsonDocument};
 use codepuppy_engine::{
-    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedEngineSpec,
-    ManagedLimits, ManagedNodeRuntime,
+    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, HostReply, ManagedEngineSpec,
+    ManagedLimits, ManagedNodeRuntime, SidecarInbound,
 };
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
@@ -75,7 +77,7 @@ use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
-use codepuppy_workspace::WorkspaceFsPorts;
+use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
@@ -934,6 +936,76 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let report = host.shutdown(Duration::from_secs(20));
     assert_eq!(report.owned_children_remaining, 0);
     assert_eq!(processes_of(&entry), 0);
+}
+
+/// A cloud dispatch the engine of the current account asks the host for.
+fn dispatch_for(host: &DesktopHost) -> (AskingEngine, SidecarInbound) {
+    let id = || String::from("id");
+    let call = CloudCallContext {
+        directory: id(),
+        session_id: String::from("ses_1"),
+        agent: id(),
+        call_id: id(),
+        message_id: id(),
+    };
+    let input = JsonDocument::from_json_text(r#"{"kind":"code-review"}"#).unwrap();
+    let account_epoch = host.account_snapshot().unwrap().epoch;
+    let engine = AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None };
+    (engine, SidecarInbound::CloudCall(CloudCallRequest { call, tool: CloudCallTool::CloudDispatch, input }))
+}
+
+/// The engine asked the cloud, which has not answered, and the user clears the data root. The answer
+/// belongs to a run of before the clear: the clear waits for it and removes what it recorded, and one
+/// that does not come in time stops the clear with everything still there.
+#[test]
+fn a_cloud_answer_an_engine_still_waits_for_never_writes_into_a_cleared_data_root() {
+    let (root, outside) = (TempRoot::new("g6-late", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    sign_in(&host, &outside, window, SUBJECT);
+    // What the sign-in reads by itself is over.
+    host.flush_background();
+    let pending_runs = root.compose().cloud_state.path(CloudStateFile::PendingRuns);
+    let recorded = || std::fs::read_to_string(&pending_runs).unwrap_or_default().contains("request");
+
+    std::thread::scope(|scope| {
+        let ask = |answers: SidecarAnswers, (engine, asked)| scope.spawn(move || answers.answer(&engine, &asked));
+        let cloud = outside.http.hold();
+        outside.http.answer(202, &json!({ "schema_version": 1, "job_id": "job_1", "status": "queued" }));
+        let late = ask(host.sidecar_answers(), dispatch_for(&host));
+        cloud.wait_entered(1);
+        assert!(recorded(), "a dispatch is recorded before it leaves");
+
+        // A caller that does not wait long enough is told so, and nothing went.
+        assert!(host.begin_clear(ClearLevel::Data, 50).is_err() && recorded());
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            host.poll_background();
+            assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
+            assert!(recorded(), "nothing goes while an answer may still be written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Whoever asks now is not served: its engine ends with the clear.
+        let (engine, asked) = dispatch_for(&host);
+        assert!(host.sidecar_answers().answer(&engine, &asked).is_none());
+        assert_eq!(cloud.entered(), 1, "and nothing left for it");
+
+        cloud.open();
+        assert!(matches!(late.join().unwrap(), Some(HostReply::CloudCall(_))));
+        assert_eq!(cloud.overstayed(), 0);
+        poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    });
+    host.flush_background();
+    assert!(!recorded(), "{:?}", std::fs::read_to_string(&pending_runs));
+    assert_eq!(host.cloud_snapshot().map(|runs| runs.pending.len()), Some(0));
+
+    // The host answers again, for the account that signs in next.
+    let (engine, asked) = dispatch_for(&host);
+    assert!(matches!(host.sidecar_answers().answer(&engine, &asked), Some(HostReply::CloudCall(_))));
 }
 
 /// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.

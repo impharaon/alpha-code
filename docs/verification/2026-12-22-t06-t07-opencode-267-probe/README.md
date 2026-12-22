@@ -44,7 +44,7 @@
 
 | 增量 | 证据（2.6.7） | 对 C3 的含义 |
 | --- | --- | --- |
-| 自动化默认开启 | `start()` 无条件 fork `Automation.Service.run`（[process.ts:205](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L205)）；旧实验开关 `schedules` 删除，配置 `automations` 缺省为 true（[automation.ts:412](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/core/src/automation.ts#L412)） | 与 ADR-022 的唯一调度权威冲突。需 owner 决定，或注入 `automations:false` 并登记 ADR-048 权威项 |
+| 自动化默认开启 | `start()` 无条件 fork `Automation.Service.run`（[process.ts:205](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L205)）；旧实验开关 `schedules` 删除，配置 `automations` 缺省为 true（[automation.ts:412](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/core/src/automation.ts#L412)） | 与 ADR-022 的唯一调度权威冲突。需 owner 决定，或注入 `automations:false` 并登记 ADR-048#sovereignty 权威项 |
 | 一次性搜索索引构建 | [process.ts:207](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L207) | 复核围栏与数据根 |
 | 选项拆分 | `AppOptions` + 监听字段，新增 `instructions.claude`（[options.ts:39](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/options.ts#L39)） | `buildEngineServerOptions` 需传 `instructions.claude=false`，或保留 #1994 的等价接管 |
 | 新的免口令升级 | 浏览器隧道、机器链路（开启时）、MCP 客户端票据（[process.ts:303](https://github.com/anomalyco/opencode/blob/adc701182843aa571988547015c31c3117d3b82f/packages/server/src/process.ts#L303)） | 对照进程内 fetch 包装与出网围栏复核 |
@@ -176,7 +176,7 @@ transport_seam: 8 passed; ambient_key: 1 passed
 T12 开工前须满足：
 
 - **ADR-037**：把模型协议实现从 TS `@opencode/ai` 换成 `opencode-ai` 视为独立代次变更，要有独立 Issue / PR / 决策、六轴能力清点和反转门禁。
-- **ADR-048**：`l1r-platform-credential-header`、`l1r-output-caps` 与供应商白名单在原生层就位后必须照旧通过。
+- **ADR-048#sovereignty**：`l1r-platform-credential-header`、`l1r-output-caps` 与供应商白名单在原生层就位后必须照旧通过。
 - **ADR-061**：创建 crate 前按精确包名、清单路径和加载方登记；桌面不得链接 `opencode-ai`。
 
 未验证：
@@ -192,7 +192,7 @@ T12 开工前须满足：
 
 - 在隔离升级分支移植 37 个冲突接管路径和 6 个其他冲突。
 - 用非 `instanceof` 方式重写项目闸门的托管判断。
-- 由 owner 决定自动化默认值并注入，补 ADR-048 权威项。
+- 由 owner 决定自动化默认值并注入，补 ADR-048#sovereignty 权威项。
 - 重新落点 ADR-051 环境接管与 `compaction.ts` 的 `LLMClient`。
 - 给 `build-engine` 一个模块形态的 `modelsSnapshot`，然后在升级后的树上重跑同一套构建与运行时探针。
 

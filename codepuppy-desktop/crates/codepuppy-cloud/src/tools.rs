@@ -1,4 +1,4 @@
-//! The ten first-party cloud tools (ADR-004 §4.1, ADR-055; `CLOUD_NATIVE_TOOLS` in
+//! The ten first-party cloud tools (ADR-055#cloud; `CLOUD_NATIVE_TOOLS` in
 //! `packages/schema/src/codepuppy-cloud-tools.ts`) and the only request shape they leave the
 //! domain in. A first-party call is a [`DirectCloudHttpRequest`] carrying its account epoch,
 //! request id, credential purpose and, when it mutates, an idempotency key derived from the

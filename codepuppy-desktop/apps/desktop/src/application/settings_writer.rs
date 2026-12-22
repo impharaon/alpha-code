@@ -1,0 +1,112 @@
+//! Background settings writes. A window's settings action is queued on a bounded lane and run by
+//! one writer thread against the settings domain's serial queue, so a commit and its fsync never
+//! run inside a frame or an input handler. A full or stopped lane refuses the edit; it is never
+//! committed on the caller's thread. Results come back on a second channel that the
+//! host drains when a window polls; until then every window keeps showing the last published
+//! snapshot.
+//!
+//! A window that queues several edits before it has seen its first one land would otherwise
+//! submit them all against the same, now stale, revision. The writer remembers what each window's
+//! last commit produced and uses it as the base of the next edit that still names the old one.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use codepuppy_contracts::entities::WindowId;
+use codepuppy_contracts::primitives::RevisionToken;
+use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
+use feature_settings::FeatureAction as SettingsAction;
+
+use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply};
+use crate::runtime::SerialLane;
+
+/// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
+pub const QUEUE_CAPACITY: usize = 64;
+
+/// One queued settings action of one window.
+#[derive(Debug)]
+pub struct WriteJob {
+    pub window: WindowId,
+    /// The authority the window showed when the user acted.
+    pub base: Option<SettingsAuthority>,
+    pub action: SettingsAction,
+}
+
+/// What a queued action did, for the window that asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteDone {
+    pub window: WindowId,
+    pub effect: SettingsEffect,
+}
+
+/// The writer's own state: the queue it writes through and the per-window chain of commits.
+struct WriterState {
+    service: Arc<DesktopSettings>,
+    /// window → (the base revision its last commit was queued against, what that commit produced).
+    chain: BTreeMap<WindowId, (Option<RevisionToken>, SettingsAuthority)>,
+}
+
+impl WriterState {
+    fn run(&mut self, job: WriteJob) -> WriteDone {
+        let named = job.base.as_ref().map(|base| base.revision.clone());
+        let base = match self.chain.get(&job.window) {
+            // The window has not shown its own last commit yet: build on what it produced.
+            Some((from, produced)) if *from == named => Some(produced.clone()),
+            _ => job.base,
+        };
+        let (effect, produced) = apply(&self.service, base.as_ref(), &job.action);
+        if let Some(produced) = produced {
+            self.chain.insert(job.window, (named, produced));
+        }
+        WriteDone { window: job.window, effect }
+    }
+}
+
+/// The host's handle on the background writer.
+pub struct SettingsWriter {
+    lane: SerialLane<WriteDone>,
+    /// The writer's chain of commits; only the lane's worker uses it, one job at a time.
+    state: Arc<Mutex<WriterState>>,
+    /// Refusals of jobs the lane did not accept.
+    local: Vec<WriteDone>,
+}
+
+impl SettingsWriter {
+    pub fn start(service: Arc<DesktopSettings>) -> SettingsWriter {
+        SettingsWriter {
+            lane: SerialLane::start("codepuppy-settings-writer", QUEUE_CAPACITY),
+            state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new() })),
+            local: Vec::new(),
+        }
+    }
+
+    /// Queues `job`. Never waits for a commit; a full or stopped writer refuses the job.
+    pub fn submit(&mut self, job: WriteJob) {
+        let window = job.window;
+        let state = Arc::clone(&self.state);
+        let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
+        if self.lane.submit(run).is_err() {
+            self.local.push(WriteDone { window, effect: SettingsEffect::Refused(SettingsWriteError::WriteFailed) });
+        }
+    }
+
+    /// Results that are ready now, in submission order. Never waits.
+    pub fn drain(&mut self) -> Vec<WriteDone> {
+        let mut ready = std::mem::take(&mut self.local);
+        ready.extend(self.lane.drain());
+        ready
+    }
+
+    /// Waits for every queued job and returns all results. Off the frame path only: tests,
+    /// the headless smoke run and shutdown.
+    pub fn finish(&mut self) -> Vec<WriteDone> {
+        let mut ready = std::mem::take(&mut self.local);
+        ready.extend(self.lane.finish());
+        ready
+    }
+
+    /// Jobs queued and not yet drained.
+    pub fn pending(&self) -> usize {
+        self.lane.pending() + self.local.len()
+    }
+}

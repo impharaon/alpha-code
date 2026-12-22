@@ -1,6 +1,7 @@
 //! The production adapters that need nothing but this machine and the data root: preview
 //! authorisation of workspace files, the directory-write identity re-check with its fence truth and
-//! folder rules, and the capability rules every remembered approval is saved in.
+//! folder rules, the capability rules every remembered approval is saved in, and the port shims the
+//! workspace and memory domains are assembled over.
 //!
 //! None of them decides a product rule: the preview domain decides what may open, the permissions
 //! domain what a decision releases. These only resolve real paths, stat them and write the V1
@@ -12,7 +13,8 @@ use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::entities::{AccountId, ApprovalScope, CanonicalDirectory, PreviewResourceRef, WorkspaceId};
-use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
+use codepuppy_contracts::primitives::{EpochFence, MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_permissions::directory_fence::{
     DirectoryApprovalPorts, DirectoryStat, DirectoryStatFailure, DirectoryTargetIdentity, FenceGrantFailure,
@@ -22,6 +24,10 @@ use codepuppy_permissions::rules::{
 };
 use codepuppy_preview::{AuthorisedResource, ContentFacts, ExpectedIntegrity, ReadPlan, ResolvedLocation};
 use codepuppy_storage::{PolicyDocument, PolicyJsonStores};
+use codepuppy_workspace::{
+    DomainError as WorkspaceError, MemoryCommitError, MemoryPorts, MemoryScope, MemoryService, WorkspaceFsPorts,
+    WorkspaceService,
+};
 use serde::{Deserialize, Serialize};
 
 /// The directory of every open workspace, as the host attached it. The preview adapter reads it on
@@ -312,6 +318,66 @@ impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
         persist_rules(self.stores, &partition, vec![rule.clone()])
     }
 }
+
+// ── workspace and memory assembly ─────────────────────────────────────────────────────
+
+/// Memory storage behind one trait object, so the service is the same type whichever store the
+/// composition root chose.
+pub struct MemoryPortsBox(pub Box<dyn MemoryPorts>);
+
+impl MemoryPorts for MemoryPortsBox {
+    fn read_memory(&self, scope: &MemoryScope) -> Result<RawReadOutcome, StorageFailure> {
+        self.0.read_memory(scope)
+    }
+
+    fn commit_memory(
+        &self,
+        scope: &MemoryScope,
+        expected: Option<&RevisionToken>,
+        bytes: &[u8],
+    ) -> Result<(), MutationFailure<MemoryCommitError>> {
+        self.0.commit_memory(scope, expected, bytes)
+    }
+}
+
+/// Workspace identity as this build resolves it: a directory names a workspace only when it is
+/// already a canonical absolute path. Nothing is read from the disk, so a link spelled
+/// differently opens its own workspace until the platform resolves real paths; and no resource
+/// lease is taken yet, so there is nothing to release.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LexicalWorkspaces;
+
+impl WorkspaceFsPorts for LexicalWorkspaces {
+    fn resolve_realpath(&self, raw: &str) -> Result<CanonicalDirectory, StorageFailure> {
+        CanonicalDirectory::new(raw).map_err(|_| StorageFailure::NotAFile)
+    }
+}
+
+impl codepuppy_workspace::Ports for LexicalWorkspaces {
+    fn release_lease(&self, _lease: &ResourceLease) -> Result<(), WorkspaceError> {
+        Ok(())
+    }
+}
+
+/// The workspace registry of one desktop host.
+pub type DesktopWorkspaces = WorkspaceService<LexicalWorkspaces>;
+
+/// The host clock handed to services that take a clock by value.
+#[derive(Clone)]
+pub struct SharedClock(pub Arc<dyn ClockPort>);
+
+impl ClockPort for SharedClock {
+    fn now_utc(&self) -> UtcTimestamp {
+        self.0.now_utc()
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        self.0.monotonic()
+    }
+}
+
+/// The memory domain of one desktop host.
+pub type DesktopMemory = MemoryService<MemoryPortsBox, SharedClock>;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

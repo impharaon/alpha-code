@@ -41,7 +41,7 @@ use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_desktop::bindings::customization::{CustomizationError, InstallRefusal, LedgerRecovery};
+use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
 use codepuppy_desktop::{Composition, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{
@@ -828,10 +828,10 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, CanonicalToolId, SessionId};
     use codepuppy_contracts::ports::TimestampedIdMint;
     use codepuppy_contracts::primitives::EpochFence;
-    use codepuppy_desktop::bindings::conversation::{
+    use codepuppy_desktop::application::approval_desk::{
         ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
     };
-    use codepuppy_desktop::bindings::local::LocalDirectoryApprovals;
+    use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::directory_fence::ProtectedRoots;
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};

@@ -172,7 +172,7 @@ pub fn found() -> DiscoveredEndpoints {
 /// A first start: no account is signed in and the models domain knows it.
 pub fn signed_out_config() -> HostConfig {
     HostConfig {
-        workspace: workspace(),
+        workspace: Some(workspace()),
         account: AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true },
         catalog: catalog(),
         locale: Locale::EnUs,

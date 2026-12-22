@@ -21,7 +21,9 @@ use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::AccountGateway;
-use codepuppy_desktop::bindings::conversation::{ApprovalReplyPort, ControlFailure, EngineControl, EngineControlPort};
+use codepuppy_desktop::application::approval_desk::{
+    ApprovalReplyPort, ControlFailure, EngineControl, EngineControlPort,
+};
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig};
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_preview::{

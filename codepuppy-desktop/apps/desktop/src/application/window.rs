@@ -1,0 +1,186 @@
+//! Window use cases: opening and closing windows, switching pages and running closed commands.
+
+use super::*;
+
+impl HostCore {
+    /// Switches `window` to `surface`; a native preview view follows its mode.
+    pub(super) fn switch_surface(&mut self, window: WindowId, surface: Surface) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        let before = state.summary.surface;
+        state.summary.surface = surface;
+        self.generation += 1;
+        if before.mode() != surface.mode() {
+            // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
+            self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+}
+
+impl DesktopHost {
+    /// Opens a window on `surface` in the host's locale and the system theme.
+    pub fn open_window(&self, surface: Surface) -> WindowShell {
+        let locale = self.core.borrow().locale;
+        self.open_window_with(surface, locale, ThemeChoice::System)
+    }
+
+    pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: ThemeChoice) -> WindowShell {
+        let mut core = self.core.borrow_mut();
+        let window = core.ids.mint_window_id();
+        let summary = WindowSummary { surface, theme, locale, picker_open: false };
+        // A new window composes in the workspace that was chosen (on the command line, or by a link);
+        // without one it starts with no chat and a chat action says that no workspace is open. The
+        // data root is never a workspace.
+        let chosen = core.workspace.default_directory.clone();
+        let chat = chosen
+            .and_then(|directory| core.attach(directory.as_str(), window))
+            .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
+        core.windows.insert(window, WindowState::new(summary, chat));
+        core.generation += 1;
+        core.observe_memory(Some(window));
+        let workspace =
+            core.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone());
+        // A window's preview pane follows the workspace its chat is in; reads it was not authorised
+        // for are refused by the preview domain itself.
+        core.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace }).ok();
+        core.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        WindowShell::new(self.clone(), window)
+    }
+
+    /// Closes `window`: it gives back the leases it held (and no other window's), detaches from its
+    /// workspace and every draft it composed is discarded.
+    pub fn close_window(&self, window: WindowId) {
+        let mut core = self.core.borrow_mut();
+        let leases = core.windows.remove(window);
+        core.app.deep_links.window_gone(window);
+        // The window's native view and reads go with it.
+        core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
+        for held in leases {
+            let release = WorkspaceCommand::ReleaseLease {
+                workspace: held.workspace,
+                lease: held.lease.lease_id,
+                generation: held.lease.generation,
+            };
+            // A lease its workspace already released has nothing left to release.
+            core.workspace.service.handle(release).ok();
+        }
+        // Detaching a closed window from every workspace cannot fail.
+        if let Ok(outcome) = core.workspace.service.handle(WorkspaceCommand::CloseWindow { window }) {
+            core.forget_released(&outcome.released);
+        }
+        core.sync_roots();
+        let keys: Vec<DraftKey> =
+            core.session.snapshot().drafts.keys().filter(|key| key.window == window).cloned().collect();
+        for key in keys {
+            // Discarding a draft cannot fail.
+            core.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
+        }
+        core.generation += 1;
+    }
+
+    /// The chat `window` composes in.
+    pub fn chat(&self, window: WindowId) -> Option<ChatSlot> {
+        self.core.borrow().windows.get(&window).and_then(|state| state.chat.clone())
+    }
+
+    /// The leases `window` holds now (its terminals); they go back when it closes.
+    pub fn window_leases(&self, window: WindowId) -> Vec<ResourceLease> {
+        self.core.borrow().windows.leases_of(window).into_iter().map(|held| held.lease).collect()
+    }
+
+    pub fn window(&self, window: WindowId) -> Option<WindowSummary> {
+        self.core.borrow().windows.get(&window).map(|state| state.summary)
+    }
+
+    /// What `window` showed in its last frame.
+    pub fn presented(&self, window: WindowId) -> Option<Presented> {
+        self.core.borrow().windows.get(&window).and_then(|state| state.presented.clone())
+    }
+
+    /// Whether `window` has not yet shown the current state of the services.
+    pub fn is_stale(&self, window: WindowId) -> bool {
+        let core = self.core.borrow();
+        let Some(state) = core.windows.get(&window) else { return false };
+        let published = core.settings.shared_snapshot();
+        let shown = state.presented.as_ref().map(|presented| &presented.settings);
+        state.rendered_generation != core.generation || shown != Some(&published.ui)
+    }
+
+    /// Selects the surface whose navigation tab is `key`.
+    pub fn select_tab(&self, window: WindowId, key: &str) {
+        if let Some(surface) = Surface::from_tab_key(key) {
+            self.set_surface(window, surface);
+        }
+    }
+
+    pub fn set_surface(&self, window: WindowId, surface: Surface) {
+        self.core.borrow_mut().switch_surface(window, surface);
+    }
+
+    /// Runs a closed command in `window`: the command table names the page or action it addresses.
+    pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
+        match command_route(command) {
+            CommandRoute::Navigate(surface) => self.set_surface(window, surface),
+            CommandRoute::Conversation(action) => return self.conversation_action(window, action),
+            CommandRoute::Models(action) => return self.models_action(window, action),
+            CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::Settings(action) => self.settings_action(window, action)?,
+            CommandRoute::RunSelectedAutomation => {
+                let selected = {
+                    let core = self.core.borrow();
+                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+                    core.automation_props(state).selected
+                };
+                let id = selected.ok_or(HostError::NotConnected(command))?;
+                return self.automation_action(window, AutomationAction::RunNow(id));
+            }
+            CommandRoute::ToggleTheme => {
+                let mut core = self.core.borrow_mut();
+                let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+                let system_dark = state.presented.as_ref().is_some_and(|presented| presented.system_dark);
+                state.summary.theme = state.summary.theme.toggled(system_dark);
+                core.generation += 1;
+            }
+            CommandRoute::SignIn => {
+                let edition = self.core.borrow().account.host.as_ref().map(|account| account.edition);
+                let edition = edition.ok_or(HostError::AccountUnavailable)?;
+                return self.account_action(window, AccountAction::SignIn(edition));
+            }
+            CommandRoute::SignOut => {
+                // The window signs out the account it showed; a window still showing an earlier
+                // account signs out nothing.
+                let epoch = {
+                    let core = self.core.borrow();
+                    if core.account.host.is_none() {
+                        return Err(HostError::AccountUnavailable);
+                    }
+                    core.shown_epoch(window)
+                };
+                return self.account_action(window, AccountAction::SignOut { epoch });
+            }
+            // These domains are not connected in this build: the command is refused by name and
+            // nothing changes.
+            CommandRoute::NotConnected => return Err(HostError::NotConnected(command)),
+        }
+        Ok(())
+    }
+
+    /// The settings section `window` shows.
+    pub fn settings_section(&self, window: WindowId) -> Option<SettingsSectionTab> {
+        self.core.borrow().windows.get(&window).map(|state| state.section)
+    }
+
+    /// The Customization Center channel `window` shows, with the entry selected in it.
+    pub fn customization_choice(
+        &self,
+        window: WindowId,
+    ) -> Option<(feature_customization::CustomizationChannel, Option<feature_customization::ItemRef>)> {
+        let core = self.core.borrow();
+        let state = core.windows.get(&window)?;
+        Some((state.customization.channel, state.customization.selected.clone()))
+    }
+
+    /// The automation selected on `window`'s automations page.
+    pub fn selected_automation(&self, window: WindowId) -> Option<codepuppy_contracts::entities::AutomationId> {
+        self.core.borrow().windows.get(&window).and_then(|state| state.automation.clone())
+    }
+}

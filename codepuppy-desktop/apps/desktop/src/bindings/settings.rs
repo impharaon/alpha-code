@@ -11,11 +11,12 @@ use codepuppy_settings::{DocumentState, DomainError, SettingsService, Snapshot a
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
-    DocumentHealth, EndpointKind, FeatureAction as SettingsAction, MemoryProjectionView, ModelOption,
-    SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
+    DocumentHealth, EndpointKind, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus,
+    MemoryProjectionView, ModelOption, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
 };
 
 use crate::composition::{SettingsPortsBox, short_revision};
+use crate::windows::WindowMemory;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
@@ -206,6 +207,30 @@ fn committed(
         Ok(success) => (SettingsEffect::Committed { changed: success.changed }, Some(success.authority)),
         Err(rejection) => (SettingsEffect::Refused(rejection.code), None),
     }
+}
+
+/// The memory section of the settings page, as one window shows it.
+pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
+    let Some(base) = &memory.base else {
+        return MemoryProjectionView {
+            status: MemoryProjectionStatus::Unavailable,
+            text: String::new(),
+            candidates: Vec::new(),
+        };
+    };
+    let status = if memory.conflict {
+        MemoryProjectionStatus::Conflict
+    } else if memory.writing > 0 {
+        MemoryProjectionStatus::Pending
+    } else {
+        MemoryProjectionStatus::Synced
+    };
+    let candidates = base
+        .candidates
+        .iter()
+        .map(|entry| MemoryCandidateView { id: entry.id.as_str().to_owned(), text: entry.text.clone() })
+        .collect();
+    MemoryProjectionView { status, text: memory.draft.clone().unwrap_or_else(|| base.text.clone()), candidates }
 }
 
 #[cfg(test)]

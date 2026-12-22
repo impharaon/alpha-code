@@ -1,11 +1,18 @@
 {
   "source": "impharaon/alpha-work/docs/specs/codepuppy-native-upgrade/assets",
-  "commit": "818cd84c9d8fdada02d1934234c897cb8dbfff5e",
+  "commit": "ab984835e80f6cff7f22c6d07f23c4dca4b9aab9",
   "files": {
     "architecture.json": "a53449472e55e3fa32b4398e04d8be6d3e28f5008a20083ab080c16d228ac39f",
     "contracts.json": "2bd9ed183f6d23792e9538c98943128a6f142e61364aa539408957b389eef05d",
     "recovery.json": "b12109f03206005ce008146181907ebef55eef89d29b1b68896d78f68e5abc7d",
     "settings.example.json": "e4fd543a0cc353cc3ea698fdce29a1c4ac9a82c140084a12a78ac537543e7f79",
-    "verify_contracts.mjs": "941e190c067e2e83f06001e3500f49cacb8434dcf0f4c161d30e087c454be756"
+    "verify_contracts.mjs": "941e190c067e2e83f06001e3500f49cacb8434dcf0f4c161d30e087c454be756",
+    "runtime-components.json": "95149d7ff82719bf56db83f130f91f410208d222717a2e1c411ae0c2d1ce5224",
+    "runtime-resources.json": "13fe328d4a1ae5cf3d9870aef241a4f8b1b79ac77c4705648dd38d975185c905",
+    "runtime-transitions.json": "31a76afe82f8658ccdd7e6b7f116cf82ac6d53ef432c45567baabbe7dc0038bf",
+    "runtime-benchmarks.json": "5155183435345ceb8c91ff810d96c3d08bd8c7c6638036d949df5295b3670357",
+    "module-standards.json": "48aad235ff40914505b4f2d5670be0868c3a0f67276584c23e4f426cb8fd1ec9",
+    "capability-wiring.json": "0f7af79d054f66b589bb85a816a08597d4d796c5cd49c11b8fe9f7b4b1c2d00f",
+    "rust-workspaces.json": "a42d320604343b7a5bd367b92c58b95b9f0ec131e3dfb2ff27b5662c72230d3c"
   }
 }

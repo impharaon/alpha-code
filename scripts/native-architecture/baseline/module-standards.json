@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "status": "draft",
+  "policy": "architecture.json",
+  "publicSurface": {
+    "domain": {
+      "coreRoles": ["Snapshot", "Command", "DomainError", "Ports"],
+      "associatedRoles": ["Service", "Effect", "Receipt", "Port", "Payload", "Result"],
+      "evidence": ["definition", "purpose", "consumer"]
+    },
+    "feature": {
+      "entry": ["ViewProps", "FeatureAction", "view"],
+      "owns": ["presentation", "interaction"],
+      "forbidden": ["direct-io", "credential-storage", "policy-decision", "model-verdict", "engine-management"]
+    },
+    "contract": {"owns":["shared-values","boundary-types","pure-conversions","foundation-ports"],"io":false},
+    "ui": {"owns":["design-system","interaction-primitives"]},
+    "application": {"owns":["bootstrap","composition","application","runtime","windows","navigation","commands","shell","bindings"]},
+    "adapter": {"owns":["external-io","protocol-mapping","technical-failures"]}
+  },
+  "portTargets": [
+    {"symbol":"AccountGateway","consumer":"codepuppy-account","provider":"codepuppy-platform"},
+    {"symbol":"CredentialSealer","consumer":"codepuppy-account","provider":"codepuppy-platform"},
+    {"symbol":"EngineControlPort","consumer":"codepuppy-session","provider":"codepuppy-engine"},
+    {"symbol":"PromptTransportPort","consumer":"codepuppy-session","provider":"codepuppy-engine"},
+    {"symbol":"PromptReconcilePort","consumer":"codepuppy-session","provider":"codepuppy-engine"},
+    {"symbol":"ApprovalReplyPort","consumer":"codepuppy-permissions","provider":"codepuppy-engine"},
+    {"symbol":"Ports::persist_policy","consumer":"codepuppy-permissions","provider":"codepuppy-storage"},
+    {"symbol":"Ports::record_decision_state","consumer":"codepuppy-permissions","provider":"codepuppy-storage"},
+    {"symbol":"AutomationEnginePort","consumer":"codepuppy-automation","provider":"codepuppy-engine"},
+    {"symbol":"RegistrationSource","consumer":"codepuppy-models","provider":"codepuppy-engine"},
+    {"symbol":"WorkspaceFsPorts","consumer":"codepuppy-workspace","provider":"codepuppy-platform"},
+    {"symbol":"PreviewReadPort","consumer":"codepuppy-preview","provider":"codepuppy-platform","proposed":true},
+    {"symbol":"Ports::commit_enabled","consumer":"codepuppy-extensions","provider":"codepuppy-storage"},
+    {"symbol":"Ports::commit_document","consumer":"codepuppy-settings","provider":"codepuppy-storage"},
+    {"symbol":"CloudTransportPort","consumer":"codepuppy-cloud","provider":"codepuppy-platform"}
+  ],
+  "stateScopes": {
+    "Application":"AppRuntime",
+    "Account":"AccountService",
+    "Server":"EngineRuntime",
+    "Window":"WindowManager",
+    "Workspace":"WorkspaceService",
+    "Session":"SessionService"
+  },
+  "derivedViews": {
+    "port-ownership": ["symbol","definition","consumer","provider","composition","difference"],
+    "module-index": ["module","layer","owns","dependencies","ports","forbidden","contracts","bindings","tests","revision"],
+    "test-impact": ["change","producer","consumers","tests","fallback"]
+  }
+}

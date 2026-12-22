@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "status": "draft",
+  "key": ["kind","channel","dataRoot","accountEpoch","credentialEpoch","endpoint","manager","purpose","engineGeneration","configRevision"],
+  "whenBound": ["workspaceId","sessionId"],
+  "lease": ["leaseId","owner","generation"],
+  "owners": ["Application","Window","Workspace","Session"],
+  "preventIdle": ["lease","inFlight","subscription","recovery"],
+  "preserve": ["authorization","connectionRecord","packageLedger","loadedDigest","draft","pendingTask"],
+  "singleFlight": "PerShareableKey",
+  "external": "DisconnectOnly",
+  "timeout": "BoundedByResource",
+  "resources": {
+    "app": {"shared":true,"scope":[],"release":"ApplicationExit"},
+    "window": {"shared":false,"scope":["windowId"],"release":"WindowClosed"},
+    "database": {"shared":true,"scope":["databaseId"],"release":"RootDrained"},
+    "identity": {"shared":true,"scope":["accountId"],"release":"AccountChanged"},
+    "engine": {"shared":true,"scope":["serverId","projection"],"release":"EngineDrained"},
+    "model": {"shared":true,"scope":["serverId","projection","provider"],"release":"EngineDrained"},
+    "http": {"shared":true,"scope":["authScope","transport"],"release":"PoolIdle"},
+    "plugin": {"shared":true,"scope":["workspaceId","packageId","digest"],"release":"PluginIdleOrDeactivated"},
+    "service": {"shared":true,"scope":["workspaceId","serverId","authScope"],"release":"ServiceIdle"},
+    "connection": {"shared":true,"scope":["workspaceId","connectorId","authScope"],"release":"ServiceIdle"},
+    "container": {"shared":true,"scope":["workspaceId","target","taskScope"],"release":"ProjectOrTaskDrained"},
+    "terminal": {"shared":false,"scope":["workspaceId","terminalId"],"release":"TerminalClosedOrExited"},
+    "document": {"shared":false,"scope":["workspaceId","previewOrJobId"],"release":"PreviewOrJobFinished"},
+    "job": {"shared":false,"scope":["runId"],"release":"JobSettled"},
+    "page": {"shared":false,"scope":["windowId","pageId"],"release":"PageClosedOrAccountChanged"}
+  }
+}

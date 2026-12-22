@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "status": "draft",
+  "policy": "architecture.json",
+  "classes": {
+    "desktop": {
+      "workspaceRef": "workspace",
+      "membersRef": "layers",
+      "dependencyRules": ["allowed_layer_edges","allowed_adapter_edges","adapter_domains","forbidden_ui_closure","engine_process_only","contract_allowed_external_crates","io_only_external_crates","direct_external_candidates"],
+      "engineOnlyClosureRoots": "all-desktop-members"
+    },
+    "upstream": {
+      "source": "anomalyco/opencode",
+      "revisionRef": "pins.opencode",
+      "candidateRoots": ["packages/desktop","packages/process-daemon","packages/ai-rs","packages/cli-rs"],
+      "inventoryFrom": "pinned-git-tree",
+      "compare": ["path","package","source","revision","ownership"]
+    },
+    "engineNative": {
+      "candidatePackage": "codepuppy-engine-native",
+      "candidateManifest": "packages/codepuppy-engine-native/Cargo.toml",
+      "match": "exact-package-manifest-loader",
+      "registered": false,
+      "ownershipCheck": "north-star-guard",
+      "requiresVerifiedSelfOwnedPackage": true,
+      "creation": "conditional-on-T07",
+      "loader": "managed-engine",
+      "build": "independent",
+      "desktopLink": false
+    }
+  },
+  "requiredChecks": ["source-ownership","manifest-classification","resolved-dependency-closure","actual-loader"],
+  "negativeCases": ["unknown-manifest","upstream-impersonation","escaped-desktop-member","native-name-wrong-path","unregistered-loader","transitive-engine-only-link","desktop-model-dispatch"]
+}

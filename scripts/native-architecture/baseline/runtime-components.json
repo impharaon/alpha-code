@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "status": "draft",
+  "phases": {"L0":"基础启动","L1":"原生界面","L2":"后台恢复","L3":"按需激活","L4":"实际执行"},
+  "blocking": ["L0","L1"],
+  "backgroundResume": {"after":"L0","when":"ExistingBackgroundScheduleEnabled","policy":"OnEvent","reason":"Recovery","phase":"L2","targets":["scheduler","sqlite"]},
+  "policies": {
+    "OnStartup": ["ApplicationBootstrap"],
+    "AfterFirstFrame": ["FirstFrameReady","Prewarm","Recovery"],
+    "OnDemand": ["UserAction","ToolInvocation","ExplicitConnect","AuthorizationCheck"],
+    "OnEvent": ["RequiredHook","CapabilityDiscovery","Subscription","Attachment","Recovery","AuthorizationCheck"],
+    "OnSchedule": ["ScheduledTask","HealthCheck","Recovery"]
+  },
+  "capabilityFields": ["toolId","description","schemaRef","source","version","digest","permissions","activation","availability","reason"],
+  "invalidateOn": ["packageDigest","configRevision","policyRevision","authorization","credentialEpoch","accountEpoch","workspaceTrust","engineGeneration","toolIdentity","registration"],
+  "components": {
+    "settings": {"writer":"settings-merge","resource":"app","triggers":{"L0":["ApplicationBootstrap"]}},
+    "rune": {"writer":"windows","resource":"window","triggers":{"L1":["ApplicationBootstrap"]}},
+    "sqlite": {"writer":"packages-ledger","resource":"database","databaseId":"state/packages.db","triggers":{"L2":["FirstFrameReady","Recovery"],"L3":["UserAction","ScheduledTask","Recovery"]},"condition":"FirstReadOrWrite"},
+    "account": {"writer":"account-epoch","resource":"identity","triggers":{"L2":["FirstFrameReady"],"L3":["AuthorizationCheck","UserAction","Recovery"]}},
+    "modelCatalog": {"writer":"model-routing-policy","resource":"identity","triggers":{"L2":["FirstFrameReady"],"L3":["UserAction","Recovery"]}},
+    "historyIndex": {"writer":"message-projection","resource":"identity","sources":{"L2":"LocalProjectionOnly","L3":"EngineHistorySnapshot"},"triggers":{"L2":["FirstFrameReady"],"L3":["UserAction"]}},
+    "agent": {"writer":"engine-subscription","resource":"engine","triggers":{"L3":["Prewarm","UserAction","ScheduledTask","Recovery"]}},
+    "rustAiSdk": {"writer":"engine-config-projection","resource":"model","triggers":{"L4":["UserAction","ScheduledTask","ToolInvocation"]},"condition":"EngineModelRequest"},
+    "gateway": {"writer":"endpoint-routing","resource":"http","triggers":{"L3":["AuthorizationCheck","Recovery","HealthCheck"],"L4":["UserAction","ToolInvocation","ScheduledTask","Attachment"]},"condition":"ActualNetworkRequest"},
+    "pluginIndex": {"writer":"packages-ledger","resource":"database","databaseId":"state/packages.db","triggers":{"L2":["FirstFrameReady"]}},
+    "jsPlugin": {"writer":"host-code-supervisor","resource":"plugin","triggers":{"L3":["RequiredHook","UserAction","ToolInvocation","Subscription","ScheduledTask"]}},
+    "mcp": {"writer":"mcp-governance","resource":"service","triggers":{"L3":["CapabilityDiscovery","UserAction","ToolInvocation","ExplicitConnect","AuthorizationCheck","Subscription","Recovery","HealthCheck","ScheduledTask"]},"condition":"McpFirstUse"},
+    "connector": {"writer":"mcp-governance","resource":"connection","triggers":{"L3":["UserAction","ToolInvocation","ExplicitConnect","AuthorizationCheck","Subscription","CapabilityDiscovery","Recovery","HealthCheck","ScheduledTask"]},"examples":["GitHub","Google Drive","飞书","浏览器"]},
+    "docker": {"writer":"local-connector-reach","resource":"container","triggers":{"L3":["ToolInvocation","UserAction","ExplicitConnect","ScheduledTask","CapabilityDiscovery"]}},
+    "pty": {"writer":"terminal-lease","resource":"terminal","triggers":{"L3":["UserAction","Recovery"]}},
+    "office": {"writer":"preview-identity","resource":"document","triggers":{"L3":["UserAction","ToolInvocation","ScheduledTask"]}},
+    "media": {"writer":"media-attachment-prefetch","resource":"job","triggers":{"L3":["Attachment"],"L4":["UserAction","ToolInvocation","Recovery","ScheduledTask"]}},
+    "computerUse": {"writer":"computer-use-policy","resource":"job","triggers":{"L4":["UserAction","ToolInvocation","ScheduledTask"]},"condition":"AuthorizedOperation"},
+    "scheduler": {"writer":"local-schedule","resource":"app","triggers":{"L2":["FirstFrameReady","Recovery"],"L4":["ScheduledTask","Recovery"]}},
+    "wallet": {"writer":"web-surface-carrier","resource":"page","triggers":{"L3":["UserAction"]}}
+  }
+}

@@ -6,7 +6,10 @@ import re
 import sys
 from pathlib import Path
 
-RULES = Path(".claude/rules")
+RULES = Path("docs/decisions")
+ENTRIES = ("AGENTS.md", "GOALS.md", "CLAUDE.md", "codepuppy-desktop/AGENTS.md",
+           "codepuppy-desktop/apps/desktop/AGENTS.md", "codepuppy-desktop/crates/AGENTS.md",
+           "codepuppy-desktop/features/AGENTS.md")
 INDEX = RULES / "DECISIONS.md"
 REGISTRY = Path("docs/decisions/adr-registry.json")
 DEFINITIONS = json.loads(REGISTRY.with_suffix(".schema.json").read_text(encoding="utf-8"))["$defs"]
@@ -16,7 +19,14 @@ KEY = r"[a-z][a-z0-9-]*"
 REF = re.compile(r"(?:(?P<owner>[a-z][a-z0-9-]*):)?ADR-(?P<num>[0-9]+)(?P<key>#" + KEY + r")?", re.I | re.ASCII)
 TAIL = re.compile(r"\s*([～~–—、/,，-])\s*([0-9]{3,})(?![0-9])")
 CLAUSE_LINK = re.compile(r"\[(ADR-([0-9]+)#" + KEY + r")\]\((?:[./a-z0-9_-]+/)?ADR-\2-[a-z0-9-]+\.md(?:#[^()\s]+)?\)")
-GUIDES = ("docs/design/README.md", "docs/design/PAGE-MAP.md", "docs/design/system/contributing.md",
+LOCAL_GUIDANCE = {
+    "codepuppy-desktop/AGENTS.md": ("modules.md", "impact.ts", "native-architecture/check.ts"),
+    "codepuppy-desktop/apps/desktop/AGENTS.md": ("bindings", "application", "domain", "runtime"),
+    "codepuppy-desktop/features/AGENTS.md": ("ViewProps", "FeatureAction", "view"),
+    "codepuppy-desktop/crates/AGENTS.md": ("contract", "consumer"),
+}
+GUIDES = ("docs/architecture/constraints.md", "docs/architecture/modules.md", "docs/runbooks/upstream-development.md",
+          "docs/design/README.md", "docs/design/PAGE-MAP.md", "docs/design/system/contributing.md",
           "docs/design/system/replacing-opencode.md", "docs/runbooks/ci.md")
 EXTERNAL = {
     "alpha-work:ADR-001": "https://github.com/impharaon/alpha-work/blob/main/governance/ADR-001-github-delivery-sot.md",
@@ -56,7 +66,7 @@ def read_record(path):
     ident, status = header["id"], header["status"]
     ensure(re.fullmatch(r"ADR-\d{3,}", ident) and path.name.startswith(ident+"-"), "id/path mismatch")
     ensure(status in STATES and header["kind"] == "adr" and header["title"] and header["date"], "invalid ADR metadata")
-    ensure(json.loads(header["paths"]) == [path.as_posix()], "raw ADR must be scoped to its own path")
+    ensure("paths" not in header and path.parent == RULES and header["summary"], "expected neutral ADR metadata")
     active, retired = [json.loads(header[k], object_pairs_hook=unique)
                        for k in ("active_clauses", "retired_clauses")]
     ensure(isinstance(active, dict) and isinstance(retired, dict), "expected clause maps")
@@ -83,8 +93,15 @@ def read_record(path):
 
 
 def records():
+    # The signed proposal is supporting evidence, never a second numbered decision.
+    amendment = RULES / "ADR-040-host-code-amendment.md"
+    fields = amendment.read_text(encoding="utf-8").split("---\n", 2)[1].splitlines()
+    ensure({"id: ADR-040-host-code-amendment", "status: proposed", "amends: ADR-040"} <= set(fields),
+           f"{amendment}: expected original proposal")
     items = {}
-    for path in sorted((RULES / "adrs").rglob("*.md")):
+    for path in sorted(RULES.rglob("ADR-*.md")):
+        if path == RULES / "ADR-040-host-code-amendment.md":
+            continue
         try:
             ident, record = read_record(path)
             ensure(ident not in items and ident not in MOVED, f"duplicate or transferred id {ident}")
@@ -92,7 +109,7 @@ def records():
         except (ValueError, KeyError, TypeError) as error:
             raise ValueError(f"{path}: {error}") from error
     # Historical records keep their identities, including after retirement.
-    missing = {f"ADR-{n:03}" for n in range(1, 63)} - MOVED.keys() - items.keys()
+    missing = {f"ADR-{n:03}" for n in range(1, 64)} - MOVED.keys() - items.keys()
     ensure(not missing, f"missing records {sorted(missing)}")
     done = set()
 
@@ -129,8 +146,9 @@ def applicable(items, ref, scope):
         raise ValueError(f"{ref}: {decisions['status']}, use an active clause or check {INDEX}")
     if key in decisions["retired_clauses"]:
         raise ValueError(f"{ref}: retired, check {decisions['retired_clauses'][key]}")
+    scopes = [scope] if isinstance(scope, str) else scope
     matches = {k: v for k, v in active.items() if (not key or k == key)
-               and (not scope or v["scope"] in ("shared", scope))}
+               and (not scopes or v["scope"] == "shared" or v["scope"] in scopes)}
     ensure(matches, f"{ref}: no active clause for {scope or 'current rules'}")
     return matches
 
@@ -171,14 +189,24 @@ def check_inputs(items):
     for ident, decision in items.items():
         for item in decision["active_clauses"].values():
             check_refs(items, item["rule"], ident, item["scope"])
-    for path in [Path("AGENTS.md"), Path("CLAUDE.md"), *map(Path, GUIDES), *sorted(RULES.rglob("*.md"))]:
-        if path == INDEX or RULES / "adrs" in path.parents:
-            continue
+    for folder in (Path(".claude/rules"), Path(".codex")):
+        for path in sorted(folder.rglob("*.md")):
+            ensure(not path.name.startswith("ADR-") and path.name not in ("DECISIONS.md", "GOALS.md"),
+                   f"{path}: duplicate governance source")
+            check_refs(items, path.read_text(encoding="utf-8"), path, "native")
+    for path in map(Path, (*ENTRIES, *GUIDES)):
         text = path.read_text(encoding="utf-8")
-        if path.name in ("AGENTS.md", "CLAUDE.md"):
-            for token in ("ADR-062", "scripts/adr.py --scope native", "docs/decisions/adr-registry.json", "G11"):
-                ensure(token in text, f"{path}: missing {token}")
         check_refs(items, text, path, "native")
+        if path == Path("AGENTS.md"):
+            for token in ("ADR-062", "scripts/adr.py --scope native", "docs/decisions/adr-registry.json", "G11",
+                          "codepuppy-desktop/AGENTS.md"):
+                ensure(token in text, f"{path}: missing {token}")
+        elif path.name == "CLAUDE.md":
+            ensure(text.strip() == "@AGENTS.md", f"{path}: import AGENTS.md only")
+        else:
+            ensure(text.strip(), f"{path}: empty entry")
+            for token in LOCAL_GUIDANCE.get(str(path), ()):
+                ensure(token in text, f"{path}: missing {token}")
 
 
 def table(items):
@@ -197,7 +225,7 @@ def run():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--write", action="store_true")
-    mode.add_argument("--scope", choices=SCOPES)
+    mode.add_argument("--scope", choices=SCOPES, action="append")
     parser.add_argument("--require")
     args = parser.parse_args()
     if args.require and not args.scope:
@@ -223,7 +251,7 @@ def run():
             result = applicable(items, args.require, args.scope)
         else:
             result = {f"{i}#{k}": v["rule"] for i, d in items.items() for k, v in d["active_clauses"].items()
-                      if v["scope"] in ("shared", args.scope)}
+                      if v["scope"] == "shared" or v["scope"] in args.scope}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"G11: {len(items)} ADRs, {sum(len(i['active_clauses']) for i in items.values())} active clauses")

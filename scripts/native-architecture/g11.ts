@@ -16,7 +16,7 @@ export type DecisionRegistry = { scopes: string[]; external: Record<string, stri
 type Citation = { owner?: string; ref: string; broken?: string }
 
 const REGISTRY = "docs/decisions/adr-registry.json"
-const INDEX = ".claude/rules/DECISIONS.md"
+const INDEX = "docs/decisions/DECISIONS.md"
 /** Git pathspecs of everything that states native architecture. */
 const INPUTS = [
   ":(glob)codepuppy-desktop/**/*.rs",

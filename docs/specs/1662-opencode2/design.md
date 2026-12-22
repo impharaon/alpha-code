@@ -23,7 +23,7 @@ last_reviewed: 2026-11-12
 
 ### 1. 基线
 
-- 依据(没有 spec 文档,用已批准的换代基线代替):[方案基线](../../design/2026-11-08-1662-opencode2-generation-switch-baseline.md)(`32a0f888a3`)AC1「不留半代次链路」、§5.2 的 0.1.26 回归矩阵;[能力清点表](../../design/2026-11-08-1662-opencode2-capability-inventory.md)(`32a0f888a3`)M5 行;[接缝冻结](../../design/2026-11-09-1662-lane-seams.md)(`11d8d5d4ae`)I8(引擎口令只在 main)与第 4 节「MCP 增删连断、MCP OAuth:L5 和 L6 各自调上游路由」;[ADR-042](../../../.claude/rules/adrs/ADR-042-oauth-callback-brand.md)。
+- 依据(没有 spec 文档,用已批准的换代基线代替):[方案基线](../../design/2026-11-08-1662-opencode2-generation-switch-baseline.md)(`32a0f888a3`)AC1「不留半代次链路」、§5.2 的 0.1.26 回归矩阵;[能力清点表](../../design/2026-11-08-1662-opencode2-capability-inventory.md)(`32a0f888a3`)M5 行;[接缝冻结](../../design/2026-11-09-1662-lane-seams.md)(`11d8d5d4ae`)I8(引擎口令只在 main)与第 4 节「MCP 增删连断、MCP OAuth:L5 和 L6 各自调上游路由」;[ADR-042](../../../docs/decisions/ADR-042-oauth-callback-brand.md)。
 - 覆盖的验收:0.1.26 已发布的「远端 MCP 登录」在 OpenCode 2 上继续可用。入口有两个,界面都保持当前正式版(owner 2026-11-09:「界面当前的 alpha 才是唯一权威吧」):
   - 定制中心 `needs_auth` 行上的「去授权」按钮(`packages/ui-mac/src/renderer/extensions/extension-hub.tsx:978-994` → `use-extensions.ts:802-822`);
   - 冻结 app 状态弹层里 `needs_auth` 那一行,点击后 `toggleMcp` 走 `authenticate`(pin `e11dbd02`:`packages/app/src/context/global-sync/mcp.ts`、`context/server-sync.tsx:714-716`)。

@@ -18,7 +18,7 @@ last_reviewed: 2026-12-04
 
 ## 1. 依据
 
-本设计承接已批准的 [规格 v1](spec.md)（U-05）与 [已批样张](../../design/2026-12-04-ux-v2-samples/self-check.md)，覆盖 BR-01～10 / AC-01～14。长期决定只由 [ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) 持有。
+本设计承接已批准的 [规格 v1](spec.md)（U-05）与 [已批样张](../../design/2026-12-04-ux-v2-samples/self-check.md)，覆盖 BR-01～10 / AC-01～14。长期决定只由 [ADR-056](../../../docs/decisions/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../docs/decisions/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../docs/decisions/ADR-058-native-view-coordinator-and-rich-blocks.md) 持有。
 
 - 已批输入：[impharaon/alpha-work:INT-desktop-ux-standardization I-01～I-14](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/INT-desktop-ux-standardization.md)、[P-01～P-04](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/discussions/INT-desktop-ux-standardization.md) 与 [前端权威 I-01～I-04](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)；出处与 owner 原话见 spec 来源。
 

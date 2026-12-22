@@ -17,7 +17,7 @@ review_after: 2026-12-06
 ## 先说结论
 
 **维持关闭(票面选项 1)。** 这不是新裁决,是
-[ADR-024](../../.claude/rules/adrs/ADR-024-ecosystem-inheritance-default-deny.md)
+[ADR-024](../../docs/decisions/ADR-024-ecosystem-inheritance-default-deny.md)
 (2026-07-08 owner 拍板)的重申 —— 那条 ADR 就是安全裁决(「静默继承的三宗罪」第一条:提示注入面),
 票面写明「若是安全裁决,本票直接采信并结」。判据顺序按票面:安全 > 可回滚 > 收益,三格逐一在 §4。
 

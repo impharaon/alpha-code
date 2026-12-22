@@ -18,7 +18,7 @@ last_reviewed: 2026-12-09
 ## 来源
 
 - impharaon/alpha-work:INT-safety I-71，owner [U-49、U-50](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/originals/INT-safety.chat.md#u-49)：批准四档、默认自动、保留凭据保管与遮盖、自动化只用自动档，并选择会话级零重启切换。
-- [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4、§10：两轮技术审查及 owner 2026-11-30 原话「全部按照你的推荐。」授权立规格、改写六份规格、接管范围与 AC-05(a)。技术决定登记于 [ADR-051](../../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)。
+- [DESIGN-safety-4tier-scheme-b](../../design/safety-4tier-scheme-b.md) §1、§4、§10：两轮技术审查及 owner 2026-11-30 原话「全部按照你的推荐。」授权立规格、改写六份规格、接管范围与 AC-05(a)。技术决定登记于 [ADR-051](../../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)。
 
 ## 用户与范围
 

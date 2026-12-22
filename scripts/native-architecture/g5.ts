@@ -6,7 +6,7 @@
 import assert from "node:assert/strict"
 import { posix } from "node:path"
 import type { ModuleStandards, PortTarget } from "./foundation"
-import { type checkPolicy, lexRust, stripCfgTestTokens } from "./rules"
+import { type checkPolicy, isDirectIoModule, lexRust, stripCfgTestTokens } from "./rules"
 import {
   crateSurface,
   type Decl,
@@ -25,6 +25,7 @@ export type G5Rule =
   | "domain-import"
   | "port-target"
   | "port-competing"
+  | "application-direct-io"
   | "binding-direct-io-or-ledger"
   | "feature-entry"
   | "feature-competing-view"
@@ -129,7 +130,7 @@ function splitPort(symbol: string) {
 
 export function collectG5Violations(
   files: Map<string, string>,
-  rules: Pick<ReturnType<typeof checkPolicy>, "layers">,
+  rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
 ): G5Violation[] {
   const violations: G5Violation[] = []
@@ -198,9 +199,11 @@ export function collectG5Violations(
   if (app) {
     const resolve = pathResolver([...crates.values()].map(crate => ({ ident: rustIdent(crate.name), roots: crate.roots })))
     const crateIdents = new Map([...crates.values()].map(crate => [rustIdent(crate.name), new Set(crate.surface.keys())]))
+    const ioCrates = new Set(rules.policy.io_only_external_crates.map(rustIdent))
     const writes = ports.map(port => splitPort(port.symbol)).filter(port => port.method)
     for (const [file, raw] of sortedFiles(files)) {
-      if (!file.startsWith(app.dir + "/src/bindings/") && file !== app.dir + "/src/bindings.rs") continue
+      const application = file.startsWith(app.dir + "/src/application/") || file === app.dir + "/src/application.rs"
+      if (!application && !file.startsWith(app.dir + "/src/bindings/") && file !== app.dir + "/src/bindings.rs") continue
       if (!file.endsWith(".rs") || isTestOnlyFile(file)) continue
       const reported = new Set<string>()
       const flag = (subject: string, offset: number) => {
@@ -212,6 +215,16 @@ export function collectG5Violations(
       const tokens = stripCfgTestTokens(lexRust(raw, file), file)
       for (const ref of fileReferences(file, tokens, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve })) {
         const [crate, ...path] = ref.chain
+        if (application) {
+          const direct = (crate === "std" || crate === "tokio") && isDirectIoModule(path[0])
+          // A field or binding named "windows" is not a reference to the windows crate.
+          const external = (path.length > 0 || ref.kind === "use") && ioCrates.has(crate)
+          if (direct || external) {
+            report("application-direct-io", app.name, at(files, file, ref.offset),
+              "application bypasses an adapter via " + ref.chain.join("::"))
+          }
+          continue
+        }
         if (storage && crate === rustIdent(STORAGE_CRATE) && !isRecordPath(storage.root, path)) flag("references " + ref.chain.join("::"), ref.offset)
         const write = writes.find(port => ref.kind === "call" ? ref.detail === port.method : ref.chain.at(-1) === port.method && ref.chain.at(-2) === port.trait)
         if (write) flag("calls write port " + write.trait + "::" + write.method, ref.offset)
@@ -266,7 +279,7 @@ export function collectG5Violations(
 /** Throws with every violation listed; returns the number of checked crates otherwise. */
 export function checkG5(
   files: Map<string, string>,
-  rules: Pick<ReturnType<typeof checkPolicy>, "layers">,
+  rules: Pick<ReturnType<typeof checkPolicy>, "layers" | "policy">,
   moduleStandards: ModuleStandards,
 ) {
   const violations = collectG5Violations(files, rules, moduleStandards)

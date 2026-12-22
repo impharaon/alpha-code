@@ -12,7 +12,7 @@ review_after: 2027-11-09
 
 # 上游更新 runbook:Code Puppy 权威一项不丢
 
-规则在 [ADR-048](../../.claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md):
+规则在 [ADR-048](../../docs/decisions/ADR-048-upstream-updates-never-regress-codepuppy-authority.md):
 三层权威怎么划、已拿回的权威为什么只许换接法、谁能退役。本文只写每次上游更新前、中、后要做的事。
 同步机制本身(信任域、接管清单、合并形状)见 [upstream-integration.md](../architecture/upstream-integration.md)
 与 [ci.md](ci.md) §4。
@@ -112,7 +112,7 @@ review_after: 2027-11-09
 
 ## 项目配置闸门升级复核(ADR-049)
 
-以下清单来自已冻结实施计划 §5.1;接管范围和边界见 [ADR-049](../../.claude/rules/adrs/ADR-049-project-opencode-config-behind-trust.md)。上游改到这些文件时逐项核对,运行核心升级判据和登记册里的相关证明,不得把字段或读取点交回默认放行。
+以下清单来自已冻结实施计划 §5.1;接管范围和边界见 [ADR-049](../../docs/decisions/ADR-049-project-opencode-config-behind-trust.md)。上游改到这些文件时逐项核对,运行核心升级判据和登记册里的相关证明,不得把字段或读取点交回默认放行。
 
 | 文件 | 复核什么 |
 | --- | --- |

@@ -24,7 +24,7 @@ last_reviewed: 2026-11-30
 
 - **Spec：[SPEC-safety-4tier-scheme-b v0（draft）](../specs/safety-4tier-scheme-b/spec.md)**：本次将 INT-safety I-71（U-49 四档、U-50 方案 B）落为草稿，与 `docs/design/2026-11-30-safety-4tier-selector/frame.html` 配套界面稿一并待 owner 批准；界面稿尚未提供。意图基线为 impharaon/alpha-work@`9fdabe4` 的 [INT-safety](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-safety.md) I-71，以及 INT-mcp-and-plugin-platform I-09（U-02）与 I-06（U-03）。
   - owner 2026-11-30「全部按照你的推荐。」已授权起草及同批六规格改写：child-process-write-fence v10、tool-network-egress v4、unattended-run-permissions v3、engine-config-fence v4、stored-credentials-fence v2、secrets-usable-not-visible v8。历史批准原话保留，新增四档规格仍是草稿。
-  - 新增 environment.ts L3 及 tool.ts/shell.ts/adapter.ts 扩展已授权，登记于 [ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现登记，本次不改生产代码。
+  - 新增 environment.ts L3 及 tool.ts/shell.ts/adapter.ts 扩展已授权，登记于 [ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现登记，本次不改生产代码。
   - AC-05 已选 (a)：新开终端与新启动连接器对新项目立即生效，已有终端或连接器需新开或重连；已有进程保持当前状态，不静默终止。
   - **冻结前置仍未齐**：规格与 UX 待 owner 批准；§2 的最小命令 S0 已测，完整应用证据仍待验。因此保持 `status: draft`，不得据本次登记提前冻结。
 - **覆盖（草稿 AC 映射，待规格批准后作为冻结基线）**：
@@ -476,7 +476,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 扩展派生改道、LSP 读改道 | `ext/src/plugin-package-{process,language}.ts` | 宿主 | — |
 | 引擎读写盘清单与守卫 | `scripts/` 下新 tsv + `ui-mac` 守卫测试 | — | `process-fence-write-sites` 同形 |
 
-- **上游接管（ADR-029 / ADR-048）**：`environment.ts` 是新的 L3 —— Environment 是唯一同时握着「文件实现」与「派生器」、又被所有内置文件工具使用的点（P-05），插件钩子到不了它；不接管它就只能在每个内置文件工具里加判定（多份接管，且必然写路径替身）。`tool.ts`、`shell.ts`、`adapter.ts` 是既有接管内扩展（`adapter.ts` 已在 `UPSTREAM_EXCLUDES`，`north-star-guard.sh:126`）。FSUtil 适配器是 L1 构建期替换（磁盘上的 `util/src/fs-util.ts` 一字不动），不进 `UPSTREAM_EXCLUDES`。同一变更里登记 `north-star-guard.sh` 的 `UPSTREAM_EXCLUDES`（仅 `environment.ts` 一行）与权威登记册（新条目 `execution-fence-scope`：机制 = 本设计 §4.4/§4.6/§4.9/§4.10，证明 = U-3 的原语覆盖测试 + 文件工作进程拒读 C1 + §4.10 软链用例 + 撤掉地板 / 适配器的反向臂）。接管授权与威胁边界已登记于 [ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现提交。
+- **上游接管（ADR-029 / ADR-048）**：`environment.ts` 是新的 L3 —— Environment 是唯一同时握着「文件实现」与「派生器」、又被所有内置文件工具使用的点（P-05），插件钩子到不了它；不接管它就只能在每个内置文件工具里加判定（多份接管，且必然写路径替身）。`tool.ts`、`shell.ts`、`adapter.ts` 是既有接管内扩展（`adapter.ts` 已在 `UPSTREAM_EXCLUDES`，`north-star-guard.sh:126`）。FSUtil 适配器是 L1 构建期替换（磁盘上的 `util/src/fs-util.ts` 一字不动），不进 `UPSTREAM_EXCLUDES`。同一变更里登记 `north-star-guard.sh` 的 `UPSTREAM_EXCLUDES`（仅 `environment.ts` 一行）与权威登记册（新条目 `execution-fence-scope`：机制 = 本设计 §4.4/§4.6/§4.9/§4.10，证明 = U-3 的原语覆盖测试 + 文件工作进程拒读 C1 + §4.10 软链用例 + 撤掉地板 / 适配器的反向臂）。接管授权与威胁边界已登记于 [ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现提交。
 - **威胁边界的移动（方案 B 的本质代价，如实写进 ADR）**：今天内核边界是「引擎进程」；方案 B 后内核边界是「由模型或仓库驱动的执行单元」—— 子进程、受围栏文件工作进程，以及经 FSUtil 适配器的引擎读写盘。引擎进程内直接调用 `node:fs` 与网络的代码（上游引擎里登记在清单上的固定位置访问、ext、进程内第三方 JS）不再受内核约束：凭据存放点与受保护配置对这部分代码只靠清单守卫与「它不去读写」，出网对进程内代码只靠全局代理约定。由模型驱动的路径（shell、文件工具、MCP、扩展子进程、按模型或仓库给出的路径读写盘）在自动 / 请求审批 / 只读三档仍由内核判定。这正是 U-50 选定的「引擎主进程本身不全局套 Seatbelt」。
 - **安全面不变量**：①除 `session-tool` 外没有任何来源能被判为不受围栏（类型保证）；②作用域只在白名单内置工具体里存在，其它工具与内部钩子里恒为空（§4.4 显式清空）；③地板对没有有效凭证的派生恒包围栏，profile 只走参数、不在任何可写盘上（运行期保证，U-3 证明）；④不受围栏需要主进程确认「用户在本代里对这个会话亲手选过无沙盒」，自动化会话恒被拒；⑤受围栏三档的内置文件操作与引擎按路径的读写盘由内核判定；⑥输出遮盖与凭据保管不依赖派生方式。
 - **Scope 14 Phase 2 的关系**：`ExecutionLifecycleHost` 就是 Phase 2 的同名 SPI 的第一个实现；Phase 2 合包时它的实现从 ui-mac sidecar 模块搬进 `@codepuppy/engine-host`，`util` 的槽位与契约不变。本设计不等 Phase 2。
@@ -531,7 +531,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 **owner 2026-11-30 裁决记录（原话「全部按照你的推荐。」）：**
 
 1. **规格（已授权起草）**：owner 2026-11-30 批准为 I-71 立规格并同批改写 §1 列出的 6 份既有规格中的「全部批准」口径；已落盘 [SPEC-safety-4tier-scheme-b v0（draft）](../specs/safety-4tier-scheme-b/spec.md) 与上述六份规格修订，新增规格与 UX 仍待 owner 审批。
-2. **新上游接管（已批准）**：owner 2026-11-30 批准新增 `packages/core/src/environment/environment.ts` L3 接管（[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)）及扩展 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管范围；[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md) 已落盘 accepted，仅登记接管授权；实施 PR 再改登记册与守卫。
+2. **新上游接管（已批准）**：owner 2026-11-30 批准新增 `packages/core/src/environment/environment.ts` L3 接管（[ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)）及扩展 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管范围；[ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md) 已落盘 accepted，仅登记接管授权；实施 PR 再改登记册与守卫。
 3. **待验 U-1..U-4**：本次限定 S0 结果见 §2；U-1 仅最小 profile 已测，U-2/U-3/U-4 仍未验证。规格与 UX 未批前继续 `status: draft`，不提前冻结。
 4. **AC-05 末句（已裁决选 (a)）**：owner 2026-11-30 采纳选项 (a) —— 改写 `SPEC-child-process-write-fence` AC-05 末句为「新开终端与新启动的连接器对新项目立刻生效，已经开着的终端或连接器需新开或重连」；本设计按 (a) 已修订 [child-process-write-fence v10](../specs/child-process-write-fence/spec.md) AC-05 与 BR-03；已有进程不静默终止。
 

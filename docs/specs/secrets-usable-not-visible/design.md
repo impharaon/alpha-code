@@ -754,7 +754,7 @@ const hiddenResult: Tool.Result = {
 | 不以仅终态 after 或模型降层代替 | 成功终态可遮盖、直接模型降层不读 progress metadata 均为真，但取消/defect 绕过 after，failureSnapshot 先落原值。两项真事实不构成全消费者保证。 |
 | **SC-02 — U-40 已批准（2026-11-27）** | 已批准 §4.8 的第二处根工具 progress 发布前 hook：在 Tool.snapshot.execute 包装根 context.progress，扩展改写 metadata 后原 publisher 才缓存/发出。Effect/Promise ToolHooks 和 Promise 分派同形补接口；名单、采集、匹配仍归扩展。不修改 Code Mode runtime、Bus/投影器或桌面协议。 |
 | 授权边界与结果 | 本轮派单转录的协调仓安全意图 U-40，owner 2026-11-27 原话：「Cargo 选 1，第二处引擎改动允许，Supabase 报告批准」。本票只消费「第二处引擎改动允许」，批准 §4.8 的 SC-02，不包含其它业务事项。U-38 的 SC-01 与 U-40 的 SC-02 分别记授权来源，不把第二处冒充第一处既有授权。无需再问 owner。 |
-| 登记与派工 | SC-02 与 SC-01 使用同一现有运行规则 ADR 命名空间及接管权威册：在 `.claude/rules/adrs/ADR-050-secrets-output-capture.md` 中单列 SC-02/U-40；在 `docs/architecture/codepuppy-authority-registry.json` 单独登记 ID `secrets-tool-progress`、`adr: ["ADR-050"]`。该条 takeovers 仅覆盖 §4.8 的根进度包装、Effect/Promise ToolHooks 及 Promise 分派，mechanism 指向实际扩展遮盖实现；SC-01 的 `secrets-output-capture` 条目保持独立。相关上游准入逐文件沿用 `scripts/north-star-guard.sh` 的 UPSTREAM_EXCLUDES（与 SC-01 同一 CI 权威），不加包级豁免。登记及真实 proof 随 SC-02 实现生效；本轮仅提交设计，不伪造 ADR/registry 已写入或机制已实现。 |
+| 登记与派工 | SC-02 与 SC-01 使用同一现有运行规则 ADR 命名空间及接管权威册：在 `docs/decisions/ADR-050-secrets-output-capture.md` 中单列 SC-02/U-40；在 `docs/architecture/codepuppy-authority-registry.json` 单独登记 ID `secrets-tool-progress`、`adr: ["ADR-050"]`。该条 takeovers 仅覆盖 §4.8 的根进度包装、Effect/Promise ToolHooks 及 Promise 分派，mechanism 指向实际扩展遮盖实现；SC-01 的 `secrets-output-capture` 条目保持独立。相关上游准入逐文件沿用 `scripts/north-star-guard.sh` 的 UPSTREAM_EXCLUDES（与 SC-01 同一 CI 权威），不加包级豁免。登记及真实 proof 随 SC-02 实现生效；本轮仅提交设计，不伪造 ADR/registry 已写入或机制已实现。 |
 
 | 本增量收据 | 检查方 / 结论 | 遗留去向 |
 | --- | --- | --- |
@@ -802,7 +802,7 @@ const hiddenResult: Tool.Result = {
 
 SC-01 的登记权威固定如下；这是架构边界决定，本设计提交不修改规则或运行登记资产：
 
-- 新增接管 ADR 落在现有运行规则 ADR 命名空间，使用当前空闲的 `.claude/rules/adrs/ADR-050-secrets-output-capture.md`，记录 U-38/U-39、规格 v3、公开 hook 不足及三个最小接管面；不重写已批准的 ADR-047 代际决定。
+- 新增接管 ADR 落在现有运行规则 ADR 命名空间，使用当前空闲的 `docs/decisions/ADR-050-secrets-output-capture.md`，记录 U-38/U-39、规格 v3、公开 hook 不足及三个最小接管面；不重写已批准的 ADR-047 代际决定。
 - 唯一权威册 `docs/architecture/codepuppy-authority-registry.json` 新增决策 ID `secrets-output-capture`。`takeovers` 只列 SC-01 的 Core Shell 捕获/清理生命周期与两个 ShellHooks 面，`mechanism` 指向实际持有遮盖规则的扩展；`adr`/来源关联 ADR-050、#1758 与 U-38/U-39。真实实现/证明到位时按已有格式登记 proof，不填不存在的测试、不登记成 blocked 项。
 - 上游准入逐文件登记在 `scripts/north-star-guard.sh:124` 的 `UPSTREAM_EXCLUDES`；CI 的 `.github/workflows/codepuppy-ci.yml:126-133` 调同一脚本，不重建第二张 CI excludes 表。沿用 parity/authority judge，不加包级豁免、不以设计文字替代登记。守卫 `:117-118` 的旧双表说明与当前调用接线不符，仍只消费实际单一权威，不修旁观注释。
 

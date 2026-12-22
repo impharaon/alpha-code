@@ -979,13 +979,17 @@ function checkAttributeAndMacroTrees(tokens: RustToken[], pkg: string, layer: La
   }
 }
 
+export function isDirectIoModule(sub: string | undefined) {
+  return sub === "fs" || sub === "net" || sub === "process"
+}
+
 function checkDirectIoAndPlatformPaths(allPaths: string[][], pkg: string, layer: Layer, file: string) {
   for (const chain of allPaths) {
     const rootIdx = chain.findIndex(seg => seg === "std" || seg === "tokio")
     if (rootIdx !== -1) {
       const root = chain[rootIdx]!
       const sub = chain[rootIdx + 1]
-      if (layer !== "adapter" && (sub === "fs" || sub === "net" || sub === "process")) {
+      if (layer !== "adapter" && isDirectIoModule(sub)) {
         assert.fail("G4 R5 " + file + ": direct " + root + "::" + sub + " IO is restricted to adapter crates")
       }
       if (

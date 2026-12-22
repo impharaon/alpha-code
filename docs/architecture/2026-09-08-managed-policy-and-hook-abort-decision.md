@@ -66,7 +66,7 @@ $ python3 -c "import json;d=json.load(open('alpha-package-envelope-v1.schema.jso
 `CONTRACT.md:73` 与 `:272` 的措辞是「**payload 是引擎在自己进程里求值的代码**」的 profile 被禁。
 这条对**签名包**成立。
 
-但 [ADR-040](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md) 的
+但 [ADR-040](../../docs/decisions/ADR-040-extension-package-taxonomy.md) 的
 **2026-08-03 owner 补充裁决**把判据①明确收紧过,原文:
 
 > 它问的**不是**「要不要执行第三方代码」。`hooks`(Code Puppy 起的子进程、边界由我们定)

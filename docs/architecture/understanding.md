@@ -47,4 +47,4 @@ cartography 复核出的两个易错点:
 
 ## 下一步指向
 - 隔离/扩展怎么落地 → `docs/architecture/extension-seams.md`
-- 项目目标与硬约束 → `.claude/rules/*`
+- 项目目标与工程边界 → [产品目标](../../GOALS.md)与[工程约束](constraints.md)

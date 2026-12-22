@@ -8,6 +8,7 @@
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
+//! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
 //! * [`conversion`]: what must hold of an external plugin converted into a package (T08).
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
@@ -28,6 +29,7 @@ pub mod encoding;
 pub mod governance;
 pub mod host_code;
 pub mod package_validator;
+pub mod probe;
 mod sha256;
 pub mod supervisor;
 

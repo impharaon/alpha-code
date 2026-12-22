@@ -485,6 +485,28 @@ fn the_payload_must_match_the_signed_digest_and_size() {
 }
 
 #[test]
+fn the_payload_address_is_only_known_once_every_document_that_names_it_verified() {
+    let world = world();
+    let mut candidate = world.first.candidate(true);
+    candidate.payload = SignedDocument { body: Vec::new(), signature_hex: String::new() };
+    let target = world.state.target(&candidate, &world.clock, &FakeEd25519).unwrap();
+    assert_eq!(target.sha256, Sha256Digest::hash_bytes(&world.first.payload));
+    assert_eq!(world.state.committed_trust(), None, "asking changes nothing");
+
+    for forge in [
+        |candidate: &mut CatalogCandidate| candidate.trust.as_mut().unwrap().signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.snapshot.signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.advisories.signature_hex = "00".repeat(64),
+        |candidate: &mut CatalogCandidate| candidate.metadata.signature_hex = "00".repeat(64),
+    ] {
+        let mut forged = candidate.clone();
+        forge(&mut forged);
+        let refused = world.state.target(&forged, &world.clock, &FakeEd25519);
+        assert!(matches!(refused, Err(CatalogTrustError::SignatureInvalid { .. })), "{refused:?}");
+    }
+}
+
+#[test]
 fn a_revoked_payload_is_rejected_and_the_committed_trust_withdraws_a_cached_one() {
     let revoking = |w: &World, sequence: u64| {
         w.a.sign(&trust_doc(

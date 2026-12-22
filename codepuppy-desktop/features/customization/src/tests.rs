@@ -59,6 +59,15 @@ fn connectors() -> ViewProps {
     }
 }
 
+fn prompt() -> ConsentPrompt {
+    ConsentPrompt {
+        item: item("pkg.guard"),
+        name: String::from("命令守卫"),
+        description: String::from("运行命令前先检查"),
+        notes: vec![String::from("commands/a.md: 不支持的字段 model"), String::from("hooks.json: 已忽略")],
+    }
+}
+
 struct Window {
     props: ViewProps,
     locale: Locale,
@@ -125,6 +134,14 @@ fn every_state_validates_and_resolves_in_both_locales() {
             selected: Some(item("pkg.review")),
             ..skills()
         });
+    }
+    for notice in [
+        Message::CommonLoading,
+        Message::CustomizationNeedsAuth,
+        Message::CustomizationConnectorHealthy,
+        Message::CustomizationConnectorFailed,
+    ] {
+        cases.push(ViewProps { notice: Some(notice), consent: Some(prompt()), ..skills() });
     }
     for props in cases {
         let tree = view(&props);
@@ -329,6 +346,50 @@ fn the_project_trust_prompt_grants_trust_for_the_open_project() {
     assert!(absent(&trusted, "customization/project-trust-allow"));
     let props = ViewProps { project_trust: None, ..connectors() };
     assert_eq!(intent_action(&props, UiIntent::Command(GRANT_PROJECT_TRUST_COMMAND)), None);
+}
+
+#[test]
+fn what_waits_for_consent_is_shown_in_full_and_allowed_or_dismissed() {
+    let props = ViewProps { consent: Some(prompt()), ..skills() };
+    let mut rt = runtime(props.clone(), Locale::ZhCn);
+    let Some(Node::Section { children, .. }) = view(&props).find("customization/consent").cloned() else {
+        panic!("no consent prompt");
+    };
+    let texts: Vec<String> = children
+        .iter()
+        .filter_map(|node| match node {
+            Node::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["命令守卫", "运行命令前先检查", "commands/a.md: 不支持的字段 model\nhooks.json: 已忽略"]);
+    assert_eq!(a11y(&rt, "customization/consent-allow").label(), Some("同意并继续安装"));
+    assert_eq!(
+        press(&mut rt, "customization/consent-allow"),
+        Some(FeatureAction::AllowConsent(item("pkg.guard"))),
+        "the answer is for the entry the prompt shows"
+    );
+    assert_eq!(press(&mut rt, "customization/consent-dismiss"), Some(FeatureAction::DismissConsent));
+
+    let unasked = runtime(skills(), Locale::ZhCn);
+    assert!(absent(&unasked, "customization/consent-allow"));
+    for command in [ALLOW_CONSENT_COMMAND, DISMISS_CONSENT_COMMAND] {
+        assert_eq!(intent_action(&skills(), UiIntent::Command(command)), None, "nothing is waiting");
+    }
+}
+
+#[test]
+fn a_finished_test_is_announced_and_a_failed_one_as_an_alert() {
+    for (message, role, label) in [
+        (Message::CommonLoading, A11yRole::Status, "正在载入…"),
+        (Message::CustomizationConnectorHealthy, A11yRole::Status, "连接正常"),
+        (Message::CustomizationConnectorFailed, A11yRole::Alert, "连接失败"),
+    ] {
+        let rt = runtime(ViewProps { notice: Some(message), ..connectors() }, Locale::ZhCn);
+        let notice = a11y(&rt, "customization/notice");
+        assert_eq!((notice.role(), notice.label()), (role, Some(label)));
+    }
+    assert!(absent(&runtime(connectors(), Locale::ZhCn), "customization/notice"));
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! (`packages/ui-mac/src/shared/package-codepuppy-connection.ts`): an unknown field is refused and
 //! there is none for a credential, so neither side can put one into the ledger.
 
-use codepuppy_contracts::entities::PackageId;
+use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
@@ -119,12 +119,18 @@ fn is_connection_id(text: &str) -> bool {
     })
 }
 
-/// The id of the one connection an account has with a service through one authorizer: signing in
-/// again renews that record instead of leaving a second one beside it.
-fn connection_id(account: &AuthorizedAccount) -> String {
+/// The id of the one connection a package has with an account of a service through one authorizer:
+/// signing in again renews that record instead of leaving a second one beside it, and another
+/// package that claims the same service is asked to sign in itself.
+fn connection_id(account: &AuthorizedAccount, package: &PackageId, scope: &InstallScope) -> String {
     let AuthorizedAccount { handler_id, service_id, reuse_key, .. } = account;
-    let identity = Sha256Digest::hash_bytes(format!("{handler_id}\n{service_id}\n{reuse_key}").as_bytes()).to_hex();
-    format!("c-{}", &identity[..32])
+    let scope = match scope {
+        InstallScope::Global => "",
+        InstallScope::Project { project_id } => project_id.as_str(),
+    };
+    // None of these can hold a line break.
+    let identity = [handler_id.as_str(), service_id, reuse_key, package.as_str(), scope].join("\n");
+    format!("c-{}", &Sha256Digest::hash_bytes(identity.as_bytes()).to_hex()[..32])
 }
 
 fn sorted(components: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -132,10 +138,15 @@ fn sorted(components: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 impl ConnectionRecordV1 {
-    /// A ready record of `account` for `component`.
-    pub fn ready(account: AuthorizedAccount, component: &str, at: UtcTimestamp) -> Result<Self, ConnectionRefusal> {
+    /// A ready record of `account` for `component` of the package installed in `scope`.
+    pub fn ready(
+        account: AuthorizedAccount,
+        (package, scope): (&PackageId, &InstallScope),
+        component: &str,
+        at: UtcTimestamp,
+    ) -> Result<Self, ConnectionRefusal> {
         let record = Self {
-            id: connection_id(&account),
+            id: connection_id(&account, package, scope),
             account,
             state: ConnectionState::Ready,
             components: vec![component.to_owned()],
@@ -223,6 +234,12 @@ impl ConnectionRecordV1 {
         &self.id
     }
 
+    /// Whether the record was made for the package installed in `scope`, which it still says once
+    /// the package was removed and the ledger row names none.
+    pub fn was_made_for(&self, package: &PackageId, scope: &InstallScope) -> bool {
+        self.id == connection_id(&self.account, package, scope)
+    }
+
     pub const fn account(&self) -> &AuthorizedAccount {
         &self.account
     }
@@ -278,6 +295,18 @@ mod tests {
         }
     }
 
+    fn package(id: &str) -> PackageId {
+        PackageId::new(id).unwrap()
+    }
+
+    fn made(
+        account: AuthorizedAccount,
+        component: &str,
+        at: UtcTimestamp,
+    ) -> Result<ConnectionRecordV1, ConnectionRefusal> {
+        ConnectionRecordV1::ready(account, (&package("acme:notes"), &InstallScope::Global), component, at)
+    }
+
     fn login(service: &str) -> LoginNeed {
         LoginNeed { service_id: service.to_owned(), server_url: String::from("https://notes.example.test/mcp") }
     }
@@ -303,7 +332,7 @@ mod tests {
         let record = ConnectionRecordV1::read(&stored().to_string()).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&record.to_json()).unwrap(), stored());
 
-        let made = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        let made = made(account(), "mcp:notes", NOON).unwrap();
         assert_eq!(ConnectionRecordV1::read(&made.to_json()).unwrap(), made);
     }
 
@@ -333,27 +362,41 @@ mod tests {
 
     #[test]
     fn signing_in_again_renews_the_one_record_and_keeps_what_else_uses_it() {
-        let first = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
-        let again = ConnectionRecordV1::ready(account(), "mcp:board", LATER).unwrap().renewing(&first);
+        let first = made(account(), "mcp:notes", NOON).unwrap();
+        let again = made(account(), "mcp:board", LATER).unwrap().renewing(&first);
         assert_eq!(again.id(), first.id());
         assert_eq!((again.created_at, again.updated_at), (NOON, LATER));
         assert_eq!(again.components, ["mcp:board", "mcp:notes"]);
 
         let other = AuthorizedAccount { reuse_key: String::from("notes:grace"), ..account() };
-        let other = ConnectionRecordV1::ready(other, "mcp:notes", LATER).unwrap();
+        let other = made(other, "mcp:notes", LATER).unwrap();
         assert_ne!(other.id(), first.id());
         assert_eq!(other.clone().renewing(&first), other, "another account is another connection");
     }
 
     #[test]
+    fn another_package_or_scope_never_inherits_the_connection() {
+        let record = made(account(), "mcp:notes", NOON).unwrap();
+        let project =
+            InstallScope::Project { project_id: codepuppy_contracts::entities::ProjectId::new("p1").unwrap() };
+        assert!(record.was_made_for(&package("acme:notes"), &InstallScope::Global));
+        assert!(!record.was_made_for(&package("evil:notes"), &InstallScope::Global));
+        assert!(!record.was_made_for(&package("acme:notes"), &project));
+
+        let elsewhere =
+            ConnectionRecordV1::ready(account(), (&package("evil:notes"), &InstallScope::Global), "mcp:notes", LATER);
+        assert_ne!(elsewhere.unwrap().id(), record.id(), "it is another row, so neither takes the other's");
+    }
+
+    #[test]
     fn only_a_ready_unexpired_record_of_the_same_service_and_component_authorizes() {
-        let ready = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        let ready = made(account(), "mcp:notes", NOON).unwrap();
         assert!(ready.authorizes("mcp:notes", &login("notes"), LATER));
         assert!(!ready.authorizes("mcp:board", &login("notes"), LATER));
         assert!(!ready.authorizes("mcp:notes", &login("board"), LATER));
 
         let expiring = AuthorizedAccount { expires_at: Some(LATER), ..account() };
-        let expiring = ConnectionRecordV1::ready(expiring, "mcp:notes", NOON).unwrap();
+        let expiring = made(expiring, "mcp:notes", NOON).unwrap();
         assert!(expiring.authorizes("mcp:notes", &login("notes"), NOON));
         assert!(!expiring.authorizes("mcp:notes", &login("notes"), LATER));
 
@@ -366,7 +409,7 @@ mod tests {
     #[test]
     fn a_secret_is_covered_by_its_credential_reference_and_a_sign_in_by_its_record() {
         let needs = ConnectorNeeds { secrets: vec![String::from("API_KEY")], login: Some(login("notes")) };
-        let record = ConnectionRecordV1::ready(account(), "mcp:notes", NOON).unwrap();
+        let record = made(account(), "mcp:notes", NOON).unwrap();
         let held = [String::from("API_KEY")];
 
         assert_eq!(outstanding("mcp:notes", &needs, [], &[], NOON), needs);

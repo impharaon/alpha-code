@@ -23,6 +23,10 @@ pub const RESET_QUARANTINE_COMMAND: &str = "customization.quarantine.reset";
 pub const TEST_CONNECTION_COMMAND: &str = "customization.connector.test";
 /// Command id of the button that allows the current project's own extensions.
 pub const GRANT_PROJECT_TRUST_COMMAND: &str = "customization.project-trust.allow";
+/// Command id of the button that agrees to install what the consent prompt shows.
+pub const ALLOW_CONSENT_COMMAND: &str = "customization.consent.allow";
+/// Command id of the button that closes the consent prompt and installs nothing.
+pub const DISMISS_CONSENT_COMMAND: &str = "customization.consent.dismiss";
 
 const INSTALL_BUTTONS: [ActionListButton; 1] =
     [ActionListButton { part: "install", message: Message::CustomizationInstall.key() }];
@@ -157,6 +161,18 @@ pub struct QuarantineBannerView {
     pub entries: Vec<QuarantinedEntry>,
 }
 
+/// A package that waits for the user's agreement before anything of it is installed: it runs its own
+/// code (ADR-040#host-code) or was converted from another ecosystem (ADR-023#import).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsentPrompt {
+    pub item: ItemRef,
+    pub name: String,
+    /// One-line description; may be empty.
+    pub description: String,
+    /// What of the original plugin did not survive the conversion, one line each.
+    pub notes: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewProps {
     pub channel: CustomizationChannel,
@@ -170,6 +186,11 @@ pub struct ViewProps {
     pub quarantine: QuarantineBannerView,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
+    /// What this window's last refresh, install, authorization or connection test is doing or
+    /// ended in.
+    pub notice: Option<Message>,
+    /// The install this window was asked to agree to.
+    pub consent: Option<ConsentPrompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,13 +198,19 @@ pub enum FeatureAction {
     SelectChannel(CustomizationChannel),
     Select(ItemRef),
     Install(ItemRef),
-    ToggleEnabled { item: ItemRef, enabled: bool },
+    ToggleEnabled {
+        item: ItemRef,
+        enabled: bool,
+    },
     Uninstall(ItemRef),
     GrantProjectTrust(ProjectId),
     AuthorizeConnector(ItemRef),
     TestConnection(ItemRef),
     ResetQuarantine(ItemRef),
     RefreshCatalog,
+    /// Agrees to install exactly what the prompt for this entry shows.
+    AllowConsent(ItemRef),
+    DismissConsent,
 }
 
 /// What the detail pane needs of an installed entry, whichever channel it comes from.
@@ -268,6 +295,32 @@ fn project_trust_prompt() -> Vec<Node> {
             GRANT_PROJECT_TRUST_COMMAND,
         ),
     ]
+}
+
+fn notice(message: Message) -> Node {
+    if message == Message::CustomizationConnectorFailed {
+        Node::Alert { key: "customization/notice", message: message.key() }
+    } else {
+        Node::Notice { key: "customization/notice", message: message.key() }
+    }
+}
+
+fn consent_prompt(prompt: &ConsentPrompt) -> Node {
+    let mut children = vec![Node::Text { key: "customization/consent-name", text: prompt.name.clone() }];
+    if !prompt.description.trim().is_empty() {
+        children.push(Node::Text { key: "customization/consent-description", text: prompt.description.clone() });
+    }
+    if !prompt.notes.is_empty() {
+        children.push(Node::Text { key: "customization/consent-notes", text: prompt.notes.join("\n") });
+    }
+    children.push(Node::Row {
+        key: "customization/consent-actions",
+        children: vec![
+            button("customization/consent-allow", Message::CustomizationConsentAllow, ALLOW_CONSENT_COMMAND),
+            button("customization/consent-dismiss", Message::ModelsCustomCancel, DISMISS_CONSENT_COMMAND),
+        ],
+    });
+    Node::Section { key: "customization/consent", title_message: Message::CustomizationNeedsConsent.key(), children }
 }
 
 fn installed_section(props: &ViewProps) -> Node {
@@ -381,6 +434,8 @@ pub fn view(props: &ViewProps) -> Node {
             Command::CustomizationRefresh.id_str(),
         )],
     });
+    children.extend(props.notice.map(notice));
+    children.extend(props.consent.as_ref().map(consent_prompt));
     children.push(installed_section(props));
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
@@ -409,6 +464,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(GRANT_PROJECT_TRUST_COMMAND) => {
             props.project_trust.clone().map(FeatureAction::GrantProjectTrust)
         }
+        UiIntent::Command(ALLOW_CONSENT_COMMAND) => {
+            props.consent.as_ref().map(|prompt| FeatureAction::AllowConsent(prompt.item.clone()))
+        }
+        UiIntent::Command(DISMISS_CONSENT_COMMAND) => props.consent.as_ref().map(|_| FeatureAction::DismissConsent),
         UiIntent::Command(id) if Command::from_id_str(id) == Some(Command::CustomizationRefresh) => {
             Some(FeatureAction::RefreshCatalog)
         }

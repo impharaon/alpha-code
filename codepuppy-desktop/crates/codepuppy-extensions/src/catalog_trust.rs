@@ -933,6 +933,22 @@ impl CatalogTrustState {
         self.coherent_set(candidate, &trust, snapshot, now, verifier)
     }
 
+    /// Where the signed channel document says the payload of `candidate` is, once every document
+    /// that vouches for it verified. The payload itself is not read, so this answers before it is
+    /// fetched: nothing unverified ever decides which address is asked. Changes no state.
+    pub fn target(
+        &self,
+        candidate: &CatalogCandidate,
+        clock: &dyn ClockPort,
+        verifier: &dyn SignatureVerifierPort,
+    ) -> Result<ChannelTargetV1, CatalogTrustError> {
+        let now = clock.now_utc();
+        let trust = self.effective_trust(candidate, now, verifier)?;
+        let snapshot = self.verify_snapshot(candidate, &trust, now, verifier)?;
+        self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
+        Ok(self.verify_metadata(candidate, &trust, &snapshot, now, verifier)?.target)
+    }
+
     fn coherent_set(
         &self,
         candidate: &CatalogCandidate,

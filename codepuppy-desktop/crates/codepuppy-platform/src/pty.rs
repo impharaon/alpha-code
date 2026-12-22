@@ -1,13 +1,33 @@
 //! Terminal sessions as the host and a PTY backend share them (ADR-059: opening a terminal takes its
-//! PTY). Nothing here names an operating system. A session runs under one generation of one terminal
-//! lease, its output is read as ordered chunks, and releasing it ends the processes it started.
+//! PTY), and the backend of this system. A session runs under one generation of one terminal lease,
+//! its output is read as ordered chunks, and releasing it ends the processes it started.
+//!
+//! [`SystemPtySupervisor`] calls no unsafe API. On macOS the system's own `script` allocates the
+//! terminal and copies it to pipes; on Windows a session is a command runner over pipes, without the
+//! line editing and resizing of a console. No other system has a backend.
+//!
+//! What a session runs can leave its shell's process group, so a macOS session is ended through the
+//! process table: every process on its terminal and every descendant is told that the terminal closed,
+//! and whichever of those same processes still runs once the grace has passed is killed. A process
+//! that detached from both before the release is out of reach, as it is in every terminal.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ChildStdin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, ResourceLease};
+
+use crate::fence::{CompiledSeatbeltProfile, SeatbeltCommand};
+use crate::process::{ManagedChild, ProcessSpec, StopOutcome};
+use crate::subprocess::{ToolRun, run, windows_system_tool};
+use crate::{HostTarget, host_target};
 
 /// Size of a terminal in character cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,11 +117,636 @@ pub trait PtySupervisor: Send + Sync {
     fn shutdown(&self, deadline: Instant) -> usize;
 }
 
+/// Output of one session kept until it is taken. A session that writes more waits, as it does on a
+/// terminal that does not scroll; nothing it wrote is dropped.
+const OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
+/// Input of one session accepted and not yet read by it.
+const INPUT_BUFFER_BYTES: usize = 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Deadline of one run of a system tool.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+const PROCESS_TABLE_BYTES: usize = 8 * 1024 * 1024;
+/// How long killed processes are waited for before a session counts as still running.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest a session of an ending application may take to end by itself.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// How long dropping the supervisor waits for its sessions.
+const DROP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Sets the size of the new terminal, then becomes the program: `rows columns program args…`.
+const BOOT: &str = r#"unset SCRIPT; stty rows "$1" cols "$2" 2>/dev/null; shift 2; exec "$@""#;
+
+/// The fence a session in this directory starts under, decided anew for every session: the folders
+/// the user granted may have changed since the last one. `None` says that no fence of this system
+/// applies; it is the caller's decision and never a fallback of the supervisor.
+pub type SessionFence = dyn Fn(&Path) -> Result<Option<CompiledSeatbeltProfile>, PtyError> + Send + Sync;
+
+/// The user's interactive shell in `working_dir`. The desktop's environment may hold credentials of
+/// its own, so only what a shell needs passes; the user's profile sets the rest.
+pub fn interactive_shell(working_dir: &Path, size: PtySize) -> PtySessionSpec {
+    let (program, args, names) = if host_target() == HostTarget::Windows {
+        const NAMES: &[&str] = &[
+            "ALLUSERSPROFILE",
+            "APPDATA",
+            "COMPUTERNAME",
+            "COMSPEC",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOCALAPPDATA",
+            "NUMBER_OF_PROCESSORS",
+            "OS",
+            "PATH",
+            "PATHEXT",
+            "PROCESSOR_ARCHITECTURE",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PUBLIC",
+            "SYSTEMDRIVE",
+            "SYSTEMROOT",
+            "TEMP",
+            "TMP",
+            "USERDOMAIN",
+            "USERNAME",
+            "USERPROFILE",
+            "WINDIR",
+        ];
+        (windows_system_tool("cmd.exe"), Vec::new(), NAMES)
+    } else {
+        const NAMES: &[&str] = &[
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "LOGNAME",
+            "PATH",
+            "SHELL",
+            "SSH_AUTH_SOCK",
+            "TMPDIR",
+            "USER",
+            "ZDOTDIR",
+        ];
+        let chosen = std::env::var_os("SHELL").map(PathBuf::from).filter(|shell| shell.is_absolute());
+        let shell = chosen.filter(|shell| shell.is_file()).unwrap_or_else(|| PathBuf::from("/bin/zsh"));
+        (shell, vec![OsString::from("-l")], NAMES)
+    };
+    let mut env: Vec<(OsString, OsString)> =
+        names.iter().filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value))).collect();
+    // The page shows text: programs that draw a screen are told that this terminal has none.
+    env.push((OsString::from("TERM"), OsString::from("dumb")));
+    // An application started from the Finder has no locale; a shell without one garbles other scripts.
+    let localized = ["LANG", "LC_ALL", "LC_CTYPE"];
+    if host_target() != HostTarget::Windows && !env.iter().any(|(name, _)| localized.iter().any(|known| name == known))
+    {
+        env.push((OsString::from("LC_CTYPE"), OsString::from("UTF-8")));
+    }
+    PtySessionSpec { program, args, working_dir: working_dir.to_path_buf(), env, size }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every change below is made whole before its guard drops.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a session wrote and nobody took yet.
+#[derive(Default)]
+struct OutputState {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    next: u64,
+    /// Pipes that are still read.
+    open: usize,
+    /// Nobody takes the output any more: it is read and dropped, so the session can end.
+    abandoned: bool,
+}
+
+#[derive(Default)]
+struct Output {
+    state: Mutex<OutputState>,
+    room: Condvar,
+}
+
+impl Output {
+    fn push(&self, bytes: &[u8]) {
+        let mut state = locked(&self.state);
+        while state.bytes >= OUTPUT_BUFFER_BYTES && !state.abandoned {
+            state = self.room.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        if !state.abandoned {
+            state.bytes += bytes.len();
+            state.chunks.push_back(bytes.to_vec());
+        }
+    }
+
+    /// The chunks nobody took yet; `None` once there are none and no more can come.
+    fn take(&self) -> Option<Vec<PtyOutputChunk>> {
+        let mut state = locked(&self.state);
+        if state.chunks.is_empty() && state.open == 0 {
+            return None;
+        }
+        state.bytes = 0;
+        let first = state.next;
+        let chunks: Vec<PtyOutputChunk> =
+            (first..).zip(state.chunks.drain(..)).map(|(sequence, bytes)| PtyOutputChunk { sequence, bytes }).collect();
+        state.next += chunks.len() as u64;
+        drop(state);
+        self.room.notify_all();
+        Some(chunks)
+    }
+
+    fn abandon(&self) {
+        let mut state = locked(&self.state);
+        state.abandoned = true;
+        state.chunks.clear();
+        drop(state);
+        self.room.notify_all();
+    }
+
+    /// Reads `pipe` to its end on its own thread.
+    fn follow(self: &Arc<Self>, mut pipe: impl Read + Send + 'static) -> io::Result<()> {
+        locked(&self.state).open += 1;
+        let output = Arc::clone(self);
+        let reader = move || {
+            let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => output.push(&chunk[..read]),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            locked(&output.state).open -= 1;
+        };
+        thread::Builder::new().name(String::from("terminal-output")).spawn(reader).map(drop)
+    }
+}
+
+/// The way of typed bytes to a session. A session that does not read holds only its own writer.
+struct Input {
+    queue: Sender<Vec<u8>>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl Input {
+    fn start(pipe: ChildStdin) -> io::Result<Self> {
+        let (queue, typed) = channel::<Vec<u8>>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let left = Arc::clone(&waiting);
+        let writer = move || Self::pass_on(pipe, &typed, &left);
+        thread::Builder::new().name(String::from("terminal-input")).spawn(writer)?;
+        Ok(Self { queue, waiting })
+    }
+
+    fn pass_on(mut pipe: ChildStdin, typed: &Receiver<Vec<u8>>, waiting: &AtomicUsize) {
+        while let Ok(bytes) = typed.recv() {
+            if pipe.write_all(&bytes).and_then(|()| pipe.flush()).is_err() {
+                return;
+            }
+            waiting.fetch_sub(bytes.len(), Ordering::AcqRel);
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) -> Result<(), PtyError> {
+        let accepted = self.waiting.try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+            waiting.checked_add(bytes.len()).filter(|total| *total <= INPUT_BUFFER_BYTES)
+        });
+        accepted.map_err(|_| PtyError::Io(io::ErrorKind::WouldBlock))?;
+        // The writer ends with the session.
+        self.queue.send(bytes.to_vec()).map_err(|_| PtyError::UnknownSession)
+    }
+}
+
+/// One running session.
+struct Session {
+    child: ManagedChild,
+    input: Input,
+    output: Arc<Output>,
+}
+
+impl Session {
+    fn start(spec: &PtySessionSpec, fence: Option<&CompiledSeatbeltProfile>) -> io::Result<Self> {
+        // `script` would start and report a missing program only as text on the terminal.
+        if !std::fs::metadata(&spec.program)?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let mut child = ManagedChild::spawn(&command_of(spec, fence)?)?;
+        let output = Arc::new(Output::default());
+        if let Some(pipe) = child.take_stdout() {
+            output.follow(pipe)?;
+        }
+        if let Some(pipe) = child.take_stderr() {
+            output.follow(pipe)?;
+        }
+        let pipe = child.take_stdin().ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(Self { child, input: Input::start(pipe)?, output })
+    }
+
+    /// Ends every process of the session; `false` when one may still run. `kill_at` is asked each
+    /// time: an ending application waits for less.
+    fn end(mut self, kill_at: impl Fn() -> Instant) -> bool {
+        self.output.abandon();
+        if host_target() == HostTarget::Windows {
+            let grace = kill_at().saturating_duration_since(Instant::now());
+            return self.child.stop(grace) != StopOutcome::Unreaped;
+        }
+        let ended = end_terminal(self.child.pid(), kill_at);
+        // Nothing is left on the terminal, or nothing more can be done about it.
+        (self.child.stop(Duration::ZERO) != StopOutcome::Unreaped) && ended
+    }
+}
+
+/// The process that runs `spec`.
+fn command_of(spec: &PtySessionSpec, fence: Option<&CompiledSeatbeltProfile>) -> io::Result<ProcessSpec> {
+    let (program, args) = match fence {
+        Some(profile) => {
+            let fenced = SeatbeltCommand::new(profile, &spec.program, &spec.args);
+            (fenced.program, fenced.args)
+        }
+        None => (spec.program.clone(), spec.args.clone()),
+    };
+    let command = match host_target() {
+        HostTarget::MacOs => {
+            let boot = ["-q", "/dev/null", "/bin/sh", "-c", BOOT, "sh"].into_iter().map(OsString::from);
+            let size = [spec.size.rows, spec.size.columns].map(|cells| OsString::from(cells.to_string()));
+            boot.chain(size)
+                .chain([program.into_os_string()])
+                .chain(args)
+                .fold(ProcessSpec::new("/usr/bin/script", &spec.working_dir), ProcessSpec::arg)
+        }
+        HostTarget::Windows => args.into_iter().fold(ProcessSpec::new(program, &spec.working_dir), ProcessSpec::arg),
+        HostTarget::Linux | HostTarget::Other => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+    };
+    Ok(spec.env.iter().fold(command, |command, (name, value)| command.env(name, value)))
+}
+
+/// One row of the process table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TableRow {
+    pid: u32,
+    parent: u32,
+    /// `ttys004`, or `??` for a process without a terminal.
+    terminal: String,
+    /// When it started; with the id it tells a process from a later one of the same id.
+    started: String,
+}
+
+/// The rows of `ps -o pid=,ppid=,tty=,stat=,lstart=`. A process that ended and was not reaped yet
+/// (`Z`) runs nothing.
+fn table_rows(printed: &str) -> Vec<TableRow> {
+    let row = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let (pid, parent) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        let terminal = fields.next()?.to_owned();
+        let running = !fields.next()?.starts_with('Z');
+        let started = fields.collect::<Vec<_>>().join(" ");
+        running.then_some(TableRow { pid, parent, terminal, started })
+    };
+    printed.lines().filter_map(row).collect()
+}
+
+fn process_table() -> Option<Vec<TableRow>> {
+    let args = ["-A", "-o", "pid=,ppid=,tty=,stat=,lstart="].map(OsString::from).to_vec();
+    let tool = ToolRun {
+        program: Path::new("/bin/ps"),
+        args,
+        stdin: Vec::new(),
+        timeout: TOOL_TIMEOUT,
+        stdout_cap: PROCESS_TABLE_BYTES,
+    };
+    let listed = run(tool).ok().filter(|listed| listed.status.success() && !listed.truncated)?;
+    Some(table_rows(&String::from_utf8_lossy(&listed.stdout)))
+}
+
+/// The terminal `script` (process `leader`) allocated: the one its child runs on.
+fn terminal_of(table: &[TableRow], leader: u32) -> Option<&str> {
+    let child = table.iter().find(|row| row.parent == leader)?;
+    (!child.terminal.starts_with('?')).then_some(child.terminal.as_str())
+}
+
+/// The processes of a session, as far as the process table showed them so far.
+struct Members {
+    leader: u32,
+    /// The terminal, while its leader holds it.
+    terminal: Option<String>,
+    /// Start of each process by its id. One that was seen stays a member after its parent ended.
+    known: BTreeMap<u32, String>,
+}
+
+impl Members {
+    /// Adds what `table` shows for the first time and returns the members that still run.
+    fn running(&mut self, table: &[TableRow]) -> Vec<u32> {
+        // `script` holds the terminal. Once it has ended the system hands the same name to the next
+        // terminal that opens, whose processes are none of this session's.
+        self.terminal = table
+            .iter()
+            .any(|row| row.pid == self.leader)
+            .then(|| self.terminal.take().or_else(|| terminal_of(table, self.leader).map(str::to_owned)))
+            .flatten();
+        self.known.retain(|pid, started| table.iter().any(|row| row.pid == *pid && row.started == *started));
+        loop {
+            let found: Vec<&TableRow> = table
+                .iter()
+                .filter(|row| row.pid != self.leader && !self.known.contains_key(&row.pid))
+                .filter(|row| {
+                    row.parent == self.leader
+                        || self.known.contains_key(&row.parent)
+                        || self.terminal.as_ref() == Some(&row.terminal)
+                })
+                .collect();
+            if found.is_empty() {
+                return self.known.keys().copied().collect();
+            }
+            self.known.extend(found.into_iter().map(|row| (row.pid, row.started.clone())));
+        }
+    }
+}
+
+fn signal(name: &str, processes: &[u32]) {
+    let args = ["-s", name, "--"].map(OsString::from).into_iter();
+    let args = args.chain(processes.iter().map(|pid| OsString::from(pid.to_string()))).collect();
+    let stdout_cap = READ_CHUNK_BYTES;
+    // A process that ended meanwhile makes `kill` fail; the process table tells what still runs.
+    run(ToolRun { program: Path::new("/bin/kill"), args, stdin: Vec::new(), timeout: TOOL_TIMEOUT, stdout_cap }).ok();
+}
+
+/// Hangs up on every process of the terminal `leader` allocated and kills what still runs at
+/// `kill_at`. `false` when some of it may be left.
+fn end_terminal(leader: u32, kill_at: impl Fn() -> Instant) -> bool {
+    let mut members = Members { leader, terminal: None, known: BTreeMap::new() };
+    let mut told: BTreeMap<u32, String> = BTreeMap::new();
+    let mut pause = Duration::from_millis(20);
+    loop {
+        let Some(table) = process_table() else { return false };
+        let running = members.running(&table);
+        if running.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        let deadline = kill_at();
+        if now >= deadline {
+            if now >= deadline + KILL_TIMEOUT {
+                return false;
+            }
+            signal("KILL", &running);
+        } else {
+            let new: Vec<u32> = running.into_iter().filter(|pid| told.get(pid) != members.known.get(pid)).collect();
+            if !new.is_empty() {
+                // A stopped process hears of the hang-up only once it continues.
+                signal("HUP", &new);
+                signal("CONT", &new);
+                told.clone_from(&members.known);
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(if left.is_zero() { Duration::from_millis(20) } else { pause.min(left) });
+        pause = (pause * 2).min(Duration::from_millis(200));
+    }
+}
+
+/// A session that is being started.
+#[derive(Clone, Copy, Default)]
+struct Opening {
+    /// Released before it had started: it ends as soon as it has, with this grace.
+    released: Option<Duration>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    opening: BTreeMap<PtySessionHandle, Opening>,
+    running: BTreeMap<PtySessionHandle, Session>,
+    /// Sessions being ended off-thread.
+    ending: usize,
+    /// Sessions that were ended without confirming that nothing of them runs.
+    unconfirmed: usize,
+    /// Set by a shutdown: nothing opens any more, and what is still ending is killed by then.
+    closed: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Shared {
+    sessions: Mutex<Sessions>,
+    /// Notified when a session has started or ended.
+    changed: Condvar,
+}
+
+impl Shared {
+    /// Ends `session`, which `sessions` holds no more, off the calling thread.
+    fn end(self: &Arc<Self>, sessions: &mut Sessions, session: Session, grace: Duration) {
+        sessions.ending += 1;
+        let shared = Arc::clone(self);
+        let asked = Instant::now();
+        let ending = move || {
+            let kill_at = || {
+                let own = asked + grace;
+                locked(&shared.sessions).closed.map_or(own, |closing| closing.min(own))
+            };
+            let ended = session.end(kill_at);
+            let mut sessions = locked(&shared.sessions);
+            sessions.ending -= 1;
+            sessions.unconfirmed += usize::from(!ended);
+            drop(sessions);
+            shared.changed.notify_all();
+        };
+        if thread::Builder::new().name(String::from("terminal-end")).spawn(ending).is_err() {
+            // The session went with the thread that could not start, which killed its leader only.
+            sessions.ending -= 1;
+            sessions.unconfirmed += 1;
+        }
+    }
+}
+
+/// Runs the terminal sessions of this application on the system it was built for.
+pub struct SystemPtySupervisor {
+    fence: Box<SessionFence>,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for SystemPtySupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sessions = locked(&self.shared.sessions);
+        f.debug_struct("SystemPtySupervisor")
+            .field("running", &sessions.running.len())
+            .field("ending", &sessions.ending)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SystemPtySupervisor {
+    /// A supervisor whose sessions each start under what `fence` decides for their directory
+    /// (ADR-051#sandbox: a terminal never lifts the fence by itself).
+    pub fn new(
+        fence: impl Fn(&Path) -> Result<Option<CompiledSeatbeltProfile>, PtyError> + Send + Sync + 'static,
+    ) -> Self {
+        Self { fence: Box::new(fence), shared: Arc::default() }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        locked(&self.shared.sessions)
+    }
+
+    fn start(&self, spec: &PtySessionSpec) -> Result<Session, PtyError> {
+        let fence = (self.fence)(&spec.working_dir)?;
+        Session::start(spec, fence.as_ref()).map_err(|error| PtyError::Spawn(error.kind()))
+    }
+}
+
+impl PtySupervisor for SystemPtySupervisor {
+    fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
+        let handle = PtySessionHandle::from(lease);
+        {
+            let mut sessions = self.sessions();
+            if sessions.closed.is_some() {
+                return Err(PtyError::Spawn(io::ErrorKind::Interrupted));
+            }
+            if sessions.running.contains_key(&handle) || sessions.opening.contains_key(&handle) {
+                return Err(PtyError::Spawn(io::ErrorKind::AlreadyExists));
+            }
+            sessions.opening.insert(handle, Opening::default());
+        }
+        let started = self.start(spec);
+        let mut sessions = self.sessions();
+        let released = sessions.opening.remove(&handle).and_then(|opening| opening.released);
+        let opened = match (started, released, sessions.closed) {
+            (Err(error), _, _) => Err(error),
+            (Ok(session), None, None) => {
+                sessions.running.insert(handle, session);
+                Ok(handle)
+            }
+            // It was closed while it started, so nobody would ever end it.
+            (Ok(session), released, _) => {
+                self.shared.end(&mut sessions, session, released.unwrap_or(SHUTDOWN_GRACE));
+                Err(PtyError::Spawn(io::ErrorKind::Interrupted))
+            }
+        };
+        drop(sessions);
+        self.shared.changed.notify_all();
+        opened
+    }
+
+    fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
+        let sessions = self.sessions();
+        let session = sessions.running.get(&session).ok_or(PtyError::UnknownSession)?;
+        if host_target() == HostTarget::Windows {
+            // A pipe has no line discipline that turns the return key into a line end.
+            let lines =
+                input.iter().flat_map(|byte| if *byte == b'\r' { &b"\r\n"[..] } else { std::slice::from_ref(byte) });
+            return session.input.send(&lines.copied().collect::<Vec<u8>>());
+        }
+        session.input.send(input)
+    }
+
+    /// Runs two short system tools on the calling thread.
+    fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
+        let leader = self.sessions().running.get(&session).ok_or(PtyError::UnknownSession)?.child.pid();
+        if host_target() != HostTarget::MacOs {
+            return Err(PtyError::Io(io::ErrorKind::Unsupported));
+        }
+        let unknown = PtyError::Io(io::ErrorKind::Other);
+        let table = process_table().ok_or(unknown)?;
+        let device = format!("/dev/{}", terminal_of(&table, leader).ok_or(PtyError::Io(io::ErrorKind::NotFound))?);
+        let (rows, columns) = (size.rows.to_string(), size.columns.to_string());
+        let args = ["-f", &device, "rows", &rows, "cols", &columns].map(OsString::from).to_vec();
+        let program = Path::new("/bin/stty");
+        let stdout_cap = READ_CHUNK_BYTES;
+        match run(ToolRun { program, args, stdin: Vec::new(), timeout: TOOL_TIMEOUT, stdout_cap }) {
+            Ok(done) if done.status.success() => Ok(()),
+            _ => Err(unknown),
+        }
+    }
+
+    fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
+        let mut sessions = self.sessions();
+        let running = sessions.running.get(&session).ok_or(PtyError::UnknownSession)?;
+        if let Some(chunks) = running.output.take() {
+            return Ok(chunks);
+        }
+        // Its program ended and everything it wrote was taken: only the leader is left to reap.
+        if let Some(ended) = sessions.running.remove(&session) {
+            self.shared.end(&mut sessions, ended, Duration::ZERO);
+        }
+        Err(PtyError::UnknownSession)
+    }
+
+    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
+        let mut sessions = self.sessions();
+        if let Some(running) = sessions.running.remove(&session) {
+            self.shared.end(&mut sessions, running, grace);
+            return Ok(());
+        }
+        let opening = sessions.opening.get_mut(&session).ok_or(PtyError::UnknownSession)?;
+        opening.released = Some(grace);
+        Ok(())
+    }
+
+    fn shutdown(&self, deadline: Instant) -> usize {
+        let mut sessions = self.sessions();
+        let now = Instant::now();
+        // Half of the time is left to confirm that what was killed has gone.
+        let kill_at = now + (deadline.saturating_duration_since(now) / 2).min(SHUTDOWN_GRACE);
+        sessions.closed = Some(sessions.closed.map_or(kill_at, |closing| closing.min(kill_at)));
+        for (_, session) in std::mem::take(&mut sessions.running) {
+            self.shared.end(&mut sessions, session, SHUTDOWN_GRACE);
+        }
+        loop {
+            let busy = sessions.opening.len() + sessions.ending;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if busy == 0 || left.is_zero() {
+                return busy + sessions.unconfirmed;
+            }
+            let waited = self.shared.changed.wait_timeout(sessions, left);
+            sessions = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+impl Drop for SystemPtySupervisor {
+    /// No session outlives the supervisor that owns it.
+    fn drop(&mut self) {
+        self.shutdown(Instant::now() + DROP_TIMEOUT);
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use codepuppy_contracts::primitives::LeaseOwner;
 
     use super::*;
+
+    fn row(pid: u32, parent: u32, terminal: &str, started: &str) -> TableRow {
+        TableRow { pid, parent, terminal: terminal.to_owned(), started: started.to_owned() }
+    }
+
+    #[test]
+    fn the_process_table_is_read_without_the_processes_that_ended() {
+        // `ps -A -o pid=,ppid=,tty=,stat=,lstart=` on macOS 26.3, with one zombie.
+        let printed = "    1     0 ??       Ss   Tue Dec 22 08:01:02 2026    \n\
+                       35089 35088 ttys009  Ss+  Tue Dec 22 10:15:09 2026    \n\
+                       35094 35089 ttys009  Z    Tue Dec 22 10:15:10 2026    \n";
+        let expected =
+            [row(1, 0, "??", "Tue Dec 22 08:01:02 2026"), row(35089, 35088, "ttys009", "Tue Dec 22 10:15:09 2026")];
+        assert_eq!(table_rows(printed), expected);
+    }
+
+    #[test]
+    fn a_session_keeps_its_own_processes_and_never_takes_those_of_a_reused_name_or_id() {
+        let mut members = Members { leader: 10, terminal: None, known: BTreeMap::new() };
+        let table = [
+            row(10, 1, "??", "a"),
+            row(11, 10, "ttys001", "b"),
+            // In a group of its own, on the terminal, its parent already gone.
+            row(12, 1, "ttys001", "c"),
+            // Left the terminal, still below the shell.
+            row(13, 11, "??", "d"),
+            row(14, 1, "ttys002", "e"),
+        ];
+        assert_eq!(members.running(&table), [11, 12, 13]);
+
+        // The shell and `script` ended: what was seen is still known, the terminal's name is not ours.
+        let table = [row(12, 1, "??", "c"), row(13, 1, "??", "other"), row(20, 1, "ttys001", "f")];
+        assert_eq!(members.running(&table), [12], "neither a reused id nor a reused terminal is ours");
+    }
 
     #[test]
     fn a_handle_names_one_generation_of_its_lease() {
@@ -125,5 +770,264 @@ mod tests {
         };
         let printed = format!("{spec:?}");
         assert!(printed.contains("TOKEN") && !printed.contains("secret"), "{printed}");
+    }
+
+    #[test]
+    fn a_shell_starts_in_its_folder_without_a_screen_and_with_named_variables_only() {
+        let spec = interactive_shell(Path::new("/project"), PtySize { columns: 100, rows: 30 });
+        assert_eq!((spec.working_dir.as_path(), spec.size.columns), (Path::new("/project"), 100));
+        let value = |name: &str| spec.env.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone());
+        assert_eq!(value("TERM"), Some(OsString::from("dumb")));
+        // Cargo sets this one for every test: a variable of the desktop itself does not pass.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && value("CARGO_MANIFEST_DIR").is_none());
+    }
+
+    /// Real terminals. Every process id asked about below was printed by the session that started it.
+    #[cfg(target_os = "macos")]
+    mod sessions {
+        use codepuppy_contracts::entities::CanonicalDirectory;
+
+        use super::*;
+        use crate::fence::{FencePolicySpec, compile_seatbelt_profile};
+
+        const LONG: Duration = Duration::from_secs(20);
+
+        fn lease(id: u64) -> ResourceLease {
+            ResourceLease {
+                lease_id: LeaseId::new(id),
+                owner: LeaseOwner::Application,
+                generation: LeaseGeneration::new(1),
+            }
+        }
+
+        fn supervisor() -> SystemPtySupervisor {
+            SystemPtySupervisor::new(|_| Ok(None))
+        }
+
+        fn shell(args: &[&str]) -> PtySessionSpec {
+            PtySessionSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: args.iter().map(OsString::from).collect(),
+                working_dir: PathBuf::from("/usr/share"),
+                env: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
+                size: PtySize { columns: 91, rows: 17 },
+            }
+        }
+
+        /// The output until `done` holds, checking that no chunk is missing.
+        fn read_until(
+            terminals: &SystemPtySupervisor,
+            session: PtySessionHandle,
+            next: &mut u64,
+            done: impl Fn(&str) -> bool,
+        ) -> String {
+            let deadline = Instant::now() + LONG;
+            let mut read = Vec::new();
+            loop {
+                for chunk in terminals.take_output(session).unwrap() {
+                    assert_eq!(chunk.sequence, *next, "chunks count up without a gap");
+                    *next += 1;
+                    read.extend(chunk.bytes);
+                }
+                let text = String::from_utf8_lossy(&read).into_owned();
+                if done(&text) {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "still waiting after {text:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The number printed after `name=`.
+        fn printed(text: &str, name: &str) -> u32 {
+            let rest = text.split(&format!("{name}=")).nth(1).unwrap_or_else(|| panic!("no {name} in {text:?}"));
+            rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        }
+
+        fn runs(pid: u32) -> bool {
+            process_table().unwrap().iter().any(|row| row.pid == pid)
+        }
+
+        fn gone(pid: u32) -> bool {
+            let deadline = Instant::now() + LONG;
+            while runs(pid) {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            true
+        }
+
+        /// A shell with a background job that ignores the hang-up; returns both process ids.
+        fn stubborn(terminals: &SystemPtySupervisor, id: u64) -> (PtySessionHandle, u64, u32, u32) {
+            let job = "(trap '' HUP TERM; exec /bin/sleep 600) & echo shell=$$ job=$!.; exec /bin/sh";
+            let session = terminals.open(&lease(id), &shell(&["-c", job])).unwrap();
+            let mut next = 0;
+            let text = read_until(terminals, session, &mut next, |text| text.contains("job=") && text.contains(".\r"));
+            (session, next, printed(&text, "shell"), printed(&text, "job"))
+        }
+
+        #[test]
+        fn a_session_is_a_real_terminal_in_its_folder_with_only_its_own_environment() {
+            let terminals = supervisor();
+            let session = terminals.open(&lease(1), &shell(&[])).unwrap();
+            let mut next = 0;
+            let ask =
+                b"test -t 0 && test -t 1 && echo tty=yes; pwd; stty size; echo [$CARGO_MANIFEST_DIR]; echo done=$((0+1)).\r";
+            terminals.write(session, ask).unwrap();
+            let text = read_until(&terminals, session, &mut next, |text| text.contains("done=1.\r\n"));
+            for shown in ["tty=yes\r\n", "/usr/share\r\n", "17 91\r\n", "\n[]\r\n"] {
+                assert!(text.contains(shown), "{shown:?} in {text:?}");
+            }
+
+            terminals.resize(session, PtySize { columns: 120, rows: 40 }).unwrap();
+            terminals.write(session, b"stty size\r").unwrap();
+            read_until(&terminals, session, &mut next, |text| text.contains("40 120\r\n"));
+            // An interrupt typed at the terminal reaches what runs in it.
+            terminals.write(session, b"/bin/sleep 600\r").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            terminals.write(session, b"\x03").unwrap();
+            terminals.write(session, b"echo back=$((40+2)).\r").unwrap();
+            read_until(&terminals, session, &mut next, |text| text.contains("back=42."));
+        }
+
+        #[test]
+        fn releasing_one_session_ends_all_it_started_and_leaves_the_other_working() {
+            let terminals = supervisor();
+            let (first, _, shell_one, job_one) = stubborn(&terminals, 1);
+            let (second, mut next, shell_two, job_two) = stubborn(&terminals, 2);
+
+            let asked = Instant::now();
+            terminals.release(first, Duration::from_millis(500)).unwrap();
+            assert!(asked.elapsed() < Duration::from_millis(400), "the caller may be the one that draws");
+            assert_eq!(terminals.write(first, b"echo\r"), Err(PtyError::UnknownSession));
+            assert_eq!(terminals.release(first, Duration::ZERO), Err(PtyError::UnknownSession));
+            assert!(gone(shell_one) && gone(job_one), "a job that ignores the hang-up is killed");
+
+            assert!(runs(shell_two) && runs(job_two));
+            terminals.write(second, b"echo still=$((40+2)).\r").unwrap();
+            read_until(&terminals, second, &mut next, |text| text.contains("still=42."));
+
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+            assert!(!runs(shell_two) && !runs(job_two), "a shutdown reports none left only when none is");
+            let late = terminals.open(&lease(3), &shell(&[]));
+            assert_eq!(late, Err(PtyError::Spawn(io::ErrorKind::Interrupted)));
+        }
+
+        #[test]
+        fn a_shutdown_without_time_counts_what_it_could_not_confirm() {
+            let terminals = supervisor();
+            let (_, _, shell, job) = stubborn(&terminals, 1);
+            assert_eq!(terminals.shutdown(Instant::now()), 1);
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+            assert!(!runs(shell) && !runs(job));
+        }
+
+        #[test]
+        fn dropping_the_supervisor_leaves_no_process() {
+            let terminals = supervisor();
+            let (_, _, shell, job) = stubborn(&terminals, 1);
+            drop(terminals);
+            assert!(!runs(shell) && !runs(job));
+        }
+
+        #[test]
+        fn a_session_whose_program_ended_hands_over_its_last_output_and_then_is_unknown() {
+            let terminals = supervisor();
+            let session = terminals.open(&lease(1), &shell(&["-c", "echo last=1."])).unwrap();
+            let deadline = Instant::now() + LONG;
+            let mut read = Vec::new();
+            let ended = loop {
+                match terminals.take_output(session) {
+                    Ok(chunks) => read.extend(chunks.into_iter().flat_map(|chunk| chunk.bytes)),
+                    Err(error) => break error,
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(ended, PtyError::UnknownSession);
+            assert!(String::from_utf8_lossy(&read).contains("last=1."));
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+        }
+
+        #[test]
+        fn output_nobody_takes_is_bounded_and_does_not_keep_a_session_from_ending() {
+            let terminals = supervisor();
+            let session = terminals.open(&lease(1), &shell(&["-c", "echo shell=$$.; exec /usr/bin/yes"])).unwrap();
+            thread::sleep(Duration::from_millis(800));
+            let taken = terminals.take_output(session).unwrap();
+            let bytes: usize = taken.iter().map(|chunk| chunk.bytes.len()).sum();
+            assert!(bytes > READ_CHUNK_BYTES && bytes < OUTPUT_BUFFER_BYTES + READ_CHUNK_BYTES, "{bytes}");
+            let shell = printed(&String::from_utf8_lossy(&taken[0].bytes), "shell");
+            terminals.release(session, Duration::ZERO).unwrap();
+            assert!(gone(shell));
+        }
+
+        #[test]
+        fn a_session_released_while_it_starts_never_runs_on() {
+            let (arrived, at_the_fence) = channel();
+            let (let_go, wait) = channel::<()>();
+            let (arrived, wait) = (Mutex::new(arrived), Mutex::new(wait));
+            let terminals = Arc::new(SystemPtySupervisor::new(move |_| {
+                arrived.lock().unwrap().send(()).unwrap();
+                wait.lock().unwrap().recv().unwrap();
+                Ok(None)
+            }));
+            let opener = Arc::clone(&terminals);
+            let opening = thread::spawn(move || opener.open(&lease(1), &shell(&[])));
+            at_the_fence.recv().unwrap();
+            terminals.release(PtySessionHandle::from(&lease(1)), Duration::ZERO).unwrap();
+            let_go.send(()).unwrap();
+            assert_eq!(opening.join().unwrap(), Err(PtyError::Spawn(io::ErrorKind::Interrupted)));
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+        }
+
+        #[test]
+        fn what_cannot_start_is_refused_with_its_reason() {
+            let terminals = supervisor();
+            let missing = PtySessionSpec { program: PathBuf::from("/nowhere/shell"), ..shell(&[]) };
+            assert_eq!(terminals.open(&lease(1), &missing), Err(PtyError::Spawn(io::ErrorKind::NotFound)));
+            let nowhere = PtySessionSpec { working_dir: PathBuf::from("/nowhere"), ..shell(&[]) };
+            assert_eq!(terminals.open(&lease(1), &nowhere), Err(PtyError::Spawn(io::ErrorKind::NotFound)));
+            // A refused start leaves the lease free, a running one does not.
+            terminals.open(&lease(1), &shell(&[])).unwrap();
+            assert_eq!(terminals.open(&lease(1), &shell(&[])), Err(PtyError::Spawn(io::ErrorKind::AlreadyExists)));
+        }
+
+        #[test]
+        fn a_session_runs_inside_the_fence_decided_for_its_folder() {
+            let base = std::env::temp_dir().join(format!("cp-pty-fence-{}", std::process::id()));
+            let (inside, outside) = (base.join("inside"), base.join("outside"));
+            for folder in [&inside, &outside] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let real = |path: &Path| {
+                let real = std::fs::canonicalize(path).unwrap();
+                CanonicalDirectory::new(real.to_string_lossy().into_owned()).unwrap()
+            };
+            let outside_file = PathBuf::from(real(&outside).as_str()).join("note");
+            let terminals = SystemPtySupervisor::new(move |folder| {
+                let spec = FencePolicySpec {
+                    writable_roots: vec![real(folder)],
+                    engine_storage: Vec::new(),
+                    scratch: real(folder),
+                    protected: Vec::new(),
+                    desktop_data_root: None,
+                    credential_stores: Vec::new(),
+                    loopback_egress_proxy_port: None,
+                    unix_sockets: Vec::new(),
+                };
+                compile_seatbelt_profile(&spec).map(Some).map_err(|_| PtyError::Spawn(io::ErrorKind::InvalidInput))
+            });
+            let write = format!("echo a > note; echo b > '{}'; echo done=1.", outside_file.display());
+            let spec = PtySessionSpec { working_dir: inside.clone(), ..shell(&["-c", &write]) };
+            let session = terminals.open(&lease(1), &spec).unwrap();
+            let text = read_until(&terminals, session, &mut 0, |text| text.contains("done=1."));
+            assert_eq!(std::fs::read_to_string(inside.join("note")).unwrap(), "a\n", "{text}");
+            assert!(!outside_file.exists(), "{text}");
+            assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
+            std::fs::remove_dir_all(&base).unwrap();
+        }
     }
 }

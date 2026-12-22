@@ -309,12 +309,16 @@ struct Running {
     purpose: EnginePurpose,
     generation: EngineGeneration,
     account_epoch: AccountEpoch,
+    /// What it was started with. The keys of the providers are part of what it loaded then.
+    started_with: ModelsGiven,
+    /// What it was handed last.
     given: ModelsGiven,
     /// The credential tables it was handed since its start.
     revision: u64,
 }
 
 /// What an engine was given to call models with, told apart without keeping a credential.
+#[derive(Clone, PartialEq, Eq)]
 struct ModelsGiven {
     /// The platform's endpoint and which credential goes with it.
     platform: Option<(EndpointUrl, Sha256Digest)>,
@@ -702,7 +706,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
                 .with_models_file(&self.layout);
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         let EngineStart { purpose, generation, account_epoch, .. } = *start;
-        lock(&self.running).insert(instance, Running { purpose, generation, account_epoch, given, revision: 0 });
+        let started_with = given.clone();
+        let running = Running { purpose, generation, account_epoch, started_with, given, revision: 0 };
+        lock(&self.running).insert(instance, running);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -752,25 +758,30 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.account.set(account).ok();
     }
 
-    /// The engine reads its credentials again for every call, and its endpoint and which providers
-    /// have a key only as it starts.
+    /// The engine reads the platform's credential for every call. The keys of the providers it reads
+    /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
+    /// reach the folders it opens from then on, and the others only in an engine started anew. Its
+    /// endpoint it reads as it starts.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         let mut running = lock(&self.running);
         let Some(engine) = running.get_mut(&instance) else { return true };
         let Ok(models) = self.models_of(engine.account_epoch) else { return false };
         let now = ModelsGiven::of(&models);
-        if now.provider_keys != engine.given.provider_keys {
-            return false;
-        }
+        let same_keys = now.provider_keys == engine.started_with.provider_keys;
         match (&engine.given.platform, &now.platform) {
-            // An expired credential is replaced once it was renewed.
-            (_, None) => return true,
-            (Some(given), Some(now)) if given == now => return true,
+            // An expired credential is replaced once it was renewed; the turn that runs keeps it.
+            (Some(_), None) => return same_keys,
             (Some((given, _)), Some((now, _))) if given == now => {}
+            (None, None) => {}
+            // What goes with one endpoint is never handed to an engine that calls another.
             _ => return false,
         }
-        let handed = self.hand_over(engine, models);
-        engine.given = now;
-        handed
+        if now != engine.given {
+            if !self.hand_over(engine, models) {
+                return false;
+            }
+            engine.given = now;
+        }
+        same_keys
     }
 }

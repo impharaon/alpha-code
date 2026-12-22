@@ -73,7 +73,7 @@ use codepuppy_platform::{
     EgressProxyHost, EgressTarget, HostTarget, ProxyFence, PtySessionSpec, PtySize, directory_identity, host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
-use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
+use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
@@ -935,6 +935,126 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     });
     let report = host.shutdown(Duration::from_secs(20));
     assert_eq!(report.owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
+/// The server that speaks the engine's protocol, where the turn of a prompt "take your time" ends once
+/// the file `go` is there. It prints the last letters of every key it is started with or handed later.
+fn patient_engine(go: &Path) -> String {
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let mut script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let go = go.to_str().unwrap();
+    for (from, to) in [
+        (
+            "import * as http from \"node:http\"\n",
+            "import * as http from \"node:http\"\nimport { existsSync } from \"node:fs\"\n",
+        ),
+        ("map((entry) => entry.value))", "map((entry) => entry.value.slice(-5)))"),
+        (
+            "  const answer = `msg_answer_${session.messages.length}`\n",
+            &format!(
+                r#"  if (item.payload.text === "take your time" && !existsSync({go:?})) {{
+    publish("session.execution.started", {{ sessionID: session.id }}, session)
+    const look = setInterval(() => {{
+      if (!existsSync({go:?})) return
+      clearInterval(look)
+      finish(session)
+    }}, 5)
+    return
+  }}
+  finish(session)
+}}
+
+function finish(session) {{
+  const answer = `msg_answer_${{session.messages.length}}`
+"#
+            ),
+        ),
+    ] {
+        assert_eq!(script.matches(from).count(), 1, "{from}");
+        script = script.replace(from, to);
+    }
+    script
+}
+
+/// A window changes the key its provider is called with and sends, while the turn of another window
+/// runs. The running engine is handed the key at once, but what it already loaded keeps the earlier one:
+/// the turn ends where it runs, and then the prompt goes to an engine that knows only the new key.
+#[test]
+fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
+    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let (root, outside) = (TempRoot::new("g6-rotate", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let (entry, go) = (folder.join("engine.mjs"), folder.join("go"));
+    std::fs::write(&entry, patient_engine(&go)).unwrap();
+    let install = EngineInstall {
+        runtime,
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let store = |key: &str| {
+        let (provider, api_key) = (ProviderId::new(BYOK).unwrap(), Redacted::new(key.to_owned()));
+        host.account_service().unwrap().apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+        host.account_changed();
+    };
+    let process = || activator.process(EnginePurpose::Interactive).unwrap();
+    let keys = || -> Vec<String> {
+        process()
+            .output()
+            .iter()
+            .filter_map(|line| line.strip_prefix("keys"))
+            .map(|keys| keys.trim().to_owned())
+            .collect()
+    };
+    let turn = |host: &DesktopHost, window: WindowId| {
+        let session = host.draft_key(window).and_then(|key| key.session)?;
+        let snapshot = host.session_snapshot();
+        let timeline = snapshot.timeline(&session)?;
+        Some((timeline.generation()?, timeline.status().clone()))
+    };
+
+    store("sk-one-first");
+    for window in [first, second] {
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(window, ModelsAction::Select(model)).unwrap();
+    }
+    press_send(&host, first, "take your time");
+    let running = |host: &DesktopHost| turn(host, first).filter(|(_, status)| *status != ExecutionStatus::Idle);
+    poll_until(&host, "the turn", |host| running(host).is_some() && host.draft(first).is_empty());
+    let (earlier, pid) = (running(&host).unwrap().0, process().pid());
+    assert_eq!(keys(), ["first"]);
+
+    store("sk-two-later");
+    press_send(&host, second, "hello engine");
+    poll_until(&host, "the key in the running engine", |_| keys() == ["first", "later"]);
+    for _ in 0..50 {
+        host.poll_background();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!((running(&host).map(|(at, _)| at), process().pid()), (Some(earlier), pid), "the turn goes on");
+    assert_eq!(host.draft(second), "hello engine", "nothing of it was sent yet");
+    assert_eq!(processes_of(&entry), 1);
+
+    std::fs::write(&go, "").unwrap();
+    let ended = Some((earlier, ExecutionStatus::Idle));
+    poll_until(&host, "the end of the first turn where it ran", |host| turn(host, first) == ended);
+    poll_until(&host, "the turn of the second window", |host| {
+        turn(host, second).is_some_and(|(at, status)| at > earlier && status == ExecutionStatus::Idle)
+    });
+    assert_eq!((host.draft(second).as_str(), keys()), ("", vec![String::from("later")]));
+    assert_ne!(process().pid(), pid);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
     assert_eq!(processes_of(&entry), 0);
 }
 

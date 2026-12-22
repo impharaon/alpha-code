@@ -372,6 +372,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     world.engine.cut_streams();
     world.engine.say(&session, "第二条需求");
     until(&mut rt, "what the stream missed", |rt| shows(rt, "第二条需求"));
+    follows_the_new_stream(&world, &mut rt);
     refresh(&mut rt);
     assert!(element(&rt, "conversation/approval").is_none(), "{:?}", host.pending_approvals());
     assert_eq!(world.engine.answers_to("per_1").len(), 1);
@@ -387,6 +388,7 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     assert!(carries(&mut tunnel));
 
     // Stop interrupts the turn once.
+    until(&mut rt, "the running turn", |rt| element(rt, "conversation/stop").is_some());
     press(&mut rt, "conversation/stop");
     until(&mut rt, "the stop", |rt| node(rt, "conversation/stop").is_none());
     assert!(!world.engine.is_running(&session));

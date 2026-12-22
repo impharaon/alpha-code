@@ -127,10 +127,16 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    // A client that is closed before its whole request is written asks nothing.
+    if line.trim().is_empty() {
+        return Ok(());
+    }
     let (mut length, mut bearer) = (0, None);
     loop {
         let mut header = String::new();
-        reader.read_line(&mut header)?;
+        if reader.read_line(&mut header)? == 0 {
+            return Ok(());
+        }
         let Some((name, value)) = header.trim_end().split_once(':') else { break };
         match name.to_ascii_lowercase().as_str() {
             "content-length" => length = value.trim().parse().unwrap_or(0),
@@ -158,7 +164,7 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
             return Ok(());
         }
     };
-    write!(stream, "HTTP/1.1 {status} Said\r\nContent-Length: {}\r\n", body.len())?;
+    write!(stream, "HTTP/1.1 {status} Said\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())?;
     for (name, value) in headers {
         write!(stream, "{name}: {value}\r\n")?;
     }
@@ -554,7 +560,7 @@ impl Engine {
         state.served.push(asked.line.clone());
         let refused = |status, tag: &str| Reply::Json(status, json!({ "_tag": tag, "message": "said by the engine" }));
         let data = |value: Value| Reply::Json(200, json!({ "data": value }));
-        let (method, path) = asked.line.split_once(' ').unwrap();
+        let Some((method, path)) = asked.line.split_once(' ') else { return refused(400, "InvalidRequestError") };
         let path: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).skip(1).collect();
         match (method, path.as_slice()) {
             ("GET", ["info"]) => Reply::Json(200, json!({ "version": "2.2.5", "channel": "latest" })),
@@ -1243,6 +1249,17 @@ pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String 
     press(rt, "conversation/send");
     until(rt, "the turn", |rt| world.engine.prompts_of(text) > 0 && node(rt, "conversation/stop").is_some());
     world.engine.session_of(text)
+}
+
+/// Waits until the host has taken in that the stream [`Engine::cut_streams`] broke is back. From then on
+/// its chats catch up once more and can be stopped only when they have. The engine says that its models
+/// changed, which no history repeats: whoever reads them again has heard of the new stream before.
+pub fn follows_the_new_stream(world: &World, rt: &mut Runtime<WindowShell>) {
+    until(rt, "the new stream", |_| !world.engine.state().streams.is_empty());
+    let read = || world.engine.asked("GET /api/model");
+    let before = read();
+    world.engine.state().publish("model.updated", &json!({}), "");
+    until(rt, "the models of the new stream", |_| read() > before);
 }
 
 /// The key of `part` of the approval card.

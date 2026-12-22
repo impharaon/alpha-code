@@ -137,6 +137,10 @@ impl Engine {
                 let mut reader = BufReader::new(&stream);
                 let (mut line, mut length) = (String::new(), 0);
                 reader.read_line(&mut line).unwrap();
+                // A client that is closed before it wrote its request asks nothing.
+                if line.trim().is_empty() {
+                    continue;
+                }
                 loop {
                     let mut header = String::new();
                     reader.read_line(&mut header).unwrap();
@@ -154,7 +158,10 @@ impl Engine {
                 let status = if answer.is_some() { "200 OK" } else { "404 Not Found" };
                 let body =
                     answer.filter(|answer| !answer.is_null()).map_or_else(String::new, |answer| answer.to_string());
-                write!(&stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let length = body.len();
+                // One that is gone by now ends its own connection only.
+                write!(&stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+                    .ok();
             }
         });
         engine

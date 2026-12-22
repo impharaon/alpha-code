@@ -6,8 +6,8 @@
 //! An approval goes to the desk on the host lane, after the decisions queued before it.
 
 use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
-use codepuppy_engine::{EngineApproval, EngineLiveNotification};
-use codepuppy_permissions::egress_cua::EgressDestination;
+use codepuppy_engine::{EngineApproval, EngineLiveNotification, EngineReadError};
+use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_session::ToolDisplaySnapshotV1;
 use codepuppy_session::timeline::PartContent;
@@ -24,6 +24,9 @@ pub(super) struct EngineNews {
     /// when something was missed after its read began.
     wanted: BTreeSet<SessionId>,
     reading: BTreeSet<SessionId>,
+    /// The windows that opened a session whose history has not arrived yet, with what each was told
+    /// about a read that failed.
+    opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     models_wanted: bool,
     models_reading: bool,
     /// What the desk has not heard yet, in the order the engine said it.
@@ -35,6 +38,8 @@ pub(super) struct EngineNews {
 enum ApprovalNews {
     Asked(Box<EngineApproval>),
     Settled(ApprovalRequestId),
+    /// The user stopped computer use: no answer before this one allows it any more.
+    ComputerStopped,
 }
 
 type DeskWork = Box<dyn FnOnce(&mut ApprovalDesk) -> Result<(), ApprovalError> + Send>;
@@ -48,6 +53,16 @@ impl EngineNews {
     /// What this host shows of `session` is not certain: its history is due.
     pub(super) fn read_again(&mut self, session: SessionId) {
         self.wanted.insert(session);
+    }
+
+    /// Whether a window that opened `session` still waits for its history.
+    pub(super) fn is_awaited(&self, session: &SessionId) -> bool {
+        self.opened.contains_key(session)
+    }
+
+    /// The user stopped computer use while the desk was still busy.
+    pub(super) fn computer_stopped(&mut self) {
+        self.approvals.push_back(ApprovalNews::ComputerStopped);
     }
 
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
@@ -146,14 +161,29 @@ impl HostCore {
     }
 
     /// A read of `session` ended; `None` when its engine is gone or it says nothing any more. A
-    /// history that could not be read leaves the session waiting: the next event of it, or the
-    /// stream coming back, asks again.
+    /// history that could not be read leaves the session waiting: the next event of it, the stream
+    /// coming back, or opening it once more asks again.
     pub(super) fn session_read(&mut self, session: SessionId, read: Option<SessionRead>) {
         self.server.news.reading.remove(&session);
-        let Some(SessionRead { history, approvals }) = read else { return };
-        let merged = history.ok().and_then(|snapshot| self.history_arrived(session.clone(), snapshot).ok());
-        if merged.is_some_and(|report| report.needs_another_snapshot) {
-            self.server.news.wanted.insert(session);
+        let Some(SessionRead { history, approvals }) = read else {
+            return self.history_unread(&session, ControlFailure::EngineOffline.into());
+        };
+        let merged = match history {
+            Ok(snapshot) => self.history_arrived(session.clone(), snapshot).map_err(|_| ControlFailure::Refused.into()),
+            Err(EngineReadError::SessionNotFound) => {
+                Err(HostError::OperationRefused(codepuppy_ui::Message::ConversationRejectedSessionGone))
+            }
+            Err(EngineReadError::Unavailable(_)) => Err(ControlFailure::EngineOffline.into()),
+            Err(EngineReadError::Refused | EngineReadError::Malformed) => Err(ControlFailure::Refused.into()),
+        };
+        match merged {
+            Ok(report) => {
+                if report.needs_another_snapshot {
+                    self.server.news.wanted.insert(session.clone());
+                }
+                self.history_read(&session);
+            }
+            Err(failure) => self.history_unread(&session, failure),
         }
         for asked in approvals.unwrap_or_default() {
             let shown = self.approvals.view.pending.iter().any(|pending| pending.request == asked.request);
@@ -161,6 +191,52 @@ impl HostCore {
                 self.server.news.approvals.push_back(ApprovalNews::Asked(Box::new(asked)));
             }
         }
+    }
+
+    /// `window` opened `session`: its history is due, and a read that fails is reported there. What
+    /// an earlier read was reported with goes.
+    pub(super) fn read_for(&mut self, window: WindowId, session: SessionId) {
+        let told = self.server.news.opened.entry(session.clone()).or_default().insert(window, None);
+        self.take_back(window, told.flatten());
+        self.server.news.read_again(session);
+    }
+
+    /// The history of `session` is here. A window that was told it is not shows no failure any more.
+    fn history_read(&mut self, session: &SessionId) {
+        for (window, told) in self.server.news.opened.remove(session).unwrap_or_default() {
+            self.take_back(window, told);
+        }
+    }
+
+    /// `window` no longer shows the failure it was `told`; one of something else stays.
+    fn take_back(&mut self, window: WindowId, told: Option<HostError>) {
+        if let Some(state) = self.windows.get_mut(&window)
+            && told.is_some()
+            && state.job_error == told
+        {
+            state.job_error = None;
+        }
+    }
+
+    /// The history of `session` could not be read. A window that opened it and has nothing of it to
+    /// show says so once; it can be opened again there.
+    fn history_unread(&mut self, session: &SessionId, failure: HostError) {
+        let shown = self.session.snapshot().timeline(session).is_some_and(|held| !held.messages().is_empty());
+        let Some(opened) = self.server.news.opened.get_mut(session) else { return };
+        opened.retain(|window, told| {
+            let there =
+                |state: &&mut WindowState| state.chat.as_ref().and_then(|chat| chat.session.as_ref()) == Some(session);
+            let Some(state) = self.windows.get_mut(window).filter(there) else { return false };
+            if !shown && told.is_none() {
+                state.job_error = Some(failure.clone());
+                *told = Some(failure.clone());
+            }
+            true
+        });
+        if opened.is_empty() {
+            self.server.news.opened.remove(session);
+        }
+        self.generation += 1;
     }
 
     /// The registrations were read again; `current` while they are those of the running engine.
@@ -175,7 +251,7 @@ impl HostCore {
 
     /// Hands what the engine said about approvals to the desk, in order, on the host lane. The desk
     /// takes nothing while it still has to move on to the current fence.
-    fn tell_desk(&mut self) {
+    pub(super) fn tell_desk(&mut self) {
         while self.approvals.fence_due.is_none() {
             let Some(news) = self.server.news.approvals.pop_front() else { return };
             let work = match &news {
@@ -187,6 +263,10 @@ impl HostCore {
                         Ok(())
                     }) as DeskWork)
                 }
+                ApprovalNews::ComputerStopped => Some(Box::new(|desk: &mut ApprovalDesk| {
+                    desk.computer_use().stop();
+                    Ok(())
+                }) as DeskWork),
             };
             let Some(work) = work else { continue };
             let desk = Arc::clone(&self.approvals.desk);
@@ -251,7 +331,10 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
             .flatten(),
         canonical_tool_id,
         origin,
-        action: requested_action(asked),
+        action: match computer_use(&asked.action, tool) {
+            Some(class) => ApprovalAction::ComputerUse { class },
+            None => requested_action(asked),
+        },
         normalized_resources: asked.resources.clone(),
         binding_evidence_digest: None,
         workspace_directory: asked.directory.clone().ok(),
@@ -264,6 +347,57 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
 fn unknown_tool(action: &str) -> Option<CanonicalToolId> {
     let id = |name: &str| CanonicalToolId::new(format!("plugin::{name}"));
     id(action).or_else(|_| id("unknown")).ok()
+}
+
+/// The name of the computer-use driver among the engine's MCP servers.
+const COMPUTER_USE: &str = "codepuppy-computer-use";
+
+/// What a request does with the computer; `None` when it is no request of the computer-use driver.
+/// The engine names the driver's tools `codepuppy-computer-use_<tool>`; `cua_<tool>` is the same tool
+/// under the driver's own name, and `computer` and `computer_use` do whatever they are told. A call
+/// that is known to be another server's stays that server's, whatever its tool is called: what the
+/// user allows the driver is not for it.
+fn computer_use(action: &str, tool: Option<&ToolDisplaySnapshotV1>) -> Option<ComputerUseClass> {
+    let named = tool.filter(|tool| tool.origin == ToolOrigin::Mcp).map(|tool| {
+        let id = tool.canonical_id.as_str().strip_prefix("mcp:")?;
+        id.strip_prefix(COMPUTER_USE)?.strip_prefix(':')
+    });
+    let name = match named {
+        Some(own) => own?,
+        None if matches!(action, "computer" | "computer_use") => return Some(ComputerUseClass::Act),
+        None => action
+            .strip_prefix("cua_")
+            .or_else(|| action.strip_prefix(COMPUTER_USE).and_then(|rest| rest.strip_prefix('_')))?,
+    };
+    Some(computer_use_class(name))
+}
+
+/// The class of a tool of the driver (`COMPUTER_USE_TOOLS` of `computer-use-service.ts`). One this
+/// build does not know may do anything.
+fn computer_use_class(name: &str) -> ComputerUseClass {
+    match name {
+        "get_guide"
+        | "check_permissions"
+        | "get_screen_size"
+        | "list_apps"
+        | "list_windows"
+        | "get_window_state"
+        | "get_accessibility_tree"
+        | "get_desktop_state"
+        | "get_cursor_position"
+        | "zoom"
+        | "verify_state"
+        | "get_browser_state"
+        | "get_agent_cursor_state"
+        | "get_session"
+        | "list_sessions"
+        | "get_config"
+        | "get_recording_state"
+        | "health_report"
+        | "debug_window_info" => ComputerUseClass::Observe,
+        name if name == "page" || name.starts_with("browser_") => ComputerUseClass::Page,
+        _ => ComputerUseClass::Act,
+    }
 }
 
 /// What the engine's permission action does. An action this build does not know, or a request that

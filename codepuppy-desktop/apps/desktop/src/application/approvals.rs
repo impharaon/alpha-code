@@ -144,6 +144,26 @@ impl HostCore {
         Ok(())
     }
 
+    /// Whether `target` asks to use the computer.
+    fn asks_for_computer(&self, target: &PresentedApproval) -> bool {
+        self.approvals.view.pending.iter().any(|pending| {
+            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
+        })
+    }
+
+    /// Ends everything the user allowed computer use, at once: there is one screen, so stopping one
+    /// chat stops the driver for all of them. An answer that is still on its way may allow it again,
+    /// so the desk is told once more after that one.
+    pub(super) fn stop_computer_use(&mut self) {
+        if let Ok(desk) = self.approvals.desk.try_lock() {
+            desk.computer_use().stop();
+        }
+        if self.tasks.pending() > 0 {
+            self.server.news.computer_stopped();
+            self.tell_desk();
+        }
+    }
+
     /// The project whose task `target` asks to run in the cloud. Letting that through is the user's
     /// consent for the project (ADR-021#data).
     fn dispatched_project(&self, target: &PresentedApproval) -> Option<ProjectId> {
@@ -296,6 +316,8 @@ impl DesktopHost {
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
             // A held connection belongs to no project: its site is allowed wherever the user works.
             ApprovalAnswer::AllowAlways if target.asker == ApprovalAsker::Egress => ApprovalChoice::AlwaysEverywhere,
+            // The computer is never anybody's for good.
+            ApprovalAnswer::AllowAlways if core.asks_for_computer(&target) => ApprovalChoice::Session,
             ApprovalAnswer::AllowAlways => {
                 let (project, workspace) = core.remembered_in(window, &session, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
@@ -311,10 +333,7 @@ impl DesktopHost {
     pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
         let (_, target) = core.presented_card(window)?;
-        let computer_use = |pending: &&PendingApproval| {
-            pending.request == target.request && matches!(pending.facts.action, ApprovalAction::ComputerUse { .. })
-        };
-        if core.approvals.view.pending.iter().find(computer_use).is_none() {
+        if !core.asks_for_computer(&target) {
             return Err(ApprovalError::Unknown.into());
         }
         core.submit_decision(Some(window), target, ApprovalChoice::Session)

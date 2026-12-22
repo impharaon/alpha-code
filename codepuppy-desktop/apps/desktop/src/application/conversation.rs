@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::fs_identity::{ContainmentError, directory_identity, resolve_contained_file};
 use codepuppy_platform::release_manifest::observe_file;
 use codepuppy_session::classify_attachment;
@@ -280,13 +281,15 @@ impl HostCore {
         Ok(())
     }
 
-    /// Asks for the history of `session` when this host shows nothing of it yet. The engine holds it:
-    /// one that does not run is started for it, off the frame.
+    /// Asks for the history of `session` when this host shows nothing of it yet, or could not read it
+    /// before. The engine holds it: one that does not run is started for it, off the frame. `window`
+    /// is told when it cannot be read.
     pub(super) fn open_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
-        let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot());
+        let shown = self.session.snapshot().timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
+            && !self.server.news.is_awaited(session);
         let Some(engine) = self.server.engine.clone().filter(|_| !shown) else { return Ok(()) };
         if self.engine_reachable() {
-            self.server.news.read_again(session.clone());
+            self.read_for(window, session.clone());
             return Ok(());
         }
         let asked = session.clone();
@@ -296,7 +299,7 @@ impl HostCore {
             let started = started.map(|held| drop(EngineHold::new(engine, held)));
             Box::new(move |core, tag, _| match started {
                 Ok(()) => {
-                    core.server.news.read_again(asked);
+                    core.read_for(window, asked);
                     // Takes over the engine that started, and reads what is due from it.
                     core.follow_engine();
                     None
@@ -316,6 +319,16 @@ impl HostCore {
         let approval = self.approvals.view.shown_in(state);
         let snapshot = self.session.snapshot();
         let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, state.preedit.clone(), false);
+        if let Some(card) = props.approval.as_mut()
+            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
+        {
+            // It is allowed for the session at most, which the card says next to the button.
+            let catalog = codepuppy_ui::I18nCatalog::new(self.locale);
+            let [always, session] =
+                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+            card.allow_always = true;
+            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+        }
         if props.approval.is_none() {
             // What the engine waits for comes first.
             props.approval = self.upload_card(window).map(|(_, card)| card);
@@ -381,6 +394,8 @@ impl DesktopHost {
             ConversationAction::Stop => {
                 let mut core = self.core.borrow_mut();
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                // Whether or not an engine still answers.
+                core.stop_computer_use();
                 core.control_ready()?;
                 core.mark(StartupMilestone::InputReady);
                 core.generation += 1;

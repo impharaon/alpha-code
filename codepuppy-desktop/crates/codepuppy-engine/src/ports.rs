@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::catalog::LiveModelsFileAdapter;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
+use crate::connection::directories::same_directory;
 use crate::connection::history::{EngineReadError, read, read_inbox};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
@@ -59,10 +60,19 @@ enum Located {
 enum SessionRefusal {
     /// It existed and is gone.
     Missing,
-    /// The engine or this side refused its directory or id.
+    /// The engine or this side refused its directory or id, or it lies in another directory.
     Invalid,
     /// It could not be established whether it exists.
     Unavailable,
+    /// The engine was asked for it and never answered.
+    Unanswered(AmbiguousCause),
+}
+
+/// Whether `entry` is the message `message` of `session`: the engine names both, and an answer that
+/// names neither came from something else.
+fn names(entry: &Value, session: &SessionId, message: &MessageId) -> bool {
+    let of_session = |key| entry.get(key).is_none_or(|named| named.as_str() == Some(session.as_str()));
+    text(entry, "id") == Some(message.as_str()) && of_session("sessionID") && of_session("sessionId")
 }
 
 impl EngineConnectionHandle {
@@ -86,7 +96,12 @@ impl EngineConnectionHandle {
             let request = EngineRequest::get(&["api", "session", session.as_str(), "message", message.as_str()]);
             let answer = self.send(&request).map_err(EngineReadError::Unavailable)?;
             match (answer.status, answer.error_tag().as_deref()) {
-                (200, _) => Ok(true),
+                (200, _) => {
+                    let body = answer.json::<Value>();
+                    let entry = body.as_ref().and_then(|body| body.get("data"));
+                    let found = entry.is_some_and(|entry| names(entry, session, message));
+                    if found { Ok(true) } else { Err(EngineReadError::Malformed) }
+                }
                 (404, Some("MessageNotFoundError")) => Ok(false),
                 (404, Some("SessionNotFoundError")) => Err(EngineReadError::SessionNotFound),
                 _ => Err(EngineReadError::Refused),
@@ -98,7 +113,8 @@ impl EngineConnectionHandle {
             }
             let inbox = read_inbox(self, session)?;
             if let Some(item) = inbox.into_iter().find(|item| text(item, "id") == Some(message.as_str())) {
-                return Ok(Located::Queued(item));
+                let found = names(&item, session, message);
+                return if found { Ok(Located::Queued(item)) } else { Err(EngineReadError::Malformed) };
             }
             Ok(if stored()? { Located::Message } else { Located::Absent })
         };
@@ -108,16 +124,11 @@ impl EngineConnectionHandle {
         }
     }
 
-    /// Creates a session under an id minted here. The engine returns the existing one for an id it
-    /// already has, so this can be repeated.
-    fn create_session(
-        &self,
-        session: &SessionId,
-        directory: Option<&CanonicalDirectory>,
-    ) -> Result<Value, SessionRefusal> {
+    /// Creates a session under an id minted here, in a directory as the engine names it. The engine
+    /// returns the existing one for an id it already has, so this can be repeated.
+    fn create_session(&self, session: &SessionId, directory: Option<&str>) -> Result<Value, SessionRefusal> {
         let mut body = json!({ "id": session.as_str() });
         if let Some(directory) = directory {
-            let directory = self.directories().to_engine(directory).map_err(|_| SessionRefusal::Invalid)?;
             body["location"] = json!({ "directory": directory });
         }
         match self.effect(&EngineRequest::post(&["api", "session"], &body)) {
@@ -133,20 +144,32 @@ impl EngineConnectionHandle {
         }
     }
 
-    /// The session a prompt goes to, created when the engine never had it. A session it had and
-    /// no longer has is not brought back empty.
-    fn ensure_session(&self, session: &SessionId, directory: &CanonicalDirectory) -> Result<Value, SessionRefusal> {
-        match read(self, &EngineRequest::get(&["api", "session", session.as_str()])) {
+    /// The session a prompt goes to, created in `directory` when the engine never had it. A session
+    /// it had and no longer has is not brought back empty, and one that works in another directory
+    /// is refused: the prompt would act on files its author does not see.
+    fn ensure_session(&self, session: &SessionId, directory: &str) -> Result<Value, SessionRefusal> {
+        let info = match read(self, &EngineRequest::get(&["api", "session", session.as_str()])) {
             Ok(mut answer) => {
                 lock(self.projector()).saw_session(session);
-                answer.get_mut("data").map(Value::take).ok_or(SessionRefusal::Unavailable)
+                answer.get_mut("data").map(Value::take).ok_or(SessionRefusal::Unavailable)?
             }
             Err(EngineReadError::SessionNotFound) if lock(self.projector()).has_seen(session) => {
-                Err(SessionRefusal::Missing)
+                return Err(SessionRefusal::Missing);
             }
-            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory)),
-            Err(EngineReadError::Refused) => Err(SessionRefusal::Invalid),
-            Err(EngineReadError::Unavailable(_) | EngineReadError::Malformed) => Err(SessionRefusal::Unavailable),
+            Err(EngineReadError::SessionNotFound) => self.create_session(session, Some(directory))?,
+            Err(EngineReadError::Refused) => return Err(SessionRefusal::Invalid),
+            Err(EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause))) => {
+                return Err(SessionRefusal::Unanswered(cause));
+            }
+            Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(_)) | EngineReadError::Malformed) => {
+                return Err(SessionRefusal::Unavailable);
+            }
+        };
+        // Sessions of an earlier version may carry no directory.
+        let works_in = info.get("location").and_then(|location| text(location, "directory"));
+        match works_in.filter(|works_in| !works_in.is_empty()) {
+            Some(works_in) if !same_directory(works_in, directory) => Err(SessionRefusal::Invalid),
+            _ => Ok(info),
         }
     }
 
@@ -273,13 +296,18 @@ impl PromptTransportPort for EngineConnectionHandle {
             let definite = |error| SendFailure::Definite { error };
             // Everything that can be refused here is refused before the first request.
             let session = submission.session_id.as_ref().ok_or(definite(DefiniteSendError::InvalidRequest))?;
+            let directory = self.directories().to_engine(&submission.directory);
+            let directory = directory.map_err(|_| definite(DefiniteSendError::InvalidRequest))?;
             let body = self.prompt_body(submission).map_err(definite)?;
-            let info = self.ensure_session(session, &submission.directory).map_err(|refusal| {
-                definite(match refusal {
-                    SessionRefusal::Missing => DefiniteSendError::SessionNotFound,
-                    SessionRefusal::Invalid => DefiniteSendError::InvalidRequest,
-                    SessionRefusal::Unavailable => DefiniteSendError::Conflict,
-                })
+            let info = self.ensure_session(session, &directory).map_err(|refusal| match refusal {
+                SessionRefusal::Missing => definite(DefiniteSendError::SessionNotFound),
+                SessionRefusal::Invalid => definite(DefiniteSendError::InvalidRequest),
+                SessionRefusal::Unavailable => definite(DefiniteSendError::Conflict),
+                // This attempt sent no prompt, but an earlier one under the same id may have been
+                // admitted: calling it refused would forget that.
+                SessionRefusal::Unanswered(cause) => {
+                    SendFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause }
+                }
             })?;
             self.select(session, &info, submission).map_err(definite)?;
             self.post_prompt(session, &body).map_err(|failure| match failure {

@@ -64,6 +64,15 @@ fn host_root_segments(path: &str) -> usize {
     if path.starts_with(r"\\") { 2 } else { usize::from(path.as_bytes().get(1) == Some(&b':')) }
 }
 
+/// Whether two paths of one engine name the same directory, whichever separators they are written
+/// with and whether or not they end in one.
+pub(crate) fn same_directory(left: &str, right: &str) -> bool {
+    let slashed = |path: &str| if path.starts_with('/') { path.to_owned() } else { path.replace('\\', "/") };
+    let root = host_root_segments(left);
+    root == host_root_segments(right)
+        && below(&slashed(left), &slashed(right), same_host_segment(root)).is_some_and(|rest| rest.is_empty())
+}
+
 /// The distribution a `\\wsl$\<distro>` or `\\wsl.localhost\<distro>` directory lies in.
 fn host_distro(path: &str) -> Option<&str> {
     let (server, rest) = path.strip_prefix(r"\\")?.split_once('\\')?;

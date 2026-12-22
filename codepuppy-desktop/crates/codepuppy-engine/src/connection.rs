@@ -28,7 +28,7 @@ use crate::client::{
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineEventStream, EngineSubscription};
 
-mod directories;
+pub(crate) mod directories;
 pub(crate) mod history;
 
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};

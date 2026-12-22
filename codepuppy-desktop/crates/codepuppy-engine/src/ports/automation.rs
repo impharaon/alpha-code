@@ -126,10 +126,14 @@ impl AutomationEnginePort for EngineConnectionHandle {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         let staged = &request.staged;
         // The run minted its session's id, and a repeated create returns the same session.
-        self.create_session(&staged.session_id, self.default_directory()).map_err(|refusal| {
+        let directory = self.default_directory().map(|directory| self.directories().to_engine(directory)).transpose();
+        let directory = directory.map_err(|_| MutationFailure::definite(EngineRefusal::InvalidRequest))?;
+        self.create_session(&staged.session_id, directory.as_deref()).map_err(|refusal| {
             MutationFailure::definite(match refusal {
                 SessionRefusal::Invalid => EngineRefusal::InvalidRequest,
-                SessionRefusal::Missing | SessionRefusal::Unavailable => EngineRefusal::Conflict,
+                SessionRefusal::Missing | SessionRefusal::Unavailable | SessionRefusal::Unanswered(_) => {
+                    EngineRefusal::Conflict
+                }
             })
         })?;
         let body = json!({

@@ -5,7 +5,10 @@
 //! registry`, and the discovery outlives sign-out and restarts; five concurrent 401s renew once;
 //! an account switch while a renewal is in flight discards that renewal, closes and wipes the
 //! wallet session of the earlier account, revokes its egress tunnels and moves the models domain
-//! to the new epoch.
+//! to the new epoch. With a cloud connection the page shows the account's own status and tasks: a
+//! refused credential is renewed once for everyone, an ambiguous dispatch is looked up and never
+//! sent again, a video job outlives the application, and nothing an earlier account asked for
+//! reaches the next one.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/desktop.rs"]
@@ -14,24 +17,43 @@ mod support;
 #[path = "../support/wave1.rs"]
 mod fixtures;
 
+use std::collections::VecDeque;
 use std::fs;
-use std::sync::{Arc, Barrier};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 
 use codepuppy_account::{
-    AuthState, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1,
-    ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode,
+    AuthState, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1, PkceExchange,
+    ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode, SignInGrant, WalletSession,
 };
-use codepuppy_contracts::entities::{AccountEpoch, AccountId};
+use codepuppy_cloud::{
+    CloudAnswer, CloudFailure, CloudRoute, CloudToolCall, CloudTransportPort, ContentBlockSource,
+    DirectCloudHttpRequest, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict, ReconcileFinding, SourceRange,
+    UploadIntent, VideoAnswer, VideoSource,
+};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::primitives::{
+    AmbiguousCause, CurrencyCode, MoneyMinor, MutationFailure, Redacted, Sha256Digest, UtcTimestamp,
+};
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_desktop::Surface;
+use codepuppy_desktop::{
+    AccountEpochSink, AccountGateway, Composition, DesktopHost, GatewayError, LinkOutcome, StartOrder, Surface,
+    WindowShell,
+};
+use codepuppy_engine::sidecar_wire::{
+    CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
+};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
     EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
 };
+use codepuppy_ui::host::Runtime;
+use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use fixtures::*;
+use serde_json::Value;
 use support::*;
 
 #[test]
@@ -301,4 +323,479 @@ fn a_press_in_a_window_still_showing_an_earlier_account_changes_nothing() {
     refresh(&mut stale);
     press(&mut stale, "account/sign-out");
     assert_eq!(host_of(&stale).account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+}
+
+// ── what the account has in the cloud ───────────────────────────────────────────────────────
+
+const ACCOUNT_STATUS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
+const JOB_STATUS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json"
+);
+const VIDEO_RESULT: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
+);
+const KEYWORDS: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
+);
+
+type Sent = Result<CloudAnswer, MutationFailure<CloudFailure>>;
+
+/// The `value` of a producer sample, changed by `edit`.
+fn sample(fixture: &str, edit: impl FnOnce(&mut Value)) -> Sent {
+    let mut value = serde_json::from_str::<Value>(fixture).unwrap()["value"].take();
+    edit(&mut value);
+    Ok(CloudAnswer::Body(serde_json::to_vec(&value).unwrap()))
+}
+
+fn status_with(available_fen: i64) -> Sent {
+    sample(ACCOUNT_STATUS, |status| status["account"]["wallet"]["available_fen"] = available_fen.into())
+}
+
+fn job(id: &str) -> CloudJobId {
+    CloudJobId::new(id).unwrap()
+}
+
+fn accepted(id: &str) -> Sent {
+    Ok(CloudAnswer::Accepted { job: job(id) })
+}
+
+fn no_answer() -> Sent {
+    Err(MutationFailure::Ambiguous { correlation_id: String::from("w1-cloud"), cause: AmbiguousCause::Timeout })
+}
+
+#[derive(Default)]
+struct CloudState {
+    answers: Vec<(CloudRoute, Sent)>,
+    findings: VecDeque<ReconcileFinding>,
+    sent: Vec<DirectCloudHttpRequest>,
+    lookups: Vec<(AccountEpoch, RequestId)>,
+    held: Option<(CloudRoute, Arc<StepGate>)>,
+    /// Every request is refused for its credential until the credential is renewed.
+    expired: bool,
+    refused: usize,
+}
+
+/// The cloud: a route gives its scripted answers in order, and none once they are used up.
+#[derive(Default)]
+struct Cloud {
+    state: Mutex<CloudState>,
+    changed: Condvar,
+}
+
+impl Cloud {
+    fn answer(&self, route: CloudRoute, answer: Sent) {
+        self.state.lock().unwrap().answers.push((route, answer));
+    }
+
+    fn find(&self, finding: ReconcileFinding) {
+        self.state.lock().unwrap().findings.push_back(finding);
+    }
+
+    /// Holds the requests of `route` until the gate lets them go.
+    fn hold(&self, route: CloudRoute) -> Arc<StepGate> {
+        let gate = Arc::new(StepGate::default());
+        self.state.lock().unwrap().held = Some((route, Arc::clone(&gate)));
+        gate
+    }
+
+    fn sent(&self, route: CloudRoute) -> Vec<DirectCloudHttpRequest> {
+        self.state.lock().unwrap().sent.iter().filter(|request| request.route() == route).cloned().collect()
+    }
+
+    fn lookups(&self) -> usize {
+        self.state.lock().unwrap().lookups.len()
+    }
+
+    fn expire(&self) {
+        self.state.lock().unwrap().expired = true;
+    }
+
+    /// Waits until `count` requests were refused, then accepts the renewed credential.
+    fn renewed_after(&self, count: usize) {
+        let state = self.state.lock().unwrap();
+        let (mut state, _) =
+            self.changed.wait_timeout_while(state, StepGate::PATIENCE, |state| state.refused < count).unwrap();
+        state.expired = false;
+    }
+}
+
+impl CloudTransportPort for Cloud {
+    fn send(&self, request: &DirectCloudHttpRequest) -> Sent {
+        let held = {
+            let mut state = self.state.lock().unwrap();
+            state.sent.push(request.clone());
+            if state.expired {
+                state.refused += 1;
+                self.changed.notify_all();
+                return Err(MutationFailure::definite(CloudFailure::Unauthorized));
+            }
+            state.held.as_ref().filter(|(route, _)| *route == request.route()).map(|(_, gate)| Arc::clone(gate))
+        };
+        if let Some(gate) = held {
+            gate.pass();
+        }
+        let mut state = self.state.lock().unwrap();
+        let next = state.answers.iter().position(|(route, _)| *route == request.route());
+        next.map_or_else(no_answer, |index| state.answers.remove(index).1)
+    }
+
+    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+        let mut state = self.state.lock().unwrap();
+        state.lookups.push((epoch, request.clone()));
+        state.findings.pop_front().unwrap_or(ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport })
+    }
+}
+
+/// The browser sign-in, the issuer that renews it and the website that opens a wallet session.
+#[derive(Default)]
+struct Website {
+    browser: Arc<ScriptedGateway>,
+    cloud: Arc<Cloud>,
+    /// The refresh tokens spent on a renewal, and on a wallet session.
+    renewed: Mutex<Vec<String>>,
+    wallets: Mutex<Vec<String>>,
+    /// The website does not answer for a wallet session.
+    offline: bool,
+}
+
+impl AccountGateway for Website {
+    fn open_authorize(&self, edition: Edition, state_nonce: &str, code_challenge: &str) -> Result<(), GatewayError> {
+        self.browser.open_authorize(edition, state_nonce, code_challenge)
+    }
+
+    fn exchange(&self, exchange: &PkceExchange) -> Result<SignInGrant, GatewayError> {
+        self.browser.exchange(exchange)
+    }
+
+    fn refresh(&self, refresh_token: &Redacted<String>) -> Result<RenewalOutcome, GatewayError> {
+        self.renewed.lock().unwrap().push(refresh_token.expose_secret().clone());
+        // Both callers have seen their 401 on the credential that is renewed now.
+        self.cloud.renewed_after(2);
+        Ok(RenewalOutcome::Renewed { credentials: issued("a2"), discovery: None })
+    }
+
+    fn wallet_session(&self, refresh_token: &Redacted<String>) -> Result<WalletSession, GatewayError> {
+        self.wallets.lock().unwrap().push(refresh_token.expose_secret().clone());
+        if self.offline {
+            return Err(GatewayError::Unreachable);
+        }
+        let expires_at = UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS);
+        Ok(WalletSession { ticket: Redacted::new(String::from("alpha-session")), expires_at })
+    }
+}
+
+/// The host of `composition`'s data root with `website` and its cloud as the network.
+fn connected(composition: &Composition, website: &Arc<Website>, start: StartOrder, wallet: bool) -> DesktopHost {
+    let mut environment = environment(None);
+    environment.gateway = Arc::clone(website) as Arc<dyn AccountGateway>;
+    environment.secrets = Arc::new(CountingSecrets::default());
+    environment.cloud_transport = Some(Arc::clone(&website.cloud) as Arc<dyn CloudTransportPort>);
+    let origin = wallet.then(|| WebOrigin::parse("https://wallet.example.com").unwrap());
+    environment.web_surfaces = origin.map(|origin| {
+        let carrier = ManagedWebSurfaceCarrier::new(NullWebViews, Some(origin), AccountEpoch::new(1));
+        Arc::new(carrier) as Arc<dyn AccountEpochSink>
+    });
+    environment.start = start;
+    composition.desktop_host(signed_out_config(), environment)
+}
+
+/// An account window signed in as account `a`, whose status and keywords arrived.
+fn signed_in(composition: &Composition, website: &Arc<Website>, wallet: bool) -> Runtime<WindowShell> {
+    let host = connected(composition, website, StartOrder::BeforeFirstFrame, wallet);
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    website.browser.will_grant(grant("a", Edition::Cn, None));
+    website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+    website.cloud.answer(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
+    browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-a");
+    rt
+}
+
+fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
+    host_of(rt).page(rt.state.window()).unwrap().find(key).cloned()
+}
+
+fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
+    match node(rt, key)? {
+        Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
+        _ => None,
+    }
+}
+
+/// The balance the page shows; empty while it is unknown.
+fn balance(rt: &Runtime<WindowShell>) -> String {
+    match node(rt, "account/balance") {
+        Some(Node::TextInput { value, .. }) => value,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn yuan(fen: i64) -> String {
+    format_money(&MoneyMinor::new(fen, CurrencyCode::parse("CNY").unwrap()))
+}
+
+/// What the window says about its last press, on screen.
+fn notice(rt: &Runtime<WindowShell>) -> Option<HostNotice> {
+    let error = host_of(rt).job_error(rt.state.window())?;
+    assert!(element(rt, "app/window-error").is_some(), "{error:?} is not on screen");
+    Some(match error {
+        codepuppy_desktop::HostError::OperationRefused(message) => HostNotice::Says(message),
+        other => HostNotice::Other(other),
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum HostNotice {
+    Says(Message),
+    Other(codepuppy_desktop::HostError),
+}
+
+fn dispatch_call() -> CloudToolCall {
+    CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec())
+}
+
+/// Submits the call the way a caller of the running host does; the answer arrives later.
+fn submit(host: &DesktopHost, call: CloudToolCall) -> Receiver<Result<DispatchOutcome, codepuppy_desktop::HostError>> {
+    let (answer, answered) = channel();
+    host.cloud_submit(None, call, move |outcome| answer.send(outcome).unwrap());
+    answered
+}
+
+#[test]
+fn the_account_page_shows_live_status_and_tasks_and_reads_them_again_on_a_press() {
+    let root = TempRoot::new("w1-status", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let mut rt = signed_in(&composition, &website, false);
+    let cloud = Arc::clone(&website.cloud);
+
+    // Nobody pressed anything: the sign-in itself read the status, and models can be used.
+    assert_eq!(balance(&rt), yuan(100_000));
+    assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
+    assert_eq!(host_of(&rt).models_snapshot().send_block, None);
+    assert!(element(&rt, "account/cloud-empty").is_some());
+    let blocked = ModerationVerdict::BlockedByModeration {
+        source: ContentBlockSource::LocalKeywords,
+        category_code: Some(String::from("prohibited_gambling")),
+    };
+    assert_eq!(host_of(&rt).moderate_text("一个合成词", None), blocked, "the keywords were read too");
+
+    // A task shows as soon as the cloud took it, and a press follows it to its end.
+    cloud.answer(CloudRoute::JobDispatch, accepted("job_fixture1"));
+    let answered = submit(host_of(&rt), dispatch_call());
+    refresh(&mut rt);
+    assert!(matches!(answered.recv().unwrap(), Ok(DispatchOutcome::Accepted { .. })));
+    assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_fixture1"));
+    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunPending.key()));
+    cloud.answer(CloudRoute::AccountStatus, status_with(0));
+    cloud.answer(CloudRoute::JobStatus, sample(JOB_STATUS, |_| ()));
+    press(&mut rt, "account/refresh");
+    assert_eq!(balance(&rt), yuan(0));
+    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    assert_eq!(notice(&rt), None);
+    assert!(element(&rt, "account/wallet").is_some(), "an empty wallet can still be opened");
+
+    // Without an answer the page says so and keeps what it knew.
+    press(&mut rt, "account/refresh");
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountBalanceUnknown)));
+    assert_eq!(balance(&rt), yuan(0));
+}
+
+#[test]
+fn what_account_a_asked_for_never_reaches_account_b() {
+    let root = TempRoot::new("w1-late", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let mut rt = signed_in(&composition, &website, false);
+    let cloud = Arc::clone(&website.cloud);
+    let epoch_a = host_of(&rt).account_snapshot().unwrap().epoch;
+
+    // A dispatch of account a is with the cloud, and another one and a refresh wait behind it, while
+    // the user switches to account b.
+    let gate = cloud.hold(CloudRoute::JobDispatch);
+    let late = submit(host_of(&rt), dispatch_call());
+    gate.wait_entered(1);
+    let queued = submit(host_of(&rt), dispatch_call());
+    press_only(&mut rt, "account/refresh");
+    website.browser.will_grant(grant("b", Edition::Cn, None));
+    press_only(&mut rt, "account/switch");
+    let (_, nonce, _) = website.browser.last_authorized();
+    let link = format!("codepuppy://auth/callback?state={nonce}&code=code-b");
+    assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: true });
+    cloud.answer(CloudRoute::JobDispatch, accepted("job_of_a"));
+    cloud.answer(CloudRoute::AccountStatus, status_with(700));
+    gate.open();
+    refresh(&mut rt);
+
+    assert!(matches!(late.recv().unwrap(), Ok(DispatchOutcome::DiscardedStaleEpoch { .. })));
+    let stale = codepuppy_desktop::HostError::Cloud(codepuppy_cloud::DomainError::StaleEpoch);
+    assert_eq!(queued.recv().unwrap(), Err(stale), "work that had not started is not account b's");
+    assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "nor sent");
+    assert_eq!(gate.overstayed(), 0);
+    let epoch_b = host_of(&rt).account_snapshot().unwrap().epoch;
+    assert!(epoch_b > epoch_a);
+    let asked: Vec<_> = cloud.sent(CloudRoute::AccountStatus).iter().map(DirectCloudHttpRequest::epoch).collect();
+    assert_eq!(asked, vec![epoch_a, epoch_b], "the refresh of account a was never sent");
+    assert_eq!(balance(&rt), yuan(700), "account b shows its own balance");
+    assert!(element(&rt, "account/cloud-empty").is_some(), "the task of account a is not account b's");
+    let runs = host_of(&rt).cloud_snapshot().unwrap().pending;
+    assert!(runs.iter().all(codepuppy_cloud::PendingRun::is_frozen) && runs.len() == 1, "{runs:?}");
+    assert_eq!(notice(&rt), None, "nobody waits for account a's answers any more");
+}
+
+#[test]
+fn a_refused_credential_is_renewed_once_and_each_call_is_repeated_unchanged() {
+    let root = TempRoot::new("w1-401", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let rt = signed_in(&composition, &website, false);
+    let (host, cloud) = (host_of(&rt), Arc::clone(&website.cloud));
+
+    cloud.expire();
+    cloud.answer(CloudRoute::JobDispatch, accepted("job_1"));
+    cloud.answer(CloudRoute::WebSearch, Ok(CloudAnswer::Body(b"{}".to_vec())));
+    // Two callers at once: one on the cloud lane, one that waits for its answer here.
+    let dispatched = submit(host, dispatch_call());
+    let searched = host.cloud_dispatch(&CloudToolCall::new(FirstPartyCloudTool::WebSearch, b"{}".to_vec()));
+    host.flush_background();
+    assert!(matches!(searched, Ok(DispatchOutcome::Answered { .. })), "{searched:?}");
+    assert!(matches!(dispatched.recv().unwrap(), Ok(DispatchOutcome::Accepted { .. })));
+    assert_eq!(*website.renewed.lock().unwrap(), vec![String::from("a-refresh")], "one refresh exchange for both");
+    for route in [CloudRoute::JobDispatch, CloudRoute::WebSearch] {
+        let sent = cloud.sent(route);
+        assert_eq!(sent.len(), 2, "{route:?}");
+        assert_eq!(sent[0], sent[1], "the repeat is the same request, with the same idempotency key");
+    }
+    assert_eq!(token(host), "a2-model.invoke");
+    assert_eq!(host.epoch_log().len(), 1, "a renewal is not an account change");
+}
+
+#[test]
+fn a_video_job_that_ran_when_the_application_ended_is_followed_after_the_next_start() {
+    let root = TempRoot::new("w1-video", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let rt = signed_in(&composition, &website, false);
+    let cloud = Arc::clone(&website.cloud);
+    let clip = b"clip.mp4".to_vec();
+    let digest = Sha256Digest::hash_bytes(&clip);
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::VideoUnderstand, br#"{"question":"q"}"#.to_vec());
+    call.uploads.push(UploadIntent { digest, byte_size: clip.len() as u64 });
+    call.video = Some(VideoSource { digest, range: SourceRange::new(0, 3000).unwrap() });
+    let ask = |host: &DesktopHost| {
+        let (answer, answered) = channel();
+        host.cloud_ask_video(None, call.clone(), clip.clone(), move |found| answer.send(found).unwrap());
+        host.flush_background();
+        answered.recv().unwrap()
+    };
+    host_of(&rt).grant_upload_consent(digest);
+    cloud.answer(CloudRoute::VideoUnderstand, accepted("job_video"));
+    assert_eq!(ask(host_of(&rt)).unwrap(), VideoAnswer::Running { job: job("job_video") });
+    drop(rt);
+
+    // The next start restores the account in the background and asks about the job by itself.
+    cloud.answer(CloudRoute::AccountStatus, status_with(5_000));
+    cloud.answer(
+        CloudRoute::JobStatus,
+        sample(JOB_STATUS, |status| {
+            status["job_id"] = "job_video".into();
+            status["result"] = serde_json::from_str::<Value>(VIDEO_RESULT).unwrap()["value"].take();
+        }),
+    );
+    let host = connected(&composition, &website, StartOrder::AfterFirstFrame, false);
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    refresh(&mut rt);
+    assert_eq!(balance(&rt), yuan(5_000), "a restored sign-in reads its status too");
+    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    let VideoAnswer::Transcript(transcript) = ask(host_of(&rt)).unwrap() else { panic!("the answer is known") };
+    assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
+    assert_eq!(cloud.sent(CloudRoute::VideoUnderstand).len(), 1, "the footage was paid for once");
+}
+
+#[test]
+fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_sent_again() {
+    let root = TempRoot::new("w1-sidecar", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website::default());
+    let cloud = Arc::clone(&website.cloud);
+    let call = |host: &DesktopHost, tool, input: &str| {
+        let id = || String::from("id");
+        let call = CloudCallContext { directory: id(), session_id: id(), agent: id(), call_id: id(), message_id: id() };
+        let request = CloudCallRequest { call, tool, input: JsonDocument::from_json_text(input).unwrap() };
+        let (answer, answered) = channel();
+        host.answer_sidecar_cloud_call(request, move |reply| answer.send(reply).unwrap());
+        host.flush_background();
+        answered.recv().unwrap()
+    };
+    let failure = |reply| match reply {
+        CloudCallReply::Failed { failure, .. } => failure,
+        other => panic!("{other:?}"),
+    };
+
+    let signed_out = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+    assert_eq!(signed_out.answer_sidecar_cloud_access().state, CloudAccessState::LoggedOut);
+    let refused = failure(call(&signed_out, CloudCallTool::CloudWebSearch, r#"{"query":"q"}"#));
+    assert_eq!((refused.code.as_str(), refused.next), ("not-authenticated", CloudFailureNext::CodepuppyAccess));
+    assert!(cloud.sent(CloudRoute::WebSearch).is_empty());
+    drop(signed_out);
+
+    let mut rt = signed_in(&composition, &website, false);
+    let host = host_of(&rt);
+    assert_eq!(host.answer_sidecar_cloud_access().state, CloudAccessState::Ready);
+    cloud.answer(CloudRoute::WebSearch, Ok(CloudAnswer::Body(br#"{"results":[]}"#.to_vec())));
+    let answered = call(host, CloudCallTool::CloudWebSearch, r#"{"query":"q"}"#);
+    let expected = JsonDocument::from_json_text(r#"{"results":[]}"#).unwrap();
+    assert_eq!(answered, CloudCallReply::succeeded(expected));
+
+    // The dispatch may have run: the model is told not to repeat it, and it is looked up instead.
+    let unknown = failure(call(host, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#));
+    assert_eq!((unknown.code.as_str(), unknown.retryable), ("outcome-unknown", Some(false)));
+    let sent = cloud.sent(CloudRoute::JobDispatch);
+    assert_eq!(unknown.request_id.as_deref(), Some(sent[0].request_id().as_str()));
+    let looked_up = cloud.lookups();
+    cloud.find(ReconcileFinding::Received { job: Some(job("job_found")) });
+    press(&mut rt, "account/refresh");
+    assert_eq!(cloud.lookups(), looked_up + 1);
+    assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_found"));
+    assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "one charge, no second send");
+}
+
+#[test]
+fn the_wallet_is_asked_for_under_the_account_and_says_when_it_cannot_be_shown() {
+    let unavailable = Some(HostNotice::Says(Message::AccountWalletUnavailable));
+    let cases = [
+        // No web surfaces: nothing is exchanged for a page that cannot open.
+        (false, false, 0),
+        (true, true, 1),
+        (true, false, 1),
+    ];
+    for (surfaces, offline, exchanged) in cases {
+        let root = TempRoot::new("w1-wallet", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website { offline, ..Website::default() });
+        let mut rt = signed_in(&composition, &website, surfaces);
+        press(&mut rt, "account/wallet");
+        assert_eq!(notice(&rt), unavailable, "surfaces {surfaces}, offline {offline}");
+        assert_eq!(*website.wallets.lock().unwrap(), vec![String::from("a-refresh"); exchanged]);
+    }
+}
+
+#[test]
+fn a_sign_in_that_could_not_be_stored_says_so() {
+    let root = TempRoot::new("w1-unsealed", BuildChannel::Dev);
+    // Composed without a key store.
+    let composition = root.compose();
+    write_engine_models(&composition, &[(PLATFORM, "fable")]);
+    let website = Arc::new(Website::default());
+    let host = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+    let mut rt = runtime(host.open_window(Surface::Account), false);
+    website.browser.will_grant(grant("a", Edition::Cn, None));
+    press(&mut rt, "account/sign-in");
+    let (_, nonce, _) = website.browser.last_authorized();
+    let link = format!("codepuppy://auth/callback?state={nonce}&code=code-a");
+    assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: false });
+    refresh(&mut rt);
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
+    assert!(!composition.layout.path(LayoutKey::Auth).exists());
 }

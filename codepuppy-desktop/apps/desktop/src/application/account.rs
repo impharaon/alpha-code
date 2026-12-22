@@ -153,6 +153,14 @@ impl HostCore {
             account.edition = account_binding::choice_of(edition);
         }
         self.publish_account();
+        if outcome == Some(LinkOutcome::SignedIn { stored: false }) {
+            // The account works until the application ends; the user hears that it was not kept.
+            // The link belongs to no window, so the newest one says it.
+            let window = self.windows.ids().last().copied();
+            if let Some(state) = window.and_then(|window| self.windows.get_mut(&window)) {
+                state.job_error = Some(HostError::OperationRefused(Message::SettingsErrorWriteFailed));
+            }
+        }
         if snapshot.auth_state == AuthState::SignedIn {
             // The pending runs come first: they were waiting for the account.
             self.restore_cloud();

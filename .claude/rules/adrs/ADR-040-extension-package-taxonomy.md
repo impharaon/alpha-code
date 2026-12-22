@@ -1,7 +1,7 @@
 ---
 id: ADR-040
 title: 扩展安装唯一形态是 Bundle —— 封死「引擎进程内、经上游加载器执行第三方代码」这条路；profile 是载荷种类、Bundle 是包形状；hooks 后续按新种类支持
-status: accepted
+status: partially_superseded
 date: 2026-08-03
 kind: adr
 owners:
@@ -9,7 +9,12 @@ owners:
 last_reviewed: 2026-08-03
 review_after: 2027-08-03
 related: [ADR-028, ADR-014, ADR-002, "alpha-work:REQ-128", "alpha-code:#749", "alpha-code:#697", "alpha-web:#96", "alpha-web:#98", "alpha-code:#818"]
+paths: [".claude/rules/adrs/ADR-040-extension-package-taxonomy.md"]
+active_clauses: {"host-code":{"scope":"shared","rule":"保留扩展准入和磁盘插件数组封口，受管交互插件按已批准的托管规格及签署范围核验，自动化保持隔离。"}}
+retired_clauses: {"all-host-code":"SPEC-opencode-js-runtime-plugins"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · accepted。仅按索引的有效条款及适用范围执行。 [受管交互插件规格](../../../docs/specs/opencode-js-runtime-plugins/spec.md) 与[已签署范围](../../../docs/decisions/ADR-040-host-code-amendment.md)限定例外。
 
 # 扩展安装唯一形态是 Bundle
 

@@ -9,6 +9,9 @@ owners:
 last_reviewed: 2026-12-03
 review_after: 2027-08-09
 related: [ADR-029, ADR-038, "alpha-code:#731", "alpha-code:#878", "alpha-code:#538"]
+paths: [".claude/rules/adrs/ADR-041-tool-identity-ledger.md"]
+active_clauses: {"tool-id":{"scope":"shared","rule":"维护工具身份与显示快照，权限判定使用规范身份。"}}
+retired_clauses: {}
 ---
 
 # 工具身份与显示快照收编

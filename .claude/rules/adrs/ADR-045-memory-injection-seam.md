@@ -10,6 +10,9 @@ last_reviewed: 2026-09-17
 review_after: 2027-03-17
 related: [ADR-002, ADR-015, ADR-025, ADR-029, ADR-031, ADR-036, ADR-037, ADR-043, ADR-044, "alpha-work:REQ-121", "alpha-code:#427", "alpha-code:#424", "alpha-code:#425"]
 issue: https://github.com/impharaon/alpha-code/issues/427
+paths: [".claude/rules/adrs/ADR-045-memory-injection-seam.md"]
+active_clauses: {"memory":{"scope":"v1","rule":"v1 记忆注入接缝只适用于该代次，其他代次按对应规格验证。"},"injection":{"scope":"engine","rule":"按授权及启用状态注入有界记忆，保持项目隔离，按实际代次核验注入钩子。"}}
+retired_clauses: {}
 ---
 
 > **状态:accepted(owner 2026-09-17 批准;§5 仍为 proposed)。** 本 ADR 是 [[ADR-029]] §3 要求的**逐案主权 ADR**,回答

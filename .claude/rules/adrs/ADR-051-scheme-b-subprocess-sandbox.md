@@ -8,6 +8,9 @@ date: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-12-06
 related: [ADR-029, ADR-048, ADR-050]
+paths: [".claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md"]
+active_clauses: {"sandbox":{"scope":"shared","rule":"按会话权限约束实际执行单元，核对各平台执行边界。"}}
+retired_clauses: {}
 ---
 
 # 沙盒下沉到执行单元与调用级权限接缝

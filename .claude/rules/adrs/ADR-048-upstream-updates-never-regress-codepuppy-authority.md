@@ -1,7 +1,7 @@
 ---
 id: ADR-048
 title: 上游更新不得回退 Code Puppy 权威 —— 三层权威划分;已拿回的权威只许换接法、不许交回;登记册 + 测试机器拦截
-status: accepted
+status: partially_superseded
 date: 2026-11-09
 kind: adr
 owners:
@@ -10,7 +10,12 @@ last_reviewed: 2026-11-09
 review_after: 2027-11-09
 related: [ADR-029, ADR-033, ADR-034, ADR-035, ADR-037, ADR-038, ADR-041, ADR-042, ADR-043, ADR-044, ADR-047]
 issue: https://github.com/impharaon/alpha-code/issues/1662
+paths: [".claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md"]
+active_clauses: {"sovereignty":{"scope":"shared","rule":"上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。"}}
+retired_clauses: {"frontend-pin":"ADR-056","frontend-patch":"ADR-056"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · partially_superseded。仅按索引的有效条款及适用范围执行。 接替依据为 ADR-056。
 
 > **2026-12-04 授权修订（决定 2 / 决定 5）**：owner 在 INT-desktop-ux-standardization U-04 对完整 I-01～I-14 蓝图及 Layer 0/1 启动回复「确认」。[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](ADR-058-native-view-coordinator-and-rich-blocks.md) 与 [SPEC-desktop-ux-standardization](../../../docs/specs/desktop-ux-standardization/spec.md) 承接这一明确授权；因此按已批规格推进的自有 UI 改版不是无授权回退。当前 SPEC 为 draft v0，不能据意图批准声称规格/样张已批或生产已交付。决定 2 的 Code Puppy 唯一界面权威、决定 3 的禁止交回及决定 5 其余拦截继续有效；不再要求以 ADR-034 pin/patch 作为握法。具体 owner 出处见新 ADR「依据」。
 

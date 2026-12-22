@@ -1,9 +1,13 @@
 ---
 id: ADR-021
 title: 代码上云数据边界:diff-only 优先 + secrets 过滤 + 体积上限 + consent 挂钩 B16
+kind: adr
 status: accepted
 date: 2026-07-04
 related: [ADR-002, ADR-019, B/PA-7, B/PA-22]
+paths: [".claude/rules/adrs/ADR-021-cloud-data-boundary.md"]
+active_clauses: {"data":{"scope":"shared","rule":"显式云派发按项目首次同意，优先 diff，默认保护 denied_paths。序列化超过 1MB 或输入命中密钥须拒发并说明，隐式通道按原告知与退出规则。"}}
+retired_clauses: {}
 ---
 
 ## 背景

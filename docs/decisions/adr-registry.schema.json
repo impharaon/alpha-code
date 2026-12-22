@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version","external","transferred","decisions"],
+  "properties": {
+    "version": {"const": 1},
+    "external": {"type":"object","additionalProperties":{"type":"string","format":"uri"}},
+    "transferred": {"type":"object","additionalProperties":{"type":"string","minLength":1}},
+    "decisions": {
+      "type": "object",
+      "propertyNames": {"pattern":"^ADR-[0-9]{3,}$"},
+      "additionalProperties": {"$ref":"#/$defs/decision"}
+    }
+  },
+  "$defs": {
+    "state": {"enum":["accepted","partially_superseded","superseded","deprecated","withdrawn","proposed","trial"]},
+    "scope": {"enum":["shared","native","legacy","engine","v1","delivery"]},
+    "clause": {"pattern":"^[a-z][a-z0-9-]*$"},
+    "decision": {
+      "type":"object",
+      "additionalProperties":false,
+      "required":["path","status","active_clauses","retired_clauses"],
+      "properties":{
+        "path":{"type":"string","pattern":"^\\.claude/rules/adrs/ADR-[0-9]{3,}-.+\\.md$"},
+        "status":{"$ref":"#/$defs/state"},
+        "review_note":{"type":"string","minLength":1},
+        "active_clauses":{
+          "type":"object","propertyNames":{"$ref":"#/$defs/clause"},
+          "additionalProperties":{
+            "type":"object","additionalProperties":false,"required":["scope","rule"],
+            "properties":{"scope":{"$ref":"#/$defs/scope"},"rule":{"type":"string","minLength":1}}
+          }
+        },
+        "retired_clauses":{
+          "type":"object","propertyNames":{"$ref":"#/$defs/clause"},
+          "additionalProperties":{"type":"string","minLength":1}
+        }
+      },
+      "allOf":[
+        {
+          "if":{"properties":{"status":{"enum":["accepted","partially_superseded"]}}},
+          "then":{"properties":{"active_clauses":{"minProperties":1}}},
+          "else":{"properties":{"active_clauses":{"maxProperties":0}}}
+        },
+        {
+          "if":{"properties":{"status":{"enum":["superseded","partially_superseded"]}}},
+          "then":{"properties":{"retired_clauses":{"minProperties":1}}}
+        },
+        {
+          "if":{"properties":{"status":{"const":"accepted"}}},
+          "then":{"properties":{"retired_clauses":{"maxProperties":0}}}
+        }
+      ]
+    }
+  }
+}

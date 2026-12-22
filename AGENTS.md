@@ -22,6 +22,10 @@
 - `.remember/` is ignored local state with zero authority and must not be
   committed. Do not delete a user's local memory unless explicitly requested.
 
+## Effective architecture decisions (G11)
+
+Read [ADR-062](.claude/rules/adrs/ADR-062-decision-lifecycle.md) and the [decision table](.claude/rules/DECISIONS.md) before imposing a constraint. Use `python3 scripts/adr.py --scope native` for Rust + Rune and also check `--scope engine` for engine work. The takeover ledger records provenance only. Verify authority against ADR-048#sovereignty and the approved generation spec. The [registry](docs/decisions/adr-registry.json) is generated. Cite only active clauses within scope. Partial decisions require the exact live key. Never enforce proposals, expired clauses, retired decisions, or old UI and v1 mechanisms outside their scope. Trial rules need explicit trial authorization. Follow successors and verify the approved spec before resolving ambiguity. Report only the affected gap. Historical links and implementation evidence confer no approval.
+
 ## CodePuppy native desktop boundaries
 
 Use the [native architecture checks](scripts/native-architecture/README.md) and the [decision registry](docs/architecture/codepuppy-authority-registry.json) before changing the desktop boundary. The [phase-one criteria](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/spec.md#第一阶段架构验收) apply together. Owner ruling [U-15](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-codepuppy-native-upgrade.chat.md#u-15) authorizes phase one `T00–T05`: the 23-crate native Rust workspace in `codepuppy-desktop/` and the models/settings vertical slice. It assumes zero existing users, so native first launch initializes only the clean four-layer channel `U/` layout (`settings.json`, `config.jsonc`, `credentials/`, `state/`, `cache/`, `runtimes/`) with no legacy user data migration and no `default.dat` or `state/ui` dual-read. `packages/ui-mac` stays in maintenance-only mode without pure SolidJS directory reshuffling or legacy IPC consolidation. `T10+` feature rollout stays gated on `T05` passing G1–G4 verification.

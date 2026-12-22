@@ -1,10 +1,14 @@
 ---
 id: ADR-033
 title: Permission 内核接管:REQ-090 #433 的 permission 引擎/契约面走 L3 冻结接管
+kind: adr
 status: accepted
 date: 2026-07-21
 related: [ADR-004, ADR-020, ADR-029, REQ-090]
 issue: https://github.com/impharaon/alpha-code/issues/456
+paths: [".claude/rules/adrs/ADR-033-permission-kernel-takeover.md"]
+active_clauses: {"permissions":{"scope":"shared","rule":"按已登记的权限接管维护引擎权限语义与验证责任。"}}
+retired_clauses: {}
 ---
 
 > **状态:accepted(owner 2026-07-21 拍板「批准接管」,#456 单向门决策)。** 本 ADR 把

@@ -7,8 +7,10 @@ status: accepted
 date: 2026-12-04
 owners: [owner]
 last_reviewed: 2026-12-04
-supersedes: [ADR-008, ADR-016, ADR-020, ADR-034]
 related: [ADR-027, ADR-037, ADR-047, ADR-048, ADR-057, ADR-058]
+paths: [".claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md"]
+active_clauses: {"frontend":{"scope":"shared","rule":"产品前端与单向模块图归 CodePuppy，保护上游，按当前载体实施。"}}
+retired_clauses: {}
 ---
 
 # 前端唯一权威与单向模块图

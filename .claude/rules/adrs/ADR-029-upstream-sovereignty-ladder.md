@@ -1,9 +1,13 @@
 ---
 id: ADR-029
 title: 上游主权阶梯(Sovereignty Ladder)— 「零改上游」铁律不修宪,主权升级走四级枚举通道(接缝 → 变换 → 补丁 → 冻结接管)
+kind: adr
 status: accepted
 date: 2026-07-12
 related: [ADR-004, ADR-005, ADR-007, ADR-015, ADR-016, ADR-020, REQ-084, REQ-099]
+paths: [".claude/rules/adrs/ADR-029-upstream-sovereignty-ladder.md"]
+active_clauses: {"upstream":{"scope":"shared","rule":"先复用上游公开接缝，按主权阶梯核对获准接管范围。"}}
+retired_clauses: {}
 ---
 
 > **状态:accepted(用户拍板,2026-07-12 同日)。** 起草于 2026-07-12 产品所有权专项(REQ-084~107)评审;用户已确认方向(「alpha 拿到更多主权、更深定制化」),本 ADR 是对「是否把 0 改上游修订为必要时可最小量改动」之问的正式回答形态。

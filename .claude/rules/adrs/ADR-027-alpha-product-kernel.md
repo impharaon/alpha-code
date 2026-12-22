@@ -1,10 +1,16 @@
 ---
 id: ADR-027
 title: Alpha Product Kernel:typed surface seam 进入冻结前端 + frontend-freeze-base-2 新基点(L3 re-freeze,REQ-084 实施门)
-status: accepted
+kind: adr
+status: partially_superseded
 date: 2026-07-12
 related: [ADR-016, ADR-020, ADR-029, REQ-084, REQ-085, REQ-086, REQ-090]
+paths: [".claude/rules/adrs/ADR-027-alpha-product-kernel.md"]
+active_clauses: {"kernel":{"scope":"shared","rule":"保留内核与产品接缝的职责边界及非前端能力。"}}
+retired_clauses: {"app-interface":"ADR-056","freeze-base":"ADR-056","frontend-exports":"ADR-056","frontend-fallback":"ADR-056"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · partially_superseded。仅按索引的有效条款及适用范围执行。 接替依据为 ADR-056。
 
 > **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。局部替代：决策 1～5 中依赖 AppInterface surface seam、冻结基点与其回退的条款，及后续 surface/session、surface/terminal、ownsTitlebar、theme 窄导出实施机制，由自有 providers/外壳替代。产品选择权、单一顶栏及终端主题能力保留；历史记录不删。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
 

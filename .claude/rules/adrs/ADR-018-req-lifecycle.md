@@ -1,11 +1,16 @@
 ---
 id: ADR-018
 title: 需求生命周期与文档流:单一真源 BACKLOG + 两档流程 + Sprint 契约 + 归档纪律
+kind: adr
 status: superseded
 date: 2026-07-03
-superseded_by: impharaon/alpha-work/governance/ADR-001-github-delivery-sot.md
 related: [ADR-004, ADR-005, ADR-014, ADR-015]
+paths: [".claude/rules/adrs/ADR-018-req-lifecycle.md"]
+active_clauses: {}
+retired_clauses: {"all":"alpha-work:ADR-001"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 alpha-work:ADR-001。
 
 > **Superseded 2026-07-11.** 本 ADR 保留为迁移前流程历史。活跃需求、
 > Issue 状态、优先级和 Sprint 已迁至 GitHub Issues 与 Alpha Delivery;当前规则见

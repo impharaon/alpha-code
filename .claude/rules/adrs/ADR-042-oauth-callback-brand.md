@@ -1,9 +1,13 @@
 ---
 id: ADR-042
 title: OAuth 回环成功/失败页品牌为 alpha-code(L3 接管 core oauth page)
+kind: adr
 status: accepted
 date: 2026-08-21
 related: [ADR-007, ADR-029, ADR-033]
+paths: [".claude/rules/adrs/ADR-042-oauth-callback-brand.md"]
+active_clauses: {"oauth-brand":{"scope":"shared","rule":"保留授权回环页品牌与成功、失败反馈，核对当前平台回调实现。"}}
+retired_clauses: {}
 ---
 
 ## 背景

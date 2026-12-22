@@ -9,6 +9,9 @@ owners:
 last_reviewed: 2026-12-03
 review_after: 2027-07-29
 related: [ADR-037, "alpha-work:REQ-127", "alpha-code:#679", "alpha-code:#681", "alpha-platform:#138", "alpha-code:#1556", "alpha-code:#1896", "alpha-platform:#652"]
+paths: [".claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md"]
+active_clauses: {"catalog":{"scope":"shared","rule":"平台模型目录只消费当前一代 ModelCatalogV4，禁止双读。独立的 ByokCatalogV2 按自身契约解析。"}}
+retired_clauses: {}
 ---
 
 # Desktop 模型目录硬切 ModelCatalogV2

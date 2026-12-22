@@ -285,7 +285,7 @@ status.
 | `UI-design-contributing` | [design/system/contributing.md](design/system/contributing.md) | 自有前端设计贡献规则，对齐 ADR-056～058 与统一规格和样张。 | active |
 | `⚠️ 缺 id` | [design/system/patterns.md](design/system/patterns.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/system/principles.md](design/system/principles.md) | ⚠️ 缺 summary | active |
-| `⚠️ 缺 id` | [design/system/replacing-opencode.md](design/system/replacing-opencode.md) | ⚠️ 缺 summary | active |
+| `UI-legacy-surface-replacement` | [design/system/replacing-opencode.md](design/system/replacing-opencode.md) | 旧客户端逐面替换方法及当前前端权威边界。 | active |
 | `⚠️ 缺 id` | [design/system/tokens.md](design/system/tokens.md) | ⚠️ 缺 summary | active |
 
 ### retrospectives

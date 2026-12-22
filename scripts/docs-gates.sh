@@ -103,3 +103,9 @@ docs_gate_anchor_tests() {
     return 1
   fi
 }
+
+
+# Always validate the complete effective view, including changes without a Markdown delta.
+docs_gate_adr() {
+  python3 -B scripts/adr.py --check && python3 -B scripts/test-adr.py
+}

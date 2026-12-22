@@ -1,10 +1,14 @@
 ---
 id: ADR-038
 title: v1 审批请求的应答期限 —— packages/opencode/src/permission/index.ts 进入 ADR-033 的 L3 接管集
+kind: adr
 status: accepted
 date: 2026-07-28
 related: [ADR-029, ADR-033, ADR-036, ADR-037]
 issue: https://github.com/impharaon/alpha-code/issues/668
+paths: [".claude/rules/adrs/ADR-038-v1-permission-ask-deadline.md"]
+active_clauses: {"approval-deadline":{"scope":"v1","rule":"旧引擎 v1 审批期限仅对该代次的请求适用。"},"deadline":{"scope":"engine","rule":"审批等待必须有期限，超时只结束原请求并按失败处理，绝不放行。"}}
+retired_clauses: {}
 ---
 
 > 本 ADR 只做一件事:把**一个文件**(`packages/opencode/src/permission/index.ts`)按

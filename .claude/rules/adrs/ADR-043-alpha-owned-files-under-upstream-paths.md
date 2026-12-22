@@ -9,6 +9,9 @@ owners:
 last_reviewed: 2026-08-23
 review_after: 2027-08-23
 related: [ADR-004, ADR-005, ADR-029, ADR-033, ADR-035, ADR-038, ADR-041, "alpha-code:#971", "alpha-code:#1079", "alpha-code:#1085"]
+paths: [".claude/rules/adrs/ADR-043-alpha-owned-files-under-upstream-paths.md"]
+active_clauses: {"owned-files":{"scope":"shared","rule":"以结构化规则识别上游路径中的自有文件。"}}
+retired_clauses: {}
 ---
 
 > **状态:accepted(owner 2026-08-23 在 [#1079](https://github.com/impharaon/alpha-code/issues/1079)

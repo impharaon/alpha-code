@@ -1,9 +1,13 @@
 ---
 id: ADR-006
 title: 两个运行时世界(bun 源码 vs Electron-Node bundle)— 自有 ext 必须预 bundle
+kind: adr
 status: accepted
 date: 2026-06-15
 related: [ADR-002, ADR-003]
+paths: [".claude/rules/adrs/ADR-006-runtime-worlds.md"]
+active_clauses: {"packaging":{"scope":"legacy","rule":"旧桌面的构建工具与随包 Node 运行环境分别验证。"},"ext":{"scope":"shared","rule":"自有引擎扩展须预打包为自包含 ESM，不依赖运行时解析 TypeScript。"}}
+retired_clauses: {}
 ---
 
 ## 背景

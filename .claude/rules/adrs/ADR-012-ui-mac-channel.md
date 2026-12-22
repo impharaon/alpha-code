@@ -1,9 +1,13 @@
 ---
 id: ADR-012
 title: ui-mac 发布默认 prod 渠道;dev/beta 保留不删、非默认
+kind: adr
 status: accepted
 date: 2026-06-18
 related: [ADR-003, ADR-006]
+paths: [".claude/rules/adrs/ADR-012-ui-mac-channel.md"]
+active_clauses: {"channels":{"scope":"legacy","rule":"旧端发行渠道、标识和隔离按随包配置核对，不能据此发布新端。"}}
+retired_clauses: {}
 ---
 
 ## 背景

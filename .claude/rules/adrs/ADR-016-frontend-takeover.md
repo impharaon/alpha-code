@@ -1,12 +1,16 @@
 ---
 id: ADR-016
 title: 前端全面接管 —— alpha 自有组件重建整个前端,复用 opencode 重型引擎,放弃前端升级隔离北极星
+kind: adr
 status: superseded
 date: 2026-06-24
-supersedes: ADR-003
 related: ADR-005, ADR-007, ADR-008, ADR-015
-superseded_by: ADR-056
+paths: [".claude/rules/adrs/ADR-016-frontend-takeover.md"]
+active_clauses: {}
+retired_clauses: {"all":"ADR-056"}
 ---
+
+> **效力见 [决策表](../DECISIONS.md)** · superseded。下文仅供追溯，不作为当前开发约束。 接替依据为 ADR-056。
 
 > **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。整体替代。自有前端方向继续成立；借用 AppInterface/provider 与重型组件换肤的实施路径改为先迁自有运行时再卸壳。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
 

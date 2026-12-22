@@ -1,9 +1,13 @@
 ---
 id: ADR-044
 title: north-star 守卫的辖区 = packages/ 全树,例外才是清单
+kind: adr
 status: accepted
 date: 2026-09-06
 related: [ADR-004, ADR-016, ADR-029, ADR-033, ADR-034, ADR-043]
+paths: [".claude/rules/adrs/ADR-044-north-star-jurisdiction-is-every-upstream-package.md"]
+active_clauses: {"coverage":{"scope":"shared","rule":"保护全部上游包，仅允许明确登记的例外。"}}
+retired_clauses: {}
 ---
 
 ## 背景(先跑,再写)

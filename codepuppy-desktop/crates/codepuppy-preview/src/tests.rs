@@ -399,7 +399,7 @@ fn office_document(adapter: &Adapter, resource: &PreviewResourceRef, bytes: &[u8
 }
 
 fn page(index: u32) -> RenderedPage {
-    RenderedPage { index, width: 816, height: 1056, image_digest: Sha256Digest::hash_bytes(&index.to_be_bytes()) }
+    RenderedPage { index, title: None, text: format!("page {index}") }
 }
 
 fn conversion_of(outcome: &Outcome) -> OfficeConversionJob {

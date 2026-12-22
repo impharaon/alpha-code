@@ -14,6 +14,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::PreviewRequestId;
 use crate::content::OfficeFormat;
+use crate::service::MAX_TEXT_PREVIEW_BYTES;
 
 /// Bounds of one conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,11 +25,21 @@ pub struct OfficeLimits {
     pub max_pages: u32,
     /// Pages per delivered chunk.
     pub pages_per_chunk: u32,
+    /// Most text shown of all pages together; the rest is announced as omitted.
+    pub max_text_bytes: usize,
+    /// Most bytes the parts of a source may unpack to, however little they are packed.
+    pub max_unpacked_bytes: usize,
 }
 
 impl Default for OfficeLimits {
     fn default() -> Self {
-        Self { max_bytes: 64 * 1024 * 1024, max_pages: 200, pages_per_chunk: 8 }
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_pages: 200,
+            pages_per_chunk: 8,
+            max_text_bytes: MAX_TEXT_PREVIEW_BYTES,
+            max_unpacked_bytes: 64 * 1024 * 1024,
+        }
     }
 }
 
@@ -72,13 +83,14 @@ pub struct OfficeConversionJob {
     pub cancel: CancellationToken,
 }
 
-/// One converted page, held by the converter's content store under its image digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// One converted page: a page of a document or PDF, a sheet of a workbook, a slide of a deck.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RenderedPage {
     pub index: u32,
-    pub width: u32,
-    pub height: u32,
-    pub image_digest: Sha256Digest,
+    /// The name of the sheet or the title of the slide.
+    pub title: Option<String>,
+    /// What the page says, in reading order; tabs separate the cells of a row.
+    pub text: String,
 }
 
 /// What a rendition does not show faithfully.
@@ -90,7 +102,12 @@ pub enum OfficeAdvisory {
     },
     FontsSubstituted,
     MacrosIgnored,
+    /// Pictures, charts or embedded files.
     EmbeddedContentOmitted,
+    /// The pages carry the text and not how it is laid out.
+    TextOnly,
+    /// Some of the text is missing: it is beyond the bounds, or the document does not say what it is.
+    TextOmitted,
 }
 
 /// The pages of one source digest.

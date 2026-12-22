@@ -134,7 +134,12 @@ fn preview_states() -> Vec<PreviewPaneState> {
         PreviewPaneState::Ready {
             format: PreviewFormat::Office(OfficeKindView::Docx),
             integrity: Some(IntegrityBadge::Verified),
-            body: PreviewBodyView::Canvas,
+            body: PreviewBodyView::Document { pages: vec![DocumentPageView::default()], more: true },
+        },
+        PreviewPaneState::Ready {
+            format: PreviewFormat::Image,
+            integrity: Some(IntegrityBadge::Verified),
+            body: PreviewBodyView::Image(ImageView::default()),
         },
         PreviewPaneState::Ready {
             format: PreviewFormat::HtmlSandbox,
@@ -418,6 +423,41 @@ fn loading_shows_progress_and_web_previews_reserve_the_native_surface() {
     assert!(rt.find(PREVIEW_SURFACE_KEY).is_some(), "the surface region is laid out for the native view");
     assert_eq!(a11y(&rt, "workspace/preview-format").label(), Some("MCP"));
     assert!(!has(&rt, "workspace/preview-integrity"), "a live view claims no verification");
+
+    let ready = |format, body| ViewProps {
+        preview: PreviewPaneView {
+            state: PreviewPaneState::Ready { format, integrity: Some(IntegrityBadge::Verified), body },
+            ..PreviewPaneView::default()
+        },
+        ..page()
+    };
+    // The surface holds what is shown, so an accessibility client finds it there too.
+    let in_surface = |rt: &Runtime<Window>, key: &str| {
+        let nodes = rt.accessibility_tree().nodes;
+        let child = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().0;
+        let surface = nodes.iter().find(|(_, node)| node.author_id() == Some(PREVIEW_SURFACE_KEY));
+        assert!(surface.is_none_or(|(_, node)| node.children().contains(&child)), "{key}");
+        assert!(rt.find(key).is_some() && rt.find(PREVIEW_SURFACE_KEY).is_some(), "{key}");
+    };
+    let sheet =
+        |title: Option<&str>, text: &str| DocumentPageView { title: title.map(str::to_owned), text: text.into() };
+    let pages = vec![sheet(Some("预算"), "Item\tCost"), sheet(None, "")];
+    let office = PreviewFormat::Office(OfficeKindView::Xlsx);
+    let rt = runtime(view(&ready(office, PreviewBodyView::Document { pages, more: true })), Locale::EnUs);
+    in_surface(&rt, "workspace/preview-pages");
+    assert_eq!(a11y(&rt, "workspace/preview-pages").value(), Some("1 · 预算\nItem\tCost\n\n2\n—\n\n…"));
+    assert_eq!(a11y(&rt, "workspace/preview-text-only").label(), Some("TXT"));
+
+    let png = ImageView { media_type: Some("image/png"), size: Some((48, 32)), bytes: 1_587, ..ImageView::default() };
+    let drawing = ImageView { bytes: 80, words: String::from("title"), more: true, ..ImageView::default() };
+    let shown = |image| runtime(view(&ready(PreviewFormat::Image, PreviewBodyView::Image(image))), Locale::EnUs);
+    let rt = shown(png);
+    in_surface(&rt, "workspace/preview-image");
+    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("image/png · 48 × 32 · 1.5 KB"));
+    assert!(!has(&rt, "workspace/preview-image-words"));
+    let rt = shown(drawing);
+    assert_eq!(a11y(&rt, "workspace/preview-image").value(), Some("80 B"));
+    assert_eq!(a11y(&rt, "workspace/preview-image-words").value(), Some("title\n…"));
 
     let empty = ViewProps::for_directory(None);
     let rt = runtime(view(&empty), Locale::EnUs);

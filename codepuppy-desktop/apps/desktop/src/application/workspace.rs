@@ -218,11 +218,11 @@ impl HostCore {
                         failed.push(codepuppy_preview::Command::FetchFailed { window, request });
                     }
                 }
-                // A host that reads files itself has no adapter that converts them: the pane says so
-                // instead of waiting for pages without an end.
                 (codepuppy_preview::Effect::ConvertOffice(job), Some(_)) => {
                     let (window, request) = (job.window, job.request);
-                    failed.push(codepuppy_preview::Command::OfficeFailed { window, request });
+                    if self.convert_document(job.clone()).is_err() {
+                        failed.push(codepuppy_preview::Command::OfficeFailed { window, request });
+                    }
                 }
                 (other, _) => self.previews.effects.push(other.clone()),
             }
@@ -241,6 +241,29 @@ impl HostCore {
         }
         self.generation += 1;
         Ok(outcome)
+    }
+
+    /// Converts a verified document into its pages on the folder lane. A pane that shows something
+    /// else by then ignores what comes back, and the job itself stops early.
+    fn convert_document(&mut self, job: codepuppy_preview::OfficeConversionJob) -> Result<(), TaskSubmitError> {
+        let (window, request, source_digest) = (job.window, job.request, job.source_digest);
+        let source = self.previews.service.document(&source_digest);
+        let failed = codepuppy_preview::Command::OfficeFailed { window, request };
+        let ended = failed.clone();
+        let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
+        let convert = move || -> HostApply {
+            let converted = source.and_then(|source| codepuppy_preview::convert_office(&job, &source).ok());
+            let answer = converted.map_or(failed, |converted| codepuppy_preview::Command::OfficePagesArrived {
+                window,
+                request,
+                source_digest,
+                pages: converted.pages,
+                advisories: converted.advisories,
+                finished: true,
+            });
+            Box::new(move |core, _, _| core.preview(answer).err())
+        };
+        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, convert)
     }
 
     fn apply_preview(
@@ -1703,6 +1726,80 @@ mod tests {
         assert!(matches!(verified, PreviewPaneState::Ready { integrity: Some(IntegrityBadge::Verified), .. }));
         host.open_preview(window, block("msg_report:text:1")).unwrap();
         assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
+    }
+
+    #[test]
+    fn a_document_or_image_opened_from_the_page_shows_what_it_says() {
+        let folder = Folder::new("shown", &[("drawing.svg", "<svg viewBox='0 0 30 20'><title>架构图</title></svg>")]);
+        // Real files of real producers; the README next to them tells which.
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        let sample = |name: &str| format!("{samples}{name}");
+        let real = ["python-docx.docx", "openpyxl.xlsx", "python-pptx.pptx", "quartz.pdf", "pillow.png"];
+        for name in real {
+            run_tool("/bin/cp", &[&sample(name), "."], &folder.0);
+        }
+        let host = real_host(Some(&folder), |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        let expected = [
+            ("python-docx.docx", "workspace/preview-pages", "First bold & plain text\twith a tab"),
+            ("openpyxl.xlsx", "workspace/preview-pages", "1 · 预算\nItem\tCost\n电脑 <1>\t1299.5\t\tTRUE"),
+            ("python-pptx.pptx", "workspace/preview-pages", "2 · Agenda\nFirst point"),
+            ("quartz.pdf", "workspace/preview-pages", "第二行 with 中文"),
+            ("pillow.png", "workspace/preview-image", "image/png · 48 × 32 · "),
+            ("drawing.svg", "workspace/preview-image", "image/svg+xml · 30 × 20 · "),
+            ("drawing.svg", "workspace/preview-image-words", "架构图"),
+        ];
+        for (name, key, says) in expected {
+            let index = files(&host, window).iter().position(|path| path == name).unwrap();
+            choose(&mut rt, window, feature_workspace::FILES_KEY, index);
+            let state = page_state(&host, window);
+            assert!(matches!(state, PreviewPaneState::Ready { .. }), "{name}: {state:?}");
+            // It is drawn, and what is drawn says it.
+            assert!(rt.find(feature_workspace::PREVIEW_SURFACE_KEY).is_some() && rt.find(key).is_some(), "{name}");
+            let nodes = rt.accessibility_tree().nodes;
+            let drawn = nodes.iter().find(|(_, node)| node.author_id() == Some(key)).unwrap().1.value().unwrap();
+            assert!(drawn.contains(says), "{name}: {drawn}");
+            // The view that draws the pages or the pixels still gets the verified bytes themselves.
+            let current = host.preview_pane(window).unwrap().status;
+            let codepuppy_preview::PreviewStatus::Ready(ready) = current else { panic!("{name}") };
+            let (digest, length) = ready.content.map(|content| (content.digest, content.byte_len)).unwrap();
+            let bytes = host.preview_document(&digest).unwrap();
+            assert_eq!((codepuppy_platform::crypto::sha256(&bytes), bytes.len() as u64), (digest, length), "{name}");
+        }
+        assert_eq!(host.job_error(window), None);
+    }
+
+    #[test]
+    fn a_document_left_while_it_is_converted_stays_away_until_the_window_goes_back_to_it() {
+        let folder = Folder::new("replaced", &[("notes.md", "# notes")]);
+        let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/codepuppy-preview/samples/");
+        run_tool("/bin/cp", &[&format!("{samples}textutil.docx"), "."], &folder.0);
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        let open = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+        };
+        open("textutil.docx");
+        // Its bytes are read; its pages come with a later poll.
+        let status = || host.preview_pane(window).unwrap().status;
+        while matches!(status(), codepuppy_preview::PreviewStatus::Loading { .. }) {
+            std::thread::sleep(Duration::from_millis(1));
+            host.poll_background();
+        }
+        open("notes.md");
+        host.flush_background();
+        assert_eq!(shown_text(&host, window).as_deref(), Some("# notes"));
+        // Going back reads and converts it after all.
+        host.workspace_action(window, WorkspaceAction::PreviewBack).unwrap();
+        host.flush_background();
+        let state = page_state(&host, window);
+        let PreviewPaneState::Ready { body: PreviewBodyView::Document { pages, more: false }, .. } = &state else {
+            panic!("{state:?}")
+        };
+        assert_eq!(pages[0].text, "会议纪要\nAgreed & signed.\n第二段");
     }
 
     #[test]

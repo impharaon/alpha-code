@@ -243,10 +243,36 @@ pub enum PreviewBodyView {
     Text {
         text: String,
     },
-    /// An image or Office pages the host draws into [`PREVIEW_SURFACE_KEY`].
-    Canvas,
+    /// The pages of an Office document or PDF, in [`PREVIEW_SURFACE_KEY`].
+    Document {
+        pages: Vec<DocumentPageView>,
+        /// The document says more than `pages` do.
+        more: bool,
+    },
+    /// What is known of an image, in [`PREVIEW_SURFACE_KEY`].
+    Image(ImageView),
     /// The native web view the preview domain places over [`PREVIEW_SURFACE_KEY`].
     NativeSurface,
+}
+
+/// The text of one page, sheet or slide.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocumentPageView {
+    /// The name of a sheet or the title of a slide.
+    pub title: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageView {
+    /// `None` for bytes that are no known image.
+    pub media_type: Option<&'static str>,
+    /// Width and height in pixels.
+    pub size: Option<(u32, u32)>,
+    pub bytes: u64,
+    /// The words of a drawing, and whether it has more.
+    pub words: String,
+    pub more: bool,
 }
 
 /// The preview state as the preview domain reports it. Only `Ready` carries a body.
@@ -687,8 +713,67 @@ fn preview_bar(preview: &PreviewPaneView) -> Node {
     Node::Row { key: "workspace/preview-bar", children }
 }
 
+/// Text the preview shows and nobody edits here.
+const fn read_only(key: &'static str, value: String) -> Node {
+    Node::TextInput {
+        key,
+        label_message: Message::WorkspacePreviewLabel.key(),
+        value,
+        placeholder_message: Message::WorkspacePreviewEmpty.key(),
+        editable: false,
+    }
+}
+
+/// The pages one after another, each under its number. The badge says that this is their text, not
+/// how they look.
+fn document(pages: &[DocumentPageView], more: bool) -> Vec<Node> {
+    let mut shown: Vec<String> = pages
+        .iter()
+        .zip(1..)
+        .map(|(page, number): (_, u32)| {
+            let title = page.title.as_ref().map(|title| format!(" · {title}")).unwrap_or_default();
+            let text = if page.text.is_empty() { "—" } else { &page.text };
+            format!("{number}{title}\n{text}")
+        })
+        .collect();
+    if more {
+        shown.push(String::from("…"));
+    }
+    let text_only = Node::Badge {
+        key: "workspace/preview-text-only",
+        tone: Tone::Neutral,
+        label: ChoiceLabel::Text(String::from("TXT")),
+    };
+    vec![text_only, read_only("workspace/preview-pages", shown.join("\n\n"))]
+}
+
+fn byte_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * KB;
+    // One decimal, rounded down.
+    let shown = |unit: u64, name| format!("{}.{} {name}", bytes / unit, bytes % unit * 10 / unit);
+    match bytes {
+        0..KB => format!("{bytes} B"),
+        KB..MB => shown(KB, "KB"),
+        _ => shown(MB, "MB"),
+    }
+}
+
+fn image(image: &ImageView) -> Vec<Node> {
+    let size = image.size.map(|(width, height)| format!("{width} × {height}"));
+    let facts = [image.media_type.map(str::to_owned), size, Some(byte_size(image.bytes))];
+    let facts: Vec<String> = facts.into_iter().flatten().collect();
+    let mut children = vec![Node::Text { key: "workspace/preview-image", text: facts.join(" · ") }];
+    if !image.words.is_empty() || image.more {
+        let words = [image.words.as_str(), if image.more { "…" } else { "" }];
+        let words: Vec<&str> = words.into_iter().filter(|part| !part.is_empty()).collect();
+        children.push(read_only("workspace/preview-image-words", words.join("\n")));
+    }
+    children
+}
+
 fn preview_body(state: &PreviewPaneState) -> Node {
-    let surface = || Node::Column { key: PREVIEW_SURFACE_KEY, children: Vec::new() };
+    let surface = |children| Node::Column { key: PREVIEW_SURFACE_KEY, children };
     match state {
         PreviewPaneState::Empty => {
             Node::Notice { key: "workspace/preview-empty", message: Message::WorkspacePreviewEmpty.key() }
@@ -696,14 +781,12 @@ fn preview_body(state: &PreviewPaneState) -> Node {
         PreviewPaneState::Loading { .. } => {
             Node::Notice { key: "workspace/preview-loading", message: Message::CommonLoading.key() }
         }
-        PreviewPaneState::Ready { body: PreviewBodyView::Text { text }, .. } => Node::TextInput {
-            key: "workspace/preview-text",
-            label_message: Message::WorkspacePreviewLabel.key(),
-            value: text.clone(),
-            placeholder_message: Message::WorkspacePreviewEmpty.key(),
-            editable: false,
+        PreviewPaneState::Ready { body, .. } => match body {
+            PreviewBodyView::Text { text } => read_only("workspace/preview-text", text.clone()),
+            PreviewBodyView::Document { pages, more } => surface(document(pages, *more)),
+            PreviewBodyView::Image(shown) => surface(image(shown)),
+            PreviewBodyView::NativeSurface => surface(Vec::new()),
         },
-        PreviewPaneState::Ready { body: PreviewBodyView::Canvas | PreviewBodyView::NativeSurface, .. } => surface(),
         PreviewPaneState::NotAuthorised => {
             Node::Alert { key: "workspace/preview-blocked", message: Message::WorkspacePreviewNotAuthorised.key() }
         }

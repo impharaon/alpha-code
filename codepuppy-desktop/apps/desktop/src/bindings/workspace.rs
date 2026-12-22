@@ -29,6 +29,21 @@ const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_worksp
     }
 }
 
+fn document_body(rendition: &codepuppy_preview::OfficeRendition) -> feature_workspace::PreviewBodyView {
+    use codepuppy_preview::OfficeAdvisory;
+    let page = |page: &codepuppy_preview::RenderedPage| feature_workspace::DocumentPageView {
+        title: page.title.clone(),
+        text: page.text.clone(),
+    };
+    let is_cut = |advisory: &OfficeAdvisory| {
+        matches!(advisory, OfficeAdvisory::PagesTruncated { .. } | OfficeAdvisory::TextOmitted)
+    };
+    feature_workspace::PreviewBodyView::Document {
+        pages: rendition.pages.iter().map(page).collect(),
+        more: rendition.advisories.iter().any(is_cut),
+    }
+}
+
 /// The preview pane of one window, from the preview domain's pane.
 pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_workspace::PreviewPaneView {
     use codepuppy_preview::{IntegrityStatus, PreviewBody, PreviewStatus};
@@ -51,7 +66,14 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
             }),
             body: match &ready.body {
                 PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
-                PreviewBody::Image | PreviewBody::Office(_) => PreviewBodyView::Canvas,
+                PreviewBody::Office(rendition) => document_body(rendition),
+                PreviewBody::Image(image) => PreviewBodyView::Image(feature_workspace::ImageView {
+                    media_type: image.media_type,
+                    size: image.size,
+                    bytes: ready.content.map(|content| content.byte_len).unwrap_or_default(),
+                    words: image.words.clone(),
+                    more: image.truncated,
+                }),
                 PreviewBody::Web { .. } => PreviewBodyView::NativeSurface,
             },
         },

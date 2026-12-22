@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::session::PromptDelivery;
+use rune::rune_a11y::Role as A11yRole;
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, col};
 
 use super::*;
@@ -651,7 +652,9 @@ fn a_banner_and_a_field_say_their_text_once_to_a_screen_reader() {
     let tree = rt.accessibility_tree();
     let said = |words: &str| {
         let holds = |text: Option<&str>| text.is_some_and(|text| text.contains(words));
-        tree.nodes.iter().filter(|(_, node)| holds(node.label()) || holds(node.value())).count()
+        // The lines of a text input are how its text is walked; no platform names them as a thing of their own.
+        let named = tree.nodes.iter().filter(|(_, node)| node.role() != A11yRole::TextRun);
+        named.filter(|(_, node)| holds(node.label()) || holds(node.value())).count()
     };
     let catalog = I18nCatalog::new(Locale::ZhCn);
     assert_eq!(said(catalog.text(Message::ConversationReconciling)), 1, "the banner's title is its name");

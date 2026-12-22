@@ -5,7 +5,8 @@
 
 use std::rc::Rc;
 
-use rune::{El, KeyEvent, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::rune_a11y::Action;
+use rune::{Color, El, KeyEvent, LiveRegion, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input};
 
 use crate::theme::{DesktopTheme, Swatch, Tone};
 use crate::{Choice, Role, TabsIntent, tabs_key};
@@ -52,7 +53,7 @@ impl BannerRole {
     }
 }
 
-fn paint(swatch: Swatch) -> rune::Color {
+fn paint(swatch: Swatch) -> Color {
     swatch.color()
 }
 
@@ -323,11 +324,43 @@ pub fn caret_key(key: &str) -> String {
     format!("{key}:caret")
 }
 
+/// Key of the part of a [`composer_box`] keyed `key` that the keyboard and the input method are in.
+fn edit_scope_key(key: &str) -> String {
+    format!("{key}:edit")
+}
+
+/// The text box keyed `key` as a screen reader finds it, over what the field draws. Rune publishes
+/// `Role::TextInput` for its own text input only, and an ordinary element with `role="textbox"` as a
+/// group; the field draws its text itself, so this one's is not seen.
+fn published_text(key: &str, label: &str, content: &str, theme: &DesktopTheme) -> El {
+    let type_scale = &theme.typography;
+    text_input(&TextEdit::new(content), type_scale.regular(type_scale.body))
+        .key(key)
+        .label(label)
+        .single_line()
+        .color(Color::TRANSPARENT)
+        .focusable(true)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+}
+
+/// The frame a text box keyed `key` is drawn in.
+fn text_frame(key: &str, theme: &DesktopTheme) -> El {
+    let palette = &theme.palette;
+    col()
+        .key(format!("{key}:frame"))
+        .role("none")
+        .w_full()
+        .min_h(theme.typography.body * 2.5)
+        .radius(theme.radius())
+        .fill(paint(palette.muted_background))
+        .border(1.0, paint(palette.border))
+}
+
 /// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
 /// `content` (or the muted `placeholder`), then the input method's open composition, then a caret
 /// that holds the window's input method, so typed text, dead keys and CJK composition reach
 /// `App::on_ime`. Its accessible value is the committed content only.
-pub fn composer_box(
+pub fn composer_box<S: 'static>(
     key: &str,
     label: &str,
     content: &str,
@@ -371,19 +404,31 @@ pub fn composer_box(
         .fill(paint(palette.text_primary))
         .ime_cursor()
         .a11y_hidden();
-    col()
+    // Rune keeps the input method from the application while a text input of its own has the focus, so
+    // the keyboard is in the box around the drawn text. What a reader finds under the key is the text
+    // input: focus asked for there goes on to the box, and the box names it as the place the reader is
+    // at. An assistive edit is declined, for the application takes text only as it is typed.
+    let scope = edit_scope_key(key);
+    let (inside, field) = (scope.clone(), key.to_owned());
+    let input = published_text(key, label, content, theme)
+        .tab_index(-1)
+        .a11y_text_actions(&[Action::ReplaceSelectedText])
+        .on_a11y_text_action(|_: &mut S, _, _| false)
+        .on_focus_change(move |_: &mut S, focused, tx: &mut Tx| {
+            if focused {
+                let ring = tx.focus_visible();
+                tx.focus_in(inside.clone(), field.clone(), ring);
+            }
+        });
+    let edited = col()
         .key(key)
-        .role(Role::Textbox.aria())
-        .label(label)
         .focusable(true)
-        .a11y_value(content.to_owned())
+        .active_descendant(key)
         .w_full()
-        .min_h(type_scale.body * 2.5)
+        .grow(1.0)
         .padding(theme.space(3))
-        .radius(theme.radius())
-        .fill(paint(palette.muted_background))
-        .border(1.0, paint(palette.border))
-        .child(line.child(caret))
+        .child(line.child(caret));
+    text_frame(key, theme).child(input).child(col().key(scope).role("none").w_full().grow(1.0).child(edited))
 }
 
 /// A read-only text box (`role="textbox"`, `aria-readonly`) showing `content` as typed, CJK
@@ -393,19 +438,9 @@ pub fn text_preview_box(key: &str, label: &str, content: &str, placeholder: &str
     let type_scale = &theme.typography;
     let (shown, ink) =
         if content.is_empty() { (placeholder, palette.text_muted) } else { (content, palette.text_primary) };
-    col()
-        .key(key)
-        .role(Role::Textbox.aria())
-        .label(label)
-        .read_only(true)
-        .focusable(true)
-        .a11y_value(content.to_owned())
-        .w_full()
-        .min_h(type_scale.body * 2.5)
+    text_frame(key, theme)
         .padding(theme.space(3))
-        .radius(theme.radius())
-        .fill(paint(palette.muted_background))
-        .border(1.0, paint(palette.border))
+        .child(published_text(key, label, content, theme).read_only(true))
         .child(
             text(shown.to_owned())
                 .key(preview_text_key(key))

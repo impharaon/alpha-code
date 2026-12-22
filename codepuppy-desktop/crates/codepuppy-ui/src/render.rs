@@ -158,7 +158,7 @@ where
             }))
         }
         Node::Textbox { key, message, value, preedit } => {
-            composer_box(key, say(message), value, preedit.as_deref(), "", theme)
+            composer_box::<S>(key, say(message), value, preedit.as_deref(), "", theme)
         }
         Node::Row { key, children } => {
             // What does not fit beside its neighbours, at a large font size say, goes on the next line.
@@ -216,7 +216,7 @@ where
         }
         Node::TextInput { key, label_message, value, placeholder_message, editable } => {
             if *editable {
-                composer_box(key, say(label_message), value, None, say(placeholder_message), theme)
+                composer_box::<S>(key, say(label_message), value, None, say(placeholder_message), theme)
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }

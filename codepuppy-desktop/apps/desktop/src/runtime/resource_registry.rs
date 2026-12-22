@@ -479,6 +479,9 @@ pub enum AcquireError {
     Cancelled,
     #[error("the identity the request was made under is no longer current")]
     Fenced,
+    /// The request waited for the previous instance to stop and that ran out of time.
+    #[error("the previous instance did not stop in time")]
+    StopTimedOut,
     /// The previous instance is not confirmed gone, so no new one may start beside it.
     #[error("the previous instance is not confirmed stopped")]
     Quarantined,
@@ -495,6 +498,7 @@ impl AcquireError {
             Self::TimedOut => DiagnosticLabel::sanitize("acquire-timeout"),
             Self::Cancelled => DiagnosticLabel::sanitize("cancelled"),
             Self::Fenced => DiagnosticLabel::sanitize("stale-identity"),
+            Self::StopTimedOut => DiagnosticLabel::sanitize("stop-timeout"),
             Self::Quarantined => DiagnosticLabel::sanitize("stop-unconfirmed"),
         }
     }
@@ -1362,7 +1366,7 @@ impl<H: Clone + Send + 'static> ResourceRegistry<H> {
             if slot.step(RuntimeEvent::StopTimeout, &self.inner.diagnostics).is_ok() {
                 slot.quarantined = true;
                 let waiting = std::mem::take(&mut slot.waiting);
-                self.wake_all(state, waiting, &AcquireError::Quarantined);
+                self.wake_all(state, waiting, &AcquireError::StopTimedOut);
             }
         }
         !overdue.is_empty()

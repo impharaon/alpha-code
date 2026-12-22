@@ -97,5 +97,13 @@ path = "../../tests/scenarios/engine_on_demand.rs"
 name = "staged_start"
 path = "../../tests/scenarios/staged_start.rs"
 
+[[test]]
+name = "production_composition_g6"
+path = "../../tests/integration/production_composition_g6.rs"
+
+[[test]]
+name = "runtime_lifecycle_g7"
+path = "../../tests/integration/runtime_lifecycle_g7.rs"
+
 [lints]
 workspace = true

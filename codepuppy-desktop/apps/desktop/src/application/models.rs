@@ -65,7 +65,6 @@ impl HostCore {
         directory: CanonicalDirectory,
         delivery: PromptDelivery,
     ) -> Result<(), HostError> {
-        self.capabilities_for_send(window);
         let models = self.window_models(window);
         let draft = models_binding::draft_text(self.session.snapshot(), &key);
         let checked = models_binding::check_send(&models, draft);
@@ -101,6 +100,7 @@ impl HostCore {
         if let Some(engine) = self.server.engine.clone() {
             return self.send_on_demand(engine, window, key, directory, prepared);
         }
+        self.capabilities_for_send(window);
         let submission = prepared.submission().clone();
         let message_id = submission.message_id.clone();
         let job = HostJob::Prompt { key: key.clone(), message_id: message_id.clone() };

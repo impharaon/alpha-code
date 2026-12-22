@@ -679,23 +679,6 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(transport.submitted().len(), sends, "nothing was resent across the account switch");
 }
 
-/// A custom endpoint for `id`, serving one model.
-fn endpoint(id: &str, base_url: &str) -> codepuppy_models::custom_providers::CustomProviderEntryV1 {
-    use codepuppy_contracts::models::{ModelId, ProviderId};
-    codepuppy_models::custom_providers::CustomProviderEntryV1 {
-        provider_id: ProviderId::new(id).unwrap(),
-        display_name: format!("{id} endpoint"),
-        protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
-        base_url: base_url.to_owned(),
-        models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
-            id: ModelId::new("m1").unwrap(),
-            image_input: false,
-        }],
-        enabled: true,
-        has_credential: false,
-    }
-}
-
 #[test]
 fn custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_variant_is_sent() {
     use codepuppy_contracts::models::{ModelId, ProviderId, ReasoningVariantId};

@@ -70,7 +70,8 @@ impl HostCore {
         }
     }
 
-    /// Hands `prepared` to the prompt lane with the engine it goes to.
+    /// Hands `prepared` to the prompt lane with the engine it goes to. The turn's capability snapshot
+    /// is taken here, under the generation of that engine and not of the one before it.
     fn begin_send(
         &mut self,
         engine: EngineHold,
@@ -78,6 +79,8 @@ impl HostCore {
         key: DraftKey,
         prepared: PreparedPrompt,
     ) -> Result<(), HostError> {
+        self.take_over_engine();
+        self.capabilities_for_send(window);
         let submission = prepared.submission().clone();
         let message_id = submission.message_id.clone();
         let job = HostJob::Prompt { key: key.clone(), message_id: message_id.clone() };
@@ -133,18 +136,24 @@ impl HostCore {
                 answer => self.engine_answered(&engine, send, answer),
             }
         }
-        let running = engine.running_generation();
-        if running != self.server.registered {
-            self.server.registered = running;
-            if let Some(generation) = running {
-                self.generation += 1;
-                self.advance_engine_generation(generation);
-                self.registrations += 1;
-                // A failed read leaves the facts unknown, which the snapshot says.
-                self.models.refresh().ok();
-            }
-        }
+        self.take_over_engine();
         self.generation != before
+    }
+
+    /// Takes over the generation of the engine that runs now, once, with what it registered.
+    fn take_over_engine(&mut self) {
+        let running = self.server.engine.as_ref().and_then(|engine| engine.running_generation());
+        if running == self.server.registered {
+            return;
+        }
+        self.server.registered = running;
+        if let Some(generation) = running {
+            self.generation += 1;
+            self.advance_engine_generation(generation);
+            self.registrations += 1;
+            // A failed read leaves the facts unknown, which the snapshot says.
+            self.models.refresh().ok();
+        }
     }
 
     /// Waits for the engine on behalf of every waiting prompt and sends it. Off the frame only.

@@ -331,6 +331,8 @@ impl HostCore {
         self.finish_start();
         let ended = self.accounts.finish();
         self.absorb_jobs(ended);
+        // What an account change handed to the host lane.
+        self.finish_jobs();
     }
 
     /// Waits for every queued job of the host lane and applies the results. Never from a press

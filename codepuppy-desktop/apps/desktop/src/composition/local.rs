@@ -223,6 +223,21 @@ fn add_write_location(
     })
 }
 
+/// The directories the fence truth lets the engine write, each only while its path still is the real
+/// directory it named. A truth that cannot be read grants nothing.
+pub(super) fn granted_write_locations(stores: &PolicyJsonStores) -> Vec<CanonicalDirectory> {
+    let Ok(RawReadOutcome::Bytes(bytes)) = stores.read(PolicyDocument::WriteLocations) else { return Vec::new() };
+    let truth = serde_json::from_slice::<WritableLocations>(&bytes).ok();
+    let entries = truth.filter(|truth| truth.v == WRITE_LOCATIONS_VERSION).map(|truth| truth.entries);
+    let directories = entries.into_iter().flatten().filter(|entry| entry.kind == LocationKind::Directory);
+    directories
+        .filter_map(|entry| {
+            let found = stat_directory(&entry.target_path).ok()?.canonical_dir;
+            (found.as_str() == entry.target_path).then_some(found)
+        })
+        .collect()
+}
+
 /// What a stat of `path` found now, as the permissions domain compares it.
 pub fn stat_directory(path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
     match codepuppy_platform::directory_identity(Path::new(path)) {

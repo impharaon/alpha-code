@@ -21,8 +21,10 @@ mod support;
 mod wave2;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
@@ -31,18 +33,24 @@ use codepuppy_contracts::entities::{
     ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, EnginePurpose, InstallScope,
     PreviewResourceRef, SessionId, ToolOrigin, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::runtime::{ActivationReason, StartupPhase};
+use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::local::LexicalWorkspaces;
+use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::composition::production::{Wired, production_ports};
 use codepuppy_desktop::composition::{CompositionError, DenyPreviews};
 use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics};
 use codepuppy_desktop::{
-    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, ProductionPorts,
-    Surface, UnavailableAccountGateway, WindowShell, compose_with_sealer, production_host,
+    AccountGateway, CompositionProfile, DesktopHost, GatewayError, HostEnvironment, HostError, HostSeams,
+    ProductionPorts, Surface, UnavailableAccountGateway, WindowShell, compose_for_profile, compose_with_sealer,
+    production_host,
+};
+use codepuppy_engine::{
+    ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedLimits,
+    ManagedNodeRuntime,
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -615,6 +623,114 @@ fn a_missing_account_or_network_is_said_by_name_and_passes() {
     assert_eq!(host.job_error(window), Some(HostError::Gateway(GatewayError::BrowserFailed)), "only that failed");
     let saved = std::fs::read(root.compose().layout.path(LayoutKey::Settings)).unwrap();
     assert!(String::from_utf8_lossy(&saved).contains("17"));
+}
+
+// ── the engine as a process ─────────────────────────────────────────────────────────────────
+
+/// The Nodes of this machine: the one on `PATH` and the one inside this checkout's Electron.
+fn nodes() -> Vec<ManagedNodeRuntime> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
+    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
+    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
+    let electron = electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron));
+    node.map(ManagedNodeRuntime::Node).into_iter().chain(electron).collect()
+}
+
+/// How many processes of this machine run `entry`.
+fn processes_of(entry: &Path) -> usize {
+    let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
+    String::from_utf8_lossy(&listed.stdout).matches(entry.to_str().unwrap()).count()
+}
+
+/// The live proof behind the wiring: Production on the activator the application uses, whose
+/// installation is the server that speaks the engine's protocol (`protocol-engine.mjs`).
+#[test]
+fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it() {
+    let nodes = nodes();
+    assert!(!nodes.is_empty(), "the live test needs `node` on PATH or this checkout's Electron");
+    for runtime in nodes {
+        let root = TempRoot::new("g6-live", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+        let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+        let entry = folder.join("engine.mjs");
+        let install = EngineInstall {
+            runtime,
+            entry: entry.clone(),
+            // This server enters no fence; that the module is there is all a start looks for.
+            fence_addon: entry.clone(),
+            ext_plugin: None,
+            office_manifest: folder.join("office-tools.json"),
+        };
+        let config = ManagedEngineConfig { install, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+        let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+        let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+        let host = composed.desktop_host(outside.config());
+
+        let dormant = |phase: StartupPhase| {
+            assert_eq!(host.runtime_diagnostics().phase(), phase);
+            assert_eq!(host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+            assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
+            assert_eq!(processes_of(&entry), 0, "{phase:?}");
+        };
+        dormant(StartupPhase::L0);
+        let (window, _rt) = open_drawn(&host, Surface::Models);
+        dormant(StartupPhase::L1);
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+        dormant(StartupPhase::L2);
+
+        // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
+        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+        host.models_action(window, ModelsAction::Select(model)).unwrap();
+        press_send(&host, window, "hello engine");
+        host.flush_background();
+        assert_eq!(host.draft(window), "hello engine");
+        assert_eq!(processes_of(&entry), 0);
+        let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+
+        host.models_action(window, ModelsAction::Send).unwrap();
+        host.flush_background();
+        assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+        assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
+        assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+        assert_eq!(processes_of(&entry), 1);
+
+        // What the engine says about it: one stream, one prompt, and only for who has its password.
+        let process = activator.process(EnginePurpose::Interactive).unwrap();
+        let connection = process.connection().unwrap().clone();
+        assert_eq!(connection.phase(), ConnectionPhase::Open);
+        assert_eq!(connection.handshake().unwrap().version, "2.2.5");
+        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+        let admitted = host.session_snapshot().admitted;
+        let (session, messages) = admitted.first_key_value().expect("no prompt was admitted");
+        assert_eq!((admitted.len(), messages.len()), (1, 1), "{admitted:?}");
+        let history = connection.fetch_history_snapshot(session).unwrap();
+        let received = history.messages.iter().filter(|message| message.id == messages[0]).count();
+        assert_eq!(received, 1, "the engine holds the prompt once, under the id it was sent with");
+        let output = process.output();
+        let served = |line: &str| output.iter().filter(|known| **known == format!("served {line}")).count();
+        assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
+        assert_eq!(served("GET /api/event"), 1, "{output:?}");
+        assert!(served("GET /api/info") >= 1, "{output:?}");
+        let diagnostics = host.runtime_diagnostics();
+        assert_eq!(diagnostics.unintended_activations(), 0);
+        assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
+
+        let report = host.shutdown(Duration::from_secs(20));
+        assert_eq!((report.stopped, report.owned_children_remaining), (1, 0));
+        assert!(activator.process(EnginePurpose::Interactive).is_none());
+        assert_eq!(processes_of(&entry), 0);
+        // The server started a process of its own, which must not outlive it either.
+        let group = format!("-{}", process.pid());
+        let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
+        assert!(!left.status.success(), "a process of the engine's group is left");
+    }
 }
 
 #[test]

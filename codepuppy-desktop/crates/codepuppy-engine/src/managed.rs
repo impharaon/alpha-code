@@ -94,6 +94,9 @@ pub struct ManagedEngineSpec {
     pub entry: PathBuf,
     /// The user's home directory.
     pub home: PathBuf,
+    /// Where the process runs. It must exist and, under a fence, be writable: the entry proves its
+    /// fence by writing there.
+    pub working_directory: PathBuf,
     pub generation: EngineGeneration,
     pub account_epoch: AccountEpoch,
     /// The host's decisions for this engine. The supervisor fills in `sidecar_generation`.
@@ -307,13 +310,17 @@ impl Running {
     }
 
     fn stop(&self) -> StopReport {
+        self.stop_within(self.limits.drain)
+    }
+
+    fn stop_within(&self, drain: Duration) -> StopReport {
         let mut stopped = lock(&self.stopped);
         if let Some(report) = stopped.filter(StopReport::is_released) {
             return report;
         }
         // A degraded engine is drained instead; one already stopping is tried again.
         let _ = self.step(RuntimeEvent::Invalidate) || self.step(RuntimeEvent::Drain);
-        let deadline = self.after(self.limits.drain);
+        let deadline = self.after(drain);
         self.link.begin_stop(deadline);
         let unconfirmed_requests = self
             .connection
@@ -582,6 +589,25 @@ impl ManagedEngineSupervisor {
             slot.process.clone()
         };
         process.map(|process| process.running.stop())
+    }
+
+    /// Stops the engine of `purpose` within `within` if it is the one of `generation`, a start under
+    /// way included, and never the one that replaced it. `None` when that engine has no process
+    /// here: it was replaced, which stopped it, or it never had one.
+    pub fn stop_generation(
+        &self,
+        purpose: EnginePurpose,
+        generation: EngineGeneration,
+        within: Duration,
+    ) -> Option<StopReport> {
+        let process = {
+            let mut slots = lock(&self.slots);
+            let slot = slots.get_mut(&purpose)?;
+            slot.wanted = slot.wanted.filter(|wanted| *wanted != generation);
+            slot.process.clone().filter(|process| process.generation() == generation)?
+        };
+        let forced = TERMINATE_GRACE.saturating_add(LAST_FRAMES);
+        Some(process.running.stop_within(process.running.limits.drain.min(within.saturating_sub(forced))))
     }
 
     /// Stops every engine, all at the same time.

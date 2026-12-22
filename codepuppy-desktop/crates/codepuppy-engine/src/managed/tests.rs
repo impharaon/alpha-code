@@ -67,6 +67,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
         runtime: ManagedNodeRuntime::Node("node".into()),
         entry: fixture("protocol-engine.mjs"),
         home: format!("{root}/home").into(),
+        working_directory: root.into(),
         generation: EngineGeneration::new(1),
         account_epoch: AccountEpoch::new(2),
         bootstrap,
@@ -320,6 +321,22 @@ fn a_stop_ends_a_start_under_way() {
         assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
         assert!(!group_runs(process().unwrap().pid()));
     });
+}
+
+#[test]
+fn a_late_stop_of_a_replaced_engine_leaves_its_successor_running() {
+    let bench = Bench::new("late-stop");
+    let first = bench.start().process;
+    let second = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    let second = bench.supervisor.start(&second).unwrap().process;
+    assert!(!group_runs(first.pid()), "the replaced engine ended before its successor started");
+    let stop = |generation| {
+        bench.supervisor.stop_generation(EnginePurpose::Interactive, EngineGeneration::new(generation), SOON)
+    };
+    assert_eq!(stop(1), None);
+    assert_eq!(second.state(), RuntimeState::Ready);
+    assert!(stop(2).unwrap().is_released());
+    assert!(!group_runs(second.pid()));
 }
 
 // ── working ─────────────────────────────────────────────────────────────────────────────────

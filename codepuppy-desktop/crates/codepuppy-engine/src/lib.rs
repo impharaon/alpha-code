@@ -60,4 +60,4 @@ pub use sse::{
     ApprovalSource, EngineApproval, EngineEventStream, EngineLiveNotification, EngineSubscription, OversizedEvent,
     SseFrame, SseParser, SubscriptionEnd,
 };
-pub use storage::{EngineStorageSet, resolve_engine_storage};
+pub use storage::{EngineStorageSet, prepare_engine_directory, resolve_engine_storage};

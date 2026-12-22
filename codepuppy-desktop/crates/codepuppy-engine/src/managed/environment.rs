@@ -89,7 +89,7 @@ fn variables(spec: &ManagedEngineSpec, ambient: impl Fn(&str) -> Option<OsString
 /// The process that runs `bridge` with the engine's entry.
 pub(super) fn process(spec: &ManagedEngineSpec, bridge: &str) -> ProcessSpec {
     let (ManagedNodeRuntime::Node(program) | ManagedNodeRuntime::ElectronAsNode(program)) = &spec.runtime;
-    let command = ProcessSpec::new(program, &spec.bootstrap.paths.user_data)
+    let command = ProcessSpec::new(program, &spec.working_directory)
         .arg("--eval")
         .arg(bridge)
         .arg("--")

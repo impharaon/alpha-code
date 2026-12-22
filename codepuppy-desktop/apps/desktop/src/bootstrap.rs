@@ -9,21 +9,17 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, IdError, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_models::{AccountFacts, CatalogFacts};
-use codepuppy_platform::ProcessSpec;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Env;
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
-use crate::composition::engine::{
-    CommandEngineActivator, EngineActivatorPort, EngineChild, EngineInstanceId, EngineLauncher, EngineRuntimePorts,
-    EngineStart,
-};
+use crate::composition::engine::EngineActivatorPort;
+use crate::composition::managed_engine::ManagedEngineActivator;
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
 use crate::navigation::Surface;
-use crate::runtime::StartFailure;
 use crate::windows::WINDOW_SIZE;
 
 /// Channel of this build.
@@ -171,38 +167,21 @@ fn channel_layout(data_root: Option<&Path>) -> Result<DataRootLayout, Compositio
     })
 }
 
-/// What starts the engine of this build when something first needs it. The engine adapter plugs in
-/// here: as the [`EngineLauncher`] of a supervised command, or as an [`EngineActivatorPort`] of its
-/// own.
-fn engine_activator() -> Arc<dyn EngineActivatorPort> {
-    Arc::new(CommandEngineActivator::command(Arc::new(EngineClientMissing)))
-}
-
-/// This build does not carry the engine client yet. Every request for the engine is answered with
-/// that, and nothing is started; the next request asks again.
-struct EngineClientMissing;
-
-impl EngineLauncher for EngineClientMissing {
-    fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
-        Err(StartFailure::clean("engine-client-missing"))
-    }
-
-    fn connect_engine(
-        &self,
-        _start: &EngineStart,
-        _instance: EngineInstanceId,
-        _child: Option<EngineChild<'_>>,
-    ) -> Result<EngineRuntimePorts, StartFailure> {
-        Err(StartFailure::clean("engine-client-missing"))
-    }
+/// What starts the engine of this build when something first needs it: the engine adapter's own
+/// supervisor, on the installation this channel's data root carries.
+fn engine_activator(
+    layout: &DataRootLayout,
+    roots: &EngineStorageRoots,
+) -> Result<Arc<dyn EngineActivatorPort>, CompositionError> {
+    Ok(Arc::new(ManagedEngineActivator::bundled(layout, roots)?))
 }
 
 /// Builds the desktop host of a real window: the Production profile on this computer's key store,
 /// browser and network. Nothing of them is used before the first frame.
 pub fn production_host(data_root: Option<&Path>, workspace: Option<&Path>) -> Result<DesktopHost, LaunchError> {
     let layout = channel_layout(data_root)?;
-    let seams = HostSeams::system(&layout, engine_activator(), |_| None)?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let seams = HostSeams::system(&layout, engine_activator(&layout, &roots)?, |_| None)?;
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams)?;
     Ok(composed.desktop_host(launch_config(workspace)?))
 }

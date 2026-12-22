@@ -52,7 +52,11 @@ function prompt(session, body) {
 function inSession(method, session, [part, id, action], query, body) {
   switch (`${method} ${part ?? ""}`) {
     case "GET ":
-      return data({ id: session.id, location: session.location })
+      return data({ id: session.id, location: session.location, ...(session.model && { model: session.model }) })
+    // `session.switchModel` in packages/protocol/src/groups/session.ts.
+    case "POST model":
+      session.model = body.model
+      return [204]
     case "POST prompt":
       return prompt(session, body)
     case "GET message": {
@@ -125,6 +129,7 @@ const server = http.createServer(async (request, response) => {
   if (request.headers.authorization !== expected) return reply(...refused(401, "UnauthorizedError"))
   if (path[0] === "test") return reply(...(await inTest(path[1])))
   requests.push(`${request.method} ${url.pathname}`)
+  console.log("served", requests.at(-1))
   if (path[1] === "event") {
     opened += 1
     streams.add(response)

@@ -3,8 +3,9 @@
 //! decision only: no domain, feature or binding changes with it.
 //!
 //! [`profiles`] names the four compositions, [`production`] wires every capability to its real
-//! adapter and refuses one that is missing, [`engine`] holds the engine as an on-demand resource and
-//! [`local`] the adapters that need nothing but this machine and the data root.
+//! adapter and refuses one that is missing, [`engine`] holds the engine as an on-demand resource,
+//! [`managed_engine`] starts it and [`local`] has the adapters that need nothing but this machine and
+//! the data root.
 
 use std::io;
 use std::path::Path;
@@ -44,6 +45,7 @@ use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, proces
 pub mod account_link;
 pub mod engine;
 pub mod local;
+pub mod managed_engine;
 pub mod production;
 pub mod profiles;
 

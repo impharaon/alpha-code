@@ -5,7 +5,9 @@
 // (rust-flow.ts) up to `DesktopHost::assemble` and asks of each wired port what it was built from. A port that ends in
 // `None`, in an implementation that only refuses, in a type reaching no declared adapter, or in something the gate
 // cannot follow fails with its place and capability. Other profiles are composed by other arms and are not asked.
-// An engine that starts on demand counts as provided: dormant is its normal state (ADR-059#runtime).
+// An engine that starts on demand counts as provided: dormant is its normal state (ADR-059#runtime). What starts it has
+// to be the engine adapter: an activator that reaches no type of codepuppy-engine, or one that can only answer that it
+// did not start, provides nothing.
 // Part B, the behaviour behind the wiring, is tests/integration/production_composition_g6.rs.
 import assert from "node:assert/strict"
 import type { CapabilityWiring, ModuleStandards } from "./foundation"
@@ -39,6 +41,8 @@ const CARRIERS: Record<string, Array<[struct: string, field: string]>> = {
 }
 const ENGINE = "codepuppy-engine"
 const ACTIVATOR = "EngineActivatorPort"
+/** The traits of the application that start an engine, each with the method that does it. */
+const STARTERS: Record<string, string> = { [ACTIVATOR]: "activate_engine", EngineLauncher: "connect_engine" }
 const TARGET = "production_composition_g6"
 const TEST_FILE = "tests/integration/production_composition_g6.rs"
 
@@ -199,7 +203,16 @@ export function collectG6Violations(
     }
     return held
   }
-  const activator = [...flow.definitions.values()].find(found => found.crate === own && found.item.kind === "trait" && found.item.name === ACTIVATOR)?.path
+  const starters = new Map([...flow.definitions.values()]
+    .filter(found => found.crate === own && found.item.kind === "trait" && found.item.name! in STARTERS)
+    .map(found => [found.path, STARTERS[found.item.name!]!]))
+  const activator = [...starters.keys()].find(path => short(path) === ACTIVATOR)
+  /** An implementation that never starts an engine, whatever else it answers. */
+  const neverStarts = (found: Implementation) => {
+    const starts = found.methods.get(starters.get(found.trait ?? "") ?? "")
+    return !!starts && (isStandIn(found) || ["never", "none"].includes(flow.answer(starts).kind))
+  }
+  const refusingStarter = (one: Built) => (byType.get(one.type) ?? []).find(neverStarts)
 
   type Finding = { at: Place; message: string }
   const judge = (value: Value, trait: string, adapters: string[], held: Set<string>): Finding | undefined => {
@@ -211,12 +224,15 @@ export function collectG6Violations(
     const reached = flow.reach(value)
     const standIn = reached.find(one => implementing(one.type, trait).some(isStandIn))
     if (standIn) return { at: standIn.at, message: "stands on " + short(standIn.type) + ", which only refuses" }
+    const engine = adapters.includes(ENGINE) ? reached.find(refusingStarter) : undefined
+    if (engine) return { at: engine.at, message: "starts its engine through " + short(engine.type) + ", which only refuses" }
     const serves = (one: Built) => (implementing(one.type, trait).length > 0 || held.has(one.type)) && adapters.includes(crateOf(one.type) ?? "")
     if (reached.some(serves)) return undefined
-    const lazy = adapters.includes(ENGINE) && !!activator &&
-      reached.some(one => crateOf(one.type) === app.name && implementing(one.type, trait).length > 0) &&
-      reached.some(one => implementing(one.type, activator).length > 0)
-    if (lazy) return undefined
+    const lazy = adapters.includes(ENGINE) && !!activator && reached.some(one => crateOf(one.type) === app.name && implementing(one.type, trait).length > 0)
+    const activators = lazy ? reached.filter(one => implementing(one.type, activator).length > 0) : []
+    const without = activators.find(one => !flow.reach(one).some(part => crateOf(part.type) === ENGINE))
+    if (without) return { at: without.at, message: "starts its engine through " + short(without.type) + ", which reaches no type of " + ENGINE }
+    if (activators.length) return undefined
     const named = reached.find(one => implementing(one.type, trait).length > 0) ?? value
     return { at: named.at, message: "stands on " + short(named.type) + " (" + crateOf(named.type) + "), which reaches no adapter of " + adapters.join(", ") }
   }
@@ -253,10 +269,15 @@ export function collectG6Violations(
     }
   }
 
-  // (4) Nothing else the Production route builds may only pretend to serve a domain.
+  // (4) Nothing else the Production route builds may only pretend to serve a domain, or to start the engine.
   const everything = new Map<string, Built>()
   for (const root of [...records.values()].flat()) for (const one of flow.reach(root)) if (!everything.has(one.type)) everything.set(one.type, one)
   for (const [type, one] of everything) {
+    const starter = refusingStarter(one)
+    const started = starter ? wiring.capabilities.filter(capability => capability.adapters.includes(ENGINE)) : []
+    for (const capability of started) {
+      report("stand-in", one.at, short(type) + " only refuses what " + starter!.trait + " asks; Production needs the engine of " + ENGINE, capability.id)
+    }
     for (const found of byType.get(type) ?? []) {
       const domain = domains.get(found.trait?.split("::")[0] ?? "")
       if (!domain || !isStandIn(found)) continue

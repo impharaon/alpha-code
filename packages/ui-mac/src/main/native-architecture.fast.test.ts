@@ -1378,7 +1378,49 @@ test.if(hasRealWorkspace)("G6: a second assembly of the host fails wherever it i
   expect(twice.map(item => item.message)).toEqual([expect.stringMatching(/mod\.rs:\d+: a second DesktopHost::assemble; the first is at apps\/desktop\/src\/composition\/mod\.rs:\d+/)])
 }, 20_000)
 
+/** Production on another activator, and what that activator is made of. */
+const activatedBy = (activator: string, ...items: string[]) =>
+  chain(edit(BOOTSTRAP, "Arc::new(ManagedEngineActivator::bundled(layout, roots)?)", "Arc::new(" + activator + ")"), appendSource(BOOTSTRAP, items.join("\n")))
+const byCommand = (launcher: string) => "crate::composition::engine::CommandEngineActivator::command(Arc::new(" + launcher + "))"
+const launcher = (type: string, connects: string) => `impl crate::composition::engine::EngineLauncher for ${type} {
+    fn engine_command(&self, _start: &EngineStart) -> Result<ProcessSpec, StartFailure> {
+        Err(StartFailure::clean("engine-client-missing"))
+    }
+    fn connect_engine(&self, start: &EngineStart, _instance: EngineInstanceId, _child: Option<EngineChild<'_>>) -> Result<EngineRuntimePorts, StartFailure> {
+        ${connects}
+    }
+}`
+const activator = (type: string, activates: string) => `impl EngineActivatorPort for ${type} {
+    fn engine_owner(&self) -> ServerOwner {
+        ServerOwner::Managed
+    }
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        ${activates}
+    }
+}`
+const refusal = 'Err(StartFailure::clean("engine-client-missing"))'
+
 const g6Mutations: Array<{ name: string; capability: string; file: string; expected: string; apply: Mutation }> = [
+  // The ports are lazy, so what may never start an engine has to be found behind them.
+  ...["the required port PromptTransportPort starts its engine through EngineClientMissing, which only refuses", "EngineClientMissing only refuses what codepuppy_desktop::composition::engine::EngineLauncher asks"].map(expected => ({
+    name: "a launcher that only says there is no engine", capability: "conversation.send", file: BOOTSTRAP, expected,
+    apply: activatedBy(byCommand("EngineClientMissing"), "struct EngineClientMissing;", launcher("EngineClientMissing", refusal)),
+  })),
+  {
+    name: "an activator that owns engines and never starts one",
+    capability: "conversation.send", file: BOOTSTRAP, expected: "starts its engine through NoEngine, which only refuses",
+    apply: activatedBy("NoEngine", "struct NoEngine;", activator("NoEngine", refusal)),
+  },
+  {
+    name: "a refusing launcher that carries the real supervisor along",
+    capability: "automation.run", file: BOOTSTRAP, expected: "starts its engine through Carrier, which only refuses",
+    apply: activatedBy(byCommand("Carrier { connections: codepuppy_engine::EngineConnections::new() }"), "struct Carrier {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Carrier", refusal)),
+  },
+  {
+    name: "an activator of processes that are not the engine adapter's",
+    capability: "conversation.approval", file: BOOTSTRAP, expected: "starts its engine through AnyProcess, which reaches no type of codepuppy-engine",
+    apply: activatedBy("AnyProcess { supervisor: codepuppy_platform::ProcessSupervisor::new() }", "struct AnyProcess {\n    supervisor: codepuppy_platform::ProcessSupervisor,\n}", activator("AnyProcess", "self.supervisor.start(start)")),
+  },
   {
     name: "the account gateway of a build without a network",
     capability: "account.sign-in", file: PRODUCTION, expected: "stands on UnavailableAccountGateway, which only refuses",
@@ -1485,9 +1527,12 @@ test.if(hasRealWorkspace)("G6: other profiles, test doubles and an engine that s
     ["a missing port in the Development profile", edit(PROFILES, "let ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);", "let mut ports = production_ports(&composition, layout.channel, sealer, seams, diagnostics);\n    ports.cloud_transport = None;")],
     ["a stand-in in a unit test", appendSource(PRODUCTION, "#[cfg(test)]\nmod doubles {\n    fn sealer() -> codepuppy_storage::UnavailableSealer {\n        codepuppy_storage::UnavailableSealer\n    }\n}")],
     ["an adapter built in other steps", edit(PRODUCTION, "    let gateway = PlatformAccountGateway::new(", "    let gateway = {\n        use codepuppy_platform::PlatformAccountGateway as Gateway;\n        Some(Gateway::new(Arc::clone(&http), Arc::clone(&browser), Arc::clone(&sign_in), sign_in_client()))\n    };\n    let gateway = if let Some(gateway) = gateway { gateway } else { return refused() };\n    let _unused = PlatformAccountGateway::new(")],
-    ["another dormant engine activator", chain(
-      edit(BOOTSTRAP, "Arc::new(CommandEngineActivator::command(Arc::new(EngineClientMissing)))", "Arc::new(ManagedEngines { supervisor: codepuppy_platform::ProcessSupervisor::new() })"),
-      appendSource(BOOTSTRAP, "struct ManagedEngines {\n    supervisor: codepuppy_platform::ProcessSupervisor,\n}\nimpl EngineActivatorPort for ManagedEngines {\n    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {\n        self.supervisor.start(start)\n    }\n}"))],
+    ["another activator on the engine adapter", activatedBy(
+      "Engines { connections: codepuppy_engine::EngineConnections::new() }",
+      "struct Engines {\n    connections: codepuppy_engine::EngineConnections,\n}", activator("Engines", "self.connections.start(start)"))],
+    ["a launcher on the engine adapter", activatedBy(
+      byCommand("Launcher { connections: codepuppy_engine::EngineConnections::new() }"),
+      "struct Launcher {\n    connections: codepuppy_engine::EngineConnections,\n}", launcher("Launcher", "self.connections.start(start)"))],
   ]
   for (const [name, apply] of cases) expect(g6Of(apply(realSources())).map(item => item.message), name).toEqual([])
 }, 20_000)

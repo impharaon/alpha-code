@@ -14,12 +14,16 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
-use codepuppy_contracts::entities::{AccountEpoch, AutomationId, EnginePurpose, ServerOwner, WindowId};
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::entities::{
+    AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, ServerOwner, WindowId,
+};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::LeaseOwner;
@@ -27,13 +31,15 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase}
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
 };
-use codepuppy_desktop::runtime::resource_registry::DataRootKey;
+use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
 use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure};
 use codepuppy_desktop::{
     CommandEngineActivator, DesktopHost, EngineActivatorPort, EngineLauncher, EngineRuntimePorts, LazyEngine, Surface,
     WindowShell,
 };
-use codepuppy_platform::ProcessSpec;
+use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
 use codepuppy_session::timeline::{EventSeq, LiveEvent, TimelineEvent};
 use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort};
 use codepuppy_ui::host::Runtime;
@@ -381,4 +387,183 @@ fn a_supervised_engine_process_ends_with_its_instance_and_with_a_start_that_fail
     let report = engine.registry().shutdown_and_drain(Duration::from_secs(5));
     assert_eq!((report.stopped, report.owned_children_remaining), (1, 0));
     assert_eq!(running.supervised(), 0);
+}
+
+/// The activator Production uses, on `script` as the engine's entry.
+fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> Arc<ManagedEngineActivator> {
+    std::fs::create_dir_all(&folder.path).unwrap();
+    let entry = folder.path.join("engine.mjs");
+    std::fs::write(&entry, script).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(node.expect("the live tests need `node` on PATH")),
+        // These entries enter no fence; that the module is there is all a start looks for.
+        fence_addon: entry.clone(),
+        office_manifest: entry.with_file_name("office-tools.json"),
+        ext_plugin: None,
+        entry,
+    };
+    let limits = ManagedLimits { drain: Duration::from_millis(300), ..ManagedLimits::DEFAULT };
+    let config = ManagedEngineConfig { install, home: Some(folder.path.join("home")), limits };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap())
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before() {
+    let (root, folder) = (TempRoot::new("c4-lost", BuildChannel::Dev), TempRoot::new("c4-lost-app", BuildChannel::Dev));
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let activator = managed(&root, &folder, &script);
+    let (engine, _clock) = lazy(activator.clone());
+    let demand = EngineDemand::user("conversation.send");
+    let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    let session = codepuppy_contracts::entities::SessionId::new("ses_1").unwrap();
+    engine.turn_started(&session, EnginePurpose::Interactive);
+    assert_eq!(engine.running_turns(), std::slice::from_ref(&session));
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+
+    assert!(Command::new("/bin/kill").args(["-9", &process.pid().to_string()]).status().unwrap().success());
+    until("the loss", || engine.running_generation().is_none());
+    assert_eq!(engine.control(&EngineControl::Interrupt { session, turn: None }), Err(ControlFailure::EngineOffline));
+    assert!(activator.process(EnginePurpose::Interactive).is_none(), "nothing replaces it by itself");
+
+    let second = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    assert!(second.ports().generation > first.ports().generation, "{second:?}");
+    assert_ne!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process.pid());
+    assert!(engine.running_turns().is_empty(), "the turn ended with its engine");
+    // What still held the lost engine cannot give back or stop the one that replaced it.
+    engine.give_back(first);
+    let key = engine.key(EnginePurpose::Interactive).unwrap();
+    assert_eq!(engine.registry().view(&key).unwrap().occupancy.leases, 1);
+    engine.give_back(second);
+    let report = engine.registry().shutdown_and_drain(Duration::from_secs(10));
+    assert_eq!(report.owned_children_remaining, 0);
+    assert!(activator.process(EnginePurpose::Interactive).is_none());
+}
+
+#[test]
+fn a_real_start_nobody_waits_for_any_more_ends_at_once_and_leaves_no_process() {
+    let (root, folder) = (TempRoot::new("c4-stop", BuildChannel::Dev), TempRoot::new("c4-stop-app", BuildChannel::Dev));
+    // Takes its start message and never says that it is ready.
+    let activator = managed(&root, &folder, "process.parentPort.on('message', () => {})");
+    let (engine, _clock) = lazy(activator.clone());
+    let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
+    let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
+    until("the launch", || activator.process(EnginePurpose::Interactive).is_some());
+    let pid = activator.process(EnginePurpose::Interactive).unwrap().pid();
+    let asked = Instant::now();
+    engine.cancel(&starting);
+    until("the end of the start", || activator.process(EnginePurpose::Interactive).is_none());
+    // Far below the minute the start itself may take.
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+    let left = Command::new("/bin/kill").args(["-0", "--", &format!("-{pid}")]).output().unwrap();
+    assert!(!left.status.success(), "a process of the start is left");
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
+fn start_of(generation: u64) -> EngineStart {
+    EngineStart {
+        purpose: EnginePurpose::Interactive,
+        account_epoch: AccountEpoch::new(1),
+        generation: EngineGeneration::new(generation),
+        cancel: CancelFlag::default(),
+    }
+}
+
+#[test]
+fn the_installation_of_the_data_root_is_looked_for_by_every_start_and_a_missing_one_leaves_no_trace() {
+    let (root, home) = (TempRoot::new("c4-none", BuildChannel::Dev), TempRoot::new("c4-none-home", BuildChannel::Dev));
+    let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+    let bundled = ManagedEngineConfig::bundled(&layout);
+    let config = ManagedEngineConfig { home: Some(home.path.clone()), ..bundled.clone() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap();
+    for generation in 1..=2 {
+        let failure = activator.activate_engine(&start_of(generation)).unwrap_err();
+        assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-installed", true));
+    }
+    assert!(!root.path.exists() && !home.path.exists(), "looking for an engine wrote something");
+
+    // The files arrive, and the same activator goes on to start them. These are no programs.
+    let install = &bundled.install;
+    let ManagedNodeRuntime::Node(node) = &install.runtime else { panic!("the bundled runtime is a Node") };
+    for file in [node, &install.entry, &install.fence_addon, &install.ext_plugin.as_ref().unwrap().join("server.js")] {
+        assert!(file.starts_with(layout.path(LayoutKey::Runtimes)), "{}", file.display());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "").unwrap();
+    }
+    let failure = activator.activate_engine(&start_of(3)).unwrap_err();
+    assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-spawn-failed", true));
+}
+
+/// Takes the start the engine is really given and applies its fence with the system's own launcher.
+#[test]
+fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials() {
+    let (root, folder) =
+        (TempRoot::new("c4-fence", BuildChannel::Dev), TempRoot::new("c4-fence-app", BuildChannel::Dev));
+    let layout = codepuppy_storage::resolve_data_layout(&root.layout()).unwrap();
+    let key = layout.path(LayoutKey::Credentials).join("key");
+    std::fs::create_dir_all(layout.path(LayoutKey::Credentials)).unwrap();
+    std::fs::write(&key, "secret").unwrap();
+    let granted = folder.path.join("granted");
+    std::fs::create_dir_all(&granted).unwrap();
+    let granted = std::fs::canonicalize(granted).unwrap().to_str().unwrap().to_owned();
+    let grant = serde_json::json!({ "sourcePath": granted, "targetPath": granted, "kind": "directory" });
+    let grants = serde_json::json!({ "v": 1, "entries": [grant] }).to_string();
+    std::fs::create_dir_all(layout.path(LayoutKey::Fence)).unwrap();
+    std::fs::write(layout.path(LayoutKey::WriteLocations), grants).unwrap();
+    std::fs::write(layout.path(LayoutKey::Settings), "{}").unwrap();
+
+    // Keeps what it was told, without the password, where it runs; it never becomes ready.
+    let script = "import { renameSync, writeFileSync } from 'node:fs'\n\
+                  process.parentPort.on('message', ({ data }) => {\n\
+                    if (data.type !== 'start') return\n\
+                    writeFileSync('told', JSON.stringify({ fence: data.fence, paths: data.bootstrap.paths }))\n\
+                    renameSync('told', 'told.json')\n\
+                  })";
+    let activator = managed(&root, &folder, script);
+    let (engine, _clock) = lazy(activator);
+    let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
+    let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
+    let told = layout.path(LayoutKey::EngineScratchCwd).join("told.json");
+    until("the start message", || told.is_file());
+    engine.cancel(&starting);
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+    let told: serde_json::Value = serde_json::from_slice(&std::fs::read(told).unwrap()).unwrap();
+    let workspace = told["paths"]["initialDirectory"].as_str().unwrap();
+    assert!(Path::new(workspace).ends_with("home/code-puppy") && Path::new(workspace).is_dir(), "{told}");
+
+    if host_target() != HostTarget::MacOs {
+        return;
+    }
+    let profile = told["fence"]["profile"].as_str().unwrap();
+    let fenced = |program: &str, path: &Path| {
+        Command::new("/usr/bin/sandbox-exec").args(["-p", profile, program]).arg(path).output().unwrap()
+    };
+    let storage = &told["paths"]["engineStorage"];
+    for own in [&storage["data"], &storage["cache"], &storage["state"]] {
+        assert!(fenced("/usr/bin/touch", &Path::new(own.as_str().unwrap()).join("written")).status.success(), "{own}");
+    }
+    let scratch = layout.path(LayoutKey::EngineScratchCwd).join("written");
+    assert!(fenced("/usr/bin/touch", &scratch).status.success());
+    // These lie in a temporary folder, which is writable anyway: the profile must name them itself.
+    for folder in [workspace, granted.as_str()] {
+        assert!(profile.contains(&format!("(subpath \"{folder}\")")), "{folder} is not in {profile}");
+    }
+    for desktop in [LayoutKey::Settings, LayoutKey::WriteLocations, LayoutKey::EngineModels, LayoutKey::Runtimes] {
+        assert!(!fenced("/usr/bin/touch", layout.path(desktop)).status.success(), "{desktop:?} is writable");
+    }
+    assert!(fenced("/bin/cat", layout.path(LayoutKey::Settings)).status.success(), "the engine reads its inputs");
+    let read = fenced("/bin/cat", &key);
+    assert!(!read.status.success() && read.stdout.is_empty(), "a credential file is readable");
 }

@@ -21,7 +21,9 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
-use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, MutationFailure, ResourceLease};
+use codepuppy_contracts::primitives::{
+    AmbiguousCause, EpochFence, LeaseGeneration, LeaseOwner, MutationFailure, ResourceLease,
+};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
@@ -97,6 +99,14 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
+    /// Tells `watcher` from now on about every engine that ends without being asked to. An
+    /// activator that cannot notice one has nothing to tell.
+    fn watch_losses(&self, _watcher: Arc<dyn EngineLossWatcher>) {}
+}
+
+/// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
+pub trait EngineLossWatcher: Send + Sync {
+    fn engine_lost(&self, generation: EngineGeneration);
 }
 
 // ── an activator that runs the engine as a process of its own ────────────────────────────────
@@ -234,7 +244,8 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             generation: self.generations.next(),
             cancel: context.cancel.clone(),
         };
-        let ports = self.activator.activate_engine(&start)?;
+        self.generations.starting(start.generation, context);
+        let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
         if *purpose == EnginePurpose::Interactive {
             // Read here, off the UI thread; the models domain takes the copy.
             self.generations.registered(ports.generation, ports.registration.snapshot());
@@ -258,6 +269,15 @@ struct Generations {
     /// The generation of the next start.
     next: AtomicU64,
     interactive: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
+    /// The registry's instance each engine that was started and not stopped is.
+    instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
+}
+
+struct Instance {
+    key: ResourceKey,
+    generation: LeaseGeneration,
+    /// It ended without being asked to.
+    lost: bool,
 }
 
 impl Generations {
@@ -269,12 +289,36 @@ impl Generations {
         self.interactive.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn instances(&self) -> MutexGuard<'_, BTreeMap<EngineGeneration, Instance>> {
+        self.instances.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn starting(&self, generation: EngineGeneration, context: &StartContext) {
+        let instance = Instance { key: context.key.clone(), generation: context.generation, lost: false };
+        self.instances().insert(generation, instance);
+    }
+
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
-        *self.interactive() = Some((generation, facts));
+        // Held while writing, so an engine that is lost right now is not kept as the running one.
+        let instances = self.instances();
+        if instances.get(&generation).is_some_and(|instance| !instance.lost) {
+            *self.interactive() = Some((generation, facts));
+        }
     }
 
     fn gone(&self, generation: EngineGeneration) {
+        self.instances().remove(&generation);
         self.interactive().take_if(|(held, _)| *held == generation);
+    }
+}
+
+impl EngineLossWatcher for Generations {
+    fn engine_lost(&self, generation: EngineGeneration) {
+        let mut instances = self.instances();
+        if let Some(instance) = instances.get_mut(&generation) {
+            instance.lost = true;
+            self.interactive().take_if(|(held, _)| *held == generation);
+        }
     }
 }
 
@@ -413,9 +457,13 @@ impl LazyEngine {
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> LazyEngine {
         let registry = ResourceRegistry::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
-        let generations =
-            Arc::new(Generations { next: AtomicU64::new(site.generation.get()), interactive: Mutex::new(None) });
+        let generations = Arc::new(Generations {
+            next: AtomicU64::new(site.generation.get()),
+            interactive: Mutex::new(None),
+            instances: Mutex::new(BTreeMap::new()),
+        });
         let owner = activator.engine_owner();
+        activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
         let driver = EngineDriver { activator, generations: Arc::clone(&generations) };
         registry.register_driver(ResourceKind::Engine, Arc::new(driver));
         LazyEngine {
@@ -472,9 +520,35 @@ impl LazyEngine {
         }
     }
 
+    /// Reports every engine that ended by itself as broken, so that the next request gets a new one
+    /// instead. Nothing is started for that alone.
+    fn settle_losses(&self) {
+        let lost: Vec<(EngineGeneration, ResourceKey, LeaseGeneration)> = {
+            let instances = self.generations.instances();
+            let lost = instances.iter().filter(|(_, instance)| instance.lost);
+            lost.map(|(engine, instance)| (*engine, instance.key.clone(), instance.generation)).collect()
+        };
+        for (engine, key, generation) in lost {
+            // Refused while its start is still being settled and once a stop took it over.
+            if self.registry.report_fault(&key, generation).is_err() {
+                continue;
+            }
+            let ended = {
+                let mut turns = self.turns();
+                let on_lost = |held: &HeldEngine| held.ports().generation == engine;
+                let (ended, kept) = std::mem::take(&mut *turns).into_iter().partition(|(_, held)| on_lost(held));
+                *turns = kept;
+                let ended: BTreeMap<SessionId, HeldEngine> = ended;
+                ended
+            };
+            ended.into_values().for_each(|held| self.give_back(held));
+        }
+    }
+
     /// Asks for the engine without waiting: it is ready, or it starts on another thread.
     pub fn request(&self, owner: LeaseOwner, demand: EngineDemand) -> Result<EngineAnswer, AcquireError> {
         self.enter_on_demand();
+        self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
         let activation = self.activation(demand, crate::runtime::scope_of(&owner))?;
         let request =
@@ -504,6 +578,7 @@ impl LazyEngine {
     /// Starts the engine without holding it: it is reclaimed when nobody asks for it in time.
     pub fn prewarm(&self, demand: EngineDemand) -> Result<(), AcquireError> {
         self.enter_on_demand();
+        self.settle_losses();
         let key = self.key(demand.purpose)?;
         let activation = self.activation(demand, LifecycleScope::Application)?;
         self.registry.prewarm(key, &activation)

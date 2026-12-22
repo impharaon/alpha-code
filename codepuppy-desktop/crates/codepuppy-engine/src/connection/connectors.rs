@@ -157,6 +157,18 @@ impl EngineConnectionHandle {
         self.done(&request)
     }
 
+    /// Has the engine end the transport of `connector`, which stays switched off until it is connected
+    /// again. An engine takes this for a sign-out where there is a service to sign in with, so
+    /// `Refused` for one that [signs in](EngineConnector::signs_in).
+    pub fn disconnect_connector(&self, connector: &EngineConnector) -> Result<(), EngineReadError> {
+        if connector.signs_in() {
+            return Err(EngineReadError::Refused);
+        }
+        let path = ["api", "experimental", "mcp", &connector.name, "disconnect"];
+        let request = at(EngineRequest::post(&path, &json!({})), connector.folder.as_deref());
+        self.done(&request)
+    }
+
     /// Starts a sign-in with the service of `connector`. `Refused` when there is none to sign in to.
     pub fn start_sign_in(&self, connector: &EngineConnector) -> Result<ConnectorSignIn, EngineReadError> {
         let (folder, id) = (connector.folder.as_deref(), connector.integration.as_deref());

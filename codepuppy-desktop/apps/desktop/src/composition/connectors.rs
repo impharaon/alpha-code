@@ -4,14 +4,18 @@
 //! process neither starts one beside it nor signs in for it. A sign-in is the engine's own as well;
 //! it keeps the token under the name and address it reaches the connector by, so no credential comes
 //! here. This side finds the connector, opens the service's page and waits for the user.
+//!
+//! What an engine connects by itself its conversations use, so it stays. A connector that was switched
+//! off is switched on for whoever uses it here, and off again when nobody does any more.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, EngineConnectionHandle, EngineConnector, EngineReadError, SignInState,
@@ -50,6 +54,15 @@ pub struct EngineConnectors {
     packages: ExtensionRuntimeSnapshotStore,
     /// The turn of the sign-in the user asked for last.
     turn: AtomicU64,
+    /// The connectors this process switched on, each once for every instance that uses it.
+    switched_on: Mutex<Vec<SwitchedOn>>,
+}
+
+/// A connector that was off in the engine of `generation` until this process switched it on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwitchedOn {
+    generation: EngineGeneration,
+    connector: EngineConnector,
 }
 
 /// How the engine knows a connector.
@@ -81,13 +94,59 @@ impl EngineConnectors {
         browser: Arc<dyn BrowserOpener>,
         packages: ExtensionRuntimeSnapshotStore,
     ) -> Self {
-        Self { engine, browser, packages, turn: AtomicU64::new(0) }
+        Self { engine, browser, packages, turn: AtomicU64::new(0), switched_on: Mutex::default() }
     }
 
     /// Runs `call` on the user's engine, which is not reclaimed meanwhile. `None` when there is none
     /// to ask.
     fn on_engine<T>(&self, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
         self.engine.on_connection(EngineDemand::user("customization.connector"), call)
+    }
+
+    fn switched_on(&self) -> MutexGuard<'_, Vec<SwitchedOn>> {
+        self.switched_on.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One more instance uses `connector`. What is to be switched off after it, if this process
+    /// switched the connector on: just now, or for another instance that still uses it.
+    fn use_also(&self, connector: SwitchedOn, just_now: bool) -> Option<SwitchedOn> {
+        let mut switched_on = self.switched_on();
+        if !just_now && !switched_on.contains(&connector) {
+            return None;
+        }
+        switched_on.push(connector.clone());
+        Some(connector)
+    }
+
+    /// An instance does not use `switched` any more. Switches it off after the last of them, in the
+    /// engine it was switched on in: with another one it is off, or that engine's own.
+    fn switch_off(&self, switched: &SwitchedOn, listing: &Listing) -> StopReport {
+        {
+            let mut switched_on = self.switched_on();
+            if let Some(at) = switched_on.iter().position(|held| held == switched) {
+                switched_on.swap_remove(at);
+            }
+            if switched_on.contains(switched) {
+                return StopReport::Released;
+            }
+        }
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::Recovery,
+            ..EngineDemand::user("customization.connector")
+        };
+        let is_off = self.engine.on_connection_of(switched.generation, demand, |engine| {
+            match engine.disconnect_connector(&switched.connector) {
+                Ok(()) => true,
+                // One the engine does not have any more is off as well.
+                Err(EngineReadError::Refused) => {
+                    let found = engine.connector(&listing.name, listing.project.as_ref());
+                    found.is_ok_and(|found| found.is_none_or(|connector| connector.state == ConnectorState::Disabled))
+                }
+                Err(_) => false,
+            }
+        });
+        if is_off.unwrap_or(true) { StopReport::Released } else { StopReport::Unconfirmed }
     }
 
     fn is_turn(&self, turn: u64) -> bool {
@@ -194,6 +253,8 @@ impl ConnectorSignIns for EngineConnectors {
 struct Connected {
     connectors: Arc<EngineConnectors>,
     listing: Listing,
+    /// Set when it is only on for those who use it here.
+    switched: Option<SwitchedOn>,
 }
 
 impl ConnectorInstance for Connected {
@@ -203,9 +264,11 @@ impl ConnectorInstance for Connected {
         matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected)
     }
 
-    /// The conversations of the engine use it too: it goes when the engine does.
+    /// What the user agreed to and signed in to stays: the next use connects it without asking. One
+    /// the engine connected by itself its conversations use, so that goes when the engine does.
     fn stop(&self, _within_ms: u32) -> StopReport {
-        StopReport::Released
+        let switched = self.switched.as_ref();
+        switched.map_or(StopReport::Released, |switched| self.connectors.switch_off(switched, &self.listing))
     }
 }
 
@@ -228,41 +291,50 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         let name = entry.and_then(|entry| entry.host_name.clone()).ok_or_else(out_of_reach)?;
         let listing = Listing { name, project };
         let ended = self.0.on_engine(|engine| connect(engine, &listing, &|| context.cancel.is_cancelled()));
-        match ended {
-            Some(Ok(Some(ConnectorState::Connected))) => {
-                Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing }))
+        // The engine does not know it yet, or cannot be asked: that says nothing about it.
+        let Some(Ok(Some((found, just_now)))) = ended else { return Err(out_of_reach()) };
+        match found.connector.state {
+            ConnectorState::Connected => {
+                let switched = self.0.use_also(found, just_now);
+                Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing, switched }))
             }
-            Some(Ok(Some(ConnectorState::NeedsAuth))) => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
-            Some(Ok(Some(ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled))) => {
+            ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
+            ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {
                 Err(StartFailure::clean("connector-not-connected"))
             }
-            // The engine does not know it yet, or cannot be asked: that says nothing about it.
-            Some(Ok(None) | Err(_)) | None => Err(out_of_reach()),
         }
     }
 }
 
-/// Has `engine` connect the connector and waits until it did or could not. `None` when the engine
-/// does not have it.
+/// Has `engine` connect the connector and waits until it did or could not; says whether that switched
+/// it on. `None` when the engine does not have it. One with a service to sign in with is the engine's
+/// from then on: switching it off would sign the user out.
 fn connect(
     engine: &EngineConnectionHandle,
     listing: &Listing,
     withdrawn: &dyn Fn() -> bool,
-) -> Result<Option<ConnectorState>, EngineReadError> {
+) -> Result<Option<(SwitchedOn, bool)>, EngineReadError> {
     let find = || engine.connector(&listing.name, listing.project.as_ref());
+    let generation = engine.generation();
     let Some(connector) = find()? else { return Ok(None) };
     if connector.state == ConnectorState::Connected {
-        return Ok(Some(ConnectorState::Connected));
+        return Ok(Some((SwitchedOn { generation, connector }, false)));
     }
+    let was_off = connector.state == ConnectorState::Disabled && !connector.signs_in();
     if connector.state != ConnectorState::Pending {
         // Its state says how this ends, also when the answer does not come.
         engine.connect_connector(&connector).ok();
     }
     let until = Instant::now() + CONNECT_LIMIT;
     loop {
-        let state = find()?.map(|connector| connector.state);
-        if state != Some(ConnectorState::Pending) || withdrawn() || Instant::now() >= until {
-            return Ok(state);
+        let Some(connector) = find()? else { return Ok(None) };
+        let is_connecting = connector.state == ConnectorState::Pending;
+        if !is_connecting || withdrawn() || Instant::now() >= until {
+            if is_connecting && was_off {
+                // Nobody waits for it any more.
+                engine.disconnect_connector(&connector).ok();
+            }
+            return Ok(Some((SwitchedOn { generation, connector }, was_off)));
         }
         thread::sleep(CONNECT_POLL);
     }

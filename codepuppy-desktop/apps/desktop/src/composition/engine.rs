@@ -887,6 +887,18 @@ impl LazyEngine {
         self.with_engine_at_work(demand, |engine| engine.live.connection().map(call)).ok().flatten()
     }
 
+    /// Runs `call` on the connection to the engine of `generation`. `None` once that engine is gone:
+    /// none is started in its place.
+    pub fn on_connection_of<T>(
+        &self,
+        generation: EngineGeneration,
+        demand: EngineDemand,
+        call: impl FnOnce(&EngineConnectionHandle) -> T,
+    ) -> Option<T> {
+        let held = self.join(generation, LeaseOwner::Application, demand)?;
+        self.try_using(held, |engine| engine.live.connection().map(call)).ok().flatten()
+    }
+
     /// Sends `submission` once on the engine `held` holds. The prompt keeps the engine for its turn,
     /// unless the engine certainly did not take it. Nothing is sent to an engine that is no longer
     /// the current one, and the receipt then says that no answer came.

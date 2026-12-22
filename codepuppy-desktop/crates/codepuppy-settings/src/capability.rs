@@ -5,6 +5,9 @@
 //! Every edit holds one queue for its whole read–compare–write–verify cycle and is guarded by a
 //! revision over the exact stored bytes, so an edit made against a document the user has since
 //! changed by hand is refused instead of overwriting it.
+//!
+//! The engine loads every entry of `plugin` and `plugins` into its own process, so no edit adds
+//! one (ADR-040#host-code); taking entries away is always allowed.
 #![allow(
     clippy::result_large_err,
     reason = "a refusal carries the authoritative view so the caller can re-render without another read"
@@ -28,13 +31,17 @@ use crate::sha256::revision_of;
 pub enum CapabilityKey {
     Mcp,
     Instructions,
+    /// The v1 spelling, which the engine still loads.
     Plugin,
+    /// The OpenCode 2 spelling. The engine loads the entries of both.
+    Plugins,
     Agents,
     Permission,
 }
 
 impl CapabilityKey {
-    pub const ALL: [CapabilityKey; 5] = [Self::Mcp, Self::Instructions, Self::Plugin, Self::Agents, Self::Permission];
+    pub const ALL: [CapabilityKey; 6] =
+        [Self::Mcp, Self::Instructions, Self::Plugin, Self::Plugins, Self::Agents, Self::Permission];
 
     /// The member name in the document.
     pub const fn member(self) -> &'static str {
@@ -42,6 +49,7 @@ impl CapabilityKey {
             Self::Mcp => "mcp",
             Self::Instructions => "instructions",
             Self::Plugin => "plugin",
+            Self::Plugins => "plugins",
             Self::Agents => "agents",
             Self::Permission => "permission",
         }
@@ -56,11 +64,52 @@ impl CapabilityKey {
                 .is_some_and(|items| items.iter().all(|item| item.as_str().is_some_and(|text| !text.is_empty())))
         };
         match self {
-            Self::Mcp | Self::Agents => named_objects(value),
-            Self::Instructions | Self::Plugin => strings(value),
+            Self::Mcp => mcp_members(value),
+            Self::Agents => named_objects(value),
+            Self::Instructions => strings(value),
+            // Every entry must already be stored (`added_plugin`), so whatever form it has is the user's.
+            Self::Plugin | Self::Plugins => value.is_array(),
             Self::Permission => value.is_object() || value.is_string(),
         }
     }
+}
+
+/// Whether `value` holds only what OpenCode 2 reads under `mcp`: `servers` by name, and `timeout`
+/// as one limit or one per phase, in milliseconds. A server directly under `mcp` is the retired
+/// v1 spelling: the engine projection strips it, so it would be saved and then not take effect.
+fn mcp_members(value: &Value) -> bool {
+    let limit = |value: &Value| value.as_u64().is_some_and(|millis| millis > 0);
+    value.as_object().is_some_and(|members| {
+        members.iter().all(|(member, value)| match member.as_str() {
+            "servers" => value
+                .as_object()
+                .is_some_and(|servers| servers.iter().all(|(name, server)| !name.is_empty() && server.is_object())),
+            "timeout" => limit(value) || value.as_object().is_some_and(|phases| phases.values().all(limit)),
+            _ => false,
+        })
+    })
+}
+
+/// The first plugin list of `next` holding an entry `stored` does not hold under the same key
+/// (ADR-040#host-code). Entries are counted, so a further copy of a stored entry is an addition,
+/// and so is an entry moved from one key to the other.
+fn added_plugin(
+    stored: &BTreeMap<CapabilityKey, Value>,
+    next: &BTreeMap<CapabilityKey, Value>,
+) -> Option<CapabilityKey> {
+    [CapabilityKey::Plugin, CapabilityKey::Plugins].into_iter().find(|key| {
+        let entries = |values: &BTreeMap<CapabilityKey, Value>| {
+            values.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+        };
+        let mut kept = entries(stored);
+        entries(next).iter().any(|entry| match kept.iter().position(|candidate| candidate == entry) {
+            Some(at) => {
+                kept.swap_remove(at);
+                false
+            }
+            None => true,
+        })
+    })
 }
 
 /// One structured change to a capability member.
@@ -99,6 +148,8 @@ pub struct CapabilityEditSuccess {
 pub enum CapabilityEditError {
     #[error("the value for `{}` does not have the required shape", key.member())]
     InvalidValue { key: CapabilityKey },
+    #[error("`{}` may only lose entries, never gain one", key.member())]
+    PluginAdditionRefused { key: CapabilityKey },
     #[error("the capability document could not be read")]
     ReadFailed,
     #[error("the capability document is not valid JSONC")]
@@ -117,7 +168,7 @@ impl CapabilityEditError {
     /// The closed settings code this refusal maps to.
     pub const fn code(&self) -> SettingsWriteError {
         match self {
-            Self::InvalidValue { .. } => SettingsWriteError::InvalidInput,
+            Self::InvalidValue { .. } | Self::PluginAdditionRefused { .. } => SettingsWriteError::InvalidInput,
             Self::ReadFailed | Self::Malformed { .. } | Self::NotAnObject { .. } | Self::AmbiguousKey { .. } => {
                 SettingsWriteError::ReadFailed
             }
@@ -197,7 +248,8 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
     }
 
     /// Applies `edits` against `expected`, the revision the caller read. Values are checked
-    /// before anything is read; a stale revision is refused with the current view.
+    /// before anything is read; a stale revision is refused with the current view. The plugin
+    /// seal judges the document about to be written, so no combination of edits gets past it.
     pub fn apply(
         &self,
         expected: &RevisionToken,
@@ -228,10 +280,11 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
                 EditError::Document(_) => CapabilityEditError::Malformed { revision: loaded.revision.clone() },
             })?;
         }
-        let unchanged_values =
-            view_of(&Loaded { raw: loaded.raw.clone(), text: text.clone(), revision: loaded.revision.clone() })
-                .is_ok_and(|next| next.values == current.values);
-        if text == loaded.text || unchanged_values {
+        let next = view_of(&Loaded { raw: loaded.raw.clone(), text: text.clone(), revision: loaded.revision.clone() })?;
+        if let Some(key) = added_plugin(&current.values, &next.values) {
+            return Err(CapabilityEditError::PluginAdditionRefused { key });
+        }
+        if text == loaded.text || next.values == current.values {
             return Ok(CapabilityEditSuccess { view: current, changed: false });
         }
         let bytes = text.into_bytes();
@@ -437,6 +490,40 @@ mod tests {
         let revision = service.read().unwrap().revision;
         let removed = service.apply(&revision, &[CapabilityEdit::Remove { key: CapabilityKey::Plugin }]).unwrap();
         assert!(removed.changed && !removed.view.values.contains_key(&CapabilityKey::Plugin));
+    }
+
+    #[test]
+    fn each_plugin_spelling_is_sealed_against_its_own_stored_entries() {
+        let stored = r#"{ "plugin": ["a@1"], "plugins": [{ "package": "b@1", "options": { "x": 1 } }, "c@1"] }"#;
+        let object = json!({ "package": "b@1", "options": { "x": 1 } });
+        let apply = |edits: &[CapabilityEdit]| {
+            let service = CapabilityEditService::new(Memory::with(stored));
+            let revision = service.read().unwrap().revision;
+            (service.apply(&revision, edits), service.ports.commits())
+        };
+        let set = |key, value| CapabilityEdit::Set { key, value };
+        // Moving an entry to the other spelling is an addition there, even when it leaves the first.
+        for (key, edits) in [
+            (CapabilityKey::Plugins, vec![set(CapabilityKey::Plugins, json!(["c@1", "a@1"]))]),
+            (CapabilityKey::Plugin, vec![set(CapabilityKey::Plugin, json!(["a@1", "c@1"]))]),
+            (
+                CapabilityKey::Plugins,
+                vec![
+                    CapabilityEdit::Remove { key: CapabilityKey::Plugin },
+                    set(CapabilityKey::Plugins, json!([object, "c@1", "a@1"])),
+                ],
+            ),
+        ] {
+            assert_eq!(apply(&edits), (Err(CapabilityEditError::PluginAdditionRefused { key }), 0), "{edits:?}");
+        }
+        let (kept, commits) = apply(&[
+            set(CapabilityKey::Plugins, json!([object])),
+            CapabilityEdit::Remove { key: CapabilityKey::Plugin },
+            set(CapabilityKey::Permission, json!("ask")),
+        ]);
+        let values = kept.unwrap().view.values;
+        assert_eq!((values.get(&CapabilityKey::Plugins), commits), (Some(&json!([object])), 1));
+        assert!(!values.contains_key(&CapabilityKey::Plugin));
     }
 
     #[test]

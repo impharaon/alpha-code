@@ -1431,6 +1431,14 @@ fn mismatched() -> CloudCallReply {
     failed("contract-incompatible", "the cloud answer does not match its contract", CloudFailureNext::None)
 }
 
+/// The code of an image that was paid for and could not be put where it was wanted.
+const fn unsaved_code(refusal: OutputRefusal) -> &'static str {
+    match refusal {
+        OutputRefusal::Outside => "output-path-outside-project",
+        OutputRefusal::NotAFile | OutputRefusal::Io(_) => "disk",
+    }
+}
+
 /// Reads the image the cloud generated and puts it where it belongs; the model gets the path of the
 /// file. An image that cannot be saved stays in the cloud and is never generated a second time here.
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
@@ -1442,10 +1450,7 @@ fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]
             format!("the image was generated and charged, but not saved: {why}; the cloud keeps it as {kept}");
         lost(code, &message, id, false)
     };
-    let misplaced = |refusal: OutputRefusal| match refusal {
-        OutputRefusal::Outside => unsaved("output-path-outside-project", refusal.to_string()),
-        refusal => unsaved("disk", refusal.to_string()),
-    };
+    let misplaced = |refusal: OutputRefusal| unsaved(unsaved_code(refusal), refusal.to_string());
     if let Err(refusal) = artifact.check_size() {
         return unsaved(refusal.code(), refusal.to_string());
     }
@@ -1559,8 +1564,6 @@ fn sidecar_reply(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
 
     use codepuppy_account::{
@@ -1568,25 +1571,28 @@ mod tests {
         EnvironmentTier, EnvironmentsV1, IssuedCredentials, SignInGrant, UnavailableAccountGateway,
     };
     use codepuppy_contracts::entities::{AccountId, PartId};
-    use codepuppy_contracts::layout::CloudStateFile;
+    use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot};
-    use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+    use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
     use codepuppy_engine::sidecar_wire::CloudCallContext;
     use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
+    use codepuppy_platform::filesystem::{TreeRowKind, list_tree};
     use codepuppy_platform::{
-        CloudCredentialPort, CloudRouteTable, EndpointSource, LoopbackHttpClient, PlatformCloudTransport,
+        CloudCredentialPort, CloudRouteTable, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse,
+        PlatformCloudTransport, TransportFailure,
     };
-
     use codepuppy_session::timeline::{
         AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart,
         TimelineEvent,
     };
     use codepuppy_ui::Message;
+    use codepuppy_workspace::{ClearLevel, ClearSubsystem, DataClearCoordinator};
 
     use super::*;
+    use crate::PlatformWriteHardening;
 
     const PNG: &[u8] = b"png-bytes-for-test";
     const ARTIFACT: &str = "art_tool_image_generate_00000000000000000000000000000000";
@@ -1599,27 +1605,23 @@ mod tests {
     type Sent = (String, Vec<u8>);
     type Site = Arc<dyn Fn(&str) -> (u16, Vec<u8>) + Send + Sync>;
 
-    /// A cloud on this computer that answers with what `site` says to a request line.
+    /// A cloud in this process, reached over the port every cloud request leaves by. It answers with
+    /// what `site` says to a request line.
+    #[derive(Clone)]
     struct Cloud {
-        base: String,
         asked: Arc<Mutex<Vec<Asked>>>,
         bodies: Arc<Mutex<Vec<Sent>>>,
+        /// The credential the next request was given. A request does not say it.
+        credential: Arc<Mutex<String>>,
+        site: Site,
     }
+
+    /// Where the endpoints say that cloud is. Nothing connects to it.
+    const BASE: &str = "http://127.0.0.1:9";
 
     impl Cloud {
         fn start(site: impl Fn(&str) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let (asked, site): (Arc<Mutex<Vec<Asked>>>, Site) = (Arc::default(), Arc::new(site));
-            let bodies = Arc::<Mutex<Vec<Sent>>>::default();
-            let (seen, sent) = (Arc::clone(&asked), Arc::clone(&bodies));
-            // It ends with the test's process.
-            std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    serve(stream, &seen, &sent, &site);
-                }
-            });
-            Self { base, asked, bodies }
+            Self { asked: Arc::default(), bodies: Arc::default(), credential: Arc::default(), site: Arc::new(site) }
         }
 
         /// What the requests with this line carried, as text, in order.
@@ -1632,49 +1634,69 @@ mod tests {
         fn asked(&self) -> Vec<Asked> {
             self.asked.lock().unwrap().clone()
         }
-    }
 
-    fn serve(mut stream: TcpStream, asked: &Mutex<Vec<Asked>>, bodies: &Mutex<Vec<Sent>>, site: &Site) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let (mut line, mut bearer, mut length) = (String::new(), String::new(), 0usize);
-        reader.read_line(&mut line).unwrap();
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            let Some((name, value)) = header.trim_end().split_once(": ") else { break };
-            match name.to_ascii_lowercase().as_str() {
-                "authorization" => bearer = value.to_owned(),
-                "content-length" => length = value.parse().unwrap(),
-                _ => {}
-            }
+        fn gives(&self, credential: &str) {
+            credential.clone_into(&mut self.credential.lock().unwrap());
         }
-        let mut sent = vec![0; length];
-        reader.read_exact(&mut sent).unwrap();
-        let line = line.trim_end().trim_end_matches(" HTTP/1.1").to_owned();
-        bodies.lock().unwrap().push((line.clone(), sent));
-        asked.lock().unwrap().push((line.clone(), bearer));
-        let (status, body) = site(&line);
-        let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-        stream.write_all(head.as_bytes()).unwrap();
-        stream.write_all(&body).unwrap();
     }
 
-    struct At(String);
+    impl HttpExchangePort for Cloud {
+        fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+            let line = format!("{} {}", request.verb().as_str(), request.url().as_str().strip_prefix(BASE).unwrap());
+            let credential = std::mem::take(&mut *self.credential.lock().unwrap());
+            let bearer = if request.has_bearer() { format!("Bearer {credential}") } else { String::new() };
+            self.bodies.lock().unwrap().push((line.clone(), request.body_bytes().to_vec()));
+            self.asked.lock().unwrap().push((line.clone(), bearer));
+            let (status, body) = (self.site)(&line);
+            Ok(HttpResponse { status, headers: Vec::new(), body })
+        }
+    }
+
+    /// The desktop's own connection to that cloud, which hears the credential an artifact is read with.
+    struct Connection {
+        transport: PlatformCloudTransport,
+        cloud: Cloud,
+    }
+
+    impl CloudTransportPort for Connection {
+        fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            self.transport.send(request)
+        }
+
+        fn looks_up_requests(&self) -> bool {
+            self.transport.looks_up_requests()
+        }
+
+        fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+            self.transport.reconcile_by_request_id(epoch, request)
+        }
+
+        fn artifact(
+            &self,
+            artifact: &ArtifactRef,
+            bearer: Redacted<String>,
+        ) -> Result<Vec<u8>, MutationFailure<CloudFailure>> {
+            self.cloud.gives(bearer.expose_secret());
+            self.transport.artifact(artifact, bearer)
+        }
+    }
+
+    struct At(&'static str);
 
     impl EndpointSource for At {
         fn endpoints(&self, _: Option<codepuppy_account::Edition>) -> Option<EndpointSet> {
-            let url = EndpointUrl::parse_override(&self.0).ok()?;
+            let url = EndpointUrl::parse_override(self.0).ok()?;
             let (web, platform, account, cloud) = (url.clone(), url.clone(), url.clone(), url.clone());
             Some(EndpointSet { web, platform, account, cloud, mcp: url })
         }
     }
 
     /// Names the route a request goes to as its credential.
-    struct PerRoute;
+    struct PerRoute(Cloud);
 
     impl CloudCredentialPort for PerRoute {
         fn bearer(&self, _: AccountEpoch, _: CloudAuthMode, route: CloudRoute) -> Option<Redacted<String>> {
-            Some(Redacted::new(match route {
+            let credential = match route {
                 // A clip is uploaded under the subject of its platform token, so that one is whole.
                 CloudRoute::VideoUnderstand => {
                     let claims = serde_json::json!({
@@ -1686,7 +1708,9 @@ mod tests {
                     format!("{}.{}.sig", part(r#"{"alg":"EdDSA"}"#), part(&claims.to_string()))
                 }
                 route => format!("{route:?}"),
-            }))
+            };
+            self.0.gives(&credential);
+            Some(Redacted::new(credential))
         }
     }
 
@@ -1758,38 +1782,61 @@ mod tests {
         Arc::new(service)
     }
 
-    /// A folder of its own under the system's temporary folder, gone with the test.
+    fn write(path: &Path, bytes: &[u8]) {
+        codepuppy_storage::write_durable(path, bytes, Confidentiality::Ordinary, &PlatformWriteHardening).unwrap();
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        match codepuppy_storage::read_raw(path).unwrap() {
+            RawReadOutcome::Bytes(bytes) => bytes,
+            RawReadOutcome::Missing => panic!("there is no {}", path.display()),
+        }
+    }
+
+    /// A folder of its own under the system's temporary folder, emptied with the test.
     struct Folder(PathBuf);
 
     impl Folder {
+        /// What makes it exist.
+        const KEEP: &str = "README.md";
+
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("cp-cloud-{name}-{}", std::process::id()));
-            std::fs::remove_dir_all(&path).ok();
-            std::fs::create_dir_all(&path).unwrap();
-            Self(std::fs::canonicalize(path).unwrap())
+            let own = crate::HostEnvironment::system(|_| None).ids.mint_request_id().unwrap();
+            let path = std::env::temp_dir().join(format!("cp-cloud-{name}-{}", own.as_str()));
+            write(&path.join(Self::KEEP), b"a project");
+            Self(codepuppy_platform::directory_identity(&path).unwrap().canonical)
         }
 
-        /// Every file below it, as paths relative to it.
+        /// Every other file below it, as paths relative to it.
         fn files(&self) -> Vec<String> {
-            fn walk(folder: &Path, root: &Path, found: &mut Vec<String>) {
-                for entry in std::fs::read_dir(folder).unwrap().flatten() {
-                    if entry.file_type().unwrap().is_dir() {
-                        walk(&entry.path(), root, found);
-                    } else {
-                        found.push(entry.path().strip_prefix(root).unwrap().to_str().unwrap().to_owned());
-                    }
+            let root = CanonicalDirectory::new(self.0.to_str().unwrap()).unwrap();
+            let mut open = BTreeSet::new();
+            loop {
+                let (folders, files): (Vec<_>, Vec<_>) =
+                    list_tree(&root, &open).unwrap().into_iter().partition(|row| row.kind == TreeRowKind::Folder);
+                let folders = folders.into_iter().map(|row| row.path).collect();
+                if folders == open {
+                    let mut files: Vec<_> =
+                        files.into_iter().map(|row| row.path).filter(|path| path != Self::KEEP).collect();
+                    files.sort();
+                    return files;
                 }
+                open = folders;
             }
-            let mut found = Vec::new();
-            walk(&self.0, &self.0, &mut found);
-            found.sort();
-            found
         }
     }
 
     impl Drop for Folder {
+        /// Clears it the way the app clears its data.
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
+            let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(self.0.clone()).unwrap() };
+            let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            let (mut clear, now) = (DataClearCoordinator::default(), clock().monotonic());
+            let generation = clear.begin(ClearLevel::Data, now, 5_000).unwrap();
+            for subsystem in ClearSubsystem::ALL {
+                clear.report_drained(generation, subsystem, now).unwrap();
+            }
+            composition.wiper.wipe(&clear.authorize_wipe(generation).unwrap()).ok();
         }
     }
 
@@ -1807,15 +1854,15 @@ mod tests {
         let epoch = account.current_epoch();
         let uploads = Arc::new(UploadShelf::default());
         let transport = PlatformCloudTransport::new(
-            Arc::new(LoopbackHttpClient::default()),
-            Arc::new(At(cloud.base.clone())),
-            Arc::new(PerRoute),
+            Arc::new(cloud.clone()),
+            Arc::new(At(BASE)),
+            Arc::new(PerRoute(cloud.clone())),
             CloudRouteTable::desktop_baseline(),
             uploads.clone(),
         );
         let host = CloudHost {
             storage: files,
-            transport: Some(Arc::new(transport)),
+            transport: Some(Arc::new(Connection { transport, cloud: cloud.clone() })),
             limits: codepuppy_cloud::CheckedLimits::locked(),
             uploads,
             account: Some((account, Arc::new(UnavailableAccountGateway))),
@@ -1888,7 +1935,6 @@ mod tests {
     /// An application of somebody signed in as `cloud` knows them, over a data root that nothing here
     /// writes and an engine that keeps what it was sent.
     fn application(name: &str, (cloud, epoch): (CloudHost, AccountEpoch)) -> (DesktopHost, Arc<Engine>) {
-        use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
         let folder = std::env::temp_dir().join(format!("cp-cloud-host-{name}"));
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(folder.clone()).unwrap() };
         let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -1981,7 +2027,7 @@ mod tests {
             let path = project.0.join(file);
             let said = serde_json::json!({ "saved_path": path, "width": 1024, "height": 1024, "sha256": png_digest() });
             assert_eq!(saved, said, "{input}");
-            assert_eq!(std::fs::read(path).unwrap(), PNG, "{input}");
+            assert_eq!(read(&path), PNG, "{input}");
             let read = format!("GET /v1/cloud/artifacts/{ARTIFACT}/content");
             let expected = [
                 (String::from(GENERATE), String::from("Bearer ImageGenerate")),
@@ -1992,22 +2038,17 @@ mod tests {
         assert_eq!(project.files(), [own.as_str(), "assets/cat.png"], "and nothing else is left behind");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_image_that_would_leave_the_project_is_neither_charged_nor_written() {
         let cloud =
             Cloud::start(|line| if line == GENERATE { (200, generated(&png_digest())) } else { (200, PNG.to_vec()) });
         let (host, project, outside) = (connected(&cloud), Folder::new("escape"), Folder::new("escape-outside"));
-        std::os::unix::fs::symlink(&outside.0, project.0.join("away")).unwrap();
-        std::os::unix::fs::symlink(outside.0.join("cat.png"), project.0.join("link.png")).unwrap();
-        std::fs::create_dir(project.0.join("folder")).unwrap();
+        write(&project.0.join("folder/notes.txt"), b"notes");
         let absolute = outside.0.join("cat.png").to_str().unwrap().to_owned();
         for (path, code) in [
             ("../cat.png", "output-path-outside-project"),
             ("a/../../cat.png", "output-path-outside-project"),
             (absolute.as_str(), "output-path-outside-project"),
-            ("away/cat.png", "output-path-outside-project"),
-            ("link.png", "output-path-outside-project"),
             ("folder", "output-path-unavailable"),
         ] {
             let input = serde_json::json!({ "prompt": "a cat", "output_path": path }).to_string();
@@ -2017,25 +2058,26 @@ mod tests {
         assert_eq!((cloud.asked(), outside.files()), (Vec::new(), Vec::new()));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_folder_that_becomes_a_link_while_the_image_is_made_gets_nothing() {
+    fn an_image_whose_place_is_taken_while_it_is_made_takes_nothing_away() {
         for while_reading in [false, true] {
-            let (project, outside) = (Folder::new("swapped"), Folder::new("swapped-outside"));
-            let (assets, away) = (project.0.join("assets"), outside.0.clone());
-            std::fs::create_dir(&assets).unwrap();
+            let project = Folder::new("taken");
+            let theirs = project.0.join("assets/cat.png/notes.txt");
             let cloud = Cloud::start(move |line| {
                 if (line == GENERATE) != while_reading {
-                    std::fs::remove_dir_all(&assets).unwrap();
-                    std::os::unix::fs::symlink(&away, &assets).unwrap();
+                    write(&theirs, b"notes");
                 }
                 if line == GENERATE { (200, generated(&png_digest())) } else { (200, PNG.to_vec()) }
             });
             let input = r#"{"prompt":"a cat","output_path":"assets/cat.png"}"#;
             let refused = failure(called(&connected(&cloud), &project.0, CloudCallTool::CloudImageGenerate, input));
-            assert_eq!(refused.code, "output-path-outside-project", "{while_reading}");
-            assert_eq!((outside.files(), is_generate(&cloud.asked())), (Vec::new(), 1), "{while_reading}");
+            assert_eq!(refused.code, "disk", "{while_reading}");
+            assert_eq!(
+                (project.files().as_slice(), is_generate(&cloud.asked())),
+                (&["assets/cat.png/notes.txt".to_owned()][..], 1)
+            );
         }
+        assert_eq!(unsaved_code(OutputRefusal::Outside), "output-path-outside-project", "a folder that became a link");
     }
 
     #[test]
@@ -2157,7 +2199,7 @@ mod tests {
             _ => (404, Vec::new()),
         });
         let ((host, epoch), project) = (connected(&cloud), Folder::new("clip"));
-        std::fs::write(project.0.join("a.mp4"), CLIP).unwrap();
+        write(&project.0.join("a.mp4"), CLIP);
         let directory = project.0.to_str().unwrap();
         let ask = |question: &str| {
             let input = serde_json::json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": question });
@@ -2193,7 +2235,7 @@ mod tests {
     fn a_clip_that_cannot_be_asked_about_is_not_sent() {
         let cloud = Cloud::start(|_| (202, clip_job("queued", &serde_json::Value::Null)));
         let ((host, epoch), project) = (connected(&cloud), Folder::new("no-clip"));
-        std::fs::write(project.0.join("notes.txt"), b"no clip").unwrap();
+        write(&project.0.join("notes.txt"), b"no clip");
         let away = std::env::temp_dir().join("a.mp4");
         for (path, code) in [
             ("gone.mp4", "video-not-found"),
@@ -2216,7 +2258,7 @@ mod tests {
     /// Attaches a file `name` that holds `bytes` to the draft of `window`, as a press does once the
     /// file was read. Returns where its transcript is kept.
     fn attach(host: &DesktopHost, window: WindowId, folder: &Folder, name: &str, bytes: &[u8]) -> PrefetchKey {
-        std::fs::write(folder.0.join(name), bytes).unwrap();
+        write(&folder.0.join(name), bytes);
         let file = crate::bindings::conversation::file_attachment(&folder.0.join(name));
         let digest = Sha256Digest::hash_bytes(bytes);
         // The file is in the draft either way; its chip says when it gets no transcript.
@@ -2467,7 +2509,7 @@ mod tests {
             } else {
                 assert!(card(&host, window).is_some(), "{case}");
                 if case == LOST {
-                    std::fs::write(folder.0.join(name), PNG).unwrap();
+                    write(&folder.0.join(name), PNG);
                 }
                 answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
                 settle(&host);
@@ -2583,7 +2625,7 @@ mod tests {
         clock.advance_millis(1_000);
 
         let folder = Folder::new("archived-files");
-        std::fs::write(folder.0.join("图 1.png"), PNG).unwrap();
+        write(&folder.0.join("图 1.png"), PNG);
         let file = crate::bindings::conversation::file_attachment(&folder.0.join("图 1.png")).url;
         send(&host, window, "look").unwrap();
         let first = engine.0.lock().unwrap()[0].clone();

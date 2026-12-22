@@ -118,3 +118,88 @@ impl ProjectOutput {
         Ok(self.file.with_file_name(format!("{name}.{}-{write}.part", std::process::id())))
     }
 }
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// A project beside a folder that is not part of it, both gone with the test.
+    struct Place(PathBuf);
+
+    impl Place {
+        fn new(name: &str) -> Self {
+            let place = std::env::temp_dir().join(format!("cp-output-{name}-{}", std::process::id()));
+            fs::remove_dir_all(&place).ok();
+            fs::create_dir_all(place.join("project")).unwrap();
+            fs::create_dir_all(place.join("outside")).unwrap();
+            Self(fs::canonicalize(place).unwrap())
+        }
+
+        fn project(&self) -> PathBuf {
+            self.0.join("project")
+        }
+
+        fn outside(&self) -> PathBuf {
+            self.0.join("outside")
+        }
+    }
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let entries = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        entries.collect()
+    }
+
+    #[test]
+    fn a_path_that_leads_out_of_the_project_names_no_output() {
+        let place = Place::new("leaves");
+        let project = place.project();
+        symlink(place.outside(), project.join("away")).unwrap();
+        symlink(place.outside().join("cat.png"), project.join("link.png")).unwrap();
+        fs::create_dir(project.join("folder")).unwrap();
+        let folder = ProjectFolder::open(&project).unwrap();
+        let absolute = place.outside().join("cat.png");
+        for path in ["../cat.png", "a/../../cat.png", absolute.to_str().unwrap(), "away/cat.png", "link.png", "", "."] {
+            assert_eq!(folder.output(path), Err(OutputRefusal::Outside), "{path}");
+        }
+        assert_eq!(folder.output("folder"), Err(OutputRefusal::NotAFile));
+        assert_eq!(names(&place.outside()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_is_put_there_whole_with_the_folders_it_needs() {
+        let place = Place::new("whole");
+        let output = ProjectFolder::open(&place.project()).unwrap().output("assets/cat.png").unwrap();
+        for bytes in [&b"first"[..], b"second"] {
+            output.write(bytes).unwrap();
+            assert_eq!(fs::read(output.path()).unwrap(), bytes);
+        }
+        assert_eq!(names(&place.project().join("assets")), ["cat.png"]);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_link_before_the_file_is_written_gets_nothing() {
+        for exists in [false, true] {
+            let place = Place::new("swapped");
+            let assets = place.project().join("assets");
+            if exists {
+                fs::create_dir(&assets).unwrap();
+            }
+            let output = ProjectFolder::open(&place.project()).unwrap().output("assets/cat.png").unwrap();
+            if exists {
+                fs::remove_dir(&assets).unwrap();
+            }
+            symlink(place.outside(), &assets).unwrap();
+            assert_eq!(output.write(b"cat"), Err(OutputRefusal::Outside), "{exists}");
+            assert_eq!(names(&place.outside()), Vec::<String>::new(), "{exists}");
+        }
+    }
+}

@@ -1520,7 +1520,14 @@ mod tests {
     fn a_first_automation_is_made_by_clicks_and_typing_and_runs_when_it_is_due() {
         let world = World::new("made-by-hand");
         let folder = std::env::temp_dir().join("cp-automation-made-by-hand-project");
-        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("README.md");
+        codepuppy_storage::write_durable(
+            &file,
+            b"a project",
+            codepuppy_contracts::storage::Confidentiality::Ordinary,
+            &crate::PlatformWriteHardening,
+        )
+        .unwrap();
         let host = world.start();
         let (window, mut rt) = open(&host);
         assert_eq!(host.automation_snapshot().unwrap().tasks, []);

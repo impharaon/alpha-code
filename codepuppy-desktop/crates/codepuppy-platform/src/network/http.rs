@@ -519,7 +519,9 @@ fn config_value(value: &str) -> Option<String> {
     Some(out)
 }
 
-/// The configuration curl reads from stdin for `request`.
+/// The configuration curl reads from stdin for `request`. curl is never told to follow a redirect:
+/// a followed 307 or 308 sends the body a second time and to another address, so the redirect is
+/// the answer and the caller decides, as with [`LoopbackHttpClient`].
 fn curl_config(request: &HttpRequest) -> Result<String, TransportFailure> {
     let value = |text: &str| config_value(text).ok_or(TransportFailure::NotPermitted);
     let seconds = request.timeout.as_secs_f64().max(0.001);
@@ -529,12 +531,9 @@ fn curl_config(request: &HttpRequest) -> Result<String, TransportFailure> {
     for line in [
         "silent",
         "show-error",
-        "location",
         "include",
         "suppress-connect-headers",
         "proto = \"=https\"",
-        "proto-redir = \"=https\"",
-        "max-redirs = \"5\"",
         "header = \"Accept-Encoding: identity\"",
     ] {
         config.push_str(line);
@@ -571,21 +570,14 @@ fn curl_failure(code: Option<i32>) -> TransportFailure {
     }
 }
 
-/// Splits curl's `--include` output: every header block it followed or skipped, then the final
-/// response head and its body.
+/// Splits curl's `--include` output: the interim (1xx) heads, then the response head and its body.
 fn parse_curl_output(mut bytes: &[u8]) -> Result<HttpResponse, TransportFailure> {
     loop {
         let ResponseHead { status, headers, body_start } = parse_head(bytes)?.ok_or(TransportFailure::TlsOrProtocol)?;
-        let rest = &bytes[body_start..];
-        let followed = (100..200).contains(&status)
-            || (matches!(status, 301 | 302 | 303 | 307 | 308)
-                && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("location"))
-                && rest.starts_with(b"HTTP/"));
-        if followed {
-            bytes = rest;
-            continue;
+        bytes = &bytes[body_start..];
+        if !(100..200).contains(&status) {
+            return Ok(HttpResponse { status, headers, body: bytes.to_vec() });
         }
-        return Ok(HttpResponse { status, headers, body: rest.to_vec() });
     }
 }
 

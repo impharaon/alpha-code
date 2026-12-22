@@ -12,6 +12,9 @@
 //! Every edit is numbered in the order it was made, refused ones included: an edit the full queue
 //! refused is known before the older ones ahead of it have landed, and the number is what tells
 //! the host which of the two a window heard last.
+//!
+//! [`CapabilityDesk`] keeps what the windows know of the capability document (`config.jsonc`), which
+//! another writer commits: the text as last read and what each window's edit of it started from.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,9 +23,11 @@ use std::time::Instant;
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
-use feature_settings::FeatureAction as SettingsAction;
+use codepuppy_settings::{CapabilityDocument, CapabilityEditService};
+use codepuppy_storage::CapabilityConfigFileStore;
+use feature_settings::{CapabilityDocumentView, FeatureAction as SettingsAction};
 
-use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply};
+use crate::bindings::settings::{DesktopSettings, SettingsEffect, apply, capability_view};
 use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
 
 /// Edits that can wait for the writer at once; a full queue refuses instead of blocking input.
@@ -78,6 +83,82 @@ impl WriterState {
     }
 }
 
+/// The capability editor of one data root.
+pub type DesktopCapabilities = CapabilityEditService<CapabilityConfigFileStore>;
+
+/// The capability document as the windows edit it. A window's text is its own draft; what is known here
+/// is the stored text it is compared with and the revision it was typed over. Reads and saves run on a
+/// background lane, never here.
+#[derive(Default)]
+pub struct CapabilityDesk {
+    /// `None` until the composition connects the editor: no page then offers one.
+    service: Option<Arc<DesktopCapabilities>>,
+    /// The document as last read; `None` until a window asked for it.
+    stored: Option<Result<CapabilityDocument, SettingsWriteError>>,
+    /// window → the revision its text was typed over, once the stored document moved on from it.
+    typed_over: BTreeMap<WindowId, RevisionToken>,
+    /// The texts on their way to the disk.
+    saving: Vec<(WindowId, String)>,
+}
+
+impl CapabilityDesk {
+    pub fn connect(&mut self, service: DesktopCapabilities) {
+        self.service = Some(Arc::new(service));
+    }
+
+    pub fn service(&self) -> Option<Arc<DesktopCapabilities>> {
+        self.service.clone()
+    }
+
+    /// The document with `typed`, the text of the window it is shown in.
+    pub fn view(&self, typed: Option<&String>) -> Option<CapabilityDocumentView> {
+        let saving = typed.is_some_and(|typed| self.saving.iter().any(|(_, text)| text == typed));
+        self.stored.as_ref().map(|stored| capability_view(stored, typed, saving))
+    }
+
+    /// The document was read again. Every window of `typing` has a text of its own: it stays an edit of
+    /// what that window showed when it was typed, so saving it over anything newer is a conflict.
+    pub fn read(
+        &mut self,
+        found: Result<CapabilityDocument, SettingsWriteError>,
+        typing: impl IntoIterator<Item = WindowId>,
+    ) {
+        let typing: Vec<WindowId> = typing.into_iter().collect();
+        self.typed_over.retain(|window, _| typing.contains(window));
+        if let Some(Ok(before)) = &self.stored {
+            for window in typing {
+                self.typed_over.entry(window).or_insert_with(|| before.revision.clone());
+            }
+        }
+        self.stored = Some(found);
+    }
+
+    /// Whether an earlier text of `window` is still on its way.
+    pub fn is_saving(&self, window: WindowId) -> bool {
+        self.saving.iter().any(|(saving, _)| *saving == window)
+    }
+
+    /// Takes `text` of `window` for saving and returns the revision it is an edit of; `None` while no
+    /// document it could be an edit of was read.
+    pub fn begin_save(&mut self, window: WindowId, text: &str) -> Option<RevisionToken> {
+        let shown = self.stored.as_ref()?.as_ref().ok()?.revision.clone();
+        let base = self.typed_over.get(&window).cloned().unwrap_or(shown);
+        self.saving.push((window, text.to_owned()));
+        Some(base)
+    }
+
+    /// The save of `window` ended, however it did. Its text is an edit of the document read since.
+    pub fn save_ended(&mut self, window: WindowId) {
+        self.saving.retain(|(saving, _)| *saving != window);
+        self.typed_over.remove(&window);
+    }
+
+    /// Forgets the document and every edit of it; the editor stays connected.
+    pub fn reset(&mut self) {
+        *self = Self { service: self.service.take(), ..Self::default() };
+    }
+}
+
 /// The host's handle on the background writer.
 pub struct SettingsWriter {
     /// Each accepted edit is known by its window and number.
@@ -88,6 +169,8 @@ pub struct SettingsWriter {
     local: Vec<WriteDone>,
     /// The number of the last edit handed over.
     seq: u64,
+    /// The capability document, whose edits are numbered with the others.
+    pub capability: CapabilityDesk,
 }
 
 impl SettingsWriter {
@@ -97,13 +180,19 @@ impl SettingsWriter {
             state: Arc::new(Mutex::new(WriterState { service, chain: BTreeMap::new() })),
             local: Vec::new(),
             seq: 0,
+            capability: CapabilityDesk::default(),
         }
+    }
+
+    /// The number of an edit another writer commits, so its refusal keeps its place among the others.
+    pub const fn number_edit(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
     }
 
     /// Queues `job`. Never waits for a commit; a full or stopped writer refuses the job.
     pub fn submit(&mut self, job: WriteJob) {
-        self.seq += 1;
-        let edit = (job.window, self.seq);
+        let edit = (job.window, self.number_edit());
         let state = Arc::clone(&self.state);
         let run = move || state.lock().unwrap_or_else(PoisonError::into_inner).run(job);
         if self.lane.submit(edit, run).is_err() {

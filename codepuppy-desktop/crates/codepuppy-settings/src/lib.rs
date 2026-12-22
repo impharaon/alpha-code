@@ -15,8 +15,8 @@ mod sha256;
 mod validate;
 
 pub use capability::{
-    CapabilityConfigPorts, CapabilityConfigView, CapabilityEdit, CapabilityEditError, CapabilityEditService,
-    CapabilityEditSuccess, CapabilityKey,
+    CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityEdit, CapabilityEditError,
+    CapabilityEditService, CapabilityEditSuccess, CapabilityKey,
 };
 
 pub use document::{

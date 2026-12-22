@@ -174,8 +174,10 @@ impl MemoryWorker {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
+    use codepuppy_contracts::entities::ProjectId;
     use codepuppy_contracts::primitives::MutationFailure;
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_platform::SystemClock;
@@ -245,6 +247,83 @@ mod tests {
         assert!(
             threads.iter().all(|name| name.as_deref() == Some("codepuppy-memory-worker")),
             "every read and write ran on the worker: {threads:?}"
+        );
+    }
+
+    /// Memory files by scope, which the user edits outside the desktop too.
+    #[derive(Clone, Default)]
+    struct Files(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+    impl Files {
+        fn write_by_hand(&self, scope: &MemoryScope, text: &str) {
+            self.0.lock().unwrap().insert(format!("{scope:?}"), text.as_bytes().to_vec());
+        }
+
+        fn text(&self, scope: &MemoryScope) -> String {
+            String::from_utf8(self.0.lock().unwrap()[&format!("{scope:?}")].clone()).unwrap()
+        }
+    }
+
+    impl MemoryPorts for Files {
+        fn read_memory(&self, scope: &MemoryScope) -> Result<RawReadOutcome, StorageFailure> {
+            let files = self.0.lock().unwrap();
+            Ok(files.get(&format!("{scope:?}")).cloned().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
+        }
+
+        fn commit_memory(
+            &self,
+            scope: &MemoryScope,
+            _expected: Option<&RevisionToken>,
+            bytes: &[u8],
+        ) -> Result<(), MutationFailure<MemoryCommitError>> {
+            self.0.lock().unwrap().insert(format!("{scope:?}"), bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_file_changed_outside_is_read_again_for_its_own_scope_and_reaches_no_other_project() {
+        let files = Files::default();
+        let memory =
+            DesktopMemory::new(MemoryPortsBox(Box::new(files.clone())), SharedClock(Arc::new(SystemClock::new())));
+        let mut worker = MemoryWorker::start(Arc::new(memory));
+        let project = |id| MemoryScope::Project(ProjectId::new(id).unwrap());
+        let scopes = [MemoryScope::UserPrivate, project("one"), project("two")];
+        for (scope, text) in scopes.iter().zip(["- [x] mine", "- [x] of one", "- [x] of two"]) {
+            files.write_by_hand(scope, text);
+        }
+        // What every scope holds now, each answer naming the scope it is of.
+        let mut read = || {
+            for scope in &scopes {
+                let purpose = MemoryPurpose::Observe(None);
+                worker.submit(MemoryJob { purpose, scope: scope.clone(), request: MemoryRequest::Read });
+            }
+            let done = worker.finish();
+            assert_eq!(done.iter().map(|done| &done.scope).collect::<Vec<_>>(), scopes.iter().collect::<Vec<_>>());
+            done.into_iter().map(|done| done.result.unwrap()).collect::<Vec<_>>()
+        };
+        let before = read();
+
+        // Only the project whose file changed reads differently, and it holds nothing of the others.
+        files.write_by_hand(&scopes[1], "- [x] changed by hand");
+        let after = read();
+        assert_eq!((&after[0], &after[2]), (&before[0], &before[2]));
+        assert_ne!(after[1].revision, before[1].revision);
+        assert_eq!(
+            [0, 1, 2].map(|at: usize| after[at].text.as_str()),
+            ["- mine\n", "- changed by hand\n", "- of two\n"]
+        );
+
+        // An edit over what the file held before is refused and changes no file.
+        worker.submit(MemoryJob {
+            purpose: MemoryPurpose::Write(WindowId::new(1)),
+            scope: scopes[1].clone(),
+            request: MemoryRequest::Edit { expected: before[1].revision.clone(), text: String::from("- [x] stale") },
+        });
+        assert!(worker.finish()[0].result.is_err());
+        assert_eq!(
+            [0, 1, 2].map(|at: usize| files.text(&scopes[at])),
+            ["- [x] mine", "- [x] changed by hand", "- [x] of two"]
         );
     }
 }

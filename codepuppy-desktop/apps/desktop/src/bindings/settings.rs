@@ -6,13 +6,16 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority, SettingsWriteError};
-use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
-use codepuppy_settings::{DocumentState, DomainError, SettingsService, Snapshot as SettingsSnapshot};
+use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_settings::{
+    CapabilityDocument, DocumentState, DomainError, SettingsService, Snapshot as SettingsSnapshot,
+};
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{ShortcutReport, ThemeChoice};
 use feature_settings::{
-    DocumentHealth, EndpointKind, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus,
-    MemoryProjectionView, ModelOption, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
+    CapabilityDocumentStatus, CapabilityDocumentView, DocumentHealth, EndpointKind, FeatureAction as SettingsAction,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption, SettingsSectionTab,
+    SettingsTextField, ViewProps as SettingsProps,
 };
 
 use crate::composition::{SettingsPortsBox, short_revision};
@@ -110,13 +113,37 @@ pub struct WindowSettings {
     pub theme: ThemeChoice,
     pub last_error: Option<SettingsWriteError>,
     pub memory: MemoryProjectionView,
+    pub capability: Option<CapabilityDocumentView>,
+    pub clearing: bool,
     /// What the window typed into text fields and has not applied.
     pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
 }
 
-/// Full page props from the published snapshots and the window's own state.
+/// The capability document as one window shows it: `stored` as last read, and the window's own `typed`
+/// text, which may be on its way to the disk.
+pub fn capability_view(
+    stored: &Result<CapabilityDocument, SettingsWriteError>,
+    typed: Option<&String>,
+    saving: bool,
+) -> CapabilityDocumentView {
+    let Ok(stored) = stored else {
+        return CapabilityDocumentView { status: CapabilityDocumentStatus::Unavailable, text: String::new() };
+    };
+    let text = typed.unwrap_or(&stored.text).clone();
+    let status = if saving {
+        CapabilityDocumentStatus::Saving
+    } else if text == stored.text {
+        CapabilityDocumentStatus::Stored
+    } else {
+        CapabilityDocumentStatus::Edited
+    };
+    CapabilityDocumentView { status, text }
+}
+
+/// Full page props from the published snapshots and the window's own state. `models` is the
+/// resolution of the window's own choice.
 pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
     let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
     let shortcuts = ShortcutReport::new(
@@ -129,6 +156,9 @@ pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: Windo
         settings: ui,
         endpoints: settings.endpoints.clone(),
         memory: window.memory,
+        capability: window.capability,
+        clearing: window.clearing,
+        needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
         theme: window.theme,
         revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.last_error,
@@ -249,5 +279,30 @@ mod tests {
         let reset = endpoint_patch(&current, &SettingsAction::ResetEndpoints).unwrap();
         assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
         assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
+    }
+
+    #[test]
+    fn only_a_chosen_model_without_credit_is_answered_with_the_account_page() {
+        use codepuppy_contracts::entities::AccountEpoch;
+        use codepuppy_contracts::models::SelectedInvalidReason;
+
+        let needs_credit = |selected_invalid| {
+            let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
+            let window = WindowSettings {
+                section: SettingsSectionTab::Models,
+                theme: ThemeChoice::System,
+                last_error: None,
+                memory: memory_view(&WindowMemory::default()),
+                capability: None,
+                clearing: false,
+                text_drafts: BTreeMap::new(),
+                composing: None,
+            };
+            props(&SettingsSnapshot::unread(), &models, window).needs_credit
+        };
+        assert!(needs_credit(Some(SelectedInvalidReason::NeedsCredit)));
+        for other in [None, Some(SelectedInvalidReason::NeedsLogin), Some(SelectedInvalidReason::ProviderGone)] {
+            assert!(!needs_credit(other), "{other:?}");
+        }
     }
 }

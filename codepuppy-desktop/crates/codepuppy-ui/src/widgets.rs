@@ -5,10 +5,10 @@
 
 use std::rc::Rc;
 
-use rune::{El, LiveRegion, ScrollSpec, col, el, row, text};
+use rune::{El, KeyEvent, LiveRegion, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
-use crate::Role;
 use crate::theme::{DesktopTheme, Swatch, Tone};
+use crate::{Choice, Role, TabsIntent, tabs_key};
 
 /// Key of the outer window frame built by [`app_frame`].
 pub const FRAME_KEY: &str = "app/frame";
@@ -56,6 +56,12 @@ fn paint(swatch: Swatch) -> rune::Color {
     swatch.color()
 }
 
+/// The words drawn on a control. The control's accessible name already says them, so they are not
+/// read again; words wider than the control wrap in it instead of running out of its side.
+pub(crate) fn control_label(label: &str, style: TextStyle, ink: Swatch) -> El {
+    text(label.to_owned()).font(style).color(paint(ink)).shrink().wrap().a11y_hidden()
+}
+
 /// `body` inside a container keyed `scope`. Rune delivers a press to the control at the path of
 /// keys the press was drawn under, after re-running the view, so a press on a frame drawn under
 /// another scope (an account that has since been replaced) reaches nothing in a frame drawn under
@@ -65,8 +71,11 @@ pub fn press_scope(scope: String, body: El) -> El {
 }
 
 /// The window frame: a navigation tab list, the content panel and an optional status strip.
-/// Pressing a tab calls `on_select` with the tab's key. The tabs and the strip stay in the window;
-/// a page taller than what is left between them scrolls there, each tab's page at its own place.
+/// Pressing a tab calls `on_select` with the tab's key. Every tab is a Tab stop, and the arrow keys,
+/// Home and End move between the tabs without opening one. The tabs and the strip stay in the
+/// window; a page taller than what is left between them scrolls there, each tab's page at its own
+/// place. Tabs wider than the window, at a large font size, stay on one line that scrolls sideways
+/// with the wheel and to the focused tab, so they never take the page's height.
 pub fn app_frame<S, F>(
     nav_label: &str,
     tabs: &[NavTab<'_>],
@@ -82,13 +91,28 @@ where
     let palette = &theme.palette;
     let on_select = Rc::new(on_select);
     let shown = tabs.iter().find(|tab| tab.selected).map_or("", |tab| tab.key);
+    let stops: Vec<Choice> = tabs.iter().map(|tab| Choice::text(tab.key, tab.label, tab.selected, true)).collect();
     let nav = row()
         .key(NAV_KEY)
         .role(Role::TabList.aria())
         .label(nav_label)
+        .w_full()
+        .scroll_x()
+        .scroll_x_wheel(true)
         .gap(theme.space(1))
         .padding(theme.space(2))
         .fill(paint(palette.window_background))
+        .on_key(move |_: &mut S, event: &KeyEvent, tx: &mut Tx| {
+            let current = stops.iter().position(|stop| tx.focused() == Some(stop.key));
+            match current.and_then(|current| tabs_key(event, Some(current), &stops)) {
+                Some(TabsIntent::Move(index)) => {
+                    tx.focus(stops[index].key, true);
+                    tx.scroll_into_view(stops[index].key);
+                    true
+                }
+                _ => false,
+            }
+        })
         .children(tabs.iter().map(|tab| nav_tab(tab, Rc::clone(&on_select), theme)));
     let panel = col()
         .key(BODY_KEY)
@@ -139,7 +163,8 @@ where
         .padding(theme.space(2))
         .radius(theme.radius())
         .fill(paint(fill))
-        .child(text(tab.label.to_owned()).font(style).color(paint(ink)).a11y_hidden())
+        .max_w_full()
+        .child(control_label(tab.label, style, ink))
         .on_press(move |state: &mut S| on_select(state, key))
 }
 
@@ -167,12 +192,7 @@ pub fn switch_control<S: 'static>(
         .items_center()
         .gap(theme.space(3))
         .padding(theme.space(1))
-        .child(
-            text(label.to_owned())
-                .font(type_scale.regular(type_scale.body))
-                .color(paint(palette.text_primary))
-                .a11y_hidden(),
-        )
+        .child(control_label(label, type_scale.regular(type_scale.body), palette.text_primary))
         .child(track)
         .on_press(on_press)
 }
@@ -202,7 +222,8 @@ pub fn choice_pill<S: 'static>(
         .radius(999.0)
         .fill(paint(fill))
         .border(1.0, paint(stroke))
-        .child(text(label.to_owned()).font(type_scale.regular(type_scale.label)).color(paint(ink)).a11y_hidden())
+        .max_w_full()
+        .child(control_label(label, type_scale.regular(type_scale.label), ink))
         .on_press(on_press)
 }
 
@@ -234,11 +255,13 @@ pub fn action_button<S: 'static>(
         .radius(theme.radius())
         .fill(paint(fill))
         .border(1.0, paint(stroke))
-        .child(text(label.to_owned()).font(type_scale.strong(type_scale.label)).color(paint(ink)).a11y_hidden());
+        .max_w_full()
+        .child(control_label(label, type_scale.strong(type_scale.label), ink));
     if enabled { button.on_press(on_press) } else { button }
 }
 
-/// A banner announcing state (`role="status"` or `role="alert"`) in a status tone.
+/// A banner announcing state (`role="status"` or `role="alert"`) in a status tone. Its accessible
+/// name is the title, so the drawn title is not read a second time; the detail is its content.
 pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone: Tone, theme: &DesktopTheme) -> El {
     let colors = theme.palette.tone(tone);
     let type_scale = &theme.typography;
@@ -253,7 +276,13 @@ pub fn info_banner(key: &str, role: BannerRole, title: &str, detail: &str, tone:
         .radius(theme.radius())
         .fill(paint(colors.surface))
         .border(1.0, paint(colors.foreground))
-        .child(text(title.to_owned()).font(type_scale.strong(type_scale.body)).color(paint(colors.on_surface)).wrap());
+        .child(
+            text(title.to_owned())
+                .font(type_scale.strong(type_scale.body))
+                .color(paint(colors.on_surface))
+                .wrap()
+                .a11y_hidden(),
+        );
     if detail.is_empty() {
         banner
     } else {
@@ -275,12 +304,8 @@ pub fn status_badge(key: &str, label: &str, tone: Tone, theme: &DesktopTheme) ->
         .radius(999.0)
         .fill(paint(colors.surface))
         .border(1.0, paint(colors.foreground))
-        .child(
-            text(label.to_owned())
-                .font(type_scale.strong(type_scale.label))
-                .color(paint(colors.on_surface))
-                .a11y_hidden(),
-        )
+        .max_w_full()
+        .child(control_label(label, type_scale.strong(type_scale.label), colors.on_surface))
 }
 
 /// Key of the text element inside a [`text_preview_box`] or [`composer_box`] keyed `key`.
@@ -318,20 +343,25 @@ pub fn composer_box(
     } else {
         (content, palette.text_primary)
     };
-    let mut line = row().child(
+    // Text wider than the field wraps in it, with the caret on its last line.
+    let mut line = row().items_end().child(
         text(shown.to_owned())
             .key(preview_text_key(key))
             .font(type_scale.regular(type_scale.body))
             .color(paint(ink))
+            .shrink()
             .wrap()
             .a11y_hidden(),
     );
     if let Some(composition) = composing {
-        line = line.child(
+        // A composition too long to follow the text goes under it, and wraps inside the field.
+        line = line.flex_wrap().child(
             text(composition.to_owned())
                 .key(preedit_text_key(key))
                 .font(type_scale.regular(type_scale.body))
                 .color(paint(palette.accent))
+                .shrink()
+                .wrap()
                 .a11y_hidden(),
         );
     }

@@ -7,8 +7,6 @@ import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readW
 import { directory, verifySnapshot } from "./snapshot"
 import { readInventory, verifyUpstreamInventory } from "./upstream-inventory"
 
-// G5 stays opt-in (`--g5`) until the C1 host and C2 port convergence land; then it becomes unconditional here.
-const runG5 = Bun.argv.slice(2).includes("--g5")
 const root = resolve(import.meta.dir, "../..")
 const commit = verifySnapshot()
 const read = (name: string) => Bun.file(join(directory, name)).json()
@@ -51,10 +49,10 @@ if (files.size) {
   // Once the native tree exists, every registered crate must be present; a partial workspace fails closed.
   checkManifests(files, rules, { requireCompleteWorkspace: true })
 }
-const g5 = runG5 && files.size ? checkG5(files, rules, moduleStandards) : undefined
+const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
 console.log("G1–G4 policy", commit, files.size
   ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
   : "no native sources or manifests yet. Native acceptance is unverified.")
 console.log("G4 upstream", inventory.source + "@" + inventory.revision, inventory.manifests.length, "manifests,",
   upstream.crossVerified ? "re-derived from the pinned git tree" : "committed inventory (pinned commit not fetched)")
-console.log(g5 ? "G5 public module APIs checked across " + g5.crates + " crates" : "G5 not run (pass --g5)")
+if (g5) console.log("G5 public module APIs checked across " + g5.crates + " crates")

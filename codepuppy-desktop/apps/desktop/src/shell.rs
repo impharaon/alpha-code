@@ -13,8 +13,8 @@ use codepuppy_account::{
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, AutomationRunId, CanonicalDirectory, ContentDigest,
-    EngineGeneration, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, SurfaceMode,
-    WindowId, WorkspaceId,
+    EngineGeneration, PackageId, PreviewResourceRef, ProjectId, RequestId, ServerOwner, SessionId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::EngineModelRef;
@@ -81,9 +81,11 @@ use crate::bindings::workspace::{
     self as workspace_binding, DesktopMemory, DesktopWorkspaces, LexicalWorkspaces, MemoryPortsBox, SharedClock,
     WindowMemory, WorkspaceFacts, WorkspaceSources, WorkspaceWindow,
 };
+use crate::commands::{CommandRoute, route as command_route};
 use crate::composition::{
     AccountEpochSink, HostConfig, HostEnvironment, HostParts, PackagesLedgerSource, SettingsPortsBox,
 };
+use crate::navigation::{self, Surface};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 /// Window size of a real window, in points.
@@ -91,69 +93,6 @@ pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
 
 /// Title of a headless window; nothing shows it.
 const HEADLESS_TITLE: &str = "Code Puppy (headless)";
-
-/// The page a window shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Surface {
-    Conversation,
-    Models,
-    Workspace,
-    Customization,
-    Automations,
-    Account,
-    Settings,
-}
-
-impl Surface {
-    pub const ALL: [Surface; 7] = [
-        Surface::Conversation,
-        Surface::Models,
-        Surface::Workspace,
-        Surface::Customization,
-        Surface::Automations,
-        Surface::Account,
-        Surface::Settings,
-    ];
-
-    /// Accessibility key of the surface's navigation tab.
-    pub const fn tab_key(self) -> &'static str {
-        match self {
-            Self::Conversation => "nav/conversation",
-            Self::Models => "nav/models",
-            Self::Workspace => "nav/workspace",
-            Self::Customization => "nav/customization",
-            Self::Automations => "nav/automations",
-            Self::Account => "nav/account",
-            Self::Settings => "nav/settings",
-        }
-    }
-
-    /// The window mode a preview's native view belongs to.
-    pub const fn mode(self) -> SurfaceMode {
-        match self {
-            Self::Conversation | Self::Models | Self::Workspace => SurfaceMode::Chat,
-            Self::Customization => SurfaceMode::Extensions,
-            Self::Automations => SurfaceMode::Automations,
-            Self::Account | Self::Settings => SurfaceMode::Settings,
-        }
-    }
-
-    pub fn from_tab_key(key: &str) -> Option<Surface> {
-        Self::ALL.into_iter().find(|surface| surface.tab_key() == key)
-    }
-
-    const fn label(self) -> Message {
-        match self {
-            Self::Conversation => Message::NavConversation,
-            Self::Models => Message::NavModels,
-            Self::Workspace => Message::NavWorkspace,
-            Self::Customization => Message::NavCustomization,
-            Self::Automations => Message::NavAutomations,
-            Self::Account => Message::NavAccount,
-            Self::Settings => Message::NavSettings,
-        }
-    }
-}
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
 /// desktop baseline.
@@ -1300,7 +1239,7 @@ impl HostCore {
     /// directory, session and prompt, the Customization Center's channel and package, the automation
     /// or the settings section.
     fn land(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
-        let Some((surface, section)) = workspace_binding::landing(&route) else {
+        let Some((surface, section)) = navigation::landing(&route) else {
             return LinkOutcome::NotConnected(window);
         };
         match &route {
@@ -1332,7 +1271,7 @@ impl HostCore {
                 });
                 if let Some(state) = self.windows.get_mut(&window) {
                     if let Some(tab) = tab {
-                        state.wave2.customization.channel = workspace_binding::extension_channel(*tab);
+                        state.wave2.customization.channel = navigation::extension_channel(*tab);
                     }
                     state.wave2.customization.selected = selected;
                 }
@@ -1811,26 +1750,15 @@ impl DesktopHost {
         self.core.borrow_mut().switch_surface(window, surface);
     }
 
-    /// Runs a closed command in `window`.
+    /// Runs a closed command in `window`: the command table names the page or action it addresses.
     pub fn run_command(&self, window: WindowId, command: Command) -> Result<(), HostError> {
-        match command {
-            Command::SurfaceConversation => self.set_surface(window, Surface::Conversation),
-            Command::SurfaceModels => self.set_surface(window, Surface::Models),
-            Command::SurfaceSettings => self.set_surface(window, Surface::Settings),
-            Command::SurfaceCustomization => self.set_surface(window, Surface::Customization),
-            Command::SurfaceAutomations => self.set_surface(window, Surface::Automations),
-            Command::ConversationStop => return self.conversation_action(window, ConversationAction::Stop),
-            Command::ApprovalAllowOnce => {
-                return self.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce));
-            }
-            Command::ApprovalAllowAlways => {
-                return self
-                    .conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowAlways));
-            }
-            Command::ApprovalDeny => {
-                return self.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::Deny));
-            }
-            Command::AutomationRunNow => {
+        match command_route(command) {
+            CommandRoute::Navigate(surface) => self.set_surface(window, surface),
+            CommandRoute::Conversation(action) => return self.conversation_action(window, action),
+            CommandRoute::Models(action) => return self.models_action(window, action),
+            CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::Settings(action) => self.settings_action(window, action)?,
+            CommandRoute::RunSelectedAutomation => {
                 let selected = {
                     let core = self.core.borrow();
                     let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
@@ -1839,32 +1767,19 @@ impl DesktopHost {
                 let id = selected.ok_or(HostError::NotConnected(command))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
-            Command::ModelsCustomAdd => return self.picker_action(window, PickerAction::AddCustomProvider),
-            Command::ThemeToggle => {
+            CommandRoute::ToggleTheme => {
                 let mut core = self.core.borrow_mut();
                 let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
                 let system_dark = state.presented.as_ref().is_some_and(|presented| presented.system_dark);
                 state.summary.theme = state.summary.theme.toggled(system_dark);
                 core.generation += 1;
             }
-            Command::ModelPickerToggle => return self.models_action(window, ModelsAction::TogglePicker),
-            Command::ConversationSend => return self.models_action(window, ModelsAction::Send),
-            Command::ConversationSendQueue => {
-                return self.models_action(window, ModelsAction::SendWith(PromptDelivery::Queue));
-            }
-            Command::ConversationSendSteer => {
-                return self.models_action(window, ModelsAction::SendWith(PromptDelivery::Steer));
-            }
-            Command::ConversationReconcile => return self.models_action(window, ModelsAction::Reconcile),
-            Command::SettingsRepair => self.settings_action(window, SettingsAction::Repair)?,
-            Command::SurfaceAccount => self.set_surface(window, Surface::Account),
-            Command::SurfaceWorkspace => self.set_surface(window, Surface::Workspace),
-            Command::AccountSignIn => {
+            CommandRoute::SignIn => {
                 let edition = self.core.borrow().wave1.account.as_ref().map(|account| account.edition);
                 let edition = edition.ok_or(HostError::AccountUnavailable)?;
                 return self.account_action(window, AccountAction::SignIn(edition));
             }
-            Command::AccountSignOut => {
+            CommandRoute::SignOut => {
                 // The window signs out the account it showed; a window still showing an earlier
                 // account signs out nothing.
                 let epoch = {
@@ -1878,9 +1793,7 @@ impl DesktopHost {
             }
             // These domains are not connected in this build: the command is refused by name and
             // nothing changes.
-            Command::WorkspaceChoose | Command::ApprovalDismiss | Command::CustomizationRefresh => {
-                return Err(HostError::NotConnected(command));
-            }
+            CommandRoute::NotConnected => return Err(HostError::NotConnected(command)),
         }
         Ok(())
     }

@@ -9,12 +9,10 @@ use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{MutationFailure, ResourceLease, RevisionToken, UtcTimestamp};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
-    DeepLinkRoute, DomainError as WorkspaceError, ExtensionDeepLinkTab, MemoryCommitError, MemoryError, MemoryPorts,
-    MemoryProjection, MemoryScope, MemoryService, SettingsSectionId, WorkspaceFsPorts, WorkspaceService,
+    DomainError as WorkspaceError, MemoryCommitError, MemoryError, MemoryPorts, MemoryProjection, MemoryScope,
+    MemoryService, WorkspaceFsPorts, WorkspaceService,
 };
-use feature_settings::{MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab};
-
-use crate::shell::Surface;
+use feature_settings::{MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView};
 
 /// Memory storage behind one trait object, so the service is the same type whichever store the
 /// composition root chose.
@@ -163,48 +161,6 @@ impl WindowMemory {
             .map(|entry| MemoryCandidateView { id: entry.id.as_str().to_owned(), text: entry.text.clone() })
             .collect();
         MemoryProjectionView { status, text: self.draft.clone().unwrap_or_else(|| base.text.clone()), candidates }
-    }
-}
-
-/// Settings tab a deep-link section opens. Sections the page does not have land on the tab
-/// whose content they belong to.
-pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
-    match section {
-        SettingsSectionId::General | SettingsSectionId::Diagnostics | SettingsSectionId::Runtimes => {
-            SettingsSectionTab::General
-        }
-        SettingsSectionId::Appearance => SettingsSectionTab::Appearance,
-        SettingsSectionId::Notifications => SettingsSectionTab::Notifications,
-        SettingsSectionId::Shortcuts => SettingsSectionTab::Keybinds,
-        SettingsSectionId::Account | SettingsSectionId::ToolsNetwork => SettingsSectionTab::Endpoints,
-        SettingsSectionId::Models => SettingsSectionTab::Models,
-        SettingsSectionId::Memory => SettingsSectionTab::Memory,
-    }
-}
-
-/// Where a delivered deep link takes the window, or `None` when its domain is not connected in
-/// this build (the link is still consumed: it is never replayed). Every route has a page now: a
-/// chat link opens the conversation, an extensions link the Customization Center, an automations
-/// link the automations page and a settings link the settings page.
-pub fn landing(route: &DeepLinkRoute) -> Option<(Surface, Option<SettingsSectionTab>)> {
-    match route {
-        DeepLinkRoute::OpenChat { .. } => Some((Surface::Conversation, None)),
-        DeepLinkRoute::OpenSettings { section } => Some((Surface::Settings, section.map(settings_tab))),
-        DeepLinkRoute::OpenExtensions { .. } => Some((Surface::Customization, None)),
-        DeepLinkRoute::OpenAutomations { .. } => Some((Surface::Automations, None)),
-        // The account flow takes the callback before any window sees it.
-        DeepLinkRoute::AuthCallback { .. } => Some((Surface::Account, None)),
-    }
-}
-
-/// The Customization Center channel an extensions link's tab opens.
-pub const fn extension_channel(tab: ExtensionDeepLinkTab) -> feature_customization::CustomizationChannel {
-    use feature_customization::CustomizationChannel;
-    match tab {
-        ExtensionDeepLinkTab::Connectors => CustomizationChannel::Connectors,
-        ExtensionDeepLinkTab::Skills => CustomizationChannel::Skills,
-        ExtensionDeepLinkTab::Agents => CustomizationChannel::Agents,
-        ExtensionDeepLinkTab::Packages => CustomizationChannel::Packages,
     }
 }
 

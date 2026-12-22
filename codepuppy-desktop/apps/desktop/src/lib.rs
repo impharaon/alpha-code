@@ -3,7 +3,10 @@
 //! their owning domain and releases resources. It makes no business decision itself.
 #![forbid(unsafe_code)]
 
+pub mod commands;
 pub mod composition;
+pub mod navigation;
+pub mod runtime;
 pub mod shell;
 
 /// Per-feature read-only projections and action forwarding.
@@ -36,8 +39,9 @@ pub use composition::{
     AccountEpochSink, Composition, CompositionError, HostConfig, HostEnvironment, PlatformWriteHardening,
     SettingsPortsBox, compose, compose_with_sealer,
 };
+pub use navigation::Surface;
 pub use shell::{
-    ChatSlot, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, Presented, Surface, WINDOW_SIZE,
+    ChatSlot, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, Presented, WINDOW_SIZE,
     WindowShell, WindowSummary,
 };
 

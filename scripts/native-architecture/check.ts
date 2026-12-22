@@ -5,6 +5,7 @@ import { join, resolve } from "node:path"
 import { checkFoundation } from "./foundation"
 import { checkG6 } from "./g6"
 import { checkG7 } from "./g7"
+import { checkG8 } from "./g8"
 import { checkG11Native, readDecisionRegistry, readG11Files } from "./g11"
 import { checkG5, checkManifests, checkPolicy, checkRepoManifestLocations, readWorkspaceSources } from "./rules"
 import { directory, verifySnapshot } from "./snapshot"
@@ -52,6 +53,7 @@ if (files.size) {
 const g5 = files.size ? checkG5(files, rules, moduleStandards) : undefined
 const g6 = files.size ? checkG6(files, rules, capabilityWiring, moduleStandards) : undefined
 const g7 = files.size ? checkG7(files, rules, runtime) : undefined
+const g8 = files.size ? checkG8(files, rules) : undefined
 const g11 = checkG11Native(readG11Files(root), readDecisionRegistry(root))
 console.log("G1–G4 policy", commit, files.size
   ? "checked declarations in " + files.size + " Rust inputs across all " + rules.layers.size + " crates"
@@ -63,5 +65,8 @@ if (g6) console.log("G6 production composition:", g6.capabilities, "capabilities
 if (g7) {
   console.log("G7 runtime lifecycle:", g7.transitions, "transitions,", g7.kinds, "resource kinds,", g7.axes, "invalidation axes and",
     g7.invariants, "per-run invariants proven by", g7.tests, "tests")
+}
+if (g8) {
+  console.log("G8 product entries:", g8.entries, "entries,", g8.actions, "actions and", g8.proofs, "proofs by", g8.tests, "tests")
 }
 console.log("G11 native decision citations in force:", g11.cited, "in", g11.files, "files")

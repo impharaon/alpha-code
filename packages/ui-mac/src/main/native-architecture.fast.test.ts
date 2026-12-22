@@ -16,6 +16,7 @@ import lock from "../../../../scripts/native-architecture/baseline/source.lock.j
 import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
 import { checkG6, collectG6Violations } from "../../../../scripts/native-architecture/g6"
 import { checkG7, collectG7Violations, type RuntimeInputs } from "../../../../scripts/native-architecture/g7"
+import { checkG8, collectG8Violations, G8_GATE } from "../../../../scripts/native-architecture/g8"
 import {
   checkG11Native,
   collectG11Violations,
@@ -1370,7 +1371,7 @@ print(json.dumps([accepts(line) for line in json.load(sys.stdin)]))`],
 })
 
 // ---------------------------------------------------------------------------------------------------------------
-// G6 and G7 judge the real composition and runtime sources: every case below mutates a copy of the real tree.
+// G6, G7 and G8 judge the real composition, runtime and page sources: every case below mutates a copy of the real tree.
 
 const PRODUCTION = "apps/desktop/src/composition/production.rs"
 const PROFILES = "apps/desktop/src/composition/profiles.rs"
@@ -1770,3 +1771,38 @@ test.if(hasRealWorkspace)("G7: a proof counts for one race, in the test that mak
   const silent = edit(DESKTOP_MANIFEST, "[dependencies]\n", "[lib]\ntest = false\n\n[dependencies]\n")
   expect(g7Of(silent(lifecycleSources()))).toEqual(ofRegistry.map(row => missingRace(row[0], REGISTRY_TESTS)))
 }, 20_000)
+
+const HOST_USE_CASES = "apps/desktop/src/application"
+const g8Of = (tree: Tree) => collectG8Violations(tree, rules).violations.map(item => item.message)
+const lineOf = (tree: Tree, file: string, text: string) => tree.get(file)!.slice(0, tree.get(file)!.indexOf(text)).split("\n").length
+
+test.if(hasRealWorkspace)("G8: every action of the seven real pages is acted on and each proof has a test of its own", () => {
+  const { actions, tests, ...fixed } = checkG8(realSources(), rules)
+  expect(fixed).toEqual({ entries: 7, proofs: 11 })
+  expect(actions).toBeGreaterThanOrEqual(86)
+  expect(tests).toBeGreaterThanOrEqual(11)
+})
+
+test.if(hasRealWorkspace)("G8: a real action that is not connected or not handled fails at its line", () => {
+  const conversation = HOST_USE_CASES + "/conversation.rs"
+  const refused = "ConversationAction::Attach => return Err(HostError::NotConnected(window)),"
+  const disconnected = edit(conversation, "ConversationAction::Attach => return self.core.borrow_mut().attach_typed_file(window),", refused)(realSources())
+  const at = `${conversation}:${lineOf(disconnected, conversation, refused)}`
+  expect(g8Of(disconnected)).toEqual([`G8 ${at}: feature-action: FeatureAction::Attach of feature-conversation is answered with NotConnected`])
+  expect(() => checkG8(disconnected, rules)).toThrow(`${at}: feature-action`)
+
+  const unhandled = edit("features/account/src/lib.rs", "pub enum FeatureAction {", "pub enum FeatureAction {\n    Renew,")(realSources())
+  expect(() => checkG8(unhandled, rules)).toThrow(/application\/account\.rs:\d+: feature-action: no arm acts on FeatureAction::Renew of feature-account/)
+})
+
+test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {
+  const automation = "#[test]\nfn the_automation_entry_"
+  const cases: Array<[Mutation, RegExp | string]> = [
+    [edit(G8_GATE.file, automation, "#[test]\n#[ignore]\nfn the_automation_entry_"), /c5_product_entrypoints_g8\.rs:\d+: gate-test: a gate test may not be #\[ignore\]d/],
+    [edit(G8_GATE.file, automation, "#[cfg(unix)]\n#[test]\nfn the_automation_entry_"), "a gate test may not be compiled conditionally"],
+    [edit(G8_GATE.file, "#[test]\nfn every_page_is_operated_by_keyboard", "fn every_page_is_operated_by_keyboard"), "proof: no test of its own proves that the keyboard reaches the controls"],
+    [edit(DESKTOP_MANIFEST, `name = "${G8_GATE.target}"`, 'name = "elsewhere"'), `the test target ${G8_GATE.target} is not registered`],
+    [tree => new Map([...tree].filter(([file]) => file !== G8_GATE.file)), "gate-test: the test file is missing"],
+  ]
+  for (const [apply, expected] of cases) expect(() => checkG8(apply(realSources()), rules), String(expected)).toThrow(expected)
+})

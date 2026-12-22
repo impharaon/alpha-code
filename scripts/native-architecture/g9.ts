@@ -67,7 +67,7 @@ type Cargo = DependencyTables & {
   workspace?: DependencyTables
   target?: Record<string, DependencyTables>
 }
-type Declared = { key: string; name: string; spec: { git?: string; rev?: string; branch?: string; tag?: string } }
+type Declared = { key: string; name: string; spec: { workspace?: boolean; git?: string; rev?: string; branch?: string; tag?: string } }
 
 export function readG9Options(root = resolve(import.meta.dir, "../..")): G9Options {
   const json = (name: string) => JSON.parse(readFileSync(join(directory, name), "utf8"))
@@ -152,7 +152,7 @@ function checkSources({ policy, rustWorkspaces, inventory, files }: G9Options, r
   const isRune = (name: string, source: string | undefined) => /^rune(?:-|$)/.test(name) || Boolean(source?.includes("anomalyco/rune"))
   for (const { file, cargo } of workspaceManifests(files)) {
     for (const { key, name, spec } of declaredIn(cargo)) {
-      if (!isRune(name, spec.git) || (spec as { workspace?: boolean }).workspace) continue
+      if (!isRune(name, spec.git) || spec.workspace) continue
       if (spec.git?.replace(/\.git$/, "") !== runeGit || spec.rev !== rune || spec.branch || spec.tag) {
         report("source-ownership", file + " takes " + key + " from " + (spec.git ?? "elsewhere") + "@" +
           (spec.rev ?? spec.branch ?? spec.tag ?? "?") + ", not from the pinned " + runeGit + "@" + rune)

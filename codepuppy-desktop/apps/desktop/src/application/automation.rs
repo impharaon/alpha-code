@@ -1082,22 +1082,41 @@ mod tests {
 
     #[test]
     fn a_run_asked_for_under_an_earlier_account_does_not_start() {
-        let world = World::new("account").with_hourly();
-        let host = world.start();
-        let (window, mut rt) = open(&host);
-        world.engines.hold(true);
-        press(&mut rt, "automation/run-now");
-        drive(&host, "the start", |_| world.engines.starts().len() == 1);
-        {
-            let mut core = host.core.borrow_mut();
+        // The account changes while the engine starts, or once it is held and before the run is made.
+        for ready in [false, true] {
+            let world = World::new(&format!("account-{ready}")).with_hourly();
+            let host = world.start();
+            let (window, _rt) = open(&host);
+            let run_now = || host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+            let engine = host.core.borrow().server.engine.clone().unwrap();
+            if ready {
+                run_now();
+                drive(&host, "the first run", runs_now);
+                world.inbox().finish(&only_run(&host), completed());
+                world.pass(FOLLOW_EVERY);
+                drive(&host, "its end", has_ended);
+                rest(&host);
+            }
+            let before = (runs(&host), world.inbox().counts());
+            world.engines.hold(!ready);
+            run_now();
+            let key = engine.key(EnginePurpose::Automation).unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            while world.engines.starts().is_empty()
+                || ready && engine.registry().view(&key).unwrap().occupancy.leases == 0
+            {
+                assert!(Instant::now() < deadline, "the engine was not asked for");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
             let epoch = AccountEpoch::new(2);
-            core.account.published_epoch = epoch;
-            core.server.engine.as_ref().unwrap().account_changed(epoch);
+            host.core.borrow_mut().account.published_epoch = epoch;
+            engine.account_changed(epoch);
+            world.engines.hold(false);
+            rest(&host);
+            assert_eq!((runs(&host), world.inbox().counts()), before, "ready: {ready}");
+            assert_eq!(host.job_error(window), None, "an account that has gone reports nothing");
         }
-        world.engines.hold(false);
-        rest(&host);
-        assert_eq!((runs(&host).len(), world.inbox().counts()), (0, (0, 0, 0)));
-        assert_eq!(host.job_error(window), None, "an account that has gone reports nothing");
     }
 
     // ── lost receipts ───────────────────────────────────────────────────────────────────────

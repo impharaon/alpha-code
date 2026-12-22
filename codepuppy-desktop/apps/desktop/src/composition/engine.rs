@@ -38,6 +38,7 @@ use codepuppy_session::{
     ReconcileOutcome, send_prepared,
 };
 
+use super::account_link::AccountLink;
 use super::egress::EngineEgress;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField};
 use crate::runtime::{
@@ -125,6 +126,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the proxies its engines leave through, once, before the first start. An activator
     /// that does not fence its engines has no use for them.
     fn leave_through(&self, _egress: Arc<EngineEgress>) {}
+    /// Hands over the account its engines call models as, once, before the first start. An activator
+    /// that does not configure its engines has no use for it.
+    fn call_models_as(&self, _account: Arc<AccountLink>) {}
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.

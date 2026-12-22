@@ -1,15 +1,17 @@
 //! What the network adapters ask the account domain: which endpoints are in force and which
 //! credential a request carries. The adapters are built before the host has its account domain, so
-//! the host binds the domain once and until then every question is answered with "nothing".
+//! the host binds the domain once and until then every question is answered with "nothing". A
+//! managed engine asks here too, once per start, for what it calls models with.
 
 use std::sync::{Arc, OnceLock};
 
 use codepuppy_account::{
     AccountService, Edition, EndpointInputs, EndpointSet, EnvironmentTier, EnvironmentsV1, PlatformPurposeScope,
-    ProcessEndpointOverrides, TokenPurpose,
+    ProcessEndpointOverrides, RouteSelection, TokenPurpose,
 };
 use codepuppy_cloud::CloudRoute;
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_platform::{CloudCredentialPort, EndpointSource};
 
@@ -22,6 +24,22 @@ pub struct AccountFactsSource {
     pub registry: EnvironmentsV1,
     pub tier: EnvironmentTier,
     pub process: ProcessEndpointOverrides,
+}
+
+/// The platform's model proxy and the credential it takes. One is of no use without the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformModels {
+    pub base_url: String,
+    pub credential: Redacted<String>,
+}
+
+/// What an engine of one account calls models with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelAccess {
+    /// `None` while the account holds no valid credential for models.
+    pub platform: Option<PlatformModels>,
+    /// The user's own key of each provider that has one.
+    pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
 }
 
 /// The account domain of one host, bound when the host is assembled.
@@ -39,15 +57,34 @@ impl AccountLink {
         let lease = self.0.get()?.service.credential_for(purpose).ok()?;
         (lease.epoch == epoch).then_some(lease.token.access_token)
     }
+
+    /// The signed-in account's own endpoints: process pins, then the settings document's, then the
+    /// login discovery, then the locked registry.
+    fn route(&self) -> Option<RouteSelection> {
+        let account = self.0.get()?;
+        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
+        account.service.resolve_endpoints(&account.process, &manual).ok()
+    }
+
+    /// What an engine started for the account of `epoch` calls models with. The platform credential
+    /// is handed out only while that account is the current one.
+    pub fn model_access(&self, epoch: AccountEpoch) -> ModelAccess {
+        let platform = || {
+            let credential = self.token(epoch, TokenPurpose::platform(PlatformPurposeScope::ModelInvoke))?;
+            Some(PlatformModels { base_url: self.route()?.model_route().base_url.to_string(), credential })
+        };
+        let own = self.0.get().map(|account| &account.service);
+        let provider_keys = own.into_iter().flat_map(|service| {
+            let keyed = service.snapshot().byok_providers.into_iter();
+            keyed.filter_map(|provider| service.byok_key(&provider).map(|key| (provider, key)))
+        });
+        ModelAccess { platform: platform(), provider_keys: provider_keys.collect() }
+    }
 }
 
 impl EndpointSource for AccountLink {
-    /// The signed-in account's own endpoints: process pins, then the settings document's, then the
-    /// login discovery, then the locked registry.
     fn endpoints(&self, _edition: Option<Edition>) -> Option<EndpointSet> {
-        let account = self.0.get()?;
-        let manual = account.settings.shared_snapshot().endpoints.clone().unwrap_or_default();
-        account.service.resolve_endpoints(&account.process, &manual).ok().map(|route| route.preferred)
+        self.route().map(|route| route.preferred)
     }
 }
 

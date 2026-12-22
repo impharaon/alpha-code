@@ -4,7 +4,8 @@
 //! Building the activator looks at nothing and writes nothing. A start looks for the installed
 //! files each time, so an installation that arrives later is found by the next request; it then
 //! prepares the engine's own directories, compiles the fence of this data root and hands both to
-//! [`ManagedEngineSupervisor`]. The connection that comes back is every engine port at once.
+//! [`ManagedEngineSupervisor`], with the model route and the credentials of the account the engine is
+//! started for. The connection that comes back is every engine port at once.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -18,11 +19,11 @@ use codepuppy_contracts::layout::{DataRootLayout, EngineStorageRoots, LayoutKey,
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudToolFailure, CredentialsTable, ExtPluginPaths, FenceRuntime, HostCodeBeginReply,
-    HostCodeError, HostCodeSettleReply, HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure,
-    NativeFileSyncFailure, NativeFileSyncReply, PackageManagerEnvironment, PinnedFileFailure, PinnedFileResult,
-    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, WorkspaceWriteProbeReply, WriteProbeOutcome,
-    WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialUse, CredentialsTable, ExtPluginPaths,
+    FenceRuntime, HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HubInstallSubjectReply, HubStatusReply,
+    HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply, PackageManagerEnvironment,
+    PinnedFileFailure, PinnedFileResult, PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply,
+    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, EngineApproval, EngineConnectionHandle, EngineConnections, EngineEventStream,
@@ -30,6 +31,7 @@ use codepuppy_engine::{
     ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, SidecarCall,
     SidecarHost, SidecarInbound, StartError, StartedEngine, prepare_engine_directory, resolve_engine_storage,
 };
+use codepuppy_models::byok_adapter;
 use codepuppy_platform::{
     FencePolicySpec, FenceTarget, HostTarget, SystemClock, compile_seatbelt_profile, host_target, prepare_channel_root,
     xdg_environment,
@@ -37,6 +39,7 @@ use codepuppy_platform::{
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_storage::{PolicyJsonStores, resolve_data_layout};
 
+use super::account_link::{AccountLink, ModelAccess};
 use super::egress::EngineEgress;
 use super::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
@@ -55,6 +58,11 @@ const USER_WORKSPACE: &str = "code-puppy";
 /// The configuration of an engine the user installed themselves, in their home. Named so the engine
 /// tells it from its own.
 const STANDALONE_CONFIG: &str = ".config/opencode";
+
+/// The credential file names the engine asks for (`codepuppy-secret-files.ts`): the platform's, and
+/// what stands before the id of a custom endpoint. A built-in provider has its own name.
+const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
+const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 
 /// The system's temporary folders, which the engine and the tools it runs write (rows W11 and W12
 /// of `packages/ui-mac/src/main/process-fence-profile.ts`).
@@ -211,6 +219,8 @@ pub struct ManagedEngineActivator {
     config: ManagedEngineConfig,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
+    /// The account its engines call models as, once the composition handed it over.
+    account: OnceLock<Arc<AccountLink>>,
     next: AtomicU64,
     running: Mutex<HashMap<EngineInstanceId, (EnginePurpose, EngineGeneration)>>,
 }
@@ -274,6 +284,7 @@ impl ManagedEngineActivator {
             layout,
             config,
             egress: OnceLock::new(),
+            account: OnceLock::new(),
             next: AtomicU64::new(0),
             running: Mutex::new(HashMap::new()),
         })
@@ -336,11 +347,33 @@ impl ManagedEngineActivator {
         Ok(profile.text)
     }
 
+    /// Where the engine names the credential `name`. Nothing is stored there: the values travel in
+    /// the start message only.
+    fn credential_path(&self, name: &str) -> Result<String, StartFailure> {
+        text(&self.layout.path(LayoutKey::Secrets).join(name))
+    }
+
+    /// The credentials of `models` under the names the engine looks them up by.
+    fn credentials(&self, models: ModelAccess) -> Result<CredentialsTable, StartFailure> {
+        let refused = |_| StartFailure::clean("engine-credentials-refused");
+        let own = models.provider_keys.into_iter().map(|(provider, key)| {
+            let id = provider.as_str();
+            let built_in = byok_adapter(id).map(|adapter| adapter.key_env.to_owned());
+            (built_in.unwrap_or_else(|| format!("{CUSTOM_PROVIDER_CREDENTIAL}{id}")), key)
+        });
+        let platform = models.platform.map(|platform| (PLATFORM_CREDENTIAL.to_owned(), platform.credential));
+        let entries = platform.into_iter().chain(own).map(|(name, value)| {
+            CredentialRefEntry::new(self.credential_path(&name)?, value, CredentialUse::Inline).map_err(refused)
+        });
+        CredentialsTable::new(entries.collect::<Result<_, _>>()?).map_err(refused)
+    }
+
     fn bootstrap(
         &self,
         purpose: EnginePurpose,
         prepared: &Prepared,
         proxy_port: Option<u16>,
+        models: &ModelAccess,
     ) -> Result<BootstrapInput, StartFailure> {
         let at = |key| text(self.layout.path(key));
         let install = &self.config.install;
@@ -363,8 +396,8 @@ impl ManagedEngineActivator {
             registry_channel: None,
             filewatcher: true,
             platform: PlatformBootstrap {
-                credential_file: text(&self.layout.path(LayoutKey::Secrets).join("CODEPUPPY_API_KEY"))?,
-                model_proxy_base_url: None,
+                credential_file: self.credential_path(PLATFORM_CREDENTIAL)?,
+                model_proxy_base_url: models.platform.as_ref().map(|platform| platform.base_url.clone()),
                 direct_model_proxy_base_url: None,
                 route_file: None,
                 default_model_override: None,
@@ -401,15 +434,16 @@ impl ManagedEngineActivator {
         } else {
             (None, None)
         };
+        let models = self.account.get().map(|account| account.model_access(start.account_epoch)).unwrap_or_default();
         Ok(ManagedEngineSpec {
             runtime: install.runtime.clone(),
             entry: install.entry.clone(),
             working_directory: prepared.scratch.as_str().into(),
             generation: start.generation,
             account_epoch: start.account_epoch,
-            bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port)?,
+            bootstrap: self.bootstrap(start.purpose, &prepared, proxy_port, &models)?,
             package_manager_environment: PackageManagerEnvironment::default(),
-            credentials: CredentialsTable::default(),
+            credentials: self.credentials(models)?,
             fence_required: true,
             seatbelt_profile,
             fence_runtime,
@@ -523,5 +557,9 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         // The composition hands them over once.
         self.egress.set(egress).ok();
+    }
+
+    fn call_models_as(&self, account: Arc<AccountLink>) {
+        self.account.set(account).ok();
     }
 }

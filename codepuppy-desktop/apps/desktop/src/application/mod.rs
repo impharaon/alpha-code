@@ -32,7 +32,7 @@ use codepuppy_models::{
     RegistrationSource, Snapshot as ModelsSnapshot, preferred_model_ref,
 };
 use codepuppy_platform::web_surface::EpochWipeReport;
-use codepuppy_platform::{EgressProxyHost, ProxyFence, SecretSource};
+use codepuppy_platform::{ProxyFence, SecretSource};
 use codepuppy_session::{
     AttachmentRef, DomainError as SessionError, DraftKey, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport,
     PrefetchKey, PromptOrigin, PromptReceipt, ReconcileOutcome, SessionService, SessionTimeline,
@@ -68,6 +68,7 @@ use crate::bindings::status::{self as status_binding, StatusSummary};
 use crate::bindings::workspace::{self as workspace_binding, WorkspaceSources};
 use crate::commands::{CommandRoute, route as command_route};
 use crate::composition::account_link::AccountFactsSource;
+use crate::composition::egress::EngineEgress;
 use crate::composition::engine::{LazyEngine, SessionRead};
 use crate::composition::local::{
     DesktopMemory, DesktopWorkspaces, HostWorkspaces, LocalDirectoryApprovals, MemoryPortsBox, SharedClock,
@@ -341,6 +342,8 @@ enum HostJob {
 enum LaneName {
     Host,
     Prompt,
+    /// What is asked of a turn that runs: it never waits for a prompt on its way.
+    Control,
     Account,
     Cloud,
     Engine,
@@ -351,7 +354,17 @@ impl HostJob {
     /// local changes of the host lane.
     const fn lane(&self) -> LaneName {
         match self {
-            Self::Prompt { .. } | Self::Reconcile | Self::Control(_) => LaneName::Prompt,
+            // A transcript may start the engine first, as a prompt may, and is withdrawn after it.
+            Self::Prompt { .. }
+            | Self::Reconcile
+            | Self::Control(EngineControl::StartTranscript { .. } | EngineControl::CancelTranscript { .. }) => {
+                LaneName::Prompt
+            }
+            Self::Control(
+                EngineControl::Interrupt { .. }
+                | EngineControl::SetDelivery { .. }
+                | EngineControl::CancelQueued { .. },
+            ) => LaneName::Control,
             Self::Account => LaneName::Account,
             Self::Cloud => LaneName::Cloud,
             Self::SessionRead { .. } | Self::Registration => LaneName::Engine,
@@ -465,7 +478,7 @@ struct AccountScope {
     published_epoch: AccountEpoch,
     epoch_log: Vec<EpochPropagation>,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    egress: Option<Arc<EgressProxyHost>>,
+    egress: Option<Arc<EngineEgress>>,
 }
 
 /// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
@@ -572,6 +585,9 @@ struct HostCore {
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     prompts: SerialLane<HostOutcome, JobTicket>,
+    /// Stop, steer and the withdrawal of a queued follow-up run on this lane: a prompt that takes
+    /// long to be sent never holds up the stop of the turn that runs.
+    controls: SerialLane<HostOutcome, JobTicket>,
     /// Sign-ins and sign-outs run on this lane: the key store, the browser and the token endpoint
     /// answer when they do.
     accounts: SerialLane<HostOutcome, JobTicket>,
@@ -797,6 +813,7 @@ impl DesktopHost {
             settings_writer,
             tasks: SerialLane::start("codepuppy-host-worker", crate::runtime::DEFAULT_CAPACITY),
             prompts: SerialLane::start("codepuppy-prompt-worker", crate::runtime::DEFAULT_CAPACITY),
+            controls: SerialLane::start("codepuppy-control-worker", crate::runtime::DEFAULT_CAPACITY),
             accounts: SerialLane::start("codepuppy-account-worker", crate::runtime::DEFAULT_CAPACITY),
             clouds: SerialLane::start("codepuppy-cloud-worker", crate::runtime::DEFAULT_CAPACITY),
             engine_reads: SerialLane::start("codepuppy-engine-reader", crate::runtime::DEFAULT_CAPACITY),

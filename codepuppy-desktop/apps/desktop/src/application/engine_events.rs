@@ -45,6 +45,11 @@ impl EngineNews {
         self.wanted.len() + self.approvals.len() + usize::from(self.models_wanted)
     }
 
+    /// What this host shows of `session` is not certain: its history is due.
+    pub(super) fn read_again(&mut self, session: SessionId) {
+        self.wanted.insert(session);
+    }
+
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     pub(super) fn engine_replaced(&mut self) {
         self.approvals.clear();

@@ -12,11 +12,12 @@ use codepuppy_account::{
     AccessToken, AccountIdentity, DiscoveredEndpoints, Edition, IssuedCredentials, PkceExchange, PlatformPurposeScope,
     ProcessEndpointOverrides, SignInGrant, TokenPurpose,
 };
-use codepuppy_contracts::entities::{AccountEpoch, AccountId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, EngineGeneration};
 use codepuppy_contracts::layout::EngineStorageRoots;
 use codepuppy_contracts::ports::ManualClock;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_desktop::bindings::account::code_challenge;
+use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::{
     AccountEpochSink, AccountGateway, Composition, DesktopHost, GatewayError, HostConfig, LinkOutcome, WindowShell,
     compose_with_sealer,
@@ -24,7 +25,8 @@ use codepuppy_desktop::{
 use codepuppy_models::AccountFacts;
 use codepuppy_platform::web_surface::{BackendFailure, PartitionSpec, SurfacePlacement};
 use codepuppy_platform::{
-    EgressProxyHost, ManagedWebSurfaceCarrier, NativeWebViewBackend, SecretSource, SurfacePolicy, WebSurfaceHandle,
+    EgressProxyHost, ManagedWebSurfaceCarrier, NativeWebViewBackend, ProxyFence, SecretSource, SurfacePolicy,
+    WebSurfaceHandle,
 };
 use codepuppy_storage::{CredentialSealer, SealError};
 use codepuppy_ui::Locale;
@@ -216,7 +218,12 @@ pub fn start(composition: &Composition, gateway: &Arc<ScriptedGateway>, extras: 
     environment.secrets = Arc::new(CountingSecrets::default());
     environment.process_endpoints = extras.process;
     environment.web_surfaces = extras.web_surfaces.map(|carrier| carrier as Arc<dyn AccountEpochSink>);
-    environment.egress = extras.egress;
+    // An automation engine never starts in these tests.
+    let beside = || {
+        let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
+        Arc::new(EgressProxyHost::new(Box::new(CountingSecrets::default()), fence))
+    };
+    environment.egress = extras.egress.map(|proxy| Arc::new(EngineEgress::new(proxy, beside(), None)));
     environment.clock = extras.clock;
     composition.desktop_host(signed_out_config(), environment)
 }

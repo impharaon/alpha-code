@@ -23,7 +23,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
 use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend};
-use codepuppy_platform::{EgressProxyHost, OsSecretSource, PlatformError, SecretSource, SystemClock};
+use codepuppy_platform::{OsSecretSource, PlatformError, SecretSource, SystemClock};
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
 use codepuppy_storage::{
@@ -43,6 +43,7 @@ use crate::application::DesktopHost;
 use crate::bindings::account::{AccountGateway, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod egress;
 pub mod engine;
 pub mod local;
 pub mod managed_engine;
@@ -50,6 +51,7 @@ pub mod production;
 pub mod profiles;
 
 use self::account_link::AccountLink;
+use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
 use crate::runtime::RuntimeDiagnostics;
@@ -339,8 +341,8 @@ pub struct HostEnvironment {
     pub tier: EnvironmentTier,
     /// The web surface carrier whose wallet sessions belong to one account epoch.
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    /// The engine's egress proxy, fenced by account epoch and engine generation.
-    pub egress: Option<Arc<EgressProxyHost>>,
+    /// The engines' egress proxies, fenced by account epoch and engine generation.
+    pub egress: Option<Arc<EngineEgress>>,
     /// Registration facts standing in for this data root's engine models file (an engine replay);
     /// `None` reads the file.
     pub registration: Option<Box<dyn RegistrationSource>>,
@@ -444,7 +446,7 @@ pub(crate) struct HostParts {
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
-    pub egress: Option<Arc<EgressProxyHost>>,
+    pub egress: Option<Arc<EngineEgress>>,
     pub engine_generation: EngineGeneration,
     pub engine_control: Option<Arc<dyn EngineControlPort>>,
     pub approvals: Option<Arc<dyn ApprovalReplyPort>>,

@@ -399,6 +399,7 @@ impl Outside {
             http: self.http.clone(),
             browser: self.browser.clone(),
             engine: Some(self.engine.clone()),
+            egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
         }
     }

@@ -124,6 +124,7 @@ impl HostCore {
         match name {
             LaneName::Host => &mut self.tasks,
             LaneName::Prompt => &mut self.prompts,
+            LaneName::Control => &mut self.controls,
             LaneName::Account => &mut self.accounts,
             LaneName::Cloud => &mut self.clouds,
             LaneName::Engine => &mut self.engine_reads,
@@ -207,10 +208,7 @@ impl HostCore {
                 self.reconcile_ended(&tag, &key, &message_id, outcome);
                 None
             }
-            HostOutcome::Control { control, result } => {
-                self.server.controls.push((control, result));
-                result.err().map(HostError::from)
-            }
+            HostOutcome::Control { control, result } => self.control_ended(control, result, current),
             HostOutcome::Account(ended) => {
                 self.start.account_restored();
                 if let Err(error) = self.account_ended(ended) {
@@ -291,7 +289,8 @@ impl HostCore {
             // The prompt is as unconfirmed as before; it can be checked again.
             HostJob::Reconcile => {}
             HostJob::Control(control) => {
-                self.server.controls.push((control, Err(ControlFailure::Unconfirmed)));
+                let current = tag.fence == self.fence();
+                self.control_ended(control, Err(ControlFailure::Unconfirmed), current);
             }
             // What the account domain holds is what happened.
             HostJob::Account => self.publish_account(),
@@ -342,8 +341,10 @@ impl HostCore {
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
     pub(super) fn finish_all(&mut self) {
         self.finish_starting_sends();
-        let ended = self.prompts.finish();
-        self.absorb_jobs(ended);
+        for lane in [LaneName::Prompt, LaneName::Control] {
+            let ended = self.lane(lane).finish();
+            self.absorb_jobs(ended);
+        }
         self.finish_engine_reads();
         self.finish_jobs();
         self.finish_start();
@@ -411,7 +412,7 @@ impl DesktopHost {
         let ended = core.tasks.drain();
         let jobs = core.absorb_jobs(ended);
         let mut changed = settings | memory | jobs;
-        for lane in [LaneName::Prompt, LaneName::Account, LaneName::Cloud, LaneName::Engine] {
+        for lane in [LaneName::Prompt, LaneName::Control, LaneName::Account, LaneName::Cloud, LaneName::Engine] {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
@@ -442,7 +443,7 @@ impl DesktopHost {
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
         let core = self.core.borrow();
-        let lanes = [&core.tasks, &core.prompts, &core.accounts, &core.clouds, &core.engine_reads];
+        let lanes = [&core.tasks, &core.prompts, &core.controls, &core.accounts, &core.clouds, &core.engine_reads];
         let queued: usize = lanes.into_iter().map(SerialLane::pending).sum();
         queued + core.server.starting.len() + core.server.news.waiting()
     }

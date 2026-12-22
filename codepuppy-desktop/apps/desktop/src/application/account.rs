@@ -4,6 +4,8 @@
 //! start every change of the sign-in runs on the account lane, in the order it was asked for and
 //! after the stored sign-in was restored. Without one it runs where it was asked.
 
+use codepuppy_contracts::entities::EnginePurpose;
+
 use super::*;
 
 /// A change of the sign-in.
@@ -191,8 +193,8 @@ impl HostCore {
                 .as_ref()
                 .map(|sink| sink.account_epoch_changed(snapshot.epoch))
                 .unwrap_or_default();
-            let fence = ProxyFence { account_epoch: snapshot.epoch, engine_generation: self.server.engine_generation };
-            let revoked_tunnels = self.account.egress.as_ref().map_or(0, |egress| egress.advance_fence(fence).len());
+            let revoked_tunnels =
+                self.account.egress.as_ref().map_or(0, |egress| egress.account_changed(snapshot.epoch));
             self.account.published_epoch = snapshot.epoch;
             let models_epoch = self.models.snapshot().account_epoch;
             let fence = self.fence();
@@ -237,7 +239,8 @@ impl HostCore {
         let account_epoch = self.account.published_epoch;
         let proxy = ProxyFence { account_epoch, engine_generation: generation };
         if let Some(egress) = self.account.egress.as_ref() {
-            egress.advance_fence(proxy);
+            // A start that is further on already moved it.
+            egress.advance(EnginePurpose::Interactive, proxy);
         }
         let fence = self.fence();
         self.advance_approval_fence(fence);

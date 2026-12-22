@@ -28,7 +28,7 @@ impl HostCore {
             self.session.apply(SessionCommand::SetDraftModel { key: key.clone(), model, variant }).ok();
             self.session.apply(SessionCommand::SetDraftAgent { key, agent: left.agent }).ok();
             self.session.apply(SessionCommand::DiscardDraft { key: sent_from.clone() }).ok();
-            self.drain_session_effects();
+            self.drain_session_effects(None).ok();
         }
         self.generation += 1;
     }

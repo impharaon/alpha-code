@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, ServerOwner, SessionId, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InboxItemId, ServerOwner,
+    SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
@@ -33,10 +34,10 @@ use codepuppy_desktop::composition::engine::{
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
-use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure};
+use codepuppy_desktop::runtime::{AcquireError, ResourceKind, RuntimeDiagnostics, StartFailure, TaskSubmitError};
 use codepuppy_desktop::{
     CommandEngineActivator, CompositionProfile, DesktopHost, EngineActivatorPort, EngineLauncher, EngineRuntimePorts,
-    HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
+    HostError, HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
 use codepuppy_permissions::egress_cua::EgressDestination;
@@ -51,7 +52,7 @@ use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort};
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{Message, Node};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::ApprovalAnswer;
+use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
 use feature_models::FeatureAction as ModelsAction;
 use production::*;
 use support::*;
@@ -600,6 +601,75 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
     assert_eq!(cards(&host), Vec::<String>::new());
     let frame = host.runtime_diagnostics();
     assert_eq!((frame.frame().sync_network(), frame.frame().blocking_io()), (0, 0));
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once() {
+    let root = TempRoot::new("c4-controls", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    let engine = &outside.engine;
+    press_send(&host, window, "work");
+    host.flush_background();
+    let session = engine.prompts.submitted()[0].session_id.clone().unwrap();
+    let generation = engine.starts.lock().unwrap()[0].generation;
+    let running = ExecutionStatus::Running { turn_id: None };
+    let started = |seq| LiveEvent {
+        generation,
+        seq: EventSeq::new(seq),
+        event: TimelineEvent::ExecutionStarted { turn_id: None },
+    };
+    host.session_live_event(session.clone(), started(1));
+    assert_eq!(shown(&host, &session).1, Some(running.clone()));
+
+    // The follow-up is on its way for as long as the engine takes; the stop is not behind it.
+    let slow = engine.prompts.hold();
+    press_send(&host, window, "and then this");
+    slow.wait_entered(1);
+    host.conversation_action(window, ConversationAction::Stop).unwrap();
+    let stop = EngineControl::Interrupt { session: session.clone(), turn: None };
+    poll_until(&host, "the stop", |host| engine.controls.sent() == [stop.clone()] && host.engine_controls().len() == 1);
+    assert_eq!(host.engine_controls(), [(stop.clone(), Ok(()))]);
+    assert_eq!((slow.entered(), host.pending_background_jobs()), (1, 1), "the prompt is still being sent");
+    slow.open();
+    host.flush_background();
+
+    // An engine that does not answer controls fills the lane: the press that finds no room is told
+    // so at once, and a stop that could not leave can be pressed again.
+    host.session_live_event(session.clone(), started(2));
+    let stuck = engine.controls.hold();
+    let withdraw = |name: String| ConversationAction::CancelQueued(InboxItemId::new(name).unwrap());
+    let busy = Err(HostError::Busy(TaskSubmitError::QueueFull));
+    let taken = (0..200).take_while(|n| host.conversation_action(window, withdraw(format!("msg_{n}"))).is_ok()).count();
+    assert!((64..=65).contains(&taken), "the lane is bounded: {taken}");
+    stuck.wait_entered(1);
+    host.conversation_action(window, withdraw("msg_more".to_owned())).ok();
+    assert_eq!(host.conversation_action(window, withdraw("msg_late".to_owned())), busy);
+    assert_eq!(host.conversation_action(window, ConversationAction::Stop), busy);
+    assert_eq!(shown(&host, &session).1, Some(running.clone()), "nothing is being stopped");
+
+    // The engine answers again and refuses the stop: the window says why, and the turn is shown as
+    // the engine has it.
+    stuck.open();
+    host.flush_background();
+    assert_eq!(host.job_error(window), None);
+    engine.controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
+    let history = HistorySnapshot {
+        generation,
+        seq: EventSeq::new(9),
+        messages: Vec::new(),
+        execution: HistoryExecution::Running { turn_id: None },
+        inbox: Vec::new(),
+    };
+    engine.live.histories.lock().unwrap().insert(session.clone(), history);
+    host.conversation_action(window, ConversationAction::Stop).unwrap();
+    assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Stopping));
+    poll_until(&host, "the refusal", |host| host.job_error(window).is_some() && host.pending_background_jobs() == 0);
+    assert_eq!(host.job_error(window), Some(HostError::Control(ControlFailure::Refused)));
+    assert_eq!(shown(&host, &session).1, Some(running));
+    host.conversation_action(window, ConversationAction::Stop).unwrap();
+    host.flush_background();
+    assert_eq!(engine.controls.sent().iter().filter(|control| **control == stop).count(), 3);
 }
 
 #[test]

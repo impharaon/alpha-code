@@ -51,6 +51,7 @@ pub struct SerialLane<T: Send + 'static, M> {
     done: Receiver<T>,
     /// The metadata of every accepted item that has not ended yet, oldest first.
     accepted: VecDeque<M>,
+    capacity: usize,
 }
 
 impl<T: Send + 'static, M> SerialLane<T, M> {
@@ -71,7 +72,7 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
             Ok(handle) => (Some(jobs), Some(handle)),
             Err(_) => (None, None),
         };
-        SerialLane { jobs, thread, done, accepted: VecDeque::new() }
+        SerialLane { jobs, thread, done, accepted: VecDeque::new(), capacity }
     }
 
     /// Hands `work` to the worker and keeps `meta` until the work ends. Returns at once: the work is
@@ -89,6 +90,15 @@ impl<T: Send + 'static, M> SerialLane<T, M> {
                 Err(TaskSubmitError::WorkerStopped)
             }
         }
+    }
+
+    /// Whether the next submission is certain to be accepted, for a caller that changes something
+    /// before it has the work to hand over. Only this side submits, so nobody takes the room.
+    pub fn has_room(&self) -> Result<(), TaskSubmitError> {
+        if self.jobs.is_none() {
+            return Err(TaskSubmitError::WorkerStopped);
+        }
+        if self.accepted.len() < self.capacity { Ok(()) } else { Err(TaskSubmitError::QueueFull) }
     }
 
     /// The items that have ended by now, in submission order. Never waits.

@@ -38,6 +38,7 @@ use codepuppy_session::{
     ReconcileOutcome, send_prepared,
 };
 
+use super::egress::EngineEgress;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField};
 use crate::runtime::{
     AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
@@ -121,6 +122,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
     fn watch_losses(&self, _watcher: Arc<dyn EngineLossWatcher>) {}
+    /// Hands over the proxies its engines leave through, once, before the first start. An activator
+    /// that does not fence its engines has no use for them.
+    fn leave_through(&self, _egress: Arc<EngineEgress>) {}
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -833,25 +837,30 @@ impl PromptReconcilePort for LazyEngine {
 
 impl EngineControlPort for LazyEngine {
     /// A transcript of an attached file starts the engine. Everything else addresses work of an
-    /// engine that already runs: with none running there is nothing to stop or steer.
+    /// engine that already runs: with none running there is nothing to stop or steer, and none is
+    /// started for it.
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        let demand = match request {
-            EngineControl::StartTranscript { .. } => EngineDemand {
-                policy: ActivationPolicy::OnEvent,
-                reason: ActivationReason::Attachment,
-                ..EngineDemand::user("conversation.attachment")
-            },
+        let ask = |engine: &EngineRuntimePorts| engine.control.control(request);
+        let answer = match request {
+            EngineControl::StartTranscript { .. } => {
+                let demand = EngineDemand {
+                    policy: ActivationPolicy::OnEvent,
+                    reason: ActivationReason::Attachment,
+                    ..EngineDemand::user("conversation.attachment")
+                };
+                self.with_engine(demand, ask).ok()
+            }
             EngineControl::Interrupt { .. }
             | EngineControl::SetDelivery { .. }
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
-                if self.running_generation().is_none() {
-                    return Err(ControlFailure::EngineOffline);
-                }
-                EngineDemand::user("conversation.control")
+                let demand = EngineDemand::user("conversation.control");
+                self.running_generation()
+                    .and_then(|generation| self.join(generation, LeaseOwner::Application, demand))
+                    .and_then(|held| self.try_using(held, ask).ok())
             }
         };
-        self.with_engine(demand, |engine| engine.control.control(request)).unwrap_or(Err(ControlFailure::EngineOffline))
+        answer.unwrap_or(Err(ControlFailure::EngineOffline))
     }
 }
 

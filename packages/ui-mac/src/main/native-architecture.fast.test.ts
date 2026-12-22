@@ -1,20 +1,51 @@
 import { expect, test } from "bun:test"
-import { existsSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import architecture from "../../../../scripts/native-architecture/baseline/architecture.json"
+import capabilityWiring from "../../../../scripts/native-architecture/baseline/capability-wiring.json"
 import catalog from "../../../../scripts/native-architecture/baseline/contracts.json"
+import moduleStandards from "../../../../scripts/native-architecture/baseline/module-standards.json"
+import runtimeBenchmarks from "../../../../scripts/native-architecture/baseline/runtime-benchmarks.json"
+import runtimeComponents from "../../../../scripts/native-architecture/baseline/runtime-components.json"
+import runtimeResources from "../../../../scripts/native-architecture/baseline/runtime-resources.json"
+import runtimeTransitions from "../../../../scripts/native-architecture/baseline/runtime-transitions.json"
+import rustWorkspaces from "../../../../scripts/native-architecture/baseline/rust-workspaces.json"
+import lock from "../../../../scripts/native-architecture/baseline/source.lock.json"
+import { checkFoundation, type FoundationInputs } from "../../../../scripts/native-architecture/foundation"
 import {
+  analyzeModule,
+  analyzePort,
+  buildWorkspaceModel,
+  classifyChange,
+  type ImpactInputs,
+  readRevisionSources,
+  verifyWithCargoMetadata,
+} from "../../../../scripts/native-architecture/impact"
+import {
+  checkG5,
   checkManifests,
   checkPolicy,
   checkRepoManifestLocations,
+  collectG5Violations,
   readWorkspaceSources,
 } from "../../../../scripts/native-architecture/rules"
+import { names as snapshotNames, verifySnapshot } from "../../../../scripts/native-architecture/snapshot"
+import {
+  hasCommit,
+  readInventory,
+  type UpstreamInventory,
+  verifyUpstreamInventory,
+} from "../../../../scripts/native-architecture/upstream-inventory"
 import { layoutPaths } from "./user-data-layout"
 
 const rules = checkPolicy(architecture, catalog.contracts)
 const repoRoot = join(import.meta.dir, "../../../..")
 const realWorkspaceRoot = join(repoRoot, architecture.workspace)
 const crates = [...rules.layers.keys()]
+const inventory = readInventory()
+const manifestSources = { inventory, rustWorkspaces }
 
 function declarations(extra = "") {
   return new Map([
@@ -308,14 +339,16 @@ test("G4 R5, E5 & E6: lexer handles nested comments, field #[cfg(test)], grouped
 })
 
 test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adapter cycles are rejected", () => {
+  // Upstream manifests now pass only with the exact package the pinned tree declares at that path (ADR-061).
   expect(() =>
     checkRepoManifestLocations(
       [
-        { file: "packages/process-daemon/Cargo.toml", raw: '[package]\nname="process-daemon"' },
-        { file: "packages/desktop/Cargo.toml", raw: '[package]\nname="opencode-desktop"' },
+        { file: "packages/process-daemon/Cargo.toml", raw: '[package]\nname="opencode-pty"' },
+        { file: "packages/desktop/Cargo.toml", raw: '[workspace]\nmembers=["apps/*"]' },
       ],
       architecture.workspace,
       rules.layers,
+      manifestSources,
     ),
   ).not.toThrow()
 
@@ -324,6 +357,7 @@ test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adap
       [{ file: "rogue-rust/Cargo.toml", raw: '[package]\nname="innocent-helper"' }],
       architecture.workspace,
       rules.layers,
+      manifestSources,
     ),
   ).toThrow("G4 unregistered Cargo manifest")
 
@@ -332,6 +366,7 @@ test("G4: unregistered Cargo manifests outside allowed workspaces and layer/adap
       [{ file: "packages/process-daemon/sub/Cargo.toml", raw: '[package]\nname="codepuppy-sneaky"' }],
       architecture.workspace,
       rules.layers,
+      manifestSources,
     ),
   ).toThrow("G4 native package outside")
 
@@ -513,11 +548,30 @@ const mutations: Array<{ name: string; expected: string; apply: (tree: Tree) => 
           "\n",
       ),
   },
+  {
+    name: "G4 HC-03 engine-only library reached transitively through a domain",
+    expected:
+      "G4 HC-03 Cargo.lock: application member codepuppy-desktop transitively links engine-only opencode-ai via " +
+      "codepuppy-desktop -> codepuppy-settings -> engine-bridge -> opencode-ai",
+    apply: tree => {
+      const raw = tree.get("Cargo.lock") ?? ""
+      const entry = /(name = "codepuppy-settings"\nversion = "[^"]+"\ndependencies = \[\n)/
+      expect(entry.test(raw)).toBe(true)
+      return new Map(tree).set(
+        "Cargo.lock",
+        raw.replace(entry, '$1 "engine-bridge",\n') + engineBridgeLock,
+      )
+    },
+  },
 ]
+
+const engineBridgeLock =
+  '\n[[package]]\nname = "engine-bridge"\nversion = "0.1.0"\ndependencies = ["opencode-ai"]\n' +
+  '\n[[package]]\nname = "opencode-ai"\nversion = "0.1.0"\n'
 
 function proveGate(tree: Tree) {
   expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
-  expect(mutations.length).toBe(12)
+  expect(mutations.length).toBe(13)
   for (const mutation of mutations) {
     const mutated = mutation.apply(tree)
     expect(() => checkManifests(mutated, rules, { requireCompleteWorkspace: true }), mutation.name).toThrow(
@@ -559,3 +613,509 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))(
     proveGate(real)
   },
 )
+
+// ---------------------------------------------------------------------------------------------------------------
+// Design §6.8: the 12 locked inputs and their cross-checks.
+
+const baselineDir = join(repoRoot, "scripts/native-architecture/baseline")
+const foundation: FoundationInputs = {
+  moduleStandards,
+  capabilityWiring,
+  rustWorkspaces,
+  runtime: {
+    components: runtimeComponents,
+    resources: runtimeResources,
+    transitions: runtimeTransitions,
+    benchmarks: runtimeBenchmarks,
+  },
+}
+
+test("§6.8: all 12 architecture and runtime inputs are locked to one merged documentation commit", () => {
+  expect(snapshotNames.length).toBe(12)
+  expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
+  expect(lock.commit).toBe("ab984835e80f6cff7f22c6d07f23c4dca4b9aab9")
+  expect(verifySnapshot()).toBe(lock.commit)
+  for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json"]) {
+    const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
+    cpSync(baselineDir, copy, { recursive: true })
+    expect(verifySnapshot(copy)).toBe(lock.commit)
+    writeFileSync(join(copy, name), readFileSync(join(copy, name), "utf8") + " ")
+    expect(() => verifySnapshot(copy), name).toThrow("Refresh the locked snapshot instead of editing " + name)
+  }
+})
+
+test("§6.8: module standards, capability wiring, Rust workspace classes and runtime owners agree with architecture.json", () => {
+  expect(() => checkFoundation(architecture, foundation)).not.toThrow()
+  const cases: Array<[string, (inputs: FoundationInputs) => void]> = [
+    ["G4 desktop policy drift", inputs => { inputs.rustWorkspaces.classes.desktop.engineOnlyClosureRoots = "ui-feature-contract" }],
+    ["G4 desktop policy drift", inputs => { inputs.rustWorkspaces.classes.desktop.dependencyRules.pop() }],
+    ["G4 invalid engine-native candidate", inputs => {
+      inputs.rustWorkspaces.classes.engineNative.candidateManifest = "packages/elsewhere/Cargo.toml"
+    }],
+    ["G4 invalid engine-native candidate", inputs => { inputs.rustWorkspaces.classes.engineNative.desktopLink = true }],
+    ["G4 unverified upstream reference", inputs => { inputs.rustWorkspaces.classes.upstream.inventoryFrom = "hand-list" }],
+    ["G5 port Ports::commit_document provider codepuppy-platform may not serve codepuppy-settings", inputs => {
+      inputs.moduleStandards.portTargets.find(item => item.symbol === "Ports::commit_document")!.provider = "codepuppy-platform"
+    }],
+    ["G5 port AccountGateway consumer is not a domain: feature-account", inputs => {
+      inputs.moduleStandards.portTargets[0]!.consumer = "feature-account"
+    }],
+    ["G5 duplicate port target AccountGateway", inputs => {
+      inputs.moduleStandards.portTargets.push({ ...inputs.moduleStandards.portTargets[0]! })
+    }],
+    ["G5 unused port target", inputs => {
+      inputs.moduleStandards.portTargets.push({ symbol: "OrphanPort", consumer: "codepuppy-settings", provider: "codepuppy-storage" })
+    }],
+    ["G5 wiring coverage", inputs => {
+      inputs.capabilityWiring.capabilities = inputs.capabilityWiring.capabilities.filter(item => item.id !== "settings.save")
+    }],
+    ["G5 runtime component owner/resource settings", inputs => { inputs.runtime.components.components.settings.writer = "nobody" }],
+    ["G5 invalid draft input benchmarks", inputs => { inputs.runtime.benchmarks.version = 2 }],
+  ]
+  for (const [expected, mutate] of cases) {
+    const copy = structuredClone(foundation)
+    mutate(copy)
+    expect(() => checkFoundation(architecture, copy), expected).toThrow(expected)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// HC-03 / ADR-061: upstream manifest classification and the engine-only closure.
+
+const pinned = "anomalyco/opencode@" + architecture.pins.opencode
+const verifyInventory = (candidate: UpstreamInventory) => () =>
+  verifyUpstreamInventory(candidate, rustWorkspaces, architecture.pins, repoRoot)
+
+test("ADR-061: the committed upstream inventory follows pins.opencode and fails closed on drift", () => {
+  expect(inventory.revision).toBe(architecture.pins.opencode)
+  expect(inventory.candidateRoots).toEqual(rustWorkspaces.classes.upstream.candidateRoots)
+  expect(inventory.manifests.length).toBe(109)
+  expect(verifyInventory(inventory)()).toEqual({ crossVerified: hasCommit(repoRoot, architecture.pins.opencode) })
+  expect(verifyInventory({ ...inventory, revision: "0".repeat(40) })).toThrow("G4 upstream inventory was generated from")
+  expect(verifyInventory({ ...inventory, candidateRoots: inventory.candidateRoots.slice(0, 2) })).toThrow(
+    "G4 upstream inventory candidate roots drifted",
+  )
+  expect(
+    verifyInventory({ ...inventory, manifests: [...inventory.manifests, { path: "rogue/Cargo.toml", package: "rogue", blob: "0".repeat(40) }] }),
+  ).toThrow("G4 upstream inventory path outside candidate roots rogue/Cargo.toml")
+})
+
+test.if(hasCommit(repoRoot, architecture.pins.opencode))(
+  "ADR-061: a hand-edited inventory entry differs from the pinned git tree and fails closed",
+  () => {
+    for (const edit of [
+      (copy: UpstreamInventory) => { copy.manifests[1]!.package = "opencode-ai-renamed" },
+      (copy: UpstreamInventory) => { copy.manifests.pop() },
+      (copy: UpstreamInventory) => { copy.manifests[0]!.blob = "0".repeat(40) },
+    ]) {
+      const copy = structuredClone(inventory)
+      edit(copy)
+      expect(verifyInventory(copy)).toThrow("differs from the pinned git tree")
+    }
+  },
+)
+
+function upstreamManifest(entry: UpstreamInventory["manifests"][number]) {
+  return { file: entry.path, raw: entry.package ? `[package]\nname = "${entry.package}"\nversion = "0.0.0"` : "[workspace]\nmembers = []" }
+}
+
+function classify(entries: Array<{ file: string; raw: string }>, workspaces = rustWorkspaces) {
+  return () => checkRepoManifestLocations(entries, architecture.workspace, rules.layers, { inventory, rustWorkspaces: workspaces })
+}
+
+const pkg = (file: string, name: string) => [{ file, raw: `[package]\nname = "${name}"\nversion = "0.0.0"` }]
+
+// One or more fixtures per rust-workspaces.json negative case; each names the manifest and the package.
+const manifestNegatives: Record<string, Array<[Array<{ file: string; raw: string }>, string]>> = {
+  "unknown-manifest": [
+    [pkg("rogue-rust/Cargo.toml", "innocent-helper"),
+      "G4 unregistered Cargo manifest outside codepuppy-desktop: rogue-rust/Cargo.toml (package innocent-helper) is not in the pinned upstream inventory " + pinned],
+    // A candidate-root prefix is no longer enough: the exact path must be in the pinned tree.
+    [pkg("packages/ai-rs/crates/opencode-ai-extra/Cargo.toml", "opencode-ai-extra"),
+      "G4 unregistered Cargo manifest outside codepuppy-desktop: packages/ai-rs/crates/opencode-ai-extra/Cargo.toml (package opencode-ai-extra)"],
+    [[{ file: "packages/process-daemon/vendor/Cargo.toml", raw: "[workspace]\nmembers = []" }],
+      "G4 unregistered Cargo manifest outside codepuppy-desktop: packages/process-daemon/vendor/Cargo.toml (virtual workspace)"],
+  ],
+  "upstream-impersonation": [
+    [pkg("packages/process-daemon/Cargo.toml", "process-daemon"),
+      "G4 upstream impersonation: packages/process-daemon/Cargo.toml (package process-daemon) but pinned " + pinned + " declares package opencode-pty there"],
+    [pkg("packages/desktop/Cargo.toml", "opencode-desktop"),
+      "G4 upstream impersonation: packages/desktop/Cargo.toml (package opencode-desktop) but pinned " + pinned + " declares a virtual workspace there"],
+    [pkg("packages/sneaky/Cargo.toml", "opencode-ai"),
+      "G4 upstream impersonation: packages/sneaky/Cargo.toml (package opencode-ai) reuses an upstream package name that pinned " + pinned + " places at packages/ai-rs/crates/opencode-ai/Cargo.toml"],
+  ],
+  "escaped-desktop-member": [
+    [pkg("tools/settings/Cargo.toml", "feature-settings"),
+      "G4 native package outside codepuppy-desktop: tools/settings/Cargo.toml (package feature-settings) is an escaped desktop member"],
+    [pkg("packages/desktop/crates/codepuppy-storage/Cargo.toml", "codepuppy-storage"),
+      "G4 native package outside codepuppy-desktop: packages/desktop/crates/codepuppy-storage/Cargo.toml (package codepuppy-storage)"],
+  ],
+  "native-name-wrong-path": [
+    [pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
+      "G4 engine-native candidate crates/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered"],
+  ],
+  "unregistered-loader": [
+    [pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"),
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package codepuppy-engine-native) is not registered: rust-workspaces.json engineNative.registered=false"],
+    [pkg("packages/codepuppy-engine-native/Cargo.toml", "engine-loader"),
+      "G4 engine-native candidate packages/codepuppy-engine-native/Cargo.toml (package engine-loader) is not registered"],
+  ],
+}
+
+test("HC-03 / ADR-061: pinned upstream manifests pass; unknown, impersonated, escaped and engine-native manifests fail by name", () => {
+  expect(classify(inventory.manifests.map(upstreamManifest))).not.toThrow()
+  for (const [name, fixtures] of Object.entries(manifestNegatives)) {
+    for (const [entries, expected] of fixtures) expect(classify(entries), name).toThrow(expected)
+  }
+  // Registration alone is not an exemption: the pair must match and the loader/ownership checks must exist.
+  const registered = structuredClone(rustWorkspaces)
+  registered.classes.engineNative.registered = true
+  expect(classify(pkg("packages/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
+    "registration also requires the managed-engine loader and north-star-guard self-ownership checks",
+  )
+  expect(classify(pkg("crates/codepuppy-engine-native/Cargo.toml", "codepuppy-engine-native"), registered)).toThrow(
+    "does not match the registered pair codepuppy-engine-native @ packages/codepuppy-engine-native/Cargo.toml",
+  )
+})
+
+// A tree with one desktop member whose lockfile may reach opencode-ai through an intermediate crate.
+function singleMemberTree(name: string, lockDeps: string[], extraLock = engineBridgeLock) {
+  const dir = crateDir(name)
+  const binary = rules.layers.get(name) === "application"
+  return new Map([
+    ["Cargo.toml", '[workspace]\nmembers = ["apps/*", "features/*", "crates/*"]\n'],
+    [dir + "/Cargo.toml", `[package]\nname = "${name}"\nversion = "0.1.0"\n`],
+    [dir + (binary ? "/src/main.rs" : "/src/lib.rs"), binary ? "fn main() {}\n" : "pub fn ready() -> u8 {\n    1\n}\n"],
+    ["Cargo.lock", `version = 4\n\n[[package]]\nname = "${name}"\nversion = "0.1.0"\ndependencies = [${lockDeps.map(dep => `"${dep}"`).join(", ")}]\n` + extraLock],
+  ])
+}
+
+test("HC-03: engine-only libraries are rejected in the resolved closure of every one of the 23 desktop members", () => {
+  for (const name of crates) {
+    const layer = rules.layers.get(name)!
+    expect(() => checkManifests(singleMemberTree(name, []), rules), name).not.toThrow()
+    const expected = layer === "ui" || layer === "feature"
+      ? "G4 D2 Cargo.lock: " + name + " transitively depends on opencode-ai"
+      : layer === "contract"
+        ? "G4 D1 Cargo.lock: codepuppy-contracts transitively depends on opencode-ai"
+        : `G4 HC-03 Cargo.lock: ${layer} member ${name} transitively links engine-only opencode-ai via ${name} -> engine-bridge -> opencode-ai`
+    expect(() => checkManifests(singleMemberTree(name, ["engine-bridge"]), rules), name).toThrow(expected)
+  }
+  // desktop-model-dispatch: the application may not link the model SDK, directly or transitively.
+  expect(() => checkManifests(singleMemberTree("codepuppy-desktop", ["opencode-ai"]), rules)).toThrow(
+    "G4 HC-03 Cargo.lock: application member codepuppy-desktop transitively links engine-only opencode-ai via codepuppy-desktop -> opencode-ai",
+  )
+  // Only engine_process_only is global: the engine adapter may still reach opencode-kit.
+  expect(() =>
+    checkManifests(singleMemberTree("codepuppy-engine", ["opencode-kit"], '\n[[package]]\nname = "opencode-kit"\nversion = "0.1.0"\n'), rules),
+  ).not.toThrow()
+})
+
+test("HC-03: every rust-workspaces.json negative case has a failing fixture", () => {
+  const covered = new Set([...Object.keys(manifestNegatives), "transitive-engine-only-link", "desktop-model-dispatch"])
+  expect([...covered].sort()).toEqual([...rustWorkspaces.negativeCases].sort())
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// G5: public module APIs and responsibility boundaries.
+
+// A complete workspace whose public surfaces follow module-standards.json.
+function g5Workspace() {
+  const files = completeWorkspace()
+  for (const name of architecture.layers.domain) {
+    const own = moduleStandards.portTargets.filter(item => item.consumer === name)
+    const methods = own.filter(item => item.symbol.startsWith("Ports::")).map(item => `    fn ${item.symbol.slice(7)}(&self);`)
+    const traits = own.filter(item => !item.symbol.includes("::")).map(item => `pub trait ${item.symbol}: Send + Sync {}`)
+    files.set(crateDir(name) + "/src/lib.rs",
+      ["pub struct Snapshot;", "pub enum Command {}", "pub enum DomainError {}", "pub trait Ports: Send + Sync {", ...methods, "}", ...traits, ""].join("\n"))
+  }
+  for (const name of architecture.layers.feature) {
+    files.set(crateDir(name) + "/src/lib.rs", "pub struct ViewProps;\npub enum FeatureAction {}\npub fn view(_props: &ViewProps) -> u8 {\n    1\n}\n")
+  }
+  files.set("apps/desktop/src/lib.rs", "pub mod bindings;\n")
+  files.set("apps/desktop/src/bindings.rs", "pub mod account;\n")
+  files.set("apps/desktop/src/bindings/account.rs", "pub fn route() -> u8 {\n    1\n}\n")
+  return files
+}
+
+function edit(file: string, from: string, to: string) {
+  return (tree: Tree) => {
+    const raw = tree.get(file) ?? ""
+    expect(raw.includes(from), file + " contains " + from).toBe(true)
+    return new Map(tree).set(file, raw.replace(from, to))
+  }
+}
+
+const g5Mutations: Array<{ name: string; expected: string | RegExp; apply: (tree: Tree) => Tree }> = [
+  {
+    name: "domain without Ports",
+    expected: "G5 crates/codepuppy-cloud/src/lib.rs:1: domain codepuppy-cloud must export core role Ports as a trait",
+    apply: edit("crates/codepuppy-cloud/src/lib.rs", "pub trait Ports: Send + Sync {\n}", ""),
+  },
+  {
+    name: "domain importing another domain through an alias",
+    expected: /G5 crates\/codepuppy-settings\/src\/lib\.rs:\d+: domain codepuppy-settings imports domain codepuppy-models \(codepuppy_models\)/,
+    apply: appendSource("crates/codepuppy-settings/src/lib.rs", "use codepuppy_models as models;\npub fn peek(_: &models::Snapshot) {}"),
+  },
+  {
+    name: "competing port trait in the bindings",
+    expected: /G5 apps\/desktop\/src\/bindings\/account\.rs:\d+: codepuppy-desktop defines competing trait AccountGateway for port AccountGateway; the port belongs to codepuppy-account/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "pub trait AccountGateway: Send + Sync {}"),
+  },
+  {
+    name: "competing method-form port in the bindings",
+    expected: /codepuppy-desktop defines competing trait LocalSettingsStore for port Ports::commit_document/,
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "pub trait LocalSettingsStore {\n    fn commit_document(&self);\n}"),
+  },
+  {
+    name: "competing port trait in another domain's adapter",
+    expected: /codepuppy-storage defines competing trait CredentialSealer for port CredentialSealer/,
+    apply: appendSource("crates/codepuppy-storage/src/lib.rs", "pub trait CredentialSealer: Send + Sync {}"),
+  },
+  {
+    name: "port moved out of its consumer",
+    expected: "G5 crates/codepuppy-account/src/lib.rs:1: port AccountGateway must be a public trait defined by its consumer codepuppy-account",
+    apply: edit("crates/codepuppy-account/src/lib.rs", "pub trait AccountGateway: Send + Sync {}", ""),
+  },
+  {
+    name: "port kept private",
+    expected: "port CredentialSealer must be a public trait defined by its consumer codepuppy-account",
+    apply: edit("crates/codepuppy-account/src/lib.rs", "pub trait CredentialSealer", "trait CredentialSealer"),
+  },
+  {
+    name: "method-form port without its method",
+    expected: "port Ports::commit_document must be a public trait method defined by its consumer codepuppy-settings (found trait without commit_document)",
+    apply: edit("crates/codepuppy-settings/src/lib.rs", "    fn commit_document(&self);\n", ""),
+  },
+  {
+    name: "competing root view entry",
+    expected: /G5 features\/workspace\/src\/lib\.rs:\d+: feature feature-workspace exposes competing root view entry view_page/,
+    apply: appendSource("features/workspace/src/lib.rs", "pub fn view_page(_props: &ViewProps) -> u8 {\n    2\n}"),
+  },
+  {
+    name: "competing view entry re-exported from a private module",
+    expected: "feature feature-models exposes competing root view entry view_picker",
+    apply: appendSource("features/models/src/lib.rs", "mod picker {\n    pub fn view_picker() -> u8 {\n        3\n    }\n}\npub use picker::view_picker;"),
+  },
+  {
+    name: "feature without FeatureAction",
+    expected: "G5 features/settings/src/lib.rs:1: feature feature-settings must export FeatureAction",
+    apply: edit("features/settings/src/lib.rs", "pub enum FeatureAction {}\n", ""),
+  },
+  {
+    name: "wave struct in the application",
+    expected: /G5 apps\/desktop\/src\/lib\.rs:\d+: production identifier Wave3 organizes code by delivery wave/,
+    apply: appendSource("apps/desktop/src/lib.rs", "struct Wave3 {\n    count: u8,\n}"),
+  },
+  {
+    name: "wave field in the application",
+    expected: "production identifier wave2 organizes code by delivery wave",
+    apply: appendSource("apps/desktop/src/bindings/account.rs", "pub struct Host {\n    pub wave2: u8,\n}"),
+  },
+  {
+    name: "wave module path in the application",
+    expected: "G5 apps/desktop/src/wave1_host.rs: production module path carries a delivery wave name",
+    apply: tree => appendSource("apps/desktop/src/lib.rs", "mod wave1_host;")(tree).set("apps/desktop/src/wave1_host.rs", "pub fn run() {}\n"),
+  },
+]
+
+test("G5: a workspace following module-standards.json passes and every violation category fails at its location", () => {
+  const tree = g5Workspace()
+  expect(() => checkManifests(tree, rules, { requireCompleteWorkspace: true })).not.toThrow()
+  expect(checkG5(tree, rules, moduleStandards)).toEqual({ crates: 23 })
+  for (const mutation of g5Mutations) {
+    expect(() => checkG5(mutation.apply(tree), rules, moduleStandards), mutation.name).toThrow(mutation.expected)
+  }
+})
+
+test("G5: re-exported ports, private helpers, implementations and test-only wave names are not violations", () => {
+  const tree = [
+    edit("crates/codepuppy-account/src/lib.rs", "pub trait AccountGateway: Send + Sync {}",
+      "mod gateway {\n    pub trait AccountGateway: Send + Sync {}\n}\npub use gateway::AccountGateway;"),
+    appendSource("features/workspace/src/lib.rs", "fn view_row() -> u8 {\n    1\n}\npub(crate) fn view_cell() -> u8 {\n    view_row()\n}"),
+    appendSource("apps/desktop/src/bindings/account.rs",
+      "pub struct Store;\nimpl codepuppy_settings::Ports for Store {\n    fn commit_document(&self) {}\n}\n// Wave1 lives only in the delivery notes.\n" +
+        "#[cfg(test)]\nmod tests {\n    struct Wave1;\n}"),
+  ].reduce((current, apply) => apply(current), g5Workspace())
+  tree.set("tests/scenarios/wave1_journey.rs", "struct Wave1;\n")
+  expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
+})
+
+// The base of this branch, before the C1 host and C2 port convergence. Its violations are the known starting point.
+const PRE_CONVERGENCE = "792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b"
+
+test.if(hasCommit(repoRoot, PRE_CONVERGENCE))(
+  "G5: the pre-C1/C2 desktop revision yields exactly its known convergence violations",
+  () => {
+    const files = readRevisionSources(repoRoot, PRE_CONVERGENCE, architecture.workspace)
+    expect(() => checkManifests(files, rules, { requireCompleteWorkspace: true })).not.toThrow()
+    expect(collectG5Violations(files, rules, moduleStandards).map(item => item.message)).toEqual([
+      "G5 crates/codepuppy-automation/src/lib.rs:1: domain codepuppy-automation must export core role Ports as a trait",
+      "G5 crates/codepuppy-cloud/src/lib.rs:1: domain codepuppy-cloud must export core role Ports as a trait",
+      "G5 crates/codepuppy-account/src/lib.rs:1: port AccountGateway must be a public trait defined by its consumer codepuppy-account",
+      "G5 apps/desktop/src/bindings/account.rs:37: codepuppy-desktop defines competing trait AccountGateway for port AccountGateway; the port belongs to codepuppy-account and is provided by codepuppy-platform",
+      "G5 crates/codepuppy-account/src/lib.rs:1: port CredentialSealer must be a public trait defined by its consumer codepuppy-account",
+      "G5 crates/codepuppy-storage/src/account_store.rs:53: codepuppy-storage defines competing trait CredentialSealer for port CredentialSealer; the port belongs to codepuppy-account and is provided by codepuppy-platform",
+      "G5 crates/codepuppy-session/src/lib.rs:1: port EngineControlPort must be a public trait defined by its consumer codepuppy-session",
+      "G5 apps/desktop/src/bindings/conversation.rs:71: codepuppy-desktop defines competing trait EngineControlPort for port EngineControlPort; the port belongs to codepuppy-session and is provided by codepuppy-engine",
+      "G5 crates/codepuppy-permissions/src/lib.rs:1: port ApprovalReplyPort must be a public trait defined by its consumer codepuppy-permissions",
+      "G5 apps/desktop/src/bindings/conversation.rs:76: codepuppy-desktop defines competing trait ApprovalReplyPort for port ApprovalReplyPort; the port belongs to codepuppy-permissions and is provided by codepuppy-engine",
+      "G5 crates/codepuppy-preview/src/lib.rs:1: port PreviewReadPort (proposed) must be a public trait defined by its consumer codepuppy-preview",
+      "G5 features/models/src/picker.rs:263: feature feature-models exposes competing root view entry view_picker; compose it behind the single view(&ViewProps)",
+      "G5 features/models/src/lib.rs:117: feature feature-models exposes competing root view entry view_with_picker; compose it behind the single view(&ViewProps)",
+      "G5 features/settings/src/full.rs:1190: feature feature-settings exposes competing root view entry view_full; compose it behind the single view(&ViewProps)",
+      "G5 features/workspace/src/lib.rs:370: feature feature-workspace exposes competing root view entry view_page; compose it behind the single view(&ViewProps)",
+      "G5 apps/desktop/src/shell.rs:293: production identifier Wave1 organizes code by delivery wave; organize by use case instead",
+      "G5 apps/desktop/src/shell.rs:356: production identifier Wave2 organizes code by delivery wave; organize by use case instead",
+      "G5 apps/desktop/src/shell.rs:464: production identifier WindowWave2 organizes code by delivery wave; organize by use case instead",
+      "G5 apps/desktop/src/shell.rs:499: production identifier wave2 organizes code by delivery wave; organize by use case instead",
+      "G5 apps/desktop/src/shell.rs:534: production identifier wave1 organizes code by delivery wave; organize by use case instead",
+    ])
+  },
+)
+
+// ---------------------------------------------------------------------------------------------------------------
+// AC-15/20/22: automatic impact analysis on the settings write port (codepuppy_settings::Ports::commit_document).
+
+const impactInputs: ImpactInputs = {
+  policy: architecture,
+  contracts: catalog.contracts,
+  moduleStandards,
+  capabilityWiring,
+  snapshot: lock.commit,
+}
+const SETTINGS_PORT = "codepuppy-settings::Ports::commit_document"
+const hasRealWorkspace = existsSync(join(realWorkspaceRoot, "Cargo.toml"))
+// One read of the real tree shared by the impact tests; each mutation works on its own copy.
+let realTree: Tree | undefined
+const realSources = () => (realTree ??= readWorkspaceSources(realWorkspaceRoot))
+
+test.if(hasRealWorkspace)("impact: a public signature change of the settings write port derives its full reach from source and Cargo", () => {
+  const model = buildWorkspaceModel(realSources(), impactInputs)
+  expect(["verified", "unavailable"]).toContain(verifyWithCargoMetadata(model, realWorkspaceRoot))
+  const impact = analyzePort(model, SETTINGS_PORT)
+  expect(impact.definition).toMatchObject({ package: "codepuppy-settings", kind: "trait", definesMember: true })
+  expect(impact.definition!.at.file).toBe("crates/codepuppy-settings/src/lib.rs")
+  expect(impact.consumer.target).toBe("codepuppy-settings")
+  expect(impact.consumer.observed.map(item => item.package)).toContain("codepuppy-settings")
+  expect(impact.provider.target).toBe("codepuppy-storage")
+  expect(impact.provider.observed.map(item => item.package)).toEqual(["codepuppy-storage"])
+  expect(impact.implementers).toContainEqual(expect.objectContaining({ package: "codepuppy-desktop", role: "composition" }))
+  expect(impact.allowed.dependencies).toEqual(["codepuppy-contracts"])
+  expect([...impact.allowed.dependents].sort()).toEqual(["codepuppy-desktop", "codepuppy-engine", "codepuppy-storage"])
+  expect(impact.contracts.map(item => item.name).sort()).toEqual(["SettingsWriteResult", "UserSettingsV1"])
+  expect(impact.basis.capabilities).toEqual([
+    { id: "settings.save", feature: "feature-settings", adapters: ["codepuppy-storage"], criteria: ["AC-04", "AC-05"] },
+  ])
+  expect(impact.basis.portTarget).toEqual({ symbol: "Ports::commit_document", consumer: "codepuppy-settings", provider: "codepuppy-storage" })
+  const targets = impact.tests.map(item => item.target)
+  for (const expected of ["codepuppy-settings", "codepuppy-storage", "settings_golden", "storage_durability", "multi_window_settings", "port_swap"]) {
+    expect(targets).toContain(expected)
+  }
+  for (const unrelated of ["t00_baseline", "channel_isolation", "wave1_engine_security"]) expect(targets).not.toContain(unrelated)
+  expect(impact.tests.find(item => item.target === "settings_golden")?.reasons).toEqual(["names contract UserSettingsV1"])
+  expect(impact.fallback).toContain("cargo test -p codepuppy-settings")
+  expect(impact.difference).toEqual([])
+  expect(Object.keys(impact.views["port-ownership"])).toEqual(moduleStandards.derivedViews["port-ownership"])
+  expect(Object.keys(impact.views["test-impact"])).toEqual(moduleStandards.derivedViews["test-impact"])
+})
+
+test.if(hasRealWorkspace)("impact: a consumer added in source appears at once; the stale registry target cannot mask it", () => {
+  const files = realSources()
+  const before = analyzePort(buildWorkspaceModel(files, impactInputs), SETTINGS_PORT)
+  expect(before.consumer.observed.map(item => item.package)).not.toContain("codepuppy-engine")
+  const added = appendSource("crates/codepuppy-engine/src/lib.rs", "mod settings_probe;")(files)
+  added.set("crates/codepuppy-engine/src/settings_probe.rs",
+    "use codepuppy_settings::Ports;\n\npub fn probe(ports: &dyn Ports) -> bool {\n    ports.commit_document(b\"{}\").is_ok()\n}\n")
+  const after = analyzePort(buildWorkspaceModel(added, impactInputs), SETTINGS_PORT)
+  expect(after.consumer.observed).toContainEqual(expect.objectContaining({
+    package: "codepuppy-engine",
+    at: expect.arrayContaining([{ file: "crates/codepuppy-engine/src/settings_probe.rs", line: 4 }]),
+  }))
+  expect(moduleStandards.portTargets.find(item => item.symbol === "Ports::commit_document")?.consumer).toBe("codepuppy-settings")
+  expect(after.difference).toContainEqual({
+    kind: "consumer-not-targeted",
+    detail: "codepuppy-engine consumes Ports::commit_document but module-standards.json names only codepuppy-settings; the registry cannot mask it",
+  })
+  expect(after.views["test-impact"].consumers).toContain("codepuppy-engine")
+})
+
+// Merges the private `sha256` helper module into `document`: no public item, manifest edge or contract changes.
+function mergePrivateHelper(tree: Tree) {
+  return [
+    edit("crates/codepuppy-settings/src/lib.rs", "mod sha256;\n", ""),
+    edit("crates/codepuppy-settings/src/document.rs", "use crate::sha256::revision_of;\n",
+      "/// Opaque `s1:` revision token over `bytes`.\npub fn revision_of(bytes: &[u8]) -> codepuppy_contracts::primitives::RevisionToken {\n" +
+        "    codepuppy_contracts::primitives::RevisionToken::of_bytes(bytes)\n}\n"),
+    edit("crates/codepuppy-settings/src/capability.rs", "use crate::sha256::revision_of;", "use crate::document::revision_of;"),
+    edit("crates/codepuppy-settings/src/service.rs", "use crate::sha256::revision_of;", "use crate::document::revision_of;"),
+    edit("crates/codepuppy-settings/src/service/tests.rs", "crate::sha256::revision_of", "crate::document::revision_of"),
+    (current: Tree) => {
+      const next = new Map(current)
+      expect(next.delete("crates/codepuppy-settings/src/sha256.rs")).toBe(true)
+      return next
+    },
+  ].reduce((current, apply) => apply(current), tree)
+}
+
+test.if(hasRealWorkspace)("impact: a private reorganization needs only local crate tests and no architecture decision", () => {
+  const before = realSources()
+  const change = classifyChange(before, mergePrivateHelper(before), impactInputs)
+  expect(change).toMatchObject({
+    kind: "private-reorganization",
+    architectureDecisionRequired: false,
+    decisions: [],
+    registryUpdates: [],
+    review: [],
+    crates: ["codepuppy-settings"],
+    publicChanges: [],
+    graphChanges: [],
+    fallback: ["cargo test -p codepuppy-settings"],
+  })
+  expect(change.tests.map(item => item.command)).toEqual(["cargo test -p codepuppy-settings --lib"])
+})
+
+test.if(hasRealWorkspace)("impact: a re-export, a signature change, a new edge or a removed port is never classified as private", () => {
+  const before = realSources()
+  const leaked = classifyChange(before,
+    edit("crates/codepuppy-settings/src/lib.rs", "pub use merge::rebase;", "pub use merge::rebase;\npub use document::revision_of;")(mergePrivateHelper(before)),
+    impactInputs)
+  expect(leaked.kind).toBe("public-api-change")
+  expect(leaked.publicChanges).toContainEqual(expect.objectContaining({ crate: "codepuppy-settings", key: "revision_of", change: "added" }))
+
+  const signature = classifyChange(before, edit("crates/codepuppy-settings/src/lib.rs",
+    "fn commit_document(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;",
+    "fn commit_document(&self, bytes: &[u8], expected: RevisionToken) -> Result<(), MutationFailure<StorageFailure>>;")(before), impactInputs)
+  expect(signature).toMatchObject({ kind: "public-api-change", architectureDecisionRequired: false, review: ["consumers", "error-branches", "golden-samples"] })
+  expect(signature.publicChanges).toContainEqual(expect.objectContaining({ crate: "codepuppy-settings", key: "Ports", change: "changed" }))
+  expect(signature.portImpacts.map(item => item.symbol)).toEqual([SETTINGS_PORT])
+  expect(signature.tests.map(item => item.target)).toEqual(expect.arrayContaining(["codepuppy-storage", "settings_golden", "port_swap"]))
+
+  const edge = classifyChange(before, addDependency("crates/codepuppy-settings/Cargo.toml", "codepuppy-models = { workspace = true }")(before), impactInputs)
+  expect(edge).toMatchObject({ kind: "dependency-change", architectureDecisionRequired: true })
+  expect(edge.graphChanges).toEqual(["codepuppy-settings added dependency normal:codepuppy-models"])
+
+  const removed = classifyChange(before, edit("crates/codepuppy-settings/src/lib.rs", "pub trait Ports: Send + Sync {", "pub trait SettingsPorts: Send + Sync {")(before), impactInputs)
+  expect(removed.architectureDecisionRequired).toBe(true)
+  expect(removed.registryUpdates).toContain("module-standards.json portTargets Ports::commit_document")
+})
+
+test.if(hasRealWorkspace)("impact: the module index for codepuppy-settings is derived from policy, Cargo and source", () => {
+  const index = analyzeModule(buildWorkspaceModel(realSources(), impactInputs), "codepuppy-settings")
+  expect(Object.keys(index)).toEqual(moduleStandards.derivedViews["module-index"])
+  expect(index).toMatchObject({ module: "codepuppy-settings", layer: "domain" })
+  expect(index.owns).toEqual(["writer:settings-merge", "writer:capability-edits"])
+  expect(index.dependencies.allowedInternal).toEqual(["codepuppy-contracts"])
+  expect(index.ports.defines).toEqual([{ symbol: "Ports::commit_document", consumer: "codepuppy-settings", provider: "codepuppy-storage", exported: true }])
+  expect(index.forbidden).toContain("crate:opencode-ai")
+  expect(index.tests.map(item => item.target)).toContain("codepuppy-settings")
+})
+
+test.if(hasRealWorkspace)("impact: the CLI answers the minimal settings port query with derived, non-empty output", () => {
+  const run = spawnSync(process.execPath, [join(repoRoot, "scripts/native-architecture/impact.ts"), "--port", SETTINGS_PORT], { encoding: "utf8" })
+  expect(run.status).toBe(0)
+  const output = JSON.parse(run.stdout)
+  expect(output.symbol).toBe(SETTINGS_PORT)
+  expect(output.revision.snapshot).toBe(lock.commit)
+  expect(output.tests.length).toBeGreaterThan(0)
+})

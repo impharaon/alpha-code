@@ -263,6 +263,25 @@ impl HostCore {
         props
     }
 
+    /// What a press on the workspace page of `window` asks for, by the page it was made on. Rows that
+    /// another window or a listing moved since are not the ones pressed, and a page of a folder the
+    /// window has left asks for nothing in the one it is in: only its tab is the window's own.
+    fn workspace_press(&self, window: WindowId, intent: UiIntent) -> Result<Option<WorkspaceAction>, HostError> {
+        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        if !state.links_ready {
+            // Without a first frame there is no drawn page: the call itself is about the live one.
+            return Ok(feature_workspace::intent_action(&self.workspace_page_props(window, state), intent));
+        }
+        let presented = || state.presented.as_ref().and_then(|presented| presented.workspace.as_ref());
+        let Some(drawn) = state.workspace_on_screen.as_ref().or_else(presented) else { return Ok(None) };
+        let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
+        // Typed text is the window's alone, up to the last key.
+        let typed = state.workspace_folder_input.clone();
+        let props = feature_workspace::ViewProps { typed, ..drawn.props.clone() };
+        let action = feature_workspace::intent_action(&props, intent);
+        Ok(action.filter(|action| stays || matches!(action, WorkspaceAction::SelectTab(_))))
+    }
+
     /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
     /// (`None` is the new-chat slot). Leaving a workspace detaches the window from it; the drafts it
     /// left behind stay with their own keys, and the preview pane follows the window into its new
@@ -609,6 +628,9 @@ impl HostCore {
     /// Takes what the terminals wrote since the last frame and looks at the folder of every window
     /// that shows the workspace page for the first time. Returns whether a page changed.
     pub(super) fn poll_workspaces(&mut self) -> bool {
+        for state in self.windows.values_mut() {
+            state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
+        }
         for window in self.windows.ids() {
             let shown = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Workspace);
             let Some(workspace) = shown.and_then(|state| state.chat.as_ref()).map(|chat| chat.workspace.clone()) else {
@@ -794,13 +816,9 @@ impl DesktopHost {
         std::mem::take(&mut self.core.borrow_mut().previews.effects)
     }
 
-    /// A press on the workspace page.
+    /// A press on the workspace page as `window` drew it.
     pub fn workspace_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
-            let core = self.core.borrow();
-            let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_workspace::intent_action(&core.workspace_page_props(window, state), intent)
-        };
+        let action = self.core.borrow().workspace_press(window, intent)?;
         match action {
             Some(action) => self.workspace_action(window, action),
             None => Ok(()),
@@ -1207,6 +1225,126 @@ mod tests {
         assert!(host.workspaces_snapshot().open.is_empty() && host.core.borrow().workspace.facts.is_empty());
         let next = host.open_window(Surface::Workspace).window();
         assert_eq!(host.chat(next), None, "a folder closed everywhere is not opened again by itself");
+    }
+
+    /// Presses `key` on the page the window shows, without waiting for what is on its way: the next
+    /// frame polls and draws that first, and only then hands on the press.
+    fn press_as_drawn(rt: &mut Runtime<WindowShell>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn change_button(entry: usize, part: &str) -> String {
+        codepuppy_ui::action_list_key(feature_workspace::CHANGES_KEY, entry, part)
+    }
+
+    #[test]
+    fn a_row_acts_on_the_file_its_window_drew_whatever_another_window_did_since() {
+        let folder = Folder::repository("two-windows", &[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+        folder.put("a.txt", "a changed\n");
+        folder.put("b.txt", "b changed\n");
+        let host = real_host(Some(&folder), |_| {});
+        let open = || {
+            let shell = host.open_window(Surface::Workspace);
+            let window = shell.window();
+            let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
+            draw(&mut rt);
+            press(&mut rt, "workspace/tab-changes");
+            assert_eq!(changes(&host, window), ["a.txt", "b.txt"]);
+            (window, rt)
+        };
+        let ((first, mut one), (_, mut two)) = (open(), open());
+        draw(&mut one);
+
+        press(&mut two, &change_button(0, "stage"));
+        assert_eq!(changes(&host, first), ["b.txt"], "the other window's stage landed for both");
+        // The first window still shows a.txt in its first row and b.txt in its second.
+        press_as_drawn(&mut one, &change_button(0, "revert"));
+        host.flush_background();
+        assert_eq!(folder.read("b.txt"), "b changed\n", "a press on a.txt never puts b.txt back");
+        assert_eq!(folder.read("a.txt"), "a changed\n", "what was staged is what is there");
+
+        // Once drawn again, the first row is b.txt and the same press means it.
+        draw(&mut one);
+        press(&mut one, &change_button(0, "revert"));
+        assert_eq!((folder.read("b.txt").as_str(), changes(&host, first)), ("b\n", Vec::new()));
+        assert_eq!(host.job_error(first), None);
+
+        // The same for the rows of the file tree.
+        press(&mut one, "workspace/tab-files");
+        folder.remove("a.txt");
+        press(&mut two, "workspace/tab-files");
+        assert_eq!(files(&host, first), ["b.txt", "c.txt"]);
+        press_as_drawn(&mut one, &format!("{}#1", feature_workspace::FILE_OPTION_KEY));
+        host.flush_background();
+        assert_eq!(shown_text(&host, first).as_deref(), Some("b\n"));
+    }
+
+    #[test]
+    fn a_press_on_the_folder_a_window_has_left_changes_nothing_in_the_one_it_is_in() {
+        let left = Folder::repository("left", &[("same.txt", "old\n")]);
+        let entered = Folder::repository("entered", &[("same.txt", "old\n")]);
+        for folder in [&left, &entered] {
+            folder.put("same.txt", "changed\n");
+        }
+        let host = real_host(Some(&left), |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
+        let go_to = |folder: &Folder| {
+            let path = folder.0.to_str().unwrap().to_owned();
+            host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
+            // Once for the folder and once for the look at it.
+            for _ in 0..2 {
+                host.flush_background();
+                host.poll_background();
+            }
+        };
+        let (revert, stage) = (change_button(0, "revert"), change_button(0, "stage"));
+        for key in [revert.as_str(), &stage, &change_button(0, "open"), "workspace/terminal-new", "workspace/close"] {
+            go_to(&left);
+            host.workspace_action(window, WorkspaceAction::SelectTab(WorkspaceTab::Changes)).unwrap();
+            draw(&mut rt);
+            go_to(&entered);
+            assert_eq!(changes(&host, window), ["same.txt"], "the entered folder has a file of the same name");
+            press_as_drawn(&mut rt, key);
+            host.flush_background();
+            assert_eq!([&left, &entered].map(|folder| folder.read("same.txt")), ["changed\n", "changed\n"], "{key}");
+            assert_eq!(changes(&host, window), ["same.txt"], "{key} staged nothing");
+            assert_eq!(host.chat(window).unwrap().directory, entered.directory(), "{key}");
+            assert!(
+                host.window_leases(window).is_empty()
+                    && host.preview_pane(window).is_none_or(|pane| pane.history.is_empty())
+            );
+        }
+
+        // Its tab is the window's own, and drawn again the rows act again.
+        go_to(&left);
+        draw(&mut rt);
+        go_to(&entered);
+        press_as_drawn(&mut rt, "workspace/tab-files");
+        assert_eq!(props(&host, window).tab, WorkspaceTab::Files);
+        press(&mut rt, "workspace/tab-changes");
+        press(&mut rt, &revert);
+        assert_eq!([&left, &entered].map(|folder| folder.read("same.txt")), ["changed\n", "old\n"]);
+    }
+
+    #[test]
+    fn what_was_typed_since_the_last_frame_is_what_a_press_opens() {
+        let folder = Folder::new("typed", &[]);
+        let host = real_host(None, |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        type_text(&mut rt, "/nowhere");
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input =
+            folder.0.to_str().unwrap().to_owned();
+        press_as_drawn(&mut rt, "workspace/open-folder");
+        host.flush_background();
+        assert_eq!(host.chat(window).unwrap().directory, folder.directory());
     }
 
     #[test]

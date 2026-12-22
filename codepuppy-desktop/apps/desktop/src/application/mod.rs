@@ -93,12 +93,14 @@ use self::approval_desk::{
 };
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::{HostAbort, HostApply};
+use self::cloud::CloudHost;
 use self::engine_events::EngineNews;
 use self::engine_use::StartingSend;
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use self::settings_writer::{SettingsWriter, WriteDone, WriteJob};
-use self::startup::{HeldSend, StagedStart};
+use self::sidecar_answers::AnswerNotes;
+use self::startup::{ExtensionsRestore, HeldSend, StagedStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
 
 mod account;
@@ -121,11 +123,13 @@ pub(crate) mod memory_worker;
 mod models;
 mod settings;
 pub(crate) mod settings_writer;
+mod sidecar_answers;
 pub mod startup;
 mod window;
 mod workspace;
 
 pub(crate) use frame::{Frame, OpenFrame};
+pub use sidecar_answers::{AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -245,19 +249,6 @@ struct AccountHost {
     /// The public nonce of the pending sign-in, for the short code the page shows.
     pending_nonce: Option<String>,
     unreadable: Vec<LayoutKey>,
-}
-
-/// The cloud domain of a host and its connection.
-struct CloudHost {
-    /// `None` until the pending runs are read.
-    service: Option<Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>>,
-    storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
-    transport: Option<Arc<dyn codepuppy_cloud::CloudTransportPort>>,
-    limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
-    consents: codepuppy_cloud::UploadConsentLedger,
-    recovery: Option<codepuppy_cloud::RecoveryReport>,
-    /// Where the transport finds the files a request uploads.
-    uploads: Arc<UploadShelf>,
 }
 
 /// The account epoch the cloud domain fences its runs with.
@@ -589,6 +580,8 @@ struct ExtensionsScope {
     host: Arc<Mutex<ExtensionsHost>>,
     /// The installed packages after the last change, for pages and readers.
     view: ExtensionsView,
+    /// Opens the ledger of a staged start, for the host or for an engine that asks first.
+    restore: Arc<ExtensionsRestore>,
     /// Opens the ledger again after a data clear.
     source: PackagesLedgerSource,
     runtime_snapshot: ExtensionRuntimeSnapshotStore,
@@ -686,7 +679,9 @@ struct HostCore {
     approvals: ApprovalHost,
     extensions: ExtensionsScope,
     automation: AutomationScope,
-    cloud: CloudHost,
+    cloud: Arc<CloudHost>,
+    /// What engines were told that a page may show.
+    answered: Arc<AnswerNotes>,
     previews: PreviewScope,
     /// What the installed packages offer, for sends.
     capabilities: CapabilityCache,
@@ -843,25 +838,30 @@ impl DesktopHost {
         // ones republished; unfinished automation and cloud runs are reconciled read-only, never
         // resent.
         let extensions = ExtensionsHost::open(packages, runtime_snapshot.clone(), engine_generation, clock.as_ref());
+        let extensions_restore = ExtensionsRestore {
+            due: Mutex::new(staged),
+            source: packages_source.clone(),
+            snapshot: runtime_snapshot.clone(),
+            generation: engine_generation,
+            clock: Arc::clone(&clock),
+        };
         let mut automations = AutomationHost::unread(automations, automation_engine, engine);
         if !staged {
             automations.restore(ids.as_ref(), clock.as_ref());
         }
         let automation_view = automations.view();
-        let mut cloud = CloudHost {
-            service: None,
+        let cloud = Arc::new(CloudHost {
             storage: cloud_state,
             transport: cloud_transport,
             limits: codepuppy_cloud::CheckedLimits::locked(),
-            consents: codepuppy_cloud::UploadConsentLedger::new(),
-            recovery: None,
             uploads,
-        };
+            account: account_scope.host.as_ref().map(|host| (Arc::clone(&host.service), Arc::clone(&host.gateway))),
+            ids: Arc::clone(&ids),
+            clock: Arc::clone(&clock),
+            held: Mutex::default(),
+        });
         if !staged {
-            let restore = cloud.restore(Arc::clone(&ids), Arc::clone(&clock), start_epoch);
-            let (service, recovery) = restore();
-            cloud.service = Some(service);
-            cloud.recovery = recovery;
+            cloud.restored(cloud.restore(start_epoch)());
         }
         let start_fence = EpochFence { account_epoch: start_epoch, engine_generation, workspace_id: None };
         let desk = ApprovalDesk::new(start_fence, Some(approval_journal.clone()));
@@ -926,12 +926,14 @@ impl DesktopHost {
             extensions: ExtensionsScope {
                 view: extensions.view(),
                 host: Arc::new(Mutex::new(extensions)),
+                restore: Arc::new(extensions_restore),
                 source: packages_source,
                 runtime_snapshot,
                 swept: None,
             },
             automation: AutomationScope { host: Arc::new(Mutex::new(automations)), view: automation_view },
             cloud,
+            answered: Arc::default(),
             previews: PreviewScope {
                 service: codepuppy_preview::PreviewService::new(start_epoch, engine_generation),
                 authority: preview_authority,

@@ -412,9 +412,7 @@ impl HostCore {
             host.view()
         };
         self.automation.view = view;
-        self.cloud.service = Some(codepuppy_cloud::CloudJobService::load(self.cloud.storage.as_ref()));
-        self.cloud.consents = codepuppy_cloud::UploadConsentLedger::new();
-        self.cloud.recovery = None;
+        self.cloud.reset();
         // Workspace and preview: facts, local listings and open previews go.
         self.workspace.facts.clear();
         // Reads and views asked for before the clear are dropped; the closes below are kept so the

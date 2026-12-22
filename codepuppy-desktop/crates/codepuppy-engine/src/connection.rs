@@ -8,13 +8,13 @@
 //! Ending a connection only closes this side's sockets. An external server is never asked to stop
 //! and never signalled; a managed one is stopped by the supervisor of its process.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, ServerConnectionKey, ServerEndpoint,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerConnectionKey, ServerEndpoint,
     ServerOwner, SessionId, WslPathMapping,
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
@@ -115,6 +115,8 @@ struct Connection {
     projector: Arc<Mutex<EventProjector>>,
     subscription: EngineSubscription,
     phase: Mutex<ConnectionPhase>,
+    /// The prompts of automation runs the engine was told to stop.
+    stopped: Mutex<BTreeSet<MessageId>>,
 }
 
 /// A shared handle of one connection; the ports are implemented on it.
@@ -152,6 +154,7 @@ impl EngineConnectionHandle {
                 default_directory: spec.default_directory,
                 projector,
                 phase: Mutex::new(ConnectionPhase::Open),
+                stopped: Mutex::default(),
             }),
         })
     }
@@ -199,6 +202,14 @@ impl EngineConnectionHandle {
 
     pub(crate) fn projector(&self) -> &Mutex<EventProjector> {
         &self.inner.projector
+    }
+
+    pub(crate) fn run_was_stopped(&self, message: &MessageId) {
+        lock(&self.inner.stopped).insert(message.clone());
+    }
+
+    pub(crate) fn was_stopped(&self, message: &MessageId) -> bool {
+        lock(&self.inner.stopped).contains(message)
     }
 
     /// Sends one request once. The client refuses it when this connection is ending.

@@ -1,14 +1,10 @@
 //! Approval use cases: the desk takes engine requests and decides presses on the background lane. The
-//! connections the egress proxy holds get their cards here, and a running engine its answers about
-//! writing outside the workspace.
+//! connections the egress proxy holds get their cards here.
 
-use codepuppy_engine::sidecar_wire::{
-    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteScopeReply, WriteScopeRequest,
-};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 
-use super::approval_desk::{ApprovalAsker, ComputerUse, EgressDesk, SidecarWrites, WriteFence};
+use super::approval_desk::{ApprovalAsker, ComputerUse, EgressDesk};
 use super::*;
 
 impl HostCore {
@@ -302,29 +298,6 @@ impl DesktopHost {
     /// Asks about the connections `egress` holds in the chats on screen.
     pub fn serve_egress(&self, egress: Arc<EgressDesk>) {
         self.core.borrow().desk().serve_egress(egress);
-    }
-
-    /// What answers a running engine about writing outside its workspace, for the threads that serve it.
-    pub fn sidecar_writes(&self) -> SidecarWrites {
-        SidecarWrites::new(Arc::clone(&self.core.borrow().approvals.protected))
-    }
-
-    /// Whether the engine that runs under `fence` may write the path it asks about.
-    pub fn answer_sidecar_write_probe(
-        &self,
-        probe: &WorkspaceWriteProbe,
-        fence: Option<&WriteFence>,
-    ) -> WorkspaceWriteProbeReply {
-        self.sidecar_writes().write_probe(probe, fence)
-    }
-
-    /// What it takes for the engine that runs under `fence` to write each path it asks about.
-    pub fn answer_sidecar_write_scope(
-        &self,
-        request: &WriteScopeRequest,
-        fence: Option<&WriteFence>,
-    ) -> WriteScopeReply {
-        self.sidecar_writes().write_scope(request, fence)
     }
 
     /// The engine asked for approval of a tool call in `session`. The card shows these facts, in a

@@ -32,6 +32,8 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 /// How long the schedule leaves the engine alone after it could not work with it. Shorter than what
 /// still counts as on time, so a slot survives an engine that starts at the second attempt.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How often the cloud is asked about the jobs a run waits for.
+pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -78,6 +80,10 @@ struct Watched {
     followed: Option<MonotonicInstant>,
     /// When the schedule last failed.
     failed: Option<MonotonicInstant>,
+    /// The cloud is being asked about the jobs runs wait for.
+    asking: bool,
+    /// When it was last asked.
+    asked: Option<MonotonicInstant>,
 }
 
 impl ScheduleWatch {
@@ -113,6 +119,21 @@ impl Drop for ScheduleTurn {
     fn drop(&mut self) {
         self.0.watched().under_way = false;
     }
+}
+
+/// One question to the cloud about the jobs runs wait for, on its way. The next one waits until this
+/// is dropped.
+pub(crate) struct CloudTurn(Arc<ScheduleWatch>);
+
+impl Drop for CloudTurn {
+    fn drop(&mut self) {
+        self.0.watched().asking = false;
+    }
+}
+
+/// Whether `pause` is over since then.
+fn rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duration) -> bool {
+    since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
 }
 
 /// The automation domain of one data root.
@@ -284,6 +305,25 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.record_cloud_job(session, report, ctx).map(|_| ()))
     }
 
+    /// Records how far a cloud job is, for every run that started it. A job no run started changes
+    /// nothing.
+    pub(crate) fn record_cloud_progress(
+        &mut self,
+        report: &LinkedCloudJob,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| {
+            for run in service.snapshot().runs {
+                let Some(linked) = run.cloud_jobs.iter().find(|linked| linked.job == report.job) else { continue };
+                // A report that does not count the steps leaves those counted before.
+                let report = LinkedCloudJob { steps: report.steps.or(linked.steps), ..report.clone() };
+                service.record_cloud_job(&run.staged.session_id, report, ctx)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The engine a run held may be reclaimed once the run is over, however it ended.
     fn release_ended(&self) {
         let (Some(on_demand), Ok(service)) = (&self.on_demand, &self.service) else { return };
@@ -379,15 +419,13 @@ impl AutomationView {
             watched.followed = None;
             watched.failed = None;
         }
-        let rested = |since: Option<MonotonicInstant>, pause: Duration| {
-            since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
-        };
-        if watched.under_way || !rested(watched.failed, RETRY_AFTER) {
+        if watched.under_way || !rested(now, watched.failed, RETRY_AFTER) {
             return None;
         }
         let due = service.due_at(clock.now_utc());
         // A slot that finds a run active needs to know whether that run has ended meanwhile.
-        let look_up = service.has_unfinished() && (due != DueWork::Nothing || rested(watched.followed, FOLLOW_EVERY));
+        let look_up =
+            service.has_unfinished() && (due != DueWork::Nothing || rested(now, watched.followed, FOLLOW_EVERY));
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,
             _ if look_up => ScheduleNeed::LookUp,
@@ -396,5 +434,21 @@ impl AutomationView {
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
+    }
+
+    /// The cloud jobs unfinished runs wait for.
+    pub(crate) fn awaited_cloud_jobs(&self) -> Vec<CloudJobId> {
+        self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.awaited_cloud_jobs().cloned().collect())
+    }
+
+    /// The next question to the cloud about them, unless one is on its way or was asked a moment ago.
+    pub(crate) fn take_cloud_turn(&self, clock: &dyn ClockPort) -> Option<CloudTurn> {
+        let now = clock.monotonic();
+        let mut watched = self.watch.watched();
+        if watched.asking || !rested(now, watched.asked, CLOUD_EVERY) {
+            return None;
+        }
+        (watched.asking, watched.asked) = (true, Some(now));
+        Some(CloudTurn(Arc::clone(&self.watch)))
     }
 }

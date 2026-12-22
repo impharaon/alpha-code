@@ -949,7 +949,9 @@ pub struct HubStatusRequest {
     pub directory: String,
     #[serde(default)]
     pub package_id: Option<String>,
-    #[serde(default)]
+    /// Which kind of component to report on. On the pipe `kind` is the envelope's and names the
+    /// message, so a filter the engine asked for does not arrive and it is told about every kind.
+    #[serde(skip)]
     pub kind: Option<String>,
 }
 
@@ -1465,7 +1467,7 @@ impl UnattendedLedger {
 
 // ── Family 3: connector launch and pinned files ─────────────────────────────────────────────
 
-/// Logical key of a pinned file in the bundle manifest.
+/// Logical key of a pinned file in the bundle manifest, such as `speech-model/any/silero-vad`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PinnedFileKey(String);
@@ -1477,7 +1479,8 @@ impl PinnedFileKey {
             return Err(IdError::Empty);
         }
         let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@');
-        if !value.chars().all(allowed) || value.starts_with('.') {
+        let named = |part: &str| !part.is_empty() && !part.starts_with('.') && part.chars().all(allowed);
+        if !value.split('/').all(named) {
             return Err(IdError::Malformed);
         }
         Ok(Self(value))

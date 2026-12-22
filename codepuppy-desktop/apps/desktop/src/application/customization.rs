@@ -6,13 +6,8 @@
 //! without holding the extensions host, and the host lane checks and commits what came back. The
 //! window says it is loading until the last step, and every step's failure is named there.
 
-use codepuppy_contracts::entities::{EngineGeneration, InstallScope};
+use codepuppy_contracts::entities::InstallScope;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_engine::sidecar_wire::{
-    HostCodeBeginReply, HostCodeBeginRequest, HostCodeSettleReply, HostCodeSettleRequest, HubInstallSubjectReply,
-    HubInstallSubjectRequest, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, NativeFileSyncReply,
-    ProjectConfigSections, ProjectConfigViewReply, ProjectConfigViewRequest,
-};
 use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_storage::PackagesDbError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
@@ -64,7 +59,7 @@ fn refused(error: CustomizationError) -> HostError {
 /// The least time between two looks at the idle connectors.
 const SWEEP_NANOS: u64 = 1_000_000_000;
 
-const fn language(locale: Locale) -> &'static str {
+pub(super) const fn language(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => "zh",
         Locale::EnUs => "en",
@@ -516,65 +511,6 @@ impl DesktopHost {
         self.core.borrow_mut().reclaim_idle_connectors();
     }
 
-    /// The extensions host itself, for the engine's desk, which answers off the UI thread. Pages show
-    /// what was changed through it after the next change made through this host.
-    pub fn extensions_handle(&self) -> Arc<Mutex<ExtensionsHost>> {
-        Arc::clone(&self.core.borrow().extensions.host)
-    }
-
-    /// Answers which of a project's own configuration `sections` the engine may load.
-    pub fn answer_sidecar_project_config_view(
-        &self,
-        request: &ProjectConfigViewRequest,
-        sections: ProjectConfigSections,
-    ) -> ProjectConfigViewReply {
-        self.core.borrow_mut().extensions_inline(|host, _| host.project_config_view(&request.directory, sections))
-    }
-
-    /// Answers whether the engine of `generation` may load a package's host code now.
-    pub fn answer_sidecar_host_code_begin(
-        &self,
-        generation: EngineGeneration,
-        request: &HostCodeBeginRequest,
-    ) -> HostCodeBeginReply {
-        self.core
-            .borrow_mut()
-            .extensions_inline(|host, clock| host.host_code_begin(generation, request, clock.now_utc()))
-    }
-
-    /// Takes how a host-code load ended.
-    pub fn answer_sidecar_host_code_settle(
-        &self,
-        generation: EngineGeneration,
-        request: &HostCodeSettleRequest,
-    ) -> HostCodeSettleReply {
-        self.core.borrow_mut().extensions_inline(|host, clock| host.host_code_settle(generation, request, clock))
-    }
-
-    /// Answers what is installed and installable at a project.
-    pub fn answer_sidecar_hub_view(&self, request: &HubViewRequest) -> HubViewReply {
-        let mut core = self.core.borrow_mut();
-        let language = language(core.locale);
-        core.extensions_inline(|host, _| host.hub_view(request, language))
-    }
-
-    /// Answers how the packages that apply at a project stand.
-    pub fn answer_sidecar_hub_status(&self, request: &HubStatusRequest) -> HubStatusReply {
-        let mut core = self.core.borrow_mut();
-        let language = language(core.locale);
-        core.extensions_inline(|host, _| host.hub_status(request, language))
-    }
-
-    /// Answers what an install card is about.
-    pub fn answer_sidecar_hub_install_subject(&self, request: &HubInstallSubjectRequest) -> HubInstallSubjectReply {
-        self.core.borrow_mut().extensions_inline(|host, _| host.hub_install_subject(request))
-    }
-
-    /// Answers a report of native files a package was made from.
-    pub fn answer_sidecar_package_source(&self) -> NativeFileSyncReply {
-        self.core.borrow_mut().extensions_inline(|host, _| host.package_source())
-    }
-
     /// Installs (or updates) one package in a single ledger transaction, after every change queued
     /// before it. Never from a press handler.
     pub fn install_package(&self, install: &codepuppy_storage::packages_db::PackageInstall) -> Result<(), HostError> {
@@ -647,7 +583,12 @@ mod tests {
     use codepuppy_contracts::ports::ManualClock;
     use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
     use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
-    use codepuppy_engine::sidecar_wire::{HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId};
+    use codepuppy_engine::sidecar_wire::{
+        HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
+        HostCodeSettleReply, HostCodeSettleRequest, HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest,
+        ProjectConfigViewRequest,
+    };
+    use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
     use codepuppy_extensions::catalog_trust::{BUILTIN_CATALOG_KEY, TrustRoot};
     use codepuppy_extensions::connection::{
@@ -657,7 +598,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::{CrashReport, TripReason};
+    use codepuppy_extensions::supervisor::TripReason;
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
         CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, HttpVerb, SystemClock, TransportFailure,
@@ -672,7 +613,7 @@ mod tests {
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
     };
-    use crate::composition::{Composition, PlatformWriteHardening};
+    use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
     const NOW: i64 = 1_765_000_000_000;
@@ -1318,7 +1259,7 @@ mod tests {
 
         // Two ask at once: they share the one start.
         let window = rt.state.window();
-        let extensions = host(&rt).extensions_handle();
+        let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
         let asked: Vec<_> =
             (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, window, None).unwrap()).collect();
         let asking: Vec<_> = asked.into_iter().map(|test| std::thread::spawn(move || test.run())).collect();
@@ -1331,6 +1272,16 @@ mod tests {
 
         let rt = desk.start();
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::PendingReload), "nor after a restart");
+    }
+
+    /// The engine that asks the host in these tests.
+    fn engine() -> AskingEngine {
+        AskingEngine { generation: GENERATION, account_epoch: AccountEpoch::new(1), fence: None }
+    }
+
+    /// What the host answers that engine.
+    fn ask(rt: &Runtime<WindowShell>, asked: SidecarInbound) -> HostReply {
+        host(rt).sidecar_answers().answer(&engine(), &asked).expect("the host answers")
     }
 
     /// The kernel's conversion of `obra/superpowers`: a skill and an engine plugin module.
@@ -1390,14 +1341,18 @@ mod tests {
         import(&mut rt);
         // Agreeing covers the definition that was shown, not one that took its place.
         let other = Sha256Digest::hash_bytes(b"another definition");
-        let refused = host(&rt).extensions_handle().lock().unwrap().allow_consent(window, &other).err();
+        let refused = host(&rt).core.borrow().extensions_host().allow_consent(window, &other).err();
         assert_eq!((refused, state(&rt, &key)), (Some(CustomizationError::ConsentChanged), None));
         press(&mut rt, "customization/consent-allow");
         assert_eq!((self::error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::PendingReload)));
         assert_eq!(plugin_entry(&desk, &key)["enabled"], json!(true));
 
-        let begin = |rt: &Runtime<WindowShell>, request: &HostCodeBeginRequest| {
-            host(rt).answer_sidecar_host_code_begin(GENERATION, request)
+        let begin = |rt: &Runtime<WindowShell>, request: &HostCodeBeginRequest| match ask(
+            rt,
+            SidecarInbound::HostCodeBegin(request.clone()),
+        ) {
+            HostReply::HostCodeBegin(reply) => reply,
+            other => panic!("{other:?}"),
         };
         let load = load_request(&desk, &key);
         let swapped = HostCodeDigest::Pinned { runtime_digest: other };
@@ -1405,24 +1360,26 @@ mod tests {
             begin(&rt, &HostCodeBeginRequest { digest: swapped, ..load.clone() }),
             HostCodeBeginReply::Refused(HostCodeError::IntegrityMismatch)
         );
-        // Each time the plugin loads, and then takes the engine down with it.
+        // Each time the plugin loads in a new engine, and then takes that one down with it.
         for crash in 1..=2 {
             assert_ne!(status(&rt), says(Message::CustomizationQuarantined), "before crash {crash}");
-            let HostCodeBeginReply::Admitted(attempt) = begin(&rt, &load) else { panic!("crash {crash}") };
+            let engine = AskingEngine { generation: EngineGeneration::new(10 + crash), ..engine() };
+            let answers = host(&rt).sidecar_answers();
+            let admitted = answers.answer(&engine, &SidecarInbound::HostCodeBegin(load.clone()));
+            let Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(attempt))) = admitted else {
+                panic!("crash {crash}: {admitted:?}")
+            };
             let settled = HostCodeSettleRequest {
                 request_id: load.request_id.clone(),
                 attempt_id: attempt.clone(),
                 outcome: HostCodeOutcome::SetupComplete,
             };
-            assert!(host(&rt).answer_sidecar_host_code_settle(GENERATION, &settled).ok);
-            host(&rt).report_host_code_crash(&CrashReport {
-                generation: GENERATION,
-                attempt: Some(attempt),
-                reason: TripReason::SidecarUnexpectedExit,
-            });
+            let settled = answers.answer(&engine, &SidecarInbound::HostCodeSettle(settled));
+            assert_eq!(settled, Some(HostReply::HostCodeSettle(HostCodeSettleReply { ok: true })));
+            answers.engine_broke(engine.generation, TripReason::SidecarUnexpectedExit);
             desk.clock.advance_millis(1_000);
+            settle(&mut rt);
         }
-        settle(&mut rt);
         assert!(matches!(state(&rt, &key), Some(PackageRuntimeState::Quarantined(_))));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(true));
         assert_eq!(begin(&rt, &load), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
@@ -1450,7 +1407,10 @@ mod tests {
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationProjectTrust)));
         let trusted = |rt: &Runtime<WindowShell>, directory: &CanonicalDirectory| {
             let request = ProjectConfigViewRequest { directory: directory.clone() };
-            host(rt).answer_sidecar_project_config_view(&request, ProjectConfigSections::default()).trusted()
+            match ask(rt, SidecarInbound::ProjectConfigView(request)) {
+                HostReply::ProjectConfigView(view) => view.trusted(),
+                other => panic!("{other:?}"),
+            }
         };
         assert!(!trusted(&rt, &directory));
 
@@ -1469,13 +1429,16 @@ mod tests {
         let directory = String::from("/tmp/cp-hub-project");
         let rows = |rt: &Runtime<WindowShell>| {
             let request = HubViewRequest { directory: directory.clone(), session_id: None, agent: None, query: None };
-            let HubViewReply::View { view } = host(rt).answer_sidecar_hub_view(&request) else { panic!("no view") };
+            let HostReply::HubView(HubViewReply::View { view }) = ask(rt, SidecarInbound::HubView(request)) else {
+                panic!("no view")
+            };
             let rows = view.rows.into_iter().map(|row| (row.display_name, row.installed, row.enabled));
             (rows.collect::<Vec<_>>(), view.warnings.len())
         };
         let items = |rt: &Runtime<WindowShell>| {
             let request = HubStatusRequest { directory: directory.clone(), package_id: None, kind: None };
-            let HubStatusReply::Items { items } = host(rt).answer_sidecar_hub_status(&request) else {
+            let HostReply::HubStatus(HubStatusReply::Items { items }) = ask(rt, SidecarInbound::HubStatus(request))
+            else {
                 panic!("no items")
             };
             items.into_iter().map(|item| (item.state, item.actions)).collect::<Vec<_>>()
@@ -1492,5 +1455,40 @@ mod tests {
         press(&mut rt, "customization/detail-authorize");
         let authorized = items(&rt);
         assert_ne!(authorized[0].0, "needs_auth");
+    }
+
+    /// A start opens the ledger only after its first frame. An engine that runs before that is not
+    /// told that nothing is installed.
+    #[test]
+    fn an_engine_that_asks_before_the_ledger_is_open_is_answered_from_it() {
+        let desk = Desk::new("asks-first");
+        let offer = Offer::connector(false);
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        install_connector(&mut rt);
+        let shown = state(&rt, &offer.key());
+        assert!(shown.is_some());
+        drop(rt);
+
+        let mut environment = HostEnvironment::system(|_| None);
+        environment.clock = Arc::<ManualClock>::clone(&desk.clock);
+        environment.engine_generation = GENERATION;
+        environment.start = StartOrder::AfterFirstFrame;
+        let config = crate::bootstrap::launch_config(Some(Path::new("/tmp/cp-hub-project"))).unwrap();
+        let host = desk.compose().desktop_host(config, environment);
+        let known = || host.package_state(&offer.key().id, &offer.key().scope);
+        assert_eq!(known(), None, "the ledger is still closed");
+
+        let request = HubStatusRequest { directory: String::from("/tmp/cp-hub-project"), package_id: None, kind: None };
+        let answered = host.sidecar_answers().answer(&engine(), &SidecarInbound::HubStatus(request));
+        let Some(HostReply::HubStatus(HubStatusReply::Items { items })) = answered else { panic!("{answered:?}") };
+        assert_eq!(items.len(), 1);
+
+        // The start itself goes on as if nobody had asked.
+        let mut rt = host.open_window(Surface::Customization).headless((960.0, 4000.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        host.schedule_l2_restore();
+        settle(&mut rt);
+        assert_eq!(known(), shown);
     }
 }

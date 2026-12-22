@@ -27,6 +27,30 @@ use super::*;
 /// The pending runs as read, and what their read-only reconciliation found.
 type RestoredCloud = (Result<CloudJobService, CloudError>, Option<codepuppy_cloud::RecoveryReport>);
 
+/// The cloud domain of a host and its connection. The host's thread and the threads that answer
+/// engines share it.
+pub(super) struct CloudHost {
+    pub(super) storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    pub(super) transport: Option<Arc<dyn CloudTransportPort>>,
+    pub(super) limits: Result<codepuppy_cloud::CheckedLimits, codepuppy_cloud::LimitsViolation>,
+    /// Where the transport finds the files a request uploads.
+    pub(super) uploads: Arc<UploadShelf>,
+    /// `None` in a build without an account domain.
+    pub(super) account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
+    pub(super) ids: Arc<dyn IdMintPort>,
+    pub(super) clock: Arc<dyn ClockPort>,
+    pub(super) held: Mutex<CloudHeld>,
+}
+
+/// What the start restores and the user changes.
+#[derive(Default)]
+pub(super) struct CloudHeld {
+    /// `None` until the pending runs are read.
+    service: Option<Result<CloudJobService, CloudError>>,
+    consents: codepuppy_cloud::UploadConsentLedger,
+    recovery: Option<codepuppy_cloud::RecoveryReport>,
+}
+
 /// The account epoch as it is right now, on whichever thread asks.
 enum LiveEpoch {
     Account(Arc<AccountService>),
@@ -106,7 +130,7 @@ impl CloudTransportPort for AccountLine {
 }
 
 /// What cloud work runs with, away from the host.
-struct CloudDesk {
+pub(super) struct CloudDesk {
     jobs: CloudJobService,
     line: AccountLine,
     storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
@@ -152,6 +176,13 @@ impl CloudDesk {
         })
     }
 
+    /// Whether the credentials the desk was taken with are not the account's any more.
+    fn credentials_moved(&self) -> bool {
+        let Some((service, _)) = &self.line.account else { return false };
+        let now = service.snapshot();
+        now.epoch != self.line.epoch || Some(now.credential_generation) != self.credentials
+    }
+
     fn account_status(&self) -> Result<AccountStatusV1, CloudError> {
         let call = CloudToolCall::new(FirstPartyCloudTool::AccountStatus, Vec::new());
         match self.send(&call)? {
@@ -164,21 +195,33 @@ impl CloudDesk {
         }
     }
 
+    /// Asks the cloud about `jobs`, and returns what it said. One that fails does not keep the others
+    /// from being asked; the first failure is reported.
+    pub(super) fn follow_jobs(&self, jobs: &[CloudJobId]) -> (Result<(), CloudError>, Vec<JobStatus>) {
+        let (mut followed, mut heard) = (Ok(()), Vec::new());
+        for job in jobs {
+            match self.run(|runs, planner, ctx| runs.query(job, planner, ctx)) {
+                Ok(status) => heard.push(status),
+                Err(error) => followed = followed.and(Err(error)),
+            }
+        }
+        (followed, heard)
+    }
+
     /// Looks up every run whose outcome is unknown and asks about every job that may still run.
-    /// Nothing is sent again. One that fails does not keep the others from being asked; the first
-    /// failure is reported.
-    fn follow_runs(&self) -> Result<(), CloudError> {
-        self.run(|jobs, planner, ctx| {
-            let epoch = self.line.epoch;
-            let mut followed = Ok(());
-            for request in jobs.unknown(epoch) {
-                followed = followed.and(jobs.reconcile(&request, ctx).map(|_| ()));
+    /// Nothing is sent again.
+    fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
+        let looked_up = self.run(|jobs, _, ctx| {
+            let mut looked_up = Ok(());
+            for request in jobs.unknown(self.line.epoch) {
+                looked_up = looked_up.and(jobs.reconcile(&request, ctx).map(|_| ()));
             }
-            for job in jobs.pollable(epoch).iter().filter_map(codepuppy_cloud::PendingRun::job) {
-                followed = followed.and(jobs.query(job, planner, ctx).map(|_| ()));
-            }
-            followed
-        })
+            looked_up
+        });
+        let running = self.jobs.pollable(self.line.epoch);
+        let running: Vec<CloudJobId> = running.iter().filter_map(codepuppy_cloud::PendingRun::job).cloned().collect();
+        let (followed, heard) = self.follow_jobs(&running);
+        (looked_up.and(followed), heard)
     }
 }
 
@@ -212,15 +255,15 @@ impl<T> Drop for Answer<T> {
 }
 
 impl CloudHost {
+    fn held(&self) -> MutexGuard<'_, CloudHeld> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The work that reads the pending runs and, with a transport, reconciles them read-only under
     /// `epoch`. Nothing is sent again.
-    pub(super) fn restore(
-        &self,
-        ids: Arc<dyn IdMintPort>,
-        clock: Arc<dyn ClockPort>,
-        epoch: AccountEpoch,
-    ) -> impl FnOnce() -> RestoredCloud + Send + use<> {
+    pub(super) fn restore(&self, epoch: AccountEpoch) -> impl FnOnce() -> RestoredCloud + Send + use<> {
         let (storage, transport) = (Arc::clone(&self.storage), self.transport.clone());
+        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
         move || {
             let service = CloudJobService::load(storage.as_ref());
             let recovery = match (service.as_ref(), transport) {
@@ -240,16 +283,140 @@ impl CloudHost {
         }
     }
 
-    fn read(&self) -> Option<&CloudJobService> {
-        self.service.as_ref().and_then(|service| service.as_ref().ok())
+    /// Takes what [`Self::restore`] read into use.
+    pub(super) fn restored(&self, (service, recovery): RestoredCloud) {
+        let mut held = self.held();
+        held.service = Some(service);
+        held.recovery = recovery;
+    }
+
+    /// Reads the (now empty) ledger of a cleared data root again. No consent survives.
+    pub(super) fn reset(&self) {
+        let service = Some(CloudJobService::load(self.storage.as_ref()));
+        *self.held() = CloudHeld { service, ..CloudHeld::default() };
+    }
+
+    /// An upload consent belongs to the account that gave it.
+    pub(super) fn retain_consents(&self, epoch: AccountEpoch) {
+        self.held().consents.retain_epoch(epoch);
+    }
+
+    /// Whether the runs are still to be read from disk.
+    fn is_unread(&self) -> bool {
+        self.held().service.is_none()
+    }
+
+    /// A handle to the runs; `None` while they are not read, or cannot be.
+    pub(super) fn read(&self) -> Option<CloudJobService> {
+        self.held().service.as_ref()?.as_ref().ok().cloned()
     }
 
     /// The runs as they were read, or why they cannot be used.
     fn readable(&self) -> Result<CloudJobService, HostError> {
-        match &self.service {
+        match &self.held().service {
             None => Err(HostError::CloudOffline),
             Some(Ok(service)) => Ok(service.clone()),
             Some(Err(error)) => Err(HostError::Cloud(error.clone())),
+        }
+    }
+
+    /// What work with `jobs` needs on any thread, for the account of `epoch`.
+    fn desk_with(&self, jobs: CloudJobService, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
+        Ok(CloudDesk {
+            jobs,
+            line: AccountLine {
+                transport: self.transport.clone().ok_or(HostError::CloudOffline)?,
+                account: self.account.clone(),
+                epoch,
+            },
+            storage: Arc::clone(&self.storage),
+            limits: self.limits.map_err(|_| HostError::CloudOffline)?,
+            consents: self.held().consents.clone(),
+            ids: Arc::clone(&self.ids),
+            clock: Arc::clone(&self.clock),
+            live: match &self.account {
+                Some((service, _)) => LiveEpoch::Account(Arc::clone(service)),
+                None => LiveEpoch::Fixed(epoch),
+            },
+            credentials: self.account.as_ref().map(|(service, _)| service.snapshot().credential_generation),
+        })
+    }
+
+    fn desk(&self, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
+        self.desk_with(self.readable()?, epoch)
+    }
+
+    /// Whether an engine of the account `epoch` may call the cloud tools now. Answered from memory.
+    pub(super) fn access(&self, epoch: AccountEpoch) -> CloudAccessReply {
+        let state = match &self.account {
+            // Not read from disk yet: whoever asks again later learns more.
+            Some(_) if self.transport.is_some() && self.is_unread() => CloudAccessState::Recovering,
+            Some((service, _)) if self.desk(epoch).is_ok() => {
+                let snapshot = service.snapshot();
+                let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+                if snapshot.epoch != epoch || snapshot.auth_state != codepuppy_account::AuthState::SignedIn {
+                    CloudAccessState::LoggedOut
+                } else if service.credential_for(purpose).is_ok() {
+                    CloudAccessState::Ready
+                } else {
+                    // An expired credential is renewed by the next call.
+                    CloudAccessState::Recovering
+                }
+            }
+            _ => CloudAccessState::LoggedOut,
+        };
+        CloudAccessReply { state, host: None }
+    }
+
+    /// Runs a cloud tool an engine of the account `epoch` called and waits for the cloud.
+    pub(super) fn call(&self, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
+        let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false };
+        if self.access(epoch).state == CloudAccessState::LoggedOut || self.is_unread() {
+            return refused(signed_out());
+        }
+        let tool = first_party(request.tool);
+        let call = match CloudToolCall::from_model_input(tool, request.input.to_json_text().as_bytes()) {
+            Ok(call) => call,
+            Err(refusal) => return refused(failed(refusal.code, refusal.message, CloudFailureNext::None)),
+        };
+        let desk = match self.desk(epoch) {
+            Ok(desk) => desk,
+            Err(error) => return refused(sidecar_reply(tool, Err(error))),
+        };
+        let outcome = desk.send(&call).map_err(HostError::Cloud);
+        EngineCloudCall {
+            news: outcome.as_ref().ok().and_then(|outcome| JobNews::of(tool, outcome)),
+            reply: sidecar_reply(tool, outcome),
+            credentials_moved: desk.credentials_moved(),
+        }
+    }
+}
+
+/// What came of a cloud tool an engine called.
+pub(super) struct EngineCloudCall {
+    pub(super) reply: CloudCallReply,
+    pub(super) news: Option<JobNews>,
+    /// The call renewed the credentials, or learned that the sign-in is over.
+    pub(super) credentials_moved: bool,
+}
+
+/// What the cloud said about a job when an engine called one of its tools.
+pub(super) enum JobNews {
+    /// The call started it.
+    Accepted(CloudJobId),
+    Status(JobStatus),
+}
+
+impl JobNews {
+    fn of(tool: FirstPartyCloudTool, outcome: &DispatchOutcome) -> Option<Self> {
+        match outcome {
+            DispatchOutcome::Accepted { job, .. } => Some(Self::Accepted(job.clone())),
+            DispatchOutcome::Answered { body, .. }
+                if matches!(tool, FirstPartyCloudTool::Status | FirstPartyCloudTool::Cancel) =>
+            {
+                JobStatus::decode(body).ok().map(Self::Status)
+            }
+            _ => None,
         }
     }
 }
@@ -278,33 +445,8 @@ impl HostCore {
         self.cloud.read().map(|jobs| jobs.activity(self.account.published_epoch)).unwrap_or_default()
     }
 
-    /// What work with `jobs` needs on another thread, for the account published now.
-    fn cloud_desk_with(&self, jobs: CloudJobService) -> Result<CloudDesk, HostError> {
-        let epoch = self.account.published_epoch;
-        let account = self.account.host.as_ref();
-        let live = match account {
-            Some(account) => LiveEpoch::Account(Arc::clone(&account.service)),
-            None => LiveEpoch::Fixed(epoch),
-        };
-        Ok(CloudDesk {
-            jobs,
-            line: AccountLine {
-                transport: self.cloud.transport.clone().ok_or(HostError::CloudOffline)?,
-                account: account.map(|account| (Arc::clone(&account.service), Arc::clone(&account.gateway))),
-                epoch,
-            },
-            storage: Arc::clone(&self.cloud.storage),
-            limits: self.cloud.limits.map_err(|_| HostError::CloudOffline)?,
-            consents: self.cloud.consents.clone(),
-            ids: Arc::clone(&self.ids),
-            clock: Arc::clone(&self.clock),
-            live,
-            credentials: account.map(|account| account.service.snapshot().credential_generation),
-        })
-    }
-
-    fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.cloud_desk_with(self.cloud.readable()?)
+    pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
+        self.cloud.desk(self.account.published_epoch)
     }
 
     /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
@@ -318,7 +460,7 @@ impl HostCore {
     }
 
     /// Runs `work` on the cloud lane and `settle` with what it found on the host's thread.
-    fn submit_cloud<T: Send + 'static>(
+    pub(super) fn submit_cloud<T: Send + 'static>(
         &mut self,
         window: Option<WindowId>,
         desk: CloudDesk,
@@ -341,7 +483,7 @@ impl HostCore {
     pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         let epoch = self.account.published_epoch;
         // The status is free and not ledgered, so it is read even when the runs are not.
-        let desk = self.cloud_desk_with(self.cloud.read().cloned().unwrap_or_default())?;
+        let desk = self.cloud.desk_with(self.cloud.read().unwrap_or_default(), epoch)?;
         self.submit_cloud(window, desk, CloudDesk::account_status, move |core, found| {
             let reached = found != Err(CloudError::Unreachable);
             let failure = core.account_status_arrived(epoch, found).err();
@@ -418,7 +560,9 @@ impl HostCore {
                 desk.run(CloudJobService::sync_keywords).ok();
                 followed
             },
-            move |core, followed| {
+            move |core, (followed, heard)| {
+                // A job that ended leaves the pending runs; a run that waits for it learns of it here.
+                core.cloud_jobs_heard(heard);
                 let shown =
                     window.and_then(|window| core.windows.get(&window)).and_then(|state| state.job_error.as_ref());
                 match followed {
@@ -535,48 +679,8 @@ impl DesktopHost {
     /// list only the provider's own stop counts.
     pub fn moderate_text(&self, text: &str, provider_finish: Option<&str>) -> ModerationVerdict {
         let core = self.core.borrow();
-        let jobs = core.cloud.read().cloned().unwrap_or_default();
+        let jobs = core.cloud.read().unwrap_or_default();
         jobs.moderate(core.account.published_epoch, text, provider_finish)
-    }
-
-    /// Whether an engine may call the cloud tools now. Answered from memory.
-    pub fn answer_sidecar_cloud_access(&self) -> CloudAccessReply {
-        let core = self.core.borrow();
-        let state = match (&core.account.host, core.cloud_desk()) {
-            (Some(account), Ok(_))
-                if account.service.snapshot().auth_state == codepuppy_account::AuthState::SignedIn =>
-            {
-                let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
-                // An expired credential is renewed by the next call.
-                let held = account.service.credential_for(purpose).is_ok();
-                if held { CloudAccessState::Ready } else { CloudAccessState::Recovering }
-            }
-            // Not read from disk yet: whoever asks again later learns more.
-            (Some(_), Err(HostError::CloudOffline))
-                if core.cloud.transport.is_some() && core.cloud.service.is_none() =>
-            {
-                CloudAccessState::Recovering
-            }
-            _ => CloudAccessState::LoggedOut,
-        };
-        CloudAccessReply { state, host: None }
-    }
-
-    /// Runs a cloud tool an engine called, away from the frame. `answer` hears the reply once, from
-    /// whichever thread has it.
-    pub fn answer_sidecar_cloud_call(
-        &self,
-        request: CloudCallRequest,
-        answer: impl FnOnce(CloudCallReply) + Send + 'static,
-    ) {
-        if self.answer_sidecar_cloud_access().state == CloudAccessState::LoggedOut {
-            return answer(signed_out());
-        }
-        let tool = first_party(request.tool);
-        match CloudToolCall::from_model_input(tool, request.input.to_json_text().as_bytes()) {
-            Ok(call) => self.cloud_submit(None, call, move |outcome| answer(sidecar_reply(tool, outcome))),
-            Err(refusal) => answer(failed(refusal.code, refusal.message, CloudFailureNext::None)),
-        }
     }
 
     /// Sends one first-party cloud tool call and waits for the answer, so never from a frame or a
@@ -604,12 +708,12 @@ impl DesktopHost {
     }
 
     pub fn cloud_snapshot(&self) -> Option<codepuppy_cloud::Snapshot> {
-        self.core.borrow().cloud.read().map(CloudJobService::snapshot)
+        self.core.borrow().cloud.read().map(|jobs| jobs.snapshot())
     }
 
     /// What the start's read-only reconciliation of unfinished cloud runs found.
     pub fn cloud_recovery(&self) -> Option<codepuppy_cloud::RecoveryReport> {
-        self.core.borrow().cloud.recovery.clone()
+        self.core.borrow().cloud.held().recovery.clone()
     }
 
     /// The user agreed to upload the attachment with this digest to the cloud under the current
@@ -619,7 +723,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
         let epoch = core.account.published_epoch;
-        core.cloud.consents.grant(epoch, digest);
+        core.cloud.held().consents.grant(epoch, digest);
     }
 
     /// The user agreed to dispatch tasks of this project to the cloud under the current account
@@ -628,7 +732,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.generation += 1;
         let epoch = core.account.published_epoch;
-        core.cloud.consents.grant_project(epoch, project);
+        core.cloud.held().consents.grant_project(epoch, project);
     }
 }
 

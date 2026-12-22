@@ -11,10 +11,13 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use codepuppy_automation::LinkedCloudJob;
+use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 
 use self::automation_host::ScheduleNeed;
+use self::cloud::CloudDesk;
+use self::sidecar_answers::linked;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 
@@ -155,6 +158,13 @@ impl HostCore {
         Ok(())
     }
 
+    /// Shows the automations as they are now, after every change queued before. `false` when the lane
+    /// cannot take it.
+    pub(super) fn reread_automations(&mut self) -> bool {
+        let job = AutomationJob { window: None, change: Box::new(|_, _, _| Ok(())), settled: Box::new(|_, _| None) };
+        self.automation_job(job, None).is_ok()
+    }
+
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
     fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
@@ -192,9 +202,13 @@ impl HostCore {
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
         let Some((turn, need)) = self.automation.view.take_turn(self.clock.as_ref(), woke) else { return false };
-        let abandoned: BTreeSet<CloudJobId> = self.automation.view.service().map_or_else(BTreeSet::new, |service| {
-            service.awaited_cloud_jobs().filter(|job| !self.cloud_job_followed(job)).cloned().collect()
-        });
+        if need != ScheduleNeed::Ledger && !self.start.account_known() {
+            // An engine is not started signed out only because nobody looked who is signed in. What
+            // is due stays due.
+            return self.look_who_is_signed_in();
+        }
+        let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
+        let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.run_schedule(&abandoned, ids, clock)
         };
@@ -218,6 +232,52 @@ impl HostCore {
         queued.is_ok()
     }
 
+    /// Queues the restore of the stored sign-in, which a start without a window leaves alone until
+    /// something needs it. Returns whether it did.
+    fn look_who_is_signed_in(&mut self) -> bool {
+        self.start.account_is_due() && self.restore_account().is_ok()
+    }
+
+    /// Asks the cloud about the jobs unfinished runs wait for, away from the frame, so a run ends when
+    /// its last job has, whether or not anybody looks. Returns whether it handed anything over.
+    fn follow_awaited_jobs(&mut self) -> bool {
+        let mut awaited = self.automation.view.awaited_cloud_jobs();
+        awaited.retain(|job| self.cloud_job_followed(job));
+        if awaited.is_empty() {
+            return false;
+        }
+        if !self.start.account_known() {
+            // The cloud knows the jobs by the account; its runs are read once that is known.
+            return self.look_who_is_signed_in();
+        }
+        // Without the runs or a connection there is nobody to ask, and asking later costs nothing.
+        let Ok(desk) = self.cloud_desk() else { return false };
+        let Some(turn) = self.automation.view.take_cloud_turn(self.clock.as_ref()) else { return false };
+        let ask = move |desk: &CloudDesk| {
+            let (_, heard) = desk.follow_jobs(&awaited);
+            drop(turn);
+            heard
+        };
+        let settle = |core: &mut Self, heard: Vec<JobStatus>| {
+            core.cloud_jobs_heard(heard);
+            None
+        };
+        self.submit_cloud(None, desk, ask, settle).is_ok()
+    }
+
+    /// Records how far the cloud said these jobs are, for the runs that started them.
+    pub(super) fn cloud_jobs_heard(&mut self, heard: Vec<JobStatus>) {
+        if heard.is_empty() {
+            return;
+        }
+        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
+            heard.iter().try_for_each(|status| host.record_cloud_progress(&linked(status), ids, clock))
+        };
+        // What could not be written stays part of the state and is written with the next change.
+        let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(|_, _| None) };
+        self.automation_job(job, None).ok();
+    }
+
     /// Nobody pressed anything, so every window that shows the automations says why none runs.
     fn show_schedule_failure(&mut self, error: &AutomationError) {
         for state in self.windows.values_mut().filter(|state| state.summary.surface == Surface::Automations) {
@@ -228,10 +288,8 @@ impl HostCore {
     /// Whether an end of `job` can still arrive: the cloud domain tracks it for the current account,
     /// or has not read its runs yet.
     fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
-        match &self.cloud.service {
-            Some(Ok(service)) => service.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job)),
-            Some(Err(_)) | None => true,
-        }
+        let Some(jobs) = self.cloud.read() else { return true };
+        jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
     }
 
     pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
@@ -302,18 +360,21 @@ impl DesktopHost {
         Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.upsert(task, ids, clock))?)
     }
 
-    /// Runs the schedule: starts every due slot and looks up the runs that have not ended, in the
-    /// background. It waits for nothing and needs no window, so whatever keeps the application going
-    /// calls it next to [`Self::poll_background`], which takes in what became of it. However often it
-    /// is called, a slot starts one run. Returns whether it handed anything to the background.
+    /// Runs the schedule: starts every due slot and looks up the runs that have not ended and the cloud
+    /// jobs they wait for, in the background. It waits for nothing and needs no window, so whatever
+    /// keeps the application going calls it next to [`Self::poll_background`], which takes in what
+    /// became of it. However often it is called, a slot starts one run. Returns whether it handed
+    /// anything to the background.
     pub fn poll_automation_schedule(&self) -> bool {
-        self.core.borrow_mut().poll_schedule(false)
+        let mut core = self.core.borrow_mut();
+        core.poll_schedule(false) | core.follow_awaited_jobs()
     }
 
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
-        self.core.borrow_mut().poll_schedule(true)
+        let mut core = self.core.borrow_mut();
+        core.poll_schedule(true) | core.follow_awaited_jobs()
     }
 
     /// The cloud reported `report` about a job that the engine session `session` started: accepted,
@@ -373,8 +434,8 @@ mod tests {
         TurnOutcome,
     };
     use codepuppy_cloud::{
-        CloudAnswer, CloudFailure, CloudStoragePorts, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest,
-        FirstPartyCloudTool, ReconcileFinding,
+        CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
+        DirectCloudHttpRequest, FirstPartyCloudTool, ReconcileFinding,
     };
     use codepuppy_contracts::entities::{
         ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, StagedPromptRef, TurnId,
@@ -390,7 +451,7 @@ mod tests {
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Runtime};
 
-    use super::automation_host::{FOLLOW_EVERY, RETRY_AFTER};
+    use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER};
     use super::*;
     use crate::HostEnvironment;
     use crate::composition::StartOrder;
@@ -638,13 +699,49 @@ mod tests {
         fn disconnect_engine(&self, _: EngineInstanceId) {}
     }
 
-    /// The cloud: accepts every job under the next scripted name.
+    /// The cloud: accepts every job under the next scripted name, and says how far each one is.
     #[derive(Default)]
-    struct Cloud(Mutex<VecDeque<CloudJobId>>);
+    struct Cloud {
+        names: Mutex<VecDeque<CloudJobId>>,
+        /// `status` as the platform spells it; a job nobody moved is queued.
+        phases: Mutex<BTreeMap<CloudJobId, &'static str>>,
+        /// How often it was asked how far a job is.
+        asked: AtomicUsize,
+    }
+
+    impl Cloud {
+        fn accepts(&self, job: CloudJobId) {
+            self.names.lock().unwrap().push_back(job);
+        }
+
+        fn moves(&self, job: CloudJobId, status: &'static str) {
+            self.phases.lock().unwrap().insert(job, status);
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
 
     impl CloudTransportPort for Cloud {
-        fn send(&self, _: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-            Ok(CloudAnswer::Accepted { job: self.0.lock().unwrap().pop_front().expect("a scripted job") })
+        fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+            match request.route() {
+                CloudRoute::JobDispatch => {
+                    Ok(CloudAnswer::Accepted { job: self.names.lock().unwrap().pop_front().expect("a scripted job") })
+                }
+                CloudRoute::JobStatus => {
+                    self.asked.fetch_add(1, Ordering::SeqCst);
+                    let job = request.job().unwrap();
+                    let status = self.phases.lock().unwrap().get(job).copied().unwrap_or("queued");
+                    let body = serde_json::json!({
+                        "schema_version": 1, "job_id": job.as_str(), "status": status, "autonomy": "pipeline",
+                        "kind": "code-review", "progress": { "phase": status }, "artifact_ids": [], "result": null,
+                        "error": null,
+                    });
+                    Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+                }
+                route => panic!("nothing here asks for {route:?}"),
+            }
         }
 
         fn reconcile_by_request_id(&self, _: AccountEpoch, _: &RequestId) -> ReconcileFinding {
@@ -772,7 +869,7 @@ mod tests {
                 AutomationHost::unread(Box::new(self.disk.clone()), Some(Arc::new(scheduled)), Some(engine));
             let mut core = host.core.borrow_mut();
             core.automation = AutomationScope { view: automations.view(), host: Arc::new(Mutex::new(automations)) };
-            core.cloud.storage = Arc::new(self.disk.clone());
+            Arc::get_mut(&mut core.cloud).unwrap().storage = Arc::new(self.disk.clone());
             drop(core);
             host
         }
@@ -919,8 +1016,14 @@ mod tests {
         assert!(!host.poll_automation_schedule(), "nothing is due yet");
         assert_eq!(world.engines.starts(), [], "waiting for a slot takes no engine");
 
+        assert!(!host.core.borrow().start.account_known(), "nor whose computer this is");
         world.clock.advance_millis(HOUR);
-        drive(&host, "the run", runs_now);
+        let signed_in_first = |host: &DesktopHost| {
+            let looked = host.core.borrow().start.account_known();
+            assert!(looked || world.engines.starts().is_empty(), "an engine started before anybody knew for whom");
+            runs_now(host)
+        };
+        drive(&host, "the run", signed_in_first);
         let run = only_run(&host);
         rest(&host);
         assert!(runs_now(&host), "that the engine took the prompt is no success");
@@ -943,6 +1046,54 @@ mod tests {
         world.clock.advance_millis(HOUR / 2);
         drive(&host, "the next run", |host| runs(host).len() == 2 && runs_now(host));
         assert_eq!(world.inbox().counts(), (2, 2, 2));
+    }
+
+    #[test]
+    fn the_schedule_of_the_operating_system_runs_a_due_slot_to_its_end_by_itself() {
+        let world = World::new("by-itself").with_hourly();
+        let host = world.start();
+        world.clock.advance_millis(HOUR);
+        let plan = BackgroundPlan { id: String::from("schedule"), revision: 1 };
+        let deadline = Instant::now() + PATIENCE;
+        // Only the turn itself moves on; nobody polls, presses or wakes anything.
+        let ended = || {
+            assert!(Instant::now() < deadline, "the run did not end: {:?}", runs(&host));
+            if runs_now(&host) && world.inbox().counts() == (1, 1, 1) {
+                world.inbox().finish(&only_run(&host), completed());
+                world.pass(FOLLOW_EVERY);
+            }
+            has_ended(&host)
+        };
+        assert_eq!(host.run_background_schedule(&plan, ended), BackgroundResume::Resumed);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!((world.inbox().counts(), world.engines.starts()), ((1, 1, 1), vec![EnginePurpose::Automation]));
+        assert!(host.core.borrow().windows.ids().is_empty());
+
+        let idle = World::new("nothing-scheduled").start();
+        let never = || panic!("without a schedule there is nothing to stay for");
+        assert_eq!(idle.run_background_schedule(&plan, never), BackgroundResume::NothingScheduled);
+    }
+
+    #[test]
+    fn an_open_window_keeps_the_schedule_going_whatever_page_it_shows() {
+        let world = World::new("window-only").with_hourly();
+        let host = world.start();
+        let mut rt = host.open_window(Surface::Settings).headless((960.0, 900.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        host.schedule_l2_restore();
+        world.clock.advance_millis(HOUR);
+        let deadline = Instant::now() + PATIENCE;
+        while !has_ended(&host) {
+            assert!(Instant::now() < deadline, "the frames did not run the slot: {:?}", runs(&host));
+            // Nothing but the frames the window draws anyway.
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(1));
+            if runs_now(&host) && world.inbox().counts() == (1, 1, 1) {
+                world.inbox().finish(&only_run(&host), completed());
+                world.pass(FOLLOW_EVERY);
+            }
+        }
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
     #[test]
@@ -1212,7 +1363,7 @@ mod tests {
                 let report = LinkedCloudJob { job: job("job_8"), state, steps };
                 host.automation_cloud_job(&run.staged.session_id, report).unwrap();
             };
-            world.cloud.0.lock().unwrap().push_back(job("job_8"));
+            world.cloud.accepts(job("job_8"));
             let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
             host.cloud_dispatch(&call).unwrap();
             tell(CloudJobState::Queued, None);
@@ -1223,6 +1374,7 @@ mod tests {
             let pending = codepuppy_ui::Message::AutomationRunPending.key();
             assert_eq!(badge(&host, window, "automation/cloud-0-status"), Some(pending));
 
+            world.cloud.moves(job("job_8"), "running");
             tell(CloudJobState::Running, Some(CloudJobSteps { completed: 3, total: 5 }));
             rest(&host);
             let running = codepuppy_ui::Message::AutomationRunRunning.key();
@@ -1246,6 +1398,46 @@ mod tests {
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));
             assert_eq!(after, before, "a report is read, never made again");
         }
+    }
+
+    #[test]
+    fn a_run_waits_for_its_cloud_job_until_the_cloud_says_it_ended_with_no_window_open() {
+        let world = World::new("cloud-followed").with_hourly();
+        let host = world.start_for_schedule();
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", runs_now);
+        rest(&host);
+        let run = only_run(&host);
+        world.cloud.accepts(job("job_9"));
+        let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
+        host.cloud_dispatch(&call).unwrap();
+        let queued = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Queued, steps: None };
+        host.automation_cloud_job(&run.staged.session_id, queued).unwrap();
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(runs_now(&host), "the turn is over, the job is not");
+
+        let asked = world.cloud.asked();
+        rest(&host);
+        assert_eq!(world.cloud.asked(), asked, "the cloud was asked a moment ago");
+        world.cloud.moves(job("job_9"), "running");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "the progress", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Running);
+        assert!(runs_now(&host));
+        world.cloud.moves(job("job_9"), "completed");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "the end of the job", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Completed);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert_eq!(only_run(&host).phase, RunPhase::Succeeded { report: report() });
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+
+        rest(&host);
+        let asked = world.cloud.asked();
+        world.pass(CLOUD_EVERY);
+        rest(&host);
+        assert_eq!(world.cloud.asked(), asked, "nobody waits for a job any more");
     }
 
     #[test]

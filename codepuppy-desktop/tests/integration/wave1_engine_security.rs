@@ -728,13 +728,15 @@ mod approvals {
     };
     use codepuppy_contracts::layout::BuildChannel;
     use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+    use codepuppy_desktop::application::AskingEngine;
     use codepuppy_desktop::application::approval_desk::{ApprovalError, EgressDesk, WriteFence};
     use codepuppy_desktop::composition::egress::EgressListener;
     use codepuppy_desktop::{Composition, DesktopHost, HostError, Surface, WindowShell};
     use codepuppy_engine::sidecar_wire::{
         DirectoryAccess, DirectoryAccessTarget, WorkspaceWriteProbe, WriteProbeOutcome, WriteScopeOutcome,
-        WriteScopeRequest, WriteScopeResult,
+        WriteScopeReply, WriteScopeRequest, WriteScopeResult,
     };
+    use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::egress_cua::{ComputerUseClass, ComputerUseError};
     use codepuppy_permissions::egress_documents::{
@@ -1209,17 +1211,27 @@ mod approvals {
         let (data, around) = (real(&root.path), real(root.path.parent().unwrap()));
         let work_dir = CanonicalDirectory::new(work.clone()).unwrap();
         let fence = WriteFence { revision: 3, writable: vec![work_dir.clone()] };
+        let ask = |asked: SidecarInbound, fence: Option<&WriteFence>| {
+            let (generation, account_epoch) = (EngineGeneration::new(1), AccountEpoch::new(1));
+            let engine = AskingEngine { generation, account_epoch, fence: fence.cloned() };
+            host.sidecar_answers().answer(&engine, &asked).unwrap()
+        };
         let probe = |path: &str, fence| {
             let probe = WorkspaceWriteProbe { directory: work_dir.clone(), target_path: path.to_owned() };
-            host.answer_sidecar_write_probe(&probe, fence).outcome
+            match ask(SidecarInbound::WriteProbe(probe), fence) {
+                HostReply::WriteProbe(reply) => reply.outcome,
+                other => panic!("{other:?}"),
+            }
         };
         let scope = |path: &str, fence| {
             let directory = path.rsplit_once('/').unwrap().0.to_owned();
             let targets = vec![DirectoryAccessTarget { absolute: path.to_owned(), directory }];
             let request = WriteScopeRequest { access: DirectoryAccess::Write, targets };
-            match host.answer_sidecar_write_scope(&request, fence).result {
-                WriteScopeResult::Resolved { revision, mut targets } => (revision, targets.remove(0)),
-                WriteScopeResult::Failed { .. } => panic!("the scope is known"),
+            match ask(SidecarInbound::WriteScope(request), fence) {
+                HostReply::WriteScope(WriteScopeReply {
+                    result: WriteScopeResult::Resolved { revision, mut targets },
+                }) => (revision, targets.remove(0)),
+                other => panic!("{other:?}"),
             }
         };
         use {WriteProbeOutcome as Probe, WriteScopeOutcome as Scope};

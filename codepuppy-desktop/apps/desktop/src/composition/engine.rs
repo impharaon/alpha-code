@@ -28,6 +28,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState, StartupPhase,
 };
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::{EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
@@ -40,6 +41,7 @@ use codepuppy_session::{
 
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
+use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField};
 use crate::runtime::{
     AcquireError, AcquireRequest, Acquisition, FenceChange, IdleBlocker, Leased, ResourceDriver, ResourceKey,
@@ -98,6 +100,10 @@ pub trait EngineLivePort: Send + Sync {
     fn connection(&self) -> Option<&EngineConnectionHandle> {
         None
     }
+    /// Whether the engine reported ready with the desktop's own extension active in it.
+    fn extension_active(&self) -> bool {
+        false
+    }
 }
 
 /// What an engine holds of one session, read to catch up with it.
@@ -128,6 +134,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
     fn watch_losses(&self, _watcher: Arc<dyn EngineLossWatcher>) {}
+    /// Hands over what answers the questions its engines ask their host, once, before the first start.
+    /// An activator whose engines ask nothing has no use for it.
+    fn answer_with(&self, _answers: SidecarAnswers) {}
     /// Hands over the proxies its engines leave through, once, before the first start. An activator
     /// that does not fence its engines has no use for them.
     fn leave_through(&self, _egress: Arc<EngineEgress>) {}
@@ -271,6 +280,8 @@ const SUPERSEDED_GRACE_MS: u32 = 5_000;
 struct EngineDriver {
     activator: Arc<dyn EngineActivatorPort>,
     generations: Arc<Generations>,
+    clock: Arc<dyn ClockPort>,
+    diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
@@ -289,6 +300,11 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             self.generations.starting(start.generation, context);
             let ports =
                 self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
+            let answered = self.clock.monotonic();
+            self.diagnostics.reach(StartupMilestone::EngineHttpReady, answered);
+            if ports.live.extension_active() {
+                self.diagnostics.reach(StartupMilestone::ExtensionActivated, answered);
+            }
             // What the account calls models with may have changed while the engine started. Nobody
             // was given this one yet, so the start goes on with another.
             if context.cancel.is_cancelled() || self.activator.refresh_models(ports.instance) {
@@ -543,6 +559,7 @@ impl LazyEngine {
         ids: Arc<dyn IdMintPort>,
         diagnostics: Arc<RuntimeDiagnostics>,
     ) -> LazyEngine {
+        let (watch, noted) = (Arc::clone(&clock), Arc::clone(&diagnostics));
         let registry = ResourceRegistry::new(clock, Arc::clone(&ids), Arc::new(ThreadExecutor), diagnostics);
         let generations = Arc::new(Generations {
             next: AtomicU64::new(site.generation.get()),
@@ -551,7 +568,12 @@ impl LazyEngine {
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
-        let driver = EngineDriver { activator: Arc::clone(&activator), generations: Arc::clone(&generations) };
+        let driver = EngineDriver {
+            activator: Arc::clone(&activator),
+            generations: Arc::clone(&generations),
+            clock: watch,
+            diagnostics: noted,
+        };
         registry.register_driver(ResourceKind::Engine, Arc::new(driver));
         LazyEngine {
             registry,
@@ -564,6 +586,11 @@ impl LazyEngine {
             generations,
             turns: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Hands `answers` to what starts the engines, before the first of them is started.
+    pub(crate) fn answer_with(&self, answers: SidecarAnswers) {
+        self.activator.answer_with(answers);
     }
 
     pub const fn registry(&self) -> &HostResources {

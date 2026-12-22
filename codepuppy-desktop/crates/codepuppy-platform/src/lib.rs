@@ -38,7 +38,8 @@ pub use fence::{
 };
 pub use filesystem::{DEFAULT_PREVIEW_CHUNK_BYTES, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory};
 pub use fs_identity::{
-    ContainedFile, ContainmentError, DirectoryIdentity, contained_file, directory_identity, resolve_contained_file,
+    ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
+    resolve_contained_file,
 };
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,

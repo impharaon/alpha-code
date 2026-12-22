@@ -440,8 +440,7 @@ pub fn production_ports(
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
     let link = Arc::new(AccountLink::default());
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
-    let gateway =
-        Arc::new(PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client()));
+    let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
@@ -504,7 +503,7 @@ pub fn production_ports(
         process_endpoints,
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
-        wallet_page: gateway.clone(),
+        wallet_page: Arc::new(gateway.clone()),
         catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
         account_link: link,
         uploads,
@@ -512,7 +511,7 @@ pub fn production_ports(
         egress,
         customization,
         settings: composition.settings.clone(),
-        account_gateway: Some(Wired::<dyn AccountGateway>::of(gateway)),
+        account_gateway: Some(Wired::<dyn AccountGateway>::of(Arc::new(gateway))),
         credential_sealer,
         registration,
         prompts: engine.clone().map(Wired::<dyn codepuppy_session::Ports>::of),

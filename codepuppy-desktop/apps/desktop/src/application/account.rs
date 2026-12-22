@@ -269,8 +269,7 @@ impl HostCore {
             if let Some(engine) = &self.server.engine {
                 engine.account_changed(snapshot.epoch);
             }
-            // An upload consent belongs to the account that gave it.
-            self.cloud.consents.retain_epoch(snapshot.epoch);
+            self.cloud.retain_consents(snapshot.epoch);
             let frozen_before = self.cloud_frozen();
             // Runs not read yet are fenced when they are.
             self.fence_cloud(snapshot.epoch);

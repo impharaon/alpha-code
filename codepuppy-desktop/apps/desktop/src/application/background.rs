@@ -256,8 +256,7 @@ impl HostCore {
                 None
             }
             HostOutcome::Cloud { service, recovery, epoch } => {
-                self.cloud.service = Some(*service);
-                self.cloud.recovery = recovery;
+                self.cloud.restored((*service, recovery));
                 if epoch != self.account.published_epoch {
                     // The account changed while they were read.
                     self.fence_cloud(self.account.published_epoch);
@@ -331,8 +330,11 @@ impl HostCore {
                 let current = tag.fence == self.fence();
                 self.control_ended(control, Err(ControlFailure::Unconfirmed), current);
             }
-            // What the account domain holds is what happened.
-            HostJob::Account => self.publish_account(),
+            // What the account domain holds is what happened, and no other restore would say more.
+            HostJob::Account => {
+                self.start.account_restored();
+                self.publish_account();
+            }
             // The runs stay unread, and a dispatch says that the cloud is not available.
             HostJob::Cloud => {}
             // The stored endpoints are not known, so no edit may replace them.
@@ -406,6 +408,7 @@ impl HostCore {
         self.absorb_jobs(ended);
         // What an account change handed to the host lane.
         self.finish_jobs();
+        self.show_answered();
         // The cloud lane, and what a job that ended handed to another lane.
         while LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0) {
             for lane in LaneName::ALL {
@@ -496,6 +499,7 @@ impl DesktopHost {
         }
         changed |= core.poll_workspaces();
         changed |= core.sweep_connectors();
+        changed |= core.show_answered();
         core.follow_engine() | changed
     }
 

@@ -149,8 +149,9 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
 }
 
 /// Redraws a window when another window, a background write or a memory read changed what it
-/// shows.
+/// shows. The automations are due whatever page is open, so every window keeps them going.
 fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+    shell.host.poll_automation_schedule();
     shell.host.poll_background();
     shell.host.is_stale(shell.window)
 }

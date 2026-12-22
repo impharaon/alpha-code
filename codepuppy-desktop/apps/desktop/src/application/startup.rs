@@ -22,6 +22,11 @@ use codepuppy_storage::CredentialFileStore;
 use super::*;
 use crate::runtime::{CacheCounters, DROP_GRACE, ResourceKind, ShutdownReport};
 
+/// How long the schedule without a window rests between two looks while work is on its way, and while
+/// there is none.
+const BUSY_TICK: Duration = Duration::from_millis(20);
+const IDLE_TICK: Duration = Duration::from_millis(500);
+
 /// An existing background schedule the operating system asks the application to resume.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackgroundPlan {
@@ -104,6 +109,16 @@ impl StagedStart {
         self.models_due || self.schedule_due || self.extensions_due || self.account_due.is_some()
     }
 
+    /// Whether it was read who is signed in.
+    pub(super) const fn account_known(&self) -> bool {
+        self.account_known
+    }
+
+    /// Whether that is still to be read, and no job was asked to yet.
+    pub(super) const fn account_is_due(&self) -> bool {
+        self.account_due.is_some()
+    }
+
     pub(super) const fn take_account(&mut self) -> Option<CredentialFileStore> {
         self.account_due.take()
     }
@@ -137,6 +152,32 @@ impl StagedStart {
 
     pub(super) const fn account_restored(&mut self) {
         self.account_known = true;
+    }
+}
+
+/// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
+/// its first frame, or an engine that asks about the installed packages before that.
+pub(super) struct ExtensionsRestore {
+    pub(super) due: Mutex<bool>,
+    pub(super) source: PackagesLedgerSource,
+    pub(super) snapshot: ExtensionRuntimeSnapshotStore,
+    pub(super) generation: EngineGeneration,
+    pub(super) clock: Arc<dyn ClockPort>,
+}
+
+impl ExtensionsRestore {
+    /// Opens, recovers and publishes the ledger into `host` unless that was done. Whoever comes
+    /// meanwhile waits for it.
+    pub(super) fn run(&self, host: &Mutex<ExtensionsHost>) {
+        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
+        if !std::mem::replace(&mut *due, false) {
+            return;
+        }
+        let ledger = self.source.open();
+        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
+        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.take_over(&mut held);
+        *held = opened;
     }
 }
 
@@ -233,15 +274,10 @@ impl HostCore {
     }
 
     fn extensions_restore(&self) -> impl FnOnce() -> ExtensionsView + Send + use<> {
-        let host = Arc::clone(&self.extensions.host);
-        let (source, snapshot) = (self.extensions.source.clone(), self.extensions.runtime_snapshot.clone());
-        let (generation, clock) = (self.server.engine_generation, Arc::clone(&self.clock));
+        let (host, restore) = (Arc::clone(&self.extensions.host), Arc::clone(&self.extensions.restore));
         move || {
-            let mut opened = ExtensionsHost::open(source.open(), snapshot, generation, clock.as_ref());
-            let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-            opened.take_over(&mut held);
-            *held = opened;
-            held.view()
+            restore.run(&host);
+            host.lock().unwrap_or_else(PoisonError::into_inner).view()
         }
     }
 
@@ -251,7 +287,7 @@ impl HostCore {
             return;
         }
         let epoch = self.account.published_epoch;
-        let restore = self.cloud.restore(Arc::clone(&self.ids), Arc::clone(&self.clock), epoch);
+        let restore = self.cloud.restore(epoch);
         let queued = self.queue_job(None, HostJob::Cloud, move || {
             let (service, recovery) = restore();
             HostOutcome::Cloud { service: Box::new(service), recovery, epoch }
@@ -378,6 +414,25 @@ impl DesktopHost {
         }
         core.start.trigger = drawn;
         if scheduled { BackgroundResume::Resumed } else { BackgroundResume::NothingScheduled }
+    }
+
+    /// Keeps the resumed schedule of `plan` going without a window until `stop` says so: every due slot
+    /// starts its run, runs and the cloud jobs they wait for are followed to their end, and what they
+    /// changed is taken in. Returns at once when there is nothing to resume. It ends nothing itself:
+    /// [`Self::shutdown`] does.
+    pub fn run_background_schedule(&self, plan: &BackgroundPlan, stop: impl Fn() -> bool) -> BackgroundResume {
+        let resumed = self.resume_background_schedule(plan);
+        if resumed == BackgroundResume::NothingScheduled {
+            return resumed;
+        }
+        // The operating system runs this process now because something may be due now.
+        self.on_system_wake();
+        while !stop() {
+            self.poll_background();
+            self.poll_automation_schedule();
+            std::thread::sleep(if self.pending_background_jobs() == 0 { IDLE_TICK } else { BUSY_TICK });
+        }
+        resumed
     }
 
     /// Ends the host's background work: waiting requests are told, engines and terminals this process

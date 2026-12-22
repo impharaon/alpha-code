@@ -51,6 +51,7 @@ pub mod egress;
 pub mod engine;
 pub mod local;
 pub mod managed_engine;
+mod pinned_files;
 pub mod production;
 pub mod profiles;
 mod terminals;
@@ -271,6 +272,7 @@ impl Composition {
             preview_authority.is_none().then(|| Arc::new(workspace_file_reader()) as Arc<dyn PreviewReadPort>)
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
+        let engines = engine.clone();
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -319,6 +321,9 @@ impl Composition {
         };
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
+        if let Some(engines) = engines {
+            engines.answer_with(host.sidecar_answers());
+        }
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);
         }

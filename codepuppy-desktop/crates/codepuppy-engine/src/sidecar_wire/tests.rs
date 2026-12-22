@@ -752,6 +752,16 @@ fn native_source_sync_is_answered_with_the_untyped_reply_object() {
     }
 }
 
+/// Beside the body stands the envelope, whose `kind` names the message and filters nothing.
+#[test]
+fn a_status_request_is_not_narrowed_by_the_name_of_its_own_message() {
+    let status = "codepuppy.hub.status.request";
+    let body = json!({ "type": status, "id": 7, "directory": "/w", "packageId": "package:pdf" });
+    let decoded = decode_inbound(&inbound(1, 7, status, body)).unwrap();
+    let asked = HubStatusRequest { directory: "/w".into(), package_id: Some("package:pdf".into()), kind: None };
+    assert_eq!(decoded.message, SidecarInbound::HubStatus(asked));
+}
+
 #[test]
 fn an_install_subject_request_with_an_unmodelled_connector_declaration_is_refused_not_dropped() {
     let request = inbound(
@@ -944,7 +954,11 @@ fn pinned_files_are_checked_by_size_then_digest() {
         serde_json::to_value(&pinned).unwrap(),
         json!({ "logicalKey": "office-mcp@1.2.0", "sha256": HEX, "sizeBytes": 10 })
     );
-    assert!(PinnedFileKey::new("../escape").is_err());
+    // An id of `packages/ui-mac/resources/pinned-files.json`, and what would name a place instead.
+    assert!(PinnedFileKey::new("ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3").is_ok());
+    for place in ["../escape", "python/../escape", "python//3", "/python", "python/", "python\\3"] {
+        assert!(PinnedFileKey::new(place).is_err(), "{place}");
+    }
 
     let request = decode_inbound(&inbound(
         1,

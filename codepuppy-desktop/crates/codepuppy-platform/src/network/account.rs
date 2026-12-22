@@ -65,6 +65,7 @@ pub struct SignInClient {
 }
 
 /// The network half of the browser sign-in.
+#[derive(Clone)]
 pub struct PlatformAccountGateway {
     http: Arc<dyn HttpExchangePort>,
     browser: Arc<dyn BrowserOpener>,

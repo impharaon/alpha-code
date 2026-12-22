@@ -6,8 +6,10 @@
 //! prefix `canonicalize` returns there, so they compare equal to the paths users and contracts hold.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
 
 /// A directory as the file system resolves it now.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -138,6 +140,24 @@ pub(crate) fn open_contained_file(contained: &ContainedFile) -> Result<(File, Me
     Ok((file, opened))
 }
 
+/// The size and digest of the regular file `relative` below `root` as it is now, read in pieces:
+/// it may be larger than memory. A link that leads out of `root` is refused.
+pub fn digest_contained_file(root: &Path, relative: &Path) -> Result<(u64, Sha256Digest), ContainmentError> {
+    let (mut file, _) = open_contained_file(&resolve_contained_file(root, relative)?)?;
+    let (mut hasher, mut bytes) = (Sha256Hasher::new(), 0u64);
+    let mut piece = vec![0u8; 256 * 1024];
+    loop {
+        let read = match file.read(&mut piece) {
+            Ok(0) => return Ok((bytes, hasher.finalize())),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        hasher.update(&piece[..read]);
+        bytes = bytes.saturating_add(read as u64);
+    }
+}
+
 /// Opens `path` for reading without following a link, as far as this system can refuse one, and
 /// on macOS without waiting for the writer of a FIFO.
 fn open_refusing_links(path: &Path) -> io::Result<File> {
@@ -241,6 +261,26 @@ mod tests {
         assert!(contained_file(&real, Path::new("escape")).is_err(), "a symlink out of the directory is refused");
         assert!(contained_file(&real, Path::new("../file")).is_err());
         assert!(contained_file(&real, Path::new("")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_digested_whole_in_pieces_and_only_from_inside_the_folder() {
+        let root = std::env::temp_dir().join(format!("cp-fs-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("kept/sub")).unwrap();
+        // Longer than one piece, and not a whole number of them.
+        let bytes: Vec<u8> = (0..600_001u32).map(|at| (at % 251) as u8).collect();
+        std::fs::write(root.join("kept/sub/model.bin"), &bytes).unwrap();
+        std::fs::write(root.join("outside.bin"), b"outside").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.bin"), root.join("kept/link.bin")).unwrap();
+        let digest = |relative: &str| digest_contained_file(&root.join("kept"), Path::new(relative));
+        assert_eq!(digest("sub/model.bin").unwrap(), (600_001, Sha256Digest::hash_bytes(&bytes)));
+        assert_eq!(digest("absent.bin").unwrap_err(), ContainmentError::Missing);
+        assert_eq!(digest("sub").unwrap_err(), ContainmentError::NotAFile);
+        assert_eq!(digest("link.bin").unwrap_err(), ContainmentError::Outside);
+        assert_eq!(digest("../outside.bin").unwrap_err(), ContainmentError::Outside);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

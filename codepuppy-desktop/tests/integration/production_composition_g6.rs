@@ -42,8 +42,9 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
-use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Redacted, ResourceLease, Sha256Digest};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::EngineStart;
@@ -62,6 +63,7 @@ use codepuppy_engine::{
     ClientTimeouts, ConnectionPhase, EngineEndpoint, EngineHttpClient, HandshakeError, ManagedEngineSpec,
     ManagedLimits, ManagedNodeRuntime,
 };
+use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
@@ -81,7 +83,7 @@ use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use fixtures::endpoint;
-use packages::{definition, install, pid};
+use packages::{PLUGIN_ENTRY, definition, host_code, install, pid, prefixed};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -729,6 +731,9 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
         assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
         assert_eq!(processes_of(&entry), 1);
+        let reached = |milestone| host.timeline().elapsed_nanos(milestone).is_some();
+        poll_until(&host, "the engine on the start's timeline", |_| reached(StartupMilestone::EngineHttpReady));
+        assert!(!reached(StartupMilestone::ExtensionActivated), "this installation has no extension");
 
         // What the engine says about it: one stream, one prompt, and only for who has its password.
         let process = activator.process(EnginePurpose::Interactive).unwrap();
@@ -762,6 +767,173 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
         let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
         assert!(!left.status.success(), "a process of the engine's group is left");
     }
+}
+
+/// The server that speaks the engine's protocol, where it asks its host `questions` before it says
+/// that it is ready, and prints every answer.
+fn asking_engine(questions: &Value) -> String {
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
+    assert_eq!(script.matches(ready).count(), 1);
+    let asks = format!(
+        r#"const asked = {questions}
+        const answers = Promise.withResolvers()
+        waiting.push({{ left: asked.length, received: [], answers }})
+        asked.forEach((message) => port.postMessage(message))
+        answers.promise.then(({{ received }}) => {{
+          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          {ready}
+        }})"#
+    );
+    script.replace(ready, &asks)
+}
+
+/// A real engine process asks its host while it starts, when the host's own thread waits for that very
+/// engine. Every answer comes from what the host really holds: the ledger, the fence, the account, the
+/// cloud and the files on disk. The host learns from the end of the process what broke it.
+#[test]
+fn a_starting_engine_is_answered_from_what_production_holds() {
+    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let root = TempRoot::new("g6-asks", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let workspace = folder.join("home").join("code-puppy");
+    let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
+    let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
+    let of = |kind: &str, id: u32, mut body: Value| {
+        body["type"] = json!(kind);
+        body["id"] = json!(id);
+        body
+    };
+    let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
+    let questions = json!([
+        of("project-config-view", 1, json!({ "directory": folder })),
+        of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
+        of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
+            { "absolute": inside, "directory": workspace },
+            { "absolute": elsewhere, "directory": elsewhere.parent() },
+        ] })),
+        of("codepuppy.hub.view.request", 4, json!({ "directory": folder })),
+        of("codepuppy.hub.status.request", 5, json!({ "directory": folder })),
+        of("codepuppy.hub.install-subject.request", 6, json!({ "ref": "catalog:nothing-like-it", "directory": folder })),
+        of("codepuppy.cloud.access.get", 7, json!({})),
+        of("codepuppy.cloud.call", 8, json!({ "tool": "cloud_web_search", "input": { "query": "q" }, "call": {
+            "directory": folder, "sessionID": "ses_1", "agent": "build", "callID": "call_1", "messageID": "msg_1",
+        } })),
+        of("codepuppy.package.source", 9, json!({ "operation": "sync", "directory": folder, "sources": [] })),
+        ensure(10, "model/any/kept"),
+        ensure(11, "model/any/changed"),
+        ensure(12, "model/any/absent"),
+        ensure(13, "model/any/unheard-of"),
+        {
+            "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
+            "entryId": PLUGIN_ENTRY, "directory": folder,
+            "digest": { "kind": "pinned", "runtimeDigest": prefixed(&runtime_digest) },
+        },
+    ]);
+    let entry = folder.join("engine.mjs");
+    std::fs::write(&entry, asking_engine(&questions)).unwrap();
+    std::fs::create_dir_all(folder.join("ext")).unwrap();
+    std::fs::write(folder.join("ext/server.js"), "").unwrap();
+
+    // What the installation pins, and what of it was delivered.
+    let pinned = |name: &str| {
+        json!({
+            "id": format!("model/any/{name}"), "family": "model", "target": "any", "version": "1",
+            "originUrl": format!("https://files.example.test/releases/{name}%20file.bin"),
+            "sha256": Sha256Digest::hash_bytes(b"model").to_hex(), "bytes": 5,
+        })
+    };
+    let manifest = json!({ "schemaVersion": 1, "files": [pinned("kept"), pinned("changed"), pinned("absent")] });
+    std::fs::write(folder.join("pinned-files.json"), manifest.to_string()).unwrap();
+    for (name, bytes) in [("kept", "model"), ("changed", "MODEL")] {
+        let kept = root.compose().layout.path(LayoutKey::PinnedFiles).join("model/any").join(name);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join(format!("{name} file.bin")), bytes).unwrap();
+    }
+
+    let install_of = EngineInstall {
+        runtime,
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: Some(folder.join("ext")),
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config =
+        ManagedEngineConfig { install: install_of, home: Some(folder.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.install_package(&install(&guard, false, true)).unwrap();
+    // The runtime of that package, where the published snapshot has the engine load it from.
+    let published = std::fs::read(root.compose().runtime_snapshot.path()).unwrap();
+    let published: Value = serde_json::from_slice(&published).unwrap();
+    let load_target = Path::new(published["packages"][0]["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
+    std::fs::create_dir_all(load_target).unwrap();
+    std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
+    sign_in(&host, &outside, window, SUBJECT);
+    outside.http.answer(200, &json!({ "results": [{ "title": "found" }] }));
+
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    // Nothing is polled: the thread of the host only waits for the engine it started.
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let output = process.output();
+    let told: Vec<Value> = output
+        .iter()
+        .filter_map(|line| line.strip_prefix("told "))
+        .map(|reply| serde_json::from_str(reply).unwrap_or_else(|error| panic!("{error}: {reply}")))
+        .collect();
+    assert_eq!(told.len(), questions.as_array().unwrap().len(), "{output:?}");
+    let answer = |id: u32| told.iter().find(|reply| reply["id"] == id).unwrap_or_else(|| panic!("{id}: {told:?}"));
+    // Only macOS has a fence an answer could be read from.
+    let fenced = cfg!(target_os = "macos");
+    assert_eq!((&answer(1)["directory"], &answer(1)["trusted"]), (&json!(folder), &json!(false)));
+    assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
+    let outcomes: Vec<&Value> =
+        answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
+    assert_eq!(outcomes, if fenced { ["writable", "needs-approval"] } else { ["no-fence", "no-fence"] });
+    assert_eq!(answer(4)["view"]["rows"][0]["id"], guard["id"], "{}", answer(4));
+    assert_eq!(answer(5)["items"][0]["packageId"], guard["id"], "{}", answer(5));
+    assert_eq!(answer(6)["code"], "unknown_entry", "{}", answer(6));
+    assert_eq!(answer(7)["state"], "ready");
+    assert_eq!(answer(8)["output"], json!({ "results": [{ "title": "found" }] }), "{}", answer(8));
+    assert_eq!(answer(9)["message"], "this host keeps no native file bindings");
+    let checked =
+        json!({ "logicalKey": "model/any/kept", "sha256": Sha256Digest::hash_bytes(b"model"), "sizeBytes": 5 });
+    assert_eq!(answer(10)["record"], checked, "{}", answer(10));
+    for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
+        assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
+    }
+    let begun = told.iter().find(|reply| reply["type"] == "host-code.begin.reply").unwrap();
+    assert_eq!((&begun["requestId"], &begun["result"]["ok"]), (&json!("begin-1"), &json!(true)), "{begun}");
+    let last = outside.http.sent().pop().unwrap();
+    assert!(last.bearer && last.url.contains("web"), "the search left with the account's credential: {last:?}");
+
+    let reached = |milestone| host.timeline().elapsed_nanos(milestone);
+    poll_until(&host, "the start on the timeline", |_| reached(StartupMilestone::ExtensionActivated).is_some());
+    assert!(reached(StartupMilestone::EngineHttpReady) <= reached(StartupMilestone::ExtensionActivated));
+
+    // The engine dies with that package half loaded: it is not loaded again before the user says so.
+    let key = (pid("acme:guard"), InstallScope::Global);
+    assert!(!matches!(host.package_state(&key.0, &key.1), Some(PackageRuntimeState::Quarantined(_))));
+    let killed = Command::new("/bin/kill").args(["-9", &process.pid().to_string()]).status().unwrap();
+    assert!(killed.success());
+    poll_until(&host, "the quarantine", |host| {
+        matches!(host.package_state(&key.0, &key.1), Some(PackageRuntimeState::Quarantined(_)))
+    });
+    let report = host.shutdown(Duration::from_secs(20));
+    assert_eq!(report.owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
 }
 
 /// A listener on this computer's loopback, one per proxy, that accepts and answers nobody.

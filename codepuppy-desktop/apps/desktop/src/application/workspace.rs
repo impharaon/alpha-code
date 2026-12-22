@@ -9,13 +9,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_engine::sidecar_wire::{PinnedFileFailure, PinnedFileIntegrityRecord, PinnedFileKey, PinnedFileResult};
-use codepuppy_platform::filesystem::{
-    GitChange, GitError, GitHunk, TreeRow, WorkspaceGit, list_tree, read_pinned_file,
-};
+use codepuppy_platform::filesystem::{GitChange, GitError, GitHunk, TreeRow, WorkspaceGit, list_tree};
 use codepuppy_platform::pty::interactive_shell;
 use codepuppy_platform::{ContainmentError, PtyError, PtySessionHandle, PtySize};
-use codepuppy_preview::PreviewReadError;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{CommandOutcome, DomainError, IdentityError};
 use feature_workspace::{ChangeAction, WorkspaceTab};
@@ -27,8 +23,6 @@ use crate::windows::WorkspaceWindow;
 const TERMINAL_SIZE: PtySize = PtySize { columns: 120, rows: 30 };
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
 const TERMINAL_GRACE: Duration = Duration::from_secs(2);
-/// Largest file a prompt can name with `@`.
-const MAX_PINNED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One look at a workspace's folder: its tree, or its changes with the diff of one of them.
 enum Look {
@@ -848,34 +842,6 @@ impl DesktopHost {
         Ok(())
     }
 
-    /// Answers for the file `relative_path` that a prompt names with `@`, in the open workspace at
-    /// `directory`: its size and digest under the `key` the engine asked with. Such a key carries no
-    /// path, so the caller keeps which file it stands for. A folder no window has open, a path that
-    /// leads out of it and a file above 16 MiB deliver nothing. Reads the file on the calling thread.
-    pub fn answer_sidecar_pinned_file(
-        &self,
-        directory: &CanonicalDirectory,
-        relative_path: &str,
-        key: PinnedFileKey,
-    ) -> PinnedFileResult {
-        let failed = |failure, detail: &str| PinnedFileResult::Failed { failure, detail: detail.to_owned() };
-        if !self.workspaces_snapshot().open.iter().any(|open| open.directory == *directory) {
-            return failed(PinnedFileFailure::Resolution, "workspace-not-open");
-        }
-        match read_pinned_file(directory, relative_path, MAX_PINNED_FILE_BYTES) {
-            Ok(bytes) => PinnedFileResult::Delivered {
-                record: PinnedFileIntegrityRecord {
-                    logical_key: key,
-                    sha256: codepuppy_platform::crypto::sha256(&bytes),
-                    size_bytes: bytes.len() as u64,
-                },
-            },
-            Err(PreviewReadError::TooLarge) => failed(PinnedFileFailure::Other, "file-too-large"),
-            Err(PreviewReadError::Io) => failed(PinnedFileFailure::Disk, "file-unreadable"),
-            Err(_) => failed(PinnedFileFailure::Resolution, "file-not-in-workspace"),
-        }
-    }
-
     /// What the engine adapter reported about a workspace's files and changes.
     pub fn report_workspace(&self, workspace: WorkspaceId, facts: WorkspaceFacts) {
         let mut core = self.core.borrow_mut();
@@ -1525,29 +1491,5 @@ mod tests {
         host.flush_background();
         assert!(host.window_leases(window).is_empty() && props(&host, window).terminals.is_empty());
         assert_eq!(host.job_error(window), Some(NOT_DONE));
-    }
-
-    #[test]
-    fn a_pinned_file_is_answered_only_inside_a_folder_that_is_open() {
-        let folder = Folder::new("pinned", &[("docs/note.md", "pinned bytes")]);
-        let outside = Folder::new("pinned-outside", &[("secret.md", "secret")]);
-        let host = real_host(Some(&folder), |_| {});
-        let answer = |root: &Folder, path: &str| {
-            host.answer_sidecar_pinned_file(&root.directory(), path, PinnedFileKey::new("note.md").unwrap())
-        };
-        let refused =
-            |result| matches!(result, PinnedFileResult::Failed { failure: PinnedFileFailure::Resolution, .. });
-        assert!(refused(answer(&folder, "docs/note.md")), "no window has the folder open");
-
-        let window = host.open_window(Surface::Conversation).window();
-        let PinnedFileResult::Delivered { record } = answer(&folder, "docs/note.md") else { panic!("not delivered") };
-        assert_eq!(record.verify(&codepuppy_platform::crypto::sha256(b"pinned bytes"), 12), Ok(()));
-        let way_out = format!("../{}/secret.md", outside.0.file_name().unwrap().to_str().unwrap());
-        for path in [way_out.as_str(), "/etc/hosts", "docs", "gone.md"] {
-            assert!(refused(answer(&folder, path)), "{path}");
-        }
-        assert!(refused(answer(&outside, "secret.md")));
-        host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
-        assert!(refused(answer(&folder, "docs/note.md")));
     }
 }

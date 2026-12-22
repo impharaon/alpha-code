@@ -17,6 +17,9 @@ mod support;
 #[path = "../support/wave1.rs"]
 mod fixtures;
 
+#[path = "../support/wave2.rs"]
+mod wave2;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::mpsc::{Receiver, channel};
@@ -26,24 +29,31 @@ use codepuppy_account::{
     AuthState, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier, EnvironmentsV1, PkceExchange,
     ProcessEndpointOverrides, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode, SignInGrant, WalletSession,
 };
+use codepuppy_automation::{
+    AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
+};
 use codepuppy_cloud::{
     CloudAnswer, CloudFailure, CloudRoute, CloudToolCall, CloudTransportPort, ContentBlockSource,
     DirectCloudHttpRequest, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict, ReconcileFinding, SourceRange,
     UploadIntent, VideoAnswer, VideoSource,
 };
-use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WorkspaceId,
+};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::primitives::{
     AmbiguousCause, CurrencyCode, MoneyMinor, MutationFailure, Redacted, Sha256Digest, UtcTimestamp,
 };
 use codepuppy_contracts::settings::EndpointOverridesV1;
+use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::{
-    AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, LinkOutcome, StartOrder, Surface,
-    WalletPagePort, WindowShell,
+    AccountGateway, CatalogFeedPort, Composition, DesktopHost, GatewayError, HostEnvironment, LinkOutcome, StartOrder,
+    Surface, WalletPagePort, WindowShell,
 };
 use codepuppy_engine::sidecar_wire::{
     CloudAccessState, CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext, JsonDocument,
 };
+use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
@@ -51,10 +61,12 @@ use codepuppy_platform::{
 };
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
+use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
 use fixtures::*;
 use serde_json::Value;
 use support::*;
+use wave2::ModelInbox;
 
 #[test]
 fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four_tiers() {
@@ -520,6 +532,10 @@ impl AccountGateway for Website {
 
 /// The host of `composition`'s data root with `website` and its cloud as the network.
 fn connected(composition: &Composition, website: &Arc<Website>, start: StartOrder, wallet: bool) -> DesktopHost {
+    composition.desktop_host(signed_out_config(), outside(website, start, wallet))
+}
+
+fn outside(website: &Arc<Website>, start: StartOrder, wallet: bool) -> HostEnvironment {
     let mut environment = environment(None);
     environment.gateway = Arc::clone(website) as Arc<dyn AccountGateway>;
     environment.secrets = Arc::new(CountingSecrets::default());
@@ -527,12 +543,15 @@ fn connected(composition: &Composition, website: &Arc<Website>, start: StartOrde
     environment.wallet_page = wallet.then(|| Arc::clone(website) as Arc<dyn WalletPagePort>);
     environment.catalog_feed = Some(Arc::clone(website) as Arc<dyn CatalogFeedPort>);
     environment.start = start;
-    composition.desktop_host(signed_out_config(), environment)
+    environment
 }
 
 /// An account window signed in as account `a`, whose status and keywords arrived.
 fn signed_in(composition: &Composition, website: &Arc<Website>, wallet: bool) -> Runtime<WindowShell> {
-    let host = connected(composition, website, StartOrder::BeforeFirstFrame, wallet);
+    signed_in_at(&connected(composition, website, StartOrder::BeforeFirstFrame, wallet), website)
+}
+
+fn signed_in_at(host: &DesktopHost, website: &Arc<Website>) -> Runtime<WindowShell> {
     let mut rt = runtime(host.open_window(Surface::Account), false);
     website.browser.will_grant(grant("a", Edition::Cn, None));
     website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
@@ -742,6 +761,12 @@ fn a_video_job_that_ran_when_the_application_ended_is_followed_after_the_next_st
     assert_eq!(cloud.sent(CloudRoute::VideoUnderstand).len(), 1, "the footage was paid for once");
 }
 
+/// An engine that was started for the account `host` has now.
+fn engine_of(host: &DesktopHost) -> AskingEngine {
+    let account_epoch = host.account_snapshot().unwrap().epoch;
+    AskingEngine { generation: EngineGeneration::new(1), account_epoch, fence: None }
+}
+
 #[test]
 fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_sent_again() {
     let root = TempRoot::new("w1-sidecar", BuildChannel::Dev);
@@ -752,18 +777,23 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
         let id = || String::from("id");
         let call = CloudCallContext { directory: id(), session_id: id(), agent: id(), call_id: id(), message_id: id() };
         let request = CloudCallRequest { call, tool, input: JsonDocument::from_json_text(input).unwrap() };
-        let (answer, answered) = channel();
-        host.answer_sidecar_cloud_call(request, move |reply| answer.send(reply).unwrap());
-        host.flush_background();
-        answered.recv().unwrap()
+        match host.sidecar_answers().answer(&engine_of(host), &SidecarInbound::CloudCall(request)) {
+            Some(HostReply::CloudCall(reply)) => reply,
+            other => panic!("{other:?}"),
+        }
     };
+    let access =
+        |host: &DesktopHost| match host.sidecar_answers().answer(&engine_of(host), &SidecarInbound::CloudAccess) {
+            Some(HostReply::CloudAccess(reply)) => reply.state,
+            other => panic!("{other:?}"),
+        };
     let failure = |reply| match reply {
         CloudCallReply::Failed { failure, .. } => failure,
         other => panic!("{other:?}"),
     };
 
     let signed_out = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
-    assert_eq!(signed_out.answer_sidecar_cloud_access().state, CloudAccessState::LoggedOut);
+    assert_eq!(access(&signed_out), CloudAccessState::LoggedOut);
     let refused = failure(call(&signed_out, CloudCallTool::CloudWebSearch, r#"{"query":"q"}"#));
     assert_eq!((refused.code.as_str(), refused.next), ("not-authenticated", CloudFailureNext::CodepuppyAccess));
     assert!(cloud.sent(CloudRoute::WebSearch).is_empty());
@@ -771,7 +801,7 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
 
     let mut rt = signed_in(&composition, &website, false);
     let host = host_of(&rt);
-    assert_eq!(host.answer_sidecar_cloud_access().state, CloudAccessState::Ready);
+    assert_eq!(access(host), CloudAccessState::Ready);
     cloud.answer(CloudRoute::WebSearch, Ok(CloudAnswer::Body(br#"{"results":[]}"#.to_vec())));
     let answered = call(host, CloudCallTool::CloudWebSearch, r#"{"query":"q"}"#);
     let expected = JsonDocument::from_json_text(r#"{"results":[]}"#).unwrap();
@@ -788,6 +818,76 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
     assert_eq!(cloud.lookups(), looked_up + 1);
     assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_found"));
     assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "one charge, no second send");
+}
+
+/// What an automation's turn hands to the cloud is part of the run: the engine learns that the job
+/// started only once the run waits for it.
+#[test]
+fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
+    let root = TempRoot::new("w1-run-job", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let (website, inbox) = (Arc::new(Website::default()), Arc::new(ModelInbox::default()));
+    let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
+    let anchor = environment.clock.now_utc();
+    environment.automation_engine = Some(inbox.clone());
+    let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
+    let host = host_of(&rt);
+    let id = AutomationId::new("nightly").unwrap();
+    let task = AutomationTask {
+        id: id.clone(),
+        name: String::from("review"),
+        prompt: String::from("review the changes"),
+        enabled: true,
+        schedule: ScheduleSpec::Interval { every_minutes: 60 },
+        overlap: OverlapPolicy::Skip,
+        catch_up: CatchUpPolicy::SkipMissed,
+        anchor,
+        next_due: None,
+        queued: None,
+    };
+    host.upsert_automation(task).unwrap();
+    host.automation_action(rt.state.window(), AutomationAction::RunNow(id)).unwrap();
+    host.flush_background();
+    let run = || host.automation_snapshot().unwrap().runs.remove(0);
+    let staged = run().staged;
+
+    let answers = host.sidecar_answers();
+    let ask = |tool, session: &str, input: &str| {
+        let id = || String::from("id");
+        let session_id = session.to_owned();
+        let call = CloudCallContext { directory: id(), session_id, agent: id(), call_id: id(), message_id: id() };
+        let request = CloudCallRequest { call, tool, input: JsonDocument::from_json_text(input).unwrap() };
+        let answered = answers.answer(&engine_of(host), &SidecarInbound::CloudCall(request));
+        assert!(
+            matches!(answered, Some(HostReply::CloudCall(CloudCallReply::Succeeded { ok: true, .. }))),
+            "{answered:?}"
+        );
+    };
+    for (session, name) in [("ses_chat", "job_chat"), (staged.session_id.as_str(), "job_run")] {
+        website.cloud.answer(CloudRoute::JobDispatch, accepted(name));
+        ask(CloudCallTool::CloudDispatch, session, r#"{"kind":"code-review"}"#);
+    }
+    // The turn ends right after, before the host had a look at anything.
+    let workspace_id = WorkspaceId::new("wrk_reports").unwrap();
+    let report = PreviewResourceRef::WorkspaceFile { workspace_id, relative_path: String::from("review.md") };
+    inbox.finish(&staged, TurnOutcome::Completed { report: report.clone() });
+    let look = || {
+        host.on_system_wake();
+        host.flush_background();
+    };
+    look();
+    let linked = |state| LinkedCloudJob { job: job("job_run"), state, steps: None };
+    assert_eq!(run().cloud_jobs, [linked(CloudJobState::Queued)], "a chat's job is no run's");
+    assert!(matches!(run().phase, RunPhase::Running { .. }), "the turn is over, its job is not: {:?}", run().phase);
+
+    // Whichever session asks how far the job is, the run hears of it too.
+    let ended = r#"{"schema_version":1,"job_id":"job_run","status":"completed","autonomy":"pipeline","kind":"code-review","progress":{"phase":"completed"},"artifact_ids":[],"result":null,"error":null}"#;
+    website.cloud.answer(CloudRoute::JobStatus, Ok(CloudAnswer::Body(ended.as_bytes().to_vec())));
+    ask(CloudCallTool::CloudStatus, "ses_chat", r#"{"job_id":"job_run"}"#);
+    look();
+    assert_eq!(run().cloud_jobs, [linked(CloudJobState::Completed)]);
+    assert_eq!(run().phase, RunPhase::Succeeded { report });
+    assert_eq!(inbox.execution_count(), 1);
 }
 
 #[test]

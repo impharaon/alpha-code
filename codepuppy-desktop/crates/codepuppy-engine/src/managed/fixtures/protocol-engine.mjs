@@ -93,6 +93,8 @@ function answer(method, path, query, body) {
     return data({ id: session.id, location: session.location })
   }
   if (area === "session" && id === "active") return data({})
+  // `experimental.job.list`: this server moves nothing to the background.
+  if (area === "experimental" && id === "job") return data([])
   if (area === "session") {
     const session = sessions.get(id)
     return session ? inSession(method, session, rest, query, body) : refused(404, "SessionNotFoundError")

@@ -124,7 +124,8 @@ fn journey(locale: Locale, system_dark: bool) {
     press(&mut rt1, dark_choice);
     let toggled = host.window(id1).unwrap().theme;
     assert_ne!(toggled, ThemeChoice::System);
-    press(&mut rt1, "settings/font-size-option#4");
+    type_font_size(&mut rt1, 16);
+    settle_writes(&mut rt1);
     assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 16);
     key(&mut rt1, Key::Command('2'), Mods::CMD);
     assert_eq!(host.window(id1).unwrap().surface, Surface::Models);

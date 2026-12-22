@@ -17,8 +17,8 @@ pub use full::{
     view,
 };
 
-/// Font sizes offered by the page; a committed size outside the list is shown too.
-pub const FONT_SIZES: [u32; 8] = [12, 13, 14, 15, 16, 18, 20, 24];
+/// Font sizes offered by the page: every size the document accepts.
+pub const FONT_SIZES: std::ops::RangeInclusive<u32> = 8..=72;
 
 /// Command id of the auto-save switch.
 pub const AUTO_SAVE_COMMAND: &str = "settings.auto-save";

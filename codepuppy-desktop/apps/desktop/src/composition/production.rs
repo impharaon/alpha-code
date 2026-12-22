@@ -423,6 +423,7 @@ pub fn production_ports(
     let egress = Arc::new(EngineEgress::new(proxy(), proxy(), egress_listener));
     let engine = engine.map(|activator| {
         activator.leave_through(Arc::clone(&egress));
+        activator.call_models_as(Arc::clone(&link));
         let site = EngineSite {
             channel,
             data_root: DataRootKey::of_path(composition.layout.root()),

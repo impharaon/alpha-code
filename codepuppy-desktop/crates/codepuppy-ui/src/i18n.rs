@@ -163,6 +163,9 @@ messages! {
     SettingsFollowupQueue = "settings.followup.queue" { zh: "排队", en: "Queue" }
     SettingsFollowupSteer = "settings.followup.steer" { zh: "插入", en: "Steer" }
     SettingsFontSizeLabel = "settings.font-size.label" { zh: "字号", en: "Font size" }
+    SettingsFontSizeRange = "settings.font-size.range" { zh: "8 到 72", en: "8 to 72" }
+    SettingsFontSizeDecrease = "settings.font-size.decrease" { zh: "减小字号", en: "Decrease font size" }
+    SettingsFontSizeIncrease = "settings.font-size.increase" { zh: "增大字号", en: "Increase font size" }
     SettingsThemeLabel = "settings.theme.label" { zh: "浅色与深色", en: "Light and dark" }
     SettingsThemeSystem = "settings.theme.system" { zh: "跟随系统", en: "Match system" }
     SettingsThemeLight = "settings.theme.light" { zh: "浅色", en: "Light" }

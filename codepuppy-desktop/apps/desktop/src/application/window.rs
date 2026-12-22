@@ -58,6 +58,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         core.windows.remove(window);
         core.app.deep_links.window_gone(window);
+        core.give_up_unconfirmed(window);
         // The window's native view and reads go with it.
         core.preview(codepuppy_preview::Command::CloseWindow { window }).ok();
         core.leave_workspaces(window);

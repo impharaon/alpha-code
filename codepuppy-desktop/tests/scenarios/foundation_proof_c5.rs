@@ -1,0 +1,1120 @@
+//! Scenario (C5, ADR-036#generation, ADR-059#runtime, ADR-060#boundaries, AC-01, AC-04..AC-09,
+//! AC-12, AC-18, RT-01, RT-07..RT-15): the foundation carries a whole journey in Production, on
+//! parts nothing stands in for.
+//!
+//! Path A: two real windows, a preference pressed in one, the document on the disk, the other window
+//! and the next start. Path B: a conversation with the engine of this repository, started by the
+//! activator the application uses, over its own bootstrap, credentials, event stream and controls,
+//! down to the model request that leaves it. Everything between a press in a window and that
+//! request is the build's own.
+//!
+//! What lies outside this computer is on it: the model is a server on a loopback port that costs
+//! nothing and records each request, and the sign-in is answered by the test's HTTP seam. The
+//! activator is wrapped in [`Observed`], which hands everything on, counts it, and can lose an
+//! answer the engine already gave.
+//!
+//! Processes and sockets are looked up, and a connection is broken, by the means of macOS; the proof
+//! of another system is its own.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
+use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, MessageId, ServerOwner, SessionId, WindowId};
+use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
+use codepuppy_contracts::ports::TimestampedIdMint;
+use codepuppy_contracts::primitives::{AmbiguousCause, Redacted, RevisionToken};
+use codepuppy_contracts::runtime::{RuntimeState, StartupPhase};
+use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
+use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_desktop::composition::account_link::AccountLink;
+use codepuppy_desktop::composition::egress::EngineEgress;
+use codepuppy_desktop::composition::engine::{
+    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+};
+use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::runtime::{ResourceKind, ShutdownReport, StartFailure, StopReport};
+use codepuppy_desktop::{
+    CompositionProfile, DesktopHost, HostSeams, Surface, WINDOW_SIZE, WindowShell, compose_for_profile,
+};
+use codepuppy_engine::{
+    ClientTimeouts, ConnectionPhase, EngineApproval, EngineEndpoint, EngineHttpClient, EngineLiveNotification,
+    EngineReadError, HandshakeError, ManagedEngineProcess, ManagedLimits, ManagedNodeRuntime,
+};
+use codepuppy_session::timeline::{ExecutionStatus, HistorySnapshot, MessageRole};
+use codepuppy_session::{
+    ControlFailure, EngineControl, EngineControlPort, PromptReconcilePort, PromptTransportPort, ReconcileOutcome,
+};
+use codepuppy_ui::ThemeChoice;
+use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
+use feature_conversation::COMPOSER;
+use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use production::*;
+use serde_json::{Value, json};
+use support::*;
+
+const SUBJECT: &str = "acct_user_1";
+/// Longer than the engine of this repository needs to start from its sources on a busy computer.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+// ── the model ───────────────────────────────────────────────────────────────────────────────
+
+/// One request the model received.
+#[derive(Clone, Debug)]
+struct ModelRequest {
+    route: String,
+    authorization: Option<String>,
+    body: Value,
+}
+
+impl ModelRequest {
+    fn texts(&self, role: &str) -> Vec<String> {
+        let messages = self.body["messages"].as_array().cloned().unwrap_or_default();
+        let text = |message: &Value| match &message["content"] {
+            Value::String(text) => text.clone(),
+            parts => parts.as_array().into_iter().flatten().filter_map(|part| part["text"].as_str()).collect(),
+        };
+        messages.iter().filter(|message| message["role"] == role).map(text).collect()
+    }
+
+    /// The engine names a new session with a request of its own beside the first turn
+    /// (`packages/core/src/session/title.ts`).
+    fn names_the_session(&self) -> bool {
+        self.texts("user").last().is_some_and(|text| text.ends_with("Reply with only the title."))
+    }
+}
+
+/// How the model answers one turn.
+enum Answer {
+    Whole(&'static str),
+    /// The first part at once, the rest when the test says so.
+    Held {
+        first: &'static str,
+        rest: &'static str,
+        turn: Arc<HeldTurn>,
+    },
+}
+
+#[derive(Default)]
+struct HeldTurn {
+    released: AtomicBool,
+    /// The engine closed the request before its answer was complete.
+    hung_up: AtomicBool,
+}
+
+/// A model on a loopback port, speaking the OpenAI-compatible stream the platform's proxy speaks.
+/// A turn nobody scripted an answer for is refused, so one too many cannot pass unseen.
+struct Model {
+    port: u16,
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+    answers: Arc<Mutex<VecDeque<Answer>>>,
+}
+
+impl Model {
+    fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, answers) = (Arc::<Mutex<Vec<ModelRequest>>>::default(), Arc::<Mutex<_>>::default());
+        let (seen, scripted) = (Arc::clone(&requests), Arc::clone(&answers));
+        // Ends with the test's process, like every connection to it.
+        thread::spawn(move || {
+            for connection in listener.incoming().flatten() {
+                let (seen, scripted) = (Arc::clone(&seen), Arc::clone(&scripted));
+                thread::spawn(move || {
+                    // An engine that hung up needs no answer.
+                    serve(connection, &seen, &scripted).ok();
+                });
+            }
+        });
+        Self { port, requests, answers }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn answers_next(&self, answer: Answer) {
+        self.answers.lock().unwrap().push_back(answer);
+    }
+
+    fn holds_next(&self, first: &'static str, rest: &'static str) -> Arc<HeldTurn> {
+        let turn = Arc::new(HeldTurn::default());
+        self.answers_next(Answer::Held { first, rest, turn: Arc::clone(&turn) });
+        turn
+    }
+
+    fn requests(&self) -> Vec<ModelRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// The requests that ran a turn, in order.
+    fn turns(&self) -> Vec<ModelRequest> {
+        self.requests().into_iter().filter(|request| !request.names_the_session()).collect()
+    }
+}
+
+fn read_request(connection: &mut TcpStream) -> std::io::Result<ModelRequest> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    let head = loop {
+        let count = connection.read(&mut chunk)?;
+        if count == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes[..head]).into_owned();
+    let header = |name: &str| {
+        let mut lines = text.lines().filter_map(|line| line.split_once(':'));
+        lines.find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim().to_owned())
+    };
+    let length: usize = header("content-length").map_or(0, |length| length.parse().unwrap());
+    let mut body = bytes.split_off(head);
+    while body.len() < length {
+        let count = connection.read(&mut chunk)?;
+        if count == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        body.extend_from_slice(&chunk[..count]);
+    }
+    Ok(ModelRequest {
+        route: text.lines().next().unwrap_or_default().trim_end_matches(" HTTP/1.1").to_owned(),
+        authorization: header("authorization"),
+        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+    })
+}
+
+fn serve(
+    mut connection: TcpStream,
+    seen: &Mutex<Vec<ModelRequest>>,
+    scripted: &Mutex<VecDeque<Answer>>,
+) -> std::io::Result<()> {
+    let request = read_request(&mut connection)?;
+    let title = request.names_the_session();
+    let of_model = request.route == "POST /v1/chat/completions";
+    seen.lock().unwrap().push(request);
+    let answer = match (of_model, title) {
+        (true, true) => Some(Answer::Whole("Foundation proof")),
+        (true, false) => scripted.lock().unwrap().pop_front(),
+        (false, _) => None,
+    };
+    let Some(answer) = answer else {
+        return connection.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    };
+    let chunk = |delta: Value, finish: Value| {
+        let choice = json!({ "index": 0, "delta": delta, "finish_reason": finish });
+        let usage = json!({ "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 });
+        let chunk = json!({
+            "id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "fable",
+            "choices": [choice], "usage": usage,
+        });
+        format!("data: {chunk}\n\n")
+    };
+    let says = |text: &str| chunk(json!({ "role": "assistant", "content": text }), Value::Null);
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+    let end = chunk(json!({}), json!("stop")) + "data: [DONE]\n\n";
+    match answer {
+        Answer::Whole(text) => connection.write_all((head.to_owned() + &says(text) + &end).as_bytes()),
+        Answer::Held { first, rest, turn } => {
+            connection.write_all((head.to_owned() + &says(first)).as_bytes())?;
+            connection.set_read_timeout(Some(Duration::from_millis(5)))?;
+            while !turn.released.load(Ordering::SeqCst) {
+                let left = match connection.read(&mut [0; 64]) {
+                    Ok(count) => count == 0,
+                    Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+                };
+                if left {
+                    turn.hung_up.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+            connection.write_all((says(rest) + &end).as_bytes())
+        }
+    }
+}
+
+// ── the engine ──────────────────────────────────────────────────────────────────────────────
+
+/// What passed between the host and its engine, and what the test makes of it.
+#[derive(Default)]
+struct Traffic {
+    starts: AtomicUsize,
+    failed_starts: Mutex<Vec<StartFailure>>,
+    /// Every prompt handed to the engine: one `POST /prompt` each.
+    prompts: Mutex<Vec<MessageId>>,
+    /// Every read-only look for a prompt by its id.
+    probes: Mutex<Vec<(SessionId, MessageId)>>,
+    controls: Mutex<Vec<EngineControl>>,
+    histories: AtomicUsize,
+    /// What the event stream said about itself.
+    stream: Mutex<Vec<&'static str>>,
+    /// What happened to a held answer and to the controls, in the order it happened.
+    order: Mutex<Vec<&'static str>>,
+    /// While set, the answer to a prompt waits here after the engine gave it.
+    slow_answer: Mutex<Option<Arc<StepGate>>>,
+    /// Answers about a prompt that are lost on their way back, after the engine gave them.
+    lost_answers: AtomicUsize,
+    /// While set, nothing of the event stream is delivered yet.
+    late_events: AtomicBool,
+}
+
+impl Traffic {
+    fn loses_this_answer(&self) -> bool {
+        self.lost_answers.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok()
+    }
+
+    fn happened(&self, what: &'static str) {
+        self.order.lock().unwrap().push(what);
+    }
+
+    fn stream_said(&self, what: &str) -> usize {
+        self.stream.lock().unwrap().iter().filter(|said| **said == what).count()
+    }
+}
+
+/// The activator the application uses; its ports are handed on by [`ObservedPorts`].
+struct Observed {
+    activator: Arc<ManagedEngineActivator>,
+    traffic: Arc<Traffic>,
+}
+
+struct ObservedPorts {
+    ports: EngineRuntimePorts,
+    traffic: Arc<Traffic>,
+}
+
+impl EngineActivatorPort for Observed {
+    fn engine_owner(&self) -> ServerOwner {
+        self.activator.engine_owner()
+    }
+
+    fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
+        self.traffic.starts.fetch_add(1, Ordering::SeqCst);
+        let ports = self.activator.activate_engine(start).inspect_err(|failure| {
+            self.traffic.failed_starts.lock().unwrap().push(failure.clone());
+        })?;
+        let observed = Arc::new(ObservedPorts { ports: ports.clone(), traffic: Arc::clone(&self.traffic) });
+        Ok(EngineRuntimePorts { prompts: observed.clone(), control: observed.clone(), live: observed, ..ports })
+    }
+
+    fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport {
+        self.activator.deactivate_engine(instance, within_ms)
+    }
+
+    fn disconnect_engine(&self, instance: EngineInstanceId) {
+        self.activator.disconnect_engine(instance);
+    }
+
+    fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
+        self.activator.watch_losses(watcher);
+    }
+
+    fn leave_through(&self, egress: Arc<EngineEgress>) {
+        self.activator.leave_through(egress);
+    }
+
+    fn call_models_as(&self, account: Arc<AccountLink>) {
+        self.activator.call_models_as(account);
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+        self.activator.refresh_models(instance)
+    }
+}
+
+impl PromptTransportPort for ObservedPorts {
+    fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
+        self.traffic.prompts.lock().unwrap().push(submission.message_id.clone());
+        let answer = self.ports.prompts.submit(submission);
+        let gate = self.traffic.slow_answer.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.traffic.happened("the answer to the prompt waits");
+            gate.pass();
+            self.traffic.happened("the answer to the prompt leaves");
+        }
+        if self.traffic.loses_this_answer() { ambiguous(AmbiguousCause::Transport) } else { answer }
+    }
+}
+
+impl PromptReconcilePort for ObservedPorts {
+    fn probe_admitted(&self, session: &SessionId, message: &MessageId) -> ReconcileOutcome {
+        self.traffic.probes.lock().unwrap().push((session.clone(), message.clone()));
+        let answer = self.ports.prompts.probe_admitted(session, message);
+        if self.traffic.loses_this_answer() { ReconcileOutcome::StillUnknown } else { answer }
+    }
+}
+
+impl EngineControlPort for ObservedPorts {
+    fn control(&self, control: &EngineControl) -> Result<(), ControlFailure> {
+        self.traffic.controls.lock().unwrap().push(control.clone());
+        self.traffic.happened("the control arrives");
+        let answer = self.ports.control.control(control);
+        self.traffic.happened("the control is answered");
+        answer
+    }
+}
+
+impl EngineLivePort for ObservedPorts {
+    fn next_notification(&self) -> Option<EngineLiveNotification> {
+        if self.traffic.late_events.load(Ordering::SeqCst) {
+            return None;
+        }
+        let next = self.ports.live.next_notification()?;
+        let said = match &next {
+            EngineLiveNotification::Connected => Some("connected"),
+            EngineLiveNotification::Disconnected { .. } => Some("disconnected"),
+            EngineLiveNotification::GapDetected { .. } => Some("gap"),
+            EngineLiveNotification::Closed { .. } => Some("closed"),
+            _ => None,
+        };
+        self.traffic.stream.lock().unwrap().extend(said);
+        Some(next)
+    }
+
+    fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
+        self.traffic.histories.fetch_add(1, Ordering::SeqCst);
+        self.ports.live.history(session)
+    }
+
+    fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
+        self.ports.live.pending_approvals(session)
+    }
+}
+
+// ── the application ─────────────────────────────────────────────────────────────────────────
+
+/// One data root with the engine of this repository installed, and what lies outside it.
+struct Machine {
+    root: TempRoot,
+    outside: Outside,
+    model: Model,
+    traffic: Arc<Traffic>,
+    /// The script the engine runs, of this test alone: its processes are found by it.
+    entry: PathBuf,
+}
+
+impl Machine {
+    fn new(name: &str) -> Self {
+        let outside = Outside::new(CountingEngine::managed());
+        let folder = outside.folder.path.canonicalize().unwrap();
+        let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize().unwrap();
+        let place = |file: &str, content: String| {
+            write(&folder.join("app").join(file), content.as_bytes());
+            folder.join("app").join(file)
+        };
+        // `startEngine` behind the steps of `sidecar.ts`, and the extension, both from this checkout.
+        let engine = sources.join("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/tree-engine.ts");
+        let entry = place("engine.ts", format!("import {}\n", json!(engine)));
+        let ext = sources.join("packages/ext/src/plugin.ts");
+        place("ext/server.js", format!("export {{ default }} from {}\n", json!(ext)));
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        Self { root, outside, model: Model::start(), traffic: Arc::default(), entry }
+    }
+
+    fn app(&self) -> PathBuf {
+        self.entry.parent().unwrap().to_path_buf()
+    }
+
+    /// The folder the user works in.
+    fn project(&self) -> CanonicalDirectory {
+        let project = self.app().parent().unwrap().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        CanonicalDirectory::new(project.to_str().unwrap()).unwrap()
+    }
+
+    /// The Production host the application starts, on the activator it starts engines with. The
+    /// environment of the process pins the platform to this computer.
+    fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
+        let platform = Some(self.model.origin());
+        self.start_with(ProcessEndpointOverrides { platform, ..ProcessEndpointOverrides::default() })
+    }
+
+    fn start_with(&self, process_endpoints: ProcessEndpointOverrides) -> (DesktopHost, Arc<ManagedEngineActivator>) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let bun = std::env::split_paths(&path).map(|folder| folder.join("bun")).find(|file| file.is_file());
+        let install = EngineInstall {
+            runtime: ManagedNodeRuntime::Node(bun.expect("the engine of this repository needs `bun` on PATH")),
+            entry: self.entry.clone(),
+            // From its sources the engine enters no fence; that the module is there is all a start looks for.
+            fence_addon: self.entry.clone(),
+            ext_plugin: Some(self.app().join("ext")),
+            office_manifest: self.app().join("office-tools.json"),
+        };
+        let limits = ManagedLimits { start: PATIENCE, ..ManagedLimits::DEFAULT };
+        let config = ManagedEngineConfig { install, home: Some(self.app().join("home")), limits };
+        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+        let activator = Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config).unwrap());
+        let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
+        let seams = HostSeams {
+            engine: Some(Arc::new(observed)),
+            // The ids the application mints; the engine takes them as they are.
+            ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
+            process_endpoints,
+            ..self.outside.seams()
+        };
+        let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap();
+        let mut config = self.outside.config();
+        config.workspace = Some(self.project());
+        (composed.desktop_host(config), activator)
+    }
+
+    /// What earlier runs left in the data root: the models the engine registered and the platform
+    /// catalog that was applied.
+    fn ran_before(&self) {
+        let composition = self.root.compose();
+        write_engine_models(&composition, &[(PLATFORM, "fable")]);
+        let model = json!({
+            "id": "fable", "pricing": { "input": 1, "output": 1 }, "display": { "name": "Fable", "brand": "test" },
+            "limits": { "context": 128_000, "output": 8_000 }, "imageInput": false,
+        });
+        let platform =
+            json!({ "fetchedAt": "2026-12-22T00:00:00Z", "pricingBasisModelId": "fable", "models": [model] });
+        let catalog = json!({ "generation": 1, "platform": platform });
+        write(composition.layout.path(LayoutKey::AppliedCatalog), catalog.to_string().as_bytes());
+    }
+
+    /// How many processes of this machine run this engine.
+    fn engine_processes(&self) -> usize {
+        let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
+        String::from_utf8_lossy(&listed.stdout).matches(self.entry.to_str().unwrap()).count()
+    }
+}
+
+/// The open windows of one host.
+struct Desk {
+    host: DesktopHost,
+    traffic: Arc<Traffic>,
+    windows: Vec<(WindowId, Runtime<WindowShell>)>,
+}
+
+impl Desk {
+    fn new(host: DesktopHost, machine: &Machine) -> Self {
+        Self { host, traffic: Arc::clone(&machine.traffic), windows: Vec::new() }
+    }
+
+    /// Opens a window as large as the application opens it and draws its first frame.
+    fn open(&mut self, surface: Surface) -> usize {
+        self.open_in(surface, WINDOW_SIZE)
+    }
+
+    fn open_in(&mut self, surface: Surface, size: (f32, f32)) -> usize {
+        self.windows.push(open_drawn_in(&self.host, surface, size));
+        self.windows.len() - 1
+    }
+
+    /// Ends the application, which is given `within` for all of it and takes no longer.
+    fn end(&self, within: Duration) -> (ShutdownReport, Duration) {
+        let begun = Instant::now();
+        let report = self.host.shutdown(within);
+        let took = begun.elapsed();
+        assert!(took <= within, "the end took {took:?} of {within:?}: {report:?}");
+        (report, took)
+    }
+
+    fn id(&self, window: usize) -> WindowId {
+        self.windows[window].0
+    }
+
+    fn rt(&mut self, window: usize) -> &mut Runtime<WindowShell> {
+        &mut self.windows[window].1
+    }
+
+    /// One turn of the application's loop: finished work is applied and a stale window redrawn.
+    /// Nothing here waits.
+    fn turn(&mut self) {
+        self.host.poll_background();
+        for (id, rt) in &mut self.windows {
+            if self.host.is_stale(*id) {
+                rt.invalidate();
+            }
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(self) {
+            let errors: Vec<_> = self.windows.iter().map(|(id, _)| self.host.job_error(*id)).collect();
+            let starts = self.traffic.failed_starts.lock().unwrap().clone();
+            assert!(starts.is_empty(), "{what} did not happen: the engine did not start: {starts:?}");
+            assert!(Instant::now() < deadline, "{what} did not happen: {errors:?}, {:?}", self.rows(0));
+            thread::sleep(Duration::from_millis(2));
+            self.turn();
+        }
+    }
+
+    /// Presses `key` as the user does, who scrolls to what the page shows further down. The press
+    /// itself is all that runs; what it queued does not.
+    fn press(&mut self, window: usize, key: &str) {
+        if !Surface::ALL.into_iter().any(|surface| surface.tab_key() == key) {
+            scroll_to(self.rt(window), key);
+        }
+        press_only(self.rt(window), key);
+    }
+
+    fn drawn(&self, window: usize, key: &str) -> bool {
+        element(&self.windows[window].1, key).is_some()
+    }
+
+    /// Types into the composer of `window`: what the input method commits, then keys.
+    fn compose(&mut self, window: usize, committed: &str, typed: &str) {
+        self.press(window, COMPOSER);
+        let rt = self.rt(window);
+        rt.ime(Ime::Commit(committed.to_owned()));
+        rt.key(KeyEvent { key: Key::Text(typed.to_owned()), mods: Mods::NONE });
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
+    /// conversation. Nothing of this needs an engine.
+    fn begin_chat(&mut self, machine: &Machine, window: usize) {
+        sign_in(&self.host, &machine.outside, self.id(window), SUBJECT);
+        self.until("the folder", |desk| desk.windows.iter().all(|(id, _)| desk.host.chat(*id).is_some()));
+        assert_eq!(self.host.chat(self.id(window)).unwrap().directory, machine.project());
+        self.turn();
+        self.press(window, "models/picker");
+        self.press(window, "models/picker-option-platform");
+        let picked = model_key(ModelSource::Platform, PLATFORM, "fable");
+        assert_eq!(self.host.models_snapshot().selected, Some(picked));
+        self.press(window, Surface::Conversation.tab_key());
+    }
+
+    /// The engine ended the turn of the chat in `window`, and no work of the host is left.
+    fn idle(&self, window: usize) -> bool {
+        let session = self.host.chat(self.id(window)).and_then(|chat| chat.session);
+        let snapshot = self.host.session_snapshot();
+        let status = session.and_then(|session| snapshot.timeline(&session).map(|timeline| timeline.status().clone()));
+        status == Some(ExecutionStatus::Idle) && self.host.pending_background_jobs() == 0
+    }
+
+    /// The texts of the conversation `window` shows, as drawn.
+    fn rows(&self, window: usize) -> Vec<String> {
+        let row = |key: &str| key.starts_with("conversation/item-") && key.ends_with(":body");
+        let elements = self.windows[window].1.elements().into_iter();
+        let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
+        let rows: BTreeMap<_, _> = rows.map(|info| (info.key, info.text.or(info.label).unwrap_or_default())).collect();
+        rows.into_values().collect()
+    }
+
+    fn frame_waits(&self) -> (u64, u64) {
+        let diagnostics = self.host.runtime_diagnostics();
+        (diagnostics.frame().sync_network(), diagnostics.frame().blocking_io())
+    }
+
+    /// The first frame is drawn and what the data root holds was restored after it.
+    fn settle(&mut self) {
+        self.until("the restore", |desk| desk.host.schedule_l2_restore() && desk.host.pending_background_jobs() == 0);
+    }
+}
+
+/// The connections between this process and the server on `port`: a descriptor of each socket. The
+/// client holds a socket by more than one, so they are told apart by their two addresses.
+fn connections_to(port: u16) -> BTreeMap<String, String> {
+    let own = std::process::id().to_string();
+    let listed = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &own, &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:ESTABLISHED", "-Ffn"])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let mut lines = listed.lines();
+    let mut found = BTreeMap::new();
+    while let Some(line) = lines.next() {
+        if let Some(descriptor) = line.strip_prefix('f') {
+            found.insert(lines.next().unwrap().to_owned(), descriptor.to_owned());
+        }
+    }
+    found
+}
+
+/// Breaks every connection between this process and the server on `port`, as a network that fails
+/// does. Opening a descriptor by its path gives a second one of the same socket.
+fn break_connections_to(port: u16) -> usize {
+    let connections = connections_to(port);
+    for descriptor in connections.values() {
+        let same = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/fd/{descriptor}")).unwrap();
+        let socket = TcpStream::from(std::os::fd::OwnedFd::from(same));
+        assert_eq!(socket.peer_addr().unwrap().port(), port);
+        socket.shutdown(Shutdown::Both).unwrap();
+    }
+    connections.len()
+}
+
+/// Where the processes of the group `leader` leads are connected to now.
+fn peers_of(leader: u32) -> Vec<String> {
+    let listed =
+        Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-g", &leader.to_string(), "-i", "-Fn"]).output().unwrap();
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    listed.lines().filter_map(|line| line.split_once("->")).map(|(_, peer)| peer.to_owned()).collect()
+}
+
+fn port_of(process: &ManagedEngineProcess) -> u16 {
+    let connection = process.connection().unwrap();
+    connection.identity().key.endpoint.as_str().rsplit(':').next().unwrap().parse().unwrap()
+}
+
+/// Every file and folder below `root`, relative to it.
+fn listing(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            found.push(path.strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/"));
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    found
+}
+
+// ── path A: settings ────────────────────────────────────────────────────────────────────────
+
+/// What `window` says of the settings: the revision, the send preference and the font size.
+fn shown_settings(desk: &Desk, window: usize) -> (RevisionToken, PromptDelivery, u32) {
+    let presented = desk.host.presented(desk.id(window)).unwrap();
+    (presented.settings.unwrap().revision, presented.followup, presented.font_size)
+}
+
+/// The preference controls as `window` draws them, on both tabs that were edited.
+fn preference_pages(desk: &mut Desk, window: usize) -> Vec<Drawn> {
+    let mut drawn = Vec::new();
+    for tab in ["settings/tab-general", "settings/tab-appearance"] {
+        desk.press(window, tab);
+        drawn.extend(rendered(desk.rt(window)));
+    }
+    drawn
+}
+
+#[test]
+fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start() {
+    let machine = Machine::new("c5-settings");
+    let (host, activator) = machine.start();
+    let settings_file = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+    let mut desk = Desk::new(host, &machine);
+    let quiet = |desk: &Desk| {
+        assert_eq!(desk.frame_waits(), (0, 0));
+        assert_eq!(desk.host.resource_states(ResourceKind::Engine), []);
+        assert!(activator.process(EnginePurpose::Interactive).is_none());
+        assert_eq!(machine.engine_processes(), 0);
+    };
+
+    // L0, L1: a first frame, and one of a second window. No file, network or engine is behind them.
+    assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L0);
+    let settings = desk.open_in(Surface::Settings, (1280.0, 720.0));
+    assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L1);
+    let chat = desk.open_in(Surface::Conversation, (1280.0, 720.0));
+    quiet(&desk);
+    desk.settle();
+    let before = shown_settings(&desk, settings);
+    assert_eq!((before.1, before.2), (PromptDelivery::Queue, 14));
+    assert_eq!(shown_settings(&desk, chat), before);
+    assert!(!settings_file.exists(), "looking at the settings writes nothing");
+
+    // What is the chat window's own: its theme and what it typed.
+    desk.rt(chat).key(KeyEvent { key: Key::Command('L'), mods: Mods::CMD | Mods::SHIFT });
+    desk.compose(chat, "你好", " draft");
+    let theme = desk.host.window(desk.id(chat)).unwrap().theme;
+    assert_ne!(theme, ThemeChoice::System);
+
+    // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
+    // largest one. A press waits for no file, and no size is one the window cannot leave again.
+    desk.press(settings, "settings/followup-steer");
+    desk.press(settings, "settings/tab-appearance");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    for size in [8, 72, 17] {
+        scroll_to(desk.rt(settings), "settings/font-size");
+        type_font_size(desk.rt(settings), size);
+        quiet(&desk);
+        desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+        desk.turn();
+        assert_eq!(shown_settings(&desk, settings).2, size);
+    }
+    scroll_to(desk.rt(settings), "settings/font-size-decrease");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+
+    let mut expected = CodePuppySettings::default();
+    expected.general.followup = PromptDelivery::Steer;
+    expected.appearance.font_size = 17;
+    let document: Value = serde_json::from_slice(&std::fs::read(&settings_file).unwrap()).unwrap();
+    assert_eq!(document["ui"], serde_json::to_value(&expected).unwrap());
+    assert_eq!(document["ui"]["general"]["followup"], "steer");
+    assert_eq!(document["ui"]["appearance"]["fontSize"], 17);
+    assert_eq!(std::fs::metadata(&settings_file).unwrap().permissions().mode() & 0o777, 0o600);
+    let files = listing(&machine.root.path);
+    let legacy: Vec<_> =
+        files.iter().filter(|file| file.ends_with("default.dat") || file.starts_with("state/ui")).collect();
+    assert!(legacy.is_empty(), "{legacy:?}");
+
+    // Both windows are on the committed revision and draw it.
+    let committed = desk.host.settings_snapshot().ui.unwrap().revision;
+    assert_ne!(committed, before.0);
+    for window in [settings, chat] {
+        assert_eq!(shown_settings(&desk, window), (committed.clone(), PromptDelivery::Steer, 17), "window {window}");
+        let presented = desk.host.presented(desk.id(window)).unwrap();
+        assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
+    }
+    let pages = preference_pages(&mut desk, settings);
+
+    // What was a window's own still is.
+    let (own, other) = (desk.host.window(desk.id(chat)).unwrap(), desk.host.window(desk.id(settings)).unwrap());
+    assert_eq!((own.surface, own.theme), (Surface::Conversation, theme));
+    assert_eq!((other.surface, other.theme), (Surface::Settings, ThemeChoice::System));
+    assert_eq!(desk.host.draft(desk.id(chat)), "你好 draft");
+    assert_eq!(desk.host.draft(desk.id(settings)), "");
+    quiet(&desk);
+
+    // The application quits; the next one finds the same data root.
+    let (report, _) = desk.end(Duration::from_secs(10));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+    drop(desk);
+    drop(activator);
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let window = desk.open(Surface::Settings);
+    desk.settle();
+    assert_eq!(shown_settings(&desk, window), (committed.clone(), PromptDelivery::Steer, 17));
+    assert_eq!(preference_pages(&mut desk, window), pages, "the controls are drawn as they were left");
+    assert_eq!(desk.frame_waits(), (0, 0));
+    assert!(activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!(machine.engine_processes(), 0);
+    println!("path A: settings.json ui revision {:?} -> {committed:?}, engine processes 0, frame waits 0", before.0);
+}
+
+// ── path B: a conversation ──────────────────────────────────────────────────────────────────
+
+const TYPED: &str = "你好 foundation proof 🐶";
+const UNTOUCHED: &str = "window 2 untouched";
+
+#[test]
+fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back() {
+    let machine = Machine::new("c5-conversation");
+    machine.ran_before();
+    let traffic = Arc::clone(&machine.traffic);
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let dormant = |desk: &Desk, phase: StartupPhase| {
+        assert_eq!(desk.host.runtime_diagnostics().phase(), phase);
+        assert_eq!(desk.host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+        assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
+        assert_eq!(machine.engine_processes(), 0, "{phase:?}");
+    };
+
+    // L0 to L2: two windows on a real folder, somebody signed in, a model picked. No engine runs.
+    dormant(&desk, StartupPhase::L0);
+    let first = desk.open(Surface::Models);
+    dormant(&desk, StartupPhase::L1);
+    let second = desk.open(Surface::Conversation);
+    desk.settle();
+    desk.begin_chat(&machine, first);
+    let (one, two) = (desk.id(first), desk.id(second));
+    desk.compose(first, "你好", " foundation proof 🐶");
+    assert_eq!(desk.host.draft(one), TYPED);
+    dormant(&desk, StartupPhase::L2);
+    assert!(machine.model.requests().is_empty());
+
+    // Send. The press is over while the engine still starts, and the other window takes a draft.
+    machine.model.answers_next(Answer::Whole("foundation-reply-ok"));
+    let pressed = Instant::now();
+    desk.press(first, "conversation/send");
+    let press = pressed.elapsed();
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting]);
+    desk.compose(second, "window 2", " untouched");
+    desk.turn();
+    assert_eq!(text_of(&desk.windows[second].1, &format!("{COMPOSER}:text")).as_deref(), Some(UNTOUCHED));
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting], "nothing waited for it");
+    assert_eq!(desk.host.draft(one), TYPED, "a draft leaves its window when the engine has it");
+    assert_eq!(desk.frame_waits(), (0, 0));
+
+    let idle = |desk: &Desk| desk.idle(first);
+    desk.until("the reply", |desk| desk.rows(first).len() == 2 && idle(desk));
+    let replied = pressed.elapsed();
+    assert_eq!(desk.rows(first), [TYPED, "foundation-reply-ok"]);
+    assert_eq!((desk.host.draft(one), desk.host.draft(two)), (String::new(), UNTOUCHED.to_owned()));
+    assert!(desk.rows(second).is_empty(), "the other window is in a chat of its own");
+
+    // One engine, this repository's, that only its owner may use, on one event stream.
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let connection = process.connection().unwrap().clone();
+    let port = port_of(&process);
+    assert_eq!((traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1), "{:?}", process.output());
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    assert_eq!(desk.host.runtime_diagnostics().phase(), StartupPhase::L3);
+    assert_eq!(connection.phase(), ConnectionPhase::Open);
+    let version = connection.handshake().unwrap().version;
+    let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+    let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+    assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+    assert_eq!((connections_to(port).len(), traffic.stream_said("connected")), (1, 1));
+    let registered = desk.host.models_snapshot().engine;
+    assert_eq!(registered.generation, connection.generation());
+    let EngineModelFacts::Ready(models) = &registered.facts else { panic!("{registered:?}") };
+    assert!(models.contains(&model_ref(PLATFORM, "fable")), "{models:?}");
+
+    // The prompt was admitted once, under the id it was given before it left.
+    let prompts = traffic.prompts.lock().unwrap().clone();
+    let [sent] = prompts.as_slice() else { panic!("{prompts:?}") };
+    let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");
+    assert_eq!(desk.host.session_snapshot().admitted_in(sent), Some(&session));
+    let typed_messages = |session: &SessionId| -> Vec<MessageId> {
+        let history = connection.fetch_history_snapshot(session).unwrap();
+        history.messages.into_iter().filter(|entry| entry.role == MessageRole::User).map(|entry| entry.id).collect()
+    };
+    assert_eq!(typed_messages(&session), prompts);
+
+    // The model was asked for this turn once, as the account that is signed in.
+    let turns = machine.model.turns();
+    let [turn] = turns.as_slice() else { panic!("{turns:?}") };
+    let lease = desk.host.account_service().unwrap().credential_for(fixtures::MODEL_INVOKE).unwrap();
+    let bearer = format!("Bearer {}", lease.token.access_token.expose_secret());
+    let requests = machine.model.requests();
+    assert!(requests.iter().all(|request| request.route == "POST /v1/chat/completions"), "{requests:?}");
+    assert!(requests.iter().all(|request| request.authorization.as_deref() == Some(bearer.as_str())));
+    assert_eq!((turn.texts("user"), &turn.body["model"]), (vec![TYPED.to_owned()], &json!("fable")));
+    let counters = desk.host.capability_counters();
+    assert_eq!(counters.full_scans_in_sends, 0, "{counters:?}");
+    assert_eq!(desk.frame_waits(), (0, 0));
+
+    // Stop. The engine runs turn 2 while the answer to its prompt is still on the way, so the lane
+    // of the prompts is busy; the stop does not wait behind it.
+    let answer = Arc::new(StepGate::default());
+    *traffic.slow_answer.lock().unwrap() = Some(Arc::clone(&answer));
+    let held = machine.model.holds_next("second-part-one", " second-part-two");
+    desk.compose(first, "", "turn two");
+    desk.press(first, "conversation/send");
+    desk.until("the second turn", |desk| desk.rows(first).last().is_some_and(|row| row == "second-part-one"));
+    assert_eq!((machine.model.turns().len(), answer.entered()), (2, 1));
+    let mut peers = peers_of(process.pid());
+    desk.press(first, "conversation/stop");
+    desk.until("the stop", |desk| !desk.host.engine_controls().is_empty());
+    let controls = desk.host.engine_controls();
+    let [(EngineControl::Interrupt { session: stopped, .. }, Ok(()))] = controls.as_slice() else {
+        panic!("{controls:?}")
+    };
+    assert_eq!(stopped, &session);
+    assert_eq!(traffic.controls.lock().unwrap().len(), 1);
+    desk.until("the end of the turn", |desk| !desk.drawn(first, "conversation/stop"));
+    desk.until("the end of the model's answer", |_| held.hung_up.load(Ordering::SeqCst));
+    // All of that happened while the call that sent the prompt had not returned: it is let go only
+    // here, and did not give up waiting before.
+    let meanwhile = ["the answer to the prompt waits", "the control arrives", "the control is answered"];
+    assert_eq!(*traffic.order.lock().unwrap(), meanwhile);
+    assert_eq!((answer.entered(), answer.overstayed()), (1, 0), "the stop did not wait for the prompt");
+    answer.open();
+    *traffic.slow_answer.lock().unwrap() = None;
+    desk.until("the answer to the prompt", idle);
+    assert_eq!(traffic.order.lock().unwrap()[meanwhile.len()..], ["the answer to the prompt leaves"]);
+    assert_eq!(answer.overstayed(), 0);
+    assert_eq!(desk.host.draft(one), "");
+    assert!(desk.rows(first).iter().all(|row| !row.contains("second-part-two")), "{:?}", desk.rows(first));
+    assert_eq!((machine.model.turns().len(), traffic.prompts.lock().unwrap().len()), (2, 2));
+    let still = activator.process(EnginePurpose::Interactive).unwrap();
+    assert_eq!((still.pid(), still.state()), (process.pid(), RuntimeState::Ready), "the stop is the turn's alone");
+
+    // Turn 3 is admitted and the answer is lost, also to the look that follows by itself. The window
+    // says so and offers to look again; that finds the prompt by its id and sends nothing.
+    let held = machine.model.holds_next("third-part-one", " third-part-two");
+    traffic.late_events.store(true, Ordering::SeqCst);
+    traffic.lost_answers.store(2, Ordering::SeqCst);
+    desk.compose(first, "", "turn three");
+    desk.press(first, "conversation/send");
+    desk.until("the unconfirmed prompt", |desk| desk.drawn(first, "conversation/reconcile"));
+    assert_eq!(desk.host.draft(one), "turn three", "nothing is lost while it is not known");
+    let third = traffic.prompts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(*traffic.probes.lock().unwrap(), [(session.clone(), third.clone())]);
+    // The user takes longer than an engine without work is kept. This one may have the prompt, so
+    // it is still there to be asked.
+    machine.outside.idle();
+    let watched = Instant::now() + Duration::from_millis(500);
+    desk.until("a while", |_| Instant::now() > watched);
+    let kept = activator.process(EnginePurpose::Interactive).expect("the engine is kept");
+    assert_eq!((kept.pid(), kept.state()), (process.pid(), RuntimeState::Ready));
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    assert_eq!((traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
+    assert!(desk.drawn(first, "conversation/reconcile"));
+    desk.press(first, "conversation/reconcile");
+    desk.until("the prompt that was found", |desk| !desk.drawn(first, "conversation/reconcile"));
+    assert_eq!(desk.host.draft(one), "");
+    assert_eq!(*traffic.probes.lock().unwrap(), vec![(session.clone(), third.clone()); 2]);
+    traffic.late_events.store(false, Ordering::SeqCst);
+    desk.until("the third turn", |desk| desk.rows(first).last().is_some_and(|row| row == "third-part-one"));
+
+    // The event stream breaks in the middle of that turn. It comes back by itself, and what it
+    // missed is read from the engine's history.
+    let histories = traffic.histories.load(Ordering::SeqCst);
+    assert_eq!(break_connections_to(port), 1, "the event stream is the one connection");
+    held.released.store(true, Ordering::SeqCst);
+    desk.until("the break", |_| traffic.stream_said("disconnected") == 1);
+    desk.until("the stream", |_| traffic.stream_said("connected") == 2);
+    desk.until("the whole answer", |desk| {
+        desk.rows(first).last().is_some_and(|row| row == "third-part-one third-part-two") && idle(desk)
+    });
+    assert!(traffic.histories.load(Ordering::SeqCst) > histories, "the gap was read from the history");
+    let rows = desk.rows(first);
+    for (text, times) in [(TYPED, 1), ("turn two", 1), ("turn three", 1), ("third-part-one third-part-two", 1)] {
+        assert_eq!(rows.iter().filter(|row| *row == text).count(), times, "{text}: {rows:?}");
+    }
+    assert_eq!(typed_messages(&session), *traffic.prompts.lock().unwrap(), "each prompt once, under its own id");
+    assert_eq!((machine.model.turns().len(), traffic.prompts.lock().unwrap().len()), (3, 3));
+    assert_eq!(connections_to(port).len(), 1);
+    assert_eq!((traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (1, 1));
+    assert_eq!(desk.host.draft(two), UNTOUCHED);
+
+    // Nothing left this computer, and no frame waited for anything.
+    peers.extend(peers_of(process.pid()));
+    assert!(!peers.is_empty() && peers.iter().all(|peer| peer.starts_with("127.0.0.1:")), "{peers:?}");
+    let diagnostics = desk.host.runtime_diagnostics();
+    assert_eq!((diagnostics.unintended_activations(), desk.frame_waits()), (0, (0, 0)));
+    let spans = diagnostics.spans();
+    let titles = machine.model.requests().len() - machine.model.turns().len();
+
+    // The end of the application is the end of its engine and of everything it started.
+    let (report, end) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.stopped, report.owned_children_remaining, report.unconfirmed_work), (1, 0, 0));
+    assert!(activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!(machine.engine_processes(), 0);
+    let group = Command::new("/bin/kill").args(["-0", "--", &format!("-{}", process.pid())]).output().unwrap();
+    assert!(!group.status.success(), "a process of the engine's group is left");
+    assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err(), "the engine's port is closed");
+
+    println!("path B: engine {version}, session {}, prompts {:?}", session.as_str(), typed_ids(&traffic));
+    println!("path B: engine starts 1, prompts sent 3, model turns 3, title requests {titles}, interrupts 1");
+    let histories = traffic.histories.load(Ordering::SeqCst);
+    println!("path B: read-only probes 2, event streams opened 2, history reads {histories}");
+    println!("path B: engine peers {peers:?}, model on port {}", machine.model.port);
+    println!("path B: press {press:?}, first reply after {replied:?} with the start of the engine");
+    for span in spans.iter().filter(|span| span.kind == ResourceKind::Engine) {
+        let (request, warm, leases) = (span.request_id.as_str(), span.cache_hit, span.lease_count);
+        println!("path B: engine for {request}: running {warm:?}, leases {leases}, stop {:?}", span.stop_reason);
+    }
+    println!("path B: frame waits 0, children left 0, the end of the application took {end:?} of 20s");
+}
+
+fn typed_ids(traffic: &Traffic) -> Vec<String> {
+    traffic.prompts.lock().unwrap().iter().map(|id| id.as_str().to_owned()).collect()
+}
+
+#[test]
+fn a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go() {
+    let machine = Machine::new("c5-lease");
+    machine.ran_before();
+    let (host, activator) = machine.start();
+    let mut desk = Desk::new(host, &machine);
+    let window = desk.open(Surface::Models);
+    desk.settle();
+    desk.begin_chat(&machine, window);
+    let held = machine.model.holds_next("part-one", " part-two");
+    desk.compose(window, "", "a long turn");
+    desk.press(window, "conversation/send");
+    desk.until("the turn", |desk| desk.rows(window).last().is_some_and(|row| row == "part-one"));
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+
+    // The turn outlasts every idle limit, and the engine stays with it.
+    machine.outside.idle();
+    let watched = Instant::now() + Duration::from_millis(500);
+    desk.until("a while", |_| Instant::now() > watched);
+    assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    held.released.store(true, Ordering::SeqCst);
+    desk.until("the end of the turn", |desk| {
+        desk.rows(window).last().is_some_and(|row| row == "part-one part-two") && desk.idle(window)
+    });
+    assert_eq!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process.pid());
+
+    // The engine said the turn is over: nothing holds it any more, and the same limit ends it.
+    machine.outside.idle();
+    desk.until("the end of the engine", |_| activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!((machine.engine_processes(), machine.model.turns().len()), (0, 1));
+    assert_eq!(desk.rows(window), ["a long turn", "part-one part-two"], "what was said stays");
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0));
+}
+
+/// The account stays the same while its credential is renewed and then its platform moves. The engine
+/// that runs takes the credential; only another one takes the route. No later request of either is
+/// made the way the account called models before.
+#[test]
+fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_account() {
+    let machine = Machine::new("c5-access");
+    machine.ran_before();
+    let moved = Model::start();
+    let (host, activator) = machine.start_with(ProcessEndpointOverrides::default());
+    let mut desk = Desk::new(host, &machine);
+    let window = desk.open(Surface::Models);
+    desk.settle();
+    let platform_at = |desk: &mut Desk, model: &Model| {
+        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
+        desk.host.settings_action(desk.id(window), action).unwrap();
+        desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
+        assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
+    };
+    platform_at(&mut desk, &machine.model);
+    desk.begin_chat(&machine, window);
+    let account = desk.host.account_service().unwrap();
+    let (epoch, signed_in) = (account.snapshot().epoch, fixtures::token(&desk.host));
+    let say = |desk: &mut Desk, model: &Model, text: &str, reply: &'static str| {
+        model.answers_next(Answer::Whole(reply));
+        desk.compose(window, "", text);
+        desk.press(window, "conversation/send");
+        desk.until(reply, |desk| desk.rows(window).last().is_some_and(|row| row == reply) && desk.idle(window));
+        activator.process(EnginePurpose::Interactive).unwrap().pid()
+    };
+    let bearers = |model: &Model| -> Vec<String> {
+        model.turns().into_iter().map(|turn| turn.authorization.unwrap().replace("Bearer ", "")).collect()
+    };
+    let first = say(&mut desk, &machine.model, "one", "reply-one");
+    assert_eq!(bearers(&machine.model), [signed_in.as_str()]);
+
+    // The credential is renewed: the engine that runs sends the new one.
+    let generation = account.snapshot().credential_generation;
+    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
+    let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
+    account.settle_renewal(ticket_id, epoch, renewed).unwrap();
+    let renewed = fixtures::token(&desk.host);
+    assert_ne!(renewed, signed_in);
+    let second = say(&mut desk, &machine.model, "two", "reply-two");
+    assert_eq!((second, machine.traffic.starts.load(Ordering::SeqCst)), (first, 1), "the engine goes on");
+    assert_eq!(bearers(&machine.model), [signed_in.as_str(), &renewed]);
+
+    // The platform moves: the engine that knows only the earlier one is replaced for the next turn,
+    // which goes on with the same conversation.
+    platform_at(&mut desk, &moved);
+    let third = say(&mut desk, &moved, "three", "reply-three");
+    assert_ne!(third, second);
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (2, 1));
+    assert_eq!((bearers(&machine.model).len(), bearers(&moved)), (2, vec![renewed]), "nothing went the earlier way");
+    assert_eq!(moved.turns()[0].texts("user"), ["one", "two", "three"]);
+    assert_eq!(desk.rows(window), ["one", "reply-one", "two", "reply-two", "three", "reply-three"]);
+
+    // A key of the user's own is read only as an engine starts, too.
+    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new("sk-own".to_owned()));
+    account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    assert_ne!(say(&mut desk, &moved, "four", "reply-four"), third);
+    assert_eq!((machine.traffic.starts.load(Ordering::SeqCst), machine.engine_processes()), (3, 1));
+    assert_eq!(account.snapshot().epoch, epoch, "it is the same account all along");
+    let (report, _) = desk.end(Duration::from_secs(20));
+    assert_eq!((report.owned_children_remaining, report.unconfirmed_work, machine.engine_processes()), (0, 0, 0));
+}

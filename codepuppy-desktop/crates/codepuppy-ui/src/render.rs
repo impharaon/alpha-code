@@ -140,12 +140,13 @@ where
         Node::Textbox { key, message, value, preedit } => {
             composer_box(key, say(message), value, preedit.as_deref(), "", theme)
         }
-        Node::Row { key, children } => row()
-            .key(*key)
-            .w_full()
-            .items_center()
-            .gap(theme.space(2))
-            .children(children.iter().map(|child| render_with(child, context, dispatch))),
+        Node::Row { key, children } => {
+            row().key(*key).w_full().items_center().gap(theme.space(2)).children(children.iter().map(|child| {
+                let drawn = render_with(child, context, dispatch);
+                // A text box takes the width its neighbours leave, instead of pushing them out.
+                if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) { drawn.shrink() } else { drawn }
+            }))
+        }
         Node::Section { key, title_message, children } => col()
             .key(*key)
             .role(Role::Group.aria())

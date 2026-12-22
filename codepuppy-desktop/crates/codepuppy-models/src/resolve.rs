@@ -188,7 +188,8 @@ pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) ->
         if !ctx.logged_in {
             return Err(SelectedInvalidReason::NeedsLogin);
         }
-        if !ctx.account_usable {
+        // Without a plan only a balance known to be negative refuses; one not read yet does not.
+        if !ctx.account_usable && ctx.account_verified != Some(false) {
             return Err(SelectedInvalidReason::NeedsCredit);
         }
         return Ok(());

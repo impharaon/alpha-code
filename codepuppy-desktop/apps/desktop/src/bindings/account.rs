@@ -88,8 +88,10 @@ pub fn props(
 }
 
 /// The facts the models domain decides availability with. Like the desktop baseline, a
-/// signed-in account can pay when its plan is active or its balance is not negative; a
-/// signed-out account needs no fetch, so its facts are verified.
+/// signed-in account can pay when its plan is active or its balance is not negative, zero
+/// included: only a negative balance without an active plan is unable to. A balance not read yet
+/// leaves the facts unverified, which refuses nothing; a signed-out account needs no fetch, so its
+/// facts are verified.
 pub fn facts(snapshot: &AccountSnapshot) -> AccountFacts {
     let logged_in = snapshot.auth_state == AuthState::SignedIn;
     let summary = snapshot.summary.as_ref().filter(|_| logged_in);
@@ -115,7 +117,46 @@ pub fn process_endpoints(read: impl Fn(&str) -> Option<String>) -> ProcessEndpoi
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use codepuppy_account::{AccountSummaryV1, PlanTier};
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId};
+    use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor};
+
     use super::*;
+
+    /// The signed-in account with this plan and wallet balance.
+    fn signed_in(status: MembershipState, balance: Option<i64>) -> AccountSnapshot {
+        let summary = AccountSummaryV1 {
+            account_id: AccountId::new("acct_user_1").unwrap(),
+            display_name: String::from("测试账户"),
+            masked_phone_or_email: String::from("138****0000"),
+            edition: Edition::Cn,
+            plan_tier: PlanTier::Unrecognized,
+            credit_balance: balance.map(|amount| MoneyMinor::new(amount, CurrencyCode::parse("CNY").unwrap())),
+            status,
+        };
+        AccountSnapshot {
+            auth_state: AuthState::SignedIn,
+            summary: Some(summary),
+            ..AccountSnapshot::signed_out(AccountEpoch::new(1))
+        }
+    }
+
+    #[test]
+    fn only_a_negative_balance_without_an_active_plan_is_known_to_be_unable_to_pay() {
+        let read = |status, balance| {
+            let facts = facts(&signed_in(status, balance));
+            assert!(facts.logged_in);
+            (facts.account_usable, facts.verified)
+        };
+        // Not read yet: unverified, so the models domain refuses nothing on it.
+        assert_eq!(read(MembershipState::Unverified, None), (false, false));
+        assert_eq!(read(MembershipState::NoPlan, None), (false, false));
+        assert_eq!(read(MembershipState::NoPlan, Some(1)), (true, true));
+        assert_eq!(read(MembershipState::NoPlan, Some(0)), (true, true), "a balance of zero is usable");
+        assert_eq!(read(MembershipState::NoPlan, Some(-1)), (false, true));
+        assert_eq!(read(MembershipState::Suspended, Some(-1)), (false, true));
+        assert_eq!(read(MembershipState::Active, Some(-1)), (true, true), "an active plan pays");
+    }
 
     #[test]
     fn empty_process_pins_fall_through() {

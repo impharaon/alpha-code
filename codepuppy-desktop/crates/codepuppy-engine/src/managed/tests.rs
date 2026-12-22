@@ -31,8 +31,9 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsSnapshot, HostCodeBeginReply,
-    HostReply, HubView, HubViewReply, SidecarInbound, kind,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsSnapshot, ExtPluginPaths,
+    HostCodeBeginReply, HostReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, SidecarInbound,
+    kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -107,6 +108,11 @@ impl SidecarHost for Host {
             SidecarInbound::HostCodeBegin(_) => {
                 HostReply::HostCodeBegin(HostCodeBeginReply::admitted(HostCodeAttemptId::new("attempt-1").unwrap()))
             }
+            // Asked by the extension of the engine of this repository.
+            SidecarInbound::PackageSource(_) => HostReply::PackageSource(NativeFileSyncReply::Failed {
+                code: NativeFileSyncFailure::Unavailable,
+                message: String::from("not served"),
+            }),
             other => panic!("unexpected {other:?}"),
         };
         lock(&self.received).push(call.message);
@@ -1002,7 +1008,38 @@ fn the_engine_of_this_repository_works_through_every_port() {
     spec.entry = fixture("tree-engine.ts");
     spec.limits.start = Duration::from_secs(60);
     spec.default_directory = Some(CanonicalDirectory::new(bench.root.join("repo").to_str().unwrap()).unwrap());
-    let key_file = bench.root.join("model-key").to_str().unwrap().to_owned();
+    let place = |path: &str, content: String| {
+        let file = bench.root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+        file.to_str().unwrap().to_owned()
+    };
+    // The extension from its sources, as `bootstrap-launch-parity.engine.cases.ts` installs it.
+    let plugin =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ext/src/plugin.ts").canonicalize().unwrap();
+    place("ext/server.js", format!("export {{ default }} from {}\n", json!(plugin)));
+    // A data root apart from the home, which the extension refuses to share.
+    let data_root = bench.root.join("U").to_str().unwrap().to_owned();
+    std::fs::create_dir_all(&data_root).unwrap();
+    spec.bootstrap.paths.global_root.clone_from(&data_root);
+    spec.bootstrap.paths.user_config = Some(format!("{data_root}/config.jsonc"));
+    spec.bootstrap.paths.user_data = data_root;
+    let ext = |name: &str| bench.root.join("ext").join(name).to_str().unwrap().to_owned();
+    spec.bootstrap.paths.ext = Some(ExtPluginPaths {
+        plugin: bench.root.join("ext").to_str().unwrap().to_owned(),
+        bundled_manifest: ext("bundled-tools.json"),
+    });
+    // What the engine offers of the platform is the catalog that was applied (`codepuppy-live-allowlist.ts`).
+    let offered = json!({
+        "id": "m", "pricing": { "input": 1, "output": 1 }, "display": { "name": "M", "brand": "test" },
+        "limits": { "context": 128_000, "output": 8_000 }, "imageInput": false,
+    });
+    let platform = json!({ "fetchedAt": "2026-12-22T00:00:00Z", "pricingBasisModelId": "m", "models": [offered] });
+    place(
+        "U/cache/models/codepuppy-applied-catalog.json",
+        json!({ "generation": 1, "platform": platform }).to_string(),
+    );
+    let key_file = bench.root.join("U/credentials/secrets/CODEPUPPY_API_KEY").to_str().unwrap().to_owned();
     spec.bootstrap.platform.credential_file.clone_from(&key_file);
     spec.bootstrap.platform.model_proxy_base_url = Some(format!("{}/v1", model.url()));
     let key = Redacted::new(String::from("key-from-the-table"));
@@ -1014,7 +1051,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let StartedEngine { process, connection: engine, events, .. } = started;
     let registered = LiveEngineRegistrationSource::new(engine.clone(), Some(directory.clone())).snapshot().unwrap();
     let selected =
-        EngineModelRef { provider_id: ProviderId::new("stub").unwrap(), model_id: ModelId::new("m").unwrap() };
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("m").unwrap() };
     assert_eq!(registered.generation, spec.generation);
     eventually("a heartbeat", || process.heartbeat().is_some_and(|beat| beat.active_turns == 0));
     assert!(

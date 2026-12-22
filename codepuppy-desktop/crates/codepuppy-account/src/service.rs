@@ -24,11 +24,11 @@ use codepuppy_contracts::settings::EndpointOverridesV1;
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyTable, CredentialGeneration, CredentialTable, EnvSecretName,
-    IssuedCredentials, PkceChallengeState, TokenPurpose,
+    IssuedCredentials, PkceChallengeState, PlatformPurposeScope, TokenPurpose,
 };
 use crate::environments::{
-    DiscoveredEndpoints, Edition, EndpointInputs, EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides,
-    RouteSelection,
+    DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
+    ProcessEndpointOverrides, RouteSelection,
 };
 use crate::{AuthState, Command, CredentialRecord, CredentialSlot, DomainError, Persisted, Ports, Snapshot};
 
@@ -94,6 +94,22 @@ pub struct CredentialLease {
     pub generation: CredentialGeneration,
     pub purpose: TokenPurpose,
     pub token: AccessToken,
+}
+
+/// The platform's model proxy and the credential it takes. One is of no use without the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformModels {
+    pub base_url: EndpointUrl,
+    pub credential: Redacted<String>,
+}
+
+/// What an engine of one account calls models with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelAccess {
+    /// `None` while the account holds no valid credential for models.
+    pub platform: Option<PlatformModels>,
+    /// The user's own key of each provider that has one.
+    pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
 }
 
 /// Identifier of one open renewal.
@@ -599,7 +615,15 @@ impl AccountService {
         process: &ProcessEndpointOverrides,
         manual: &EndpointOverridesV1,
     ) -> Result<RouteSelection, DomainError> {
-        let state = self.state();
+        self.route(&self.state(), process, manual)
+    }
+
+    fn route(
+        &self,
+        state: &State,
+        process: &ProcessEndpointOverrides,
+        manual: &EndpointOverridesV1,
+    ) -> Result<RouteSelection, DomainError> {
         let inputs = EndpointInputs {
             tier: self.tier,
             edition: state.edition,
@@ -608,5 +632,30 @@ impl AccountService {
             discovery: state.discovery.as_ref(),
         };
         Ok(self.registry.resolve(&inputs)?)
+    }
+
+    /// What the account of `epoch` calls models with: its token, its route and the user's own keys
+    /// as they are at one moment. Refused once another account took its place, so what is handed
+    /// out never belongs to two accounts.
+    pub fn model_access(
+        &self,
+        epoch: AccountEpoch,
+        process: &ProcessEndpointOverrides,
+        manual: &EndpointOverridesV1,
+    ) -> Result<ModelAccess, DomainError> {
+        let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+        let now = self.clock.now_utc();
+        let state = self.state();
+        if state.epoch != epoch {
+            return Err(DomainError::StaleEpoch);
+        }
+        let token = state.credentials.token_for(purpose, now).ok();
+        let platform = token.zip(self.route(&state, process, manual).ok()).map(|(token, route)| PlatformModels {
+            base_url: route.model_route().base_url,
+            credential: token.access_token.clone(),
+        });
+        let keyed = state.byok.configured_providers().into_iter();
+        let provider_keys = keyed.filter_map(|provider| state.byok.key(&provider).cloned().map(|key| (provider, key)));
+        Ok(ModelAccess { platform, provider_keys: provider_keys.collect() })
     }
 }

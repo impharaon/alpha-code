@@ -26,18 +26,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ContentDigest, EngineGeneration, EnginePurpose, InstallScope, MessageId, PackageId, RequestId,
-    ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalRequestId, ContentDigest, EngineGeneration, EnginePurpose, InstallScope, MessageId,
+    PackageId, RequestId, ServerOwner, SessionId, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{LeaseOwner, RevisionToken, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::primitives::{
+    AmbiguousCause, EpochFence, LeaseOwner, RevisionToken, Sha256Digest, UtcTimestamp,
+};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, ActivationState, AuthorizationState, InstallationState,
     LifecycleScope, RuntimeState, StartupPhase, TransitionError,
 };
-use codepuppy_contracts::session::{PromptDelivery, PromptSubmissionSnapshot};
+use codepuppy_contracts::session::{
+    DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
+};
 use codepuppy_desktop::composition::engine::{EngineAnswer, EngineDemand, EnginePoll, EngineSite, LazyEngine};
 use codepuppy_desktop::runtime::capability_cache::{
     CapabilityReadError, PackageMetadata, PackageStamp, PackageStanding, ToolMetadata,
@@ -55,8 +59,9 @@ use codepuppy_desktop::runtime::{
 use codepuppy_desktop::{CompositionProfile, DesktopHost, Surface};
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
-use codepuppy_session::PromptReceipt;
+use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
+use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
@@ -968,6 +973,117 @@ fn an_account_change_takes_the_engine_from_a_waiter_that_did_not_look_and_from_a
     assert_eq!(receipt, PromptReceipt::unanswered());
     assert!(engine.running_turns().is_empty(), "nothing runs for it");
     assert_eq!(engine.notifications(GENERATION, 8), [], "what it still reports is not heard");
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
+/// The answer to a prompt can be lost, and the answer to the look that follows as well. A turn the
+/// prompt may have started keeps its engine until somebody knows, and no longer.
+#[test]
+fn a_prompt_nobody_knows_the_engine_took_keeps_the_engine_until_that_is_known() {
+    let activator = CountingEngine::managed();
+    let engine = lazy(&activator);
+    let session = SessionId::new("ses_1").unwrap();
+    let key = engine.key(EnginePurpose::Interactive).unwrap();
+    // Sends `message`; the engine's answers to it and to the look for it are scripted.
+    let send = |message: &str, admission: PromptAdmission, looks: &[ReconcileOutcome]| -> EngineGeneration {
+        activator.prompts.admissions.lock().unwrap().push_back(admission);
+        activator.prompts.probes.lock().unwrap().extend(looks);
+        let held = engine.request_blocking(window(1), EngineDemand::user("conversation.send")).unwrap();
+        let generation = held.ports().generation;
+        let message_id = MessageId::new(message).unwrap();
+        engine.send(held, &PromptSubmissionSnapshot { message_id, ..submission(&session) });
+        generation
+    };
+    let look = |message| engine.probe_admitted(&session, &MessageId::new(message).unwrap());
+    let kept = |what: &str, expected: bool| {
+        assert_eq!(engine.running_turns().is_empty(), !expected, "{what}");
+        let leases = engine.registry().view(&key).unwrap().occupancy.leases;
+        assert_eq!(leases, usize::from(expected), "{what}");
+    };
+    let lost = || ambiguous(AmbiguousCause::Transport);
+    let refused = || PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::SessionNotFound) };
+    let unknown = ReconcileOutcome::StillUnknown;
+
+    send("msg_1", lost(), &[unknown, unknown, ReconcileOutcome::Absent]);
+    kept("nobody knows whether the turn runs", true);
+    assert_eq!(look("msg_1"), unknown);
+    kept("nor after another look", true);
+    assert_eq!(look("msg_1"), ReconcileOutcome::Absent);
+    kept("the engine never had it", false);
+
+    send("msg_2", lost(), &[ReconcileOutcome::Absent]);
+    kept("the look that follows by itself says the same", false);
+    send("msg_3", refused(), &[]);
+    kept("a refusal needs no look", false);
+
+    let generation = send("msg_4", lost(), &[unknown, ReconcileOutcome::Accepted]);
+    assert_eq!(look("msg_4"), ReconcileOutcome::Accepted);
+    kept("the turn was found", true);
+    engine.turn_ended_in(&session, generation);
+    kept("the end of the turn", false);
+
+    let generation = send("msg_5", lost(), &[unknown, ReconcileOutcome::Absent]);
+    engine.turn_started_in(&session, generation);
+    assert_eq!(look("msg_5"), ReconcileOutcome::Absent);
+    kept("a turn the engine reports runs, whichever prompt started it", true);
+    engine.turn_ended_in(&session, generation);
+    kept("the end of that turn", false);
+
+    send("msg_6", lost(), &[unknown, ReconcileOutcome::Absent]);
+    send("msg_7", refused(), &[]);
+    kept("the refusal of a later prompt says nothing about the earlier one", true);
+    assert_eq!(look("msg_6"), ReconcileOutcome::Absent);
+    kept("neither was taken", false);
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+}
+
+/// The same account calls models another way: its endpoint moved or a key changed. The next prompt
+/// gets an engine that knows; until then the one that runs is left to its work.
+#[test]
+fn an_engine_that_calls_models_the_earlier_way_ends_for_the_next_prompt_and_for_nothing_else() {
+    let activator = CountingEngine::managed();
+    let engine = lazy(&activator);
+    let ask = |demand| engine.request_blocking(window(1), demand).unwrap();
+    let prompt = || EngineDemand::user("conversation.send");
+    let (chat, run) = (SessionId::new("ses_chat").unwrap(), SessionId::new("ses_run").unwrap());
+    let scheduled = ask(EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask));
+    assert!(engine.turn_started_in(&run, scheduled.ports().generation));
+    let first = ask(prompt());
+    assert!(engine.turn_started_in(&chat, first.ports().generation));
+
+    activator.change_access();
+    engine.refresh_models();
+    let fence = EpochFence {
+        account_epoch: AccountEpoch::new(1),
+        engine_generation: first.ports().generation,
+        workspace_id: None,
+    };
+    engine.reply_once(&ApprovalRequestId::new("per_1").unwrap(), &fence).unwrap();
+    engine.probe_admitted(&chat, &MessageId::new("msg_1").unwrap());
+    let stop = EngineControl::Interrupt { session: chat.clone(), turn: None };
+    assert_eq!(engine.control(&stop), Ok(()));
+    assert_eq!((activator.start_count(), activator.stop_count()), (2, 0), "what concerns a turn stays with its engine");
+    assert_eq!(engine.running_turns(), [chat.clone(), run.clone()]);
+
+    let second = ask(prompt());
+    assert!(second.ports().generation > first.ports().generation);
+    assert_eq!((activator.start_count(), activator.stop_count()), (3, 1));
+    assert_eq!(engine.running_turns(), [run], "the scheduled work keeps its engine");
+    let third = ask(prompt());
+    assert_eq!(third.ports().instance, second.ports().instance, "that one is up to date");
+
+    // It changes again while an engine starts: nobody is given one that does not know.
+    activator.change_access();
+    let gate = activator.hold_starts();
+    let EngineAnswer::Starting(starting) = engine.request(window(2), prompt()).unwrap() else {
+        panic!("the engine is out of date")
+    };
+    gate.wait_entered(1);
+    activator.change_access();
+    gate.open();
+    let fourth = engine.wait(&starting).unwrap();
+    assert_eq!((activator.start_count(), activator.stop_count()), (5, 3));
+    assert_eq!(fourth.ports().generation, activator.starts.lock().unwrap()[4].generation);
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 

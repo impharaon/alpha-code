@@ -187,6 +187,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
                 .iter()
                 .filter_map(|(field, _)| match field {
                     SettingsTextField::OpenFilesWith => Some("general.open_files_with"),
+                    SettingsTextField::FontSize => Some("appearance.font_size"),
                     SettingsTextField::Font(FontSlot::Sans) => Some("appearance.sans"),
                     SettingsTextField::Font(FontSlot::Mono) => Some("appearance.mono"),
                     SettingsTextField::Font(FontSlot::Terminal) => Some("appearance.terminal"),
@@ -356,7 +357,9 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
         Some(FeatureAction::SetOpenFilesWith(String::new()))
     );
     let appearance = props_for(SettingsSectionTab::Appearance);
-    assert_eq!(choose(&appearance, "settings/font-size", 2), Some(FeatureAction::SetFontSize(14)));
+    for (command, size) in [("settings.font-size.decrease", 13), ("settings.font-size.increase", 15)] {
+        assert_eq!(intent_action(&appearance, UiIntent::Command(command)), Some(FeatureAction::SetFontSize(size)));
+    }
     assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::Dark)));
     assert_eq!(intent_action(&appearance, UiIntent::Command("settings.fonts.reset")), Some(FeatureAction::ResetFonts));
     let models = props_for(SettingsSectionTab::Models);
@@ -404,21 +407,65 @@ fn a_silenced_sound_cannot_be_rechosen_until_its_switch_is_on() {
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "settings/sound-agent", index: 0 }), None);
 }
 
+/// `props` as its window has them once `action` landed.
+fn landed(props: &ViewProps, action: &FeatureAction) -> ViewProps {
+    let mut next = props.clone();
+    assert!(action.edit_ui(next.settings.as_mut().unwrap()), "{action:?}");
+    next.text_drafts.clear();
+    next
+}
+
 #[test]
-fn a_committed_font_size_outside_the_offer_stays_visible_and_chosen() {
+fn every_font_size_from_eight_to_seventy_two_can_be_stepped_to_and_typed() {
     let mut props = props(SettingsSectionTab::Appearance);
-    props.settings.as_mut().unwrap().appearance.font_size = 17;
-    let tree = view(&props);
-    let Some(Node::Listbox { choices, .. }) = tree.find("settings/font-size") else { panic!("no font size list") };
-    assert_eq!(choices.len(), crate::FONT_SIZES.len() + 1, "an off-list size is shown");
-    let chosen: Vec<&ChoiceLabel> =
-        choices.iter().filter(|choice| choice.selected).map(|choice| &choice.label).collect();
-    assert_eq!(chosen, [&ChoiceLabel::Text(String::from("17"))]);
-    // The sizes stay in order, so the off-list size sits between 16 and 18 and picks itself.
-    assert_eq!(
-        intent_action(&props, UiIntent::Choose { listbox: "settings/font-size", index: 5 }),
-        Some(FeatureAction::SetFontSize(17))
-    );
+    let step = |props: &ViewProps, command| intent_action(props, UiIntent::Command(command));
+    let enabled = |props: &ViewProps, key| match view(props).find(key) {
+        Some(Node::Button { enabled, .. }) => *enabled,
+        other => panic!("{key}: {other:?}"),
+    };
+    let shown = |props: &ViewProps| match view(props).find("settings/font-size") {
+        Some(Node::TextInput { value, editable: true, .. }) => value.clone(),
+        other => panic!("no font size field: {other:?}"),
+    };
+
+    // Up from the smallest size to the largest and back, one press at a time.
+    props.settings.as_mut().unwrap().appearance.font_size = 8;
+    assert!(!enabled(&props, "settings/font-size-decrease"));
+    assert_eq!(step(&props, "settings.font-size.decrease"), None);
+    for size in 9..=72 {
+        let action = step(&props, "settings.font-size.increase").unwrap();
+        assert_eq!(action, FeatureAction::SetFontSize(size));
+        props = landed(&props, &action);
+        assert_eq!(shown(&props), size.to_string());
+    }
+    assert!(!enabled(&props, "settings/font-size-increase"));
+    assert_eq!(step(&props, "settings.font-size.increase"), None);
+    for size in (8..=71).rev() {
+        let action = step(&props, "settings.font-size.decrease").unwrap();
+        assert_eq!(action, FeatureAction::SetFontSize(size));
+        props = landed(&props, &action);
+    }
+
+    // Typed, with Return and with the section's button.
+    for size in 8..=72_u32 {
+        let action = SettingsTextField::FontSize.apply(size.to_string()).unwrap();
+        assert_eq!(landed(&props, &action).settings.unwrap().appearance.font_size, size);
+    }
+    props.text_drafts.insert(SettingsTextField::FontSize, String::from("17"));
+    let action = step(&props, "settings.fonts.apply").unwrap();
+    assert_eq!(landed(&props, &action).settings.unwrap().appearance.font_size, 17);
+
+    // A step goes on from the size shown; from the committed one when no size is typed.
+    assert_eq!(step(&props, "settings.font-size.increase"), Some(FeatureAction::SetFontSize(18)));
+    for text in ["", "7", "73", "abc"] {
+        props.text_drafts.insert(SettingsTextField::FontSize, String::from(text));
+        assert_eq!(shown(&props), text);
+        assert_eq!(step(&props, "settings.font-size.increase"), Some(FeatureAction::SetFontSize(9)), "{text:?}");
+        let mut ui = props.settings.clone().unwrap();
+        let typed = SettingsTextField::FontSize.apply(String::from(text)).unwrap();
+        assert!(!typed.edit_ui(&mut ui), "{text:?} is no font size");
+        assert_eq!(Some(ui), props.settings);
+    }
 }
 
 #[test]

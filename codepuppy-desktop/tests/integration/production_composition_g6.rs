@@ -20,13 +20,15 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use codepuppy_account::{Command as AccountCommand, DiscoveredEndpoints, Edition, ProcessEndpointOverrides};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
@@ -35,8 +37,9 @@ use codepuppy_contracts::entities::{
     EnginePurpose, InstallScope, PreviewResourceRef, SessionId, ToolOrigin, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::Redacted;
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::engine::EngineStart;
@@ -57,7 +60,7 @@ use codepuppy_engine::{
 };
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
-use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, host_target};
+use codepuppy_platform::{EgressProxyHost, HostTarget, ProxyFence, directory_identity, host_target};
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::Runtime;
@@ -759,7 +762,8 @@ impl EgressListener for LoopbackPorts {
 }
 
 /// The engine is told of exactly the proxy its fence lets it reach, and that one listens before the
-/// engine is started.
+/// engine is started. It is also told the name its data root really has, the only one the extension
+/// takes.
 #[test]
 fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let (root, outside) = (TempRoot::new("g6-egress", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -801,6 +805,11 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         let spec = activator.spec(&start(purpose, 1, generation)).unwrap();
         let port = spec.bootstrap.egress_proxy_port.expect("the engine is told where its proxy is");
         TcpStream::connect(("127.0.0.1", port)).expect("the proxy accepts before the engine starts");
+        // The temporary folder of macOS is reached through a link; the engine is told the folder it
+        // leads to, in the spelling the platform uses for real paths.
+        let (given, real) = (Path::new(&spec.bootstrap.paths.global_root), directory_identity(&root.path).unwrap());
+        assert_eq!(directory_identity(given).unwrap(), real);
+        assert_eq!(given, real.canonical);
         if host_target() == HostTarget::MacOs {
             let only = format!("(allow network-outbound (remote ip \"localhost:{port}\"))");
             assert_eq!(ways_out(&spec), Some(vec![only]), "the fence opens that port and no other");
@@ -819,6 +828,133 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
     let late = activator.spec(&start(EnginePurpose::Interactive, 1, 5)).unwrap_err();
     assert_eq!(late.code.as_str(), "engine-start-superseded");
     assert_eq!(interactive.current_fence().account_epoch, AccountEpoch::new(2));
+}
+
+/// An engine calls models as the account it is started for, and as no other: its platform route and
+/// credential come together or not at all, and the user's own provider keys come under the names the
+/// engine asks for them.
+#[test]
+fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
+    let (root, outside) = (TempRoot::new("g6-models", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let app = root.path.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let file = |name: &str| {
+        std::fs::write(app.join(name), "").unwrap();
+        app.join(name)
+    };
+    let install = EngineInstall {
+        runtime: ManagedNodeRuntime::Node(file("node")),
+        entry: file("sidecar.js"),
+        fence_addon: file("codepuppy_fence.node"),
+        ext_plugin: None,
+        office_manifest: file("tools.json"),
+    };
+    let config = ManagedEngineConfig { install, home: Some(app.join("home")), limits: ManagedLimits::DEFAULT };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let process_endpoints =
+        ProcessEndpointOverrides { platform: Some("http://127.0.0.1:9".into()), ..ProcessEndpointOverrides::default() };
+    let seams = HostSeams { engine: Some(activator.clone()), process_endpoints, ..outside.seams() };
+    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+
+    // What a start for `epoch` is given: the model route, and each credential by its file name.
+    let generation = Cell::new(1);
+    let start = |epoch: AccountEpoch| {
+        generation.set(generation.get() + 1);
+        activator.spec(&EngineStart {
+            purpose: EnginePurpose::Interactive,
+            account_epoch: epoch,
+            generation: EngineGeneration::new(generation.get()),
+            cancel: CancelFlag::default(),
+        })
+    };
+    let given = |epoch: AccountEpoch| -> (Option<String>, BTreeMap<String, String>) {
+        let spec = start(epoch).unwrap();
+        let secrets = root.compose().layout.path(LayoutKey::Secrets).to_path_buf();
+        let table = serde_json::to_value(&spec.credentials).unwrap();
+        let named = |(path, entry): (&String, &Value)| {
+            let name = Path::new(path).strip_prefix(&secrets).expect("the engine asks below the secrets folder");
+            assert_eq!(entry["use"], json!({ "kind": "inline" }));
+            (name.to_str().unwrap().to_owned(), entry["value"].as_str().unwrap().to_owned())
+        };
+        let table = table.as_object().unwrap().iter().map(named).collect();
+        (spec.bootstrap.platform.model_proxy_base_url, table)
+    };
+    let epoch = || host.account_snapshot().unwrap().epoch;
+    assert_eq!(given(epoch()), (None, BTreeMap::new()), "nobody is signed in: no route without a credential");
+
+    let account = host.account_service().unwrap();
+    for (provider, key) in [("deepseek", "sk-direct"), ("relay", "sk-relay")] {
+        let (provider, api_key) = (ProviderId::new(provider).unwrap(), Redacted::new(key.to_owned()));
+        account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
+    }
+    let own = BTreeMap::from([
+        ("DEEPSEEK_API_KEY".to_owned(), "sk-direct".to_owned()),
+        ("custom-provider--relay".to_owned(), "sk-relay".to_owned()),
+    ]);
+    assert_eq!(given(epoch()), (None, own.clone()));
+
+    sign_in(&host, &outside, window, SUBJECT);
+    let lease = account.credential_for(fixtures::MODEL_INVOKE).unwrap();
+    let mut signed_in = own.clone();
+    signed_in.insert("CODEPUPPY_API_KEY".to_owned(), lease.token.access_token.expose_secret().clone());
+    let route = Some("http://127.0.0.1:9/v1".to_owned());
+    assert_eq!(given(epoch()), (route, signed_in), "the token of `model.invoke`, on the endpoint in force");
+
+    // The account is gone and the host has not heard of it: no engine starts for it any more.
+    let left = epoch();
+    account.sign_out();
+    assert_eq!(start(left).unwrap_err().code.as_str(), "engine-account-changed");
+    host.account_changed();
+    assert_eq!(given(epoch()), (None, own), "the account took its credential along");
+}
+
+/// The account changes on a thread of its own while engines are started. What an engine is given is
+/// one account's or nothing: never the token of one with the route or the keys of another.
+#[test]
+fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
+    const SWITCHES: u64 = 60;
+    let (root, outside) = (TempRoot::new("g6-switch", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let host = outside.start(&root);
+    let (_window, _rt) = open_drawn(&host, Surface::Settings);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    let (account, link) = (host.account_service().unwrap(), outside.engine.account());
+    let provider = ProviderId::new("deepseek").unwrap();
+
+    // The account of epoch n has the platform n and the token n; the user then stores the key n.
+    let sign_in = |epoch: AccountEpoch| {
+        let next = epoch.next().get();
+        let of = |service: &str| format!("https://{service}-{next}.test");
+        let found = DiscoveredEndpoints::new(&of("web"), &of("platform"), &of("account"), &of("cloud"), None);
+        let grant = fixtures::grant(&next.to_string(), Edition::Intl, found.ok());
+        let epoch = account.complete_sign_in(epoch, grant).unwrap().snapshot.epoch;
+        let api_key = Redacted::new(next.to_string());
+        account.apply(AccountCommand::SetByokKey { provider: provider.clone(), api_key }).unwrap();
+        epoch
+    };
+    let first = sign_in(account.snapshot().epoch);
+    let mut whole = 0;
+    std::thread::scope(|scope| {
+        let switching = scope.spawn(|| (0..SWITCHES).fold(first, |epoch, _| sign_in(epoch)));
+        while !switching.is_finished() {
+            let epoch = account.snapshot().epoch;
+            // The account moved on since: nothing is handed out.
+            let Some(models) = link.model_access(epoch) else { continue };
+            let platform = models.platform.expect("the account of this epoch is signed in");
+            assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
+            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
+            // The key n is stored after the sign-in of account n and before the next one.
+            let key: u64 = key.expose_secret().parse().unwrap();
+            assert!(key == epoch.get() || key + 1 == epoch.get(), "key {key} was stored under a later account");
+            whole += 1;
+        }
+        assert_eq!(switching.join().unwrap().get(), first.get() + SWITCHES);
+    });
+    assert!(whole > SWITCHES, "only {whole} reads were compared");
 }
 
 #[test]

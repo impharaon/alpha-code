@@ -480,3 +480,31 @@ fn each_action_list_entry_has_its_own_buttons_and_a_press_names_the_entry_and_th
     press_at(&mut disabled, &action_list_key("settings/memory-candidates", 0, "confirm"));
     assert!(disabled.state.intents.is_empty(), "a disabled button sends nothing");
 }
+
+#[test]
+fn a_text_box_in_a_row_takes_the_width_its_neighbours_leave() {
+    let button =
+        |key, message: Message| Node::Button { key, message: message.key(), command: "sample.go", enabled: true };
+    let size = Node::TextInput {
+        key: "settings/font-size",
+        label_message: Message::SettingsFontSizeLabel.key(),
+        value: String::from("14"),
+        placeholder_message: Message::SettingsFontSizeRange.key(),
+        editable: true,
+    };
+    let row = Node::Row {
+        key: "settings/font-size-row",
+        children: vec![
+            button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+            size,
+            button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+        ],
+    };
+    let mut rt = runtime(Page::new(row));
+    let [x, _, width, _] = element(&rt, "settings/font-size-increase").rect;
+    assert!(x + width <= VIEWPORT.0, "the last button ends at {}", x + width);
+    let field = element(&rt, "settings/font-size").rect;
+    assert!(field[2] > VIEWPORT.0 / 2.0, "the text box takes what is left: {field:?}");
+    press_at(&mut rt, "settings/font-size-increase");
+    assert_eq!(rt.state.intents, [UiIntent::Command("sample.go")]);
+}

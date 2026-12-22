@@ -22,7 +22,8 @@ use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentSta
 use codepuppy_desktop::Surface;
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
-use codepuppy_ui::{Locale, Node};
+use codepuppy_ui::host::Env;
+use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
 use support::*;
 
@@ -87,7 +88,8 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     });
     // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
     press(&mut rt1, "settings/followup-steer");
-    press(&mut rt2, "settings/font-size-option#4");
+    type_font_size(&mut rt2, 16);
+    settle_writes(&mut rt2);
     background.join().unwrap();
     host.reload_settings().unwrap();
     press_only(&mut rt2, "settings/tab-general");
@@ -295,7 +297,7 @@ fn a_stalled_settings_commit_never_blocks_a_frame() {
     press(&mut rt1, "settings/tab-appearance");
 
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt1, "settings/font-size-option#4");
+    type_font_size(&mut rt1, 16);
     gate.wait_entered();
     // The commit is parked inside storage. Frames, input and reads all go on.
     assert!(!gate.rescued(), "the press waited for the commit");
@@ -336,9 +338,9 @@ fn edits_queued_before_the_first_lands_all_commit() {
     let mut rt = runtime(editor, false);
     press(&mut rt, "settings/tab-appearance");
     CommitGate::watchdog(&gate, std::time::Duration::from_secs(5));
-    press_only(&mut rt, "settings/font-size-option#4");
+    press_only(&mut rt, "settings/font-size-increase");
     gate.wait_entered();
-    press_only(&mut rt, "settings/font-size-option#5");
+    press_only(&mut rt, "settings/font-size-increase");
     press_only(&mut rt, "settings/tab-general");
     press_only(&mut rt, "settings/followup-steer");
     assert!(!gate.rescued(), "a press waited for the commit");
@@ -346,7 +348,7 @@ fn edits_queued_before_the_first_lands_all_commit() {
     gate.open();
     settle_writes(&mut rt);
     let ui = host.settings_snapshot().ui.unwrap().value;
-    assert_eq!(ui.appearance.font_size, 18, "the second font edit applied on top of the first");
+    assert_eq!(ui.appearance.font_size, 16, "the second step went on from the first");
     assert_eq!(ui.general.followup, PromptDelivery::Steer);
     let page = host.page(id).unwrap();
     assert!(page.find("settings/error").is_none(), "no queued edit was refused");
@@ -393,4 +395,42 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
     host.settings_action(id, SettingsAction::SetFontSize(15)).unwrap();
     host.flush_settings();
     assert!(!refusal(&host));
+}
+
+/// The window a user gets is no taller than its size. What the appearance page offers is inside it
+/// at the usual font sizes, and at the largest one, where the page is taller than the window, the
+/// page scrolls to it: nobody is left with a size they cannot change back.
+#[test]
+fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
+    const LAST: &str = "settings/theme-option#2";
+    for size in [codepuppy_desktop::WINDOW_SIZE, (1280.0, 720.0)] {
+        let root = TempRoot::new("reach", BuildChannel::Dev);
+        let settings = Box::new(MemorySettings::default());
+        let registration = Box::new(SwitchableRegistration::ready(&[(PLATFORM, "fable")]));
+        let host = host_in(&root, config(Locale::ZhCn), environment_with_settings(settings, registration, None));
+        let shell = host.open_window(Surface::Settings);
+        let window = shell.window();
+        let mut rt = shell.headless(size, Env::new(false, 2.0));
+        rt.frame(0.0);
+        press(&mut rt, "settings/tab-appearance");
+        for font_size in [8, 14, 17] {
+            type_font_size(&mut rt, font_size);
+            settle_writes(&mut rt);
+            assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, font_size);
+            assert_eq!(out_of_view(&rt, &APPEARANCE_CONTROLS), Vec::<&str>::new(), "{font_size} in {size:?}");
+        }
+
+        type_font_size(&mut rt, 72);
+        settle_writes(&mut rt);
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 72);
+        assert!(out_of_view(&rt, &APPEARANCE_CONTROLS).contains(&LAST));
+        for control in APPEARANCE_CONTROLS {
+            scroll_to(&mut rt, control);
+        }
+        press(&mut rt, LAST);
+        assert_eq!(host.window(window).unwrap().theme, ThemeChoice::Dark);
+        scroll_to(&mut rt, "settings/font-size-decrease");
+        press(&mut rt, "settings/font-size-decrease");
+        assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 71);
+    }
 }

@@ -3,8 +3,8 @@
 //! a per-window choice the shell owns; it is shown here but never written to the document.
 //!
 //! [`view`] draws the page over [`ViewProps`]: nine sections covering every preference group, the
-//! manual service endpoints and the memory projection; [`intent_action`] maps a rendered control
-//! to its [`FeatureAction`].
+//! manual service endpoints, the memory projection, the capability document and the clears of stored
+//! data; [`intent_action`] maps a rendered control to its [`FeatureAction`].
 #![forbid(unsafe_code)]
 
 use codepuppy_ui::{Message, Node};
@@ -12,9 +12,9 @@ use codepuppy_ui::{Message, Node};
 mod full;
 
 pub use full::{
-    AlertKind, EndpointKind, FeatureAction, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, MemoryCandidateView,
-    MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab, SettingsTextField, ViewProps, intent_action,
-    view,
+    AlertKind, CapabilityDocumentStatus, CapabilityDocumentView, EndpointKind, FeatureAction, FontSlot, GeneralToggle,
+    MEMORY_MAX_ITEMS, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, SettingsSectionTab,
+    SettingsTextField, ViewProps, intent_action, view,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

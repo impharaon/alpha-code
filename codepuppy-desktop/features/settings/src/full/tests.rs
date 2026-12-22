@@ -75,6 +75,12 @@ fn props(section: SettingsSectionTab) -> ViewProps {
             text: String::from("偏好简洁的中文回答"),
             candidates: Vec::new(),
         },
+        capability: Some(CapabilityDocumentView {
+            status: CapabilityDocumentStatus::Edited,
+            text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
+        }),
+        clearing: false,
+        needs_credit: true,
         theme: ThemeChoice::Dark,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
@@ -191,7 +197,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
                     SettingsTextField::Font(FontSlot::Sans) => Some("appearance.sans"),
                     SettingsTextField::Font(FontSlot::Mono) => Some("appearance.mono"),
                     SettingsTextField::Font(FontSlot::Terminal) => Some("appearance.terminal"),
-                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory => None,
+                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory | SettingsTextField::Capability => None,
                 })
                 .collect();
             changed.sort_unstable();
@@ -205,6 +211,10 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::DismissMemoryCandidate(_)
         | A::SetEndpoint(..)
         | A::ResetEndpoints
+        | A::SaveCapability(_)
+        | A::OpenAccount
+        | A::ClearCredentials
+        | A::ClearData
         | A::Repair => return None,
     };
     Some(vec![field])
@@ -629,6 +639,13 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
+        // The clears and the capability document do not depend on the preferences.
+        assert!(matches!(tree.find("settings/clear-data"), Some(Node::Button { enabled: true, .. })));
+        assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
+        props.section = SettingsSectionTab::Permissions;
+        let tree = view(&props);
+        assert!(tree.find("settings/auto-approve").is_none());
+        assert!(tree.find("settings/capability-text").is_some());
         props.section = SettingsSectionTab::Appearance;
         let tree = view(&props);
         assert!(tree.find("settings/theme").is_some(), "the window theme stays available");
@@ -757,4 +774,81 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
     );
     assert_eq!(SettingsTextField::from_key("settings/keybind-theme"), None, "a shortcut row is read-only");
     assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}
+
+#[test]
+fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
+    let mut props = props(SettingsSectionTab::General);
+    for (key, command, action) in [
+        ("settings/clear-credentials", "settings.clear.credentials", FeatureAction::ClearCredentials),
+        ("settings/clear-data", "settings.clear.data", FeatureAction::ClearData),
+    ] {
+        props.clearing = false;
+        let Some(Node::Button { command: raised, enabled: true, .. }) = view(&props).find(key).cloned() else {
+            panic!("{key} is no enabled button")
+        };
+        assert_eq!((raised, intent_action(&props, UiIntent::Command(raised))), (command, Some(action)));
+        props.clearing = true;
+        assert!(matches!(view(&props).find(key), Some(Node::Button { enabled: false, .. })), "{key}");
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
+    }
+    let mut rt = runtime(view(&ViewProps { clearing: false, ..props }), Locale::ZhCn);
+    let named = |key| element(&rt, key).label;
+    assert_eq!(named("settings/clear-credentials").as_deref(), Some("清除登录凭据"));
+    assert_eq!(named("settings/clear-data").as_deref(), Some("重置本地应用数据"));
+    let (x, y) = rt.find("settings/clear-data").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.state.intents, [UiIntent::Command("settings.clear.data")]);
+}
+
+#[test]
+fn a_model_without_credit_is_explained_and_leads_to_the_code_puppy_account() {
+    let mut props = props(SettingsSectionTab::Models);
+    // The reason and the way out do not depend on the preferences being readable.
+    for settings in [props.settings.clone(), None] {
+        props.settings = settings;
+        let tree = view(&props);
+        let Some(Node::Alert { message, .. }) = tree.find("settings/models-needs-credit") else { panic!("no reason") };
+        assert!(I18nCatalog::new(Locale::ZhCn).text_or_key(message).contains("Code Puppy 账户"));
+        let Some(Node::Button { command, enabled: true, .. }) = tree.find("settings/models-open-account") else {
+            panic!("no way to the account")
+        };
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), Some(FeatureAction::OpenAccount));
+    }
+    props.needs_credit = false;
+    assert!(view(&props).find("settings/models-needs-credit").is_none());
+    assert_eq!(intent_action(&props, UiIntent::Command("account.open")), None);
+}
+
+#[test]
+fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_read() {
+    use CapabilityDocumentStatus as Status;
+    let mut props = props(SettingsSectionTab::Permissions);
+    let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.capability.apply"));
+    let typed = props.capability.clone().unwrap().text;
+    for (status, editable, saves) in [
+        (Status::Stored, true, false),
+        (Status::Edited, true, true),
+        (Status::Saving, false, false),
+        (Status::Unavailable, false, false),
+    ] {
+        props.capability.as_mut().unwrap().status = status;
+        assert_eq!(props.editable(SettingsTextField::Capability), editable, "{status:?}");
+        assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
+        let tree = view(&props);
+        let unavailable = tree.find("settings/capability-unavailable").is_some();
+        assert_eq!(unavailable, status == Status::Unavailable, "{status:?}");
+        assert!(
+            matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
+        );
+    }
+    assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
+    // A page without an editor offers none.
+    props.capability = None;
+    assert!(view(&props).find("settings/capability-text").is_none());
+    assert_eq!((save(&props), props.editable(SettingsTextField::Capability)), (None, false));
 }

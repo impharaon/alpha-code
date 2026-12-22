@@ -6,6 +6,9 @@
 //! revision over the exact stored bytes, so an edit made against a document the user has since
 //! changed by hand is refused instead of overwriting it.
 //!
+//! The user may also edit the document as the text it is ([`CapabilityEditService::replace`]): what
+//! they typed is stored byte for byte, under the same queue, revision guard and plugin seal.
+//!
 //! The engine loads every entry of `plugin` and `plugins` into its own process, so no edit adds
 //! one (ADR-040#host-code); taking entries away is always allowed.
 #![allow(
@@ -143,11 +146,30 @@ pub struct CapabilityEditSuccess {
     pub changed: bool,
 }
 
+/// The stored document as the user wrote it, usable or not.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapabilityDocument {
+    pub revision: RevisionToken,
+    pub text: String,
+}
+
+impl std::fmt::Debug for CapabilityDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A server entry may hold a credential the user typed: only the size is shown.
+        f.debug_struct("CapabilityDocument")
+            .field("revision", &self.revision)
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Why an edit or read was refused. No variant carries document contents.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum CapabilityEditError {
     #[error("the value for `{}` does not have the required shape", key.member())]
     InvalidValue { key: CapabilityKey },
+    #[error("the text to store is not one JSONC object naming each capability member once")]
+    InvalidText,
     #[error("`{}` may only lose entries, never gain one", key.member())]
     PluginAdditionRefused { key: CapabilityKey },
     #[error("the capability document could not be read")]
@@ -168,7 +190,9 @@ impl CapabilityEditError {
     /// The closed settings code this refusal maps to.
     pub const fn code(&self) -> SettingsWriteError {
         match self {
-            Self::InvalidValue { .. } | Self::PluginAdditionRefused { .. } => SettingsWriteError::InvalidInput,
+            Self::InvalidValue { .. } | Self::InvalidText | Self::PluginAdditionRefused { .. } => {
+                SettingsWriteError::InvalidInput
+            }
             Self::ReadFailed | Self::Malformed { .. } | Self::NotAnObject { .. } | Self::AmbiguousKey { .. } => {
                 SettingsWriteError::ReadFailed
             }
@@ -287,13 +311,58 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         if text == loaded.text || next.values == current.values {
             return Ok(CapabilityEditSuccess { view: current, changed: false });
         }
+        Ok(CapabilityEditSuccess { view: view_of(&self.commit(text)?)?, changed: true })
+    }
+
+    /// Writes `text` and reads it back; anything but exactly those bytes on disk is a failure.
+    fn commit(&self, text: String) -> Result<Loaded, CapabilityEditError> {
         let bytes = text.into_bytes();
         let committed = self.ports.commit_config(&bytes);
         let persisted = self.load().map_err(|_| CapabilityEditError::WriteFailed { persisted: None })?;
         if committed.is_err() || persisted.raw != RawReadOutcome::Bytes(bytes) {
             return Err(CapabilityEditError::WriteFailed { persisted: Some(persisted.revision) });
         }
-        Ok(CapabilityEditSuccess { view: view_of(&persisted)?, changed: true })
+        Ok(persisted)
+    }
+
+    /// The document as text. One the user broke by hand is returned as it is, so it can be mended;
+    /// only bytes that are no text at all are refused. Never writes, renames or repairs.
+    pub fn read_document(&self) -> Result<CapabilityDocument, CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.load().map(|Loaded { text, revision, .. }| CapabilityDocument { revision, text })
+    }
+
+    /// Replaces the whole document with `text`, byte for byte, against `expected`. The text must be
+    /// one JSONC object, and a capability member it changes must have the shape the engine reads;
+    /// what was already stored in another shape may stay. No text gains a plugin entry: against a
+    /// stored document that cannot be parsed, every entry counts as gained.
+    pub fn replace(&self, expected: &RevisionToken, text: &str) -> Result<CapabilityDocument, CapabilityEditError> {
+        let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let loaded = self.load()?;
+        let stored = view_of(&loaded);
+        if loaded.revision != *expected {
+            // Broken by hand since it was read: there is no view to show, and nothing is written.
+            return Err(CapabilityEditError::RevisionConflict { current: Box::new(stored?) });
+        }
+        if text == loaded.text {
+            return Ok(CapabilityDocument { revision: loaded.revision, text: loaded.text });
+        }
+        let stored = stored.map(|view| view.values).unwrap_or_default();
+        let next = view_of(&Loaded { raw: loaded.raw, text: text.to_owned(), revision: loaded.revision })
+            .map_err(|_| CapabilityEditError::InvalidText)?
+            .values;
+        for (key, value) in &next {
+            if matches!(remove_member(text, key.member()), Err(EditError::Duplicate(_))) {
+                return Err(CapabilityEditError::InvalidText);
+            }
+            if stored.get(key) != Some(value) && !key.accepts(value) {
+                return Err(CapabilityEditError::InvalidValue { key: *key });
+            }
+        }
+        if let Some(key) = added_plugin(&stored, &next) {
+            return Err(CapabilityEditError::PluginAdditionRefused { key });
+        }
+        self.commit(text.to_owned()).map(|Loaded { text, revision, .. }| CapabilityDocument { revision, text })
     }
 }
 
@@ -615,6 +684,76 @@ mod tests {
         assert!(!service.apply(&view.revision, &edits).unwrap().changed);
         assert_eq!(service.ports.text().as_deref(), Some(USER_DOC));
         assert_eq!(service.ports.commits(), 0);
+    }
+
+    #[test]
+    fn a_replaced_document_is_stored_exactly_as_typed() {
+        let service = CapabilityEditService::new(Memory::with(USER_DOC));
+        let shown = service.read_document().unwrap();
+        assert_eq!(shown.text, USER_DOC);
+        let typed = USER_DOC.replace("// pinned", "// 固定版本").replace("\"manual\"", "\"auto\"");
+        let saved = service.replace(&shown.revision, &typed).unwrap();
+        assert_eq!((saved.text.as_str(), service.ports.text().as_deref()), (typed.as_str(), Some(typed.as_str())));
+        assert_eq!(saved.revision, revision_of(typed.as_bytes()));
+        // Saving what is stored writes nothing.
+        assert_eq!(service.replace(&saved.revision, &typed).unwrap(), saved);
+        assert_eq!(service.ports.commits(), 1);
+        assert!(!format!("{saved:?}").contains("docs"), "a printed document shows none of its text");
+
+        // The first save creates the document.
+        let missing = CapabilityEditService::new(Memory::default());
+        let empty = missing.read_document().unwrap();
+        missing.replace(&empty.revision, r#"{ "permission": "ask" }"#).unwrap();
+        assert_eq!(missing.ports.text().as_deref(), Some(r#"{ "permission": "ask" }"#));
+    }
+
+    #[test]
+    fn a_replacement_that_is_no_capability_document_leaves_the_stored_one() {
+        let sealed = r#"{ "plugin": ["a@1"], "mcp": { "servers": {} } }"#;
+        let gained = |key| CapabilityEditError::PluginAdditionRefused { key };
+        for (typed, expected) in [
+            (r#"{ "mcp": "#, CapabilityEditError::InvalidText),
+            ("", CapabilityEditError::InvalidText),
+            ("[]", CapabilityEditError::InvalidText),
+            // Two readers of the file could each take another list.
+            (r#"{ "plugin": [], "plugin": ["a@1"] }"#, CapabilityEditError::InvalidText),
+            (r#"{ "plugin": [], "plug\u0069n": ["a@1"] }"#, CapabilityEditError::InvalidText),
+            (r#"{ "mcp": { "docs": {} } }"#, CapabilityEditError::InvalidValue { key: CapabilityKey::Mcp }),
+            (r#"{ "plugin": ["a@1", "b@1"] }"#, gained(CapabilityKey::Plugin)),
+            (r#"{ "plugins": ["a@1"] }"#, gained(CapabilityKey::Plugins)),
+        ] {
+            let service = CapabilityEditService::new(Memory::with(sealed));
+            let shown = service.read_document().unwrap();
+            let refused = service.replace(&shown.revision, typed).unwrap_err();
+            assert_eq!((refused.code(), refused), (SettingsWriteError::InvalidInput, expected), "{typed}");
+            assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(sealed), 0), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_guards_the_revision_and_keeps_a_shape_that_was_already_stored() {
+        // The user's own retired spelling stays while they edit something else.
+        let service = CapabilityEditService::new(Memory::with(r#"{ "mcp": { "docs": {} } }"#));
+        let shown = service.read_document().unwrap();
+        let typed = r#"{ "mcp": { "docs": {} }, "permission": "ask" }"#;
+        let saved = service.replace(&shown.revision, typed).unwrap();
+        let stale = service.replace(&shown.revision, "{}").unwrap_err();
+        let CapabilityEditError::RevisionConflict { current } = stale else { panic!("{stale:?}") };
+        assert_eq!((current.revision, service.ports.text().as_deref()), (saved.revision, Some(typed)));
+    }
+
+    #[test]
+    fn a_document_broken_by_hand_can_be_read_and_mended_but_gains_no_plugin() {
+        let broken = r#"{ "plugin": ["a@1"], "#;
+        let service = CapabilityEditService::new(Memory::with(broken));
+        let shown = service.read_document().unwrap();
+        assert_eq!(shown.text, broken);
+        // What a broken document listed cannot be proven.
+        let refused = service.replace(&shown.revision, r#"{ "plugin": ["a@1"] }"#);
+        assert_eq!(refused, Err(CapabilityEditError::PluginAdditionRefused { key: CapabilityKey::Plugin }));
+        assert_eq!(service.ports.commits(), 0);
+        let mended = service.replace(&shown.revision, r#"{ "permission": "ask" }"#).unwrap();
+        assert_eq!(service.read().unwrap().revision, mended.revision);
     }
 
     #[test]

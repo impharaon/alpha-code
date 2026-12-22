@@ -1,8 +1,15 @@
-//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window.
+//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window. The
+//! way from a page to the account page is a link inside the desktop.
 
 use super::*;
 
 impl HostCore {
+    /// Shows the Code Puppy account page in `window`: where a membership or a wallet balance is topped
+    /// up, whichever page said that one is missing. Nothing outside the desktop is opened.
+    pub(super) fn open_account(&mut self, window: WindowId) {
+        self.switch_surface(window, Surface::Account);
+    }
+
     /// Opens the page a delivered link asks for in `window`. The folder of a chat link is looked up
     /// on this thread; one that is not a canonical absolute path changes nothing.
     pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute) -> LinkOutcome {

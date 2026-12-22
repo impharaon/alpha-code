@@ -1,9 +1,10 @@
 //! The settings page: nine sections behind one tab list, covering every field of the eight
-//! preference groups, the manual service endpoints and the memory projection. It shows committed
-//! values and emits typed field actions; [`FeatureAction::edit_ui`] and
-//! [`FeatureAction::edit_endpoints`] build the candidate the settings domain validates and
-//! commits, each touching only the field it names.
+//! preference groups, the manual service endpoints, the memory projection, the capability document
+//! and the two clears of stored data. It shows committed values and emits typed field actions;
+//! [`FeatureAction::edit_ui`] and [`FeatureAction::edit_endpoints`] build the candidate the settings
+//! domain validates and commits, each touching only the field it names.
 
+use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
     CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SettingsWriteError, SoundSettings,
@@ -50,6 +51,9 @@ const FONT_FIELDS: [SettingsTextField; 4] = [
     SettingsTextField::Font(FontSlot::Terminal),
 ];
 const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
+const CAPABILITY_SAVE: &str = "settings.capability.apply";
+const CLEAR_CREDENTIALS: &str = "settings.clear.credentials";
+const CLEAR_DATA: &str = "settings.clear.data";
 const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
 const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
 
@@ -481,10 +485,12 @@ pub enum SettingsTextField {
     Endpoint(EndpointKind),
     /// The memory projection; its draft belongs to the memory editor, not to this page.
     Memory,
+    /// The user capability document (`config.jsonc`), edited as the text it is.
+    Capability,
 }
 
 impl SettingsTextField {
-    pub const ALL: [SettingsTextField; 11] = [
+    pub const ALL: [SettingsTextField; 12] = [
         SettingsTextField::OpenFilesWith,
         SettingsTextField::FontSize,
         SettingsTextField::Font(FontSlot::Sans),
@@ -496,6 +502,7 @@ impl SettingsTextField {
         SettingsTextField::Endpoint(EndpointKind::Cloud),
         SettingsTextField::Endpoint(EndpointKind::Mcp),
         SettingsTextField::Memory,
+        SettingsTextField::Capability,
     ];
 
     /// Key of the field's text box.
@@ -506,6 +513,7 @@ impl SettingsTextField {
             Self::Font(slot) => slot.key(),
             Self::Endpoint(kind) => kind.key(),
             Self::Memory => "settings/memory-text",
+            Self::Capability => "settings/capability-text",
         }
     }
 
@@ -516,7 +524,7 @@ impl SettingsTextField {
 
     /// Return starts a new line instead of applying the field.
     pub const fn multiline(self) -> bool {
-        matches!(self, Self::Memory)
+        matches!(self, Self::Memory | Self::Capability)
     }
 
     /// The value committed for this field, as the field shows it; `None` while it cannot be read.
@@ -526,7 +534,7 @@ impl SettingsTextField {
             Self::FontSize => ui.map(|ui| ui.appearance.font_size.to_string()),
             Self::Font(slot) => ui.map(|ui| slot.value(ui).to_owned()),
             Self::Endpoint(kind) => endpoints.map(|endpoints| kind.get(endpoints).cloned().unwrap_or_default()),
-            Self::Memory => None,
+            Self::Memory | Self::Capability => None,
         }
     }
 
@@ -539,7 +547,7 @@ impl SettingsTextField {
         }
     }
 
-    /// The action applying `text` to this single-line field; `None` for the memory text.
+    /// The action applying `text` to this single-line field; `None` for a multiline text.
     pub fn apply(self, text: String) -> Option<FeatureAction> {
         (!self.multiline()).then(|| FeatureAction::ApplyText(vec![(self, text)]))
     }
@@ -595,6 +603,37 @@ impl MemoryProjectionView {
     }
 }
 
+/// How the capability document stands between the disk and this window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityDocumentStatus {
+    /// The window shows what is stored.
+    Stored,
+    /// The window's text differs from what is stored.
+    Edited,
+    /// The window's text is being written.
+    Saving,
+    /// The document cannot be read as text.
+    Unavailable,
+}
+
+/// The user capability document with the window's edit of it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapabilityDocumentView {
+    pub status: CapabilityDocumentStatus,
+    /// The text shown and edited (the window's own once the user types).
+    pub text: String,
+}
+
+impl std::fmt::Debug for CapabilityDocumentView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A server entry may hold a credential the user typed: only the size is shown.
+        f.debug_struct("CapabilityDocumentView")
+            .field("status", &self.status)
+            .field("bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything the full page shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
@@ -605,6 +644,12 @@ pub struct ViewProps {
     /// The manual endpoints; `None` while the document cannot be read.
     pub endpoints: Option<EndpointOverridesV1>,
     pub memory: MemoryProjectionView,
+    /// The capability document; `None` until it was read, or where no editor of it is connected.
+    pub capability: Option<CapabilityDocumentView>,
+    /// A clear of stored data runs; no other can start.
+    pub clearing: bool,
+    /// The model this window would send on waits for a membership or wallet balance.
+    pub needs_credit: bool,
     /// The window's own theme choice.
     pub theme: ThemeChoice,
     pub revision: Option<String>,
@@ -624,8 +669,10 @@ pub struct ViewProps {
 impl ViewProps {
     /// The text a single-line field shows: the window's draft, else the committed value.
     pub fn field_text(&self, field: SettingsTextField) -> Option<String> {
-        if field == SettingsTextField::Memory {
-            return Some(self.memory.text.clone());
+        match field {
+            SettingsTextField::Memory => return Some(self.memory.text.clone()),
+            SettingsTextField::Capability => return self.capability.as_ref().map(|document| document.text.clone()),
+            _ => {}
         }
         self.text_drafts
             .get(&field)
@@ -649,6 +696,10 @@ impl ViewProps {
     pub fn editable(&self, field: SettingsTextField) -> bool {
         match field {
             SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
+            // What is being written is what the window shows until the write lands.
+            SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
+                matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
+            }),
             SettingsTextField::Endpoint(_) => self.endpoints.is_some(),
             SettingsTextField::OpenFilesWith | SettingsTextField::FontSize | SettingsTextField::Font(_) => {
                 self.settings.is_some()
@@ -704,6 +755,14 @@ pub enum FeatureAction {
     /// `None` returns the endpoint to its default.
     SetEndpoint(EndpointKind, Option<String>),
     ResetEndpoints,
+    /// Store this text as the capability document.
+    SaveCapability(String),
+    /// Open the Code Puppy account page, where a membership or balance is topped up.
+    OpenAccount,
+    /// Sign out and forget every stored credential.
+    ClearCredentials,
+    /// Remove everything the desktop stored on this computer.
+    ClearData,
     /// Explicit repair: back up the unusable document, then rebuild it.
     Repair,
 }
@@ -735,7 +794,9 @@ impl FeatureAction {
                             None => return false,
                         },
                         SettingsTextField::Font(slot) => slot.slot(&mut next).clone_from(text),
-                        SettingsTextField::Endpoint(_) | SettingsTextField::Memory => return false,
+                        SettingsTextField::Endpoint(_) | SettingsTextField::Memory | SettingsTextField::Capability => {
+                            return false;
+                        }
                     }
                 }
                 if fields.is_empty() {
@@ -768,6 +829,10 @@ impl FeatureAction {
             | Self::DismissMemoryCandidate(_)
             | Self::SetEndpoint(..)
             | Self::ResetEndpoints
+            | Self::SaveCapability(_)
+            | Self::OpenAccount
+            | Self::ClearCredentials
+            | Self::ClearData
             | Self::Repair => return false,
         }
         true
@@ -908,6 +973,24 @@ fn general(props: &ViewProps, ui: &CodePuppySettings) -> Vec<Node> {
         enabled: !ui.general.open_files_with.is_empty(),
     });
     nodes
+}
+
+/// The two clears of what the desktop stored. They work whatever the settings document holds, so
+/// they stay when it cannot be read.
+fn clear_controls(props: &ViewProps) -> Node {
+    let button = |key, message: Message, command| Node::Button {
+        key,
+        message: message.key(),
+        command,
+        enabled: !props.clearing,
+    };
+    Node::Row {
+        key: "settings/clear-actions",
+        children: vec![
+            button("settings/clear-credentials", Message::SettingsClearCredentials, CLEAR_CREDENTIALS),
+            button("settings/clear-data", Message::SettingsClearData, CLEAR_DATA),
+        ],
+    }
 }
 
 fn theme_control(theme: ThemeChoice) -> Node {
@@ -1063,6 +1146,30 @@ fn permissions(ui: &CodePuppySettings) -> Vec<Node> {
     ]
 }
 
+/// The capability document as text and its save button. A refused save shows where every refused edit
+/// of the page does.
+fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> Vec<Node> {
+    let mut nodes = vec![text_field(
+        props,
+        SettingsTextField::Capability,
+        Message::SettingsCapabilityLabel,
+        Message::SettingsCapabilityLabel,
+    )];
+    if document.status == CapabilityDocumentStatus::Unavailable {
+        nodes.push(Node::Alert {
+            key: "settings/capability-unavailable",
+            message: Message::SettingsErrorReadFailed.key(),
+        });
+    }
+    nodes.push(apply_button(
+        "settings/capability-save",
+        Message::SettingsCapabilityApply,
+        CAPABILITY_SAVE,
+        document.status == CapabilityDocumentStatus::Edited,
+    ));
+    nodes
+}
+
 fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &MemoryProjectionView) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
@@ -1138,6 +1245,22 @@ fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &Memory
 fn new_chat_references(options: &[ModelOption], committed: &str) -> Vec<String> {
     let listed: Vec<String> = options.iter().map(|option| option.reference.clone()).collect();
     with_committed(&listed, committed)
+}
+
+/// Why the model of this window is paused, and the Code Puppy page that settles it.
+fn credit_notice() -> [Node; 2] {
+    [
+        Node::Alert {
+            key: "settings/models-needs-credit",
+            message: Message::selected_invalid(SelectedInvalidReason::NeedsCredit).key(),
+        },
+        Node::Button {
+            key: "settings/models-open-account",
+            message: Command::SurfaceAccount.label().key(),
+            command: Command::SurfaceAccount.id_str(),
+            enabled: true,
+        },
+    ]
 }
 
 fn models(ui: &CodePuppySettings, options: &[ModelOption]) -> Vec<Node> {
@@ -1230,12 +1353,25 @@ fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> Vec<Node> {
 fn section_body(props: &ViewProps) -> Vec<Node> {
     let ui = props.settings.as_ref();
     match props.section {
-        SettingsSectionTab::General => ui.map(|ui| general(props, ui)).unwrap_or_default(),
+        SettingsSectionTab::General => {
+            let mut nodes = ui.map(|ui| general(props, ui)).unwrap_or_default();
+            nodes.push(clear_controls(props));
+            nodes
+        }
         SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
-        SettingsSectionTab::Permissions => ui.map(permissions).unwrap_or_default(),
+        SettingsSectionTab::Permissions => {
+            let mut nodes = ui.map(permissions).unwrap_or_default();
+            // The document is not a preference: it stays editable when those cannot be read.
+            nodes.extend(props.capability.iter().flat_map(|document| capability(props, document)));
+            nodes
+        }
         SettingsSectionTab::Memory => memory(props, ui, &props.memory),
-        SettingsSectionTab::Models => ui.map(|ui| models(ui, &props.new_chat_options)).unwrap_or_default(),
+        SettingsSectionTab::Models => {
+            let mut nodes: Vec<Node> = props.needs_credit.then(credit_notice).into_iter().flatten().collect();
+            nodes.extend(ui.map(|ui| models(ui, &props.new_chat_options)).unwrap_or_default());
+            nodes
+        }
         SettingsSectionTab::Notifications => ui.map(notifications).unwrap_or_default(),
         SettingsSectionTab::Sounds => ui.map(|ui| sounds(ui, &props.sound_options)).unwrap_or_default(),
         SettingsSectionTab::Endpoints => {
@@ -1287,7 +1423,16 @@ fn command_action(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     if Command::from_id_str(id) == Some(Command::SettingsRepair) {
         return repairable(props.health).then_some(FeatureAction::Repair);
     }
+    if Command::from_id_str(id) == Some(Command::SurfaceAccount) {
+        return props.needs_credit.then_some(FeatureAction::OpenAccount);
+    }
     match id {
+        CLEAR_CREDENTIALS => return (!props.clearing).then_some(FeatureAction::ClearCredentials),
+        CLEAR_DATA => return (!props.clearing).then_some(FeatureAction::ClearData),
+        CAPABILITY_SAVE => {
+            let edited = props.capability.as_ref().filter(|doc| doc.status == CapabilityDocumentStatus::Edited);
+            return edited.map(|document| FeatureAction::SaveCapability(document.text.clone()));
+        }
         MEMORY_SAVE => {
             return props.memory.can_save().then(|| FeatureAction::SaveMemory(props.memory.text.clone()));
         }

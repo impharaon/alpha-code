@@ -11,11 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId,
+    AccountEpoch, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{LeaseGeneration, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope};
 use codepuppy_engine::{
     ConnectionIdentity, ConnectionSpec, EngineApproval, EngineConnections, EngineLiveNotification,
     LiveEngineRegistrationSource,
@@ -27,14 +28,18 @@ use codepuppy_storage::runtime_snapshot::{RuntimeEntry, RuntimePackage};
 use serde_json::json;
 
 use codepuppy_desktop::application::extensions_host::{
-    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns,
+    CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
+    ConnectorSignIns,
 };
 use codepuppy_desktop::composition::connectors::{EngineConnectorLauncher, EngineConnectors};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite, EngineStart, LazyEngine,
 };
 use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, ResourceKey, ScopeField};
-use codepuppy_desktop::runtime::{ResourceKind, RuntimeDiagnostics, StartContext, StartFailure, StopReport};
+use codepuppy_desktop::runtime::{
+    AcquireRequest, Acquisition, ResourceDriver, ResourceKind, ResourceRegistry, RuntimeDiagnostics, StartContext,
+    StartFailure, StopReport, ThreadExecutor,
+};
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
 use codepuppy_platform::{BrowserOpener, HttpUrl};
@@ -423,4 +428,55 @@ fn a_connector_the_engine_runs_by_itself_or_is_signed_in_to_stays_connected() {
         assert!(instance.answers(), "{state}");
         assert_eq!(engine.done(), asked, "{state}");
     }
+}
+
+/// Starts connectors as the application's registry does.
+struct Launches(EngineConnectorLauncher, ConnectorLaunch);
+
+impl ResourceDriver<Arc<dyn ConnectorInstance>> for Launches {
+    fn start_instance(&self, context: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+        self.0.launch(&self.1, context)
+    }
+
+    fn stop_instance(&self, instance: &Arc<dyn ConnectorInstance>, within_ms: u32) -> StopReport {
+        instance.stop(within_ms)
+    }
+
+    fn disconnect_instance(&self, _: &Arc<dyn ConnectorInstance>) {}
+}
+
+#[test]
+fn a_connector_nobody_waits_for_any_more_is_not_left_connecting() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "pending", local: true, ..Said::default() });
+    let desk = desk("withdrawn", &engine);
+    let (launch, context) = launch_of(&desk);
+    let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
+    let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
+    let activation = ActivationRecord::new(
+        ActivationPolicy::OnDemand,
+        ActivationReason::UserAction,
+        LifecycleScope::Window,
+        ids.mint_request_id().unwrap(),
+        "notes",
+    );
+    let registry = ResourceRegistry::new(clock, ids, Arc::new(ThreadExecutor), diagnostics);
+    let launches = Launches(EngineConnectorLauncher(Arc::clone(&desk.connectors)), launch);
+    registry.register_driver(ResourceKind::Connection, Arc::new(launches));
+    let request = AcquireRequest {
+        key: context.key,
+        owner: LeaseOwner::Window { id: WindowId::new(1) },
+        activation: activation.unwrap(),
+        wait_ms: 30_000,
+    };
+    let Ok(Acquisition::Waiting(waiter)) = registry.acquire(request) else { panic!("it starts") };
+    let until = |what: &str, done: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while engine.said.lock().unwrap().done.last().map(String::as_str) != Some(done) {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until("it does not connect", CONNECT);
+    assert!(registry.cancel_waiter(waiter));
+    until("it goes on connecting", DISCONNECT);
 }

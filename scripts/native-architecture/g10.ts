@@ -5,10 +5,13 @@
 // - bundle-rule: the rules of `scripts/native-package/candidate.ts` refuse every sample of REFUSED and take a plain candidate.
 // - package-layout: a package has the identifiers, folders and names the native code looks for.
 // - packaging-script: the builder and the detached check use those rules, and neither takes anything from an Electron build.
-// - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only.
-// - platform-evidence: a platform is called verified only by facts of a host of that platform, with no process left behind.
+// - release, sbom: the committed samples of a real candidate verify byte by byte, under the key of that candidate only, and the bill
+//   its signed manifest names can be made again from the lock file of the commit it was built from.
+// - platform-evidence: a platform is called verified only by facts of a host of that platform, over artifacts its release signs for
+//   that platform, with no process left behind.
 // It reads the evidence of a candidate; it does not build or run one. `verify-candidate.ts` does.
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
@@ -27,6 +30,8 @@ export type G10Inputs = {
   folder: string
   evidence: Map<string, Buffer>
   publishedTrust: unknown
+  /** `codepuppy-desktop/Cargo.lock` at a commit, or nothing when this repository does not have the commit. */
+  cargoLockAt: (commit: string) => string | undefined
 }
 
 export const G10_GATE = { target: "t09_t23_packaging_g10", file: "tests/integration/t09_t23_packaging_g10.rs" }
@@ -87,10 +92,13 @@ const REFUSED: { subject: string; path: string; text: string }[] = [
 
 export type PlatformStatus = "unverified" | "contracts-verified" | "verified-detached-candidate" | "verified-installed-candidate"
 const STATUSES: PlatformStatus[] = ["unverified", "contracts-verified", "verified-detached-candidate", "verified-installed-candidate"]
-/** The host whose facts speak for a platform, and what is missing there while nobody has signed for it. */
+/**
+ * The host whose facts speak for a platform, what is missing there while nobody has signed for it, what its artifacts are called,
+ * where the files of an application lie and how its programs end.
+ */
 const PLATFORMS = {
-  "macOS-arm64": { platform: "darwin", arch: "arm64", signature: /notariz/i },
-  "Windows-x64": { platform: "win32", arch: "x64", signature: /authenticode/i },
+  "macOS-arm64": { platform: "darwin", arch: "arm64", signature: /notariz/i, artifact: /-mac-arm64\.(dmg|zip)$/, place: /\.app\/Contents\//, program: /(?<!\.exe)$/ },
+  "Windows-x64": { platform: "win32", arch: "x64", signature: /authenticode/i, artifact: /-win-x64\.(exe|zip)$/, place: /^(?!.*\.app\/)/, program: /\.exe$/ },
 } as const
 
 const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex")
@@ -105,7 +113,11 @@ export function readG10Inputs(root: string): G10Inputs {
     return [path.slice(folder.length + 1).replaceAll("\\", "/"), readFileSync(path)] as const
   }))
   const scripts = new Map(list(join(root, SCRIPTS)).filter(entry => entry.name.endsWith(".ts")).map(entry => [entry.name, readFileSync(join(entry.parentPath, entry.name), "utf8")] as const))
-  return { scripts, folder: G10_EVIDENCE, evidence, publishedTrust: JSON.parse(readFileSync(join(root, "docs/contracts/desktop-release-manifest.trust.json"), "utf8")) }
+  const cargoLockAt = (commit: string) => {
+    const shown = spawnSync("git", ["show", `${commit}:codepuppy-desktop/Cargo.lock`], { cwd: root, encoding: "utf8", maxBuffer: 1 << 26 })
+    return shown.status === 0 ? shown.stdout : undefined
+  }
+  return { scripts, folder: G10_EVIDENCE, evidence, publishedTrust: JSON.parse(readFileSync(join(root, "docs/contracts/desktop-release-manifest.trust.json"), "utf8")), cargoLockAt }
 }
 
 export function collectG10Violations(files: Map<string, string>, inputs: G10Inputs): { violations: G10Violation[]; tests: number; platforms: Record<string, string> } {
@@ -173,13 +185,18 @@ function checkLayout(files: Map<string, string>, report: Report) {
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
     "build-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`],
-    "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
+    "verify-candidate.ts": ["forbiddenContents(", "missingContents(", "openCandidate(", "unpack(", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit"],
+    // What has to hold before anything of a candidate is unpacked or started.
+    "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest("],
+    "verify-t22-t25.ts": ["openCandidate(", "unpack("],
+    "run-benchmarks.ts": ["openCandidate(", "unpack("],
   }
   for (const [name, calls] of Object.entries(uses)) {
     const text = scripts.get(name) ?? ""
     for (const call of calls) if (!text.includes(call)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} no longer uses ${call}`)
   }
   for (const [name, text] of scripts) {
+    if (name !== "detached.ts" && !name.endsWith(".test.ts") && /"ditto",\s*\["-x"/.test(text)) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} unpacks a candidate past the check in front of it`)
     // `candidate.ts` names what it refuses.
     const electron = name === "candidate.ts" ? undefined : text.match(/electron-builder|electron-vite|@electron\/|\bout\/(main|preload|renderer)\b|node_modules\/electron\/|process\.versions\.electron/)?.[0]
     if (electron) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${electron} from an Electron build`)
@@ -215,17 +232,33 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
   if (manifest.updater.feeds.length === 0) report("release", "feed", at(MANIFEST_FILE), "the release has no feed")
 
   const runtime = JSON.parse(runtimeBytes.toString("utf8")) as RuntimeManifest
-  const input = { name: APP_NAME, version: manifest.version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock: files.get("Cargo.lock") ?? "", runtime }
+  const cargoLock = candidateLock(files, inputs, runtime, report)
+  if (cargoLock === undefined) return manifest
+  const input = { name: APP_NAME, version: manifest.version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }
   const bill = buildSbom(input)
   if (bill !== buildSbom({ ...input, runtime: { ...runtime, files: runtime.files.toReversed() } })) report("sbom", "determinism", SCRIPTS + "/sbom.ts:1", "the bill depends on the order of its inputs")
   for (const problem of checkSbom(bill, input)) report("sbom", "content", SCRIPTS + "/sbom.ts:1", problem)
   if (checkSbom(bill.replace(runtime.files[0]!.sha256, "0".repeat(64)), input).length === 0) report("sbom", "digest", SCRIPTS + "/sbom.ts:1", "a bill with another digest is accepted")
   if (manifest.sbom.filename !== SBOM_FILE || manifest.sbom.format !== "CycloneDX-1.6") report("sbom", "format", at(MANIFEST_FILE), "the manifest names no CycloneDX 1.6 bill")
-  // The dependencies go on after a candidate. As long as they are the ones it was built from, its bill can be made again.
-  const evidence = readEvidence(inputs)
-  const builtFrom = evidence?.platforms?.["macOS-arm64"]?.release?.cargoLockSha256
-  if (builtFrom === sha256(input.cargoLock) && sha256(bill) !== manifest.sbom.sha256) report("sbom", "candidate", at(MANIFEST_FILE), "the bill of the candidate is not the one its inputs give")
+  if (sha256(bill) !== manifest.sbom.sha256) report("sbom", "candidate", at(MANIFEST_FILE), "the bill the signed manifest names is not the one the inputs of the candidate give")
   return manifest
+}
+
+/**
+ * The lock file the candidate was built from. The dependencies go on after a candidate, and then it is the one of the commit the
+ * evidence names. Without the very file the signed bill cannot be checked, which is a violation and no reason to skip it.
+ */
+function candidateLock(files: Map<string, string>, inputs: G10Inputs, runtime: RuntimeManifest, report: Report) {
+  const { release, candidate } = readEvidence(inputs)?.platforms?.["macOS-arm64"] ?? {}
+  const [digest, commit] = [release?.cargoLockSha256, release?.candidateBuildCommit]
+  const refuse = (message: string) => void report("sbom", "Cargo.lock", `${inputs.folder}/${EVIDENCE_FILE}`, message)
+  if (!/^[0-9a-f]{64}$/.test(digest ?? "") || !/^[0-9a-f]{40}$/.test(commit ?? "")) return refuse(`names no Cargo.lock by its digest and commit: ${digest} at ${commit}`)
+  if (commit !== candidate?.sourceCommit || commit !== runtime.sourceCommit) return refuse(`the lock file is of ${commit}, the candidate of ${candidate?.sourceCommit} and its engine of ${runtime.sourceCommit}`)
+  const here = files.get("Cargo.lock") ?? ""
+  const lock = sha256(here) === digest ? here : inputs.cargoLockAt(commit)
+  if (lock === undefined) return refuse(`Cargo.lock went on and ${commit} is not in this repository: fetch it, or verify a new candidate`)
+  if (sha256(lock) !== digest) return refuse(`Cargo.lock at ${commit} is not the file with the digest ${digest}`)
+  return lock
 }
 
 function readEvidence(inputs: G10Inputs): any {
@@ -240,6 +273,7 @@ function checkPlatforms(files: Map<string, string>, inputs: G10Inputs, manifest:
   const location = `${inputs.folder}/${EVIDENCE_FILE}`
   const evidence = readEvidence(inputs)
   const said = Object.keys(evidence?.platforms ?? {})
+  const bytes = inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)
   const say = (subject: string, message: string) => report("platform-evidence", subject, location, `${subject} ${message}`)
   if (evidence?.schemaVersion !== 1) say("evidence", "is missing or of an unknown version")
   for (const name of said) if (!(name in PLATFORMS)) say(name, "is no platform of this gate")
@@ -271,6 +305,27 @@ function checkPlatforms(files: Map<string, string>, inputs: G10Inputs, manifest:
       }
       for (const [fact, holds] of Object.entries(seen)) if (!holds) say(name, `is called ${status} without ${fact}`)
     }
+    // Artifacts, not words: what was built, released and run is of this platform, and the signed manifest says so too. The
+    // documents beside the evidence are those of the macOS candidate, so that one has to be there.
+    const { release, candidate } = facts
+    if (name === "macOS-arm64" || candidate || release || execution || status.startsWith("verified-")) {
+      const programs: string[] = [...(execution?.headless?.programs ?? []), ...(execution?.engine?.programs ?? [])]
+      const misplaced = [String(execution?.engine?.entry), ...programs].find(path => !host.place.test(path)) ?? programs.find(path => !host.program.test(path))
+      if (candidate?.platform !== name) say(name, `speaks of a candidate for ${candidate?.platform}`)
+      if (programs.length === 0 || misplaced) say(name, `ran ${misplaced ?? "no program"}`)
+      if (!manifest || !bytes || !release) say(name, "names no release that verifies")
+      else {
+        const artifacts: { filename: string; size: number; sha256: string }[] = Array.isArray(release.artifacts) ? release.artifacts : []
+        const signedFor = (file: (typeof artifacts)[number]) => host.artifact.test(file.filename) && manifest.artifacts.some(known =>
+          known.filename === file.filename && known.platform === host.platform && known.arch === host.arch && known.size === file.size && known.sha256 === file.sha256)
+        const others = artifacts.filter(file => !signedFor(file)).map(file => file.filename)
+        if (artifacts.length === 0 || others.length > 0) say(name, `names ${others.join(", ") || "no artifact"}, and the signed manifest has none such for ${host.platform} ${host.arch}`)
+        if (!artifacts.some(file => file.filename === execution?.installedFrom)) say(name, `was run from ${execution?.installedFrom}, which is no artifact of the release`)
+        const same = release.manifestSha256 === sha256(bytes) && release.sbomSha256 === manifest.sbom.sha256 && candidate?.version === manifest.version && candidate?.channel === manifest.channel
+        if (!same) say(name, "speaks of another release than the documents beside it")
+        if (release.acceptedByTestTrust !== true || release.acceptedByPublishedTrust !== false) say(name, "does not say whose trust accepts its release")
+      }
+    }
     const signed = name === "macOS-arm64" ? facts.signing?.developerId === true && facts.signing?.notarized === true : facts.signing?.authenticode === "Valid"
     if (status === "verified-installed-candidate" && (!signed || !facts.execution?.installed)) say(name, "is called installed without a publisher's signature and an installation")
     const open: string[] = Array.isArray(facts.unverified) ? facts.unverified : []
@@ -281,15 +336,6 @@ function checkPlatforms(files: Map<string, string>, inputs: G10Inputs, manifest:
     }
     if (status === "contracts-verified" && !facts.contracts?.length) say(name, "names no test of its contracts")
   }
-
-  const mac = evidence?.platforms?.["macOS-arm64"]
-  const bytes = inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)
-  if (mac?.release && manifest && bytes) {
-    const { release, candidate } = mac
-    const same = release.manifestSha256 === sha256(bytes) && release.sbomSha256 === manifest.sbom.sha256 && candidate?.version === manifest.version && candidate?.channel === manifest.channel
-    if (!same) say("macOS-arm64", "speaks of another release than the documents beside it")
-    if (release.acceptedByTestTrust !== true || release.acceptedByPublishedTrust !== false) say("macOS-arm64", "does not say whose trust accepts its release")
-  } else say("macOS-arm64", "names no release")
   return Object.fromEntries(Object.keys(PLATFORMS).map(name => [name, String(evidence?.platforms?.[name]?.status)]))
 }
 

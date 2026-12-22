@@ -136,15 +136,45 @@ test("the release documents verify byte by byte and under their own key only", (
   expect(found(sample(TRUST_FILE, (text) => text.replace(`"active"`, `"revoked"`)))).toEqual(unverified)
   const feed = [...inputs.evidence.keys()].map((path) => path.split("/").at(-1)!).find((name) => name.endsWith(".yml"))!
   expect(found(sample(feed, (text) => text.replace(/size: \d+/, "size: 1")))).toEqual([`release: ${feed}`])
-  // The files of the engine as long as Cargo.lock is the one the candidate was built from; else the bill cannot be made again.
-  const changed = found(sample("runtime-manifest.json", (text) => text.replace(/"sha256": "[0-9a-f]{64}"/, `"sha256": "${"0".repeat(64)}"`)))
-  expect([["sbom: digest", "sbom: candidate"], ["sbom: digest"]]).toContainEqual(changed)
   const published = real()
   published.inputs.publishedTrust = JSON.parse(inputs.evidence.get(`${SAMPLES}/${TRUST_FILE}`)!.toString("utf8"))
   expect(found(published)).toEqual(["release: published trust"])
   const missing = real()
   missing.inputs.evidence.delete(`${SAMPLES}/${own}`)
   expect(found(missing)).toEqual(["release: samples", "platform-evidence: macOS-arm64"])
+})
+
+test("the signed digest of the bill is checked whatever became of Cargo.lock", () => {
+  const { cargoLockSha256, candidateBuildCommit } = JSON.parse(inputs.evidence.get(EVIDENCE_FILE)!.toString("utf8")).platforms["macOS-arm64"].release
+  const built = inputs.cargoLockAt(candidateBuildCommit)!
+  expect(new Bun.CryptoHasher("sha256").update(built).digest("hex")).toBe(cargoLockSha256)
+  /** The tree after a dependency went on, where `known` is what the repository has of the commit of the candidate. */
+  const moved = (tree: Tree, known: string | undefined = built): Tree => ({
+    files: new Map(tree.files).set("Cargo.lock", built + '\n[[package]]\nname = "one-more"\nversion = "1.0.0"\n'),
+    inputs: { ...tree.inputs, cargoLockAt: (commit) => (commit === candidateBuildCommit ? known : undefined) },
+  })
+  expect(found(moved(real()))).toEqual([])
+  const swapped = sample("runtime-manifest.json", (text) => text.replace(/"sha256": "[0-9a-f]{64}"/, `"sha256": "${"0".repeat(64)}"`))
+  for (const tree of [swapped, moved(swapped)]) expect(found(tree)).toEqual(["sbom: digest", "sbom: candidate"])
+
+  const [lock, mac] = ["sbom: Cargo.lock", "platform-evidence: macOS-arm64"]
+  const absent = moved(real())
+  absent.inputs.cargoLockAt = () => undefined
+  expect(found(absent), "a commit nobody has").toEqual([lock])
+  expect(found(moved(real(), built + "# another\n")), "another file at that commit").toEqual([lock])
+  const says: [string, (release: any, facts: any) => void, string[]][] = [
+    ["no digest", (release) => delete release.cargoLockSha256, [lock]],
+    ["another digest", (release) => (release.cargoLockSha256 = "0".repeat(64)), [lock]],
+    ["no commit", (release) => delete release.candidateBuildCommit, [lock]],
+    ["another commit", (release) => (release.candidateBuildCommit = "0".repeat(40)), [lock]],
+    ["another commit on both sides", (release, facts) => (release.candidateBuildCommit = facts.candidate.sourceCommit = "0".repeat(40)), [lock]],
+    ["another bill", (release) => (release.sbomSha256 = "0".repeat(64)), [mac]],
+  ]
+  for (const [name, edit, expected] of says) {
+    const tree = claim((all) => edit(all["macOS-arm64"].release, all["macOS-arm64"]))
+    expect(found(tree), name).toEqual(expected)
+    expect(found(moved(tree)), name + ", later").toEqual(expected)
+  }
 })
 
 test("the bill names every crate and file, and depends on them alone", () => {
@@ -185,11 +215,24 @@ test("a platform is verified by facts of its own only, and leaves no process beh
     expect(subjects.length, name).toBeGreaterThan(0)
     expect(new Set(subjects), name).toEqual(new Set([subject]))
   }
+  /** What was seen on a Mac, with the host, the platform and the signature of Windows. */
+  const windowsWords = (mac: any) => ({
+    ...structuredClone(mac), host: { platform: "win32", arch: "x64" }, signing: { authenticode: "Valid" }, status: "verified-detached-candidate",
+    candidate: { ...structuredClone(mac.candidate), platform: "Windows-x64" },
+  })
   const windowsClaims: [string, (platforms: Record<string, any>) => void][] = [
     ["installed without facts", (all) => (all["Windows-x64"].status = "verified-installed-candidate")],
     ["detached without facts", (all) => (all["Windows-x64"].status = "verified-detached-candidate")],
     ["the facts of a Mac", (all) => (all["Windows-x64"] = structuredClone(all["macOS-arm64"]))],
     ["the facts of a Mac under its own host", (all) => (all["Windows-x64"] = { ...structuredClone(all["macOS-arm64"]), host: { platform: "win32", arch: "x64" }, status: "verified-installed-candidate" })],
+    ["the run of a Mac with every word of it turned", (all) => (all["Windows-x64"] = windowsWords(all["macOS-arm64"]))],
+    ["the archive of a Mac under another name", (all) => {
+      const facts = windowsWords(all["macOS-arm64"])
+      for (const file of facts.release.artifacts) file.filename = file.filename.replace("mac-arm64", "win-x64").replace(/dmg|zip/, "exe")
+      facts.execution.installedFrom = facts.release.artifacts[1].filename
+      facts.execution.engine.entry = facts.execution.engine.entry.replace("CodePuppyNative.app/Contents/Resources", "CodePuppyNative")
+      all["Windows-x64"] = facts
+    }],
     ["a word of its own", (all) => (all["Windows-x64"].status = "ready")],
     ["no gap", (all) => (all["Windows-x64"].unverified = [])],
     ["a contract nobody tests", (all) => (all["Windows-x64"].contracts[0].test = "a_test_that_is_not_there")],
@@ -212,6 +255,12 @@ test("a platform is verified by facts of its own only, and leaves no process beh
     ["installed without a signature", (facts) => (facts.status = "verified-installed-candidate")],
     ["silent about notarization", (facts) => (facts.unverified = ["a window on a screen"])],
     ["another host", (facts) => (facts.host.arch = "x64")],
+    ["a candidate of another platform", (facts) => (facts.candidate.platform = "Windows-x64")],
+    ["an artifact of another platform", (facts) => (facts.release.artifacts[1].filename = "CodePuppyNative-0.1.0-win-x64.exe")],
+    ["an artifact nobody signed for", (facts) => (facts.release.artifacts[1].sha256 = "0".repeat(64))],
+    ["no artifact", (facts) => (facts.release.artifacts = [])],
+    ["another archive than the released one", (facts) => (facts.execution.installedFrom = "CodePuppyNative.zip")],
+    ["an engine outside an application", (facts) => (facts.execution.engine.entry = "engine/sidecar.js")],
     ["another manifest", (facts) => (facts.release.manifestSha256 = "0".repeat(64))],
     ["the published trust", (facts) => (facts.release.acceptedByPublishedTrust = true)],
   ]

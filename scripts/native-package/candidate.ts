@@ -1,5 +1,6 @@
 // What a native candidate is: its names, its layout and what may never be in it. The builder, the detached check and the
 // G10 gate read this one description (ADR-059#runtime, ADR-060#boundaries).
+import { createHash } from "node:crypto"
 import { join } from "node:path"
 
 export const APP_NAME = "CodePuppyNative"
@@ -39,6 +40,12 @@ export interface BundleFile {
   /** Relative to the bundle, with `/`. */
   path: string
   bytes: Buffer
+}
+
+/** One digest for all of `files`: of the path and the digest of each, in the order of the paths. */
+export function bundleDigest(files: readonly BundleFile[]) {
+  const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex")
+  return digest(files.map((file) => `${file.path}\0${digest(file.bytes)}\n`).sort().join(""))
 }
 
 /** Everything a candidate may contain. A file outside of these places is refused, whatever it is. */

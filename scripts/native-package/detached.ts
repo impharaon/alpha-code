@@ -1,17 +1,21 @@
-// A candidate away from the repository: taken out of its archive into a folder of its own, driven by test programs that were built
-// from the same source, with nothing of a developer's in the environment. `verify-t22-t25.ts` and `run-benchmarks.ts` share it.
+// A candidate away from the repository: checked against its signed release first, then taken out of its archive into a folder of its
+// own, and driven by test programs that were built from the same source, with nothing of a developer's in the environment.
+// `verify-candidate.ts`, `verify-t22-t25.ts` and `run-benchmarks.ts` share it: nothing else here unpacks a candidate.
 import { dlopen, FFIType, ptr, suffix } from "bun:ffi"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { cpus, homedir, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { bundleFiles, machineFolders } from "./build-candidate"
-import { APP_BUNDLE, type Channel } from "./candidate"
+import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
+import { APP_BUNDLE, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
+import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
+import { checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
+const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifest.trust.json")
 /** What the product is made of. The test programs lie beside it and may be newer. */
 const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "packages"]
 
@@ -22,16 +26,54 @@ export interface Candidate {
   modified: string[]
   node: string
   engine: string
+  /** Of every file of the application (`bundleDigest`). */
+  bundleSha256: string
+  macSigning: { signed: boolean; notarized: boolean }
 }
 
+/**
+ * The candidate at `path`, once all that can be known without running it holds: the release beside it is signed, under a key its
+ * trust still accepts and the published trust does not know; every file of the release is the one the signed manifest names; the
+ * bill is that of the commit, the lock file and the engine it speaks of; and the application is, file by file, the one that was
+ * built. Throws every reason otherwise. It only reads: no file is unpacked and no program of the candidate is started.
+ */
 export function openCandidate(path: string) {
   if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("a macOS arm64 candidate runs on one")
   const bundle = realpathSync(resolve(path))
-  const candidate = JSON.parse(readFileSync(join(dirname(bundle), "candidate.json"), "utf8")) as Candidate
   const published = join(dirname(bundle), "release")
-  const manifest = JSON.parse(readFileSync(join(published, "codepuppy-release-manifest.json"), "utf8"))
-  const archive = join(published, manifest.artifacts.find((file: { kind: string }) => file.kind === "updater-archive").filename)
-  return { bundle, candidate, archive }
+  const read = (file: string) => JSON.parse(readFileSync(file, "utf8"))
+  const refuse = (problems: string[]) => {
+    if (problems.length > 0) throw new Error(`the candidate is not opened:\n${problems.join("\n")}`)
+  }
+  // Nothing below may be believed before this: what the manifest says counts because it is signed.
+  refuse(releaseProblems(published, read(join(published, TRUST_FILE))))
+  const byPublishedTrust = releaseProblems(published, read(PUBLISHED_TRUST))
+  refuse(byPublishedTrust.length > 0 ? [] : ["a test key is trusted like the published one"])
+
+  const manifest = read(join(published, MANIFEST_FILE))
+  const candidate = read(join(dirname(bundle), "candidate.json")) as Candidate
+  const files = bundleFiles(bundle)
+  const runtime = read(join(engineDirectory(bundle), RUNTIME_MANIFEST)) as RuntimeManifest
+  const sbom = readFileSync(join(bundle, "Contents/Resources", SBOM_FILE), "utf8")
+  const { name, version } = JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component
+  const cargoLock = run("git", ["show", `${runtime.sourceCommit}:codepuppy-desktop/Cargo.lock`], repository)
+  const archive = manifest.artifacts.find((file: { kind: string; platform: string; arch: string }) => file.kind === "updater-archive" && file.platform === "darwin" && file.arch === "arm64")
+  refuse([
+    ...(archive ? [] : ["the release has no archive for macOS arm64"]),
+    ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
+    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
+    ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
+    ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
+    ...(candidate.version === manifest.version && candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
+      ? [] : ["candidate.json speaks of another version, channel or commit than the release"]),
+  ])
+  return {
+    bundle, candidate, files, runtime, manifest, published,
+    archive: join(published, archive.filename),
+    cargoLockSha256: createHash("sha256").update(cargoLock).digest("hex"),
+    /** Whose trust accepts the release. It would not be here without the first. */
+    trusted: { acceptedByTestTrust: true, acceptedByPublishedTrust: false },
+  }
 }
 
 /**
@@ -58,12 +100,16 @@ export function detachedFolder(name: string) {
   return folder
 }
 
-/** Takes the application out of its archive into `folder`, and refuses it when it is not the bundle that was built. */
-export function unpack(archive: string, bundle: string, folder: string) {
+/**
+ * Takes the application of the candidate at `path` out of its archive into `folder`. The candidate is opened again right before,
+ * because an archive is only as good as its last check. It is refused when it holds another application than the bundle.
+ */
+export function unpack(path: string, folder: string) {
+  const { archive, files } = openCandidate(path)
   mkdirSync(folder, { recursive: true })
   run("ditto", ["-x", "-k", archive, folder])
   const app = join(folder, APP_BUNDLE)
-  if (!Bun.deepEquals(bundleFiles(app), bundleFiles(bundle))) throw new Error("the archive holds another application than the bundle")
+  if (!Bun.deepEquals(bundleFiles(app), files)) throw new Error("the archive holds another application than the bundle")
   run("codesign", ["--verify", "--deep", "--strict", app])
   return app
 }

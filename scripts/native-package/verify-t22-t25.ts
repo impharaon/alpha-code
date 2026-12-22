@@ -59,13 +59,14 @@ function followed(trace: Step[]) {
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, benchmarks: { type: "string" }, evidence: { type: "string" } } })
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const { bundle, candidate, archive } = openCandidate(values.bundle)
-  problems.push(...sourceProblems(candidate))
+  const { bundle, candidate } = openCandidate(values.bundle)
+  const foreignSource = sourceProblems(candidate)
+  if (foreignSource.length > 0) throw new Error(foreignSource.join("\n"))
   const built = await buildReleaseTest(JOURNEY, candidate.channel)
 
   const folder = detachedFolder("native-journey")
   try {
-    const app = unpack(archive, bundle, join(folder, "Applications"))
+    const app = unpack(bundle, join(folder, "Applications"))
     const program = place(built, join(folder, "runner", JOURNEY))
     const work = join(folder, "elsewhere")
     mkdirSync(work)

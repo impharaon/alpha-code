@@ -3,18 +3,19 @@
 //
 //   bun scripts/native-package/verify-candidate.ts --bundle <…/CodePuppyNative.app> [--evidence <folder>]
 //
-// What is run is not the bundle but the application taken out of the archive beside it, in a folder of its own with an empty
+// Nothing is unpacked or run before the release beside the bundle verifies: its signature under its trust, its bill and the digest of
+// every file of it and of the bundle (`openCandidate`). What is run then is not the bundle but the application taken out of the archive beside it, in a folder of its own with an empty
 // home and three variables. An older client's data root lies in that home, and its ledger is written to all the while. The
 // desktop runs where the kernel refuses it every file of the developer's; the engine, whose children need a sandbox of their
 // own, runs without that and is watched. With `--evidence` the findings replace the `macOS-arm64` part of
 // `<folder>/g10-evidence.json`, and the small release documents they speak of are copied beside it for the G10 gate.
 import { Database } from "bun:sqlite"
 import { execFileSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { homedir, release, tmpdir } from "node:os"
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { release } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
+import { bundleFiles, machineFolders } from "./build-candidate"
 import {
   APP_BUNDLE,
   BUNDLE_IDS,
@@ -22,7 +23,6 @@ import {
   ENGINE_FILES,
   EXECUTABLE,
   RUNTIME_MANIFEST,
-  SBOM_FILE,
   URL_SCHEME,
   engineDirectory,
   executable,
@@ -31,12 +31,11 @@ import {
   type BundleFile,
   type Channel,
 } from "./candidate"
+import { detachedFolder, developerFolders, openCandidate, unpack } from "./detached"
 import { REPLY, driveEngine } from "./engine-drive"
 import { repository } from "./engine-runtime"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, releaseProblems } from "./release"
-import { checkSbom, type RuntimeManifest } from "./sbom"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE } from "./release"
 
-const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifest.trust.json")
 /** What a data root holds after a start (`crates/codepuppy-storage/src/layout.rs`). */
 const LAYERS = ["settings.json", "config.jsonc", "credentials", "state", "cache", "runtimes", "opencode", "engine-scratch-cwd", "logs"]
 
@@ -56,38 +55,16 @@ function linked(files: readonly BundleFile[], bundle: string) {
   return { programs: programs.map((file) => file.path), libraries: [...new Set(libraries.map((library) => library.name))].sort() }
 }
 
-/** What can be said of the bundle and the release without running them. */
-function inspect(bundle: string) {
-  const files = bundleFiles(bundle)
+/** What else can be said of the opened bundle without running it: what it holds, its identity and its signature. */
+function inspect(bundle: string, files: readonly BundleFile[]) {
   problems.push(...missingContents(new Set(files.map((file) => file.path))), ...forbiddenContents(files, machineFolders()))
-  const runtime = JSON.parse(readFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), "utf8")) as RuntimeManifest
-  expect(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)), "the runtime manifest does not name the files that are there")
-
   const plist = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", join(bundle, "Contents/Info.plist")]))
   const channel = (Object.keys(BUNDLE_IDS) as Channel[]).find((name) => BUNDLE_IDS[name] === plist.CFBundleIdentifier)
   if (!channel) throw new Error(`${plist.CFBundleIdentifier} is the identifier of no channel`)
   const schemes = plist.CFBundleURLTypes?.flatMap((type: { CFBundleURLSchemes: string[] }) => type.CFBundleURLSchemes)
   expect(schemes?.join() === URL_SCHEME && plist.CFBundleExecutable === EXECUTABLE, "Info.plist names another scheme or program")
   run("codesign", ["--verify", "--deep", "--strict", bundle])
-
-  const source = (...args: string[]) => run("git", args, repository)
-  const sbom = readFileSync(join(bundle, "Contents/Resources", SBOM_FILE), "utf8")
-  const { name, version } = JSON.parse(sbom).metadata.component
-  const timestamp = new Date(source("show", "-s", "--format=%cI", runtime.sourceCommit).trim()).toISOString()
-  const cargoLock = source("show", `${runtime.sourceCommit}:codepuppy-desktop/Cargo.lock`)
-  problems.push(...checkSbom(sbom, { name, version, channel, timestamp, cargoLock, runtime }))
-
-  const published = join(dirname(bundle), "release")
-  const read = (file: string) => JSON.parse(readFileSync(join(published, file), "utf8"))
-  const unfit = releaseProblems(published, read(TRUST_FILE))
-  const byPublishedTrust = releaseProblems(published, JSON.parse(readFileSync(PUBLISHED_TRUST, "utf8")))
-  problems.push(...unfit)
-  expect(byPublishedTrust.length > 0, "a test key is trusted like the published one")
-  expect(readFileSync(join(published, SBOM_FILE), "utf8") === sbom, "the release and the application carry different bills")
-  const manifest = read(MANIFEST_FILE)
-  const cargoLockSha256 = new Bun.CryptoHasher("sha256").update(cargoLock).digest("hex")
-  const trusted = { acceptedByTestTrust: unfit.length === 0, acceptedByPublishedTrust: byPublishedTrust.length === 0 }
-  return { files, runtime, channel, manifest, trusted, cargoLockSha256, archive: join(published, manifest.artifacts.find((file: { kind: string }) => file.kind === "updater-archive").filename) }
+  return channel
 }
 
 interface Seen {
@@ -200,25 +177,21 @@ export function foreign(what: string, watched: Watched, folder: string, develope
 
 async function main() {
   const { values } = parseArgs({ options: { bundle: { type: "string" }, evidence: { type: "string" } } })
-  if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("a macOS arm64 candidate runs on one")
   if (!values.bundle) throw new Error("--bundle names the application to check")
-  const bundle = realpathSync(resolve(values.bundle))
-  const developer = [...new Set([repository, homedir(), ...machineFolders()].map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]
-  const { files, runtime, channel, manifest, trusted, cargoLockSha256, archive } = inspect(bundle)
+  const { bundle, candidate, files, runtime, manifest, published, archive, cargoLockSha256, trusted } = openCandidate(values.bundle)
+  const developer = developerFolders()
+  const channel = inspect(bundle, files)
   const links = linked(files, bundle)
+  if (problems.length > 0) throw new Error(`the candidate is not run:\n${problems.join("\n")}`)
 
-  const folder = mkdtempSync(join(realpathSync(tmpdir()), "native-candidate-"))
-  if (developer.some((home) => folder.startsWith(`${home}/`))) throw new Error(`${folder} lies in a developer's folder; TMPDIR has to lead out of it`)
+  const folder = detachedFolder("native-candidate")
   try {
     const at = (name: string) => {
       mkdirSync(join(folder, name), { recursive: true })
       return join(folder, name)
     }
-    const [applications, home, elsewhere, work, temporary] = ["Applications", "home", "other-root", "work", "tmp"].map(at) as [string, string, string, string, string]
-    run("ditto", ["-x", "-k", archive, applications])
-    const app = join(applications, APP_BUNDLE)
-    expect(Bun.deepEquals(bundleFiles(app), files), "the archive holds another application than the bundle")
-    run("codesign", ["--verify", "--deep", "--strict", app])
+    const [home, elsewhere, work, temporary] = ["home", "other-root", "work", "tmp"].map(at) as [string, string, string, string]
+    const app = unpack(bundle, join(folder, "Applications"))
 
     const environment = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: temporary, NODE_PATH: "" }
     const sealed = `(version 1)(allow default)${developer.map((path) => `(deny file-read* file-write* (subpath ${JSON.stringify(path)}))`).join("")}`
@@ -279,7 +252,6 @@ async function main() {
     expect(turn.exit === 0, `the engine ended with ${turn.exit}`)
     const beside = older()
 
-    const candidate = JSON.parse(readFileSync(join(dirname(bundle), "candidate.json"), "utf8"))
     const facts = {
       status: problems.length === 0 ? "verified-detached-candidate" : "failed",
       checkedAt: new Date().toISOString(),
@@ -293,15 +265,17 @@ async function main() {
         node: `${ENGINE_DIRECTORY}/${ENGINE_FILES.node}`,
       },
       release: {
-        manifestSha256: new Bun.CryptoHasher("sha256").update(readFileSync(join(dirname(archive), MANIFEST_FILE))).digest("hex"),
+        manifestSha256: new Bun.CryptoHasher("sha256").update(readFileSync(join(published, MANIFEST_FILE))).digest("hex"),
         sbomSha256: manifest.sbom.sha256,
+        /** Where the lock file of the bill is, so that the bill can be made again after the dependencies went on. */
+        candidateBuildCommit: runtime.sourceCommit,
         cargoLockSha256,
         artifacts: manifest.artifacts.map(({ filename, size, sha256 }: { filename: string; size: number; sha256: string }) => ({ filename, size, sha256 })),
         ...trusted,
       },
       signing: { manifestKey: "test", developerId: candidate.macSigning.signed, notarized: candidate.macSigning.notarized },
       execution: {
-        installedFrom: archive.slice(dirname(archive).length + 1),
+        installedFrom: archive.slice(published.length + 1),
         headless: { starts: starts.length, exit: Math.max(...starts.map((one) => one.code)), said: starts[0]!.out, developerFolders: "refused by the kernel", ...headlessSeen },
         engine: { exit: smoke.code, version: said?.[1], entry: `${APP_BUNDLE}/${ENGINE_DIRECTORY}/${ENGINE_FILES.entry}`, ...smokeSeen },
         session: { ...turn, ...turnSeen },
@@ -323,7 +297,7 @@ async function main() {
       evidence.platforms = { ...evidence.platforms, "macOS-arm64": facts }
       const samples = join(resolve(values.evidence), SAMPLES)
       mkdirSync(samples, { recursive: true })
-      for (const name of [MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, manifest.updater.feeds[0].filename]) cpSync(join(dirname(archive), name), join(samples, name))
+      for (const name of [MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, manifest.updater.feeds[0].filename]) cpSync(join(published, name), join(samples, name))
       cpSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), join(samples, RUNTIME_MANIFEST))
       writeFileSync(file, `${JSON.stringify(evidence, null, 2)}\n`)
     }

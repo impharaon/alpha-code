@@ -69,6 +69,9 @@ pub enum RuntimeStatus {
     /// Committed, waiting for the engine to load it.
     PendingReload,
     NeedsAuth,
+    /// The package asks to run something the user has not agreed to yet (ADR-040#host-code).
+    NeedsConsent,
+    /// The project the entry comes from is not trusted yet (ADR-049#project-trust).
     NeedsProjectTrust,
     Quarantined,
 }
@@ -81,6 +84,7 @@ impl RuntimeStatus {
             Self::Disabled => (Message::CustomizationStatusDisabled, Tone::Neutral),
             Self::PendingReload => (Message::CustomizationStatusPendingReload, Tone::Info),
             Self::NeedsAuth => (Message::CustomizationNeedsAuth, Tone::Warning),
+            Self::NeedsConsent => (Message::CustomizationNeedsConsent, Tone::Warning),
             Self::NeedsProjectTrust => (Message::CustomizationProjectTrust, Tone::Warning),
             Self::Quarantined => (Message::CustomizationQuarantined, Tone::Danger),
         }

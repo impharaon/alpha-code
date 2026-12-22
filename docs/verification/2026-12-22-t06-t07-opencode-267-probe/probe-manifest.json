@@ -76,7 +76,7 @@
           "adc7011828:packages/core/src/automation.ts:412",
           "adc7011828:packages/schema/src/config.ts:59"
         ],
-        "impact": "start() always forks Automation.Service.run; the old experimental 'schedules' flag is gone and config 'automations' defaults to true. CodePuppy must decide (owner) or inject automations:false to keep ADR-022's single scheduler authority (ADR-048 registry item)."
+        "impact": "start() always forks Automation.Service.run; the old experimental 'schedules' flag is gone and config 'automations' defaults to true. CodePuppy must decide (owner) or inject automations:false to keep ADR-022's single scheduler authority (ADR-048#sovereignty registry item)."
       },
       {
         "id": "session-search-build",
@@ -770,7 +770,7 @@
     "remainingC3Actions": [
       "Port the 37 conflicting takeover paths and the 6 other conflicts (bun.lock, MCP client patch, AGENTS.md, CHANGELOG.md, .gitignore, PR template) on an isolated upgrade branch",
       "Re-express the project gate's managed-entry test without ConfigManaged.Document",
-      "Decide automations default (owner) and inject the decision; add the ADR-048 registry item",
+      "Decide automations default (owner) and inject the decision; add the ADR-048#sovereignty registry item",
       "Relocate the ADR-051 environment takeover and the compaction.ts LLMClient usage",
       "Give build-engine a module-shaped modelsSnapshot and re-run the same build + runtime probe on the upgraded tree"
     ]
@@ -866,7 +866,7 @@
       "engineNativePackageNeeded": "yes, conditionally: packages/codepuppy-engine-native (registered:false until T07 review) as the Node-API wrapper; build per target arch, N-API ABI check at load",
       "prerequisites": [
         "ADR-037: independent Issue/PR/decision for switching the model protocol implementation from TS @opencode/ai to opencode-ai, with the six-axis capability inventory and an inversion gate",
-        "ADR-048: authority registry entries l1r-platform-credential-header, l1r-output-caps and provider allow-list must keep passing with the native layer in place",
+        "ADR-048#sovereignty: authority registry entries l1r-platform-credential-header, l1r-output-caps and provider allow-list must keep passing with the native layer in place",
         "ADR-061: exact package/manifest/loader registration before creating the crate; desktop must not link opencode-ai"
       ]
     },

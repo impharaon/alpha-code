@@ -663,7 +663,7 @@ pub enum FeatureAction {
     ReloadMemory,
     /// The user confirms the candidate with this identity: it enters conversations from now on.
     ConfirmMemoryCandidate(String),
-    /// The user dismisses the candidate with this identity: it is deleted (ADR-031 §6).
+    /// The user dismisses the candidate with this identity: it is deleted (ADR-025#workspace).
     DismissMemoryCandidate(String),
     /// The window's typed text of these single-line fields, applied together.
     ApplyText(Vec<(SettingsTextField, String)>),

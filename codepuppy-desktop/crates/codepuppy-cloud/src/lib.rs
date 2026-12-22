@@ -4,7 +4,7 @@
 //!
 //! - [`limits`]: the locked `LIMITS` table, its L1–L4 invariants and the payload pre-flight.
 //! - [`tools`]: the ten first-party cloud tools and [`DirectCloudHttpRequest`], the only
-//!   shape a first-party cloud call leaves the domain in. There is no MCP path (ADR-004).
+//!   shape a first-party cloud call leaves the domain in. There is no MCP path (ADR-055#cloud).
 //! - [`jobs`]: the pending-runs ledger and read-only reconciliation of ambiguous submissions,
 //!   so a billable request is charged at most once (AC-13).
 //! - [`video_archive`]: video job recovery, the chat archive cursor, moderation keywords and

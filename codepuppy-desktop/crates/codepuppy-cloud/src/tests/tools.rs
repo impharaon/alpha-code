@@ -1,5 +1,5 @@
 //! The ten first-party tools, the direct HTTP request shape, credential isolation and the
-//! upload consent gate (ADR-004, ADR-055).
+//! upload consent gate (ADR-055#cloud).
 
 use codepuppy_contracts::entities::{CloudAuthMode, RequestId};
 use codepuppy_contracts::primitives::Sha256Digest;

@@ -19,6 +19,7 @@
 //! `Idempotency-Key` with the domain's key.
 
 pub mod attachment;
+pub mod clip;
 pub mod output;
 
 use std::fmt;

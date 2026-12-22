@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope;
 use crate::limits::CheckedLimits;
-use crate::video_archive::VideoSource;
+use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
 /// A first-party cloud tool. Serialised as its model-visible tool name.
@@ -312,6 +312,9 @@ pub struct CloudToolCall {
     pub job: Option<CloudJobId>,
     /// The video a video understanding call is about; its digest is one of `uploads`.
     pub video: Option<VideoSource>,
+    /// The clip a model asks about, as it named it. It is not sent: the host reads the file and
+    /// [`Self::with_clip`] puts it into the call.
+    pub clip: Option<ClipRequest>,
     /// The wall-clock budget a dispatched job asks for.
     pub wall_clock_s: Option<u64>,
     /// The project the user explicitly dispatches a task of; its first dispatch needs consent.
@@ -332,6 +335,7 @@ impl CloudToolCall {
             uploads: Vec::new(),
             job: None,
             video: None,
+            clip: None,
             wall_clock_s: None,
             project: None,
             task: None,

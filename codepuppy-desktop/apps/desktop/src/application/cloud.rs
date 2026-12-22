@@ -7,12 +7,12 @@
 //! answer that arrives after it is the ledger's to freeze, never the new account's to see.
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
-use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime};
+use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
     ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer,
     CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
     DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus,
-    ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer,
+    ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer, VideoTranscript,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -21,9 +21,10 @@ use codepuppy_engine::sidecar_wire::{
     CloudToolFailure, JsonDocument,
 };
 
-use codepuppy_platform::CatalogFetchError;
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
+use codepuppy_platform::network::cloud::clip::{duration_ms, project_clip};
 use codepuppy_platform::network::cloud::output::{OutputRefusal, ProjectFolder, ProjectOutput};
+use codepuppy_platform::{CatalogFetchError, ContainmentError};
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 
 use super::background::HostApply;
@@ -295,6 +296,17 @@ impl CloudDesk {
         })
     }
 
+    /// Answers the video question `call` about `clip`, which the transport finds on `shelf` meanwhile.
+    fn ask_video(
+        &self,
+        call: &CloudToolCall,
+        clip: Arc<[u8]>,
+        shelf: &Arc<UploadShelf>,
+    ) -> Result<VideoAnswer, CloudError> {
+        let _uploads = Arc::clone(shelf).hold([Arc::clone(&clip)]);
+        self.run(|jobs, planner, ctx| jobs.ask_video(call, &clip, planner, ctx))
+    }
+
     /// Uploads the turns that wait in `cloud` for the archive, oldest first, until one is not taken:
     /// that one and those after it wait for the next turn that ends.
     fn archive_due(&self, cloud: &CloudHost) {
@@ -528,22 +540,45 @@ impl CloudHost {
 
     /// Runs a cloud tool an engine of the account `epoch` called and waits for the cloud.
     pub(super) fn call(&self, epoch: AccountEpoch, request: &CloudCallRequest) -> EngineCloudCall {
+        self.call_tool(epoch, first_party(request.tool), &request.call.directory, &request.input.to_json_text())
+    }
+
+    /// Runs `tool` with the `input` a model wrote, for its session in `directory`.
+    fn call_tool(
+        &self,
+        epoch: AccountEpoch,
+        tool: FirstPartyCloudTool,
+        directory: &str,
+        input: &str,
+    ) -> EngineCloudCall {
         let refused = |reply| EngineCloudCall { reply, news: None, credentials_moved: false };
         if self.access(epoch).state == CloudAccessState::LoggedOut || self.is_unread() {
             return refused(signed_out());
         }
-        let tool = first_party(request.tool);
-        let call = match CloudToolCall::from_model_input(tool, request.input.to_json_text().as_bytes()) {
-            Ok(call) => call,
-            Err(refusal) => return refused(failed(refusal.code, refusal.message, CloudFailureNext::None)),
+        let unusable = |refusal: codepuppy_cloud::InputRefusal| {
+            refused(failed(refusal.code, refusal.message, CloudFailureNext::None))
         };
-        let desk = match self.desk(epoch) {
+        let call = match CloudToolCall::from_model_input(tool, input.as_bytes()) {
+            Ok(call) => call,
+            Err(refusal) => return unusable(refusal),
+        };
+        let mut desk = match self.desk(epoch) {
             Ok(desk) => desk,
             Err(error) => return refused(sidecar_reply(tool, Err(error), false)),
         };
+        if let Some(asked) = &call.clip {
+            let (clip, duration_ms) = match read_clip(directory, &asked.path) {
+                Ok(clip) => clip,
+                Err(reply) => return refused(reply),
+            };
+            return match call.with_clip(&clip, duration_ms) {
+                Ok(call) => self.ask_about(&mut desk, &call, clip),
+                Err(refusal) => unusable(refusal),
+            };
+        }
         // An image that could not be put where it is wanted is not paid for.
-        let place = (tool == FirstPartyCloudTool::ImageGenerate)
-            .then(|| ImagePlace::find(&request.call.directory, call.save_to.as_deref()));
+        let place =
+            (tool == FirstPartyCloudTool::ImageGenerate).then(|| ImagePlace::find(directory, call.save_to.as_deref()));
         let place = match place.transpose() {
             Ok(place) => place,
             Err(refusal) => return refused(no_place(refusal)),
@@ -559,6 +594,24 @@ impl CloudHost {
             },
             credentials_moved: desk.credentials_moved(),
         }
+    }
+
+    /// Asks the question `call` about `clip` for a model. The engine runs this paid tool only after
+    /// the user, or a rule of theirs, let this call through, and that covers the file it names: for
+    /// this call, not for the next one.
+    fn ask_about(&self, desk: &mut CloudDesk, call: &CloudToolCall, clip: Vec<u8>) -> EngineCloudCall {
+        for upload in &call.uploads {
+            desk.consents.grant(desk.line.epoch, upload.digest);
+        }
+        let (tool, answer) = (call.tool, desk.ask_video(call, clip.into(), &self.uploads));
+        let looked_up = desk.line.looks_up_requests();
+        let (news, reply) = match answer {
+            Ok(VideoAnswer::Transcript(transcript)) => (None, video_reply(&transcript)),
+            Ok(VideoAnswer::Running { job }) => (Some(JobNews::Accepted(job.clone())), accepted(&job)),
+            Ok(VideoAnswer::Open(outcome)) => (None, sidecar_reply(tool, Ok(outcome), looked_up)),
+            Err(error) => (None, sidecar_reply(tool, Err(HostError::Cloud(error)), looked_up)),
+        };
+        EngineCloudCall { reply, news, credentials_moved: desk.credentials_moved() }
     }
 }
 
@@ -910,12 +963,8 @@ impl DesktopHost {
         clip: Vec<u8>,
         answer: impl FnOnce(Result<VideoAnswer, HostError>) + Send + 'static,
     ) {
-        let (shelf, clip) = (Arc::clone(&self.core.borrow().cloud.uploads), Arc::<[u8]>::from(clip));
-        let ask = move |desk: &CloudDesk| {
-            let _uploads = shelf.hold([Arc::clone(&clip)]);
-            desk.run(|jobs, planner, ctx| jobs.ask_video(&call, &clip, planner, ctx))
-        };
-        self.cloud_work(window, ask, answer);
+        let shelf = Arc::clone(&self.core.borrow().cloud.uploads);
+        self.cloud_work(window, move |desk| desk.ask_video(&call, clip.into(), &shelf), answer);
     }
 
     /// Reads the account's moderation keywords again, away from the frame.
@@ -1024,6 +1073,52 @@ fn no_place(refusal: OutputRefusal) -> CloudCallReply {
     }
 }
 
+/// The clip `path` of the project in `directory` and how long it lasts, or what the model is told in
+/// place of it. Nothing was sent for one that cannot be used.
+fn read_clip(directory: &str, path: &str) -> Result<(Vec<u8>, u64), CloudCallReply> {
+    let unusable = |code, message: &str| failed(code, message, CloudFailureNext::None);
+    let bytes = match project_clip(std::path::Path::new(directory), path, MAX_CLIP_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(unusable("video-too-large", &format!("the clip is larger than {MAX_CLIP_BYTES} bytes")));
+        }
+        Err(ContainmentError::Outside) => {
+            return Err(unusable("video-outside-project", "the clip must be a file inside the session project"));
+        }
+        Err(ContainmentError::Missing | ContainmentError::NotAFile) => {
+            return Err(unusable("video-not-found", "there is no such file in the session project"));
+        }
+        Err(ContainmentError::Io(kind)) => {
+            return Err(unusable("video-unreadable", &format!("the clip cannot be read: {kind}")));
+        }
+    };
+    let duration_ms = duration_ms(&bytes).ok_or_else(|| {
+        unusable("video-unreadable", "the file is no MP4 or QuickTime clip that says how long it lasts")
+    })?;
+    Ok((bytes, duration_ms))
+}
+
+/// The answer to a video question, for the model that asked.
+fn video_reply(transcript: &VideoTranscript) -> CloudCallReply {
+    document(&serde_json::json!({
+        "schema_version": 1, "model_revision": transcript.model_revision, "text": transcript.text,
+        "usage": { "input_tokens": transcript.input_tokens, "output_tokens": transcript.output_tokens },
+    }))
+}
+
+/// Tells a model that the cloud works on its call as `job`.
+fn accepted(job: &CloudJobId) -> CloudCallReply {
+    document(&serde_json::json!({ "schema_version": 1, "job_id": job.as_str(), "status": "queued" }))
+}
+
+fn document(value: &serde_json::Value) -> CloudCallReply {
+    JsonDocument::from_json_text(&value.to_string()).map_or_else(|_| mismatched(), CloudCallReply::succeeded)
+}
+
+fn mismatched() -> CloudCallReply {
+    failed("contract-incompatible", "the cloud answer does not match its contract", CloudFailureNext::None)
+}
+
 /// Reads the image the cloud generated and puts it where it belongs; the model gets the path of the
 /// file. An image that cannot be saved stays in the cloud and is never generated a second time here.
 fn image_reply(desk: &CloudDesk, place: &ImagePlace, id: &RequestId, body: &[u8]) -> CloudCallReply {
@@ -1106,17 +1201,10 @@ fn sidecar_reply(
     outcome: Result<DispatchOutcome, HostError>,
     looked_up: bool,
 ) -> CloudCallReply {
-    let document = |text: &str| {
-        JsonDocument::from_json_text(text).map(CloudCallReply::succeeded).unwrap_or_else(|_| {
-            failed("contract-incompatible", "the cloud answer does not match its contract", CloudFailureNext::None)
-        })
-    };
     match outcome {
-        Ok(DispatchOutcome::Answered { body, .. }) => document(&String::from_utf8_lossy(&body)),
-        Ok(DispatchOutcome::Accepted { job, .. }) => {
-            let accepted = serde_json::json!({ "schema_version": 1, "job_id": job.as_str(), "status": "queued" });
-            document(&accepted.to_string())
-        }
+        Ok(DispatchOutcome::Answered { body, .. }) => JsonDocument::from_json_text(&String::from_utf8_lossy(&body))
+            .map_or_else(|_| mismatched(), CloudCallReply::succeeded),
+        Ok(DispatchOutcome::Accepted { job, .. }) => accepted(&job),
         Ok(DispatchOutcome::Refused { request_id, failure }) => refused(&request_id, &failure),
         Ok(DispatchOutcome::Unconfirmed { request_id, .. }) if tool.is_billable() => lost(
             "outcome-unknown",
@@ -1274,7 +1362,19 @@ mod tests {
 
     impl CloudCredentialPort for PerRoute {
         fn bearer(&self, _: AccountEpoch, _: CloudAuthMode, route: CloudRoute) -> Option<Redacted<String>> {
-            Some(Redacted::new(format!("{route:?}")))
+            Some(Redacted::new(match route {
+                // A clip is uploaded under the subject of its platform token, so that one is whole.
+                CloudRoute::VideoUnderstand => {
+                    let claims = serde_json::json!({
+                        "schema_version": 1, "sub": "acct_a", "scope": ["cloud.dispatch"], "iat": 1_000, "exp": 5_000,
+                        "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
+                        "purpose": "cloud.dispatch",
+                    });
+                    let part = |json: &str| codepuppy_account::base64url(json.as_bytes());
+                    format!("{}.{}.sig", part(r#"{"alg":"EdDSA"}"#), part(&claims.to_string()))
+                }
+                route => format!("{route:?}"),
+            }))
         }
     }
 
@@ -1689,6 +1789,93 @@ mod tests {
         assert_eq!(*file, CloudStateFile::PendingRuns);
         assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
         assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
+    }
+
+    // ── questions about a clip ──────────────────────────────────────────────────────────────
+
+    /// A real clip of 40 ms (`platform-sample.provenance.json`).
+    const CLIP: &[u8] = include_bytes!("../../../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    /// `VideoJobResultV1` as the platform's own serializer writes it.
+    const CLIP_ANSWER: &str = include_str!(
+        "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
+    );
+    const CLIP_JOB: &str = "GET /v1/cloud/jobs/job_clip";
+
+    /// The answer to the question about all of [`CLIP`]: the sample's, for the range that was asked.
+    fn clip_answer() -> serde_json::Value {
+        let fixture: serde_json::Value = serde_json::from_str(CLIP_ANSWER).unwrap();
+        let mut answer = fixture["value"].clone();
+        answer["source_range"] = serde_json::json!({ "start_ms": 0, "end_ms": 40 });
+        answer
+    }
+
+    /// The status of the job on a clip.
+    fn clip_job(status: &str, result: &serde_json::Value) -> Vec<u8> {
+        let job = serde_json::json!({
+            "schema_version": 1, "job_id": "job_clip", "status": status, "progress": null, "artifact_ids": [],
+            "result": result, "error": null,
+        });
+        job.to_string().into_bytes()
+    }
+
+    #[test]
+    fn a_model_asks_about_a_clip_of_its_project_and_pays_for_the_answer_once() {
+        let cloud = Cloud::start(|line| match line {
+            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
+            CLIP_JOB => (200, clip_job("completed", &clip_answer())),
+            _ => (404, Vec::new()),
+        });
+        let ((host, epoch), project) = (connected(&cloud), Folder::new("clip"));
+        std::fs::write(project.0.join("a.mp4"), CLIP).unwrap();
+        let directory = project.0.to_str().unwrap();
+        let ask = |question: &str| {
+            let input = serde_json::json!({ "source": { "kind": "path", "path": "a.mp4" }, "question": question });
+            host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string())
+        };
+        let said = |called: EngineCloudCall| {
+            let CloudCallReply::Succeeded { output, .. } = called.reply else { panic!("{:?}", called.reply) };
+            serde_json::from_str::<serde_json::Value>(&output.to_json_text()).unwrap()
+        };
+
+        let started = ask("what is said?");
+        assert!(matches!(&started.news, Some(JobNews::Accepted(job)) if job.as_str() == "job_clip"));
+        let running = serde_json::json!({ "schema_version": 1, "job_id": "job_clip", "status": "queued" });
+        assert_eq!(said(started), running);
+        assert_eq!(said(ask("what is said?")), running, "it is followed, not asked again");
+        let sent = cloud.bodies(DISPATCH);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("what is said?") && sent[0].contains(&*String::from_utf8_lossy(CLIP)));
+
+        host.call_tool(epoch, FirstPartyCloudTool::Status, directory, r#"{"job_id":"job_clip"}"#);
+        let answer = clip_answer();
+        let answered = serde_json::json!({
+            "schema_version": 1, "model_revision": answer["model_revision"], "text": answer["response"]["text"],
+            "usage": answer["usage"],
+        });
+        assert_eq!(said(ask("what is said?")), answered);
+        assert_eq!(cloud.bodies(DISPATCH).len(), 1);
+        // The user let these calls upload the clip, and nobody else.
+        assert_eq!(host.held().consents, codepuppy_cloud::UploadConsentLedger::default());
+    }
+
+    #[test]
+    fn a_clip_that_cannot_be_asked_about_is_not_sent() {
+        let cloud = Cloud::start(|_| (202, clip_job("queued", &serde_json::Value::Null)));
+        let ((host, epoch), project) = (connected(&cloud), Folder::new("no-clip"));
+        std::fs::write(project.0.join("notes.txt"), b"no clip").unwrap();
+        let away = std::env::temp_dir().join("a.mp4");
+        for (path, code) in [
+            ("gone.mp4", "video-not-found"),
+            ("notes.txt", "video-unreadable"),
+            ("../a.mp4", "video-not-found"),
+            (away.to_str().unwrap(), "video-outside-project"),
+        ] {
+            let input = serde_json::json!({ "source": { "kind": "path", "path": path }, "question": "q" });
+            let directory = project.0.to_str().unwrap();
+            let called = host.call_tool(epoch, FirstPartyCloudTool::VideoUnderstand, directory, &input.to_string());
+            assert_eq!(failure(called.reply).code, code, "{path}");
+        }
+        assert_eq!(cloud.asked(), Vec::new());
     }
 
     // ── what a conversation sends ───────────────────────────────────────────────────────────

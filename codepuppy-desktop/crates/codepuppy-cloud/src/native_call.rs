@@ -1,11 +1,14 @@
 //! A model's call of a first-party tool as a [`CloudToolCall`], with the input rules of
 //! `packages/ui-mac/src/main/cloud-native-tools.ts`. What the cloud checks itself is left to it.
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use codepuppy_contracts::entities::CloudJobId;
+use codepuppy_contracts::primitives::Sha256Digest;
 
-use crate::tools::{CloudToolCall, FirstPartyCloudTool};
+use crate::tools::{CloudToolCall, FirstPartyCloudTool, UploadIntent};
+use crate::video_archive::{ClipRequest, SourceRange, VideoSource};
 
 /// Longest `task` an account status call may name.
 const MAX_TASK_CHARS: usize = 128;
@@ -76,8 +79,81 @@ impl CloudToolCall {
                 Ok(Self { job: Some(job), ..Self::new(tool, Vec::new()) })
             }
             FirstPartyCloudTool::VideoUnderstand => {
-                Err(invalid("a video question names a local clip; ask it from the app"))
+                let asked: VideoQuestion = serde_json::from_value(Value::Object(input))
+                    .map_err(|_| invalid("a video question needs the path of a clip as its source, and a question"))?;
+                if asked.question.is_empty() {
+                    return Err(invalid("question must not be empty"));
+                }
+                let range = |range: AskedRange| SourceRange::new(range.start_ms, range.end_ms);
+                let range = asked.range.map(range).transpose().map_err(|_| invalid("endMs must follow startMs"))?;
+                let VideoClip::Path { path } = asked.source;
+                Ok(Self {
+                    clip: Some(ClipRequest { path, range }),
+                    ..Self::video_question(&asked.question, asked.model.as_deref())
+                })
             }
         }
     }
+
+    /// The question `question` about a clip that [`Self::with_clip`] still has to put into it.
+    pub fn video_question(question: &str, model: Option<&str>) -> Self {
+        let mut body = serde_json::json!({ "schema_version": 1, "question": question });
+        if let Some(model) = model {
+            body["model"] = model.into();
+        }
+        Self::new(FirstPartyCloudTool::VideoUnderstand, body.to_string())
+    }
+
+    /// The question about the file `clip`, which lasts `duration_ms`. The file is uploaded whole, so a
+    /// question about a part of it says so in words: the cloud takes the range of a question for the
+    /// place of the upload in its source.
+    pub fn with_clip(self, clip: &[u8], duration_ms: u64) -> Result<Self, InputRefusal> {
+        let mut body: Map<String, Value> =
+            serde_json::from_slice(&self.body).map_err(|_| invalid("the input must be a JSON object"))?;
+        let range = SourceRange::new(0, duration_ms).map_err(|_| invalid("the clip has no length"))?;
+        if let Some(part) = self.clip.as_ref().and_then(|clip| clip.range) {
+            if part.end_ms() > duration_ms {
+                return Err(invalid("the range reaches past the end of the clip"));
+            }
+            let question = body.get("question").and_then(Value::as_str).unwrap_or_default();
+            let part = format!("Only from {} ms to {} ms of the video: {question}", part.start_ms(), part.end_ms());
+            body.insert(String::from("question"), Value::from(part));
+        }
+        let place = serde_json::json!({ "start_ms": range.start_ms(), "end_ms": range.end_ms() });
+        body.insert(String::from("source_range"), place);
+        let digest = Sha256Digest::hash_bytes(clip);
+        let byte_size = u64::try_from(clip.len()).map_err(|_| invalid("the clip is too large"))?;
+        Ok(Self {
+            body: Value::Object(body).to_string().into_bytes(),
+            uploads: vec![UploadIntent { digest, byte_size }],
+            video: Some(VideoSource { digest, range }),
+            ..self
+        })
+    }
+}
+
+/// The input of `cloud_video_understand` (`inputs.understand` of `video-mcp/contracts.ts`). A source
+/// named by an id belongs to the media service of the app before this one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VideoQuestion {
+    source: VideoClip,
+    question: String,
+    #[serde(default)]
+    range: Option<AskedRange>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum VideoClip {
+    Path { path: String },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AskedRange {
+    start_ms: u64,
+    end_ms: u64,
 }

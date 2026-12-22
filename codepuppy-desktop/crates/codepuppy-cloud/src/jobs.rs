@@ -602,7 +602,7 @@ impl CloudJobService {
         };
         self.settle_job(&status.job, ctx)?;
         if let Some((source, transcript)) = transcript {
-            self.video().keep(run.epoch, source, transcript);
+            self.video().keep(run.epoch, source, run.body_digest, transcript);
         }
         let mut ledger = self.ledger();
         ledger.recent.push_back(RunActivity::of(&run, RunPhase::Job(status.phase)));

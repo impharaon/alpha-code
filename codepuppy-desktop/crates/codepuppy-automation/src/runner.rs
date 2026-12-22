@@ -1,0 +1,588 @@
+//! The automation service: task definitions, the write-ahead run ledger and the two-phase
+//! `queue -> steer` executor (writer `local-schedule`, AC-11).
+//!
+//! A due slot mints a deterministic [`AutomationRunId`], so duplicate timer wakeups for one slot
+//! start one run. Each run is written to the ledger *before* every engine call:
+//!
+//! `PendingStage → Staged → Running { session, turn } → Succeeded { report } | Failed { reason } | Cancelled`
+//!
+//! Phase 1 stages the prompt as a queued inbox item (`resume = false`) under a pre-minted
+//! message id and records `Staged`; only then does phase 2 switch the same item to `steer`.
+//! Staging is sent once. When its receipt is lost, the item is probed read-only by its staged
+//! reference: an admitted item is followed, an absent one is reported, and nothing is staged
+//! again. After a restart, [`AutomationService::recover_on_startup`] does the same probes and no
+//! engine writes. Opening a report reads the ledger only.
+
+use codepuppy_contracts::entities::{
+    AutomationId, AutomationRunId, IdError, PreviewResourceRef, SessionId, StagedPromptRef, TurnId,
+};
+use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::storage::RawReadOutcome;
+use serde::{Deserialize, Serialize};
+
+use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
+use crate::{
+    AutomationContext, AutomationStoragePort, Command, DomainError, Snapshot, StageRequest, StagedProbe, TurnOutcome,
+};
+
+/// Version of the automation state document.
+pub const AUTOMATIONS_SCHEMA_VERSION: u32 = 1;
+/// Finished runs kept per automation; older ones are dropped.
+pub const MAX_HISTORY_PER_AUTOMATION: usize = 100;
+
+/// The run id of `automation` at `slot`: the same slot always yields the same id.
+pub fn run_id_for(automation: &AutomationId, slot: UtcTimestamp) -> Result<AutomationRunId, IdError> {
+    let identity = format!("{}\n{}", automation.as_str(), slot.epoch_millis());
+    AutomationRunId::new(format!("run_{}", Sha256Digest::hash_bytes(identity.as_bytes()).to_hex()))
+}
+
+/// A slot waiting for the active run to end (`OverlapPolicy::QueueOne`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedSlot {
+    pub slot: UtcTimestamp,
+    pub catch_up: bool,
+    pub coalesced: u32,
+}
+
+/// One automation the user defined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationTask {
+    pub id: AutomationId,
+    pub name: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub schedule: ScheduleSpec,
+    #[serde(default)]
+    pub overlap: OverlapPolicy,
+    #[serde(default)]
+    pub catch_up: CatchUpPolicy,
+    /// Aligns interval schedules; normally the creation instant.
+    pub anchor: UtcTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<UtcTimestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<QueuedSlot>,
+}
+
+/// Why a run failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunFailureReason {
+    /// The engine definitely refused to stage the prompt.
+    EngineRefused,
+    /// The staging receipt was lost and the engine has no such item; nothing ran.
+    NotAdmitted,
+    /// The provider or the moderation list blocked the content.
+    BlockedByModeration,
+    /// The turn ended with an error.
+    TurnFailed,
+    /// The staged item disappeared before its turn ended.
+    Interrupted,
+}
+
+/// Where a run stands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RunPhase {
+    /// Ids minted and recorded; staging sent or about to be sent.
+    PendingStage,
+    /// The engine holds the queued item; it is not steered yet.
+    Staged,
+    /// The item was steered; its turn runs.
+    Running {
+        #[serde(rename = "sessionId")]
+        session_id: SessionId,
+        #[serde(rename = "turnId", default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
+    },
+    Succeeded {
+        report: PreviewResourceRef,
+    },
+    Failed {
+        reason: RunFailureReason,
+    },
+    Cancelled,
+}
+
+impl RunPhase {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled)
+    }
+
+    fn settled(outcome: TurnOutcome) -> Self {
+        match outcome {
+            TurnOutcome::Completed { report } => Self::Succeeded { report },
+            TurnOutcome::Failed => Self::Failed { reason: RunFailureReason::TurnFailed },
+            TurnOutcome::BlockedByModeration => Self::Failed { reason: RunFailureReason::BlockedByModeration },
+            TurnOutcome::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// One run of an automation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub run_id: AutomationRunId,
+    pub automation: AutomationId,
+    pub slot: UtcTimestamp,
+    pub catch_up: bool,
+    pub staged: StagedPromptRef,
+    pub phase: RunPhase,
+    pub started_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
+}
+
+/// The automation state file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomationsDocument {
+    pub schema_version: u32,
+    pub tasks: Vec<AutomationTask>,
+    pub runs: Vec<RunRecord>,
+}
+
+impl Default for AutomationsDocument {
+    fn default() -> Self {
+        Self { schema_version: AUTOMATIONS_SCHEMA_VERSION, tasks: Vec::new(), runs: Vec::new() }
+    }
+}
+
+/// What starting a slot did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginOutcome {
+    /// A new run was recorded; `phase` is where it stands after the engine calls.
+    Started { run_id: AutomationRunId, phase: RunPhase },
+    /// The slot already has a run; nothing was sent.
+    Duplicate { run_id: AutomationRunId, phase: RunPhase },
+}
+
+/// A run's standing after the startup probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredRun {
+    pub run_id: AutomationRunId,
+    pub phase: RunPhase,
+}
+
+/// What one tick did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub started: Vec<BeginOutcome>,
+    pub queued: usize,
+    pub skipped_overlap: usize,
+    pub skipped_missed: u32,
+}
+
+/// Owns the automation state for one application instance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutomationService {
+    document: AutomationsDocument,
+    unsaved: bool,
+}
+
+impl AutomationService {
+    /// Reads the state. A missing file is empty; an unreadable one is an error and is never
+    /// silently replaced.
+    pub fn load(storage: &dyn AutomationStoragePort) -> Result<Self, DomainError> {
+        let document = match storage.read().map_err(DomainError::Storage)? {
+            RawReadOutcome::Missing => AutomationsDocument::default(),
+            RawReadOutcome::Bytes(bytes) => serde_json::from_slice::<AutomationsDocument>(&bytes)
+                .ok()
+                .filter(|document| document.schema_version == AUTOMATIONS_SCHEMA_VERSION)
+                .ok_or(DomainError::CorruptState)?,
+        };
+        Ok(Self { document, unsaved: false })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot { tasks: self.document.tasks.clone(), runs: self.document.runs.clone(), unsaved: self.unsaved }
+    }
+
+    pub fn task(&self, id: &AutomationId) -> Option<&AutomationTask> {
+        self.document.tasks.iter().find(|task| &task.id == id)
+    }
+
+    pub fn run(&self, run_id: &AutomationRunId) -> Option<&RunRecord> {
+        self.document.runs.iter().find(|run| &run.run_id == run_id)
+    }
+
+    /// Runs of `automation`, oldest first.
+    pub fn history(&self, automation: &AutomationId) -> Vec<&RunRecord> {
+        self.document.runs.iter().filter(|run| &run.automation == automation).collect()
+    }
+
+    /// Whether `automation` has an unfinished run (and a queued slot).
+    pub fn busy(&self, automation: &AutomationId) -> Busy {
+        let running = self.document.runs.iter().any(|run| &run.automation == automation && !run.phase.is_terminal());
+        let queued = self.task(automation).is_some_and(|task| task.queued.is_some());
+        match (running, queued) {
+            (false, _) => Busy::Idle,
+            (true, false) => Busy::Running,
+            (true, true) => Busy::RunningWithQueued,
+        }
+    }
+
+    pub fn apply(&mut self, command: Command, ctx: &AutomationContext<'_>) -> Result<Snapshot, DomainError> {
+        match command {
+            Command::SetEnabled { id, enabled } => self.set_enabled(&id, enabled, ctx)?,
+            Command::Tick => {
+                self.tick(ctx)?;
+            }
+            Command::RunSettled { run, outcome } => {
+                self.settle(&run, outcome, ctx)?;
+            }
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Adds or replaces a task. An enabled task is next due at its first slot after now.
+    pub fn upsert_task(&mut self, mut task: AutomationTask, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        task.schedule.validate()?;
+        task.next_due = if task.enabled { task.schedule.next_after(ctx.clock.now_utc(), task.anchor) } else { None };
+        task.queued = None;
+        match self.document.tasks.iter_mut().find(|existing| existing.id == task.id) {
+            Some(existing) => *existing = task,
+            None => self.document.tasks.push(task),
+        }
+        self.persist(ctx)
+    }
+
+    /// Turns a task on or off. Slots that passed while it was off are not caught up.
+    pub fn set_enabled(
+        &mut self,
+        id: &AutomationId,
+        enabled: bool,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let now = ctx.clock.now_utc();
+        let task = self.document.tasks.iter_mut().find(|task| &task.id == id).ok_or(DomainError::UnknownAutomation)?;
+        task.enabled = enabled;
+        task.next_due = if enabled { task.schedule.next_after(now, task.anchor) } else { None };
+        task.queued = None;
+        self.persist(ctx)
+    }
+
+    /// Evaluates every schedule at the clock's instant and starts what is due. A slot is used up
+    /// only together with its recorded run: when the run cannot be recorded, the task's due
+    /// cursor and queued slot stay as they were and the next tick starts the same slot.
+    pub fn tick(&mut self, ctx: &AutomationContext<'_>) -> Result<TickReport, DomainError> {
+        let now = ctx.clock.now_utc();
+        let mut report = TickReport::default();
+        let ids: Vec<AutomationId> = self.document.tasks.iter().map(|task| task.id.clone()).collect();
+        for id in ids {
+            self.start_queued(&id, &mut report, ctx)?;
+            self.apply_due(&id, now, &mut report, ctx)?;
+        }
+        self.persist(ctx)?;
+        Ok(report)
+    }
+
+    /// Starts a run now, on the user's request. Refused while a run is active.
+    pub fn run_now(&mut self, id: &AutomationId, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
+        if self.task(id).is_none() {
+            return Err(DomainError::UnknownAutomation);
+        }
+        if self.busy(id) != Busy::Idle {
+            return Err(DomainError::AlreadyRunning);
+        }
+        let slot = DueSlot { automation: id.clone(), slot: ctx.clock.now_utc(), catch_up: false, coalesced: 1 };
+        self.begin(&slot, ctx)
+    }
+
+    /// Starts the run of `slot` unless the slot already has one. The run is recorded before
+    /// staging; if it cannot be recorded nothing is sent.
+    pub fn begin(&mut self, slot: &DueSlot, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
+        let run_id = run_id_for(&slot.automation, slot.slot)?;
+        if let Some(existing) = self.run(&run_id) {
+            return Ok(BeginOutcome::Duplicate { run_id, phase: existing.phase.clone() });
+        }
+        let prompt = self.task(&slot.automation).ok_or(DomainError::UnknownAutomation)?.prompt.clone();
+        let staged = StagedPromptRef {
+            run_id: run_id.clone(),
+            session_id: ctx.ids.mint_session_id()?,
+            message_id: ctx.ids.mint_message_id()?,
+        };
+        let now = ctx.clock.now_utc();
+        self.document.runs.push(RunRecord {
+            run_id: run_id.clone(),
+            automation: slot.automation.clone(),
+            slot: slot.slot,
+            catch_up: slot.catch_up,
+            staged: staged.clone(),
+            phase: RunPhase::PendingStage,
+            started_at: now,
+            updated_at: now,
+        });
+        if let Err(error) = self.persist(ctx) {
+            self.document.runs.pop();
+            return Err(error);
+        }
+        let request = StageRequest {
+            staged,
+            automation: slot.automation.clone(),
+            prompt,
+            delivery: PromptDelivery::Queue,
+            resume: false,
+        };
+        match ctx.engine.stage(&request) {
+            Ok(()) => self.set_phase(&run_id, RunPhase::Staged, ctx),
+            Err(MutationFailure::Definite { .. }) => {
+                self.set_phase(&run_id, RunPhase::Failed { reason: RunFailureReason::EngineRefused }, ctx);
+            }
+            Err(MutationFailure::Ambiguous { .. }) => {
+                let probe = ctx.engine.probe(&request.staged);
+                self.apply_probe(&run_id, probe, ctx);
+            }
+        }
+        if self.run(&run_id).is_some_and(|run| run.phase == RunPhase::Staged) {
+            self.steer(&run_id, ctx);
+        }
+        let phase = self.run(&run_id).map_or(RunPhase::PendingStage, |run| run.phase.clone());
+        Ok(BeginOutcome::Started { run_id, phase })
+    }
+
+    /// Phase 2 for a run left staged (after recovery, or when the switch did not take yet).
+    pub fn advance(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
+        let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
+        if run.phase != RunPhase::Staged {
+            return Err(DomainError::InvalidState);
+        }
+        self.steer(run_id, ctx);
+        Ok(self.phase_of(run_id))
+    }
+
+    /// Records the end of a run's turn.
+    pub fn settle(
+        &mut self,
+        run_id: &AutomationRunId,
+        outcome: TurnOutcome,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<RunPhase, DomainError> {
+        let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
+        if run.phase.is_terminal() {
+            return Err(DomainError::InvalidState);
+        }
+        self.set_phase(run_id, RunPhase::settled(outcome), ctx);
+        Ok(self.phase_of(run_id))
+    }
+
+    /// Stops a run: withdraws the staged item or stops its turn, then reads where it stands.
+    pub fn cancel(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
+        let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
+        if run.phase.is_terminal() {
+            return Err(DomainError::InvalidState);
+        }
+        let staged = run.staged.clone();
+        // The receipt does not decide; the probe does.
+        let _ = ctx.engine.cancel(&staged);
+        match ctx.engine.probe(&staged) {
+            StagedProbe::Absent => self.set_phase(run_id, RunPhase::Cancelled, ctx),
+            probe => self.apply_probe(run_id, probe, ctx),
+        }
+        Ok(self.phase_of(run_id))
+    }
+
+    /// Startup pass: probes every unfinished run read-only and records what the engine holds.
+    /// Nothing is staged, steered or cancelled here.
+    pub fn recover_on_startup(&mut self, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
+        let open: Vec<(AutomationRunId, StagedPromptRef)> = self
+            .document
+            .runs
+            .iter()
+            .filter(|run| !run.phase.is_terminal())
+            .map(|run| (run.run_id.clone(), run.staged.clone()))
+            .collect();
+        open.into_iter()
+            .map(|(run_id, staged)| {
+                let probe = ctx.engine.probe(&staged);
+                self.apply_probe(&run_id, probe, ctx);
+                RecoveredRun { phase: self.phase_of(&run_id), run_id }
+            })
+            .collect()
+    }
+
+    /// The stored report of a finished run. Reads the ledger only; it takes no engine port and
+    /// cannot start anything.
+    pub fn open_report(&self, run_id: &AutomationRunId) -> Result<&PreviewResourceRef, DomainError> {
+        match &self.run(run_id).ok_or(DomainError::UnknownRun)?.phase {
+            RunPhase::Succeeded { report } => Ok(report),
+            _ => Err(DomainError::NoReport),
+        }
+    }
+
+    /// Writes an unsaved state again.
+    pub fn flush(&mut self, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        if self.unsaved { self.persist(ctx) } else { Ok(()) }
+    }
+
+    /// Starts the slot queued behind `id`'s last run once that run has ended. The slot leaves
+    /// the queue in the same write that records its run; if that write fails it stays queued.
+    fn start_queued(
+        &mut self,
+        id: &AutomationId,
+        report: &mut TickReport,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        if self.busy(id) != Busy::Idle {
+            return Ok(());
+        }
+        let Some(queued) = self.task_mut(id).and_then(|task| task.queued.take()) else { return Ok(()) };
+        let slot = DueSlot {
+            automation: id.clone(),
+            slot: queued.slot,
+            catch_up: queued.catch_up,
+            coalesced: queued.coalesced,
+        };
+        match self.begin(&slot, ctx) {
+            Ok(outcome) => {
+                report.started.push(outcome);
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(task) = self.task_mut(id) {
+                    task.queued = Some(queued);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Applies `id`'s schedule decision at `now`. The due cursor moves in the same write that
+    /// records a fired slot's run; if that write fails the cursor is put back, so the slot is
+    /// still due on the next tick.
+    fn apply_due(
+        &mut self,
+        id: &AutomationId,
+        now: UtcTimestamp,
+        report: &mut TickReport,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let busy = self.busy(id);
+        let Some(task) = self.task(id) else { return Ok(()) };
+        let state = ScheduleState {
+            automation: &task.id,
+            enabled: task.enabled,
+            spec: task.schedule,
+            overlap: task.overlap,
+            catch_up: task.catch_up,
+            anchor: task.anchor,
+            next_due: task.next_due,
+        };
+        let previous_due = task.next_due;
+        let decision = evaluate(&state, now, busy);
+        if let Some(task) = self.task_mut(id) {
+            task.next_due = decision.next_due;
+        }
+        match decision.action {
+            DueAction::Wait => {}
+            DueAction::Fire(slot) => match self.begin(&slot, ctx) {
+                Ok(outcome) => report.started.push(outcome),
+                Err(error) => {
+                    if let Some(task) = self.task_mut(id) {
+                        task.next_due = previous_due;
+                    }
+                    return Err(error);
+                }
+            },
+            DueAction::Queue(slot) => {
+                if let Some(task) = self.task_mut(id) {
+                    task.queued =
+                        Some(QueuedSlot { slot: slot.slot, catch_up: slot.catch_up, coalesced: slot.coalesced });
+                }
+                report.queued += 1;
+            }
+            DueAction::SkipOverlap { .. } => report.skipped_overlap += 1,
+            DueAction::SkipMissed { missed } => report.skipped_missed = report.skipped_missed.saturating_add(missed),
+        }
+        Ok(())
+    }
+
+    fn task_mut(&mut self, id: &AutomationId) -> Option<&mut AutomationTask> {
+        self.document.tasks.iter_mut().find(|task| &task.id == id)
+    }
+
+    fn phase_of(&self, run_id: &AutomationRunId) -> RunPhase {
+        self.run(run_id).map_or(RunPhase::PendingStage, |run| run.phase.clone())
+    }
+
+    /// Switches the staged item to `steer` and reads where it stands. The switch's receipt
+    /// does not count: an item still queued is switched once more and probed again, and the run
+    /// records what the latest probe shows, so a switch that took is Running at once.
+    fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
+        let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
+        let _ = ctx.engine.steer(&staged);
+        let mut probe = ctx.engine.probe(&staged);
+        if probe == (StagedProbe::Pending { delivery: PromptDelivery::Queue }) {
+            let _ = ctx.engine.steer(&staged);
+            probe = ctx.engine.probe(&staged);
+        }
+        self.apply_probe(run_id, probe, ctx);
+    }
+
+    fn apply_probe(&mut self, run_id: &AutomationRunId, probe: StagedProbe, ctx: &AutomationContext<'_>) {
+        let Some(run) = self.run(run_id) else { return };
+        let session_id = run.staged.session_id.clone();
+        let next = match (probe, &run.phase) {
+            (StagedProbe::Unreachable { .. }, _) => return,
+            (StagedProbe::Absent, RunPhase::PendingStage) => RunPhase::Failed { reason: RunFailureReason::NotAdmitted },
+            (StagedProbe::Absent, _) => RunPhase::Failed { reason: RunFailureReason::Interrupted },
+            (StagedProbe::Pending { delivery: PromptDelivery::Queue }, _) => RunPhase::Staged,
+            (StagedProbe::Pending { delivery: PromptDelivery::Steer }, RunPhase::Running { turn_id, .. }) => {
+                RunPhase::Running { session_id, turn_id: turn_id.clone() }
+            }
+            (StagedProbe::Pending { delivery: PromptDelivery::Steer }, _) => {
+                RunPhase::Running { session_id, turn_id: None }
+            }
+            (StagedProbe::Running { turn }, _) => RunPhase::Running { session_id, turn_id: Some(turn) },
+            (StagedProbe::Finished { outcome, .. }, _) => RunPhase::settled(outcome),
+        };
+        if run.phase != next {
+            self.set_phase(run_id, next, ctx);
+        }
+    }
+
+    fn set_phase(&mut self, run_id: &AutomationRunId, phase: RunPhase, ctx: &AutomationContext<'_>) {
+        let now = ctx.clock.now_utc();
+        let Some(run) = self.document.runs.iter_mut().find(|run| &run.run_id == run_id) else { return };
+        run.phase = phase;
+        run.updated_at = now;
+        if run.phase.is_terminal() {
+            let automation = run.automation.clone();
+            self.prune_history(&automation);
+        }
+        if self.persist(ctx).is_err() {
+            self.unsaved = true;
+        }
+    }
+
+    fn prune_history(&mut self, automation: &AutomationId) {
+        let finished =
+            self.document.runs.iter().filter(|run| &run.automation == automation && run.phase.is_terminal()).count();
+        let mut excess = finished.saturating_sub(MAX_HISTORY_PER_AUTOMATION);
+        self.document.runs.retain(|run| {
+            if excess > 0 && &run.automation == automation && run.phase.is_terminal() {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn persist(&mut self, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
+        let bytes = serde_json::to_vec_pretty(&self.document).map_err(|_| DomainError::CorruptState)?;
+        match ctx.storage.write(&bytes) {
+            Ok(()) => {
+                self.unsaved = false;
+                Ok(())
+            }
+            Err(failure) => {
+                self.unsaved = true;
+                Err(failure.into())
+            }
+        }
+    }
+}

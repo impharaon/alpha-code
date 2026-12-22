@@ -1,9 +1,12 @@
 //! Unit tests of the models domain. `resolve` ports `model-default-core.test.ts` case by case.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod catalog_wire;
+mod custom_providers;
 mod recovery;
 mod resolve;
 mod service;
+mod variants;
 
 use std::collections::BTreeMap;
 

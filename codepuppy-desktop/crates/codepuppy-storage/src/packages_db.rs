@@ -1,0 +1,1526 @@
+//! The extensions ledger `packages.db` (ADR-052 §2, T19, AC-14): one main-owned SQLite WAL database for
+//! packages, components, grants, project trust, remote skill consents, connector records, catalog channel
+//! marks and the `tx_log` that makes every package change recoverable.
+//!
+//! A package row becomes visible only inside the same SQLite transaction that marks its `tx_log` entry
+//! `committed`. A change interrupted before that point leaves a `prepared` entry and staged files only;
+//! [`PackagesDb::recover_incomplete_transactions`] removes those and marks the entry `aborted`, so no reader
+//! ever sees a half-installed package. A committed entry stays `committed` until the projections it owes
+//! (the runtime snapshot) are published and [`PackagesDb::finish`] marks it `done`.
+
+mod records;
+mod schema;
+mod snapshot;
+#[cfg(test)]
+mod tests;
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::storage::StorageFailure;
+use rusqlite::backup::{Backup, Progress};
+use rusqlite::{
+    Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+
+pub use records::{
+    ChannelStateRecord, ChannelTarget, ChannelUpdate, ComponentRecord, ConnectionRecord, ConsentScope, DesiredState,
+    GrantRecord, HostCodeAttemptRecord, HostCodePhase, HostCodeQuarantine, HostCodeTripReason, LedgerComponent,
+    LedgerComponentKind, LedgerPackage, LedgerScope, Materialization, PackageInstall, PackageKey, ProjectTrustRecord,
+    QuarantinedPackage, SkillConsentKey, TrustDecision,
+};
+pub use schema::PACKAGES_TABLES;
+pub use snapshot::{EntryKey, RuntimeSnapshotInputs};
+
+use crate::io::{WriteHardening, classify};
+use records::scope_columns;
+use schema::{PACKAGES_DB_VERSION, PACKAGES_SCHEMA};
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// Pages copied per backup step; the copy runs to completion while holding the ledger connection.
+const BACKUP_PAGES_PER_STEP: i32 = 256;
+const BACKUP_PREFIX: &str = "packages-";
+const BACKUP_SUFFIX: &str = ".sqlite";
+/// Longest transaction id accepted back from the ledger.
+const MAX_TX_ID: usize = 64;
+
+/// Why a ledger operation did not happen. No variant carries a path, an SQL text or a stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum PackagesDbError {
+    #[error("the extension database is busy")]
+    Busy,
+    #[error("the extension database failed its integrity check")]
+    Integrity,
+    #[error("the extension database has an unsupported version")]
+    UnsupportedVersion,
+    #[error("the extension database must recover interrupted changes before it changes again")]
+    NotRecovered,
+    #[error("another package already owns a component with this name")]
+    ComponentConflict,
+    #[error("the package is not installed in this scope")]
+    NotInstalled,
+    #[error("the user removed this preinstalled package; it is not seeded again")]
+    Tombstoned,
+    #[error("the transaction is not in the state this step needs")]
+    TransactionState,
+    #[error("the catalog mark would move backwards or change at the same sequence")]
+    ChannelRollback,
+    #[error("a ledger value is invalid")]
+    InvalidInput,
+    #[error("a ledger constraint was violated")]
+    Constraint,
+    #[error("the extension database storage failed")]
+    Storage(StorageFailure),
+}
+
+fn sql_error(error: rusqlite::Error) -> PackagesDbError {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => match failure.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => PackagesDbError::Busy,
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => PackagesDbError::Integrity,
+            ErrorCode::ConstraintViolation => PackagesDbError::Constraint,
+            ErrorCode::DiskFull => PackagesDbError::Storage(StorageFailure::StorageFull),
+            ErrorCode::PermissionDenied | ErrorCode::ReadOnly => {
+                PackagesDbError::Storage(StorageFailure::PermissionDenied)
+            }
+            ErrorCode::OperationInterrupted => PackagesDbError::Storage(StorageFailure::Interrupted),
+            _ => PackagesDbError::Storage(StorageFailure::Other),
+        },
+        rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::InvalidColumnType(..) => PackagesDbError::Integrity,
+        _ => PackagesDbError::Storage(StorageFailure::Other),
+    }
+}
+
+impl From<rusqlite::Error> for PackagesDbError {
+    fn from(error: rusqlite::Error) -> Self {
+        sql_error(error)
+    }
+}
+
+fn io_error(error: &io::Error) -> PackagesDbError {
+    PackagesDbError::Storage(classify(error))
+}
+
+/// `tx_log.op`: the closed set the schema accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TxOp {
+    Install,
+    Update,
+    Uninstall,
+    SetState,
+    SaveConfig,
+    HostCodeAttempt,
+    HostCodeQuarantine,
+    HostCodeRetry,
+}
+
+impl TxOp {
+    const fn column(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+            Self::Uninstall => "uninstall",
+            Self::SetState => "set-state",
+            Self::SaveConfig => "save-config",
+            Self::HostCodeAttempt => "host-code-attempt",
+            Self::HostCodeQuarantine => "host-code-quarantine",
+            Self::HostCodeRetry => "host-code-retry",
+        }
+    }
+}
+
+/// Identifier of one ledger transaction, drawn from SQLite's random source.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TxId(String);
+
+impl TxId {
+    /// Accepts only a single safe path segment, because a prepared transaction stages under its id.
+    fn parse(text: String) -> Result<Self, PackagesDbError> {
+        let valid = !text.is_empty()
+            && text.len() <= MAX_TX_ID
+            && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if valid { Ok(Self(text)) } else { Err(PackagesDbError::Integrity) }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Proof that the ledger rows a projection reads are committed. Only a committed transaction or a
+/// completed recovery produces one, so a runtime snapshot can never be published from uncommitted rows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LedgerCommit(());
+
+/// Projections a committed transaction still owes before it is `done`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AfterCommit {
+    /// The engine's runtime snapshot must be republished from the committed rows.
+    pub runtime_snapshot: bool,
+    /// Content trees no committed row references may be removed.
+    pub collect_garbage: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AfterCommitWire {
+    kind: String,
+}
+
+const AFTER_RUNTIME_SNAPSHOT: &str = "runtime-snapshot";
+const AFTER_GC: &str = "gc";
+
+impl AfterCommit {
+    const PACKAGE_CHANGE: Self = Self { runtime_snapshot: true, collect_garbage: true };
+    const SNAPSHOT_ONLY: Self = Self { runtime_snapshot: true, collect_garbage: false };
+
+    fn encode(self) -> Result<String, PackagesDbError> {
+        let mut kinds = Vec::new();
+        if self.runtime_snapshot {
+            kinds.push(AfterCommitWire { kind: AFTER_RUNTIME_SNAPSHOT.to_owned() });
+        }
+        if self.collect_garbage {
+            kinds.push(AfterCommitWire { kind: AFTER_GC.to_owned() });
+        }
+        serde_json::to_string(&kinds).map_err(|_| PackagesDbError::InvalidInput)
+    }
+
+    /// Reads the journal's list; projections this desktop derives from the runtime snapshot (engine and
+    /// project projections, reloads) all count as a runtime snapshot republication.
+    fn decode(text: &str) -> Result<Self, PackagesDbError> {
+        let kinds: Vec<AfterCommitWire> = serde_json::from_str(text).map_err(|_| PackagesDbError::Integrity)?;
+        Ok(kinds.iter().fold(Self::default(), |after, wire| match wire.kind.as_str() {
+            AFTER_GC => Self { collect_garbage: true, ..after },
+            "credential-push" => after,
+            _ => Self { runtime_snapshot: true, ..after },
+        }))
+    }
+}
+
+/// A transaction whose `tx_log` entry is `prepared`: files may be staged under [`PreparedTx::staging_dir`],
+/// and nothing it changes is visible yet.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PreparedTx {
+    tx_id: TxId,
+    staging: PathBuf,
+}
+
+impl PreparedTx {
+    pub fn tx_id(&self) -> &TxId {
+        &self.tx_id
+    }
+
+    /// Private staging directory of this transaction, inside the layout's staging root.
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging
+    }
+}
+
+/// A transaction whose rows are committed but whose projections are not yet published.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CommittedTx {
+    tx_id: TxId,
+    staging: Option<PathBuf>,
+    after: AfterCommit,
+    proof: LedgerCommit,
+}
+
+impl CommittedTx {
+    pub fn tx_id(&self) -> &TxId {
+        &self.tx_id
+    }
+
+    pub const fn after_commit(&self) -> AfterCommit {
+        self.after
+    }
+
+    pub const fn proof(&self) -> &LedgerCommit {
+        &self.proof
+    }
+}
+
+/// Directories a cleanup removed, and those it could not remove now (left for the next recovery).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    pub removed: Vec<PathBuf>,
+    pub deferred: Vec<PathBuf>,
+}
+
+impl Cleanup {
+    fn absorb(&mut self, other: Cleanup) {
+        self.removed.extend(other.removed);
+        self.deferred.extend(other.deferred);
+    }
+}
+
+/// Outcome of startup recovery.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Interrupted transactions rolled back; none of their rows ever became visible.
+    pub aborted: Vec<TxId>,
+    /// Committed transactions whose projections must be republished, then [`PackagesDb::finish`]ed.
+    pub pending: Vec<CommittedTx>,
+    pub cleanup: Cleanup,
+    proof: LedgerCommit,
+}
+
+impl RecoveryReport {
+    /// The ledger is fully recovered; the startup runtime snapshot may be published from it.
+    pub const fn proof(&self) -> &LedgerCommit {
+        &self.proof
+    }
+}
+
+/// The open extensions ledger of one data root. The main process owns the only connection.
+pub struct PackagesDb {
+    connection: Mutex<Connection>,
+    path: PathBuf,
+    staging: PathBuf,
+    packages: PathBuf,
+    runtime: PathBuf,
+    backups: PathBuf,
+    /// Where live skills are projected for the engine (named in the runtime snapshot).
+    engine_skills: PathBuf,
+    /// Credentials of package secrets; a reference under it is preferred in the runtime snapshot.
+    package_secrets: PathBuf,
+    hardening: Arc<dyn WriteHardening>,
+    recovered: AtomicBool,
+}
+
+impl std::fmt::Debug for PackagesDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackagesDb").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn path_text(path: &Path) -> Result<&str, PackagesDbError> {
+    path.to_str().ok_or(PackagesDbError::InvalidInput)
+}
+
+fn digest_text(digest: &Sha256Digest) -> String {
+    format!("sha256:{}", digest.to_hex())
+}
+
+fn parse_digest(text: &str) -> Result<Sha256Digest, PackagesDbError> {
+    Sha256Digest::parse_prefixed(text).map_err(|_| PackagesDbError::Integrity)
+}
+
+fn require_json(text: &str) -> Result<(), PackagesDbError> {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).map(|_| ()).map_err(|_| PackagesDbError::InvalidInput)
+}
+
+fn require_text(text: &str) -> Result<(), PackagesDbError> {
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        Err(PackagesDbError::InvalidInput)
+    } else {
+        Ok(())
+    }
+}
+
+fn to_i64(value: u64) -> Result<i64, PackagesDbError> {
+    i64::try_from(value).map_err(|_| PackagesDbError::InvalidInput)
+}
+
+fn user_version(connection: &Connection) -> Result<i64, PackagesDbError> {
+    Ok(connection.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+fn require_supported(version: i64) -> Result<(), PackagesDbError> {
+    if (0..=PACKAGES_DB_VERSION).contains(&version) { Ok(()) } else { Err(PackagesDbError::UnsupportedVersion) }
+}
+
+fn quick_check_on(connection: &Connection) -> Result<(), PackagesDbError> {
+    let mut statement = connection.prepare("PRAGMA quick_check")?;
+    let rows: Vec<String> = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    if rows.len() == 1 && rows.first().is_some_and(|row| row == "ok") {
+        Ok(())
+    } else {
+        Err(PackagesDbError::Integrity)
+    }
+}
+
+/// Brings a supported database to the terminal schema in one transaction: a failed step keeps the
+/// previous version, and a new database gets every table at once.
+fn migrate(connection: &mut Connection, version: i64) -> Result<(), PackagesDbError> {
+    if version >= PACKAGES_DB_VERSION {
+        return Ok(());
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if version == 0 {
+        transaction.execute_batch(PACKAGES_SCHEMA)?;
+    }
+    for step in version.max(1)..PACKAGES_DB_VERSION {
+        schema::migrate_step(&transaction, step)?;
+        transaction.pragma_update(None, "user_version", step + 1)?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn new_tx_id(transaction: &Transaction<'_>) -> Result<TxId, PackagesDbError> {
+    TxId::parse(transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
+}
+
+fn package_row(transaction: &Transaction<'_>, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
+    let (scope, scope_key) = scope_columns(&key.scope);
+    Ok(transaction
+        .query_row(
+            "SELECT pkg, preinstalled FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
+            params![key.id.as_str(), scope, scope_key],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? == 1)),
+        )
+        .optional()?)
+}
+
+fn require_package(transaction: &Transaction<'_>, key: &PackageKey) -> Result<i64, PackagesDbError> {
+    package_row(transaction, key)?.map(|(pkg, _)| pkg).ok_or(PackagesDbError::NotInstalled)
+}
+
+fn tombstoned(connection: &Connection, id: &PackageId) -> Result<bool, PackagesDbError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM preinstalled_tombstones WHERE package_id = ?1)",
+        params![id.as_str()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Two packages may not own the same component name in one scope with different contents.
+fn check_component_conflicts(transaction: &Transaction<'_>) -> Result<(), PackagesDbError> {
+    let conflict: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM components a JOIN components b
+           ON a.scope = b.scope AND a.scope_key = b.scope_key AND a.kind = b.kind AND a.name = b.name AND a.pkg <> b.pkg
+           WHERE a.component_digest <> b.component_digest)",
+        [],
+        |row| row.get(0),
+    )?;
+    if conflict { Err(PackagesDbError::ComponentConflict) } else { Ok(()) }
+}
+
+/// File rows of content no package or host plugin references any more.
+fn sweep_package_files(transaction: &Transaction<'_>) -> Result<(), PackagesDbError> {
+    transaction.execute(
+        "DELETE FROM package_files WHERE content_digest NOT IN (
+           SELECT content_digest FROM packages WHERE content_digest IS NOT NULL
+           UNION SELECT runtime_digest FROM components WHERE runtime_digest IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn validate_install(install: &PackageInstall) -> Result<(), PackagesDbError> {
+    require_json(&install.manifest_json)?;
+    install.install_metadata_json.as_deref().map_or(Ok(()), require_json)?;
+    install.source_key.as_deref().map_or(Ok(()), require_text)?;
+    for component in &install.components {
+        require_text(&component.name)?;
+        require_text(&component.entry_id)?;
+        component.policy_resources_json.as_deref().map_or(Ok(()), require_json)?;
+    }
+    for grant in &install.grants {
+        require_text(&grant.capability)?;
+        grant.source_key.as_deref().map_or(Ok(()), require_text)?;
+    }
+    Ok(())
+}
+
+/// Removes `path` without following a link it is; a failure other than absence is deferred.
+fn remove_tree(path: &Path, cleanup: &mut Cleanup) {
+    let result = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return,
+        Err(error) => Err(error),
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    };
+    match result {
+        Ok(()) => cleanup.removed.push(path.to_path_buf()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => cleanup.deferred.push(path.to_path_buf()),
+    }
+}
+
+/// Entries of `dir` (absent reads as empty).
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, PackagesDbError> {
+    let listing = match fs::read_dir(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error(&error)),
+        Ok(listing) => listing,
+    };
+    listing.map(|entry| entry.map(|entry| entry.path()).map_err(|error| io_error(&error))).collect()
+}
+
+impl PackagesDb {
+    /// Opens (creating owner-only when absent) the ledger of `layout`, checks an existing database's
+    /// version and integrity before changing it, switches it to WAL with full synchronous commits and
+    /// enforced foreign keys, and brings it to the published schema.
+    ///
+    /// The ledger must then [`recover_incomplete_transactions`](Self::recover_incomplete_transactions)
+    /// before any change.
+    pub fn open(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Result<Self, PackagesDbError> {
+        let path = layout.path(LayoutKey::PackagesDb).to_path_buf();
+        let parent = path.parent().ok_or(PackagesDbError::Storage(StorageFailure::NotAFile))?;
+        fs::create_dir_all(parent).map_err(|error| io_error(&error))?;
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                drop(file);
+                hardening.restrict_to_owner(&path).map_err(|error| io_error(&error))?;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(&error)),
+        }
+        if !fs::symlink_metadata(&path).map_err(|error| io_error(&error))?.is_file() {
+            return Err(PackagesDbError::Storage(StorageFailure::NotAFile));
+        }
+        let mut connection =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        let version = user_version(&connection)?;
+        require_supported(version)?;
+        if version > 0 {
+            quick_check_on(&connection)?;
+        }
+        let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(PackagesDbError::Storage(StorageFailure::Other));
+        }
+        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+        migrate(&mut connection, version)?;
+        let db = Self {
+            connection: Mutex::new(connection),
+            path,
+            staging: layout.path(LayoutKey::Staging).to_path_buf(),
+            packages: layout.path(LayoutKey::Packages).to_path_buf(),
+            runtime: layout.path(LayoutKey::Runtime).to_path_buf(),
+            backups: layout.path(LayoutKey::Backups).to_path_buf(),
+            engine_skills: layout.path(LayoutKey::EngineSkills).to_path_buf(),
+            package_secrets: layout.path(LayoutKey::PackageSecrets).to_path_buf(),
+            hardening,
+            recovered: AtomicBool::new(false),
+        };
+        db.secure_files()?;
+        Ok(db)
+    }
+
+    /// Opens the ledger of `layout` only when it already exists. A data root nobody has installed
+    /// into yet has no ledger and nothing to recover; it is created by the first change
+    /// ([`open`](Self::open)), so reading a fresh data root writes nothing.
+    pub fn open_existing(
+        layout: &ResolvedDataLayout,
+        hardening: Arc<dyn WriteHardening>,
+    ) -> Result<Option<Self>, PackagesDbError> {
+        match fs::symlink_metadata(layout.path(LayoutKey::PackagesDb)) {
+            Ok(_) => Self::open(layout, hardening).map(Some),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&error)),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.connection.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps the database and its WAL companions readable by the current user only.
+    fn secure_files(&self) -> Result<(), PackagesDbError> {
+        for file in [self.path.clone(), with_suffix(&self.path, "-wal"), with_suffix(&self.path, "-shm")] {
+            if file.exists() {
+                self.hardening.restrict_to_owner(&file).map_err(|error| io_error(&error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_recovered(&self) -> Result<(), PackagesDbError> {
+        if self.recovered.load(Ordering::SeqCst) { Ok(()) } else { Err(PackagesDbError::NotRecovered) }
+    }
+
+    /// Runs `change` in one `BEGIN IMMEDIATE` transaction; any error rolls everything back.
+    fn immediate<T>(
+        &self,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, PackagesDbError>,
+    ) -> Result<T, PackagesDbError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = change(&transaction)?;
+        transaction.commit()?;
+        Ok(value)
+    }
+
+    /// Commits `change` together with a `committed` journal entry that owes `after`.
+    fn commit_with_projection(
+        &self,
+        op: TxOp,
+        after: AfterCommit,
+        at: UtcTimestamp,
+        change: impl FnOnce(&Transaction<'_>) -> Result<(), PackagesDbError>,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.require_recovered()?;
+        let after_json = after.encode()?;
+        let tx_id = self.immediate(|transaction| {
+            let tx_id = new_tx_id(transaction)?;
+            change(transaction)?;
+            check_component_conflicts(transaction)?;
+            sweep_package_files(transaction)?;
+            transaction.execute(
+                "INSERT INTO tx_log (tx_id, op, state, after_commit_json, created_at) VALUES (?1, ?2, 'committed', ?3, ?4)",
+                params![tx_id.as_str(), op.column(), after_json, iso_utc(at)],
+            )?;
+            Ok(tx_id)
+        })?;
+        Ok(CommittedTx { tx_id, staging: None, after, proof: LedgerCommit(()) })
+    }
+
+    /// Commits a row-only `change` that owes no projection, journaled directly as `done`.
+    fn commit_done<T>(
+        &self,
+        op: TxOp,
+        at: UtcTimestamp,
+        change: impl FnOnce(&Transaction<'_>) -> Result<T, PackagesDbError>,
+    ) -> Result<T, PackagesDbError> {
+        self.require_recovered()?;
+        self.immediate(|transaction| {
+            let tx_id = new_tx_id(transaction)?;
+            let value = change(transaction)?;
+            let at = iso_utc(at);
+            transaction.execute(
+                "INSERT INTO tx_log (tx_id, op, state, created_at, finished_at) VALUES (?1, ?2, 'done', ?3, ?3)",
+                params![tx_id.as_str(), op.column(), at],
+            )?;
+            Ok(value)
+        })
+    }
+
+    /// Journals a `prepared` transaction and creates its private staging directory. Nothing it will
+    /// change is visible until [`install_package_tx`](Self::install_package_tx) commits it.
+    pub fn begin(&self, op: TxOp, at: UtcTimestamp) -> Result<PreparedTx, PackagesDbError> {
+        self.require_recovered()?;
+        let staging_root = self.staging.clone();
+        let prepared = self.immediate(|transaction| {
+            let tx_id = new_tx_id(transaction)?;
+            let staging = staging_root.join(tx_id.as_str());
+            transaction.execute(
+                "INSERT INTO tx_log (tx_id, op, state, staging_dir, created_at) VALUES (?1, ?2, 'prepared', ?3, ?4)",
+                params![tx_id.as_str(), op.column(), path_text(&staging)?, iso_utc(at)],
+            )?;
+            Ok(PreparedTx { tx_id, staging })
+        })?;
+        if let Err(error) = fs::create_dir_all(&prepared.staging) {
+            self.abort(&prepared, at)?;
+            return Err(io_error(&error));
+        }
+        Ok(prepared)
+    }
+
+    /// Commits one install or update in a single `BEGIN IMMEDIATE` transaction: the package row (a
+    /// new generation of an existing row), its components and grants, and the journal entry moving to
+    /// `committed`. Any failure, including a schema check or a component conflict, rolls all of it back
+    /// and leaves the entry `prepared`.
+    pub fn install_package_tx(
+        &self,
+        prepared: &PreparedTx,
+        install: &PackageInstall,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.require_recovered()?;
+        validate_install(install)?;
+        let after = AfterCommit::PACKAGE_CHANGE;
+        let after_json = after.encode()?;
+        self.immediate(|transaction| {
+            let state: Option<String> = transaction
+                .query_row("SELECT state FROM tx_log WHERE tx_id = ?1", params![prepared.tx_id.as_str()], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if state.as_deref() != Some("prepared") {
+                return Err(PackagesDbError::TransactionState);
+            }
+            if install.preinstalled && tombstoned(transaction, &install.package_id)? {
+                return Err(PackagesDbError::Tombstoned);
+            }
+            let pkg = write_package(transaction, install, &iso_utc(at))?;
+            write_components(transaction, pkg, install, &iso_utc(at))?;
+            check_component_conflicts(transaction)?;
+            sweep_package_files(transaction)?;
+            transaction.execute(
+                "UPDATE tx_log SET state = 'committed', after_commit_json = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                params![prepared.tx_id.as_str(), after_json],
+            )?;
+            Ok(())
+        })?;
+        Ok(CommittedTx {
+            tx_id: prepared.tx_id.clone(),
+            staging: Some(prepared.staging.clone()),
+            after,
+            proof: LedgerCommit(()),
+        })
+    }
+
+    /// Rolls back a prepared transaction: removes its staging directory and marks it `aborted`.
+    pub fn abort(&self, prepared: &PreparedTx, at: UtcTimestamp) -> Result<Cleanup, PackagesDbError> {
+        let mut cleanup = Cleanup::default();
+        remove_tree(&prepared.staging, &mut cleanup);
+        let changed = self.immediate(|transaction| {
+            Ok(transaction.execute(
+                "UPDATE tx_log SET state = 'aborted', finished_at = ?2 WHERE tx_id = ?1 AND state = 'prepared'",
+                params![prepared.tx_id.as_str(), iso_utc(at)],
+            )?)
+        })?;
+        if changed == 0 {
+            return Err(PackagesDbError::TransactionState);
+        }
+        Ok(cleanup)
+    }
+
+    /// Marks a committed transaction `done` once its projections are published, removes its staging
+    /// directory and, when it owes it, unreferenced content.
+    pub fn finish(&self, committed: CommittedTx, at: UtcTimestamp) -> Result<Cleanup, PackagesDbError> {
+        let changed = self.immediate(|transaction| {
+            Ok(transaction.execute(
+                "UPDATE tx_log SET state = 'done', finished_at = ?2 WHERE tx_id = ?1 AND state = 'committed'",
+                params![committed.tx_id.as_str(), iso_utc(at)],
+            )?)
+        })?;
+        if changed == 0 {
+            return Err(PackagesDbError::TransactionState);
+        }
+        let mut cleanup = Cleanup::default();
+        if let Some(staging) = &committed.staging {
+            remove_tree(staging, &mut cleanup);
+        }
+        if committed.after.collect_garbage {
+            cleanup.absorb(self.collect_garbage()?);
+        }
+        Ok(cleanup)
+    }
+
+    /// Startup recovery (AC-14): every `prepared` entry is rolled back (its staging removed, the entry
+    /// `aborted`), every `committed` entry is returned to republish its projections, and staging or
+    /// content directories no live entry or committed row references are removed. Changes are refused
+    /// until this has run.
+    pub fn recover_incomplete_transactions(&self, at: UtcTimestamp) -> Result<RecoveryReport, PackagesDbError> {
+        let rows: Vec<(String, String, Option<String>, String)> = {
+            let connection = self.lock();
+            let mut statement = connection.prepare(
+                "SELECT tx_id, state, staging_dir, after_commit_json FROM tx_log
+                 WHERE state IN ('prepared', 'committed') ORDER BY rowid",
+            )?;
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut aborted = Vec::new();
+        let mut pending = Vec::new();
+        let mut cleanup = Cleanup::default();
+        for (id, state, staging_dir, after_json) in rows {
+            let tx_id = TxId::parse(id)?;
+            let expected = self.staging.join(tx_id.as_str());
+            if state == "prepared" {
+                if staging_dir.as_deref().is_some_and(|dir| Path::new(dir) != expected) {
+                    return Err(PackagesDbError::Integrity);
+                }
+                cleanup.absorb(self.abort(&PreparedTx { tx_id: tx_id.clone(), staging: expected }, at)?);
+                aborted.push(tx_id);
+            } else {
+                let staging = staging_dir.map(PathBuf::from);
+                if staging.as_ref().is_some_and(|dir| *dir != expected) {
+                    return Err(PackagesDbError::Integrity);
+                }
+                let after = AfterCommit::decode(&after_json)?;
+                pending.push(CommittedTx { tx_id, staging, after, proof: LedgerCommit(()) });
+            }
+        }
+        cleanup.absorb(self.collect_garbage()?);
+        self.secure_files()?;
+        self.recovered.store(true, Ordering::SeqCst);
+        Ok(RecoveryReport { aborted, pending, cleanup, proof: LedgerCommit(()) })
+    }
+
+    /// Removes staging directories of no live transaction and content trees no committed row
+    /// references. Skipped while any transaction is prepared, because its staged content is not yet
+    /// referenced by a committed row.
+    fn collect_garbage(&self) -> Result<Cleanup, PackagesDbError> {
+        let connection = self.lock();
+        let prepared: bool =
+            connection
+                .query_row("SELECT EXISTS (SELECT 1 FROM tx_log WHERE state = 'prepared')", [], |row| row.get(0))?;
+        let mut cleanup = Cleanup::default();
+        if prepared {
+            return Ok(cleanup);
+        }
+        let live_staging: Vec<String> = connection
+            .prepare("SELECT staging_dir FROM tx_log WHERE state = 'committed' AND staging_dir IS NOT NULL")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let live_content: Vec<String> = connection
+            .prepare(
+                "SELECT content_digest FROM packages WHERE content_digest IS NOT NULL
+                 UNION SELECT runtime_digest FROM components WHERE runtime_digest IS NOT NULL",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let live_hex: Vec<String> = live_content
+            .iter()
+            .map(|digest| parse_digest(digest).map(|digest| digest.to_hex()))
+            .collect::<Result<_, _>>()?;
+        for entry in entries(&self.staging)? {
+            if !live_staging.iter().any(|dir| Path::new(dir) == entry) {
+                remove_tree(&entry, &mut cleanup);
+            }
+        }
+        for root in [&self.packages, &self.runtime] {
+            for entry in entries(root)? {
+                let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+                if !live_hex.iter().any(|hex| hex == name) {
+                    remove_tree(&entry, &mut cleanup);
+                }
+            }
+        }
+        Ok(cleanup)
+    }
+
+    /// Turns a package on or off; the runtime snapshot must then be republished.
+    pub fn set_package_enabled_tx(
+        &self,
+        package: &PackageKey,
+        enabled: bool,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let (scope, scope_key) = scope_columns(&package.scope);
+            let changed = transaction.execute(
+                "UPDATE packages SET desired_state = ?4, updated_at = ?5
+                 WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
+                params![
+                    package.id.as_str(),
+                    scope,
+                    scope_key,
+                    DesiredState::from_enabled(enabled).column(),
+                    iso_utc(at)
+                ],
+            )?;
+            if changed == 0 { Err(PackagesDbError::NotInstalled) } else { Ok(()) }
+        })
+    }
+
+    /// Removes a package with its components, grants, options, secret references and attempts. A
+    /// preinstalled package leaves a tombstone so a later seed or upgrade does not install it again.
+    pub fn uninstall_package_tx(&self, package: &PackageKey, at: UtcTimestamp) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::Uninstall, AfterCommit::PACKAGE_CHANGE, at, |transaction| {
+            let (pkg, preinstalled) = package_row(transaction, package)?.ok_or(PackagesDbError::NotInstalled)?;
+            transaction.execute("DELETE FROM packages WHERE pkg = ?1", params![pkg])?;
+            if preinstalled {
+                transaction.execute(
+                    "INSERT INTO preinstalled_tombstones (package_id, uninstalled_at) VALUES (?1, ?2)
+                     ON CONFLICT (package_id) DO UPDATE SET uninstalled_at = excluded.uninstalled_at",
+                    params![package.id.as_str(), iso_utc(at)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the user's decision about a project's own extensions; the runtime snapshot carries trust.
+    pub fn record_project_trust_tx(&self, trust: &ProjectTrustRecord) -> Result<CommittedTx, PackagesDbError> {
+        self.commit_with_projection(TxOp::SaveConfig, AfterCommit::SNAPSHOT_ONLY, trust.decided_at, |transaction| {
+            transaction.execute(
+                "INSERT INTO project_trust (scope_key, project_path, decision, decided_at, prompt_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (scope_key) DO UPDATE SET project_path = excluded.project_path,
+                   decision = excluded.decision, decided_at = excluded.decided_at,
+                   prompt_version = excluded.prompt_version",
+                params![
+                    trust.project.as_str(),
+                    trust.path.as_str(),
+                    trust.decision.column(),
+                    iso_utc(trust.decided_at),
+                    trust.prompt_version
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records consent to a remote MCP skill's exact content. A row-only ledger write without a journal
+    /// entry, like the published store's consent writes.
+    pub fn record_mcp_skill_consent_tx(
+        &self,
+        key: &SkillConsentKey,
+        content: &Sha256Digest,
+        at: UtcTimestamp,
+    ) -> Result<(), PackagesDbError> {
+        self.require_recovered()?;
+        require_text(&key.server_key)?;
+        require_text(&key.skill_id)?;
+        let (scope, scope_key) = key.scope.columns();
+        self.immediate(|transaction| {
+            transaction.execute(
+                "INSERT INTO mcp_skill_consents (scope, scope_key, server_key, skill_id, content_sha256, granted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (scope, scope_key, server_key, skill_id) DO UPDATE SET
+                   content_sha256 = excluded.content_sha256, granted_at = excluded.granted_at",
+                params![scope, scope_key, key.server_key, key.skill_id, content.to_hex(), iso_utc(at)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Inserts or replaces one connector authorization record (local app endpoint, container
+    /// connector, ...). The record outlives the package it is bound to.
+    pub fn upsert_connection_tx(&self, record: &ConnectionRecord, at: UtcTimestamp) -> Result<(), PackagesDbError> {
+        require_text(&record.connection_id)?;
+        require_json(&record.record_json)?;
+        self.commit_done(TxOp::SaveConfig, at, |transaction| {
+            let pkg = record.package.as_ref().map(|key| require_package(transaction, key)).transpose()?;
+            transaction.execute(
+                "INSERT INTO connections (connection_id, pkg, record_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (connection_id) DO UPDATE SET pkg = excluded.pkg, record_json = excluded.record_json",
+                params![record.connection_id, pkg, record.record_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records one host-code attempt or its next phase.
+    pub fn record_host_code_attempt_tx(&self, attempt: &HostCodeAttemptRecord) -> Result<(), PackagesDbError> {
+        require_text(&attempt.entry_id)?;
+        let generation = to_i64(attempt.generation.get())?;
+        self.commit_done(TxOp::HostCodeAttempt, attempt.started_at, |transaction| {
+            let pkg = require_package(transaction, &attempt.package)?;
+            transaction.execute(
+                "INSERT INTO host_code_attempts
+                   (attempt_id, pkg, entry_id, directory, engine_generation, runtime_digest, started_at, phase)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (attempt_id) DO UPDATE SET phase = excluded.phase",
+                params![
+                    attempt.attempt.as_str(),
+                    pkg,
+                    attempt.entry_id,
+                    attempt.directory.as_str(),
+                    generation,
+                    digest_text(attempt.runtime.digest()),
+                    iso_utc(attempt.started_at),
+                    attempt.phase.column()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Quarantines a package's host code durably, mirroring the published supervisor: its host plugin
+    /// components are tripped (reason, time, one more counted crash) and disabled, and the named attempts
+    /// still live are marked `failed`. A component already tripped keeps its first trip. The runtime
+    /// snapshot must then be republished, so the engine stops loading it; after a restart
+    /// [`load_quarantined_packages`](Self::load_quarantined_packages) reads the same set back.
+    pub fn record_host_code_quarantine_tx(
+        &self,
+        quarantine: &HostCodeQuarantine,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        self.commit_with_projection(
+            TxOp::HostCodeQuarantine,
+            AfterCommit::SNAPSHOT_ONLY,
+            quarantine.at,
+            |transaction| {
+                let pkg = require_package(transaction, &quarantine.package)?;
+                let has_host_code: bool = transaction.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM components WHERE pkg = ?1 AND kind = ?2)",
+                    params![pkg, host_plugin],
+                    |row| row.get(0),
+                )?;
+                if !has_host_code {
+                    return Err(PackagesDbError::InvalidInput);
+                }
+                transaction.execute(
+                "UPDATE components SET enabled = 0, tripped_at = ?3, trip_reason = ?4, crash_count = crash_count + 1
+                 WHERE pkg = ?1 AND kind = ?2 AND tripped_at IS NULL",
+                params![pkg, host_plugin, iso_utc(quarantine.at), quarantine.reason.column()],
+            )?;
+                for attempt in &quarantine.attempts {
+                    transaction.execute(
+                        "UPDATE host_code_attempts SET phase = 'failed'
+                     WHERE attempt_id = ?1 AND pkg = ?2 AND phase IN ('importing','active','healthy')",
+                        params![attempt.as_str(), pkg],
+                    )?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Lets a quarantined package's host code load again (the published retry): its host plugin
+    /// components are untripped and enabled, and the package is enabled. The crash count is kept.
+    pub fn clear_host_code_quarantine_tx(
+        &self,
+        package: &PackageKey,
+        at: UtcTimestamp,
+    ) -> Result<CommittedTx, PackagesDbError> {
+        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        self.commit_with_projection(TxOp::HostCodeRetry, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
+            let pkg = require_package(transaction, package)?;
+            transaction.execute(
+                "UPDATE components SET tripped_at = NULL, trip_reason = NULL, enabled = 1 WHERE pkg = ?1 AND kind = ?2",
+                params![pkg, host_plugin],
+            )?;
+            transaction.execute(
+                "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1",
+                params![pkg, DesiredState::Enabled.column(), iso_utc(at)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every package whose host code is quarantined, in install order: the set a restarted supervisor
+    /// starts from. A package is quarantined while any of its host plugin components is tripped; its
+    /// earliest trip is reported.
+    pub fn load_quarantined_packages(&self) -> Result<Vec<QuarantinedPackage>, PackagesDbError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT p.package_id, p.scope, p.scope_key, c.trip_reason, c.tripped_at, c.crash_count
+             FROM packages p JOIN components c ON c.pkg = p.pkg
+             WHERE c.kind = ?1 AND c.tripped_at IS NOT NULL
+             ORDER BY p.pkg, c.tripped_at, c.entry_id",
+        )?;
+        type Row = (String, String, String, String, String, i64);
+        let rows: Vec<Row> = statement
+            .query_map(params![LedgerComponentKind::HostPlugin.column()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut quarantined: Vec<QuarantinedPackage> = Vec::new();
+        for (id, scope, scope_key, reason, tripped_at, crash_count) in rows {
+            let package = PackageKey {
+                id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                scope: install_scope(&scope, scope_key)?,
+            };
+            if quarantined.iter().any(|known| known.package == package) {
+                continue;
+            }
+            quarantined.push(QuarantinedPackage {
+                package,
+                reason: HostCodeTripReason::from_column(&reason).ok_or(PackagesDbError::Integrity)?,
+                tripped_at: parse_iso_utc(&tripped_at).ok_or(PackagesDbError::Integrity)?,
+                crash_count: u32::try_from(crash_count).map_err(|_| PackagesDbError::Integrity)?,
+            });
+        }
+        Ok(quarantined)
+    }
+
+    /// Records the durable high-water mark of a verified catalog trust document. A lower sequence, or the
+    /// same sequence with other bytes, is a rollback and writes nothing; the same signed bytes verified
+    /// again keep their first durable receipt.
+    pub fn update_channel_state_tx(&self, record: &ChannelStateRecord) -> Result<ChannelUpdate, PackagesDbError> {
+        require_text(&record.document)?;
+        if record.document.starts_with("channel:") != record.target.is_some() {
+            return Err(PackagesDbError::InvalidInput);
+        }
+        if let Some(target) = &record.target {
+            require_text(&target.catalog_version)?;
+        }
+        let sequence = to_i64(record.sequence)?;
+        let sha256 = record.sha256.to_hex();
+        let expires = iso_utc(record.expires);
+        let target_version = record.target.as_ref().map(|target| target.catalog_version.clone());
+        let target_sha = record.target.as_ref().map(|target| target.sha256.to_hex());
+        self.require_recovered()?;
+        self.immediate(|transaction| {
+            type Prior = (i64, String, String, Option<String>, Option<String>);
+            let prior: Option<Prior> = transaction
+                .query_row(
+                    "SELECT sequence, sha256, expires, catalog_version, target_sha256 FROM channel_state WHERE document = ?1",
+                    params![record.document],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()?;
+            if let Some((prior_sequence, prior_sha, prior_expires, prior_version, prior_target)) = &prior {
+                if sequence < *prior_sequence || (sequence == *prior_sequence && sha256 != *prior_sha) {
+                    return Err(PackagesDbError::ChannelRollback);
+                }
+                if sequence == *prior_sequence
+                    && expires == *prior_expires
+                    && target_version == *prior_version
+                    && target_sha == *prior_target
+                {
+                    return Ok(ChannelUpdate::Unchanged);
+                }
+            }
+            transaction.execute(
+                "INSERT INTO channel_state (document, sequence, sha256, expires, verified_at, catalog_version, target_sha256)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (document) DO UPDATE SET sequence = excluded.sequence, sha256 = excluded.sha256,
+                   expires = excluded.expires, verified_at = excluded.verified_at,
+                   catalog_version = excluded.catalog_version, target_sha256 = excluded.target_sha256",
+                params![
+                    record.document,
+                    sequence,
+                    sha256,
+                    expires,
+                    iso_utc(record.verified_at),
+                    target_version,
+                    target_sha
+                ],
+            )?;
+            Ok(ChannelUpdate::Advanced)
+        })
+    }
+
+    /// Every committed package with its components, in install order.
+    pub fn installed_packages(&self) -> Result<Vec<LedgerPackage>, PackagesDbError> {
+        let connection = self.lock();
+        read_packages(&connection)
+    }
+
+    /// Whether the user removed the preinstalled package `id`.
+    pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
+        tombstoned(&self.lock(), id)
+    }
+
+    /// The recorded decision about a project's own extensions.
+    pub fn project_trust(&self, project: &ProjectId) -> Result<Option<ProjectTrustRecord>, PackagesDbError> {
+        let connection = self.lock();
+        let row: Option<(String, String, String, u32)> = connection
+            .query_row(
+                "SELECT project_path, decision, decided_at, prompt_version FROM project_trust WHERE scope_key = ?1",
+                params![project.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        row.map(|(path, decision, decided_at, prompt_version)| {
+            Ok(ProjectTrustRecord {
+                project: project.clone(),
+                path: CanonicalDirectory::new(path).map_err(|_| PackagesDbError::Integrity)?,
+                decision: TrustDecision::from_column(&decision).ok_or(PackagesDbError::Integrity)?,
+                prompt_version,
+                decided_at: parse_iso_utc(&decided_at).ok_or(PackagesDbError::Integrity)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// The content digest the user consented to for a remote skill.
+    pub fn mcp_skill_consent(&self, key: &SkillConsentKey) -> Result<Option<Sha256Digest>, PackagesDbError> {
+        let (scope, scope_key) = key.scope.columns();
+        let hex: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT content_sha256 FROM mcp_skill_consents
+                 WHERE scope = ?1 AND scope_key = ?2 AND server_key = ?3 AND skill_id = ?4",
+                params![scope, scope_key, key.server_key, key.skill_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        hex.map(|hex| Sha256Digest::parse_hex(&hex).map_err(|_| PackagesDbError::Integrity)).transpose()
+    }
+
+    /// Every connector authorization record, ordered by id.
+    pub fn connections(&self) -> Result<Vec<ConnectionRecord>, PackagesDbError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT c.connection_id, c.record_json, p.package_id, p.scope, p.scope_key
+             FROM connections c LEFT JOIN packages p ON p.pkg = c.pkg ORDER BY c.connection_id",
+        )?;
+        type Row = (String, String, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Row> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        rows.into_iter()
+            .map(|(connection_id, record_json, id, scope, scope_key)| {
+                let package = match (id, scope, scope_key) {
+                    (Some(id), Some(scope), Some(scope_key)) => Some(PackageKey {
+                        id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                        scope: install_scope(&scope, scope_key)?,
+                    }),
+                    _ => None,
+                };
+                Ok(ConnectionRecord { connection_id, package, record_json })
+            })
+            .collect()
+    }
+
+    /// The durable mark of one catalog trust document.
+    pub fn channel_state(&self, document: &str) -> Result<Option<ChannelStateRecord>, PackagesDbError> {
+        type Row = (i64, String, String, String, Option<String>, Option<String>);
+        let row: Option<Row> = self
+            .lock()
+            .query_row(
+                "SELECT sequence, sha256, expires, verified_at, catalog_version, target_sha256
+                 FROM channel_state WHERE document = ?1",
+                params![document],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .optional()?;
+        row.map(|(sequence, sha256, expires, verified_at, version, target)| {
+            let hex = |text: &str| Sha256Digest::parse_hex(text).map_err(|_| PackagesDbError::Integrity);
+            let target = match (version, target) {
+                (Some(catalog_version), Some(sha)) => Some(ChannelTarget { catalog_version, sha256: hex(&sha)? }),
+                (None, None) => None,
+                _ => return Err(PackagesDbError::Integrity),
+            };
+            Ok(ChannelStateRecord {
+                document: document.to_owned(),
+                sequence: u64::try_from(sequence).map_err(|_| PackagesDbError::Integrity)?,
+                sha256: hex(&sha256)?,
+                expires: parse_iso_utc(&expires).ok_or(PackagesDbError::Integrity)?,
+                verified_at: parse_iso_utc(&verified_at).ok_or(PackagesDbError::Integrity)?,
+                target,
+            })
+        })
+        .transpose()
+    }
+
+    /// Online integrity preflight of the live ledger.
+    pub fn quick_check(&self) -> Result<(), PackagesDbError> {
+        quick_check_on(&self.lock())
+    }
+
+    /// Writes a consistent online copy of the ledger, owner-only, under the backups directory and
+    /// returns its path. The copy is integrity-checked before it is reported.
+    pub fn backup(&self, at: UtcTimestamp) -> Result<PathBuf, PackagesDbError> {
+        fs::create_dir_all(&self.backups).map_err(|error| io_error(&error))?;
+        let target = self.exclusive_backup_path(at)?;
+        let copied = self.copy_into(&target);
+        if let Err(error) = copied {
+            let _ = fs::remove_file(&target);
+            return Err(error);
+        }
+        self.hardening.sync_directory(&self.backups).map_err(|error| io_error(&error))?;
+        Ok(target)
+    }
+
+    fn exclusive_backup_path(&self, at: UtcTimestamp) -> Result<PathBuf, PackagesDbError> {
+        for attempt in 0_u32..64 {
+            let name = match attempt {
+                0 => format!("{BACKUP_PREFIX}{}{BACKUP_SUFFIX}", at.epoch_millis()),
+                n => format!("{BACKUP_PREFIX}{}-{n}{BACKUP_SUFFIX}", at.epoch_millis()),
+            };
+            let candidate = self.backups.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(file) => {
+                    drop(file);
+                    self.hardening.restrict_to_owner(&candidate).map_err(|error| io_error(&error))?;
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(io_error(&error)),
+            }
+        }
+        Err(PackagesDbError::Storage(StorageFailure::Other))
+    }
+
+    fn copy_into(&self, target: &Path) -> Result<(), PackagesDbError> {
+        let source = self.lock();
+        let mut destination =
+            Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        {
+            let backup = Backup::new(&source, &mut destination)?;
+            backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None::<fn(Progress)>)?;
+        }
+        quick_check_on(&destination)
+    }
+
+    /// Replaces the live ledger with a backup taken by [`backup`](Self::backup). The backup must lie in
+    /// the backups directory, pass its integrity check and carry a supported version; the restore is
+    /// refused while a transaction is in flight. Recovery must run again afterwards.
+    pub fn restore_from_backup(&self, backup: &Path) -> Result<(), PackagesDbError> {
+        if backup.parent() != Some(self.backups.as_path()) {
+            return Err(PackagesDbError::Storage(StorageFailure::OutsideDataRoot));
+        }
+        if !fs::symlink_metadata(backup).map_err(|error| io_error(&error))?.is_file() {
+            return Err(PackagesDbError::Storage(StorageFailure::NotAFile));
+        }
+        let version = {
+            let probe = Connection::open_with_flags(
+                backup,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let version = user_version(&probe)?;
+            require_supported(version)?;
+            quick_check_on(&probe)?;
+            version
+        };
+        let mut connection = self.lock();
+        let in_flight: bool = connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM tx_log WHERE state IN ('prepared', 'committed'))",
+            [],
+            |row| row.get(0),
+        )?;
+        if in_flight {
+            return Err(PackagesDbError::Busy);
+        }
+        connection.restore(DatabaseName::Main, backup, None::<fn(Progress)>)?;
+        migrate(&mut connection, version)?;
+        self.recovered.store(false, Ordering::SeqCst);
+        drop(connection);
+        self.secure_files()
+    }
+
+    #[cfg(test)]
+    fn with_connection<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        read(&self.lock())
+    }
+}
+
+fn write_package(transaction: &Transaction<'_>, install: &PackageInstall, now: &str) -> Result<i64, PackagesDbError> {
+    let scope = &install.scope;
+    let (content, link) = match &install.materialization {
+        Materialization::Copy { content } => (Some(digest_text(content.digest())), None),
+        Materialization::Link { root } => (None, Some(root.as_str())),
+    };
+    let materialization = match install.materialization {
+        Materialization::Copy { .. } => "copy",
+        Materialization::Link { .. } => "link",
+    };
+    let existing: Option<(i64, String, i64)> = transaction
+        .query_row(
+            "SELECT pkg, manifest_digest, generation FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
+            params![install.package_id.as_str(), scope.kind(), scope.key()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let manifest_digest = digest_text(&install.manifest_digest);
+    let state = install.desired_state.column();
+    let preinstalled = i64::from(install.preinstalled);
+    match existing {
+        Some((pkg, previous, generation)) => {
+            let generation = generation.checked_add(1).ok_or(PackagesDbError::Integrity)?;
+            transaction.execute(
+                "UPDATE packages SET project_path = ?2, manifest_json = ?3, manifest_digest = ?4, materialization = ?5,
+                   content_digest = ?6, link_root = ?7, generation = ?8, previous_digest = ?9, desired_state = ?10,
+                   updated_at = ?11, source_key = ?12, install_metadata_json = ?13,
+                   preinstalled = MAX(preinstalled, ?14)
+                 WHERE pkg = ?1",
+                params![
+                    pkg,
+                    scope.path(),
+                    install.manifest_json,
+                    manifest_digest,
+                    materialization,
+                    content,
+                    link,
+                    generation,
+                    previous,
+                    state,
+                    now,
+                    install.source_key,
+                    install.install_metadata_json,
+                    preinstalled
+                ],
+            )?;
+            transaction.execute("DELETE FROM components WHERE pkg = ?1", params![pkg])?;
+            transaction.execute("DELETE FROM grants WHERE pkg = ?1", params![pkg])?;
+            Ok(pkg)
+        }
+        None => {
+            transaction.execute(
+                "INSERT INTO packages (package_id, scope, scope_key, project_path, manifest_json, manifest_digest,
+                   materialization, content_digest, link_root, generation, previous_digest, desired_state,
+                   installed_at, updated_at, source_key, install_metadata_json, preinstalled)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10, ?11, ?11, ?12, ?13, ?14)",
+                params![
+                    install.package_id.as_str(),
+                    scope.kind(),
+                    scope.key(),
+                    scope.path(),
+                    install.manifest_json,
+                    manifest_digest,
+                    materialization,
+                    content,
+                    link,
+                    state,
+                    now,
+                    install.source_key,
+                    install.install_metadata_json,
+                    preinstalled
+                ],
+            )?;
+            Ok(transaction.last_insert_rowid())
+        }
+    }
+}
+
+fn write_components(
+    transaction: &Transaction<'_>,
+    pkg: i64,
+    install: &PackageInstall,
+    now: &str,
+) -> Result<(), PackagesDbError> {
+    let scope = &install.scope;
+    for component in &install.components {
+        transaction.execute(
+            "INSERT INTO components (pkg, scope, scope_key, kind, name, entry_id, component_digest, enabled,
+               policy_resources_json, runtime_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                pkg,
+                scope.kind(),
+                scope.key(),
+                component.kind.column(),
+                component.name,
+                component.entry_id,
+                digest_text(&component.component_digest),
+                i64::from(component.enabled),
+                component.policy_resources_json,
+                component.runtime.as_ref().map(|runtime| digest_text(runtime.digest()))
+            ],
+        )?;
+    }
+    let manifest_digest = digest_text(&install.manifest_digest);
+    for grant in &install.grants {
+        transaction.execute(
+            "INSERT INTO grants (pkg, capability, granted_at, manifest_digest, source_key) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![pkg, grant.capability, now, manifest_digest, grant.source_key],
+        )?;
+    }
+    Ok(())
+}
+
+fn install_scope(scope: &str, scope_key: String) -> Result<InstallScope, PackagesDbError> {
+    match scope {
+        "global" => Ok(InstallScope::Global),
+        "project" => {
+            Ok(InstallScope::Project { project_id: ProjectId::new(scope_key).map_err(|_| PackagesDbError::Integrity)? })
+        }
+        _ => Err(PackagesDbError::Integrity),
+    }
+}
+
+fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, PackagesDbError> {
+    type Row = (i64, String, String, String, Option<String>, String, Option<String>, i64, Option<String>, String, i64);
+    let mut statement = connection.prepare(
+        "SELECT pkg, package_id, scope, scope_key, project_path, manifest_digest, content_digest, generation,
+           previous_digest, desired_state, preinstalled
+         FROM packages ORDER BY pkg",
+    )?;
+    let rows: Vec<Row> = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let mut components = connection
+        .prepare("SELECT kind, name, entry_id, enabled FROM components WHERE pkg = ?1 ORDER BY kind, name, entry_id")?;
+    rows.into_iter()
+        .map(|(pkg, id, scope, scope_key, path, manifest, content, generation, previous, state, preinstalled)| {
+            let parts: Vec<(String, String, String, i64)> = components
+                .query_map(params![pkg], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(LedgerPackage {
+                key: PackageKey {
+                    id: PackageId::new(id).map_err(|_| PackagesDbError::Integrity)?,
+                    scope: install_scope(&scope, scope_key)?,
+                },
+                project_path: path
+                    .map(|path| CanonicalDirectory::new(path).map_err(|_| PackagesDbError::Integrity))
+                    .transpose()?,
+                manifest_digest: parse_digest(&manifest)?,
+                content: content.map(|text| parse_digest(&text).map(ContentDigest::new)).transpose()?,
+                generation: u64::try_from(generation).map_err(|_| PackagesDbError::Integrity)?,
+                previous_digest: previous.map(|text| parse_digest(&text)).transpose()?,
+                enabled: state == DesiredState::Enabled.column(),
+                preinstalled: preinstalled == 1,
+                components: parts
+                    .into_iter()
+                    .map(|(kind, name, entry_id, enabled)| {
+                        Ok(LedgerComponent {
+                            kind: LedgerComponentKind::from_column(&kind).ok_or(PackagesDbError::Integrity)?,
+                            name,
+                            entry_id,
+                            enabled: enabled == 1,
+                        })
+                    })
+                    .collect::<Result<_, PackagesDbError>>()?,
+            })
+        })
+        .collect()
+}
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`, the form the published store writes (`Date.prototype.toISOString`).
+pub(crate) fn iso_utc(at: UtcTimestamp) -> String {
+    let millis = at.epoch_millis();
+    let (year, month, day) = civil_from_days(millis.div_euclid(MILLIS_PER_DAY));
+    let of_day = millis.rem_euclid(MILLIS_PER_DAY);
+    let (hour, minute, second, milli) =
+        (of_day / 3_600_000, (of_day / 60_000) % 60, (of_day / 1_000) % 60, of_day % 1_000);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+}
+
+/// Parses exactly the form [`iso_utc`] writes.
+pub(crate) fn parse_iso_utc(text: &str) -> Option<UtcTimestamp> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 24
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || bytes.get(19) != Some(&b'.')
+        || bytes.get(23) != Some(&b'Z')
+    {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        let digits = text.get(range)?;
+        if digits.bytes().all(|byte| byte.is_ascii_digit()) { digits.parse().ok() } else { None }
+    };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second, milli) = (number(11..13)?, number(14..16)?, number(17..19)?, number(20..23)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let parsed = days * MILLIS_PER_DAY + hour * 3_600_000 + minute * 60_000 + second * 1_000 + milli;
+    let at = UtcTimestamp::from_epoch_millis(parsed);
+    (iso_utc(at) == text).then_some(at)
+}
+
+/// Proleptic Gregorian date of a day count since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}

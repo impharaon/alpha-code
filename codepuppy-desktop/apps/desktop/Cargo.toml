@@ -77,5 +77,13 @@ path = "../../tests/integration/wave1_engine_security.rs"
 name = "wave1_settings_memory_deeplink"
 path = "../../tests/scenarios/wave1_settings_memory_deeplink.rs"
 
+[[test]]
+name = "core_desktop_journey"
+path = "../../tests/scenarios/core_desktop_journey.rs"
+
+[[test]]
+name = "wave2_extensions_automation_cloud"
+path = "../../tests/scenarios/wave2_extensions_automation_cloud.rs"
+
 [lints]
 workspace = true

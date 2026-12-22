@@ -374,19 +374,19 @@ fn a_default_still_waiting_is_not_a_refusal_and_no_default_is_no_model() {
     };
     let platform = super::pid(PLATFORM);
     assert_eq!(
-        send_verdict(None, None, None, &DefaultResolution::Wait, Some(&platform)),
+        send_verdict(None, None, None, &DefaultResolution::Wait, Some(&platform), None),
         Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
     );
     assert_eq!(
-        send_verdict(None, None, None, &DefaultResolution::None, Some(&platform)),
+        send_verdict(None, None, None, &DefaultResolution::None, Some(&platform), None),
         Err(SendBlockReason::NoModel)
     );
     assert_eq!(
-        send_verdict(None, None, None, &resolved("deepseek-byok"), Some(&platform)).map(|key| key.source),
+        send_verdict(None, None, None, &resolved("deepseek-byok"), Some(&platform), None).map(|key| key.source),
         Ok(ModelSource::Byok)
     );
     assert_eq!(
-        send_verdict(None, None, None, &resolved("my-endpoint"), Some(&platform)).map(|key| key.source),
+        send_verdict(None, None, None, &resolved("my-endpoint"), Some(&platform), None).map(|key| key.source),
         Ok(ModelSource::Custom)
     );
     // Both an unusable selection and a preflight block: the selection explains first.
@@ -398,6 +398,7 @@ fn a_default_still_waiting_is_not_a_refusal_and_no_default_is_no_model() {
             Some(PreflightBlockReason::PlatformNeedsLogin),
             &DefaultResolution::None,
             Some(&platform),
+            None,
         ),
         Err(SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin))
     );

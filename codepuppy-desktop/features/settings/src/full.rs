@@ -950,6 +950,7 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::AutomationRunNow => "settings/keybind-automation-run-now",
         Command::CustomizationRefresh => "settings/keybind-customization-refresh",
         Command::AccountSignOut => "settings/keybind-sign-out",
+        Command::ModelsCustomAdd => "settings/keybind-models-custom-add",
     }
 }
 

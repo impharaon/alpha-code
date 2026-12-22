@@ -1,0 +1,244 @@
+//! Unit tests of the automation domain on an in-memory state file, a modelled engine inbox, a
+//! manual clock and sequential ids.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod runner;
+mod schedule;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use codepuppy_contracts::entities::{AutomationId, MessageId, StagedPromptRef, TurnId};
+use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
+use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
+
+use crate::{
+    AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
+    TurnOutcome,
+};
+
+/// The automation state file in memory.
+#[derive(Default)]
+pub(crate) struct MemoryStorage {
+    bytes: Mutex<Option<Vec<u8>>>,
+    fail_next_write: Mutex<Option<MutationFailure<StorageFailure>>>,
+}
+
+impl MemoryStorage {
+    pub fn fail_next_write(&self, failure: MutationFailure<StorageFailure>) {
+        *self.fail_next_write.lock().unwrap() = Some(failure);
+    }
+
+    pub fn put(&self, bytes: &[u8]) {
+        *self.bytes.lock().unwrap() = Some(bytes.to_vec());
+    }
+
+    pub fn get(&self) -> Option<Vec<u8>> {
+        self.bytes.lock().unwrap().clone()
+    }
+}
+
+impl AutomationStoragePort for MemoryStorage {
+    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+        Ok(self.get().map_or(RawReadOutcome::Missing, RawReadOutcome::Bytes))
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        if let Some(failure) = self.fail_next_write.lock().unwrap().take() {
+            return Err(failure);
+        }
+        self.put(bytes);
+        Ok(())
+    }
+}
+
+/// How the engine answers the next staging request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageScript {
+    Ok,
+    /// The item is admitted but the receipt is lost.
+    LoseReceiptAdmitted,
+    /// The request never reached the engine and the receipt is lost.
+    LoseReceiptNotAdmitted,
+    Refuse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Item {
+    Pending(PromptDelivery),
+    Running(TurnId),
+    Finished(TurnOutcome),
+}
+
+/// A session inbox model: admitted items, the turns they started, and every call made.
+#[derive(Default)]
+pub(crate) struct ModelEngine {
+    items: Mutex<HashMap<MessageId, Item>>,
+    stage_script: Mutex<VecDeque<StageScript>>,
+    pub stages: Mutex<Vec<StageRequest>>,
+    pub steers: AtomicUsize,
+    pub cancels: AtomicUsize,
+    pub probes: AtomicUsize,
+    /// Turns that actually started: the number of executions.
+    pub executions: AtomicUsize,
+    unreachable_probes: AtomicUsize,
+    steer_ignored: AtomicBool,
+    steer_receipt_lost: AtomicBool,
+}
+
+impl ModelEngine {
+    pub fn script_stage(&self, script: StageScript) {
+        self.stage_script.lock().unwrap().push_back(script);
+    }
+
+    /// The next `count` probes get no answer.
+    pub fn unreachable_for(&self, count: usize) {
+        self.unreachable_probes.store(count, Ordering::SeqCst);
+    }
+
+    /// The next steer request is lost before it takes effect.
+    pub fn ignore_next_steer(&self) {
+        self.steer_ignored.store(true, Ordering::SeqCst);
+    }
+
+    /// The next steer takes effect but its receipt is lost.
+    pub fn lose_next_steer_receipt(&self) {
+        self.steer_receipt_lost.store(true, Ordering::SeqCst);
+    }
+
+    pub fn finish(&self, staged: &StagedPromptRef, outcome: TurnOutcome) {
+        self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(outcome));
+    }
+
+    pub fn calls(&self) -> (usize, usize, usize, usize) {
+        (
+            self.stages.lock().unwrap().len(),
+            self.steers.load(Ordering::SeqCst),
+            self.cancels.load(Ordering::SeqCst),
+            self.probes.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.stages.lock().unwrap().len()
+    }
+
+    pub fn execution_count(&self) -> usize {
+        self.executions.load(Ordering::SeqCst)
+    }
+}
+
+fn lost() -> MutationFailure<EngineRefusal> {
+    MutationFailure::Ambiguous { correlation_id: String::from("msg"), cause: AmbiguousCause::Timeout }
+}
+
+impl AutomationEnginePort for ModelEngine {
+    fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.stages.lock().unwrap().push(request.clone());
+        let script = self.stage_script.lock().unwrap().pop_front().unwrap_or(StageScript::Ok);
+        let admit = || {
+            self.items
+                .lock()
+                .unwrap()
+                .entry(request.staged.message_id.clone())
+                .or_insert(Item::Pending(request.delivery));
+        };
+        match script {
+            StageScript::Ok => {
+                admit();
+                Ok(())
+            }
+            StageScript::LoseReceiptAdmitted => {
+                admit();
+                Err(lost())
+            }
+            StageScript::LoseReceiptNotAdmitted => Err(lost()),
+            StageScript::Refuse => Err(MutationFailure::definite(EngineRefusal::Conflict)),
+        }
+    }
+
+    fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.steers.fetch_add(1, Ordering::SeqCst);
+        if self.steer_ignored.swap(false, Ordering::SeqCst) {
+            return Err(lost());
+        }
+        let mut items = self.items.lock().unwrap();
+        match items.get(&staged.message_id) {
+            Some(Item::Pending(_)) => {
+                // The engine takes a steered item at once and starts its turn.
+                let turn = TurnId::new(format!("turn_{}", staged.message_id)).unwrap();
+                items.insert(staged.message_id.clone(), Item::Running(turn));
+                self.executions.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(_) => {}
+            None => return Err(MutationFailure::definite(EngineRefusal::SessionNotFound)),
+        }
+        if self.steer_receipt_lost.swap(false, Ordering::SeqCst) { Err(lost()) } else { Ok(()) }
+    }
+
+    fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+        self.cancels.fetch_add(1, Ordering::SeqCst);
+        let mut items = self.items.lock().unwrap();
+        match items.get(&staged.message_id) {
+            Some(Item::Pending(_)) => {
+                items.remove(&staged.message_id);
+            }
+            Some(Item::Running(_)) => {
+                items.insert(staged.message_id.clone(), Item::Finished(TurnOutcome::Cancelled));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn probe(&self, staged: &StagedPromptRef) -> StagedProbe {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        if self.unreachable_probes.load(Ordering::SeqCst) > 0 {
+            self.unreachable_probes.fetch_sub(1, Ordering::SeqCst);
+            return StagedProbe::Unreachable { cause: AmbiguousCause::Transport };
+        }
+        match self.items.lock().unwrap().get(&staged.message_id) {
+            None => StagedProbe::Absent,
+            Some(Item::Pending(delivery)) => StagedProbe::Pending { delivery: *delivery },
+            Some(Item::Running(turn)) => StagedProbe::Running { turn: turn.clone() },
+            Some(Item::Finished(outcome)) => StagedProbe::Finished {
+                turn: TurnId::new(format!("turn_{}", staged.message_id)).unwrap(),
+                outcome: outcome.clone(),
+            },
+        }
+    }
+}
+
+/// Every port of one test.
+pub(crate) struct Harness {
+    pub storage: MemoryStorage,
+    pub engine: ModelEngine,
+    pub clock: ManualClock,
+    pub ids: SequentialIdMint,
+}
+
+impl Harness {
+    pub fn at(millis: i64) -> Self {
+        Self {
+            storage: MemoryStorage::default(),
+            engine: ModelEngine::default(),
+            clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
+            ids: SequentialIdMint::default(),
+        }
+    }
+
+    pub fn ctx(&self) -> AutomationContext<'_> {
+        AutomationContext { engine: &self.engine, storage: &self.storage, ids: &self.ids, clock: &self.clock }
+    }
+}
+
+pub(crate) fn automation(id: &str) -> AutomationId {
+    AutomationId::new(id).unwrap()
+}
+
+pub(crate) fn at(millis: i64) -> UtcTimestamp {
+    UtcTimestamp::from_epoch_millis(millis)
+}

@@ -1,0 +1,874 @@
+//! Preview domain behaviour: re-authorisation on every navigation and identity change, verified
+//! chunked reads, Office conversion bounds and cache, and the single native view per window.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Mutex;
+
+use codepuppy_contracts::entities::{
+    A11yNodeKey, AccountEpoch, ArtifactId, CanonicalDirectory, CloudJobId, EngineGeneration, McpAppViewId, MessageId,
+    OcclusionState, PartId, PreviewResourceRef, SurfaceMode, WebSurfaceProfile, WindowId, WorkspaceId,
+};
+use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
+
+use super::*;
+
+const WINDOW: WindowId = WindowId::new(1);
+
+#[derive(Clone)]
+struct Entry {
+    resource: PreviewResourceRef,
+    plan: ReadPlan,
+    location: Option<ResolvedLocation>,
+    /// The account that owns the resource; any other account is refused.
+    owner: Option<AccountEpoch>,
+}
+
+/// Adapter double: answers authorisation from a table and records every question it is asked.
+#[derive(Default)]
+struct Adapter {
+    entries: Mutex<Vec<Entry>>,
+    revoked: Mutex<Vec<PreviewResourceRef>>,
+    asked: Mutex<Vec<PreviewResourceRef>>,
+}
+
+impl Adapter {
+    fn serve(&self, entry: Entry) {
+        self.entries.lock().unwrap().push(entry);
+    }
+
+    fn revoke(&self, resource: &PreviewResourceRef) {
+        self.revoked.lock().unwrap().push(resource.clone());
+    }
+
+    fn restore(&self, resource: &PreviewResourceRef) {
+        self.revoked.lock().unwrap().retain(|revoked| revoked != resource);
+    }
+
+    fn take_asked(&self) -> Vec<PreviewResourceRef> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+impl Ports for Adapter {
+    fn authorise(&self, resource: &PreviewResourceRef, fence: &EpochFence) -> Result<AuthorisedResource, DomainError> {
+        self.asked.lock().unwrap().push(resource.clone());
+        if self.revoked.lock().unwrap().contains(resource) {
+            return Err(DomainError::NotAuthorised);
+        }
+        let entries = self.entries.lock().unwrap();
+        let entry = entries.iter().find(|entry| &entry.resource == resource).ok_or(DomainError::NotAuthorised)?;
+        if entry.owner.is_some_and(|owner| owner != fence.account_epoch) {
+            return Err(DomainError::NotAuthorised);
+        }
+        Ok(AuthorisedResource { fence: fence.clone(), location: entry.location.clone(), plan: entry.plan.clone() })
+    }
+}
+
+fn workspace() -> WorkspaceId {
+    WorkspaceId::new("ws_repo").unwrap()
+}
+
+fn root() -> CanonicalDirectory {
+    CanonicalDirectory::new("/Users/a/repo").unwrap()
+}
+
+fn file(path: &str) -> PreviewResourceRef {
+    PreviewResourceRef::WorkspaceFile { workspace_id: workspace(), relative_path: path.to_owned() }
+}
+
+fn artifact(job: &str, id: &str) -> PreviewResourceRef {
+    PreviewResourceRef::RunArtifact { job_id: CloudJobId::new(job).unwrap(), artifact_id: ArtifactId::new(id).unwrap() }
+}
+
+fn facts(name: &str) -> ContentFacts {
+    ContentFacts { name: name.to_owned(), ..ContentFacts::default() }
+}
+
+/// A recorded byte resource cut into `chunk` sized pieces, with every digest recorded.
+fn recorded(name: &str, bytes: &[u8], chunk: usize) -> (ReadPlan, Vec<Vec<u8>>) {
+    let chunks: Vec<Vec<u8>> = bytes.chunks(chunk).map(<[u8]>::to_vec).collect();
+    let integrity = ExpectedIntegrity {
+        total_bytes: Some(bytes.len() as u64),
+        final_digest: Some(Sha256Digest::hash_bytes(bytes)),
+        chunk_digests: chunks.iter().map(|piece| Sha256Digest::hash_bytes(piece)).collect(),
+    };
+    (ReadPlan::Bytes { facts: facts(name), integrity }, chunks)
+}
+
+fn serve_file(adapter: &Adapter, path: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
+    let (plan, chunks) = recorded(path, bytes, 4);
+    let real_path = format!("{}/{path}", root().as_str());
+    adapter.serve(Entry {
+        resource: file(path),
+        plan,
+        location: Some(ResolvedLocation { root: root(), real_path }),
+        owner: None,
+    });
+    chunks
+}
+
+fn serve_artifact(
+    adapter: &Adapter,
+    resource: &PreviewResourceRef,
+    name: &str,
+    bytes: &[u8],
+    owner: u64,
+) -> Vec<Vec<u8>> {
+    let (plan, chunks) = recorded(name, bytes, 4);
+    adapter.serve(Entry { resource: resource.clone(), plan, location: None, owner: Some(AccountEpoch::new(owner)) });
+    chunks
+}
+
+fn service() -> PreviewService {
+    PreviewService::new(AccountEpoch::new(1), EngineGeneration::new(1))
+}
+
+fn service_in_workspace(adapter: &Adapter) -> PreviewService {
+    let mut service = service();
+    service.apply(Command::WorkspaceChanged { window: WINDOW, workspace: Some(workspace()) }, adapter).unwrap();
+    service
+}
+
+fn fetch_of(outcome: &Outcome) -> (PreviewRequestId, ReadGrant) {
+    outcome
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Fetch { request, grant, .. } => Some((*request, grant.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no fetch in {outcome:?}"))
+}
+
+fn deliver(service: &mut PreviewService, adapter: &Adapter, request: PreviewRequestId, chunks: &[Vec<u8>]) -> Outcome {
+    for (index, bytes) in chunks.iter().enumerate() {
+        let command = Command::ChunkArrived { window: WINDOW, request, index: index as u32, bytes: bytes.clone() };
+        service.apply(command, adapter).unwrap();
+    }
+    service.apply(Command::FetchFinished { window: WINDOW, request }, adapter).unwrap()
+}
+
+fn open(service: &mut PreviewService, adapter: &Adapter, resource: PreviewResourceRef) -> Outcome {
+    service.apply(Command::Open { window: WINDOW, resource }, adapter).unwrap()
+}
+
+fn status(service: &PreviewService) -> PreviewStatus {
+    service.pane(WINDOW).unwrap().status
+}
+
+fn shown_text(service: &PreviewService) -> Option<String> {
+    match status(service) {
+        PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Text { text, .. }, .. }) => Some(text),
+        _ => None,
+    }
+}
+
+#[test]
+fn snapshot_starts_without_panes() {
+    assert!(service().snapshot().panes.is_empty());
+}
+
+#[test]
+fn back_and_forward_re_authorise_before_anything_is_shown() {
+    let adapter = Adapter::default();
+    let readme = serve_file(&adapter, "README.md", b"# Puppy\nhello");
+    let report = artifact("job_1", "art_job_1_0_aaaaaaaa");
+    let report_chunks = serve_artifact(&adapter, &report, "report.txt", b"quarterly", 1);
+    let mut service = service_in_workspace(&adapter);
+    adapter.take_asked();
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("README.md")));
+    deliver(&mut service, &adapter, request, &readme);
+    assert_eq!(shown_text(&service).as_deref(), Some("# Puppy\nhello"));
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    deliver(&mut service, &adapter, request, &report_chunks);
+    assert_eq!(adapter.take_asked(), [file("README.md"), report.clone()]);
+
+    let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(adapter.take_asked(), [file("README.md")], "going back asks again");
+    assert_eq!(fetch_of(&back).1.resource, file("README.md"));
+    assert!(
+        matches!(status(&service), PreviewStatus::Loading { .. }),
+        "nothing is shown before the bytes are read again"
+    );
+
+    adapter.revoke(&report);
+    service.apply(Command::Forward { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(adapter.take_asked(), std::slice::from_ref(&report));
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(service.apply(Command::Forward { window: WINDOW }, &adapter), Err(DomainError::NoHistory));
+
+    // Access granted again: re-authorising reloads the blocked entry.
+    adapter.restore(&report);
+    let again = service.apply(Command::Reauthorise, &adapter).unwrap();
+    assert_eq!(fetch_of(&again).1.resource, report);
+}
+
+#[test]
+fn an_account_switch_evicts_run_artifact_content_at_once() {
+    let adapter = Adapter::default();
+    let report = artifact("job_1", "art_job_1_0_aaaaaaaa");
+    let chunks = serve_artifact(&adapter, &report, "report.md", b"SECRET-QUARTERLY-NUMBERS", 1);
+    let mut service = service();
+
+    let (request, grant) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    assert_eq!(grant.fence.account_epoch, AccountEpoch::new(1));
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!(shown_text(&service).as_deref(), Some("SECRET-QUARTERLY-NUMBERS"));
+
+    let switched =
+        Command::FenceChanged { account_epoch: AccountEpoch::new(2), engine_generation: EngineGeneration::new(1) };
+    service.apply(switched, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+    assert!(!format!("{:?}", service.snapshot()).contains("SECRET"), "no content survives the switch");
+
+    // A read still in flight when the account changes is cancelled and its late chunks are ignored.
+    let other = artifact("job_2", "art_job_2_0_bbbbbbbb");
+    let other_chunks = serve_artifact(&adapter, &other, "notes.txt", b"later", 2);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, other));
+    let back =
+        Command::FenceChanged { account_epoch: AccountEpoch::new(3), engine_generation: EngineGeneration::new(1) };
+    let outcome = service.apply(back, &adapter).unwrap();
+    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+    deliver(&mut service, &adapter, request, &other_chunks);
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised, "stale answers show nothing");
+}
+
+#[test]
+fn tampered_chunks_and_content_are_rejected() {
+    let adapter = Adapter::default();
+    let report = artifact("job_1", "art_job_1_0_aaaaaaaa");
+    let chunks = serve_artifact(&adapter, &report, "report.txt", b"0123456789", 1);
+    let mut service = service();
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    service
+        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
+        .unwrap();
+    let tampered = Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: b"45X7".to_vec() };
+    let outcome = service.apply(tampered, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request }));
+    service.apply(Command::FetchFinished { window: WINDOW, request }, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch, "the mismatch is final");
+
+    // Only a final digest recorded: the whole content is checked when the read ends.
+    let whole = artifact("job_1", "art_job_1_1_cccccccc");
+    let integrity = ExpectedIntegrity {
+        total_bytes: Some(4),
+        final_digest: Some(Sha256Digest::hash_bytes(b"good")),
+        chunk_digests: Vec::new(),
+    };
+    adapter.serve(Entry {
+        resource: whole.clone(),
+        plan: ReadPlan::Bytes { facts: facts("a.txt"), integrity },
+        location: None,
+        owner: Some(AccountEpoch::new(1)),
+    });
+    let (request, _) = fetch_of(&open(&mut service, &adapter, whole));
+    deliver(&mut service, &adapter, request, &[b"evil".to_vec()]);
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+
+    // Chunks out of order are not reassembled.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report));
+    service
+        .apply(Command::ChunkArrived { window: WINDOW, request, index: 1, bytes: chunks[1].clone() }, &adapter)
+        .unwrap();
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+}
+
+#[test]
+fn content_without_a_recorded_digest_is_shown_as_unverified() {
+    let adapter = Adapter::default();
+    let log = artifact("job_9", "art_job_9_0_dddddddd");
+    let plan = ReadPlan::Bytes { facts: facts("build.txt"), integrity: ExpectedIntegrity::default() };
+    adapter.serve(Entry { resource: log.clone(), plan, location: None, owner: Some(AccountEpoch::new(1)) });
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, log));
+    deliver(&mut service, &adapter, request, &[b"ok".to_vec()]);
+    let PreviewStatus::Ready(ready) = status(&service) else { panic!("not ready") };
+    assert_eq!(ready.content.unwrap().status, IntegrityStatus::Unverified);
+}
+
+#[test]
+fn reopening_a_run_artifact_only_reads_it_again() {
+    let adapter = Adapter::default();
+    let report = artifact("job_1", "art_job_1_0_aaaaaaaa");
+    let chunks = serve_artifact(&adapter, &report, "report.txt", b"result", 1);
+    let notes = serve_file(&adapter, "notes.md", b"notes");
+    let mut service = service_in_workspace(&adapter);
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    deliver(&mut service, &adapter, request, &chunks);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("notes.md")));
+    deliver(&mut service, &adapter, request, &notes);
+    adapter.take_asked();
+
+    let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(adapter.take_asked(), std::slice::from_ref(&report), "the adapter is only asked for access");
+    assert_eq!(back.effects.len(), 1, "a read-only fetch is the only work: {back:?}");
+    let (request, grant) = fetch_of(&back);
+    assert_eq!(grant.resource, report);
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!(shown_text(&service).as_deref(), Some("result"));
+}
+
+#[test]
+fn workspace_paths_cannot_leave_the_workspace() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    adapter.take_asked();
+    for spelling in ["../secrets.env", "src/../../etc/passwd", "/etc/passwd", "C:\\Windows\\win.ini", "a//b", "./a", ""]
+    {
+        open(&mut service, &adapter, file(spelling));
+        assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised, "{spelling:?}");
+    }
+    assert!(adapter.take_asked().is_empty(), "escaping spellings are refused before any adapter is asked");
+
+    // A link inside the workspace that resolves outside it.
+    let (plan, _) = recorded("link.txt", b"outside", 4);
+    let escaped = ResolvedLocation { root: root(), real_path: String::from("/Users/a/elsewhere/key.txt") };
+    adapter.serve(Entry { resource: file("link.txt"), plan: plan.clone(), location: Some(escaped), owner: None });
+    let outcome = open(&mut service, &adapter, file("link.txt"));
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+    assert!(outcome.effects.iter().all(|effect| !matches!(effect, Effect::Fetch { .. })));
+    // A sibling directory sharing the root's prefix is outside too.
+    let sibling = ResolvedLocation { root: root(), real_path: String::from("/Users/a/repo-other/key.txt") };
+    adapter.serve(Entry { resource: file("sibling.txt"), plan, location: Some(sibling), owner: None });
+    open(&mut service, &adapter, file("sibling.txt"));
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+
+    // A file of another workspace than the window's is refused.
+    let foreign = PreviewResourceRef::WorkspaceFile {
+        workspace_id: WorkspaceId::new("ws_other").unwrap(),
+        relative_path: String::from("main.rs"),
+    };
+    open(&mut service, &adapter, foreign);
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+}
+
+#[test]
+fn switching_workspace_re_authorises_the_open_file() {
+    let adapter = Adapter::default();
+    let chunks = serve_file(&adapter, "main.rs", b"fn main() {}");
+    let mut service = service_in_workspace(&adapter);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("main.rs")));
+    deliver(&mut service, &adapter, request, &chunks);
+    assert_eq!(shown_text(&service).as_deref(), Some("fn main() {}"));
+    let other = Command::WorkspaceChanged { window: WINDOW, workspace: Some(WorkspaceId::new("ws_other").unwrap()) };
+    service.apply(other, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+}
+
+#[test]
+fn a_new_entry_supersedes_the_read_in_flight() {
+    let adapter = Adapter::default();
+    let first = serve_file(&adapter, "a.txt", b"first");
+    let second = serve_file(&adapter, "b.txt", b"second");
+    let mut service = service_in_workspace(&adapter);
+    let (stale, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let outcome = open(&mut service, &adapter, file("b.txt"));
+    assert!(outcome.effects.contains(&Effect::CancelFetch { window: WINDOW, request: stale }));
+    let (request, _) = fetch_of(&outcome);
+    deliver(&mut service, &adapter, stale, &first);
+    assert!(matches!(status(&service), PreviewStatus::Loading { .. }));
+    deliver(&mut service, &adapter, request, &second);
+    assert_eq!(shown_text(&service).as_deref(), Some("second"));
+    let pane = service.pane(WINDOW).unwrap();
+    assert_eq!(pane.history.len(), 2);
+    assert!(pane.can_go_back() && !pane.can_go_forward());
+}
+
+#[test]
+fn loading_reports_chunk_progress() {
+    let adapter = Adapter::default();
+    let chunks = serve_file(&adapter, "big.txt", b"0123456789abcdef");
+    let mut service = service_in_workspace(&adapter);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("big.txt")));
+    service
+        .apply(Command::ChunkArrived { window: WINDOW, request, index: 0, bytes: chunks[0].clone() }, &adapter)
+        .unwrap();
+    let PreviewStatus::Loading { progress, .. } = status(&service) else { panic!("not loading") };
+    assert_eq!((progress.received_bytes, progress.total_bytes, progress.chunks), (4, Some(16), 1));
+    assert_eq!(progress.percent(), Some(25));
+}
+
+fn office_document(adapter: &Adapter, resource: &PreviewResourceRef, bytes: &[u8]) -> Vec<Vec<u8>> {
+    serve_artifact(adapter, resource, "plan.docx", bytes, 1)
+}
+
+fn page(index: u32) -> RenderedPage {
+    RenderedPage { index, width: 816, height: 1056, image_digest: Sha256Digest::hash_bytes(&index.to_be_bytes()) }
+}
+
+fn conversion_of(outcome: &Outcome) -> OfficeConversionJob {
+    outcome
+        .effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::ConvertOffice(job) => Some(job.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no conversion in {outcome:?}"))
+}
+
+#[test]
+fn office_pages_are_cached_by_their_verified_digest() {
+    let adapter = Adapter::default();
+    let plan = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = office_document(&adapter, &plan, b"PK\x03\x04docx-bytes");
+    let notes = serve_file(&adapter, "notes.md", b"n");
+    let mut service = service_in_workspace(&adapter);
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, plan.clone()));
+    let job = conversion_of(&deliver(&mut service, &adapter, request, &chunks));
+    assert_eq!(job.source_digest, Sha256Digest::hash_bytes(b"PK\x03\x04docx-bytes"));
+    assert_eq!(job.format, OfficeFormat::Docx);
+    assert_eq!(
+        status(&service),
+        PreviewStatus::Converting { request: job.request, format: OfficeFormat::Docx, pages_ready: 0 }
+    );
+    let first = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: job.source_digest,
+        pages: vec![page(0)],
+        advisories: vec![OfficeAdvisory::FontsSubstituted],
+        finished: false,
+    };
+    service.apply(first, &adapter).unwrap();
+    assert!(matches!(status(&service), PreviewStatus::Converting { pages_ready: 1, .. }));
+    let last = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: job.source_digest,
+        pages: vec![page(1)],
+        advisories: Vec::new(),
+        finished: true,
+    };
+    service.apply(last, &adapter).unwrap();
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(rendition), .. }) = status(&service) else {
+        panic!("not ready")
+    };
+    assert_eq!(rendition.pages, [page(0), page(1)]);
+    assert_eq!(rendition.advisories, [OfficeAdvisory::FontsSubstituted]);
+    assert_eq!(service.cached_renditions(), 1);
+
+    // Reopening the unchanged document reuses its pages: no read, no conversion.
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("notes.md")));
+    deliver(&mut service, &adapter, request, &notes);
+    let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert!(back.effects.is_empty(), "{back:?}");
+    assert!(matches!(status(&service), PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(_), .. })));
+}
+
+#[test]
+fn office_conversion_is_bounded_checked_and_cancellable() {
+    let adapter = Adapter::default();
+    let deck = artifact("job_1", "art_job_1_0_ffffffff");
+    let chunks = office_document(&adapter, &deck, b"deck");
+    let limits = OfficeLimits { max_pages: 2, ..OfficeLimits::default() };
+    let mut service = PreviewService::with_office_limits(AccountEpoch::new(1), EngineGeneration::new(1), limits);
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, deck.clone()));
+    let job = conversion_of(&deliver(&mut service, &adapter, request, &chunks));
+    let three = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: job.source_digest,
+        pages: vec![page(0), page(1), page(2)],
+        advisories: Vec::new(),
+        finished: false,
+    };
+    let outcome = service.apply(three, &adapter).unwrap();
+    assert!(job.cancel.is_cancelled(), "the converter is told to stop at the page bound");
+    assert!(outcome.effects.contains(&Effect::CancelConversion { window: WINDOW, request: job.request }));
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Office(rendition), .. }) = status(&service) else {
+        panic!("not ready")
+    };
+    assert_eq!(rendition.pages.len(), 2);
+    assert_eq!(rendition.advisories, [OfficeAdvisory::PagesTruncated { shown: 2 }]);
+
+    // Pages rendered from other bytes than the verified source are refused.
+    let other = artifact("job_1", "art_job_1_1_abababab");
+    let chunks = office_document(&adapter, &other, b"other-deck");
+    let (request, _) = fetch_of(&open(&mut service, &adapter, other.clone()));
+    let job = conversion_of(&deliver(&mut service, &adapter, request, &chunks));
+    let forged = Command::OfficePagesArrived {
+        window: WINDOW,
+        request: job.request,
+        source_digest: Sha256Digest::hash_bytes(b"forged"),
+        pages: vec![page(0)],
+        advisories: Vec::new(),
+        finished: true,
+    };
+    service.apply(forged, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::IntegrityMismatch);
+    assert!(job.cancel.is_cancelled());
+
+    // Leaving a document mid-conversion cancels its job.
+    let third = artifact("job_1", "art_job_1_2_cdcdcdcd");
+    let chunks = office_document(&adapter, &third, b"third-deck");
+    let (request, _) = fetch_of(&open(&mut service, &adapter, third));
+    let job = conversion_of(&deliver(&mut service, &adapter, request, &chunks));
+    let outcome = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+    assert!(job.cancel.is_cancelled());
+    assert!(outcome.effects.contains(&Effect::CancelConversion { window: WINDOW, request: job.request }));
+}
+
+fn html_report(adapter: &Adapter) -> (PreviewResourceRef, Vec<Vec<u8>>) {
+    let report = artifact("job_1", "art_job_1_0_12121212");
+    let chunks = serve_artifact(adapter, &report, "report.html", b"<h1>report</h1>", 1);
+    (report, chunks)
+}
+
+fn bounds() -> NativeBounds {
+    NativeBounds { x: 640, y: 48, width: 480, height: 600 }
+}
+
+fn shown_native(outcome: &Outcome) -> Option<ActiveNativePlacement> {
+    outcome.effects.iter().find_map(|effect| match effect {
+        Effect::ShowNative { placement, .. } => Some(placement.clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn covering_window_ui_hides_the_native_view_and_restores_focus() {
+    let adapter = Adapter::default();
+    let (report, chunks) = html_report(&adapter);
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    deliver(&mut service, &adapter, request, &chunks);
+
+    let placed = service
+        .apply(Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() }, &adapter)
+        .unwrap();
+    let placement = shown_native(&placed).unwrap();
+    assert_eq!(placement.profile, WebSurfaceProfile::HtmlPreviewSandbox);
+    assert_eq!(
+        placement.target,
+        NativeTarget::Document { resource: report, digest: Sha256Digest::hash_bytes(b"<h1>report</h1>") }
+    );
+
+    let focus = A11yNodeKey::new("workspace/preview-surface").unwrap();
+    let modal = Command::OpenOverlay { window: WINDOW, overlay: OverlayKind::Modal, focus: Some(focus.clone()) };
+    assert_eq!(service.apply(modal, &adapter).unwrap().effects, [Effect::HideNative { window: WINDOW }]);
+    assert_eq!(service.pane(WINDOW).unwrap().native.occlusion, OcclusionState::Occluded);
+    let palette = Command::OpenOverlay { window: WINDOW, overlay: OverlayKind::CommandPalette, focus: None };
+    assert!(service.apply(palette, &adapter).unwrap().effects.is_empty());
+    let closed = service
+        .apply(Command::CloseOverlay { window: WINDOW, overlay: OverlayKind::CommandPalette }, &adapter)
+        .unwrap();
+    assert!(closed.effects.is_empty() && closed.restore_focus.is_none(), "still covered by the modal");
+    let closed =
+        service.apply(Command::CloseOverlay { window: WINDOW, overlay: OverlayKind::Modal }, &adapter).unwrap();
+    assert_eq!(shown_native(&closed), Some(placement.clone()));
+    assert_eq!(closed.restore_focus, Some(focus.clone()));
+
+    let settings = Command::SetMode { window: WINDOW, mode: SurfaceMode::Settings, focus: Some(focus.clone()) };
+    assert_eq!(service.apply(settings, &adapter).unwrap().effects, [Effect::HideNative { window: WINDOW }]);
+    assert_eq!(service.pane(WINDOW).unwrap().native.occlusion, OcclusionState::Hidden);
+    let chat =
+        service.apply(Command::SetMode { window: WINDOW, mode: SurfaceMode::Chat, focus: None }, &adapter).unwrap();
+    assert_eq!(shown_native(&chat), Some(placement));
+    assert_eq!(chat.restore_focus, Some(focus));
+
+    let minimized = service.apply(Command::SetMinimized { window: WINDOW, minimized: true }, &adapter).unwrap();
+    assert_eq!(minimized.effects, [Effect::HideNative { window: WINDOW }]);
+    let closed = service.apply(Command::CloseWindow { window: WINDOW }, &adapter).unwrap();
+    assert!(closed.effects.is_empty(), "already hidden");
+    assert!(service.pane(WINDOW).is_none());
+}
+
+#[test]
+fn losing_access_takes_the_native_view_down_in_the_same_command() {
+    let adapter = Adapter::default();
+    let (report, chunks) = html_report(&adapter);
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, report.clone()));
+    deliver(&mut service, &adapter, request, &chunks);
+    service
+        .apply(Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() }, &adapter)
+        .unwrap();
+
+    adapter.revoke(&report);
+    let outcome = service.apply(Command::Reauthorise, &adapter).unwrap();
+    assert_eq!(outcome.effects, [Effect::HideNative { window: WINDOW }]);
+    let pane = service.pane(WINDOW).unwrap();
+    assert_eq!(pane.status, PreviewStatus::BlockedNotAuthorised);
+    assert!(pane.native.placement.is_none());
+    // The layout asking to place it again places nothing.
+    let again = service
+        .apply(Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() }, &adapter)
+        .unwrap();
+    assert!(again.effects.is_empty());
+}
+
+#[test]
+fn an_mcp_app_view_is_live_in_its_own_sandbox() {
+    let adapter = Adapter::default();
+    let view_id = McpAppViewId::new("view_calendar").unwrap();
+    let resource = PreviewResourceRef::McpAppView { view_id: view_id.clone() };
+    adapter.serve(Entry {
+        resource: resource.clone(),
+        plan: ReadPlan::McpApp { view_id: view_id.clone() },
+        location: None,
+        owner: None,
+    });
+    let mut service = service();
+    let opened = open(&mut service, &adapter, resource.clone());
+    assert!(opened.effects.is_empty(), "a live view reads nothing");
+    let placed = service
+        .apply(Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() }, &adapter)
+        .unwrap();
+    let placement = shown_native(&placed).unwrap();
+    assert_eq!(placement.profile, WebSurfaceProfile::McpAppSandbox);
+    assert_eq!(placement.target, NativeTarget::McpApp { view_id: view_id.clone() });
+
+    // An adapter answering for another view is refused.
+    let wrong = McpAppViewId::new("view_other").unwrap();
+    let mismatched = PreviewResourceRef::McpAppView { view_id: wrong.clone() };
+    adapter.serve(Entry {
+        resource: mismatched.clone(),
+        plan: ReadPlan::McpApp { view_id },
+        location: None,
+        owner: None,
+    });
+    let outcome = open(&mut service, &adapter, mismatched);
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(outcome.effects, [Effect::HideNative { window: WINDOW }]);
+}
+
+#[test]
+fn rich_blocks_render_in_the_networkless_preview_sandbox() {
+    let adapter = Adapter::default();
+    let block = PreviewResourceRef::RichBlock {
+        message_id: MessageId::new("msg_1").unwrap(),
+        part_id: PartId::new("prt_1").unwrap(),
+    };
+    let source = b"graph TD; A-->B";
+    let integrity = ExpectedIntegrity {
+        total_bytes: Some(source.len() as u64),
+        final_digest: Some(Sha256Digest::hash_bytes(source)),
+        chunk_digests: Vec::new(),
+    };
+    adapter.serve(Entry {
+        resource: block.clone(),
+        plan: ReadPlan::RichBlock { kind: RichBlockKind::Mermaid, integrity },
+        location: None,
+        owner: None,
+    });
+    let mut service = service();
+    let (request, _) = fetch_of(&open(&mut service, &adapter, block));
+    deliver(&mut service, &adapter, request, &[source.to_vec()]);
+    let PreviewStatus::Ready(ready) = status(&service) else { panic!("not ready") };
+    assert_eq!(ready.kind, ContentKind::RichBlock { kind: RichBlockKind::Mermaid });
+    assert!(matches!(ready.body, PreviewBody::Web { profile: WebSurfaceProfile::HtmlPreviewSandbox, .. }));
+}
+
+#[test]
+fn text_is_capped_at_a_character_boundary_and_binary_is_not_text() {
+    let adapter = Adapter::default();
+    let mut long = vec![b'a'; MAX_TEXT_PREVIEW_BYTES - 1];
+    long.extend_from_slice("é tail".as_bytes());
+    let (plan, _) = recorded("long.txt", &long, long.len());
+    let real_path = format!("{}/long.txt", root().as_str());
+    adapter.serve(Entry {
+        resource: file("long.txt"),
+        plan,
+        location: Some(ResolvedLocation { root: root(), real_path }),
+        owner: None,
+    });
+    let binary = serve_file(&adapter, "data.txt", b"ab\0cd");
+    let mut service = service_in_workspace(&adapter);
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("long.txt")));
+    deliver(&mut service, &adapter, request, &[long.clone()]);
+    let PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Text { text, truncated }, content, .. }) =
+        status(&service)
+    else {
+        panic!("not ready")
+    };
+    assert!(truncated);
+    assert_eq!(text.len(), MAX_TEXT_PREVIEW_BYTES - 1);
+    assert_eq!(content.unwrap().byte_len, long.len() as u64, "every byte is still verified");
+
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("data.txt")));
+    deliver(&mut service, &adapter, request, &binary);
+    assert_eq!(status(&service), PreviewStatus::Unsupported);
+}
+
+#[test]
+fn oversized_and_unknown_resources_are_not_read() {
+    let adapter = Adapter::default();
+    let huge = artifact("job_1", "art_job_1_0_99999999");
+    let integrity = ExpectedIntegrity { total_bytes: Some(MAX_PREVIEW_BYTES + 1), ..ExpectedIntegrity::default() };
+    adapter.serve(Entry {
+        resource: huge.clone(),
+        plan: ReadPlan::Bytes { facts: facts("dump.txt"), integrity },
+        location: None,
+        owner: Some(AccountEpoch::new(1)),
+    });
+    let opaque = artifact("job_1", "art_job_1_1_88888888");
+    adapter.serve(Entry {
+        resource: opaque.clone(),
+        plan: ReadPlan::Bytes { facts: facts("blob.bin"), integrity: ExpectedIntegrity::default() },
+        location: None,
+        owner: Some(AccountEpoch::new(1)),
+    });
+    let mut service = service();
+    assert!(open(&mut service, &adapter, huge).effects.is_empty());
+    assert_eq!(status(&service), PreviewStatus::Failed(PreviewFailure::TooLarge));
+    assert!(open(&mut service, &adapter, opaque).effects.is_empty());
+    assert_eq!(status(&service), PreviewStatus::Unsupported);
+}
+
+#[test]
+fn cancel_and_close_stop_the_read() {
+    let adapter = Adapter::default();
+    serve_file(&adapter, "a.txt", b"abc");
+    let mut service = service_in_workspace(&adapter);
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let cancelled = service.apply(Command::Cancel { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(cancelled.effects, [Effect::CancelFetch { window: WINDOW, request }]);
+    assert_eq!(status(&service), PreviewStatus::Failed(PreviewFailure::Cancelled));
+    let (request, _) = fetch_of(&open(&mut service, &adapter, file("a.txt")));
+    let closed = service.apply(Command::Close { window: WINDOW }, &adapter).unwrap();
+    assert_eq!(closed.effects, [Effect::CancelFetch { window: WINDOW, request }]);
+    let pane = service.pane(WINDOW).unwrap();
+    assert!(pane.history.is_empty() && pane.status == PreviewStatus::Empty);
+    assert_eq!(service.apply(Command::Back { window: WINDOW }, &adapter), Err(DomainError::NoHistory));
+}
+
+#[test]
+fn history_keeps_every_entry_and_each_step_back_is_authorised_again() {
+    const ENTRIES: usize = 100;
+    let adapter = Adapter::default();
+    for index in 0..ENTRIES {
+        serve_file(&adapter, &format!("f{index}.txt"), b"x");
+    }
+    let mut service = service_in_workspace(&adapter);
+    for index in 0..ENTRIES {
+        open(&mut service, &adapter, file(&format!("f{index}.txt")));
+    }
+    let pane = service.pane(WINDOW).unwrap();
+    assert_eq!(pane.history.len(), ENTRIES, "no entry is forgotten");
+    assert_eq!(pane.history[0].resource, file("f0.txt"));
+    assert_eq!(pane.cursor, Some(ENTRIES - 1));
+    adapter.take_asked();
+
+    for index in (0..ENTRIES - 1).rev() {
+        let back = service.apply(Command::Back { window: WINDOW }, &adapter).unwrap();
+        let entry = file(&format!("f{index}.txt"));
+        assert_eq!(adapter.take_asked(), std::slice::from_ref(&entry), "step back to {index} asks again");
+        assert_eq!(fetch_of(&back).1.resource, entry);
+    }
+    assert_eq!(service.pane(WINDOW).unwrap().cursor, Some(0));
+    assert!(matches!(status(&service), PreviewStatus::Loading { .. }), "the first entry is read again");
+    assert_eq!(service.apply(Command::Back { window: WINDOW }, &adapter), Err(DomainError::NoHistory));
+
+    // The oldest entry is still refused once its access is gone.
+    adapter.revoke(&file("f0.txt"));
+    service.apply(Command::Reauthorise, &adapter).unwrap();
+    assert_eq!(status(&service), PreviewStatus::BlockedNotAuthorised);
+}
+
+#[test]
+fn classification_trusts_detection_over_claims_and_names() {
+    let with = |name: &str, claimed: Option<&str>, detected: Option<&str>| {
+        classify(&ContentFacts {
+            name: name.to_owned(),
+            claimed_media_type: claimed.map(str::to_owned),
+            detected_media_type: detected.map(str::to_owned),
+        })
+    };
+    assert_eq!(with("evil.html", Some("text/html"), Some("text/plain")), Some(ContentKind::PlainCodeOrDiff));
+    assert_eq!(with("x.bin", None, Some("text/html; charset=utf-8")), Some(ContentKind::SandboxedHtml));
+    assert_eq!(
+        with("x", Some("text/html-evil"), None),
+        Some(ContentKind::PlainCodeOrDiff),
+        "a look-alike is never HTML"
+    );
+    assert_eq!(with("x.html", Some("application/x-unknown"), None), Some(ContentKind::SandboxedHtml));
+    assert_eq!(with("REPORT.HTM", None, None), Some(ContentKind::SandboxedHtml));
+    assert_eq!(with("a.pptx", None, None), Some(ContentKind::OfficeDocument { format: OfficeFormat::Pptx }));
+    assert_eq!(
+        with("a.pdf", Some("application/pdf"), None),
+        Some(ContentKind::OfficeDocument { format: OfficeFormat::Pdf })
+    );
+    assert_eq!(with("notes.md", None, None), Some(ContentKind::MarkdownDoc));
+    assert_eq!(with("src/main.rs", None, None), Some(ContentKind::PlainCodeOrDiff));
+    assert_eq!(with(".hidden", None, None), None);
+    assert_eq!(ContentKind::SandboxedHtml.carrier(), Carrier::Web(WebSurfaceProfile::HtmlPreviewSandbox));
+    assert_eq!(
+        ContentKind::RichBlock { kind: RichBlockKind::Chart }.carrier(),
+        Carrier::Web(WebSurfaceProfile::HtmlPreviewSandbox)
+    );
+    assert_eq!(ContentKind::McpInteractiveApp.carrier(), Carrier::Web(WebSurfaceProfile::McpAppSandbox));
+    assert_eq!(ContentKind::OfficeDocument { format: OfficeFormat::Xlsx }.carrier(), Carrier::OfficePages);
+    assert_eq!(ContentKind::ImageMedia.carrier(), Carrier::Native);
+}
+
+#[test]
+fn each_window_holds_at_most_one_native_view() {
+    let fence = EpochFence {
+        account_epoch: AccountEpoch::new(1),
+        engine_generation: EngineGeneration::new(1),
+        workspace_id: None,
+    };
+    let html = |id: &str| ActiveNativePlacement {
+        profile: WebSurfaceProfile::HtmlPreviewSandbox,
+        target: NativeTarget::Document {
+            resource: artifact("job_1", id),
+            digest: Sha256Digest::hash_bytes(id.as_bytes()),
+        },
+        mode: SurfaceMode::Chat,
+        bounds: bounds(),
+        fence: fence.clone(),
+    };
+    let mut coordinator = NativePlacementCoordinator::default();
+    coordinator.place(WINDOW, html("art_job_1_0_00000001")).unwrap();
+    let view = coordinator.place(WINDOW, html("art_job_1_1_00000002")).unwrap();
+    assert_eq!(view.placement, Some(html("art_job_1_1_00000002")), "the second replaces the first");
+    let other = WindowId::new(2);
+    coordinator.place(other, html("art_job_1_0_00000001")).unwrap();
+    assert!(coordinator.view(WINDOW).is_visible() && coordinator.view(other).is_visible());
+    coordinator.open_overlay(other, OverlayKind::Popover, None);
+    assert!(coordinator.view(WINDOW).is_visible(), "an overlay in one window leaves the other alone");
+
+    let wallet = ActiveNativePlacement { profile: WebSurfaceProfile::WalletSession, ..html("art_job_1_0_00000001") };
+    assert_eq!(coordinator.place(WINDOW, wallet), Err(DomainError::UnsupportedProfile));
+    let crossed = ActiveNativePlacement { profile: WebSurfaceProfile::McpAppSandbox, ..html("art_job_1_0_00000001") };
+    assert_eq!(coordinator.place(WINDOW, crossed), Err(DomainError::UnsupportedProfile));
+}
+
+#[test]
+fn relative_paths_and_containment() {
+    assert!(WorkspaceRelativePath::parse("src/main.rs").is_ok());
+    assert_eq!(WorkspaceRelativePath::parse("src\\lib.rs").unwrap().as_str(), "src/lib.rs");
+    for bad in ["", "..", "a/../b", "/abs", "C:/x", "a\nb", "a/"] {
+        assert_eq!(WorkspaceRelativePath::parse(bad), Err(DomainError::NotAuthorised), "{bad:?}");
+    }
+    assert!(lies_within(&root(), "/Users/a/repo/src/main.rs"));
+    assert!(!lies_within(&root(), "/Users/a/repo"));
+    assert!(!lies_within(&root(), "/Users/a/repository/x"));
+    assert!(!lies_within(&root(), "/Users/a/repo/../b"));
+    assert!(lies_within(&CanonicalDirectory::new("/").unwrap(), "/etc/hosts"));
+}
+
+#[test]
+fn verifier_bounds_declared_and_hard_sizes() {
+    let declared = ExpectedIntegrity { total_bytes: Some(3), ..ExpectedIntegrity::default() };
+    let mut verifier = IntegrityVerifier::new(declared, MAX_PREVIEW_BYTES).unwrap();
+    assert_eq!(verifier.accept(0, b"abcd"), Err(DomainError::IntegrityMismatch));
+    let short = ExpectedIntegrity { total_bytes: Some(3), ..ExpectedIntegrity::default() };
+    let mut verifier = IntegrityVerifier::new(short, MAX_PREVIEW_BYTES).unwrap();
+    verifier.accept(0, b"ab").unwrap();
+    assert_eq!(verifier.finish(), Err(DomainError::IntegrityMismatch));
+    let mut capped = IntegrityVerifier::new(ExpectedIntegrity::default(), 4).unwrap();
+    assert_eq!(capped.accept(0, b"12345"), Err(DomainError::TooLarge));
+    let too_big = ExpectedIntegrity { total_bytes: Some(10), ..ExpectedIntegrity::default() };
+    assert!(matches!(IntegrityVerifier::new(too_big, 4), Err(DomainError::TooLarge)));
+}

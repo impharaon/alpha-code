@@ -6,6 +6,7 @@ pub mod clock;
 pub mod crypto;
 pub mod data_root;
 pub mod fence;
+pub mod fs_identity;
 pub mod hardening;
 pub mod proxy;
 pub mod release_manifest;
@@ -21,6 +22,7 @@ pub use fence::{
     CompiledSeatbeltProfile, FenceCompileError, FencePolicySpec, FenceTarget, SeatbeltCommand, WindowsFenceInput,
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
+pub use fs_identity::{ContainedFile, DirectoryIdentity, contained_file, directory_identity};
 pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,

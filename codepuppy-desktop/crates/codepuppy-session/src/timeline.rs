@@ -1,0 +1,784 @@
+//! Session timeline projection (writer `message-projection`, AC-08, AC-06).
+//!
+//! The timeline is a projection of what the engine reports: live events and history snapshots.
+//! Messages and parts are keyed by id, so a message is shown once however often it is reported.
+//! Every event carries the engine generation and a sequence number; within a generation a part
+//! keeps the sequence of its last write and an older event for it is dropped. An event of an older
+//! generation is dropped.
+//!
+//! Reconnecting is snapshot-first: after the stream drops, live events are buffered until a
+//! history snapshot arrives. The snapshot is the base; buffered events newer than the snapshot are
+//! applied on top and older ones are dropped (the snapshot already contains them).
+//!
+//! Within one generation sequences only move forward. A snapshot older than live events the
+//! timeline already applied adds the history it lacks, but never rolls back what those newer
+//! events wrote: the execution status, a dequeued or newly queued inbox item, a removed message or
+//! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{
+    EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
+};
+
+use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
+use crate::media_prefetch::{AttachmentClass, classify_attachment};
+use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
+
+/// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
+/// and another one is needed.
+pub const MAX_BUFFERED_EVENTS: usize = 2048;
+
+/// Position of an event in the engine's stream of one generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EventSeq(u64);
+
+impl EventSeq {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MessageRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextPart {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasoningPart {
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallPart {
+    pub display: ToolDisplaySnapshotV1,
+}
+
+/// A file a message carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentPart {
+    pub mime: String,
+    pub url: String,
+    pub filename: Option<String>,
+}
+
+impl AttachmentPart {
+    pub fn class(&self) -> AttachmentClass {
+        classify_attachment(self.filename.as_deref().unwrap_or(&self.url), &self.mime)
+    }
+}
+
+/// A produced file the user can reopen in the preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactReceiptPart {
+    pub label: String,
+    pub preview: PreviewResourceRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionSummaryPart {
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnErrorPart {
+    pub message: String,
+}
+
+/// A part as the timeline keeps it. Tool calls are host-checked cards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartContent {
+    Text(TextPart),
+    Reasoning(ReasoningPart),
+    ToolCall(ToolCallPart),
+    Attachment(AttachmentPart),
+    ArtifactReceipt(ArtifactReceiptPart),
+    CompactionSummary(CompactionSummaryPart),
+    TurnError(TurnErrorPart),
+}
+
+/// A part as the engine reports it. A tool call is only a claim until the host checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartPayload {
+    Text(TextPart),
+    Reasoning(ReasoningPart),
+    ToolCall(ReportedToolCall),
+    Attachment(AttachmentPart),
+    ArtifactReceipt(ArtifactReceiptPart),
+    CompactionSummary(CompactionSummaryPart),
+    TurnError(TurnErrorPart),
+}
+
+impl PartPayload {
+    fn into_content(self, trusted: &TrustedBindingSet) -> PartContent {
+        match self {
+            Self::Text(part) => PartContent::Text(part),
+            Self::Reasoning(part) => PartContent::Reasoning(part),
+            Self::ToolCall(report) => {
+                PartContent::ToolCall(ToolCallPart { display: ToolDisplaySnapshotV1::from_report(report, trusted) })
+            }
+            Self::Attachment(part) => PartContent::Attachment(part),
+            Self::ArtifactReceipt(part) => PartContent::ArtifactReceipt(part),
+            Self::CompactionSummary(part) => PartContent::CompactionSummary(part),
+            Self::TurnError(part) => PartContent::TurnError(part),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelinePart {
+    pub id: PartId,
+    /// Sequence of the last write of this part, in the timeline's generation.
+    pub seq: EventSeq,
+    pub content: PartContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineMessage {
+    pub id: MessageId,
+    pub role: MessageRole,
+    pub turn_id: Option<TurnId>,
+    /// Sequence at which the message was first reported, in the timeline's generation.
+    pub seq: EventSeq,
+    pub parts: Vec<TimelinePart>,
+}
+
+/// Whether the session runs a turn, as far as the desktop knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionStatus {
+    Idle,
+    Running {
+        turn_id: Option<TurnId>,
+    },
+    /// A stop was requested; the engine has not reported the turn's end yet.
+    Stopping,
+    /// The stream is down. `pending_reconcile` while a history snapshot is still needed.
+    Disconnected {
+        pending_reconcile: bool,
+    },
+}
+
+/// One change reported on the live stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimelineEvent {
+    MessageStarted { message_id: MessageId, role: MessageRole, turn_id: Option<TurnId> },
+    PartUpserted { message_id: MessageId, part_id: PartId, part: PartPayload },
+    TextDelta { message_id: MessageId, part_id: PartId, delta: String },
+    PartRemoved { message_id: MessageId, part_id: PartId },
+    MessageRemoved { message_id: MessageId },
+    ExecutionStarted { turn_id: Option<TurnId> },
+    ExecutionIdle,
+    ExecutionInterrupted,
+    Inbox(InboxEvent),
+}
+
+/// A live event with its place in the stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveEvent {
+    pub generation: EngineGeneration,
+    pub seq: EventSeq,
+    pub event: TimelineEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPart {
+    pub id: PartId,
+    pub payload: PartPayload,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryMessage {
+    pub id: MessageId,
+    pub role: MessageRole,
+    pub turn_id: Option<TurnId>,
+    pub parts: Vec<HistoryPart>,
+}
+
+/// Whether the session ran a turn when the snapshot was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryExecution {
+    Idle,
+    Running { turn_id: Option<TurnId> },
+}
+
+/// The engine's history of one session as of `seq` in `generation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistorySnapshot {
+    pub generation: EngineGeneration,
+    pub seq: EventSeq,
+    pub messages: Vec<HistoryMessage>,
+    pub execution: HistoryExecution,
+    pub inbox: Vec<QueuedPrompt>,
+}
+
+/// What happened to one live event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveOutcome {
+    Applied,
+    /// Kept until the history snapshot arrives.
+    Buffered,
+    /// From an older engine generation.
+    DroppedStale,
+    /// Not newer than what the timeline already has.
+    DroppedOutOfOrder,
+}
+
+/// What merging a history snapshot did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    /// User messages the engine holds, in timeline order: each proves its prompt was admitted.
+    pub user_messages: Vec<MessageId>,
+    pub applied_buffered: usize,
+    pub dropped_buffered: usize,
+    /// The buffer overflowed while waiting: events may be missing, so another snapshot is needed.
+    pub needs_another_snapshot: bool,
+}
+
+/// What a window scrolled to in one session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ScrollAnchor {
+    /// Keep the newest message in view.
+    #[default]
+    FollowTail,
+    /// Keep this message at this offset from the top of the viewport.
+    PinnedMessage { message_id: MessageId, offset_px: i32 },
+}
+
+/// One window's view of one session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ViewportKey {
+    pub window: WindowId,
+    pub session: SessionId,
+}
+
+/// Where a scroll anchor lands in the current timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedAnchor {
+    Tail,
+    /// Index of the pinned message among the timeline's messages.
+    Message {
+        index: usize,
+        offset_px: i32,
+    },
+}
+
+/// The timeline of one session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTimeline {
+    session_id: SessionId,
+    generation: Option<EngineGeneration>,
+    messages: Vec<TimelineMessage>,
+    status: ExecutionStatus,
+    status_seq: Option<EventSeq>,
+    /// The execution status the engine last reported (at `status_seq`), without the local
+    /// `Stopping` and `Disconnected` overlays.
+    reported_status: ExecutionStatus,
+    /// The highest sequence applied in the current generation, by a live event or a snapshot.
+    last_seq: Option<EventSeq>,
+    /// Events up to this sequence are covered by a history snapshot.
+    floor: Option<EventSeq>,
+    /// Removed messages (part `None`) and parts, with the sequence of the removal.
+    removed: BTreeMap<(MessageId, Option<PartId>), EventSeq>,
+    inbox_seq: BTreeMap<InboxItemId, EventSeq>,
+    dock: SessionDock,
+    awaiting_snapshot: bool,
+    /// The generation a reconnect announced, before its snapshot arrived.
+    pending_generation: Option<EngineGeneration>,
+    buffer: Vec<LiveEvent>,
+    buffer_overflowed: bool,
+}
+
+impl SessionTimeline {
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            session_id,
+            generation: None,
+            messages: Vec::new(),
+            status: ExecutionStatus::Idle,
+            status_seq: None,
+            reported_status: ExecutionStatus::Idle,
+            last_seq: None,
+            floor: None,
+            removed: BTreeMap::new(),
+            inbox_seq: BTreeMap::new(),
+            dock: SessionDock::default(),
+            awaiting_snapshot: false,
+            pending_generation: None,
+            buffer: Vec::new(),
+            buffer_overflowed: false,
+        }
+    }
+
+    pub const fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    pub const fn generation(&self) -> Option<EngineGeneration> {
+        self.generation
+    }
+
+    pub fn messages(&self) -> &[TimelineMessage] {
+        &self.messages
+    }
+
+    pub fn message(&self, id: &MessageId) -> Option<&TimelineMessage> {
+        self.messages.iter().find(|message| &message.id == id)
+    }
+
+    pub const fn status(&self) -> &ExecutionStatus {
+        &self.status
+    }
+
+    /// The highest sequence applied in the current generation; it never moves back within one.
+    pub const fn last_seq(&self) -> Option<EventSeq> {
+        self.last_seq
+    }
+
+    pub(crate) fn status_mut(&mut self) -> &mut ExecutionStatus {
+        &mut self.status
+    }
+
+    pub const fn dock(&self) -> &SessionDock {
+        &self.dock
+    }
+
+    pub(crate) fn dock_and_status_mut(&mut self) -> (&mut SessionDock, &ExecutionStatus) {
+        (&mut self.dock, &self.status)
+    }
+
+    pub const fn awaiting_snapshot(&self) -> bool {
+        self.awaiting_snapshot
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Where `anchor` lands: a pinned message that left the timeline falls back to the tail.
+    pub fn resolve_anchor(&self, anchor: &ScrollAnchor) -> ResolvedAnchor {
+        match anchor {
+            ScrollAnchor::FollowTail => ResolvedAnchor::Tail,
+            ScrollAnchor::PinnedMessage { message_id, offset_px } => self
+                .messages
+                .iter()
+                .position(|message| &message.id == message_id)
+                .map_or(ResolvedAnchor::Tail, |index| ResolvedAnchor::Message { index, offset_px: *offset_px }),
+        }
+    }
+
+    /// The stream dropped: live events are buffered from now on until a history snapshot.
+    pub fn disconnect(&mut self) {
+        self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
+        self.awaiting_snapshot = true;
+        self.buffer.clear();
+        self.buffer_overflowed = false;
+    }
+
+    /// The stream is back under `generation`. Events of older generations are dropped; the rest
+    /// wait for the history snapshot.
+    pub fn reconnect(&mut self, generation: EngineGeneration) {
+        if self.generation.is_some_and(|current| generation < current) {
+            return;
+        }
+        if !self.awaiting_snapshot {
+            self.disconnect();
+        }
+        if self.pending_generation.is_none_or(|pending| generation > pending) {
+            self.pending_generation = Some(generation);
+            self.buffer.retain(|event| event.generation >= generation);
+        }
+    }
+
+    /// Applies or buffers one live event.
+    pub fn apply_live(&mut self, event: LiveEvent, trusted: &TrustedBindingSet) -> LiveOutcome {
+        let oldest_accepted = self.pending_generation.max(self.generation);
+        if oldest_accepted.is_some_and(|oldest| event.generation < oldest) {
+            return LiveOutcome::DroppedStale;
+        }
+        if !self.awaiting_snapshot && self.generation.is_some_and(|current| event.generation > current) {
+            // The engine restarted without a reconnect notice: its sequences start over, so the
+            // timeline needs that generation's snapshot before applying anything.
+            self.reconnect(event.generation);
+        }
+        if self.awaiting_snapshot {
+            if self.buffer.len() >= MAX_BUFFERED_EVENTS {
+                self.buffer_overflowed = true;
+                return LiveOutcome::Buffered;
+            }
+            self.buffer.push(event);
+            return LiveOutcome::Buffered;
+        }
+        if self.generation.is_none() {
+            self.generation = Some(event.generation);
+        }
+        self.apply_now(event, trusted)
+    }
+
+    /// Merges a history snapshot. A snapshot older than the timeline's generation is ignored and
+    /// reported as `None`. Within the same generation, what live events newer than the snapshot
+    /// wrote is kept (sequences never move back); a newer generation replaces the timeline.
+    pub fn apply_history(&mut self, snapshot: HistorySnapshot, trusted: &TrustedBindingSet) -> Option<MergeReport> {
+        let oldest_accepted = self.pending_generation.max(self.generation);
+        if oldest_accepted.is_some_and(|oldest| snapshot.generation < oldest) {
+            return None;
+        }
+        let same_generation = self.generation == Some(snapshot.generation);
+        let floor = snapshot.seq;
+        if !same_generation {
+            self.removed.clear();
+            self.inbox_seq.clear();
+        }
+        let previous = std::mem::take(&mut self.messages);
+        let mut merged: Vec<TimelineMessage> = Vec::new();
+        for history in snapshot.messages {
+            // Removed by a live event newer than the snapshot: not resurrected.
+            if removed_after(&self.removed, &history.id, None, floor) {
+                continue;
+            }
+            let message_id = history.id.clone();
+            let parts = history
+                .parts
+                .into_iter()
+                .filter(|part| !removed_after(&self.removed, &message_id, Some(&part.id), floor))
+                .map(|part| TimelinePart { id: part.id, seq: floor, content: part.payload.into_content(trusted) });
+            let index = match merged.iter().position(|message| message.id == history.id) {
+                Some(index) => index,
+                None => {
+                    merged.push(TimelineMessage {
+                        id: history.id,
+                        role: history.role,
+                        turn_id: history.turn_id,
+                        seq: floor,
+                        parts: Vec::new(),
+                    });
+                    merged.len() - 1
+                }
+            };
+            if let Some(message) = merged.get_mut(index) {
+                for part in parts {
+                    upsert_part(&mut message.parts, part);
+                }
+            }
+        }
+        for local in previous {
+            match merged.iter_mut().find(|message| message.id == local.id) {
+                Some(message) => {
+                    for part in local.parts {
+                        keep_local_part(&mut message.parts, part, same_generation, floor);
+                    }
+                }
+                None if same_generation && local.seq > floor => merged.push(local),
+                None => {}
+            }
+        }
+        self.messages = merged;
+        self.removed.retain(|_, seq| *seq > floor);
+
+        // A status written by a live event newer than the snapshot stays; only the local
+        // disconnected overlay gives way to what the engine last reported.
+        let status_is_newer = same_generation && self.status_seq.is_some_and(|last| last > floor);
+        if status_is_newer {
+            if matches!(self.status, ExecutionStatus::Disconnected { .. }) {
+                self.status = self.reported_status.clone();
+            }
+        } else {
+            let reported = match snapshot.execution {
+                HistoryExecution::Idle => ExecutionStatus::Idle,
+                HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
+            };
+            self.reported_status = reported.clone();
+            self.status = reported;
+            self.status_seq = Some(floor);
+        }
+        let inbox = self.merge_inbox(snapshot.inbox, floor);
+        self.dock.reset(inbox);
+
+        if same_generation {
+            self.floor = self.floor.max(Some(floor));
+            self.last_seq = self.last_seq.max(Some(floor));
+        } else {
+            self.floor = Some(floor);
+            self.last_seq = Some(floor);
+        }
+        self.generation = Some(snapshot.generation);
+        self.awaiting_snapshot = false;
+        self.pending_generation = None;
+
+        let mut report = MergeReport::default();
+        let mut buffered = std::mem::take(&mut self.buffer);
+        buffered.sort_by_key(|event| event.seq);
+        for event in buffered {
+            // Events up to the snapshot's sequence are already in it: `apply_now` drops them.
+            if event.generation != snapshot.generation {
+                report.dropped_buffered += 1;
+                continue;
+            }
+            match self.apply_now(event, trusted) {
+                LiveOutcome::Applied => report.applied_buffered += 1,
+                LiveOutcome::Buffered | LiveOutcome::DroppedStale | LiveOutcome::DroppedOutOfOrder => {
+                    report.dropped_buffered += 1;
+                }
+            }
+        }
+        report.user_messages = self
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .map(|message| message.id.clone())
+            .collect();
+        if std::mem::take(&mut self.buffer_overflowed) {
+            report.needs_another_snapshot = true;
+            self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
+            self.awaiting_snapshot = true;
+        }
+        Some(report)
+    }
+
+    /// The inbox after a snapshot as of `floor`: the snapshot's items, except that an item a live
+    /// event newer than the snapshot wrote keeps what that event said (still queued with its
+    /// latest content, or gone), and items queued after the snapshot stay at the end.
+    fn merge_inbox(&mut self, inbox: Vec<QueuedPrompt>, floor: EventSeq) -> Vec<QueuedPrompt> {
+        self.inbox_seq.retain(|_, seq| *seq > floor);
+        let local = self.dock.queue();
+        let mut merged: Vec<QueuedPrompt> = Vec::new();
+        for item in inbox {
+            if merged.iter().any(|kept| kept.id == item.id) {
+                continue;
+            }
+            if self.inbox_seq.contains_key(&item.id) {
+                if let Some(newer) = local.iter().find(|queued| queued.id == item.id) {
+                    merged.push(newer.clone());
+                }
+            } else {
+                merged.push(item);
+            }
+        }
+        for queued in local {
+            if self.inbox_seq.contains_key(&queued.id) && !merged.iter().any(|kept| kept.id == queued.id) {
+                merged.push(queued.clone());
+            }
+        }
+        for item in &merged {
+            self.inbox_seq.entry(item.id.clone()).or_insert(floor);
+        }
+        merged
+    }
+
+    fn covered(&self, seq: EventSeq) -> bool {
+        self.floor.is_some_and(|floor| seq <= floor)
+    }
+
+    fn removed_since(&self, message_id: &MessageId, part_id: Option<&PartId>, seq: EventSeq) -> bool {
+        let message_gone = self.removed.get(&(message_id.clone(), None)).is_some_and(|removed| *removed >= seq);
+        let part_gone = part_id.is_some_and(|part| {
+            self.removed.get(&(message_id.clone(), Some(part.clone()))).is_some_and(|removed| *removed >= seq)
+        });
+        message_gone || part_gone
+    }
+
+    fn apply_now(&mut self, event: LiveEvent, trusted: &TrustedBindingSet) -> LiveOutcome {
+        let seq = event.seq;
+        let outcome = self.write_event(event, trusted);
+        if outcome == LiveOutcome::Applied {
+            self.last_seq = self.last_seq.max(Some(seq));
+        }
+        outcome
+    }
+
+    fn write_event(&mut self, event: LiveEvent, trusted: &TrustedBindingSet) -> LiveOutcome {
+        let seq = event.seq;
+        if self.covered(seq) {
+            return LiveOutcome::DroppedOutOfOrder;
+        }
+        match event.event {
+            TimelineEvent::MessageStarted { message_id, role, turn_id } => {
+                if self.removed_since(&message_id, None, seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
+                }
+                match self.messages.iter_mut().find(|message| message.id == message_id) {
+                    Some(message) => {
+                        message.role = role;
+                        if turn_id.is_some() {
+                            message.turn_id = turn_id;
+                        }
+                    }
+                    None => {
+                        self.messages.push(TimelineMessage { id: message_id, role, turn_id, seq, parts: Vec::new() })
+                    }
+                }
+                LiveOutcome::Applied
+            }
+            TimelineEvent::PartUpserted { message_id, part_id, part } => {
+                if self.removed_since(&message_id, Some(&part_id), seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
+                }
+                let message = self.message_for_part(message_id, seq);
+                if message.parts.iter().any(|existing| existing.id == part_id && existing.seq >= seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
+                }
+                upsert_part(&mut message.parts, TimelinePart { id: part_id, seq, content: part.into_content(trusted) });
+                LiveOutcome::Applied
+            }
+            TimelineEvent::TextDelta { message_id, part_id, delta } => {
+                if self.removed_since(&message_id, Some(&part_id), seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
+                }
+                let message = self.message_for_part(message_id, seq);
+                match message.parts.iter_mut().find(|part| part.id == part_id) {
+                    Some(part) if part.seq >= seq => LiveOutcome::DroppedOutOfOrder,
+                    Some(part) => match &mut part.content {
+                        PartContent::Text(text) => {
+                            text.text.push_str(&delta);
+                            part.seq = seq;
+                            LiveOutcome::Applied
+                        }
+                        PartContent::Reasoning(reasoning) => {
+                            reasoning.summary.push_str(&delta);
+                            part.seq = seq;
+                            LiveOutcome::Applied
+                        }
+                        // A delta never turns a card or a file into text.
+                        _ => LiveOutcome::DroppedOutOfOrder,
+                    },
+                    None => {
+                        message.parts.push(TimelinePart {
+                            id: part_id,
+                            seq,
+                            content: PartContent::Text(TextPart { text: delta }),
+                        });
+                        LiveOutcome::Applied
+                    }
+                }
+            }
+            TimelineEvent::PartRemoved { message_id, part_id } => {
+                if let Some(message) = self.messages.iter_mut().find(|message| message.id == message_id) {
+                    if message.parts.iter().any(|part| part.id == part_id && part.seq > seq) {
+                        return LiveOutcome::DroppedOutOfOrder;
+                    }
+                    message.parts.retain(|part| part.id != part_id);
+                }
+                self.removed.insert((message_id, Some(part_id)), seq);
+                LiveOutcome::Applied
+            }
+            TimelineEvent::MessageRemoved { message_id } => {
+                self.messages.retain(|message| message.id != message_id);
+                self.removed.insert((message_id, None), seq);
+                LiveOutcome::Applied
+            }
+            TimelineEvent::ExecutionStarted { turn_id } => self.set_status(seq, ExecutionStatus::Running { turn_id }),
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
+                let outcome = self.set_status(seq, ExecutionStatus::Idle);
+                if outcome == LiveOutcome::Applied {
+                    self.dock.settle_idle();
+                }
+                outcome
+            }
+            TimelineEvent::Inbox(inbox) => {
+                let id = match &inbox {
+                    InboxEvent::Enqueued { item } => &item.id,
+                    InboxEvent::DeliveryChanged { id, .. }
+                    | InboxEvent::Delivered { id }
+                    | InboxEvent::Cancelled { id } => id,
+                };
+                if self.inbox_seq.get(id).is_some_and(|last| *last >= seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
+                }
+                self.inbox_seq.insert(id.clone(), seq);
+                self.dock.apply(inbox);
+                LiveOutcome::Applied
+            }
+        }
+    }
+
+    fn set_status(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
+        if self.status_seq.is_some_and(|last| last >= seq) {
+            return LiveOutcome::DroppedOutOfOrder;
+        }
+        self.status_seq = Some(seq);
+        self.reported_status = status.clone();
+        self.status = status;
+        LiveOutcome::Applied
+    }
+
+    /// The message a part event writes to; a part of an unreported message starts an assistant
+    /// message (only the engine's answer streams parts before its message is announced).
+    fn message_for_part(&mut self, message_id: MessageId, seq: EventSeq) -> &mut TimelineMessage {
+        let index = match self.messages.iter().position(|message| message.id == message_id) {
+            Some(index) => index,
+            None => {
+                self.messages.push(TimelineMessage {
+                    id: message_id,
+                    role: MessageRole::Assistant,
+                    turn_id: None,
+                    seq,
+                    parts: Vec::new(),
+                });
+                self.messages.len() - 1
+            }
+        };
+        &mut self.messages[index]
+    }
+}
+
+/// True when a live event newer than the snapshot as of `floor` removed this message (`part`
+/// `None`) or part.
+fn removed_after(
+    removed: &BTreeMap<(MessageId, Option<PartId>), EventSeq>,
+    message: &MessageId,
+    part: Option<&PartId>,
+    floor: EventSeq,
+) -> bool {
+    removed.get(&(message.clone(), part.cloned())).is_some_and(|seq| *seq > floor)
+}
+
+/// Writes `part` by id. A tool card keeps the provenance of its first snapshot (ADR-041 §4).
+fn upsert_part(parts: &mut Vec<TimelinePart>, part: TimelinePart) {
+    match parts.iter_mut().find(|existing| existing.id == part.id) {
+        Some(existing) => {
+            if let (PartContent::ToolCall(first), PartContent::ToolCall(later)) = (&mut existing.content, &part.content)
+            {
+                first.display.merge_update(later.display.clone());
+                existing.seq = part.seq;
+                return;
+            }
+            *existing = part;
+        }
+        None => parts.push(part),
+    }
+}
+
+/// A part the timeline had before a snapshot. Newer than the snapshot in the same generation, it
+/// wins; otherwise the snapshot's version stays, except that a tool card keeps its first provenance.
+fn keep_local_part(parts: &mut Vec<TimelinePart>, local: TimelinePart, same_generation: bool, floor: EventSeq) {
+    let newer = same_generation && local.seq > floor;
+    match parts.iter_mut().find(|part| part.id == local.id) {
+        Some(snapshot) => match (&mut snapshot.content, local.content) {
+            (PartContent::ToolCall(from_snapshot), PartContent::ToolCall(mut first)) => {
+                if !newer {
+                    first.display.merge_update(from_snapshot.display.clone());
+                }
+                from_snapshot.display = first.display;
+                if newer {
+                    snapshot.seq = local.seq;
+                }
+            }
+            (slot, content) if newer => {
+                *slot = content;
+                snapshot.seq = local.seq;
+            }
+            _ => {}
+        },
+        None if newer => parts.push(local),
+        None => {}
+    }
+}

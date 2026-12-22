@@ -31,6 +31,7 @@ use codepuppy_ui::{ChoiceLabel, Node};
 use codepuppy_workspace::{
     AppStateCommand, ClearAbortReason, ClearError, ClearLevel, ClearPhase, ClearSubsystem, MemoryScope,
 };
+use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
 use feature_settings::{EndpointKind, FullSettingsAction, SettingsSectionTab};
 use fixtures::*;
@@ -236,7 +237,8 @@ fn links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_fi
         LinkOutcome::Delivered(window)
     );
     assert_eq!(host.settings_section(window), Some(SettingsSectionTab::Appearance));
-    assert_eq!(host.ingest_deep_link("codepuppy://extensions").unwrap(), LinkOutcome::NotConnected(window));
+    assert_eq!(host.ingest_deep_link("codepuppy://extensions").unwrap(), LinkOutcome::Delivered(window));
+    assert_eq!(host.window(window).unwrap().surface, Surface::Customization);
     // A window opened later replays nothing.
     let later = host.open_window(Surface::Models);
     let later_id = later.window();
@@ -578,9 +580,10 @@ fn a_chat_link_opens_its_workspace_and_session_and_leaves_every_other_draft_alon
     assert!(open.iter().any(|workspace| workspace.id == home.workspace && workspace.windows == [a]));
     assert!(open.iter().any(|workspace| workspace.id == review.workspace && workspace.windows == [b]));
 
-    // Typing goes to the chat the window now shows.
+    // The link opened the chat itself, and typing goes to the chat the window now shows.
+    assert_eq!(host.window(b).unwrap().surface, Surface::Conversation);
     refresh(&mut rtb);
-    press(&mut rtb, DRAFT_KEY);
+    press(&mut rtb, COMPOSER);
     type_text(&mut rtb, ", please");
     assert_eq!(host.draft(b), "Review this, please");
 

@@ -4,21 +4,38 @@
 
 pub mod account_store;
 pub mod app_store;
+pub mod approval_journal;
 pub mod capability_store;
+pub mod custom_providers_document;
 pub mod data_wipe;
+pub mod domain_stores;
 pub mod engine_inputs;
 pub mod engine_paths;
 pub mod io;
 pub mod layout;
 pub mod memory_store;
+pub mod packages_db;
+pub mod runtime_snapshot;
 pub mod settings_store;
 #[cfg(test)]
 mod test_support;
 
 pub use account_store::{CredentialFileStore, CredentialReadReport, CredentialSealer, SealError, UnavailableSealer};
 pub use app_store::{AppStateFileStore, AppStateWriteError, app_state_revision};
+pub use approval_journal::{
+    ApprovalDecisionJournalStore, DecisionJournalError, PersistedDecisionKind, PersistedDecisionRecord,
+    PersistedDecisionState,
+};
 pub use capability_store::CapabilityConfigFileStore;
+pub use custom_providers_document::{
+    CUSTOM_PROVIDERS_VERSION, CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1,
+    CustomProvidersInvalid,
+};
 pub use data_wipe::{DataRootWiper, DataWipeError};
+pub use domain_stores::{
+    AutomationRunFile, AutomationsFileStore, CloudStateFileStore, CustomProvidersDocumentError,
+    CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores,
+};
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, engine_xdg_roots, resolve_engine_storage_paths};
 pub use io::{WriteHardening, read_raw, write_durable};
@@ -26,4 +43,12 @@ pub use layout::{
     cloud_state_path, engine_config_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path,
 };
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
+pub use packages_db::{
+    AfterCommit, Cleanup, CommittedTx, EntryKey, LedgerCommit, PACKAGES_TABLES, PackagesDb, PackagesDbError,
+    PreparedTx, RecoveryReport, RuntimeSnapshotInputs, TxId, TxOp,
+};
+pub use runtime_snapshot::{
+    EnabledSkillDir, ExtensionRuntimeSnapshotV1, HostCodeBinding, RUNTIME_SNAPSHOT_VERSION, RuntimeEntry,
+    RuntimePackage, RuntimeProjectTrust, RuntimeScope, SkillDirScope, TargetPlatform,
+};
 pub use settings_store::SettingsFileStore;

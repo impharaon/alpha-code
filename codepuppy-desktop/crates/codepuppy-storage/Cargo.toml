@@ -12,13 +12,9 @@ codepuppy-contracts = { workspace = true }
 codepuppy-account = { workspace = true }
 codepuppy-automation = { workspace = true }
 codepuppy-cloud = { workspace = true }
-codepuppy-extensions = { workspace = true }
-codepuppy-models = { workspace = true }
-codepuppy-permissions = { workspace = true }
-codepuppy-preview = { workspace = true }
-codepuppy-session = { workspace = true }
 codepuppy-settings = { workspace = true }
 codepuppy-workspace = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

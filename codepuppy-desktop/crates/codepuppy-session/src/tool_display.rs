@@ -1,0 +1,545 @@
+//! Tool call display snapshots (ADR-041) and the anti-spoofing rules of #587 / #879.
+//!
+//! Only Code Puppy mints provenance. A tool reports what it claims; the host decides what the card
+//! shows. A claimed `codepuppy-cloud` or `codepuppy-bundled` authority survives only when a trusted
+//! manifest entry grants that badge to this very tool — the same origin and canonical tool id — with
+//! the same binding id and non-zero evidence digest. A tool that copies another tool's binding,
+//! or claims from another origin, is downgraded to "not asserted" (third party) and drawn
+//! metadata-only. The provenance of a call is fixed by its first snapshot and never overwritten by
+//! later reports (ADR-041 §4).
+//!
+//! Card text never shows a credential (E3): bearer and basic credentials, `sk-` keys, the values of
+//! secret-named members (`token=`, `password:`, `"api_key": …`) and URL userinfo are replaced by
+//! [`REDACTED`] in titles and summaries before they are bounded.
+
+use std::collections::BTreeSet;
+
+use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin};
+use codepuppy_contracts::primitives::Sha256Digest;
+
+/// Longest tool title a card shows, in characters.
+pub const MAX_TOOL_TITLE_CHARS: usize = 120;
+/// Longest tool summary a card shows, in characters.
+pub const MAX_TOOL_SUMMARY_CHARS: usize = 400;
+
+/// Lifecycle of one tool call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolCallStatus {
+    Pending,
+    Running,
+    Completed,
+    Error,
+}
+
+impl ToolCallStatus {
+    /// A finished call does not go back to running.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Error)
+    }
+}
+
+/// Why a card shows metadata only: no input, output, error or summary text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RedactionReason {
+    /// A third-party MCP server or plugin: its content is never projected (#587).
+    ThirdParty,
+    /// The tool claimed a Code Puppy authority the host could not verify (#879).
+    UnverifiedAuthority,
+}
+
+/// Which first-party authority a trusted binding proves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TrustedAuthorityKind {
+    Cloud,
+    Bundled,
+}
+
+/// A binding the host verified (the cloud definition or the bundled manifest), before it is tied
+/// to the tools its manifest lists. On its own it grants no tool a badge; see
+/// [`TrustedBinding::for_tools`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TrustedBinding {
+    pub kind: TrustedAuthorityKind,
+    pub binding_id: String,
+    pub evidence_digest: Sha256Digest,
+}
+
+impl TrustedBinding {
+    /// The manifest entry that grants this binding's badge to exactly `allowed_tools` registered
+    /// from `expected_origin`.
+    pub fn for_tools(
+        self,
+        expected_origin: ToolOrigin,
+        allowed_tools: impl IntoIterator<Item = CanonicalToolId>,
+    ) -> TrustedToolBinding {
+        TrustedToolBinding {
+            expected_origin,
+            allowed_tools: allowed_tools.into_iter().collect(),
+            kind: self.kind,
+            binding_id: self.binding_id,
+            evidence_digest: self.evidence_digest,
+        }
+    }
+}
+
+/// One trusted manifest entry: which first-party badge a verified binding proves, and the exact
+/// tools of one origin it proves it for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedToolBinding {
+    pub expected_origin: ToolOrigin,
+    pub allowed_tools: BTreeSet<CanonicalToolId>,
+    pub kind: TrustedAuthorityKind,
+    pub binding_id: String,
+    pub evidence_digest: Sha256Digest,
+}
+
+impl TrustedToolBinding {
+    fn grants(
+        &self,
+        origin: ToolOrigin,
+        tool: &CanonicalToolId,
+        kind: TrustedAuthorityKind,
+        binding_id: &str,
+        evidence_digest: &Sha256Digest,
+    ) -> bool {
+        self.expected_origin == origin
+            && self.allowed_tools.contains(tool)
+            && self.kind == kind
+            && self.binding_id == binding_id
+            && &self.evidence_digest == evidence_digest
+    }
+}
+
+/// A bare binding names no tools, so it grants no badge and adds no entry.
+impl From<TrustedBinding> for Option<TrustedToolBinding> {
+    fn from(_: TrustedBinding) -> Self {
+        None
+    }
+}
+
+/// The trusted manifest entries. Empty by default: nothing is first-party until proven.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedToolBindings {
+    entries: Vec<TrustedToolBinding>,
+}
+
+/// The trusted manifest entries, under the name the host and the session commands use.
+pub type TrustedBindingSet = TrustedToolBindings;
+
+impl TrustedToolBindings {
+    /// The trusted manifest entries. A bare [`TrustedBinding`] names no tools and therefore adds
+    /// nothing; [`TrustedBinding::for_tools`] ties it to the tools its manifest lists.
+    pub fn new<E: Into<Option<TrustedToolBinding>>>(entries: impl IntoIterator<Item = E>) -> Self {
+        Self { entries: entries.into_iter().filter_map(Into::into).collect() }
+    }
+
+    pub fn entries(&self) -> &[TrustedToolBinding] {
+        &self.entries
+    }
+
+    /// True when an entry grants `kind` to `tool` of `origin`, with exactly this binding id and
+    /// a non-zero evidence digest.
+    pub fn verifies(
+        &self,
+        origin: ToolOrigin,
+        tool: &CanonicalToolId,
+        kind: TrustedAuthorityKind,
+        binding_id: &str,
+        evidence_digest: &Sha256Digest,
+    ) -> bool {
+        if binding_id.trim().is_empty() || is_zero(evidence_digest) {
+            return false;
+        }
+        self.entries.iter().any(|entry| entry.grants(origin, tool, kind, binding_id, evidence_digest))
+    }
+}
+
+fn is_zero(digest: &Sha256Digest) -> bool {
+    digest.as_bytes().iter().all(|byte| *byte == 0)
+}
+
+/// Keeps a claimed first-party authority only when a trusted entry grants it to `tool` of
+/// `origin`. Every other claim becomes `NotAsserted` (fail closed).
+pub fn verify_authority(
+    origin: ToolOrigin,
+    tool: &CanonicalToolId,
+    claimed: ToolAuthority,
+    trusted: &TrustedToolBindings,
+) -> ToolAuthority {
+    let verified = match &claimed {
+        ToolAuthority::NotAsserted => return ToolAuthority::NotAsserted,
+        ToolAuthority::CodepuppyCloud { binding_id, evidence_digest } => {
+            trusted.verifies(origin, tool, TrustedAuthorityKind::Cloud, binding_id, evidence_digest)
+        }
+        ToolAuthority::CodepuppyBundled { binding_id, evidence_digest } => {
+            trusted.verifies(origin, tool, TrustedAuthorityKind::Bundled, binding_id, evidence_digest)
+        }
+    };
+    if verified { claimed } else { ToolAuthority::NotAsserted }
+}
+
+/// What the engine reported about a tool call, before the host checks it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedToolCall {
+    pub canonical_id: CanonicalToolId,
+    pub origin: ToolOrigin,
+    pub claimed_authority: ToolAuthority,
+    pub location: ToolLocation,
+    pub risk: RiskClassification,
+    pub status: ToolCallStatus,
+    pub title: String,
+    pub summary: String,
+}
+
+/// The badge a card shows for where a tool comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolProvenance {
+    CodepuppyCloud,
+    Builtin,
+    /// A first-party connector (bundled MCP server).
+    Connector,
+    ThirdParty,
+}
+
+/// The card of one tool call as the timeline keeps it (ADR-041 `ToolDisplaySnapshotV1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolDisplaySnapshotV1 {
+    pub canonical_id: CanonicalToolId,
+    pub origin: ToolOrigin,
+    pub authority: ToolAuthority,
+    pub location: ToolLocation,
+    pub risk: RiskClassification,
+    pub status: ToolCallStatus,
+    pub title: String,
+    pub summary: String,
+    pub redacted_reason: Option<RedactionReason>,
+}
+
+impl ToolDisplaySnapshotV1 {
+    /// The host's card for `report`: the authority is verified for this tool, a third-party or
+    /// downgraded card keeps only a sanitised bounded title and no summary, and no text keeps a
+    /// credential.
+    pub fn from_report(report: ReportedToolCall, trusted: &TrustedToolBindings) -> Self {
+        let claimed_first_party = !matches!(report.claimed_authority, ToolAuthority::NotAsserted);
+        let authority = verify_authority(report.origin, &report.canonical_id, report.claimed_authority, trusted);
+        let downgraded = claimed_first_party && matches!(authority, ToolAuthority::NotAsserted);
+        let third_party = matches!(report.origin, ToolOrigin::Mcp | ToolOrigin::Plugin)
+            && matches!(authority, ToolAuthority::NotAsserted);
+        let redacted_reason = if downgraded {
+            Some(RedactionReason::UnverifiedAuthority)
+        } else if third_party {
+            Some(RedactionReason::ThirdParty)
+        } else {
+            None
+        };
+        let title = card_text(&report.title, MAX_TOOL_TITLE_CHARS);
+        let title =
+            if title.is_empty() { card_text(report.canonical_id.as_str(), MAX_TOOL_TITLE_CHARS) } else { title };
+        let summary =
+            if redacted_reason.is_some() { String::new() } else { card_text(&report.summary, MAX_TOOL_SUMMARY_CHARS) };
+        Self {
+            canonical_id: report.canonical_id,
+            origin: report.origin,
+            authority,
+            location: report.location,
+            risk: report.risk,
+            status: report.status,
+            title,
+            summary,
+            redacted_reason,
+        }
+    }
+
+    /// The badge for this card's verified authority and origin.
+    pub const fn provenance(&self) -> ToolProvenance {
+        match (&self.authority, self.origin) {
+            (ToolAuthority::CodepuppyCloud { .. }, _) => ToolProvenance::CodepuppyCloud,
+            (ToolAuthority::CodepuppyBundled { .. }, ToolOrigin::Mcp) => ToolProvenance::Connector,
+            (ToolAuthority::CodepuppyBundled { .. }, _) => ToolProvenance::Builtin,
+            (ToolAuthority::NotAsserted, ToolOrigin::Mcp | ToolOrigin::Plugin) => ToolProvenance::ThirdParty,
+            (ToolAuthority::NotAsserted, ToolOrigin::Builtin | ToolOrigin::BuiltinV2 | ToolOrigin::Host) => {
+                ToolProvenance::Builtin
+            }
+        }
+    }
+
+    pub const fn is_metadata_only(&self) -> bool {
+        self.redacted_reason.is_some()
+    }
+
+    /// A later report of the same call. Identity, origin, authority and location stay as first
+    /// written (only Code Puppy mints provenance, once); status, risk and text follow the report
+    /// under the same redaction. A finished call never returns to running.
+    pub fn merge_update(&mut self, later: Self) {
+        if self.status.is_terminal() && !later.status.is_terminal() {
+            return;
+        }
+        self.status = later.status;
+        self.risk = later.risk;
+        if !later.title.is_empty() {
+            self.title = later.title;
+        }
+        self.summary = if self.is_metadata_only() { String::new() } else { later.summary };
+    }
+}
+
+/// Invisible formatting characters a name could use to reorder or hide what a card shows.
+const fn is_invisible_format(ch: char) -> bool {
+    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Removes control and invisible formatting characters, collapses whitespace runs to one space
+/// and bounds the result to `max_chars` characters (a cut ends in `…`).
+pub fn sanitize(text: &str, max_chars: usize) -> String {
+    let visible: String = text.chars().filter(|ch| !is_invisible_format(*ch)).collect();
+    let words: Vec<&str> =
+        visible.split(|ch: char| ch.is_whitespace() || ch.is_control()).filter(|word| !word.is_empty()).collect();
+    let joined = words.join(" ");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let mut out: String = joined.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Card text: invisible characters removed and whitespace collapsed first (so they cannot split a
+/// credential past the scrubber), then credentials redacted, then bounded (so a cut cannot leave
+/// a credential too short to recognise).
+fn card_text(text: &str, max_chars: usize) -> String {
+    sanitize(&scrub_secrets(&sanitize(text, usize::MAX)), max_chars)
+}
+
+/// Replacement for a redacted credential.
+pub const REDACTED: &str = "[REDACTED]";
+
+/// Shortest tail after `sk-` / `sk_` treated as a key.
+const MIN_SK_TAIL: usize = 6;
+/// Shortest `Basic` credential treated as one.
+const MIN_BASIC_CREDENTIAL: usize = 8;
+
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Whether a member name holds a secret: its last `_` / `-` segment names a credential, or it
+/// names a key (`api_key`, `x-api-key`, `secret_key`).
+fn secret_member(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    let last = word.rsplit(['_', '-']).next().unwrap_or(&word);
+    // `credentials` too, but not `max_tokens`: only the plural of `credential` names a secret.
+    let named = matches!(last, "token" | "password" | "passwd" | "pwd" | "secret" | "authorization" | "credential")
+        || last.strip_suffix('s') == Some("credential");
+    let keyed = ["apikey", "api_key", "api-key", "access_key", "private_key", "secret_key", "secret-key"]
+        .iter()
+        .any(|key| word.ends_with(key));
+    named || keyed
+}
+
+/// Index after a value starting at `start`: a quoted value runs to its closing quote, an unquoted
+/// one to the next separator (an `authorization` value keeps its scheme word with it).
+fn value_end(bytes: &[u8], start: usize, multi_word: bool) -> usize {
+    let Some(&first) = bytes.get(start) else { return start };
+    if first == b'"' || first == b'\'' {
+        let mut index = start + 1;
+        while let Some(&byte) = bytes.get(index) {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == first {
+                return index + 1;
+            }
+            index += 1;
+        }
+        return bytes.len();
+    }
+    let stop = |byte: u8| matches!(byte, b'&' | b',' | b';' | b'}' | b')' | b']' | b'"' | b'\'');
+    let mut index = start;
+    while let Some(&byte) = bytes.get(index) {
+        if stop(byte) || (!multi_word && byte.is_ascii_whitespace()) {
+            break;
+        }
+        index += 1;
+    }
+    index.min(bytes.len())
+}
+
+/// `key=value`, `key: value` and JSON members whose name holds a secret.
+fn scrub_key_values(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let starts_word = is_word_byte(bytes[index]) && (index == 0 || !is_word_byte(bytes[index - 1]));
+        if !starts_word {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < bytes.len() && is_word_byte(bytes[end]) {
+            end += 1;
+        }
+        let word = &input[index..end];
+        if !secret_member(word) {
+            index = end;
+            continue;
+        }
+        let mut cursor = end;
+        if matches!(bytes.get(cursor), Some(b'"' | b'\'')) {
+            cursor += 1;
+        }
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        if !matches!(bytes.get(cursor), Some(b'=' | b':')) {
+            index = end;
+            continue;
+        }
+        cursor += 1;
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        if input[cursor..].starts_with(REDACTED) {
+            index = cursor + REDACTED.len();
+            continue;
+        }
+        let multi_word = word.to_ascii_lowercase().ends_with("authorization");
+        let stop = value_end(bytes, cursor, multi_word);
+        if stop == cursor {
+            index = end;
+            continue;
+        }
+        let quote = bytes.get(cursor).copied().filter(|byte| *byte == b'"' || *byte == b'\'');
+        out.push_str(&input[copied..cursor]);
+        match quote {
+            Some(quote) => {
+                out.push(char::from(quote));
+                out.push_str(REDACTED);
+                out.push(char::from(quote));
+            }
+            None => out.push_str(REDACTED),
+        }
+        copied = stop;
+        index = stop;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// Whether the word after `Basic` looks like an encoded credential rather than an ordinary word
+/// ("basic setup"): long enough, in the base64 alphabet, and not plain lower-case prose.
+fn basic_credential(token: &str) -> bool {
+    let base64 =
+        token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_'));
+    let upper = token.bytes().filter(u8::is_ascii_uppercase).count();
+    let marked = token.bytes().any(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'/' | b'='));
+    token.len() >= MIN_BASIC_CREDENTIAL && base64 && (marked || upper >= 2)
+}
+
+/// `Bearer <credential>` and `Basic <credential>` anywhere: the credential is redacted, the scheme
+/// kept.
+fn scrub_auth_schemes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let boundary = index == 0 || !is_word_byte(bytes[index - 1]);
+        let scheme = [b"bearer".as_slice(), b"basic".as_slice()].into_iter().find(|scheme| {
+            boundary && bytes.get(index..index + scheme.len()).is_some_and(|word| word.eq_ignore_ascii_case(scheme))
+        });
+        let Some(scheme) = scheme else {
+            index += 1;
+            continue;
+        };
+        let mut cursor = index + scheme.len();
+        let gap_start = cursor;
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        if cursor == gap_start || input[cursor..].starts_with(REDACTED) {
+            index = cursor.max(index + 1);
+            continue;
+        }
+        let mut stop = cursor;
+        while let Some(&byte) = bytes.get(stop) {
+            if byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b',' | b';' | b'}' | b')' | b']') {
+                break;
+            }
+            stop += 1;
+        }
+        let credential = &input[cursor..stop];
+        let basic = scheme.len() == 5;
+        if stop == cursor || (basic && !basic_credential(credential)) {
+            index = stop.max(index + 1);
+            continue;
+        }
+        out.push_str(&input[copied..cursor]);
+        out.push_str(REDACTED);
+        copied = stop;
+        index = stop;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// `sk-…` / `sk_…` provider keys anywhere.
+fn scrub_sk_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index + 3 <= bytes.len() {
+        let boundary = index == 0 || !is_word_byte(bytes[index - 1]);
+        let prefixed = matches!(&bytes[index..index + 3], b"sk-" | b"sk_");
+        if !(boundary && prefixed) {
+            index += 1;
+            continue;
+        }
+        let mut stop = index + 3;
+        while stop < bytes.len() && is_word_byte(bytes[stop]) {
+            stop += 1;
+        }
+        if stop - (index + 3) < MIN_SK_TAIL {
+            index = stop;
+            continue;
+        }
+        out.push_str(&input[copied..index + 3]);
+        out.push_str(REDACTED);
+        copied = stop;
+        index = stop;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// The userinfo of every `scheme://userinfo@host` (the authority ends at `/ ? #` or whitespace;
+/// userinfo runs to its last `@`).
+fn scrub_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(found) = rest.find("://") {
+        let start = found + 3;
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let authority_end =
+            after.find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#')).unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        match authority.rfind('@') {
+            Some(at) if at > 0 && !authority[..at].starts_with(REDACTED) => {
+                out.push_str(REDACTED);
+                rest = &after[at..];
+            }
+            _ => rest = after,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Redacts credentials from card text. Idempotent; the rest of the text is kept.
+pub fn scrub_secrets(input: &str) -> String {
+    scrub_sk_keys(&scrub_auth_schemes(&scrub_key_values(&scrub_userinfo(input))))
+}

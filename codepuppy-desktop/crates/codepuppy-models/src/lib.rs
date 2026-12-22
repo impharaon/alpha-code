@@ -4,25 +4,47 @@
 //! The engine only reports registration facts through [`RegistrationSource`]; the
 //! selection, default and preflight predicates are decided here and nowhere else
 //! ([`resolve`]). [`ModelsService`] merges the inputs and publishes one [`Snapshot`].
+//!
+//! - [`catalog_wire`] decodes `ModelCatalogV4` (Postel read) and `ByokCatalogV2` (strict) and
+//!   projects them onto the resolution inputs, keeping pricing out of them (#679).
+//! - [`variants`] keeps only the nine reasoning scalars of a variant and decides the active one.
+//! - [`custom_providers`] is the user's custom endpoint list and its engine projection digest.
 #![forbid(unsafe_code)]
 
+pub mod catalog_wire;
+pub mod custom_providers;
 pub mod recovery;
 pub mod resolve;
 pub mod service;
+pub mod variants;
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, SelectedInvalidReason,
-    SendBlockReason,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ReasoningVariantId,
+    SelectedInvalidReason, SendBlockReason,
 };
 
+pub use catalog_wire::{
+    BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
+    ModelCapabilities, ModelLimits, ModelTraits, ModelTraitsIndex, PlatformCatalogV4, PlatformModelV4, PricingDisplay,
+    PricingMultiplier, ProviderProtocol, assemble_model_catalog, byok_adapter, decode_byok_catalog_v2,
+    decode_model_catalog_v4, model_traits_index, project_byok_providers,
+};
+pub use custom_providers::{
+    BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
+    CustomProviderProtocol, CustomProvidersV1, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
+};
 pub use recovery::{ModelRecoveryAction, preflight_recovery, selected_recovery};
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
-    check_selected_model, is_byok_engine_id, model_choices, model_source, preferred_model_ref, preflight_block_reason,
-    resolve_default_model, send_verdict,
+    check_selected_model, is_byok_engine_id, model_choices, model_source, model_traits, model_variants,
+    preferred_model_ref, preflight_block_reason, resolve_default_model, send_verdict,
 };
 pub use service::{AccountFacts, CatalogFacts, ModelsService};
+pub use variants::{
+    ReasoningScalar, ReasoningScalarKind, ReasoningVariant, VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS,
+    VariantError, VariantOptions, VariantTable, resolve_active_variant, sanitize_variant_options,
+};
 
 /// Registration facts of one engine generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +80,10 @@ pub struct ModelChoice {
     pub key: ModelKey,
     pub name: String,
     pub selectable: bool,
+    /// Why the model cannot be chosen now; `None` exactly when `selectable`.
+    pub unavailable: Option<SelectedInvalidReason>,
+    /// Badges facts (modalities, reasoning); `None` when no source describes the model.
+    pub traits: Option<ModelTraits>,
 }
 
 /// Immutable view published to windows.
@@ -78,6 +104,14 @@ pub struct Snapshot {
     pub executable_target: Option<ModelKey>,
     /// Why a send cannot go out now, if it cannot.
     pub send_block: Option<SendBlockReason>,
+    /// Reasoning variants of the model a send would use (the selection, else the default).
+    pub variant_choices: Vec<ReasoningVariantId>,
+    /// The variant a send uses; `None` runs the model's default level.
+    pub variant: Option<ReasoningVariantId>,
+    /// The user's custom endpoints; `None` until they are loaded.
+    pub custom_providers: Option<custom_providers::CustomProvidersV1>,
+    /// Digest of the custom endpoint projection; the engine adapter re-projects when it changes.
+    pub custom_projection: Option<custom_providers::EngineProjectionTrigger>,
 }
 
 impl Snapshot {
@@ -92,6 +126,10 @@ impl Snapshot {
             preflight: Some(PreflightBlockReason::NotReady),
             executable_target: None,
             send_block: Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)),
+            variant_choices: Vec::new(),
+            variant: None,
+            custom_providers: None,
+            custom_projection: None,
         }
     }
 
@@ -116,6 +154,14 @@ pub enum Command {
     CatalogChanged(CatalogFacts),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].
     PreferenceChanged(Option<EngineModelRef>),
+    /// The requested reasoning variant; `None` asks for the model's default level.
+    SelectVariant(Option<ReasoningVariantId>),
+    /// Picker facts of the catalog models ([`model_traits_index`]).
+    ModelTraitsChanged(ModelTraitsIndex),
+    /// The stored custom endpoint list was read.
+    CustomProvidersChanged(custom_providers::CustomProvidersV1),
+    /// The user changed the custom endpoint list.
+    EditCustomProviders(CustomProviderEdit),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -126,6 +172,8 @@ pub enum DomainError {
     StaleGeneration,
     #[error("account facts belong to an older account epoch")]
     StaleAccountEpoch,
+    #[error(transparent)]
+    CustomProvider(#[from] CustomProviderError),
 }
 
 #[cfg(test)]

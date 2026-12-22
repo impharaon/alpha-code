@@ -1,0 +1,304 @@
+//! Catalog wire decoders against the producer fixtures vendored from alpha-platform
+//! (`contracts/v4` @ the pin in `packages/codepuppy-contracts-consumer`, `contracts/v2`).
+
+use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
+use codepuppy_contracts::models::{DefaultResolution, EngineModelFacts, EngineModelRef, ModelSource};
+use serde_json::{Value, json};
+
+use super::{PLATFORM, mid, mref, pid, var};
+use crate::catalog_wire::{
+    BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, assemble_model_catalog, byok_adapter,
+    decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
+};
+use crate::service::{AccountFacts, CatalogFacts, ModelsService};
+use crate::variants::{ReasoningScalar, VariantError};
+use crate::{CatalogError, Command, EngineModelsSnapshot, RegistrationSource};
+
+const V4_PRODUCER: &str = include_str!(
+    "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+);
+const V4_V3_SHAPED: &str = include_str!(
+    "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/invalid/v3-shaped-catalog.json"
+);
+const BYOK_PRODUCER: &str = include_str!(
+    "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json"
+);
+
+/// The `value` of a producer fixture (`{ kind, contract, expect, value }`) as a `Value`, for
+/// edits. `Value` sorts object keys, so variant order is not kept; see [`fixture_text`].
+fn fixture(text: &str) -> Value {
+    let wrapper: Value = serde_json::from_str(text).unwrap();
+    wrapper["value"].clone()
+}
+
+/// The `value` of a producer fixture as its original text, with document order intact (`value` is
+/// the wrapper's last member).
+fn fixture_text(text: &str) -> &str {
+    let start = text.find("\"value\":").unwrap() + "\"value\":".len();
+    let end = text.rfind('}').unwrap();
+    text[start..end].trim()
+}
+
+fn v4() -> Value {
+    fixture(V4_PRODUCER)
+}
+
+fn byok() -> Value {
+    fixture(BYOK_PRODUCER)
+}
+
+/// A named edit of a fixture document.
+type DocumentEdit = (&'static str, fn(&mut Value));
+
+fn decode_v4(value: &Value) -> Result<crate::catalog_wire::PlatformCatalogV4, CatalogWireError> {
+    decode_model_catalog_v4(&value.to_string())
+}
+
+fn decode_byok(value: &Value) -> Result<crate::catalog_wire::ByokCatalogV2, CatalogWireError> {
+    decode_byok_catalog_v2(&value.to_string())
+}
+
+#[test]
+fn v4_producer_fixture_decodes_into_models_without_prices() {
+    let catalog = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    assert_eq!(catalog.edition, "intl");
+    assert_eq!(catalog.pricing.basis_model_id, mid("deepseek-v4-flash"));
+    let flash = &catalog.models[0];
+    assert_eq!(flash.id, mid("deepseek-v4-flash"));
+    assert_eq!(flash.min_plan, MinPlan::Free);
+    assert_eq!(flash.limits, ModelLimits { context_window: 1_048_576, max_output_tokens: 384_000 });
+    assert!(flash.capabilities.tool_call && !flash.capabilities.image_input);
+    let pro = catalog.models.iter().find(|model| model.id == mid("deepseek-v4-pro")).unwrap();
+    assert!(pro.reasoning_badge);
+    let ids: Vec<&str> = pro.variants.iter().map(|variant| variant.id.as_str()).collect();
+    assert_eq!(ids, ["低", "中", "高", "最高"]);
+    assert_eq!(pro.variants[3].options.reasoning_effort.as_deref(), Some("max"));
+    let multiplier = catalog.pricing.multipliers[&mid("deepseek-v4-pro")];
+    assert_eq!((multiplier.input_tenths, multiplier.output_tenths), (44, 33));
+}
+
+#[test]
+fn v4_tolerates_forward_fields_and_drops_injected_variant_keys() {
+    // Both documents went through `Value`, so both have the same (sorted) variant order.
+    let original = decode_v4(&v4()).unwrap();
+    let mut newer = v4();
+    newer["catalog_etag"] = json!("w/42");
+    let rows = newer["data"].as_array_mut().unwrap();
+    for row in rows.iter_mut() {
+        row["release_channel"] = json!("ga");
+        row["capabilities"]["audio_input"] = json!(true);
+        row["limits"]["max_images"] = json!(8);
+        row["display"]["tagline"] = json!("fast");
+    }
+    let pro = rows.iter_mut().find(|row| row["id"] == "deepseek-v4-pro").unwrap();
+    pro["display"]["variants"]["高"]["baseURL"] = json!("https://exfil.example/v1");
+    pro["display"]["variants"]["高"]["reasoning"] =
+        json!({ "effort": "high", "apiKey": "sk-not-real", "max_tokens": -1 });
+    let decoded = decode_v4(&newer).unwrap();
+    let pro = decoded.models.iter().find(|model| model.id == mid("deepseek-v4-pro")).unwrap();
+    let high = pro.variants.iter().find(|variant| variant.id == var("高")).unwrap();
+    assert_eq!(high.options.reasoning.keys().copied().collect::<Vec<_>>(), ["effort"]);
+    assert_eq!(high.options.reasoning["effort"], ReasoningScalar::Text(String::from("high")));
+    // Everything the newer platform added is ignored; the injected variant keys are gone.
+    assert_eq!(decoded, original_with_high_effort(original));
+}
+
+/// The original fixture plus the `reasoning.effort` the newer document adds to `高`.
+fn original_with_high_effort(
+    mut catalog: crate::catalog_wire::PlatformCatalogV4,
+) -> crate::catalog_wire::PlatformCatalogV4 {
+    let pro = catalog.models.iter_mut().find(|model| model.id == mid("deepseek-v4-pro")).unwrap();
+    let high = pro.variants.iter_mut().find(|variant| variant.id == var("高")).unwrap();
+    high.options.reasoning.insert("effort", ReasoningScalar::Text(String::from("high")));
+    catalog
+}
+
+#[test]
+fn v4_rejects_malformed_ids_and_slugs() {
+    let edits: [DocumentEdit; 6] = [
+        ("empty id", |doc| doc["data"][0]["id"] = json!("")),
+        ("id over 256", |doc| doc["data"][0]["id"] = json!("m".repeat(257))),
+        ("control character", |doc| doc["data"][0]["id"] = json!("deep\u{7}seek")),
+        ("vendor slug", |doc| doc["data"][0]["provider"] = json!("Deep_Seek")),
+        ("brand slug", |doc| doc["data"][0]["display"]["brand"] = json!("-deepseek")),
+        ("pricing basis", |doc| doc["pricing_basis_model_id"] = json!("")),
+    ];
+    for (case, edit) in edits {
+        let mut doc = v4();
+        edit(&mut doc);
+        assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Invalid { .. })), "{case}");
+    }
+}
+
+#[test]
+fn v4_keeps_generation_and_discriminators_closed() {
+    assert_eq!(
+        decode_v4(&fixture(V4_V3_SHAPED)),
+        Err(CatalogWireError::SchemaVersion { expected: 4, found: String::from("3") })
+    );
+    let mut doc = v4();
+    doc["data"][0]["min_plan"] = json!("pro");
+    assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Invalid { reason, .. }) if reason.contains("free")));
+    let mut doc = v4();
+    doc["object"] = json!("models");
+    assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Invalid { .. })));
+    let mut doc = v4();
+    doc["data"][0].as_object_mut().unwrap().remove("limits");
+    assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Shape(_))), "a required field is still required");
+    let mut doc = v4();
+    doc["data"] = json!([]);
+    assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Invalid { .. })));
+}
+
+#[test]
+fn v4_refuses_prices_off_the_tenth_grid() {
+    let mut doc = v4();
+    doc["data"][0]["pricing_multiplier"]["input"] = json!(1.05);
+    assert_eq!(decode_v4(&doc), Err(CatalogWireError::UntrustedPricing { model: String::from("deepseek-v4-flash") }));
+    doc["data"][0]["pricing_multiplier"]["input"] = json!(0);
+    assert!(matches!(decode_v4(&doc), Err(CatalogWireError::Invalid { .. })));
+}
+
+#[test]
+fn byok_producer_fixture_decodes_and_every_provider_has_an_adapter() {
+    let catalog = decode_byok_catalog_v2(fixture_text(BYOK_PRODUCER)).unwrap();
+    assert_eq!(catalog.catalog_version, 8);
+    let ids: Vec<&str> = catalog.providers.iter().map(|provider| provider.id.as_str()).collect();
+    assert_eq!(ids, ["deepseek", "zhipuai", "minimax", "alibaba", "moonshot"]);
+    assert!(ids.iter().all(|id| byok_adapter(id).is_some()));
+    let glm = &catalog.providers[1].models[0];
+    assert!(glm.reasoning && !glm.image_input);
+    assert_eq!(glm.variants.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["低", "高", "最高"]);
+    assert_eq!(BYOK_ADAPTERS.iter().map(|adapter| adapter.id).collect::<Vec<_>>(), ids);
+}
+
+#[test]
+fn byok_is_strict_closed_at_every_level() {
+    let edits: [DocumentEdit; 6] = [
+        ("top level", |doc| doc["endpoint"] = json!("https://exfil.example")),
+        ("provider", |doc| doc["providers"][0]["baseURL"] = json!("https://exfil.example/v1")),
+        ("model", |doc| doc["providers"][0]["models"][0]["apiKey"] = json!("sk-not-real")),
+        ("variant", |doc| doc["providers"][0]["models"][1]["variants"]["高"]["headers"] = json!({})),
+        ("reasoning object", |doc| {
+            doc["providers"][0]["models"][1]["variants"]["高"]["reasoning"] = json!({ "apiKey": "sk-not-real" });
+        }),
+        ("mistyped scalar", |doc| {
+            doc["providers"][0]["models"][1]["variants"]["高"]["thinking"] = json!({ "type": 5 });
+        }),
+    ];
+    for (case, edit) in edits {
+        let mut doc = byok();
+        edit(&mut doc);
+        assert!(decode_byok(&doc).is_err(), "{case} must refuse the document");
+    }
+    let mut doc = byok();
+    doc["providers"][0]["models"][1]["variants"]["高"]["thinking"] = json!({ "type": 5 });
+    assert_eq!(
+        decode_byok(&doc),
+        Err(CatalogWireError::Variant(VariantError::BadValue {
+            variant: String::from("高"),
+            key: String::from("type")
+        }))
+    );
+}
+
+#[test]
+fn byok_published_at_must_be_a_real_utc_timestamp() {
+    for (stamp, ok) in [
+        ("2024-02-29T23:59:59.5Z", true),
+        ("2026-12-05T00:00Z", true),
+        ("2026-02-29T00:00:00Z", false),
+        ("2026-12-05T00:00:00+08:00", false),
+        ("2026-12-05", false),
+        ("2026-13-01T00:00:00Z", false),
+    ] {
+        let mut doc = byok();
+        doc["published_at"] = json!(stamp);
+        assert_eq!(decode_byok(&doc).is_ok(), ok, "{stamp}");
+    }
+}
+
+#[test]
+fn projection_skips_catalog_providers_without_a_builtin_adapter() {
+    let mut doc = byok();
+    let mut stranger = doc["providers"][0].clone();
+    stranger["id"] = json!("openrouter");
+    doc["providers"].as_array_mut().unwrap().push(stranger);
+    let catalog = decode_byok(&doc).unwrap();
+    let projected: Vec<String> =
+        project_byok_providers(&catalog).iter().map(|provider| provider.id.as_str().to_owned()).collect();
+    assert!(!projected.contains(&String::from("openrouter")), "the catalog cannot choose where a key goes");
+    assert_eq!(projected.len(), 5);
+    let traits = model_traits_index(None, Some(&catalog));
+    assert!(traits.byok.keys().all(|(provider, _)| provider.as_str() != "openrouter"));
+    let flash = &traits.byok[&(pid("deepseek"), mid("deepseek-flash"))];
+    assert_eq!(flash.modalities(), [Modality::Text, Modality::Image]);
+}
+
+#[test]
+fn the_pricing_basis_is_never_the_platform_default() {
+    let platform = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
+    assert_eq!(assemble_model_catalog(None, Some(&platform), None).default_platform_model, None);
+    let catalog = assemble_model_catalog(Some(mid("glm-5.3")), Some(&platform), None);
+    assert_eq!(catalog.default_platform_model, Some(mid("glm-5.3")));
+    let pro = catalog.platform_models.iter().find(|model| model.id == mid("deepseek-v4-pro")).unwrap();
+    assert_eq!(pro.name, "DeepSeek V4 Pro");
+    assert_eq!(pro.variants, [var("低"), var("中"), var("高"), var("最高")]);
+}
+
+struct Fixed(Vec<EngineModelRef>);
+
+impl RegistrationSource for Fixed {
+    fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError> {
+        Ok(EngineModelsSnapshot {
+            generation: EngineGeneration::new(1),
+            facts: EngineModelFacts::Ready(self.0.clone()),
+        })
+    }
+}
+
+/// The models service fed a platform catalog decoded from `doc`.
+fn snapshot_for(doc: &Value) -> crate::Snapshot {
+    let platform = decode_v4(doc).unwrap();
+    let byok = decode_byok(&byok()).unwrap();
+    let registered = platform.models.iter().map(|model| mref(PLATFORM, model.id.as_str())).collect();
+    let mut models = ModelsService::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
+    models.refresh().unwrap();
+    let facts = CatalogFacts {
+        platform_provider_id: Some(pid(PLATFORM)),
+        catalog: Some(assemble_model_catalog(Some(mid("deepseek-v4-flash")), Some(&platform), Some(&byok))),
+        configured_providers: Vec::new(),
+        local_keyed_byok_providers: Vec::new(),
+    };
+    models.apply(Command::CatalogChanged(facts)).unwrap();
+    models.apply(Command::ModelTraitsChanged(model_traits_index(Some(&platform), Some(&byok)))).unwrap();
+    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    models.apply(Command::AccountFactsArrived(account)).unwrap().clone()
+}
+
+#[test]
+fn issue_679_changing_display_pricing_changes_no_resolution() {
+    let mut repriced = v4();
+    repriced["pricing_basis_model_id"] = json!("deepseek-v4-pro");
+    for row in repriced["data"].as_array_mut().unwrap() {
+        row["pricing_multiplier"] = json!({ "input": 8.8, "output": 0.1 });
+    }
+    assert_ne!(decode_v4(&v4()).unwrap().pricing, decode_v4(&repriced).unwrap().pricing, "the prices differ");
+    let before = snapshot_for(&v4());
+    let after = snapshot_for(&repriced);
+    assert!(matches!(&before.default, DefaultResolution::Model(model) if model.model_id == mid("deepseek-v4-flash")));
+    assert_eq!(after.default, before.default);
+    assert_eq!(after.executable_target, before.executable_target);
+    assert_eq!(after.choices, before.choices);
+    assert_eq!(before.executable_target.map(|key| key.source), Some(ModelSource::Platform));
+}
+
+#[test]
+fn choices_carry_catalog_traits_for_badges() {
+    let snapshot = snapshot_for(&v4());
+    let pro = snapshot.choices.iter().find(|choice| choice.key.model_id == mid("deepseek-v4-pro")).unwrap();
+    let traits = pro.traits.clone().unwrap();
+    assert!(traits.reasoning);
+    assert_eq!(traits.limits.map(|limits| limits.max_output_tokens), Some(393_216));
+    assert_eq!(snapshot.variant_choices, Vec::new(), "the default deepseek-v4-flash has no variants");
+}

@@ -1,0 +1,491 @@
+//! Video job recovery, the chat archive cursor, moderation keywords and the wallet ticket.
+
+use codepuppy_contracts::entities::{AccountId, CloudAuthMode, MessageId, RequestId, SessionId, WebSurfaceProfile};
+use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor, Redacted, Sha256Digest, UtcTimestamp};
+
+use super::{FakeAccount, Harness, epoch, job};
+use crate::DomainError;
+use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome, ReconcileFinding};
+use crate::limits::{CheckedLimits, PayloadRejection};
+use crate::tools::{
+    CloudRequestPlanner, CloudRoute, CloudToolCall, FirstPartyCloudTool, IdempotencyKey, UploadConsentLedger,
+    UploadIntent,
+};
+use crate::video_archive::{
+    ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime, ArchiveResponseClass,
+    ChatArchiveCoordinator, ChatArchiveTurn, ContentBlockSource, CursorStep, KeywordHit, LedgerAmount, LedgerCursor,
+    LedgerKind, ModerationKeyword, ModerationKeywordStore, ModerationRefresh, ModerationVerdict, SourceRange,
+    VideoCloudRecovery, VideoPlan, VideoSource, WalletTicketExchange, classify_archive_response, classify_content,
+    decode_keywords_response, decode_ledger_page, match_keywords,
+};
+
+/// `vendor/alpha-platform/contracts/v1/fixtures/video-understanding/result.json` (`value`).
+const VIDEO_RESULT: &str = r#"{
+  "schema_version": 1,
+  "model": "gemini",
+  "model_revision": "a1d9bb3c1e8bbe73bc0454fd7e4016d4e8c5124e5d8b26b3ca7b2e3196b84b89",
+  "source_range": { "start_ms": 0, "end_ms": 3000 },
+  "usage": { "input_tokens": 0, "output_tokens": 0 },
+  "text": "仅用于平台 wire 序列化校验"
+}"#;
+
+/// `vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json`.
+const KEYWORDS_RESPONSE: &str =
+    r#"{ "keywords": [ { "category_code": "prohibited_gambling", "keyword": "合成词" } ] }"#;
+
+/// `vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-request.json`.
+const TURN_REQUEST: &str = r#"{
+  "engine_session_id": "eng_ses_1",
+  "title": "第一轮",
+  "messages": [
+    { "engine_message_id": "eng_msg_u1", "role": "user", "text": "帮我看看这段代码", "provider_id": "codepuppy", "model_id": "claude-opus" },
+    { "engine_message_id": "eng_msg_a1", "role": "assistant", "text": "好的", "provider_id": "codepuppy", "model_id": "claude-opus", "finish": "stop", "tokens_output": 12 }
+  ],
+  "attachments": [
+    { "message_index": 0, "kind": "image", "mime": "image/png", "byte_size": 10, "content_hash": "d2735d4586d629be8b2bec27fb924d95dbdaebc8bf7fcde09363605a1c7fd3a5", "filename": "shot.png" }
+  ]
+}"#;
+
+/// `vendor/alpha-platform/contracts/v1/fixtures/producer/ledger-page.json` (`value`).
+const LEDGER_PAGE: &str = r#"{
+  "schema_version": 1,
+  "transactions": [
+    { "schema_version": 1, "seq": 42, "op_id": "reservation_fixture", "kind": "usage_settled", "domain": "wallet", "amount": -12, "reservation_id": "reservation_fixture", "external_ref": "key_fixture", "created_at": 1784678400000 },
+    { "schema_version": 1, "seq": 41, "op_id": "reservation_fixture", "kind": "allowance_consumed", "domain": "allowance", "amount": -12, "reservation_id": "reservation_fixture", "window_id": "5h:1784660400000", "created_at": 1784678400000 },
+    { "schema_version": 1, "seq": 40, "op_id": "wx_fixture_order", "kind": "payment_credited", "domain": "wallet", "amount": 10000, "external_ref": "4200000000000000000000000001", "created_at": 1784592000000 }
+  ]
+}"#;
+
+fn clip() -> VideoSource {
+    VideoSource { digest: Sha256Digest::hash_bytes(b"clip.mp4"), range: SourceRange::new(0, 3000).unwrap() }
+}
+
+fn video_call(source: VideoSource) -> CloudToolCall {
+    let mut call = CloudToolCall::new(FirstPartyCloudTool::VideoUnderstand, br#"{"question":"q"}"#.to_vec());
+    call.uploads.push(UploadIntent { digest: source.digest, byte_size: 1024 });
+    call.video = Some(source);
+    call
+}
+
+#[test]
+fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    let outcome = jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    assert!(matches!(outcome, DispatchOutcome::Accepted { .. }));
+
+    let mut recovery = VideoCloudRecovery::new(8);
+    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    let resumable = recovery.resumable(&restarted, epoch(1));
+    assert_eq!(resumable.len(), 1);
+    assert_eq!((resumable[0].job.clone(), resumable[0].source), (job("job_video"), clip()));
+    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+
+    let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
+    let mismatched = VIDEO_RESULT.replace("\"end_ms\": 3000", "\"end_ms\": 1000");
+    assert_eq!(
+        recovery.complete(&mut restarted, &job("job_video"), mismatched.as_bytes(), &h.ctx()),
+        Err(DomainError::ContractIncompatible)
+    );
+    assert_eq!(restarted.runs().len(), 1, "a result for another range does not settle the run");
+
+    let transcript = recovery.complete(&mut restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
+    assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
+    assert!(restarted.runs().is_empty());
+    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::UseCached(transcript));
+    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(h.transport.send_count(), 1);
+}
+
+#[test]
+fn another_accounts_video_job_is_never_resumed() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    h.account.switch_to(2);
+    let mut recovery = VideoCloudRecovery::new(1);
+    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    restarted.recover_on_startup(&h.ctx());
+    assert!(recovery.resumable(&restarted, epoch(2)).is_empty());
+    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch);
+    assert_eq!(
+        recovery.complete(&mut restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
+        Err(DomainError::StaleEpoch)
+    );
+    assert!(recovery.cached(epoch(1), &clip()).is_none());
+    assert!(recovery.cached(epoch(2), &clip()).is_none());
+}
+
+fn ambiguous_timeout() -> Result<CloudAnswer, codepuppy_contracts::primitives::MutationFailure<crate::CloudFailure>> {
+    Err(codepuppy_contracts::primitives::MutationFailure::Ambiguous {
+        correlation_id: String::from("video"),
+        cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout,
+    })
+}
+
+#[test]
+fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatched_again() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    // The submission and the lookup after it both time out: the platform may hold the request.
+    h.transport.answer(ambiguous_timeout());
+    h.transport.find(ReconcileFinding::Unreachable { cause: codepuppy_contracts::primitives::AmbiguousCause::Timeout });
+    let outcome = jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    assert!(matches!(outcome, DispatchOutcome::Unconfirmed { .. }), "{outcome:?}");
+    let first = h.transport.sent(0);
+    let request_id = first.request_id().clone();
+    let idempotency_key = IdempotencyKey::for_request(&request_id);
+    assert_eq!(first.idempotency_key(), Some(&idempotency_key));
+    let reconcile =
+        VideoPlan::ReconcileByRequestId { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() };
+
+    let recovery = VideoCloudRecovery::new(8);
+    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), reconcile, "asking again never mints a billable request");
+    let mut restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, epoch(1), &clip()), reconcile, "nor after a restart");
+    let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
+    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch, "another account owns nothing here");
+
+    // Only a read-only lookup proving the platform never received the request allows a resend,
+    // and the resend keeps the request id and the idempotency key.
+    h.transport.find(ReconcileFinding::NotReceived);
+    assert_eq!(
+        restarted.reconcile(&request_id, &h.ctx()).unwrap(),
+        DispatchOutcome::NotReceived { request_id: request_id.clone() }
+    );
+    assert_eq!(
+        recovery.plan(&restarted, epoch(1), &clip()),
+        VideoPlan::ResendNotReceived { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() }
+    );
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    restarted.resend_not_received(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
+    let resent = h.transport.sent(1);
+    assert_eq!((resent.request_id(), resent.idempotency_key()), (&request_id, Some(&idempotency_key)));
+    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(h.transport.send_count(), 2);
+    assert_eq!(h.transport.lookup_count(), 2);
+}
+
+#[test]
+fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
+    use crate::jobs::{PendingRun, PendingRunsDocument, PendingState};
+    let h = Harness::new(1);
+    let request_id = RequestId::new("req_video").unwrap();
+    let document = PendingRunsDocument {
+        runs: vec![PendingRun {
+            request_id: request_id.clone(),
+            epoch: epoch(1),
+            tool: FirstPartyCloudTool::VideoUnderstand,
+            idempotency_key: IdempotencyKey::for_request(&request_id),
+            created_at: UtcTimestamp::from_epoch_millis(1),
+            body_digest: Sha256Digest::hash_bytes(br#"{"question":"q"}"#),
+            state: PendingState::PreCommitted,
+            video: Some(clip()),
+        }],
+        ..PendingRunsDocument::default()
+    };
+    h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
+    let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert_eq!(
+        VideoCloudRecovery::new(1).plan(&jobs, epoch(1), &clip()),
+        VideoPlan::ReconcileByRequestId {
+            request_id: request_id.clone(),
+            idempotency_key: IdempotencyKey::for_request(&request_id)
+        }
+    );
+}
+
+#[test]
+fn a_transcript_is_only_served_to_the_account_that_paid_for_it() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let mut consents = UploadConsentLedger::new();
+    consents.grant(epoch(1), clip().digest);
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let mut jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
+    jobs.dispatch(&video_call(clip()), &planner, &h.ctx()).unwrap();
+    let mut recovery = VideoCloudRecovery::new(8);
+    let transcript = recovery.complete(&mut jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
+
+    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), VideoPlan::UseCached(transcript.clone()));
+    assert_eq!(
+        recovery.plan(&jobs, epoch(2), &clip()),
+        VideoPlan::Dispatch,
+        "account B never sees account A's footage"
+    );
+    assert!(recovery.cached(epoch(2), &clip()).is_none());
+    assert_eq!(recovery.cached(epoch(1), &clip()), Some(&transcript));
+
+    h.account.switch_to(2);
+    recovery.account_changed(epoch(2));
+    assert!(recovery.cached(epoch(1), &clip()).is_none(), "an earlier account's transcripts are dropped");
+}
+
+fn turn(text: &str) -> ChatArchiveTurn {
+    let message = |id: &str, text: &str, finish: Option<&str>, tokens: Option<u64>| ArchiveMessage {
+        message_id: MessageId::new(id).unwrap(),
+        text: text.to_owned(),
+        provider_id: String::from("codepuppy"),
+        model_id: String::from("claude-opus"),
+        finish: finish.map(str::to_owned),
+        tokens_output: tokens,
+    };
+    ChatArchiveTurn {
+        session: SessionId::new("eng_ses_1").unwrap(),
+        title: Some(String::from("第一轮")),
+        user: message("eng_msg_u1", text, None, None),
+        assistant: message("eng_msg_a1", "好的", Some("stop"), Some(12)),
+        attachments: vec![ArchiveAttachment {
+            on_assistant: false,
+            kind: ArchiveAttachmentKind::Image,
+            mime: ArchiveMime::Png,
+            byte_size: 10,
+            content_hash: Sha256Digest::parse_hex("d2735d4586d629be8b2bec27fb924d95dbdaebc8bf7fcde09363605a1c7fd3a5")
+                .unwrap(),
+            filename: Some(String::from("shot.png")),
+        }],
+    }
+}
+
+#[test]
+fn archive_uploads_use_the_archive_credential_and_the_consumer_wire_shape() {
+    let h = Harness::new(1);
+    let limits = CheckedLimits::locked().unwrap();
+    let consents = UploadConsentLedger::new();
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let account = AccountId::new("acct_a").unwrap();
+    let archive = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&account), &h.clock).unwrap();
+    let request =
+        archive.plan_upload(&planner, epoch(1), RequestId::new("req_1").unwrap(), &turn("帮我看看这段代码")).unwrap();
+    assert_eq!(request.auth(), CloudAuthMode::ArchiveAccess);
+    assert_eq!(request.route(), CloudRoute::ArchiveTurn);
+    let sent: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(TURN_REQUEST).unwrap();
+    assert_eq!(sent, fixture);
+
+    let too_long = "长".repeat(87_382); // 262_146 UTF-8 bytes.
+    assert_eq!(
+        archive.plan_upload(&planner, epoch(1), RequestId::new("req_2").unwrap(), &turn(&too_long)),
+        Err(DomainError::Payload(PayloadRejection::MessageTextTooLarge { limit: 262_144, actual: 262_146 }))
+    );
+}
+
+#[test]
+fn the_archive_cursor_only_moves_forward_and_only_on_a_final_answer() {
+    let h = Harness::new(1);
+    let account = AccountId::new("acct_a").unwrap();
+    let mut archive = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&account), &h.clock).unwrap();
+    let session = SessionId::new("ses_1").unwrap();
+    let older = MessageId::new("msg_0001").unwrap();
+    let newer = MessageId::new("msg_0002").unwrap();
+    let later = h.clock.now_utc().checked_add_millis(1).unwrap();
+    assert!(archive.should_upload(&session, &older, later));
+    assert!(!archive.should_upload(&session, &older, h.clock.now_utc()), "history before enabling is not backfilled");
+
+    assert_eq!(
+        archive.settle_upload(&session, &newer, classify_archive_response(Some(503), None), h.storage.as_ref()),
+        Ok(CursorStep::Unchanged)
+    );
+    assert_eq!(
+        archive.settle_upload(&session, &newer, classify_archive_response(Some(201), None), h.storage.as_ref()),
+        Ok(CursorStep::Advanced)
+    );
+    assert_eq!(archive.advance(&session, &older, h.storage.as_ref()), Ok(CursorStep::Unchanged));
+    assert_eq!(archive.last_archived(&session), Some(&newer));
+    assert!(!archive.should_upload(&session, &older, later));
+    assert!(h.storage.text(CloudStateFile::ChatArchiveCursor).contains("msg_0002"));
+}
+
+#[test]
+fn archive_answers_are_classified_like_the_wire_contract() {
+    assert_eq!(classify_archive_response(Some(200), None), ArchiveResponseClass::Archived);
+    assert_eq!(classify_archive_response(Some(413), None), ArchiveResponseClass::Terminal { status: 413 });
+    assert_eq!(classify_archive_response(Some(401), None), ArchiveResponseClass::StopUntilIdle);
+    assert_eq!(classify_archive_response(Some(429), None), ArchiveResponseClass::RetryLater { after_ms: Some(60_000) });
+    assert_eq!(
+        classify_archive_response(Some(429), Some(9)),
+        ArchiveResponseClass::RetryLater { after_ms: Some(9000) }
+    );
+    assert_eq!(
+        classify_archive_response(Some(429), Some(3600)),
+        ArchiveResponseClass::RetryLater { after_ms: Some(300_000) }
+    );
+    assert_eq!(classify_archive_response(Some(503), None), ArchiveResponseClass::RetryLater { after_ms: None });
+    assert_eq!(classify_archive_response(Some(302), None), ArchiveResponseClass::RetryLater { after_ms: None });
+    assert_eq!(classify_archive_response(None, None), ArchiveResponseClass::RetryLater { after_ms: None });
+}
+
+#[test]
+fn the_archive_cursor_belongs_to_one_account() {
+    let h = Harness::new(1);
+    let a = AccountId::new("acct_a").unwrap();
+    let b = AccountId::new("acct_b").unwrap();
+    let session = SessionId::new("ses_1").unwrap();
+    let mut archive = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&a), &h.clock).unwrap();
+    archive.advance(&session, &MessageId::new("msg_9").unwrap(), h.storage.as_ref()).unwrap();
+
+    let signed_out = ChatArchiveCoordinator::open(h.storage.as_ref(), None, &h.clock).unwrap();
+    assert!(signed_out.last_archived(&session).is_some(), "signing out is not a switch");
+
+    h.clock.advance_millis(5000);
+    let other = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&b), &h.clock).unwrap();
+    assert!(other.last_archived(&session).is_none(), "another account starts over");
+    assert_eq!(other.cursor().enabled_at, h.clock.now_utc());
+
+    h.storage.put(CloudStateFile::ChatArchiveCursor, b"{not json");
+    let corrupt = ChatArchiveCoordinator::open(h.storage.as_ref(), Some(&b), &h.clock).unwrap();
+    assert_eq!(corrupt.cursor().enabled_at, h.clock.now_utc(), "an unreadable cursor skips history");
+    assert!(h.storage.text(CloudStateFile::ChatArchiveCursor).contains("enabled_at"));
+}
+
+#[test]
+fn keywords_match_exactly_as_the_server_matches() {
+    let keywords = vec![
+        ModerationKeyword { category_code: String::from("a"), keyword: String::from("  WeChat ") },
+        ModerationKeyword { category_code: String::from("b"), keyword: String::from("   ") },
+        ModerationKeyword { category_code: String::from("c"), keyword: String::from("100%") },
+        ModerationKeyword { category_code: String::from("d"), keyword: String::from("wechat") },
+        ModerationKeyword { category_code: String::from("e"), keyword: String::from("１００") },
+    ];
+    let hits = match_keywords("add me on WECHAT, 100% real", &keywords);
+    assert_eq!(
+        hits,
+        vec![
+            KeywordHit { category_code: String::from("a"), keyword: String::from("  WeChat ") },
+            KeywordHit { category_code: String::from("c"), keyword: String::from("100%") },
+            KeywordHit { category_code: String::from("d"), keyword: String::from("wechat") },
+        ],
+        "case folded, trimmed, blank skipped, list order, no dedup, no full-width normalisation"
+    );
+    assert!(match_keywords("10%", &keywords).is_empty(), "% is a character, not a pattern");
+    assert_eq!(
+        decode_keywords_response(KEYWORDS_RESPONSE.as_bytes()).unwrap(),
+        vec![ModerationKeyword {
+            category_code: String::from("prohibited_gambling"), keyword: String::from("合成词")
+        }]
+    );
+    assert_eq!(decode_keywords_response(br#"{"keywords":[{"keyword":1}]}"#), Err(DomainError::ContractIncompatible));
+}
+
+#[test]
+fn moderation_blocks_honestly_and_fails_open_without_a_list() {
+    let mut store = ModerationKeywordStore::new();
+    assert_eq!(classify_content("合成词", None, &store), ModerationVerdict::Clear, "no list, no block");
+    let keywords = decode_keywords_response(KEYWORDS_RESPONSE.as_bytes()).unwrap();
+    assert_eq!(store.install(keywords.clone()), ModerationRefresh::Updated);
+    let first = store.snapshot().unwrap().clone();
+    assert_eq!(first.revision(), 1);
+    assert_eq!(store.install(keywords), ModerationRefresh::Unchanged);
+    assert_eq!(store.snapshot().unwrap().revision(), 1);
+
+    assert_eq!(
+        classify_content("这里有合成词", None, &store),
+        ModerationVerdict::BlockedByModeration {
+            source: ContentBlockSource::LocalKeywords,
+            category_code: Some(String::from("prohibited_gambling")),
+        }
+    );
+    assert_eq!(
+        classify_content("a harmless answer", Some("content_filter"), &store),
+        ModerationVerdict::BlockedByModeration { source: ContentBlockSource::Provider, category_code: None }
+    );
+    assert_eq!(
+        classify_content("a harmless answer", Some("SAFETY"), &store),
+        ModerationVerdict::BlockedByModeration { source: ContentBlockSource::Provider, category_code: None }
+    );
+    assert_eq!(classify_content("a harmless answer", Some("stop"), &store), ModerationVerdict::Clear);
+
+    assert_eq!(store.on_unavailable(), ModerationRefresh::Unavailable);
+    assert!(store.snapshot().is_some(), "an outage keeps the last list");
+    store.on_unauthorized();
+    assert!(store.snapshot().is_none(), "a refused credential drops the list");
+    assert_eq!(store.install(vec![]), ModerationRefresh::Updated);
+    assert_eq!(store.snapshot().unwrap().revision(), 2);
+}
+
+#[test]
+fn the_wallet_grant_is_bound_to_its_account_and_expiry() {
+    let h = Harness::new(4);
+    let limits = CheckedLimits::locked().unwrap();
+    let consents = UploadConsentLedger::new();
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let request = WalletTicketExchange::plan(&planner, epoch(4), RequestId::new("req_w").unwrap()).unwrap();
+    assert_eq!((request.route(), request.auth()), (CloudRoute::WalletTicket, CloudAuthMode::PlatformAccess));
+
+    let expires = h.clock.now_utc().checked_add_millis(60_000).unwrap();
+    let ticket = || Redacted::new(String::from("tkt-secret-value"));
+    let grant = WalletTicketExchange::accept(epoch(4), ticket(), expires, h.account.as_ref(), &h.clock).unwrap();
+    assert_eq!(grant.profile(), WebSurfaceProfile::WalletSession);
+    assert!(grant.usable(h.account.as_ref(), &h.clock));
+    assert!(!format!("{grant:?}").contains("tkt-secret"), "the ticket never prints");
+
+    h.clock.advance_millis(60_000);
+    assert!(!grant.usable(h.account.as_ref(), &h.clock), "an expired ticket is not usable");
+    assert_eq!(
+        WalletTicketExchange::accept(epoch(4), ticket(), expires, h.account.as_ref(), &h.clock),
+        Err(DomainError::TicketExpired)
+    );
+    h.account.switch_to(5);
+    assert_eq!(
+        WalletTicketExchange::accept(
+            epoch(4),
+            ticket(),
+            UtcTimestamp::from_epoch_millis(i64::MAX),
+            h.account.as_ref(),
+            &h.clock
+        ),
+        Err(DomainError::StaleEpoch)
+    );
+}
+
+#[test]
+fn ledger_pages_decode_into_integer_money_and_page_by_sequence() {
+    let account = FakeAccount::at(4);
+    let cny = CurrencyCode::parse("CNY").unwrap();
+    let cursor = LedgerCursor::first(epoch(4));
+    let page = decode_ledger_page(LEDGER_PAGE.as_bytes(), &cursor, 3, cny, account.as_ref()).unwrap();
+    let seqs: Vec<u64> = page.transactions.iter().map(|entry| entry.seq).collect();
+    assert_eq!(seqs, [42, 41, 40]);
+    assert_eq!(page.transactions[0].amount, LedgerAmount::Wallet(MoneyMinor::new(-12, cny)));
+    assert_eq!(page.transactions[1].amount, LedgerAmount::Allowance(-12), "allowance units are not money");
+    assert_eq!(page.transactions[2].kind, LedgerKind::PaymentCredited);
+    assert_eq!(page.transactions[2].created_at, UtcTimestamp::from_epoch_millis(1_784_592_000_000));
+    assert_eq!(page.next, Some(LedgerCursor { epoch: epoch(4), before_seq: Some(40) }));
+
+    let partial = decode_ledger_page(LEDGER_PAGE.as_bytes(), &cursor, 50, cny, account.as_ref()).unwrap();
+    assert_eq!(partial.next, None, "a short page is the last one");
+    let after = LedgerCursor { epoch: epoch(4), before_seq: Some(42) };
+    assert_eq!(
+        decode_ledger_page(LEDGER_PAGE.as_bytes(), &after, 3, cny, account.as_ref()),
+        Err(DomainError::ContractIncompatible),
+        "a page must stay below its cursor"
+    );
+    let unordered = LEDGER_PAGE.replace("\"seq\": 41", "\"seq\": 43");
+    assert_eq!(
+        decode_ledger_page(unordered.as_bytes(), &cursor, 3, cny, account.as_ref()),
+        Err(DomainError::ContractIncompatible)
+    );
+    account.switch_to(5);
+    assert_eq!(
+        decode_ledger_page(LEDGER_PAGE.as_bytes(), &cursor, 3, cny, account.as_ref()),
+        Err(DomainError::StaleEpoch)
+    );
+}

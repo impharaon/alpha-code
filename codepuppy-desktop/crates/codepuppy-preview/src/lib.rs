@@ -1,22 +1,320 @@
 //! Preview domain: preview resource identity, reopenable history and the single dynamic
 //! native view (writer `preview-identity`). ADR-058.
+//!
+//! Every preview entry is a reopenable [`PreviewDescriptor`] naming a durable
+//! [`PreviewResourceRef`]; history never holds content or a transient view handle. Opening,
+//! going back or forward, and every account, engine or workspace change re-authorise the entry
+//! through [`Ports::authorise`] before anything is shown, and a refusal clears what was shown.
+//! Bytes are read only through a read-only [`Effect::Fetch`] and verified chunk by chunk; nothing
+//! here can run a tool or a cloud job again. Office documents are converted by the bundled port
+//! under bounds and cached by their verified digest. One native web view per window is
+//! coordinated by [`NativePlacementCoordinator`], hidden whenever window UI covers it.
+//!
+//! The domain is pure: it performs no I/O and reads no clock. Adapters answer
+//! [`Ports::authorise`] synchronously and carry out the returned [`Effect`]s, reporting back with
+//! commands that name the request they answer; answers to a superseded request are ignored.
 #![forbid(unsafe_code)]
 
-use codepuppy_contracts::entities::PreviewResourceRef;
+mod content;
+mod integrity;
+mod office;
+mod path;
+mod placement;
+mod service;
+
+pub use content::{
+    Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, kind_of_extension, kind_of_media_type,
+};
+pub use integrity::{
+    ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
+};
+pub use office::{
+    CancellationToken, OFFICE_CACHE_CAPACITY, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition,
+    OfficeRenditionCache, RenderedPage,
+};
+pub use path::{WorkspaceRelativePath, lies_within};
+pub use placement::{
+    ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
+    OverlayKind,
+};
+pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewService};
+
+use codepuppy_contracts::entities::{
+    A11yNodeKey, AccountEpoch, CanonicalDirectory, EngineGeneration, McpAppViewId, PreviewResourceRef, SurfaceMode,
+    WebSurfaceProfile, WindowId, WorkspaceId,
+};
+use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
+
+/// Identity of one read or conversion; answers carrying another id are stale and ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PreviewRequestId(u64);
+
+impl PreviewRequestId {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A history entry: what to reopen, never what was shown.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PreviewDescriptor {
+    pub resource: PreviewResourceRef,
+}
+
+/// Why a preview could not be shown, other than access or integrity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreviewFailure {
+    /// The adapter could not read the bytes.
+    FetchFailed,
+    /// The source is larger than the preview reads.
+    TooLarge,
+    /// The bundled Office port could not convert the document.
+    ConversionFailed,
+    /// The user stopped the load.
+    Cancelled,
+}
+
+/// What the preview shows of a ready entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewBody {
+    /// Verified text; `truncated` when only its first [`MAX_TEXT_PREVIEW_BYTES`] are shown.
+    Text { text: String, truncated: bool },
+    /// A verified image, drawn natively from the bytes of `content`.
+    Image,
+    /// Pages converted by the bundled Office port.
+    Office(OfficeRendition),
+    /// Content hosted in an isolated web surface placed through the native coordinator.
+    Web { profile: WebSurfaceProfile, target: NativeTarget },
+}
+
+/// A ready entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyPreview {
+    pub kind: ContentKind,
+    /// The verified bytes behind the body; `None` for a live MCP application view.
+    pub content: Option<VerifiedContent>,
+    pub body: PreviewBody,
+}
+
+/// The state of a window's current entry. Only `Ready` carries content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreviewStatus {
+    #[default]
+    Empty,
+    Loading {
+        request: PreviewRequestId,
+        kind: ContentKind,
+        progress: ChunkProgress,
+    },
+    Converting {
+        request: PreviewRequestId,
+        format: OfficeFormat,
+        pages_ready: u32,
+    },
+    Ready(ReadyPreview),
+    /// Access was refused or lost; nothing of the entry is shown.
+    BlockedNotAuthorised,
+    /// The bytes did not match their record; nothing of the entry is shown.
+    IntegrityMismatch,
+    Unsupported,
+    Failed(PreviewFailure),
+}
+
+/// What one window's preview pane shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneSnapshot {
+    pub window: WindowId,
+    pub history: Vec<PreviewDescriptor>,
+    pub cursor: Option<usize>,
+    pub status: PreviewStatus,
+    pub native: NativeView,
+    /// The identity every entry of this pane is authorised under.
+    pub fence: EpochFence,
+}
+
+impl PaneSnapshot {
+    pub fn current(&self) -> Option<&PreviewDescriptor> {
+        self.cursor.and_then(|cursor| self.history.get(cursor))
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.cursor.is_some_and(|cursor| cursor > 0)
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.cursor.is_some_and(|cursor| cursor.saturating_add(1) < self.history.len())
+    }
+}
 
 /// Immutable view published to windows. History stores reopenable descriptors only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    pub history: Vec<PreviewResourceRef>,
-    pub cursor: Option<usize>,
+    pub panes: Vec<PaneSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Open(PreviewResourceRef),
-    Back,
-    Forward,
-    Close,
+    /// Open `resource` in `window`'s pane, after the current entry.
+    Open {
+        window: WindowId,
+        resource: PreviewResourceRef,
+    },
+    Back {
+        window: WindowId,
+    },
+    Forward {
+        window: WindowId,
+    },
+    /// Close the pane: its history and content are dropped.
+    Close {
+        window: WindowId,
+    },
+    /// Stop the current load.
+    Cancel {
+        window: WindowId,
+    },
+    /// Chunk `index` of the read `request`.
+    ChunkArrived {
+        window: WindowId,
+        request: PreviewRequestId,
+        index: u32,
+        bytes: Vec<u8>,
+    },
+    FetchFinished {
+        window: WindowId,
+        request: PreviewRequestId,
+    },
+    FetchFailed {
+        window: WindowId,
+        request: PreviewRequestId,
+    },
+    /// Pages of the conversion `request`, rendered from `source_digest`.
+    OfficePagesArrived {
+        window: WindowId,
+        request: PreviewRequestId,
+        source_digest: Sha256Digest,
+        pages: Vec<RenderedPage>,
+        advisories: Vec<OfficeAdvisory>,
+        finished: bool,
+    },
+    OfficeFailed {
+        window: WindowId,
+        request: PreviewRequestId,
+    },
+    /// The account or engine identity changed; every pane re-authorises and reloads.
+    FenceChanged {
+        account_epoch: AccountEpoch,
+        engine_generation: EngineGeneration,
+    },
+    /// `window` now shows `workspace`; its entry re-authorises and reloads.
+    WorkspaceChanged {
+        window: WindowId,
+        workspace: Option<WorkspaceId>,
+    },
+    /// Access may have changed without an identity change (workspace trust revoked, a package
+    /// disabled); every pane re-authorises and is cleared when refused.
+    Reauthorise,
+    /// The layout reserved `bounds` in `mode` for `window`'s native view.
+    PlaceNative {
+        window: WindowId,
+        mode: SurfaceMode,
+        bounds: NativeBounds,
+    },
+    OpenOverlay {
+        window: WindowId,
+        overlay: OverlayKind,
+        focus: Option<A11yNodeKey>,
+    },
+    CloseOverlay {
+        window: WindowId,
+        overlay: OverlayKind,
+    },
+    SetMode {
+        window: WindowId,
+        mode: SurfaceMode,
+        focus: Option<A11yNodeKey>,
+    },
+    SetMinimized {
+        window: WindowId,
+        minimized: bool,
+    },
+    CloseWindow {
+        window: WindowId,
+    },
+}
+
+impl Command {
+    /// The window the command concerns; `None` concerns every pane.
+    pub fn window(&self) -> Option<WindowId> {
+        match self {
+            Self::FenceChanged { .. } | Self::Reauthorise => None,
+            Self::Open { window, .. }
+            | Self::Back { window }
+            | Self::Forward { window }
+            | Self::Close { window }
+            | Self::Cancel { window }
+            | Self::ChunkArrived { window, .. }
+            | Self::FetchFinished { window, .. }
+            | Self::FetchFailed { window, .. }
+            | Self::OfficePagesArrived { window, .. }
+            | Self::OfficeFailed { window, .. }
+            | Self::WorkspaceChanged { window, .. }
+            | Self::PlaceNative { window, .. }
+            | Self::OpenOverlay { window, .. }
+            | Self::CloseOverlay { window, .. }
+            | Self::SetMode { window, .. }
+            | Self::SetMinimized { window, .. }
+            | Self::CloseWindow { window } => Some(*window),
+        }
+    }
+}
+
+/// The read-only access an adapter uses to fetch authorised bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadGrant {
+    pub resource: PreviewResourceRef,
+    pub fence: EpochFence,
+    /// The real path of a workspace file, as authorised.
+    pub location: Option<ResolvedLocation>,
+}
+
+/// Work the adapters carry out for the domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Read the authorised bytes, chunk by chunk, without running anything.
+    Fetch {
+        window: WindowId,
+        request: PreviewRequestId,
+        grant: ReadGrant,
+    },
+    CancelFetch {
+        window: WindowId,
+        request: PreviewRequestId,
+    },
+    ConvertOffice(OfficeConversionJob),
+    CancelConversion {
+        window: WindowId,
+        request: PreviewRequestId,
+    },
+    ShowNative {
+        window: WindowId,
+        placement: ActiveNativePlacement,
+    },
+    HideNative {
+        window: WindowId,
+    },
+}
+
+/// Result of one command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub effects: Vec<Effect>,
+    /// The focus target to restore now that the native region is visible again.
+    pub restore_focus: Option<A11yNodeKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -25,21 +323,47 @@ pub enum DomainError {
     NotAuthorised,
     #[error("there is no history entry in that direction")]
     NoHistory,
+    #[error("the preview bytes do not match their record")]
+    IntegrityMismatch,
+    #[error("the preview resource is larger than a preview reads")]
+    TooLarge,
+    #[error("only the HTML preview and MCP application sandboxes are placed in a window")]
+    UnsupportedProfile,
 }
 
-/// Re-authorisation of a descriptor before it is reopened.
+/// Where a workspace file really resolves, after links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedLocation {
+    pub root: CanonicalDirectory,
+    pub real_path: String,
+}
+
+/// How an authorised resource is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadPlan {
+    /// Bytes of a workspace file or a cloud run artifact.
+    Bytes { facts: ContentFacts, integrity: ExpectedIntegrity },
+    /// Source bytes of a rich block of a message.
+    RichBlock { kind: RichBlockKind, integrity: ExpectedIntegrity },
+    /// A live MCP application view; nothing is fetched.
+    McpApp { view_id: McpAppViewId },
+}
+
+/// The adapter's answer to [`Ports::authorise`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorisedResource {
+    /// The identity the adapter authorised under; it must be the current one.
+    pub fence: EpochFence,
+    /// Required for workspace files.
+    pub location: Option<ResolvedLocation>,
+    pub plan: ReadPlan,
+}
+
+/// Re-authorisation of a descriptor before it is reopened. Account, workspace trust and package
+/// state live in the adapters; the domain asks before every open and after every change.
 pub trait Ports: Send + Sync {
-    fn authorise(&self, resource: &PreviewResourceRef) -> Result<(), DomainError>;
+    fn authorise(&self, resource: &PreviewResourceRef, fence: &EpochFence) -> Result<AuthorisedResource, DomainError>;
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_starts_without_history() {
-        let snapshot = Snapshot::default();
-        assert!(snapshot.history.is_empty() && snapshot.cursor.is_none());
-    }
-}
+mod tests;

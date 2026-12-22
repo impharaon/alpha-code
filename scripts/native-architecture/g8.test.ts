@@ -10,13 +10,116 @@ type Mutation = (tree: Tree) => Tree
 const APP = "apps/desktop"
 const HOST = APP + "/src/application"
 const AREAS = Object.keys(PRODUCT_ENTRIES)
+/** Where the journey of HC-05 may live as a scenario of its own. */
+const HC05_GATE = { target: "hc05_full_journey", file: "tests/scenarios/hc05_full_journey.rs" }
 const layers = new Map<string, "ui" | "feature" | "application">([
   ["codepuppy-ui", "ui"], ["codepuppy-desktop", "application"], ...AREAS.map(area => ["feature-" + area, "feature"] as const),
 ])
 const rules = { layers }
 
-const feature = (area: string) => `use codepuppy_ui::Node;
+const UI = "crates/codepuppy-ui/src"
+const uiLib = `pub mod render;
+pub mod widgets;
 
+pub enum Command {
+    Start,
+}
+
+impl Command {
+    pub const fn id_str(self) -> &'static str {
+        "app.start"
+    }
+
+    pub fn from_id_str(id: &str) -> Option<Self> {
+        (id == "app.start").then_some(Self::Start)
+    }
+}
+
+pub enum UiIntent {
+    Command(&'static str),
+    Choose { listbox: &'static str, index: usize },
+}
+
+pub enum Role {
+    Group,
+    Button,
+    Textbox,
+}
+
+impl Role {
+    pub const fn aria(self) -> &'static str {
+        match self {
+            Self::Group => "group",
+            Self::Button => "button",
+            Self::Textbox => "textbox",
+        }
+    }
+}
+
+pub enum Node {
+    Column { key: &'static str, children: Vec<Node> },
+    Button { key: &'static str, command: &'static str },
+    Listbox { key: &'static str, choices: Vec<String> },
+    Textbox { key: &'static str, value: String },
+    TextInput { key: &'static str, value: String, editable: bool },
+}
+
+impl Node {
+    pub const fn role(&self) -> Role {
+        match self {
+            Self::Column { .. } | Self::Listbox { .. } => Role::Group,
+            Self::Button { .. } => Role::Button,
+            Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
+        }
+    }
+}
+`
+const uiRender = `use rune::{El, col};
+
+use crate::widgets::{composer_box, preview_box};
+use crate::{Node, Role};
+
+pub fn render_node(node: &Node) -> El {
+    match node {
+        Node::Column { key, children } => col().key(*key).children(children.iter().map(|child| {
+            let drawn = render_node(child);
+            if matches!(child, Node::TextInput { .. } | Node::Textbox { .. }) { drawn.grow(1.0) } else { drawn }
+        })),
+        Node::Button { key, .. } | Node::Listbox { key, .. } => col().key(*key).role(Role::Button.aria()),
+        Node::Textbox { key, value } => composer_box(key, value),
+        Node::TextInput { key, value, editable } => {
+            if *editable {
+                composer_box(key, value)
+            } else {
+                preview_box(key, value)
+            }
+        }
+    }
+}
+`
+const uiWidgets = `use rune::{El, TextEdit, col, text, text_input};
+
+fn published(key: &str, content: &str) -> El {
+    text_input(&TextEdit::new(content)).key(key).label(content)
+}
+
+pub fn composer_box(key: &str, content: &str) -> El {
+    let input = published(key, content).tab_index(-1);
+    col().child(input).child(col().focusable(true).child(text(content)))
+}
+
+pub fn preview_box(key: &str, content: &str) -> El {
+    col().child(published(key, content).read_only(true)).child(text(content))
+}
+`
+
+/** The text box of a page: the two that share the draft, whose text comes in by keys and no control. */
+const FIELDS: Record<string, string> = { models: "DRAFT_KEY", conversation: "COMPOSER" }
+const feature = (area: string) => `use codepuppy_ui::{Command, Node, UiIntent};
+
+pub const PICK_COMMAND: &str = "${area}.pick";
+pub const LIST_KEY: &str = "${area}/list";
+${FIELDS[area] ? `pub const ${FIELDS[area]}: &str = "${area}/field";\n` : ""}
 pub enum Choice {
     Open,
     Other,
@@ -30,26 +133,57 @@ pub enum FeatureAction {
     Type(String),
 }
 
+pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    match intent {
+        UiIntent::Command(PICK_COMMAND) => props.open.then_some(FeatureAction::Pick { choice: Choice::Open }),
+        UiIntent::Command(id) => (Command::from_id_str(id) == Some(Command::Start)).then_some(FeatureAction::Press),
+        UiIntent::Choose { listbox: LIST_KEY, index } => props.names.get(index).map(${area === "models" ? "|_| FeatureAction::Press" : "|name| FeatureAction::Type(name.clone())"}),
+        UiIntent::Choose { .. } => None,
+    }
+}
+
 mod page;
 pub use page::{ViewProps, view};
 // ${area}
 `
-const page = (area: string) => `use codepuppy_ui::Node;
+const page = (area: string) => `use codepuppy_ui::{Command, Node};
 
-pub struct ViewProps;
+use crate::*;
+
+pub struct ViewProps {
+    pub open: bool,
+    pub names: Vec<String>,
+}
 
 pub fn view(props: &ViewProps) -> Node {
     column(props)
 }
 
-fn column(_: &ViewProps) -> Node {
-    Node::Column { key: "${area}/root", children: Vec::new() }
+fn button(key: &'static str, command: &'static str) -> Node {
+    Node::Button { key, command }
 }
+
+fn column(props: &ViewProps) -> Node {
+    let children = vec![
+        button("${area}/start", Command::Start.id_str()),
+        button("${area}/pick", PICK_COMMAND),
+        Node::Listbox { key: LIST_KEY, choices: props.names.clone() },
+${FIELDS[area] ? `        Node::Textbox { key: ${FIELDS[area]}, value: String::new() },\n` : ""}    ];
+    Node::Column { key: "${area}/root", children }
+}
+`
+const press = (area: string) => `    pub fn ${area}_intent(&self, window: u64, intent: UiIntent) -> Result<(), HostError> {
+        if let Some(action) = feature_${area}::intent_action(&self.props(window), intent) {
+            return self.${area}_action(window, action);
+        }
+        Ok(())
+    }
 `
 const useCase = (area: string) => `use super::*;
 use feature_${area}::{Choice, FeatureAction as Action};
 
 impl DesktopHost {
+${press(area)}
     pub fn ${area}_action(&self, window: u64, action: Action) -> Result<(), HostError> {
         match action {
             Action::Press => self.start(window),
@@ -70,6 +204,7 @@ const settingsUseCase = `use super::*;
 use feature_settings::FeatureAction as Action;
 
 impl DesktopHost {
+${press("settings")}
     pub fn settings_action(&self, window: u64, action: Action) -> Result<(), HostError> {
         match &action {
             Action::Press => return self.start(window),
@@ -91,26 +226,85 @@ pub fn apply(store: &Store, action: &Action) -> bool {
 }
 `
 const input = `use super::*;
+use feature_models::FeatureAction as ModelsAction;
 
 impl DesktopHost {
     fn draft_focused(&self, window: u64, focused: Option<&str>) -> bool {
-        self.windows.get(window).surface == Surface::Models && focused.is_some()
+        match self.windows.get(window).surface {
+            Surface::Models => focused == Some(feature_models::DRAFT_KEY),
+            Surface::Conversation => focused == Some(feature_conversation::COMPOSER),
+            _ => false,
+        }
+    }
+
+    fn note_focused(&self, window: u64, focused: Option<&str>) -> bool {
+        self.windows.get(window).surface == Surface::Models && focused == Some("models/note")
+    }
+
+    fn compose_note(&self, window: u64, event: &Ime) -> bool {
+        let shown = match event {
+            Ime::Preedit(text, ..) => text.as_str(),
+            Ime::Commit(_) => "",
+            _ => return false,
+        };
+        self.windows.get(window).composing = shown.to_owned();
+        true
     }
 
     pub fn handle_ime(&self, window: u64, event: &Ime, focused: Option<&str>) -> bool {
+        if self.note_focused(window, focused) {
+            let taken = self.compose_note(window, event);
+            if let Ime::Commit(note) = event {
+                self.edit_note(window, note.clone());
+            }
+            return taken;
+        }
         if !self.draft_focused(window, focused) {
             return false;
         }
-        match event {
-            Ime::Preedit(text, ..) => self.compose(window, text),
-            Ime::Commit(text) => self.append(window, text),
-            _ => return false,
+        let preedit = match event {
+            Ime::Preedit(text, ..) => Some((!text.is_empty()).then(|| text.clone())),
+            Ime::Commit(_) => Some(None),
+            _ => None,
+        };
+        let Some(preedit) = preedit else { return false };
+        self.windows.get(window).preedit = preedit;
+        if let Ime::Commit(text) = event {
+            self.models_action(window, ModelsAction::Type(text.clone())).ok();
         }
         true
     }
 
     pub fn handle_key(&self, window: u64, event: &KeyEvent, focused: Option<&str>) -> bool {
-        self.draft_focused(window, focused) && self.append(window, &event.text)
+        if self.note_focused(window, focused) {
+            if let Key::Text(note) = &event.key {
+                self.edit_note(window, note.clone());
+                return true;
+            }
+        }
+        let typing = self.draft_focused(window, focused);
+        if typing && !event.mods.cmd {
+            let action = match &event.key {
+                Key::Text(text) => Some(ModelsAction::Type(text.clone())),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.models_action(window, action).ok();
+                return true;
+            }
+        }
+        false
+    }
+}
+`
+/** Each page on its own surface: what is drawn, and where a press goes. */
+const frame = `use super::*;
+
+impl DesktopHost {
+    pub fn page(&self, window: u64) -> Node {
+        match self.windows.get(window).surface {
+${Object.entries(PRODUCT_ENTRIES).map(([area, surface]) => `            Surface::${surface} => feature_${area}::view(&self.props(window)),`).join("\n")}
+        }
     }
 }
 `
@@ -123,7 +317,11 @@ const shell = `impl WindowShell {
 }
 
 pub fn window_view(shell: &WindowShell) -> El {
-    frame(shell).on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
+    let page = shell.host.page(shell.window);
+    let body = match shell.surface {
+${Object.entries(PRODUCT_ENTRIES).map(([area, surface]) => `        Surface::${surface} => render_node(&page, |shell, intent| shell.host.${area}_intent(shell.window, intent)),`).join("\n")}
+    };
+    frame(body).on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
         shell.host.handle_key(shell.window, event, tx.focused())
     })
 }
@@ -137,7 +335,7 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 `
 const entryTest = (area: string, surface: string) => `#[test]
-fn the_${area}_page_is_used_from_its_window() {
+fn the_${area}_entry_is_used_from_its_window() {
     let mut rt = runtime(host().open_window(Surface::${surface}));
     press(&mut rt, "${area}/start");
     assert!(rt.find("${area}/started").is_some());
@@ -181,12 +379,31 @@ fn a_fault_is_said_in_its_window() {
     assert_eq!(a11y_node(&rt, "app/window-error").role(), A11yRole::Alert);
 }
 `
+/** The whole journey: a scenario of its own, or the last test of the entries. */
+const JOURNEY = "one_user_goes_from_the_first_start_to_a_scheduled_run"
+const journey = `
+#[test]
+fn ${JOURNEY}() {
+    let host = host();
+    let mut rt = window(&host, Surface::Models);
+    for surface in [Surface::Customization, Surface::Workspace, Surface::Conversation] {
+        go(&mut rt, surface);
+        press(&mut rt, "app/next");
+    }
+    assert!(rt.find("conversation/answer").is_some());
+    host.shutdown();
+    let again = window(&restarted(&host), Surface::Automations);
+    assert!(again.find("automation/run").is_some());
+}
+`
 const registered = `[[test]]\nname = "${G8_GATE.target}"\npath = "../../${G8_GATE.file}"\n`
 
 const complete = (): Tree => new Map([
   ["Cargo.toml", "[workspace]\n"],
   ["crates/codepuppy-ui/Cargo.toml", '[package]\nname = "codepuppy-ui"\n'],
-  ["crates/codepuppy-ui/src/lib.rs", "pub enum Node {\n    Column { key: &'static str, children: Vec<Node> },\n    Text { key: &'static str },\n}\n"],
+  [UI + "/lib.rs", uiLib],
+  [UI + "/render.rs", uiRender],
+  [UI + "/widgets.rs", uiWidgets],
   ...AREAS.flatMap((area): Array<[string, string]> => [
     [`features/${area}/Cargo.toml`, `[package]\nname = "feature-${area}"\n`],
     [`features/${area}/src/lib.rs`, feature(area)],
@@ -197,7 +414,7 @@ const complete = (): Tree => new Map([
   [APP + "/src/lib.rs", "pub mod application;\nmod bindings;\nmod shell;\n"],
   [APP + "/src/bindings/mod.rs", "pub mod settings;\n"],
   [APP + "/src/bindings/settings.rs", settingsBinding],
-  [HOST + "/mod.rs", `${["input", ...AREAS].map(name => `mod ${name};`).join("\n")}
+  [HOST + "/mod.rs", `${["frame", "input", ...AREAS].map(name => `mod ${name};`).join("\n")}
 
 pub enum HostError {
     NotConnected(u8),
@@ -206,9 +423,10 @@ pub enum HostError {
 
 pub struct DesktopHost;
 `],
+  [HOST + "/frame.rs", frame],
   [HOST + "/input.rs", input],
   [APP + "/src/shell.rs", shell],
-  [G8_GATE.file, gateTests],
+  [G8_GATE.file, gateTests + journey],
 ])
 
 const edit = (file: string, from: string, to: string): Mutation => tree => {
@@ -219,11 +437,12 @@ const edit = (file: string, from: string, to: string): Mutation => tree => {
 const append = (file: string, code: string): Mutation => tree => new Map(tree).set(file, tree.get(file)! + code)
 const chain = (...steps: Mutation[]): Mutation => tree => steps.reduce((current, apply) => apply(current), tree)
 const messagesOf = (tree: Tree) => collectG8Violations(tree, rules).violations.map(item => item.message)
+const drop = (file: string, line: string) => edit(file, line, "")
 const lineIn = (tree: Tree, file: string, text: string) => tree.get(file)!.split("\n").findIndex(line => line.includes(text)) + 1
 
 test("a workspace whose seven pages all act and are proven passes", () => {
   expect(messagesOf(complete())).toEqual([])
-  expect(checkG8(complete(), rules)).toEqual({ entries: 7, actions: 21, proofs: 11, tests: 11 })
+  expect(checkG8(complete(), rules)).toEqual({ entries: 7, actions: 21, proofs: 12, tests: 12 })
 })
 
 test("an action answered with NotConnected fails in every page, with its file and line", () => {
@@ -257,10 +476,10 @@ test("however NotConnected is written, an action that always gets it is found", 
 test("a choice inside an action may not be disconnected either", () => {
   const file = HOST + "/workspace.rs"
   const arm = edit(file, "Choice::Other => self.stop(window),", "Choice::Other => return Err(HostError::NotConnected(1)),")
-  expect(messagesOf(arm(complete()))).toEqual([expect.stringMatching(/workspace\.rs:10: feature-action: Choice::Other of feature-workspace is answered with NotConnected$/)])
+  expect(messagesOf(arm(complete()))).toEqual([expect.stringMatching(/workspace\.rs:17: feature-action: Choice::Other of feature-workspace is answered with NotConnected$/)])
   const condition = edit(file, "=> match choice {\n                Choice::Open => self.start(window),\n                Choice::Other => self.stop(window),\n            },",
     "=> {\n                if choice != Choice::Open {\n                    return Err(HostError::NotConnected(1));\n                }\n                self.start(window)\n            }")
-  expect(messagesOf(condition(complete()))).toEqual([expect.stringMatching(/workspace\.rs:9: feature-action: FeatureAction::Pick of feature-workspace is answered with NotConnected unless it is Choice::Open$/)])
+  expect(messagesOf(condition(complete()))).toEqual([expect.stringMatching(/workspace\.rs:16: feature-action: FeatureAction::Pick of feature-workspace is answered with NotConnected unless it is Choice::Open$/)])
 })
 
 test("an action no arm acts on fails, also where a wildcard keeps the build going", () => {
@@ -268,7 +487,7 @@ test("an action no arm acts on fails, also where a wildcard keeps the build goin
     ...AREAS.filter(area => area !== "settings").map((area): [string, string, Mutation] =>
       [area, area + ".rs:6", edit(`${HOST}/${area}.rs`, "Action::Press => self.start(window),", "_ => Ok(()),")]),
     ["settings", "settings.rs:5", edit(HOST + "/settings.rs", "            Action::Press => return self.start(window),\n", "")],
-    ["account", "account.rs:5", edit(HOST + "/account.rs", "Action::Press => self.start(window),", "Action::Press => Ok(()),")],
+    ["account", "account.rs:5", edit(HOST + "/account.rs", "Action::Press => self.start(window),", "Action::Press => return Err(HostError::Busy),")],
     ["account", "account.rs:5", edit("features/account/src/lib.rs", "    Press,", "    Press,\n    Renew,")],
     ["settings", "settings.rs:5", edit(APP + "/src/bindings/settings.rs", "Action::Type(text) => store.write(text),", "Action::Type(_) => false,")],
     ["settings", "settings.rs:5", edit(HOST + "/settings.rs", "self.writer.submit(Job { window, action });", "self.writer.wake();")],
@@ -290,8 +509,8 @@ test("a use case that is gone or cannot be read is not taken for one that acts",
 test("a page of unkeyed or foreign nodes fails", () => {
   const file = "features/models/src/page.rs"
   const cases: Array<[Mutation, string]> = [
-    [edit(file, 'key: "models/root"', 'key: ""'), "page.rs:10: accessible-view: Node::Column of feature-models has no key"],
-    [edit(file, 'Node::Column { key: "models/root", children: Vec::new() }', "drawn()"), "accessible-view: the view of feature-models builds no keyed Node"],
+    [edit(file, 'key: "models/root"', 'key: ""'), "page.rs:25: accessible-view: Node::Column of feature-models has no key"],
+    [edit(file, "    column(props)", "    drawn()"), "accessible-view: the view of feature-models builds no keyed Node"],
     [edit(file, "pub fn view(props: &ViewProps) -> Node", "pub fn view(props: &ViewProps) -> String"), "accessible-view: feature-models has no view that answers a codepuppy-ui Node"],
   ]
   for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
@@ -304,9 +523,6 @@ test("keys and compositions have to reach the page in front, without waiting for
     [edit(APP + "/src/shell.rs", ".on_ime(window_ime)", ""), "shell.rs: input-route: the window registers no on_ime"],
     [edit(APP + "/src/shell.rs", "    shell.host.handle_ime(shell.window, event, tx.focused())", "    false"), "the on_ime of the window does not hand the event to handle_ime"],
     [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to handle_key"],
-    [edit(HOST + "/input.rs", "Ime::Preedit(text, ..) => self.compose(window, text),", "Ime::Preedit(..) => {}"), "input.rs:8: input-route: handle_ime does nothing with Ime::Preedit"],
-    [edit(HOST + "/input.rs", "            Ime::Commit(text) => self.append(window, text),\n", ""), "handle_ime does nothing with Ime::Commit"],
-    [edit(HOST + "/input.rs", ".surface == Surface::Models", ".ready"), "handle_key does not ask which page is in front"],
     [append(HOST + "/input.rs", "\nfn remember(text: &str) {\n    std::fs::write(\"draft\", text).ok();\n}\n"), "input-route: std::fs would hold up the window"],
     [append(HOST + "/input.rs", "\nuse std::{net, time};\n"), "input-route: std::net would hold up the window"],
     [append(APP + "/src/bindings/settings.rs", "\nuse std as system;\nfn load() {\n    system::fs::read(\"x\").ok();\n}\n"), "bindings/settings.rs:13: input-route: std::fs would hold up the window"],
@@ -314,6 +530,157 @@ test("keys and compositions have to reach the page in front, without waiting for
   for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
   const tested = append(HOST + "/input.rs", "\n#[cfg(test)]\nmod tests {\n    use std::fs;\n}\n")
   expect(messagesOf(tested(complete()))).toEqual([])
+})
+
+test("each control a page draws is taken by its intent_action, and each action is asked for", () => {
+  const pick = "        UiIntent::Command(PICK_COMMAND) => props.open.then_some(FeatureAction::Pick { choice: Choice::Open }),\n"
+  for (const area of AREAS) {
+    const file = `features/${area}/src/lib.rs`
+    const unmapped = [
+      expect.stringMatching(new RegExp(`${area}/src/lib\\.rs:\\d+: feature-action: no control and no key asks for FeatureAction::Pick of feature-${area}$`)),
+      expect.stringMatching(new RegExp(`${area}/src/page\\.rs:\\d+: feature-action: the page of feature-${area} draws a control for PICK_COMMAND, which its intent_action answers with nothing$`)),
+    ]
+    expect(messagesOf(drop(file, pick)(complete())), area).toEqual(unmapped)
+    expect(messagesOf(edit(file, "props.open.then_some(FeatureAction::Pick { choice: Choice::Open })", "None")(complete())), area).toEqual(unmapped)
+  }
+  const file = "features/account/src/lib.rs"
+  const cases: Array<[Mutation, string]> = [
+    // Another control still asks for the action; this one is dead all the same.
+    [edit(file, "(Command::from_id_str(id) == Some(Command::Start)).then_some(FeatureAction::Press)", "Some(FeatureAction::Press)"), "draws a control for Command::Start"],
+    [edit(file, "        UiIntent::Choose { listbox: LIST_KEY, index } => ", "        UiIntent::Choose { listbox: OTHER_KEY, index } => "), "draws a control for LIST_KEY"],
+    [edit("features/account/src/page.rs", '"account/pick", PICK_COMMAND', '"account/pick", OTHER_COMMAND'), "draws a control for OTHER_COMMAND"],
+    [edit("features/account/src/page.rs", "Node::Button { key, command }", 'Node::Button { key, command: "account.other" }'), "draws a control for account.other"],
+    [chain(edit(file, "    Press,", "    Press,\n    Renew,"), edit(HOST + "/account.rs", "Action::Press => self.start(window),", "Action::Press | Action::Renew => self.start(window),")), "no control and no key asks for FeatureAction::Renew"],
+    [edit(HOST + "/account.rs", "return self.account_action(window, action);", "return Ok(());"), "account_intent does not hand what intent_action of feature-account answers"],
+    [edit(HOST + "/account.rs", "feature_account::intent_action", "feature_models::intent_action"), "account_intent does not hand what intent_action of feature-account answers"],
+    [edit(file, "pub fn intent_action", "fn answer"), "feature-account has no intent_action"],
+  ]
+  const constants = append(file, 'pub const OTHER_COMMAND: &str = Command::Start.id_str();\npub const OTHER_KEY: &str = "account/other";\n')
+  for (const [apply, expected] of cases) expect(messagesOf(chain(constants, apply)(complete())), expected).toContainEqual(expect.stringContaining(expected))
+  expect(messagesOf(constants(complete()))).toEqual([])
+  // An action known to be left over may stay unasked, and may not stay on the list once it is asked for.
+  const left = chain(edit("features/conversation/src/lib.rs", "    Press,", "    Press,\n    EditDraft,"),
+    edit(HOST + "/conversation.rs", "Action::Press => self.start(window),", "Action::Press | Action::EditDraft => self.start(window),"))
+  expect(messagesOf(left(complete()))).toEqual([])
+  const again = edit("features/conversation/src/lib.rs", "UiIntent::Choose { .. } => None,", "UiIntent::Choose { .. } => Some(FeatureAction::EditDraft),")
+  expect(messagesOf(chain(left, again)(complete()))).toEqual([expect.stringContaining("FeatureAction::EditDraft of feature-conversation is asked for again: take it from UNOFFERED")])
+})
+
+test("an arm that does nothing acts on nothing, whatever stands around it", () => {
+  const file = HOST + "/account.rs"
+  const press = "Action::Press => self.start(window),"
+  const dead = /feature-action: (?:no arm acts on FeatureAction::Press of feature-account|FeatureAction::Press of feature-account is answered with Ok and nothing is done)/
+  // The use case first gives each action what the window showed, which acts on none of them.
+  const rebuilt = edit(file, "            return self.account_action(window, action);",
+    "            let action = match action {\n                Action::Press => Action::Press,\n                Action::Type(text) => Action::Type(text.trim().to_owned()),\n                other => other,\n            };\n            return self.account_action(window, action);")
+  const helper = append(file, "\nimpl DesktopHost {\n    fn begin(&self, window: u64) -> Result<(), HostError> {\n        self.begun(window)\n    }\n\n    fn begun(&self, _: u64) -> Result<(), HostError> {\n        Ok(())\n    }\n}\n")
+  const cases: Array<[string, Mutation]> = [
+    ["the bare answer", edit(file, press, "Action::Press => Ok(()),")],
+    ["returned", edit(file, press, "Action::Press => return Ok(()),")],
+    ["behind an arm that hands the action on", chain(rebuilt, edit(file, press, "Action::Press => return Ok(()),"))],
+    ["behind a press of an earlier page", edit(file, press, "Action::Press if self.is_late(window) => return Ok(()),\n            Action::Press => Ok(()),")],
+    ["with a value that is dropped", edit(file, press, "Action::Press => {\n                let _ = window;\n                Ok(())\n            }")],
+    ["by a refusal", edit(file, press, "Action::Press => Err(HostError::Busy),")],
+    ["through a helper that does nothing", chain(helper, edit(file, press, "Action::Press => self.begin(window),"))],
+  ]
+  for (const [name, apply] of cases) expect(messagesOf(apply(complete())), name).toEqual([expect.stringMatching(dead)])
+  expect(messagesOf(rebuilt(complete()))).toEqual([])
+  // What the action carries may go on by itself, and an action that was acted on may be left out further down.
+  const carried = edit(file, "            Action::Type(text) => {", "            Action::Type(text) if self.is_open(window) => text,\n            Action::Type(text) => {")
+  expect(messagesOf(carried(complete()))).toEqual([])
+  const later = edit(file, "        match action {", "        if let Action::Press = action {\n            return self.start(window);\n        }\n        match action {")
+  expect(messagesOf(chain(later, edit(file, press, "Action::Press => return Ok(()),"))(complete()))).toEqual([])
+})
+
+test("an action nested in an action is held to the same", () => {
+  const lib = "features/models/src/lib.rs", file = HOST + "/models.rs"
+  const nested = chain(
+    edit(lib, "    Press,", "    Press,\n    Row(RowAction),"),
+    append(lib, "pub enum RowAction {\n    Edit,\n    Remove,\n}\n"),
+    edit(lib, "        UiIntent::Choose { .. } => None,", '        UiIntent::Choose { listbox: "models/rows", index: 0 } => Some(FeatureAction::Row(RowAction::Edit)),\n        UiIntent::Choose { .. } => Some(FeatureAction::Row(RowAction::Remove)),'),
+    edit(file, "Action::Press => self.start(window),", "Action::Press => self.start(window),\n            Action::Row(row) => self.row_action(window, row),"),
+    append(file, "\nimpl DesktopHost {\n    fn row_action(&self, window: u64, row: feature_models::RowAction) -> Result<(), HostError> {\n        match row {\n            feature_models::RowAction::Edit => self.edit(window),\n            feature_models::RowAction::Remove => self.remove(window),\n        }\n    }\n}\n"),
+  )
+  expect(messagesOf(nested(complete()))).toEqual([])
+  const idle = edit(file, "RowAction::Remove => self.remove(window),", "RowAction::Remove => Ok(()),")
+  expect(messagesOf(chain(nested, idle)(complete()))).toEqual([expect.stringContaining("RowAction::Remove of feature-models is answered with Ok and nothing is done")])
+  const unasked = edit(lib, "Some(FeatureAction::Row(RowAction::Remove))", "None")
+  expect(messagesOf(chain(nested, unasked)(complete()))).toEqual([expect.stringContaining("no control and no key asks for RowAction::Remove of feature-models")])
+})
+
+test("each surface draws its own page and hands presses to its own use case", () => {
+  const surfaces = Object.entries(PRODUCT_ENTRIES)
+  for (const [idx, [area, surface]] of surfaces.entries()) {
+    const other = surfaces[(idx + 1) % surfaces.length]![0]
+    const draws = `            Surface::${surface} => feature_${area}::view(&self.props(window)),`
+    const takes = `        Surface::${surface} => render_node(&page, |shell, intent| shell.host.${area}_intent(shell.window, intent)),`
+    expect(messagesOf(edit(HOST + "/frame.rs", draws, draws.replace(`feature_${area}`, `feature_${other}`))(complete())), area)
+      .toEqual([expect.stringMatching(new RegExp(`frame\\.rs:\\d+: surface-route: Surface::${surface} is answered with view of feature-${other}$`))])
+    expect(messagesOf(edit(APP + "/src/shell.rs", takes, takes.replace(`${area}_intent`, `${other}_intent`))(complete())), area)
+      .toEqual([expect.stringMatching(new RegExp(`shell\\.rs:\\d+: surface-route: Surface::${surface} is answered with ${other}_intent of feature-${other}$`))])
+    expect(messagesOf(drop(HOST + "/frame.rs", draws + "\n".repeat(idx < surfaces.length - 1 ? 1 : 0))(complete())), area).toEqual([expect.stringContaining(`no window draws Surface::${surface} with the view of feature-${area}`)])
+    expect(messagesOf(drop(APP + "/src/shell.rs", takes)(complete())), area).toEqual([expect.stringContaining(`no window hands the presses of Surface::${surface} to ${area}_intent`)])
+  }
+  const typed = edit(HOST + "/input.rs", "Surface::Conversation => focused == Some(feature_conversation::COMPOSER)", "Surface::Settings => focused == Some(feature_conversation::COMPOSER)")
+  expect(messagesOf(typed(complete()))).toEqual([expect.stringMatching(/input\.rs:\d+: surface-route: Surface::Settings is answered with COMPOSER of feature-conversation$/)])
+  const asked = edit(HOST + "/input.rs", '.surface == Surface::Models && focused == Some("models/note")', ".surface == Surface::Account && focused == Some(feature_models::LIST_KEY)")
+  expect(messagesOf(asked(complete()))).toEqual([expect.stringMatching(/input\.rs:\d+: surface-route: Surface::Account is answered with LIST_KEY of feature-models$/)])
+})
+
+test("each text that can be edited takes compositions, commits and typed characters", () => {
+  const file = HOST + "/input.rs"
+  const commit = "        if let Ime::Commit(text) = event {\n            self.models_action(window, ModelsAction::Type(text.clone())).ok();\n        }\n"
+  const typed = "                Key::Text(text) => Some(ModelsAction::Type(text.clone())),\n"
+  const cases: Array<[Mutation, string]> = [
+    [drop(file, commit), "handle_ime does nothing with Ime::Commit in the text draft_focused finds"],
+    [edit(file, "Ime::Preedit(text, ..) => Some((!text.is_empty()).then(|| text.clone())),", "Ime::Preedit(..) => None,"), "handle_ime does nothing with Ime::Preedit in the text draft_focused finds"],
+    [drop(file, "        self.windows.get(window).preedit = preedit;\n"), "handle_ime does nothing with Ime::Preedit in the text draft_focused finds"],
+    // The other field still takes them, which says nothing about the composer.
+    [edit(file, "            if let Ime::Commit(note) = event {", "            if let Ime::Disabled = event {"), "handle_ime does nothing with Ime::Commit in the text note_focused finds"],
+    [edit(file, 'Ime::Preedit(text, ..) => text.as_str(),', 'Ime::Preedit(..) => "",'), "handle_ime does nothing with Ime::Preedit in the text note_focused finds"],
+    [drop(file, typed), "handle_key does nothing with Key::Text in the text draft_focused finds"],
+    [edit(file, typed, "                Key::Text(_) => None,\n"), "handle_key does nothing with Key::Text in the text draft_focused finds"],
+    [edit(file, "if let Key::Text(note) = &event.key {", "if let Key::Paste(note) = &event.key {"), "handle_key does nothing with Key::Text in the text note_focused finds"],
+    [edit(file, "        let typing = self.draft_focused(window, focused);\n", "        let typing = false;\n"), "handle_key passes over the text draft_focused finds, which handle_ime edits"],
+    [drop(file, "            Surface::Conversation => focused == Some(feature_conversation::COMPOSER),\n"), "the text box COMPOSER of feature-conversation takes no typing"],
+    [edit(file, "feature_models::DRAFT_KEY", "feature_models::LIST_KEY"), "the text box DRAFT_KEY of feature-models takes no typing"],
+    [edit("features/account/src/page.rs", "        Node::Listbox {", '        Node::TextInput { key: LIST_KEY, value: String::new(), editable: props.open },\n        Node::Listbox {'), "the text box LIST_KEY of feature-account takes no typing"],
+  ]
+  for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
+  const read = edit("features/account/src/page.rs", "        Node::Listbox {", '        Node::TextInput { key: LIST_KEY, value: String::new(), editable: false },\n        Node::Listbox {')
+  expect(messagesOf(read(complete()))).toEqual([])
+})
+
+test("a text box reaches a screen reader as a text input and not as a group", () => {
+  const box = /accessible-view: Node::Textbox is drawn without a keyed text_input of Rune, so a screen reader finds a group and no text input$/
+  const widgets = UI + "/widgets.rs"
+  const cases: Array<[string, Mutation, unknown]> = [
+    ["an element with a role of its own", edit(widgets, "text_input(&TextEdit::new(content)).key(key)", 'col().key(key).role("textbox")'), box],
+    ["a text input that is made a group", edit(widgets, ".key(key).label(content)", ".key(key).role(Role::Group.aria()).label(content)"), box],
+    ["a group by the one that calls it", edit(widgets, ".tab_index(-1)", '.role("group")'), box],
+    ["out of the tree", edit(widgets, ".tab_index(-1)", ".a11y_hidden()"), box],
+    ["without the key of the field", edit(widgets, "text_input(&TextEdit::new(content)).key(key)", "text_input(&TextEdit::new(content))"), box],
+    ["another text_input than that of Rune", edit(widgets, "use rune::{El, TextEdit, col, text, text_input};", "use rune::{El, TextEdit, col, text};\n\nfn text_input(_: &TextEdit) -> El {\n    col()\n}"), box],
+    ["one of two drawings", edit(widgets, "published(key, content).read_only(true)", "col().key(key)"), /Node::TextInput is drawn without a keyed text_input of Rune/],
+    ["no drawing at all", drop(UI + "/render.rs", "        Node::Textbox { key, value } => composer_box(key, value),\n"), /codepuppy-ui draws no Node::Textbox$/],
+    ["the name of the role", edit(UI + "/lib.rs", 'Self::Textbox => "textbox"', 'Self::Textbox => "group"'), /lib\.rs:\d+: accessible-view: Role::Textbox is not a textbox by Role::aria$/],
+    ["the role of the node", edit(UI + "/lib.rs", "Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox", "Self::Textbox { .. } | Self::TextInput { .. } => Role::Group"), /lib\.rs:\d+: accessible-view: Node::Textbox is not a textbox by Node::role$/],
+  ]
+  for (const [name, apply, expected] of cases) expect(messagesOf(apply(complete())), name).toContainEqual(expect.stringMatching(expected as RegExp))
+})
+
+test("a use case may turn away a command that is not of its page", () => {
+  const file = HOST + "/account.rs"
+  const start = "        if let Some(action) = feature_account::intent_action(&self.props(window), intent) {"
+  const handed = "            return self.account_action(window, action);\n        }\n        Ok(())"
+  const cases: Array<[string, Mutation]> = [
+    ["what is left over", edit(file, handed, handed.replace("Ok(())", "Err(HostError::NotConnected(1))"))],
+    ["a guard before the page is asked", edit(file, start, "        if !self.knows(intent) {\n            return Err(HostError::NotConnected(1));\n        }\n" + start)],
+    ["a command of another page", edit(file, start, "        match intent {\n            UiIntent::Command(feature_models::PICK_COMMAND) => return Err(HostError::NotConnected(1)),\n            UiIntent::Command(id) if Command::from_id_str(id).is_none() => return Err(HostError::NotConnected(1)),\n            _ => {}\n        }\n" + start)],
+    ["a let that finds no action", edit(file, start + "\n" + handed, "        let Some(action) = feature_account::intent_action(&self.props(window), intent) else {\n            return Err(HostError::NotConnected(1));\n        };\n        self.account_action(window, action)")],
+    ["a match on the answer of the page", edit(file, start + "\n" + handed, "        match feature_account::intent_action(&self.props(window), intent) {\n            Some(action) => self.account_action(window, action),\n            None => Err(HostError::NotConnected(1)),\n        }")],
+  ]
+  for (const [name, apply] of cases) expect(messagesOf(apply(complete())), name).toEqual([])
 })
 
 test("the proof counts only while its target runs and no test is skipped", () => {
@@ -328,17 +695,18 @@ test("the proof counts only while its target runs and no test is skipped", () =>
   ]
   for (const [apply, expected] of cases) expect(() => checkG8(apply(complete()), rules), expected).toThrow(expected)
   const elsewhere = { target: "entrypoints", file: "tests/scenarios/entrypoints.rs" }
-  const moved = new Map(complete()).set(elsewhere.file, gateTests).set(manifest, '[package]\nname = "codepuppy-desktop"\n\n[[test]]\nname = "entrypoints"\npath = "../../tests/scenarios/entrypoints.rs"\n')
+  const moved = new Map(complete()).set(elsewhere.file, gateTests + journey).set(manifest, '[package]\nname = "codepuppy-desktop"\n\n[[test]]\nname = "entrypoints"\npath = "../../tests/scenarios/entrypoints.rs"\n')
   expect(collectG8Violations(moved, rules, elsewhere).violations).toEqual([])
 })
 
 test("each part of the proof is missed when its test is skipped, renamed away or asserts nothing", () => {
   const proofs = new Map([
-    ...AREAS.map(area => [`the_${area}_page_is_used_from_its_window`, `the ${area} page is opened in a real window`] as const),
+    ...AREAS.map(area => [`the_${area}_entry_is_used_from_its_window`, `the ${area} page is opened in a real window`] as const),
     ["chinese_is_composed_committed_and_withdrawn", "a Chinese composition is shown, committed and withdrawn"],
     ["the_keyboard_and_the_screen_reader_reach_the_controls", "the keyboard reaches the controls"],
     ["a_window_leaves_the_other_alone", "what one window does leaves the other as it was"],
     ["a_fault_is_said_in_its_window", "a fault is said in the window it happened in"],
+    [JOURNEY, "one user goes from an own model"],
   ])
   for (const [name, settles] of proofs) {
     const head = "#[test]\nfn " + name + "()"
@@ -352,18 +720,80 @@ test("each part of the proof is missed when its test is skipped, renamed away or
     }
     expect(messagesOf(silent(complete())), name).toEqual([expect.stringContaining(settles)])
   }
+  // A test that only passes by a page, or asserts nothing for certain, is no proof of it either.
   const alone = edit(G8_GATE.file, "let second = runtime(host.open_window(Surface::Models));", "let second = &first;")
   expect(messagesOf(alone(complete()))).toEqual([expect.stringContaining("open_window twice")])
   const latin = edit(G8_GATE.file, 'Ime::Commit(String::from("你好"))', 'Ime::Commit(String::from("hello"))')
   expect(messagesOf(chain(latin, edit(G8_GATE.file, 'assert_eq!(draft(&rt), "你好");', 'assert_eq!(draft(&rt), "hello");'))(complete()))).toEqual([expect.stringContaining("a Chinese composition")])
 })
 
+test("a test that may leave early proves nothing", () => {
+  const press = '    press(&mut rt, "models/start");\n'
+  const start = "fn the_models_entry_is_used_from_its_window() {\n"
+  const missing = expect.stringContaining("no test of its own proves that the models page is opened in a real window")
+  const early = expect.stringMatching(/c5_product_entrypoints_g8\.rs:\d+: gate-test: the_models_entry_is_used_from_its_window may return early/)
+  const entry = (from: string, to: string) => edit(G8_GATE.file, from, to)
+  expect(messagesOf(entry(start, start + "    return;\n")(complete()))).toEqual([early, missing])
+  expect(messagesOf(entry(press, press + "    return;\n")(complete()))).toEqual([early, missing])
+  // Where it depends on the computer, the assertions are still not certain.
+  expect(messagesOf(entry(start, start + '    if std::env::var_os("CI").is_some() {\n        return;\n    }\n')(complete()))).toEqual([early])
+  expect(messagesOf(entry(start, start + "    let Some(_) = display() else { return };\n")(complete()))).toEqual([early])
+  const silent: Array<[string, Mutation]> = [
+    ["behind a panic", entry(press, press + '    todo!("later");\n')],
+    ["in a branch that never runs", chain(entry(press, press + "    if false {\n"), entry('assert!(rt.find("models/started").is_some());\n}', 'assert!(rt.find("models/started").is_some());\n    }\n}'))],
+    ["in a closure nobody calls", entry('    assert!(rt.find("models/started").is_some());', '    let _ = || assert!(rt.find("models/started").is_some());')],
+    ["before the page is used", chain(drop(G8_GATE.file, press), entry('    assert!(rt.find("models/started").is_some());\n', '    assert!(rt.find("models/started").is_some());\n' + press))],
+    ["in some builds", entry('    assert!(rt.find("models/started").is_some());', '    #[cfg(windows)]\n    assert!(rt.find("models/started").is_some());')],
+  ]
+  for (const [name, apply] of silent) expect(messagesOf(apply(complete())), name).toEqual([missing])
+  // A closure may return: that leaves the closure.
+  expect(messagesOf(entry(press, press + "    let settled = |rt: &Runtime| { return rt.settled(); };\n")(complete()))).toEqual([])
+})
+
+test("each entry has a test of its own, which uses the controls of that page", () => {
+  const models = "the_models_entry_is_used_from_its_window"
+  const missing = expect.stringContaining("no test of its own proves that the models page is opened in a real window")
+  const cases: Array<[string, Mutation]> = [
+    ["a test that happens to visit the page", edit(G8_GATE.file, `fn ${models}()`, "fn a_page_is_used_from_its_window()")],
+    ["a window on another page", edit(G8_GATE.file, `fn ${models}() {\n    let mut rt = runtime(host().open_window(Surface::Models));`, `fn ${models}() {\n    let mut rt = runtime(host().open_window(Surface::Account));`)],
+    ["a control of another page", edit(G8_GATE.file, 'press(&mut rt, "models/start");', 'press(&mut rt, "account/pick");')],
+    ["the calls of the host behind the page", edit(G8_GATE.file, 'press(&mut rt, "models/start");', "host.models_action(1, Action::Press);")],
+  ]
+  for (const [name, apply] of cases) expect(messagesOf(apply(complete())), name).toEqual([missing])
+  // One test for two entries is one proof.
+  const merged = chain(edit(G8_GATE.file, entryTest("account", "Account"), ""), edit(G8_GATE.file, `fn ${models}() {\n`, "fn the_models_entry_and_the_account_entry_are_used() {\n    let mut rt = runtime(host().open_window(Surface::Account));\n    press(&mut rt, \"account/start\");\n"))
+  expect(messagesOf(merged(complete()))).toHaveLength(1)
+  // Keys of the page may come as its constants, and the action through a helper of the file.
+  const helped = chain(edit(G8_GATE.file, 'press(&mut rt, "conversation/start");', 'fill(&mut rt, COMPOSER, "hello");'),
+    append(G8_GATE.file, "use feature_conversation::COMPOSER;\n\nfn fill(rt: &mut Runtime, key: &str, text: &str) {\n    press(rt, key);\n    type_text(rt, text);\n}\n"))
+  expect(messagesOf(helped(complete()))).toEqual([])
+})
+
+test("the journey of HC-05 counts among the entries or as a scenario of its own", () => {
+  const settles = "no test of its own proves that one user goes from an own model"
+  const manifest = APP + "/Cargo.toml"
+  const gone = edit(G8_GATE.file, journey, "")
+  expect(messagesOf(gone(complete()))).toEqual([expect.stringContaining(`${G8_GATE.file}:1: proof: ${settles}`)])
+  const entry = `\n[[test]]\nname = "${HC05_GATE.target}"\npath = "../../${HC05_GATE.file}"\n`
+  const scenario: Mutation = tree => new Map(tree).set(HC05_GATE.file, journey)
+  const moved = chain(gone, scenario, append(manifest, entry))
+  expect(checkG8(moved(complete()), rules)).toEqual({ entries: 7, actions: 21, proofs: 12, tests: 12 })
+  const cases: Array<[string, Mutation, string[]]> = [
+    ["a file nobody runs", chain(gone, scenario), ["the test target hc05_full_journey is not registered"]],
+    ["a target without its file", chain(gone, append(manifest, entry)), ["the test file is missing", settles]],
+    ["a target that is left out", chain(gone, scenario, append(manifest, entry + "test = false\n")), ["the test target hc05_full_journey is not run by default"]],
+    ["an early return", chain(moved, edit(HC05_GATE.file, `fn ${JOURNEY}() {\n`, `fn ${JOURNEY}() {\n    return;\n`)), [JOURNEY + " may return early", settles]],
+    ["a surface left out", chain(moved, edit(HC05_GATE.file, "Surface::Workspace, ", "")), [settles]],
+    ["no restart", chain(moved, edit(HC05_GATE.file, "    host.shutdown();\n", "")), [settles]],
+  ]
+  for (const [name, apply, expected] of cases) expect(messagesOf(apply(complete())), name).toEqual(expected.map(text => expect.stringContaining(text)))
+})
+
 const real = readWorkspaceSources(join(resolve(import.meta.dir, "../.."), "codepuppy-desktop"))
-test.if(real.size > 0)("the real settings page, the input routes and every page tree hold", () => {
+test.if(real.size > 0)("the real workspace holds", () => {
   const { layers } = require("./baseline/architecture.json") as { layers: Record<string, string[]> }
   const named = new Map(Object.entries(layers).flatMap(([layer, names]) => names.map(name => [name, layer] as const)))
   const { violations, actions } = collectG8Violations(real, { layers: named as never })
-  expect(actions).toBeGreaterThanOrEqual(78)
-  const own = violations.filter(item => item.rule === "input-route" || item.rule === "accessible-view" || item.subject.startsWith("settings/") || item.message.includes("cannot be read"))
-  expect(own.map(item => item.message)).toEqual([])
+  expect(actions).toBeGreaterThanOrEqual(99)
+  expect(violations.map(item => item.message)).toEqual([])
 })

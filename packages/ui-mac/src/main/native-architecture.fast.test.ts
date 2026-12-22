@@ -1778,9 +1778,9 @@ const lineOf = (tree: Tree, file: string, text: string) => tree.get(file)!.slice
 
 test.if(hasRealWorkspace)("G8: every action of the seven real pages is acted on and each proof has a test of its own", () => {
   const { actions, tests, ...fixed } = checkG8(realSources(), rules)
-  expect(fixed).toEqual({ entries: 7, proofs: 11 })
-  expect(actions).toBeGreaterThanOrEqual(86)
-  expect(tests).toBeGreaterThanOrEqual(11)
+  expect(fixed).toEqual({ entries: 7, proofs: 12 })
+  expect(actions).toBeGreaterThanOrEqual(99)
+  expect(tests).toBeGreaterThanOrEqual(12)
 })
 
 test.if(hasRealWorkspace)("G8: a real action that is not connected or not handled fails at its line", () => {
@@ -1794,6 +1794,62 @@ test.if(hasRealWorkspace)("G8: a real action that is not connected or not handle
   const unhandled = edit("features/account/src/lib.rs", "pub enum FeatureAction {", "pub enum FeatureAction {\n    Renew,")(realSources())
   expect(() => checkG8(unhandled, rules)).toThrow(/application\/account\.rs:\d+: feature-action: no arm acts on FeatureAction::Renew of feature-account/)
 })
+
+/** What the gate throws for `tree`, one message each; nothing when it passes. */
+const g8Failures = (tree: Tree) => {
+  try {
+    checkG8(tree, rules)
+    return []
+  } catch (error) {
+    return (error as Error).message.split("\n").slice(1).map(line => line.trim())
+  }
+}
+/** One test of a gate file by the start of its name, up to its closing brace. */
+const journeyOf = (name: string) => new RegExp(`^#\\[test\\]\\nfn ${name}\\w*\\(\\) \\{\\n[\\s\\S]*?^\\}\\n`, "m")
+const G8_AREAS = ["account", "models", "conversation", "workspace", "customization", "automation", "settings"]
+/** HC-05 is a scenario of its own, or the journey at the end of the entries. */
+const HC05_SCENARIO = "tests/scenarios/hc05_full_journey.rs"
+const hc05Of = (tree: Tree) => tree.has(HC05_SCENARIO) ? { file: HC05_SCENARIO, name: "" } : { file: G8_GATE.file, name: "one_user_goes_" }
+
+test.if(hasRealWorkspace)("G8: each real entry and HC-05 is missed without its own test, whatever else visits the page", () => {
+  for (const area of G8_AREAS) {
+    const deleted = rewrite(G8_GATE.file, journeyOf(`the_${area}_entry_`), "")(realSources())
+    expect(g8Failures(deleted), area).toEqual([expect.stringContaining(`proof: no test of its own proves that the ${area} page is opened in a real window and used from it`)])
+  }
+  const { file, name } = hc05Of(realSources())
+  const deleted = rewrite(file, journeyOf(name), "")(realSources())
+  expect(g8Failures(deleted)).toContainEqual(expect.stringMatching(/^G8 .*proof: no test of its own proves that one user goes from an own model/))
+}, 20_000)
+
+test.if(hasRealWorkspace)("G8: a real entry or HC-05 that returns before it asserts proves nothing", () => {
+  const { file, name } = hc05Of(realSources())
+  const journeys = [...G8_AREAS.map(area => [G8_GATE.file, `the_${area}_entry_`, `the ${area} page is opened`]), [file, name, "one user goes from an own model"]]
+  for (const [file, name, settles] of journeys as Array<[string, string, string]>) {
+    const early = rewrite(file, new RegExp(`^#\\[test\\]\\nfn ${name}\\w*\\(\\) \\{\\n`, "m"), "$&    return;\n")(realSources())
+    expect(g8Failures(early), settles).toEqual([expect.stringMatching(/gate-test: \w+ may return early, and what follows proves nothing then$/), expect.stringContaining("proof: no test of its own proves that " + settles)])
+  }
+}, 20_000)
+
+test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on its way fails", () => {
+  const accountPage = "features/account/src/lib.rs", input = HOST_USE_CASES + "/input.rs"
+  const cases: Array<[string, Mutation, RegExp]> = [
+    ["the wallet button is mapped to nothing", rewrite(accountPage, /^ *OPEN_WALLET_COMMAND => Some\(.*\n/m, ""), /no control and no key asks for FeatureAction::OpenWallet of feature-account/],
+    ["the wallet is opened by doing nothing", rewrite(HOST_USE_CASES + "/account.rs", /AccountAction::OpenWallet \{ \.\. \} => return [^,]*,/, "AccountAction::OpenWallet { .. } => return Ok(()),"),
+      /application\/account\.rs:\d+: feature-action: FeatureAction::OpenWallet of feature-account is answered with Ok and nothing is done/],
+    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/frame.rs", /Surface::Models => feature_models::view/, "Surface::Models => feature_account::view"), /surface-route: Surface::Models is answered with view of feature-account/],
+    ["the models surface is pressed into another page", rewrite("apps/desktop/src/shell.rs", /shell\.host\.models_intent\(/, "shell.host.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
+    ["the composer drops what was chosen", rewrite(input, /if let Ime::Commit\(text\) = event \{(?=[^}]*ModelsAction::AppendDraft)/, "if let Ime::Disabled = event {"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
+    ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => Some\(\(!text\.is_empty\(\)\)\.then\(\|\| text\.clone\(\)\)\),/, "Ime::Preedit(..) => None,"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
+    ["the composer takes no characters", rewrite(input, /Key::Text\(text\) => Some\(ModelsAction::AppendDraft\(text\.clone\(\)\)\),/, "Key::Text(_) => None,"), /handle_key does nothing with Key::Text in the text draft_focused finds/],
+    ["a text box is drawn as a group", rewrite("crates/codepuppy-ui/src/widgets.rs", /text_input\(&TextEdit::new\(content\), [^\n]*\)\n/, 'col().role("group")\n'), /Node::Textbox is drawn without a keyed text_input of Rune/],
+  ]
+  for (const [name, apply, expected] of cases) {
+    expect(g8Failures(apply(realSources())), name).toContainEqual(expect.stringMatching(expected))
+  }
+  // Turning away what is no press of the page is not an action without effect.
+  const foreign = rewrite(HOST_USE_CASES + "/account.rs", /(Some\(action\) => self\.account_action\(window, action\),\s*None => )Ok\(\(\)\)/, "$1Err(HostError::NotConnected(window))")
+  expect(g8Failures(foreign(realSources()))).toEqual([])
+}, 20_000)
 
 test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {
   const automation = "#[test]\nfn the_automation_entry_"

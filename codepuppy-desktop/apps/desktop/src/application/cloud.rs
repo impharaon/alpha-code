@@ -1,10 +1,195 @@
-//! Cloud use cases: first-party tool dispatch, read-only reconciliation and upload consent.
+//! Cloud use cases: first-party tool calls, read-only reconciliation, job status, video questions,
+//! the chat archive with its keywords, and consent.
+//!
+//! Whatever asks the network runs on the cloud lane with handles taken on the host's thread
+//! ([`CloudDesk`]), so no window, automation or engine caller waits for it. The desk belongs to the
+//! account it was taken under: work that starts after the account changed sends nothing, and an
+//! answer that arrives after it is the ledger's to freeze, never the new account's to see.
 
+use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
+use codepuppy_cloud::{
+    ArchiveTurnOutcome, ChatArchiveTurn, CloudAnswer, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner,
+    CloudRoute, CloudToolCall, CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError,
+    FirstPartyCloudTool, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, VideoAnswer,
+};
+use codepuppy_contracts::entities::{CloudAuthMode, CloudJobId};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_engine::sidecar_wire::{
+    CloudAccessReply, CloudAccessState, CloudCallReply, CloudCallRequest, CloudCallTool, CloudFailureNext,
+    CloudToolFailure, JsonDocument,
+};
+
+use super::background::HostApply;
 use super::*;
 
 /// The pending runs as read, and what their read-only reconciliation found.
-type RestoredCloud =
-    (Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>, Option<codepuppy_cloud::RecoveryReport>);
+type RestoredCloud = (Result<CloudJobService, CloudError>, Option<codepuppy_cloud::RecoveryReport>);
+
+/// The account epoch as it is right now, on whichever thread asks.
+enum LiveEpoch {
+    Account(Arc<AccountService>),
+    /// A build without an account domain has one epoch.
+    Fixed(AccountEpoch),
+}
+
+impl codepuppy_cloud::AccountEpochPort for LiveEpoch {
+    fn current_epoch(&self) -> AccountEpoch {
+        match self {
+            Self::Account(service) => service.current_epoch(),
+            Self::Fixed(epoch) => *epoch,
+        }
+    }
+}
+
+/// The cloud connection of one account. A request of another account does not leave. One refused for
+/// its credential is sent once more, unchanged, after that credential was renewed: the refusal had
+/// no effect, and the request keeps its idempotency key.
+struct AccountLine {
+    transport: Arc<dyn CloudTransportPort>,
+    account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
+    epoch: AccountEpoch,
+}
+
+/// What a renewal for `route` is coalesced by. The issuer renews every platform token together, so
+/// two platform routes that fail at once share one renewal and never spend the refresh credential
+/// twice.
+const fn renewed_with(route: CloudRoute) -> TokenPurpose {
+    match route.required_auth() {
+        CloudAuthMode::ArchiveAccess => TokenPurpose::ArchiveAccess,
+        CloudAuthMode::PlatformAccess | CloudAuthMode::None => {
+            TokenPurpose::platform(PlatformPurposeScope::AccountRead)
+        }
+    }
+}
+
+impl CloudTransportPort for AccountLine {
+    fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let refused = MutationFailure::definite(CloudFailure::Unauthorized);
+        if request.epoch() != self.epoch {
+            return Err(refused);
+        }
+        let Some((service, gateway)) = &self.account else { return self.transport.send(request) };
+        let used = service.snapshot().credential_generation;
+        let answer = self.transport.send(request);
+        if answer != Err(refused) {
+            return answer;
+        }
+        match service.renew(gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
+            Ok(_) if service.current_epoch() == self.epoch => self.transport.send(request),
+            _ => answer,
+        }
+    }
+
+    fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
+        self.transport.reconcile_by_request_id(epoch, request)
+    }
+}
+
+/// What cloud work runs with, away from the host.
+struct CloudDesk {
+    jobs: CloudJobService,
+    line: AccountLine,
+    storage: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
+    limits: codepuppy_cloud::CheckedLimits,
+    consents: codepuppy_cloud::UploadConsentLedger,
+    ids: Arc<dyn IdMintPort>,
+    clock: Arc<dyn ClockPort>,
+    live: LiveEpoch,
+    /// The credentials held when the desk was taken.
+    credentials: Option<CredentialGeneration>,
+}
+
+impl CloudDesk {
+    /// Runs `work` for the account the desk was taken under, unless that one is gone.
+    fn run<T>(
+        &self,
+        work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
+    ) -> Result<T, CloudError> {
+        use codepuppy_cloud::AccountEpochPort;
+        if self.live.current_epoch() != self.line.epoch {
+            return Err(CloudError::StaleEpoch);
+        }
+        let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
+        let ctx = CloudContext {
+            transport: &self.line,
+            storage: self.storage.as_ref(),
+            ids: self.ids.as_ref(),
+            clock: self.clock.as_ref(),
+            account: &self.live,
+        };
+        work(&self.jobs, &planner, &ctx)
+    }
+
+    /// Sends `call`. The answer to a status call also updates the run it is about.
+    fn send(&self, call: &CloudToolCall) -> Result<DispatchOutcome, CloudError> {
+        self.run(|jobs, planner, ctx| {
+            let outcome = jobs.dispatch(call, planner, ctx)?;
+            if let (FirstPartyCloudTool::Status, DispatchOutcome::Answered { body, .. }) = (call.tool, &outcome) {
+                // The caller gets the answer as it is; a run it cannot update is left as it was.
+                jobs.record_status(body, ctx).ok();
+            }
+            Ok(outcome)
+        })
+    }
+
+    fn account_status(&self) -> Result<AccountStatusV1, CloudError> {
+        let call = CloudToolCall::new(FirstPartyCloudTool::AccountStatus, Vec::new());
+        match self.send(&call)? {
+            DispatchOutcome::Answered { body, .. } => {
+                AccountStatusV1::decode(&body).map_err(|_| CloudError::ContractIncompatible)
+            }
+            DispatchOutcome::Refused { failure, .. } => Err(CloudError::Refused(failure)),
+            DispatchOutcome::DiscardedStaleEpoch { .. } => Err(CloudError::StaleEpoch),
+            _ => Err(CloudError::Unreachable),
+        }
+    }
+
+    /// Looks up every run whose outcome is unknown and asks about every job that may still run.
+    /// Nothing is sent again. One that fails does not keep the others from being asked; the first
+    /// failure is reported.
+    fn follow_runs(&self) -> Result<(), CloudError> {
+        self.run(|jobs, planner, ctx| {
+            let epoch = self.line.epoch;
+            let mut followed = Ok(());
+            for request in jobs.unknown(epoch) {
+                followed = followed.and(jobs.reconcile(&request, ctx).map(|_| ()));
+            }
+            for job in jobs.pollable(epoch).iter().filter_map(codepuppy_cloud::PendingRun::job) {
+                followed = followed.and(jobs.query(job, planner, ctx).map(|_| ()));
+            }
+            followed
+        })
+    }
+}
+
+type Listener<T> = Box<dyn FnOnce(Result<T, HostError>) + Send>;
+
+/// Where the answer to one cloud request goes. It is given exactly once: also when the lane does not
+/// take the work, or its worker ends before the work did.
+struct Answer<T> {
+    to: Option<Listener<T>>,
+    started: bool,
+}
+
+impl<T> Answer<T> {
+    fn new(to: impl FnOnce(Result<T, HostError>) + Send + 'static) -> Self {
+        Self { to: Some(Box::new(to)), started: false }
+    }
+
+    fn give(mut self, answer: Result<T, HostError>) {
+        if let Some(to) = self.to.take() {
+            to(answer);
+        }
+    }
+}
+
+impl<T> Drop for Answer<T> {
+    fn drop(&mut self) {
+        if let Some(to) = self.to.take() {
+            to(Err(if self.started { HostError::Interrupted } else { HostError::Busy(TaskSubmitError::QueueFull) }));
+        }
+    }
+}
 
 impl CloudHost {
     /// The work that reads the pending runs and, with a transport, reconciles them read-only under
@@ -17,10 +202,10 @@ impl CloudHost {
     ) -> impl FnOnce() -> RestoredCloud + Send + use<> {
         let (storage, transport) = (Arc::clone(&self.storage), self.transport.clone());
         move || {
-            let mut service = codepuppy_cloud::CloudJobService::load(storage.as_ref());
-            let recovery = match (service.as_mut(), transport) {
+            let service = CloudJobService::load(storage.as_ref());
+            let recovery = match (service.as_ref(), transport) {
                 (Ok(service), Some(transport)) => {
-                    let ctx = codepuppy_cloud::CloudContext {
+                    let ctx = CloudContext {
                         transport: transport.as_ref(),
                         storage: storage.as_ref(),
                         ids: ids.as_ref(),
@@ -35,17 +220,18 @@ impl CloudHost {
         }
     }
 
-    fn read(&self) -> Option<&codepuppy_cloud::CloudJobService> {
+    fn read(&self) -> Option<&CloudJobService> {
         self.service.as_ref().and_then(|service| service.as_ref().ok())
     }
-}
 
-/// The runs as they were read, or why they cannot be used.
-fn readable(
-    service: &mut Option<Result<codepuppy_cloud::CloudJobService, codepuppy_cloud::DomainError>>,
-) -> Result<&mut codepuppy_cloud::CloudJobService, HostError> {
-    let service = service.as_mut().ok_or(HostError::CloudOffline)?;
-    service.as_mut().map_err(|error| HostError::Cloud(error.clone()))
+    /// The runs as they were read, or why they cannot be used.
+    fn readable(&self) -> Result<CloudJobService, HostError> {
+        match &self.service {
+            None => Err(HostError::CloudOffline),
+            Some(Ok(service)) => Ok(service.clone()),
+            Some(Err(error)) => Err(HostError::Cloud(error.clone())),
+        }
+    }
 }
 
 impl HostCore {
@@ -55,8 +241,8 @@ impl HostCore {
 
     /// Freezes the runs of every account but the one of `epoch`. Sends nothing.
     pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
-        if let Some(Ok(service)) = self.cloud.service.as_mut() {
-            let ctx = codepuppy_cloud::CloudContext {
+        if let Some(service) = self.cloud.read() {
+            let ctx = CloudContext {
                 transport: &NoCloud,
                 storage: self.cloud.storage.as_ref(),
                 ids: self.ids.as_ref(),
@@ -66,58 +252,296 @@ impl HostCore {
             service.apply(codepuppy_cloud::Command::AccountChanged(epoch), &ctx).ok();
         }
     }
+
+    /// What the current account runs or ran in the cloud, for its page.
+    pub(super) fn cloud_activity(&self) -> Vec<codepuppy_cloud::RunActivity> {
+        self.cloud.read().map(|jobs| jobs.activity(self.account.published_epoch)).unwrap_or_default()
+    }
+
+    /// What work with `jobs` needs on another thread, for the account published now.
+    fn cloud_desk_with(&self, jobs: CloudJobService) -> Result<CloudDesk, HostError> {
+        let epoch = self.account.published_epoch;
+        let account = self.account.host.as_ref();
+        let live = match account {
+            Some(account) => LiveEpoch::Account(Arc::clone(&account.service)),
+            None => LiveEpoch::Fixed(epoch),
+        };
+        Ok(CloudDesk {
+            jobs,
+            line: AccountLine {
+                transport: self.cloud.transport.clone().ok_or(HostError::CloudOffline)?,
+                account: account.map(|account| (Arc::clone(&account.service), Arc::clone(&account.gateway))),
+                epoch,
+            },
+            storage: Arc::clone(&self.cloud.storage),
+            limits: self.cloud.limits.map_err(|_| HostError::CloudOffline)?,
+            consents: self.cloud.consents.clone(),
+            ids: Arc::clone(&self.ids),
+            clock: Arc::clone(&self.clock),
+            live,
+            credentials: account.map(|account| account.service.snapshot().credential_generation),
+        })
+    }
+
+    fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
+        self.cloud_desk_with(self.cloud.readable()?)
+    }
+
+    /// A call may have renewed the credentials, or learned that the sign-in is over: subscribers
+    /// hear of it here, on the host's thread.
+    fn credentials_used(&mut self, held: Option<CredentialGeneration>) {
+        let Some(account) = &self.account.host else { return };
+        let now = account.service.snapshot();
+        if now.epoch != self.account.published_epoch || Some(now.credential_generation) != held {
+            self.publish_account();
+        }
+    }
+
+    /// Runs `work` on the cloud lane and `settle` with what it found on the host's thread.
+    fn submit_cloud<T: Send + 'static>(
+        &mut self,
+        window: Option<WindowId>,
+        desk: CloudDesk,
+        work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
+        settle: impl FnOnce(&mut Self, T) -> Option<HostError> + Send + 'static,
+    ) -> Result<(), HostError> {
+        self.submit_lane_work(window, LaneName::Cloud, move || -> HostApply {
+            let found = work(&desk);
+            Box::new(move |core, _, _| {
+                core.credentials_used(desk.credentials);
+                settle(core, found)
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Reads membership and balance of the signed-in account. Asked for by a press of `window`, a
+    /// failure shows there; read by itself after a sign-in or a restore, it leaves the balance
+    /// unknown, which the page says.
+    pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+        let epoch = self.account.published_epoch;
+        // The status is free and not ledgered, so it is read even when the runs are not.
+        let desk = self.cloud_desk_with(self.cloud.read().cloned().unwrap_or_default())?;
+        self.submit_cloud(window, desk, CloudDesk::account_status, move |core, found| {
+            let failure = core.account_status_arrived(epoch, found).err();
+            if window.is_none() {
+                // The runs were read before this on the same lane.
+                core.follow_account_cloud(None).ok();
+            }
+            failure.filter(|_| window.is_some())
+        })
+    }
+
+    /// Hands the status to the account domain, which refuses one of an earlier account.
+    fn account_status_arrived(
+        &mut self,
+        epoch: AccountEpoch,
+        found: Result<AccountStatusV1, CloudError>,
+    ) -> Result<(), HostError> {
+        let status = match found {
+            Ok(status) => status,
+            Err(CloudError::StaleEpoch) => return Ok(()),
+            Err(_) => return Err(HostError::OperationRefused(codepuppy_ui::Message::AccountBalanceUnknown)),
+        };
+        let Some(account) = &self.account.host else { return Ok(()) };
+        let status = codepuppy_account::Command::RecordAccountStatus { expected_epoch: epoch, status };
+        if account.service.apply(status).is_ok() {
+            self.publish_account();
+        }
+        Ok(())
+    }
+
+    /// Follows the account's unfinished runs and reads its moderation keywords.
+    pub(super) fn follow_account_cloud(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+        let desk = self.cloud_desk()?;
+        self.submit_cloud(
+            window,
+            desk,
+            |desk| {
+                let followed = desk.follow_runs();
+                // Without a list nothing is blocked, and the next sync asks again (fail-open).
+                desk.run(CloudJobService::sync_keywords).ok();
+                followed
+            },
+            move |core, followed| {
+                let shown =
+                    window.and_then(|window| core.windows.get(&window)).and_then(|state| state.job_error.as_ref());
+                match followed {
+                    // A failure to read the balance, asked for by the same press, says more.
+                    Err(error) if error != CloudError::StaleEpoch && shown.is_none() => Some(HostError::Cloud(error)),
+                    _ => None,
+                }
+            },
+        )
+    }
 }
 
 impl DesktopHost {
-    /// Sends one first-party cloud tool call and waits for the answer, so never from a frame or a
-    /// press handler. A billable call is ledgered before it leaves; an
-    /// ambiguous answer is resolved read-only by request id, never by a second send.
-    pub fn cloud_dispatch(
+    /// Runs `work` on the cloud lane; `answer` hears what it came to, once, from another thread.
+    fn cloud_work<T: Send + 'static>(
         &self,
-        call: &codepuppy_cloud::CloudToolCall,
-    ) -> Result<codepuppy_cloud::DispatchOutcome, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.finish_start();
-        let transport = core.cloud.transport.clone().ok_or(HostError::CloudOffline)?;
-        let limits = core.cloud.limits.map_err(|_| HostError::CloudOffline)?;
-        let epoch = CurrentEpoch(core.account.published_epoch);
-        let CloudHost { service, storage, consents, .. } = &mut core.cloud;
-        let planner = codepuppy_cloud::CloudRequestPlanner::new(&limits, consents);
-        let ctx = codepuppy_cloud::CloudContext {
-            transport: transport.as_ref(),
-            storage: storage.as_ref(),
-            ids: core.ids.as_ref(),
-            clock: core.clock.as_ref(),
-            account: &epoch,
+        window: Option<WindowId>,
+        work: impl FnOnce(&CloudDesk) -> Result<T, CloudError> + Send + 'static,
+        answer: impl FnOnce(Result<T, HostError>) + Send + 'static,
+    ) {
+        let mut answer = Answer::new(answer);
+        let mut core = self.core.borrow_mut();
+        let desk = match core.cloud_desk() {
+            Ok(desk) => desk,
+            Err(error) => {
+                drop(core);
+                return answer.give(Err(error));
+            }
         };
-        let outcome = readable(service)?.dispatch(call, &planner, &ctx)?;
-        core.generation += 1;
-        Ok(outcome)
+        let worked = move |desk: &CloudDesk| {
+            answer.started = true;
+            let found = work(desk);
+            answer.give(found.map_err(HostError::Cloud));
+        };
+        // A lane that does not take it drops the work, and the answer says so.
+        core.submit_cloud(window, desk, worked, |_, ()| None).ok();
     }
 
-    /// Looks up an unconfirmed cloud run by its request id; nothing is sent again.
-    pub fn cloud_reconcile(&self, request: &RequestId) -> Result<codepuppy_cloud::DispatchOutcome, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        core.finish_start();
-        let transport = core.cloud.transport.clone().ok_or(HostError::CloudOffline)?;
-        let epoch = CurrentEpoch(core.account.published_epoch);
-        let cloud = &mut core.cloud;
-        let ctx = codepuppy_cloud::CloudContext {
-            transport: transport.as_ref(),
-            storage: cloud.storage.as_ref(),
-            ids: core.ids.as_ref(),
-            clock: core.clock.as_ref(),
-            account: &epoch,
+    /// Sends one first-party cloud tool call away from the frame. A billable call is ledgered before
+    /// it leaves; an ambiguous answer is resolved read-only by request id, never by a second send.
+    pub fn cloud_submit(
+        &self,
+        window: Option<WindowId>,
+        call: CloudToolCall,
+        answer: impl FnOnce(Result<DispatchOutcome, HostError>) + Send + 'static,
+    ) {
+        self.cloud_work(window, move |desk| desk.send(&call), answer);
+    }
+
+    /// Asks for the status of a job away from the frame, and updates its run.
+    pub fn cloud_query(
+        &self,
+        window: Option<WindowId>,
+        job: CloudJobId,
+        answer: impl FnOnce(Result<JobStatus, HostError>) + Send + 'static,
+    ) {
+        self.cloud_work(window, move |desk| desk.run(|jobs, planner, ctx| jobs.query(&job, planner, ctx)), answer);
+    }
+
+    /// Looks up a run by its original request id away from the frame; nothing is sent again.
+    pub fn cloud_look_up(
+        &self,
+        window: Option<WindowId>,
+        request: RequestId,
+        answer: impl FnOnce(Result<DispatchOutcome, HostError>) + Send + 'static,
+    ) {
+        self.cloud_work(window, move |desk| desk.run(|jobs, _, ctx| jobs.reconcile(&request, ctx)), answer);
+    }
+
+    /// Answers a question about footage away from the frame: with the transcript this account
+    /// already has, by following the job that works on it, or by a new job for `clip`, whose bytes
+    /// must still be the ones the user agreed to upload.
+    pub fn cloud_ask_video(
+        &self,
+        window: Option<WindowId>,
+        call: CloudToolCall,
+        clip: Vec<u8>,
+        answer: impl FnOnce(Result<VideoAnswer, HostError>) + Send + 'static,
+    ) {
+        let ask = move |desk: &CloudDesk| desk.run(|jobs, planner, ctx| jobs.ask_video(&call, &clip, planner, ctx));
+        self.cloud_work(window, ask, answer);
+    }
+
+    /// Uploads a completed turn to the account's chat archive, once, away from the frame.
+    pub fn archive_chat_turn(
+        &self,
+        turn: ChatArchiveTurn,
+        completed_at: UtcTimestamp,
+        answer: impl FnOnce(Result<ArchiveTurnOutcome, HostError>) + Send + 'static,
+    ) {
+        let Some(account) = self.account_snapshot().and_then(|snapshot| snapshot.account) else {
+            return answer(Err(HostError::Account(AccountError::NotSignedIn)));
         };
-        let outcome = readable(&mut cloud.service)?.reconcile(request, &ctx)?;
+        let archive = move |desk: &CloudDesk| {
+            desk.run(|jobs, planner, ctx| jobs.archive_turn(&account, &turn, completed_at, planner, ctx))
+        };
+        self.cloud_work(None, archive, answer);
+    }
+
+    /// Reads the account's moderation keywords again, away from the frame.
+    pub fn sync_moderation_keywords(&self, answer: impl FnOnce(Result<ModerationRefresh, HostError>) + Send + 'static) {
+        self.cloud_work(None, |desk| desk.run(CloudJobService::sync_keywords), answer);
+    }
+
+    /// Checks a turn against the keywords read for the current account. Sends nothing; without a
+    /// list only the provider's own stop counts.
+    pub fn moderate_text(&self, text: &str, provider_finish: Option<&str>) -> ModerationVerdict {
+        let core = self.core.borrow();
+        let jobs = core.cloud.read().cloned().unwrap_or_default();
+        jobs.moderate(core.account.published_epoch, text, provider_finish)
+    }
+
+    /// Whether an engine may call the cloud tools now. Answered from memory.
+    pub fn answer_sidecar_cloud_access(&self) -> CloudAccessReply {
+        let core = self.core.borrow();
+        let state = match (&core.account.host, core.cloud_desk()) {
+            (Some(account), Ok(_))
+                if account.service.snapshot().auth_state == codepuppy_account::AuthState::SignedIn =>
+            {
+                let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+                // An expired credential is renewed by the next call.
+                let held = account.service.credential_for(purpose).is_ok();
+                if held { CloudAccessState::Ready } else { CloudAccessState::Recovering }
+            }
+            // Not read from disk yet: whoever asks again later learns more.
+            (Some(_), Err(HostError::CloudOffline))
+                if core.cloud.transport.is_some() && core.cloud.service.is_none() =>
+            {
+                CloudAccessState::Recovering
+            }
+            _ => CloudAccessState::LoggedOut,
+        };
+        CloudAccessReply { state, host: None }
+    }
+
+    /// Runs a cloud tool an engine called, away from the frame. `answer` hears the reply once, from
+    /// whichever thread has it.
+    pub fn answer_sidecar_cloud_call(
+        &self,
+        request: CloudCallRequest,
+        answer: impl FnOnce(CloudCallReply) + Send + 'static,
+    ) {
+        if self.answer_sidecar_cloud_access().state == CloudAccessState::LoggedOut {
+            return answer(signed_out());
+        }
+        let tool = first_party(request.tool);
+        match CloudToolCall::from_model_input(tool, request.input.to_json_text().as_bytes()) {
+            Ok(call) => self.cloud_submit(None, call, move |outcome| answer(sidecar_reply(tool, outcome))),
+            Err(refusal) => answer(failed(refusal.code, refusal.message, CloudFailureNext::None)),
+        }
+    }
+
+    /// Sends one first-party cloud tool call and waits for the answer, so never from a frame or a
+    /// press handler ([`Self::cloud_submit`] is for those). The host is free while the cloud works.
+    pub fn cloud_dispatch(&self, call: &CloudToolCall) -> Result<DispatchOutcome, HostError> {
+        self.cloud_wait(|desk| desk.send(call))
+    }
+
+    /// Looks up an unconfirmed cloud run by its request id and waits; nothing is sent again.
+    pub fn cloud_reconcile(&self, request: &RequestId) -> Result<DispatchOutcome, HostError> {
+        self.cloud_wait(|desk| desk.run(|jobs, _, ctx| jobs.reconcile(request, ctx)))
+    }
+
+    fn cloud_wait<T>(&self, work: impl FnOnce(&CloudDesk) -> Result<T, CloudError>) -> Result<T, HostError> {
+        let desk = {
+            let mut core = self.core.borrow_mut();
+            core.finish_start();
+            core.cloud_desk()?
+        };
+        let found = work(&desk);
+        let mut core = self.core.borrow_mut();
+        core.credentials_used(desk.credentials);
         core.generation += 1;
-        Ok(outcome)
+        Ok(found?)
     }
 
     pub fn cloud_snapshot(&self) -> Option<codepuppy_cloud::Snapshot> {
-        self.core.borrow().cloud.read().map(codepuppy_cloud::CloudJobService::snapshot)
+        self.core.borrow().cloud.read().map(CloudJobService::snapshot)
     }
 
     /// What the start's read-only reconciliation of unfinished cloud runs found.
@@ -133,5 +557,121 @@ impl DesktopHost {
         core.generation += 1;
         let epoch = core.account.published_epoch;
         core.cloud.consents.grant(epoch, digest);
+    }
+
+    /// The user agreed to dispatch tasks of this project to the cloud under the current account
+    /// (ADR-021#data: asked at the project's first explicit dispatch).
+    pub fn grant_project_consent(&self, project: ProjectId) {
+        let mut core = self.core.borrow_mut();
+        core.generation += 1;
+        let epoch = core.account.published_epoch;
+        core.cloud.consents.grant_project(epoch, project);
+    }
+}
+
+// ── what an engine is told ───────────────────────────────────────────────────────────────────
+
+const fn first_party(tool: CloudCallTool) -> FirstPartyCloudTool {
+    match tool {
+        CloudCallTool::CloudWebSearch => FirstPartyCloudTool::WebSearch,
+        CloudCallTool::CloudWebFetch => FirstPartyCloudTool::WebFetch,
+        CloudCallTool::CloudVision => FirstPartyCloudTool::Vision,
+        CloudCallTool::CloudImageGenerate => FirstPartyCloudTool::ImageGenerate,
+        CloudCallTool::CloudDecide => FirstPartyCloudTool::Decide,
+        CloudCallTool::CloudAccountStatus => FirstPartyCloudTool::AccountStatus,
+        CloudCallTool::CloudDispatch => FirstPartyCloudTool::Dispatch,
+        CloudCallTool::CloudStatus => FirstPartyCloudTool::Status,
+        CloudCallTool::CloudCancel => FirstPartyCloudTool::Cancel,
+    }
+}
+
+fn failed(code: &str, message: impl Into<String>, next: CloudFailureNext) -> CloudCallReply {
+    CloudCallReply::failed(CloudToolFailure::new(code, message, next), None)
+}
+
+fn signed_out() -> CloudCallReply {
+    failed(
+        "not-authenticated",
+        "Code Puppy is not signed in, or the sign-in is still recovering.",
+        CloudFailureNext::CodepuppyAccess,
+    )
+}
+
+/// A failure of the request `id`, and whether the same call may be made again.
+fn lost(code: &str, message: &str, id: &RequestId, retryable: bool) -> CloudCallReply {
+    let mut failure = CloudToolFailure::new(code, message, CloudFailureNext::None);
+    failure.request_id = Some(id.as_str().to_owned());
+    failure.retryable = Some(retryable);
+    CloudCallReply::failed(failure, None)
+}
+
+fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
+    let (code, status) = match refusal {
+        CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
+        CloudFailure::PaymentRequired => ("payment-required", Some(402)),
+        CloudFailure::Forbidden => ("forbidden", Some(403)),
+        CloudFailure::NotFound => ("not-found", Some(404)),
+        CloudFailure::Conflict => ("conflict", Some(409)),
+        CloudFailure::RateLimited => ("rate-limited", Some(429)),
+        CloudFailure::InvalidRequest { code } => (code.as_deref().unwrap_or("invalid-request"), Some(400)),
+        CloudFailure::ContractIncompatible => ("contract-incompatible", None),
+    };
+    let next = match refusal {
+        CloudFailure::Unauthorized => CloudFailureNext::CodepuppyAccess,
+        CloudFailure::PaymentRequired => CloudFailureNext::CloudAccountStatus,
+        _ if code.starts_with("account_") => CloudFailureNext::CloudAccountStatus,
+        _ => CloudFailureNext::None,
+    };
+    let mut failure = CloudToolFailure::new(code, refusal.to_string(), next);
+    failure.request_id = Some(id.as_str().to_owned());
+    failure.retryable = Some(*refusal == CloudFailure::RateLimited);
+    CloudCallReply::failed(failure, status)
+}
+
+/// The reply to an engine's call. A billable call whose outcome is not known says that it may have
+/// run, so the model does not send it again.
+fn sidecar_reply(tool: FirstPartyCloudTool, outcome: Result<DispatchOutcome, HostError>) -> CloudCallReply {
+    let document = |text: &str| {
+        JsonDocument::from_json_text(text).map(CloudCallReply::succeeded).unwrap_or_else(|_| {
+            failed("contract-incompatible", "the cloud answer does not match its contract", CloudFailureNext::None)
+        })
+    };
+    match outcome {
+        Ok(DispatchOutcome::Answered { body, .. }) => document(&String::from_utf8_lossy(&body)),
+        Ok(DispatchOutcome::Accepted { job, .. }) => {
+            let accepted = serde_json::json!({ "schema_version": 1, "job_id": job.as_str(), "status": "queued" });
+            document(&accepted.to_string())
+        }
+        Ok(DispatchOutcome::Refused { request_id, failure }) => refused(&request_id, &failure),
+        Ok(DispatchOutcome::Unconfirmed { request_id, .. }) if tool.is_billable() => lost(
+            "outcome-unknown",
+            "the cloud did not answer and may have run this call; it is looked up, so do not send it again",
+            &request_id,
+            false,
+        ),
+        Ok(DispatchOutcome::Unconfirmed { request_id, .. }) => {
+            lost("unreachable", "the cloud did not answer; nothing was charged", &request_id, true)
+        }
+        Ok(DispatchOutcome::NotReceived { request_id }) => {
+            lost("not-received", "the cloud never received this call; nothing was charged", &request_id, true)
+        }
+        Ok(DispatchOutcome::ReceivedWithoutResult { request_id }) => {
+            lost("result-lost", "the cloud ran this call, but its answer was lost", &request_id, false)
+        }
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(HostError::Cloud(CloudError::StaleEpoch)) => failed(
+            "account-changed",
+            "the account changed while the call was on its way",
+            CloudFailureNext::CodepuppyAccess,
+        ),
+        Err(HostError::Cloud(CloudError::Envelope(refusal))) => {
+            failed(refusal.code(), refusal.to_string(), CloudFailureNext::None)
+        }
+        Err(HostError::Cloud(error @ (CloudError::Payload(_) | CloudError::InvalidCall))) => {
+            failed("invalid-input", error.to_string(), CloudFailureNext::None)
+        }
+        Err(HostError::CloudOffline) => {
+            failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
+        }
+        Err(error) => failed("cloud_failed", error.to_string(), CloudFailureNext::None),
     }
 }

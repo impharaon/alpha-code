@@ -23,7 +23,7 @@ fn signed_in(balance: Option<MoneyMinor>, reauth_required: bool) -> AccountViewS
 }
 
 fn props(state: AccountViewState) -> ViewProps {
-    ViewProps { state, edition: AccountEditionChoice::Intl, manual_endpoints: false }
+    ViewProps { state, cloud_runs: Vec::new(), edition: AccountEditionChoice::Intl, manual_endpoints: false }
 }
 
 fn cny(minor: i64) -> MoneyMinor {
@@ -76,7 +76,8 @@ fn every_state_validates_and_resolves_in_both_locales() {
         signed_in(None, false),
     ] {
         for manual_endpoints in [false, true] {
-            let tree = view(&ViewProps { manual_endpoints, ..props(state.clone()) });
+            let cloud_runs = if manual_endpoints { runs(25) } else { Vec::new() };
+            let tree = view(&ViewProps { manual_endpoints, cloud_runs, ..props(state.clone()) });
             assert_eq!(tree.validate(), Ok(()), "{state:?}");
             for locale in Locale::ALL {
                 assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{state:?} {locale:?}");
@@ -182,6 +183,10 @@ fn signed_in_actions_carry_the_epoch_shown() {
     assert_eq!(intent_action(&props, intent), Some(FeatureAction::Reauthenticate { epoch }));
     let intent = press(&mut rt, "account/switch").unwrap();
     assert_eq!(intent_action(&props, intent), Some(FeatureAction::SwitchAccount { epoch }));
+    let intent = press(&mut rt, "account/refresh").unwrap();
+    assert_eq!(intent_action(&props, intent), Some(FeatureAction::RefreshAccount { epoch }));
+    let intent = press(&mut rt, "account/wallet").unwrap();
+    assert_eq!(intent_action(&props, intent), Some(FeatureAction::OpenWallet { epoch }));
     let intent = press(&mut rt, "account/sign-out").unwrap();
     assert_eq!(intent, UiIntent::Command("account.sign-out"));
     assert_eq!(intent_action(&props, intent), Some(FeatureAction::SignOut { epoch }));
@@ -203,4 +208,35 @@ fn intents_only_apply_to_the_state_shown() {
     assert_eq!(intent_action(&signed_out, UiIntent::Choose { listbox: "account/edition", index: 2 }), None);
     assert_eq!(intent_action(&signed_out, UiIntent::Choose { listbox: "settings/followup", index: 0 }), None);
     assert_eq!(intent_action(&signed_in, UiIntent::Command("settings.repair")), None);
+    for command in [REFRESH_COMMAND, OPEN_WALLET_COMMAND] {
+        assert_eq!(intent_action(&signed_out, UiIntent::Command(command)), None);
+        assert_eq!(intent_action(&signing_in, UiIntent::Command(command)), None);
+    }
+}
+
+fn runs(count: usize) -> Vec<CloudRunSummary> {
+    use CloudRunBadge::{Cancelled, Failed, Pending, Running, Succeeded};
+    let badges = [Pending, Running, Succeeded, Failed, Cancelled].into_iter().cycle();
+    badges.take(count).enumerate().map(|(n, badge)| CloudRunSummary { reference: format!("job_{n}"), badge }).collect()
+}
+
+#[test]
+fn a_signed_in_account_lists_its_cloud_tasks_with_their_state() {
+    let mut props = props(signed_in(None, false));
+    let rt = runtime(&props, Locale::ZhCn);
+    assert_eq!(element(&rt, "account/cloud").label.as_deref(), Some("云端任务"));
+    assert_eq!(element(&rt, "account/cloud-empty").label.as_deref(), Some("暂无运行中的云端任务"));
+    props.cloud_runs = runs(25);
+    let rt = runtime(&props, Locale::ZhCn);
+    assert!(rt.find("account/cloud-empty").is_none());
+    for (row, label) in [(0, "等待运行"), (1, "运行中"), (2, "已完成"), (3, "失败"), (4, "已取消")] {
+        let reference = element(&rt, &format!("account/cloud-run-{row}-reference"));
+        assert_eq!(reference.text, Some(format!("job_{row}")));
+        assert_eq!(element(&rt, &format!("account/cloud-run-{row}-status")).label.as_deref(), Some(label));
+    }
+    let tree = view(&props);
+    let Some(Node::VirtualList { total_count, items, .. }) = tree.find("account/cloud-runs") else { panic!() };
+    assert_eq!((*total_count, items.len()), (25, 20), "the list says how many there are");
+    let signed_out = ViewProps { state: AccountViewState::SignedOut, ..props };
+    assert!(view(&signed_out).find("account/cloud").is_none(), "nobody's tasks are shown signed out");
 }

@@ -1,6 +1,6 @@
-//! Account page: the sign-in state, the account's region, connection, membership and balance,
-//! and the sign-in, sign-out and switch intents. It never sees credentials; the account domain
-//! signs in, refreshes and signs out.
+//! Account page: the sign-in state, the account's region, connection, membership, balance and
+//! cloud tasks, and the sign-in, sign-out, switch, refresh and wallet intents. It never sees
+//! credentials; the account domain signs in, refreshes and signs out.
 #![forbid(unsafe_code)]
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId};
@@ -14,6 +14,10 @@ pub const CANCEL_SIGN_IN_COMMAND: &str = "account.sign-in.cancel";
 pub const SWITCH_ACCOUNT_COMMAND: &str = "account.switch";
 /// Command id of the sign-in-again button shown when the sign-in has expired.
 pub const REAUTH_COMMAND: &str = "account.reauth";
+/// Command id of the button that reads the account's status and cloud tasks again.
+pub const REFRESH_COMMAND: &str = "account.refresh";
+/// Command id of the button that opens the wallet.
+pub const OPEN_WALLET_COMMAND: &str = "account.wallet.open";
 
 /// The service region an account belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -113,9 +117,51 @@ pub enum AccountViewState {
     },
 }
 
+/// Where a cloud task of the account stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloudRunBadge {
+    /// Sent, queued or held up in the cloud; it does not run now, as far as is known.
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl CloudRunBadge {
+    pub const fn message(self) -> Message {
+        match self {
+            Self::Pending => Message::AutomationRunPending,
+            Self::Running => Message::AutomationRunRunning,
+            Self::Succeeded => Message::AutomationRunSucceeded,
+            Self::Failed => Message::AutomationRunFailed,
+            Self::Cancelled => Message::AutomationRunCancelled,
+        }
+    }
+
+    pub const fn tone(self) -> Tone {
+        match self {
+            Self::Pending | Self::Cancelled => Tone::Neutral,
+            Self::Running => Tone::Info,
+            Self::Succeeded => Tone::Success,
+            Self::Failed => Tone::Danger,
+        }
+    }
+}
+
+/// One cloud task of the account shown. Tasks of an earlier account are never among them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudRunSummary {
+    /// The number the cloud knows the task by.
+    pub reference: String,
+    pub badge: CloudRunBadge,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
     pub state: AccountViewState,
+    /// Cloud tasks of the signed-in account, newest first.
+    pub cloud_runs: Vec<CloudRunSummary>,
     /// The region the next sign-in uses.
     pub edition: AccountEditionChoice,
     /// Manual service endpoints are in effect.
@@ -137,7 +183,33 @@ pub enum FeatureAction {
     Reauthenticate {
         epoch: AccountEpoch,
     },
+    /// Read membership, balance and cloud tasks again.
+    RefreshAccount {
+        epoch: AccountEpoch,
+    },
+    OpenWallet {
+        epoch: AccountEpoch,
+    },
 }
+
+/// The keys of one cloud task row.
+struct CloudSlot {
+    row: &'static str,
+    reference: &'static str,
+    status: &'static str,
+}
+
+macro_rules! cloud_slots {
+    ($count:literal: $($n:literal)*) => {
+        const CLOUD_SLOTS: [CloudSlot; $count] = [$(CloudSlot {
+            row: concat!("account/cloud-run-", $n),
+            reference: concat!("account/cloud-run-", $n, "-reference"),
+            status: concat!("account/cloud-run-", $n, "-status"),
+        },)*];
+    };
+}
+
+cloud_slots!(20: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19);
 
 fn endpoints_status(manual: bool) -> Node {
     if manual {
@@ -179,6 +251,34 @@ fn signing_in(state_hint: &str) -> Vec<Node> {
     }
     nodes.push(button("account/pkce-cancel", Message::AccountPkceCancel, CANCEL_SIGN_IN_COMMAND));
     nodes
+}
+
+/// The account's cloud tasks. The list says how many there are when it shows only the newest.
+fn cloud_tasks(runs: &[CloudRunSummary]) -> Node {
+    let title_message = Message::AccountCloudTasksLabel.key();
+    let rows = runs.iter().zip(CLOUD_SLOTS.iter()).map(|(run, slot)| Node::Row {
+        key: slot.row,
+        children: vec![
+            Node::Text { key: slot.reference, text: run.reference.clone() },
+            Node::Badge {
+                key: slot.status,
+                tone: run.badge.tone(),
+                label: ChoiceLabel::Message(run.badge.message().key()),
+            },
+        ],
+    });
+    let content = if runs.is_empty() {
+        Node::Notice { key: "account/cloud-empty", message: Message::AccountCloudEmpty.key() }
+    } else {
+        Node::VirtualList {
+            key: "account/cloud-runs",
+            label_message: title_message,
+            total_count: runs.len(),
+            viewport_start: 0,
+            items: rows.collect(),
+        }
+    };
+    Node::Section { key: "account/cloud", title_message, children: vec![content] }
 }
 
 #[allow(clippy::too_many_arguments, reason = "one signed-in card is these facts together")]
@@ -234,6 +334,8 @@ fn signed_in(
     nodes.push(Node::Row {
         key: "account/actions",
         children: vec![
+            button("account/refresh", Message::AccountRefresh, REFRESH_COMMAND),
+            button("account/wallet", Message::AccountWalletOpen, OPEN_WALLET_COMMAND),
             button("account/switch", Message::AccountSwitch, SWITCH_ACCOUNT_COMMAND),
             button("account/sign-out", Message::AccountSignOut, Command::AccountSignOut.id_str()),
         ],
@@ -265,6 +367,9 @@ pub fn view(props: &ViewProps) -> Node {
             *reauth_required,
         ),
     });
+    if matches!(props.state, AccountViewState::SignedIn { .. }) {
+        children.push(cloud_tasks(&props.cloud_runs));
+    }
     children.push(endpoints_status(props.manual_endpoints));
     Node::Column { key: "account/root", children }
 }
@@ -288,6 +393,8 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let epoch = *epoch;
             match id {
                 SWITCH_ACCOUNT_COMMAND => Some(FeatureAction::SwitchAccount { epoch }),
+                REFRESH_COMMAND => Some(FeatureAction::RefreshAccount { epoch }),
+                OPEN_WALLET_COMMAND => Some(FeatureAction::OpenWallet { epoch }),
                 REAUTH_COMMAND => reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
                 _ => (Command::from_id_str(id) == Some(Command::AccountSignOut))
                     .then_some(FeatureAction::SignOut { epoch }),

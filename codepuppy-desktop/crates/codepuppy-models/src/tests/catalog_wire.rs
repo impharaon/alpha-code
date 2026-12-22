@@ -2,7 +2,9 @@
 //! (`contracts/v4` @ the pin in `packages/codepuppy-contracts-consumer`, `contracts/v2`).
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration};
-use codepuppy_contracts::models::{DefaultResolution, EngineModelFacts, EngineModelRef, ModelSource};
+use codepuppy_contracts::models::{
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, ModelSource, SelectedInvalidReason, SendBlockReason,
+};
 use serde_json::{Value, json};
 
 use super::{PLATFORM, mid, mref, pid, var};
@@ -301,4 +303,102 @@ fn choices_carry_catalog_traits_for_badges() {
     assert!(traits.reasoning);
     assert_eq!(traits.limits.map(|limits| limits.max_output_tokens), Some(393_216));
     assert_eq!(snapshot.variant_choices, Vec::new(), "the default deepseek-v4-flash has no variants");
+}
+
+/// A signed-in host with the V4 catalog, the BYOK catalog and one keyed BYOK provider, all models
+/// registered by the engine.
+fn refreshed_service() -> ModelsService {
+    let platform = decode_v4(&v4()).unwrap();
+    let byok = decode_byok(&byok()).unwrap();
+    let mut registered: Vec<EngineModelRef> =
+        platform.models.iter().map(|model| mref(PLATFORM, model.id.as_str())).collect();
+    registered.push(mref("deepseek-byok", "deepseek-v4-pro"));
+    let mut models = ModelsService::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
+    models.refresh().unwrap();
+    let start = CatalogFacts {
+        platform_provider_id: None,
+        catalog: Some(assemble_model_catalog(Some(mid("deepseek-v4-flash")), None, Some(&byok))),
+        configured_providers: vec![pid("deepseek-byok")],
+        local_keyed_byok_providers: vec![pid("deepseek-byok")],
+    };
+    models.apply(Command::CatalogChanged(start)).unwrap();
+    models.apply(Command::PlatformCatalogArrived(platform)).unwrap();
+    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    models.apply(Command::AccountFactsArrived(account)).unwrap();
+    models
+}
+
+/// The V4 fixture after the platform took `gone` down.
+fn v4_without(gone: &str) -> crate::catalog_wire::PlatformCatalogV4 {
+    let mut document = v4();
+    document["data"].as_array_mut().unwrap().retain(|row| row["id"] != json!(gone));
+    decode_v4(&document).unwrap()
+}
+
+#[test]
+fn an_arriving_platform_catalog_replaces_the_platform_models_and_nothing_else() {
+    let mut models = refreshed_service();
+    let before = models.snapshot().clone();
+    // The default is the bundled one, never the pricing basis (#679).
+    let mut repriced = v4();
+    repriced["pricing_basis_model_id"] = json!("deepseek-v4-pro");
+    let after = models.apply(Command::PlatformCatalogArrived(decode_v4(&repriced).unwrap())).unwrap().clone();
+    assert_eq!(after, before);
+    assert!(matches!(&before.default, DefaultResolution::Model(model) if model.model_id == mid("deepseek-v4-flash")));
+    let platform = |snapshot: &crate::Snapshot| {
+        snapshot.choices.iter().filter(|choice| choice.key.source == ModelSource::Platform).count()
+    };
+    let others = |snapshot: &crate::Snapshot| -> Vec<crate::ModelChoice> {
+        snapshot.choices.iter().filter(|choice| choice.key.source != ModelSource::Platform).cloned().collect()
+    };
+    let shorter = models.apply(Command::PlatformCatalogArrived(v4_without("glm-5.3"))).unwrap();
+    assert_eq!(platform(shorter) + 1, platform(&before));
+    assert_eq!(others(shorter), others(&before), "the BYOK models stay");
+    assert!(!others(&before).is_empty());
+    // The facts a data clear rebuilds the domain with are merged by the same rule.
+    let bare = CatalogFacts::default().with_platform(&v4_without("glm-5.3"));
+    assert_eq!(bare.platform_provider_id, Some(pid(PLATFORM)));
+    assert_eq!(bare.catalog.unwrap().default_platform_model, None, "no default is made up");
+}
+
+#[test]
+fn ac07_a_refresh_that_drops_the_chosen_platform_model_keeps_the_choice_and_never_sends_on_another() {
+    let mut models = refreshed_service();
+    let chosen = ModelKey { source: ModelSource::Platform, provider_id: pid(PLATFORM), model_id: mid("glm-5.3") };
+    let ready = models.apply(Command::Select(chosen.clone())).unwrap();
+    assert_eq!((ready.executable_target.as_ref(), ready.send_block), (Some(&chosen), None));
+
+    let gone = models.apply(Command::PlatformCatalogArrived(v4_without("glm-5.3"))).unwrap().clone();
+    assert_eq!(gone.selected, Some(chosen.clone()), "the user's choice stays");
+    assert_eq!(gone.selected_invalid, Some(SelectedInvalidReason::ProviderGone));
+    assert_eq!(gone.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    // The default would run, and the engine still registers the model: neither is sent on.
+    assert!(matches!(gone.default, DefaultResolution::Model(_)));
+    assert_eq!(gone.executable_target, None);
+    assert!(!gone.choices.iter().any(|choice| choice.key == chosen), "it is not offered any more");
+
+    // The balance is not read yet: what does not depend on it still holds.
+    let unread = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: false, verified: false };
+    let snapshot = models.apply(Command::AccountFactsArrived(unread)).unwrap();
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+    // Out of credit: paying would not bring the model back.
+    let broke = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: false, verified: true };
+    let snapshot = models.apply(Command::AccountFactsArrived(broke)).unwrap();
+    assert_eq!(snapshot.selected_invalid, Some(SelectedInvalidReason::ProviderGone));
+
+    // The model is back: the same choice runs again without being made again.
+    let account = AccountFacts { epoch: AccountEpoch::new(1), logged_in: true, account_usable: true, verified: true };
+    models.apply(Command::AccountFactsArrived(account)).unwrap();
+    let back = models.apply(Command::PlatformCatalogArrived(decode_v4(&v4()).unwrap())).unwrap();
+    assert_eq!((back.executable_target.as_ref(), back.send_block), (Some(&chosen), None));
+}
+
+#[test]
+fn ac07_a_platform_refresh_never_revokes_a_direct_providers_model() {
+    let mut models = refreshed_service();
+    let own =
+        ModelKey { source: ModelSource::Byok, provider_id: pid("deepseek-byok"), model_id: mid("deepseek-v4-pro") };
+    models.apply(Command::Select(own.clone())).unwrap();
+    let snapshot = models.apply(Command::PlatformCatalogArrived(v4_without("deepseek-v4-pro"))).unwrap();
+    assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
 }

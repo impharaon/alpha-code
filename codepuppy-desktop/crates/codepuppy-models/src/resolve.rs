@@ -182,11 +182,22 @@ pub fn preferred_model_ref(raw: &str) -> Option<EngineModelRef> {
     Some(EngineModelRef { provider_id: ProviderId::new(provider).ok()?, model_id: ModelId::new(model).ok()? })
 }
 
+/// Does the platform catalog say that `model_id` is not served any more? A catalog that is not known,
+/// or that lists no platform model at all, says nothing.
+fn left_the_platform(model_id: &ModelId, catalog: Option<&ModelCatalog>) -> bool {
+    let listed = catalog.map(|catalog| catalog.platform_models.as_slice()).unwrap_or_default();
+    !listed.is_empty() && !listed.iter().any(|model| &model.id == model_id)
+}
+
 /// Level 1: is the current selection usable? Only definite negative facts revoke it.
 pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) -> SelectedVerdict {
     if is_platform(&selected.provider_id, ctx.platform_provider_id.as_ref()) {
         if !ctx.logged_in {
             return Err(SelectedInvalidReason::NeedsLogin);
+        }
+        // No payment brings back a model the platform took down.
+        if left_the_platform(&selected.model_id, ctx.catalog.as_ref()) {
+            return Err(SelectedInvalidReason::ProviderGone);
         }
         // Without a plan only a balance known to be negative refuses; one not read yet does not.
         if !ctx.account_usable && ctx.account_verified != Some(false) {
@@ -207,6 +218,19 @@ pub fn check_selected_model(selected: &EngineModelRef, ctx: &ModelResolveCtx) ->
         return Err(SelectedInvalidReason::ProviderGone);
     }
     Ok(())
+}
+
+/// The verdict on `selected` that the picker, the selection and the send share. An account whose facts
+/// are still on their way refuses nothing: only what does not depend on it revokes a platform model.
+pub fn selection_verdict(selected: &EngineModelRef, ctx: &ModelResolveCtx) -> SelectedVerdict {
+    match check_selected_model(selected, ctx) {
+        Err(SelectedInvalidReason::NeedsLogin | SelectedInvalidReason::NeedsCredit)
+            if ctx.account_verified == Some(false) =>
+        {
+            Ok(())
+        }
+        verdict => verdict,
+    }
 }
 
 /// Levels 2 to 4: the automatic default. `Wait` while engine facts are unknown or a platform
@@ -389,7 +413,7 @@ pub fn model_traits(
 /// The models the picker offers, in display order: platform catalog models, then the models of
 /// local-keyed BYOK providers (kept even when the engine has not registered them, #595), then the
 /// models of usable custom endpoints, then the other registered models (BYOK direct nodes, custom
-/// endpoints). `unavailable` is the selection verdict of [`check_selected_model`]; a registered
+/// endpoints). `unavailable` is the selection verdict of [`selection_verdict`]; a registered
 /// platform model absent from the catalog is not offered, so the picker never surfaces an unpriced
 /// paid source, and a registered model of a disabled, keyless or removed endpoint is not offered.
 pub fn model_choices(ctx: &ModelResolveCtx, traits: &ModelTraitsIndex) -> Vec<ModelChoice> {
@@ -400,7 +424,7 @@ pub fn model_choices(ctx: &ModelResolveCtx, traits: &ModelTraitsIndex) -> Vec<Mo
         if choices.iter().any(|choice| choice.key.engine_ref() == reference) {
             return;
         }
-        let unavailable = check_selected_model(&reference, ctx).err();
+        let unavailable = selection_verdict(&reference, ctx).err();
         let traits = model_traits(source, &reference, traits, custom);
         let key = ModelKey { source, provider_id: reference.provider_id, model_id: reference.model_id };
         choices.push(ModelChoice { key, name, selectable: unavailable.is_none(), unavailable, traits });

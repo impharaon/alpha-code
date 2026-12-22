@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 import { parse, serialize } from "../../packages/ui-mac/scripts/latest-yml"
+import { DEFAULT_RELEASE_REPO, MANIFEST_ASSET } from "../../packages/ui-mac/scripts/release-verify"
 import {
   APPLE_TEAM_ID,
   FEED_PREFIX,
@@ -26,7 +27,7 @@ import {
 } from "../../packages/ui-mac/src/main/release-manifest"
 import { SBOM_FILE, type Channel } from "./candidate"
 
-export const MANIFEST_FILE = "codepuppy-release-manifest.json"
+export const MANIFEST_FILE = MANIFEST_ASSET
 export const TRUST_FILE = "test-trust.json"
 /** Where the evidence of a verified candidate lies in its folder, and the documents it speaks of. */
 export const EVIDENCE_FILE = "g10-evidence.json"
@@ -109,7 +110,7 @@ export function writeRelease(input: ReleaseInput) {
     channel: input.channel,
     version: input.version,
     releaseTag: `v${input.version}`,
-    repo: "impharaon/alpha-code",
+    repo: DEFAULT_RELEASE_REPO,
     publishedAt: input.publishedAt,
     artifacts: [...input.artifacts],
     feeds,

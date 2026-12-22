@@ -260,9 +260,10 @@ async function main() {
     const strays = made.filter((path) => !path.startsWith(`${root}/`) && !path.startsWith(`${root.replace(".native", "")}/`))
     expect(strays.length === 0, `files outside of the data root: ${strays.join(", ")}`)
     const layers = [...new Set(ours.map((path) => path.slice(root.length + 1).split("/")[0]!))].sort()
-    // The engine makes the folder for new projects; nothing is in it yet.
+    // Beside `Library` the engine makes one folder for work without a project (ADR-025#workspace). Nothing is in it yet.
     const entries = readdirSync(home).sort()
-    expect(entries.every((entry) => ["Library", "code-puppy"].includes(entry)), `the home holds ${entries.join(", ")}`)
+    const others = entries.filter((entry) => entry !== "Library")
+    expect(others.length <= 1 && others.every((entry) => readdirSync(join(home, entry)).length === 0), `the home holds ${entries.join(", ")}`)
     expect(layers.every((layer) => LAYERS.includes(layer)), `the data root holds ${layers.join(", ")}`)
     expect(!existsSync(dataRoot) || (statSync(dataRoot).mode & 0o777) === 0o700, "others can read the data root")
     const taken = ours.filter((path) => readFileSync(join(home, path)).includes("older-client"))

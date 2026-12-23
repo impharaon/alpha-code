@@ -21,6 +21,7 @@ use codepuppy_platform::{
     ContainmentError, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize,
     WebSurfaceError, resolve_contained_file, sync_directory,
 };
+use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::{WriteHardening, write_durable};
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
@@ -37,8 +38,6 @@ use crate::windows::WorkspaceWindow;
 const TERMINAL_SIZE: PtySize = PtySize { columns: 120, rows: 30 };
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
 const TERMINAL_GRACE: Duration = Duration::from_secs(2);
-/// The largest file the page edits. It is held in memory whole, once as it is and once as it is typed.
-const EDITED_BYTES: u64 = 4 * 1024 * 1024;
 /// How often the last folder is stored again when another change of the application state came first.
 const STORE_ATTEMPTS: usize = 3;
 
@@ -127,12 +126,17 @@ fn is_protected(root: &CanonicalDirectory, path: &str, roots: &ProtectedRoots) -
         || below.is_ok_and(|below| roots.closes(&below))
 }
 
+/// The bytes of the file of `key` as it is now, however many: an edit needs all of them.
+fn read_whole(key: &DraftKey) -> Result<Vec<u8>, PreviewReadError> {
+    read_pinned_file(&key.directory, &key.path, u64::MAX)
+}
+
 /// What the file of `key` holds now, for an edit. Off the frame only.
 fn read_draft(key: &DraftKey, roots: &ProtectedRoots) -> Result<FileDraft, HostError> {
     if is_protected(&key.directory, &key.path, roots) {
         return Err(PROTECTED);
     }
-    let bytes = read_pinned_file(&key.directory, &key.path, EDITED_BYTES).map_err(|_| NOT_DONE)?;
+    let bytes = read_whole(key).map_err(|_| NOT_DONE)?;
     FileDraft::open(bytes).ok_or(NOT_DONE)
 }
 
@@ -156,20 +160,19 @@ fn write_file(key: &DraftKey, base: &[u8], bytes: &[u8], roots: &ProtectedRoots)
     if is_protected(&key.directory, &key.path, roots) {
         return Err(PROTECTED);
     }
-    let holds = || read_pinned_file(&key.directory, &key.path, EDITED_BYTES);
     let root = Path::new(key.directory.as_str());
     let file = resolve_contained_file(root, Path::new(&key.path)).map_err(|_| NOT_SAVED)?;
     let real = file.file.strip_prefix(&file.root).ok().and_then(Path::to_str).ok_or(NOT_SAVED)?;
     if is_protected(&key.directory, real, roots) {
         return Err(PROTECTED);
     }
-    if bytes.len() as u64 > EDITED_BYTES || holds().map_err(|_| NOT_SAVED)? != base {
+    if read_whole(key).map_err(|_| NOT_SAVED)? != base {
         return Err(NOT_SAVED);
     }
     // `OwnerOnly` hands the new file over before anything is in it; it then gets what the old one had.
     let written = write_durable(&file.file, bytes, Confidentiality::OwnerOnly, &InPlaceOf(&file.file));
     // Nobody could confirm that it survives a power cut, but it is there.
-    written.or_else(|_| if holds().is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
+    written.or_else(|_| if read_whole(key).is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
 }
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
@@ -2446,6 +2449,32 @@ mod tests {
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });
         act(WorkspaceAction::EditFile);
         assert_eq!((props(&host, window).typed.as_str(), folder.read("a.txt").as_str()), ("kept", "ours\n"));
+    }
+
+    #[test]
+    fn a_text_of_any_size_is_edited_and_saved_whole() {
+        let folder = Folder::new("large", &[]);
+        let lines = 400_000;
+        let make = format!("yes 'a line of text' | head -n {lines} >log.txt");
+        run_tool("/bin/sh", &["-c", &make], &folder.0);
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let act = |action: WorkspaceAction| {
+            host.record_intent_result(window, host.workspace_action(window, action));
+            settle(&host);
+            assert_eq!(host.job_error(window), None);
+        };
+        act(WorkspaceAction::OpenFile { path: String::from("log.txt") });
+        act(WorkspaceAction::EditFile);
+        assert_eq!(props(&host, window).draft.unwrap().line_count, lines);
+        act(WorkspaceAction::EditLine { index: lines - 1 });
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = String::from("the end");
+        act(WorkspaceAction::SaveFile);
+        let saved = folder.read("log.txt");
+        assert!(saved.len() > 4 * 1024 * 1024 && saved.starts_with("a line of text\n"));
+        assert!(saved.ends_with("a line of text\nthe end\n"));
+        assert_eq!(saved.lines().count(), lines);
     }
 
     #[test]

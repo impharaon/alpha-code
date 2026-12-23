@@ -8,7 +8,8 @@
 // members beside it. This side takes the envelope off what arrives, puts it on what leaves, and
 // translates the few messages whose native form differs from the entry's (`sidecar_wire.rs`).
 //
-// The password and the credentials arrive in the `start` message and stay in this process.
+// The password and the first credentials arrive in the `start` message and stay in this process. Every later
+// question for credentials goes to the host: only it knows the ones that count at that moment.
 import { Console } from "node:console"
 import { EventEmitter } from "node:events"
 import { writeSync } from "node:fs"
@@ -89,7 +90,8 @@ function pipeId(range, id) {
 }
 
 let notices = 0
-let hostCodeRequests = 0
+/** Requests that the entry tells apart by a string of its own. */
+let namedRequests = 0
 const notice = (kind, body) => control(kind, pipeId("notice", ++notices), body)
 
 // ── the engine this process runs ──────────────────────────────────────────────────────────────
@@ -176,13 +178,32 @@ port.on("newListener", (event) => {
 /** Answers to requests of the host carry the host's own id. */
 const ANSWERS_THE_HOST = new Set(["write-probe-result", "project-config-view-reply"])
 
+/**
+ * Messages that have a member of their own named like one of the envelope's. Each travels whole, both ways, as the
+ * member `message`; so does every `host-code.` message.
+ */
+const WHOLE = new Set([
+  "codepuppy.hub.install.request",
+  "codepuppy.network.attached",
+  "codepuppy.network.snapshot",
+  "codepuppy.reload.request",
+  "codepuppy.video.understand",
+  "codepuppy.video.understand.reply",
+])
+
+/** The skill's text as the pipe carries bytes: in hexadecimal. */
+function hexSkill(message) {
+  const observation = message.command?.observation
+  if (!(observation?.skillMdBytes instanceof Uint8Array)) return message
+  const skillMdBytes = Buffer.from(observation.skillMdBytes).toString("hex")
+  return { ...message, command: { ...message.command, observation: { ...observation, skillMdBytes } } }
+}
+
 port.postMessage = (message) => {
   const type = message?.type
   if (typeof type !== "string") return console.error("parent port: a message without a type was not sent")
   switch (type) {
-    // The host pushes every change of these two, so the copy here is the current one.
-    case "credentials.request":
-      return queueMicrotask(() => deliver({ type: "credentials", id: message.id, credentials: start.credentials }))
+    // Nothing changes it while this process runs.
     case "package-manager-environment.request":
       return queueMicrotask(() =>
         deliver({
@@ -200,11 +221,14 @@ port.postMessage = (message) => {
     case "stopped":
       return // The exit that follows says so.
   }
-  // Correlated by a string of its own, so it travels whole.
-  if (type.startsWith("host-code.")) return control(type, pipeId("host-code", ++hostCodeRequests), { message })
+  if (type.startsWith("host-code.")) return control(type, pipeId("named", ++namedRequests), { message })
   if (ANSWERS_THE_HOST.has(type)) return control(type, Number(message.id), message)
+  // Its string stays in the message, and the answer brings it back.
+  if (typeof message.id === "string") return control(type, pipeId("named", ++namedRequests), message)
   if (!Number.isSafeInteger(message.id)) return notice(type, message)
   const id = pipeId(type.split(".", 2).join("."), message.id)
+  if (WHOLE.has(type)) return control(type, id, { message: { ...message, id } })
+  if (type === "codepuppy.skill-consent.request") return control(type, id, { ...hexSkill(message), id })
   // The envelope's `kind` names the message and takes the place of the message's own, which says
   // what the entry asks about.
   control(type, id, { ...message, id, filterKind: message.kind })
@@ -496,9 +520,18 @@ function receiveControl(payload) {
   if (fault) return broken(fault)
   // A process serves one generation.
   if (sent !== generation) return
-  if (requestId >= RANGE) body.id = requestId % RANGE
+  if (WHOLE.has(kind)) {
+    if (requestId >= RANGE) body.message.id = requestId % RANGE
+    return deliver(body.message)
+  }
+  // A string is the entry's own name for its request.
+  if (requestId >= RANGE && typeof body.id !== "string") body.id = requestId % RANGE
   // These carry the entry's own message, `type` included or deliberately without one.
   if (kind.startsWith("codepuppy.")) {
+    const privateInput = body.result?.lease?.shellPrivateInput
+    if (kind === "codepuppy.package-manager.reply" && privateInput) {
+      privateInput.data = new Uint8Array(Buffer.from(privateInput.data, "hex"))
+    }
     // One that names a stream brings it along, as a transferred port would come.
     const named = unclaimed.get(body.stream?.channelId)
     if (!named) return deliver(body)
@@ -516,7 +549,7 @@ function receiveControl(payload) {
       }
       return deliver(body)
     case "credentials.snapshot":
-      start.credentials = body.credentials
+    case "credentials.reply":
       return deliver(body)
     case "host-code.begin.reply":
     case "host-code.settle.reply":

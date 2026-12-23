@@ -1,0 +1,350 @@
+//! What an engine and its host tell each other while it runs about its fence, about the credentials it
+//! may use and about the calls that leave the fence (`packages/ui-mac/src/shared/execution-wire.ts`,
+//! `network-egress-wire.ts`, `packages/ui-mac/src/main/sidecar-credentials.ts`).
+
+use std::fmt;
+
+use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_permissions::tool_policy::{ToolPolicyPartition, ToolPolicyRecord};
+use codepuppy_permissions::unfence::UnfenceRefusal;
+use serde::{Deserialize, Serialize};
+
+use super::{ControlType, CredentialsTable, HostCodeRequestId, WireError, kind};
+
+/// `Number.MAX_SAFE_INTEGER`: the sidecar refuses a revision above it.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Whether the sidecar takes `revision`; it counts from 1.
+pub(super) const fn is_revision(revision: u64) -> bool {
+    1 <= revision && revision <= MAX_SAFE_INTEGER
+}
+
+// ── the fence of a running engine ───────────────────────────────────────────────────────────
+
+/// A new fence for everything the engine starts from now on. What runs in it already keeps the one it
+/// was started with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FenceRevision {
+    /// Above every one this engine was sent before.
+    pub revision: u64,
+    /// The whole compiled Seatbelt profile.
+    pub profile: String,
+    /// The folders the user opened since the engine was started.
+    pub granted: Vec<CanonicalDirectory>,
+}
+
+impl fmt::Debug for FenceRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FenceRevision({}, {} bytes, {:?})", self.revision, self.profile.len(), self.granted)
+    }
+}
+
+/// `FenceRevisionCommand`: the sidecar takes exactly these members.
+#[derive(Serialize)]
+pub(super) struct FenceRevisionBody<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    revision: u64,
+    profile: &'a str,
+    granted: &'a [CanonicalDirectory],
+}
+
+impl FenceRevision {
+    pub(super) fn body(&self) -> Result<FenceRevisionBody<'_>, WireError> {
+        if !is_revision(self.revision) {
+            return Err(WireError::InvalidField("fence revision"));
+        }
+        // An empty profile would be no fence at all.
+        if self.profile.trim().is_empty() {
+            return Err(WireError::InvalidField("fence profile"));
+        }
+        let Self { revision, profile, granted } = self;
+        Ok(FenceRevisionBody { message_type: kind::FENCE_REVISION, revision: *revision, profile, granted })
+    }
+}
+
+/// What the engine made of a [`FenceRevision`] (`FenceRevisionAck`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FenceRevisionAnswer {
+    pub revision: u64,
+    /// Why the engine goes on with the fence it had; `None` once the new one is in force.
+    pub failure: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FenceRevisionAckBody {
+    pub revision: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FenceRevisionFailedBody {
+    pub revision: u64,
+    pub detail: String,
+}
+
+// ── one call outside the fence ──────────────────────────────────────────────────────────────
+
+/// A session as the engine's side names it (`SessionRef`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineSessionRef {
+    /// The generation the host announced; 0 before it did.
+    pub generation: u64,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub directory: String,
+}
+
+/// May this one call of a tool run outside the fence (`UnfenceRequest`)?
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UnfenceRequest {
+    /// Its own name for the question, which the answer repeats.
+    pub id: HostCodeRequestId,
+    pub session: EngineSessionRef,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
+    /// As it was sent: a tool that never leaves the fence is refused, not left without an answer.
+    pub tool: String,
+}
+
+/// The answer to an [`UnfenceRequest`], for that call and no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnfenceReply(pub Result<(), UnfenceRefusal>);
+
+/// `UnfenceReply` of `execution-wire.ts`.
+#[derive(Serialize)]
+pub(super) struct UnfenceReplyMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    id: &'a HostCodeRequestId,
+    granted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+impl UnfenceReply {
+    pub(super) fn message<'a>(&self, id: &'a HostCodeRequestId) -> UnfenceReplyMessage<'a> {
+        let reason = self.0.err().and_then(|refusal| match refusal {
+            UnfenceRefusal::Automation => Some("automation"),
+            UnfenceRefusal::Undeclared => Some("undeclared"),
+            UnfenceRefusal::UnknownSession => Some("unknown-session"),
+            // The sidecar knows no word for a tool it never asks for.
+            UnfenceRefusal::OtherTool => None,
+        });
+        UnfenceReplyMessage { message_type: kind::UNFENCE_REPLY, id, granted: self.0.is_ok(), reason }
+    }
+}
+
+// ── the tools and shells behind a connection ────────────────────────────────────────────────
+
+/// What the extension says is running that may open a connection: one tool or shell that began or ended,
+/// or all there are. It waits for the answer before that tool goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkActivityReport {
+    pub seq: u64,
+    /// The session each of them belongs to. What it is is not modelled here yet.
+    pub sessions: Vec<EngineSessionRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+enum NetworkActivity {
+    Tool {
+        #[serde(rename = "ref")]
+        call: ToolRef,
+    },
+    Shell {
+        session: EngineSessionRef,
+    },
+}
+
+#[derive(Deserialize)]
+struct ToolRef {
+    generation: u64,
+    #[serde(rename = "sessionID")]
+    session_id: String,
+    directory: String,
+}
+
+impl NetworkActivity {
+    fn session(self) -> EngineSessionRef {
+        match self {
+            Self::Tool { call: ToolRef { generation, session_id, directory } } => {
+                EngineSessionRef { generation, session_id, directory }
+            }
+            Self::Shell { session } => session,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct NetworkActivityBody {
+    seq: u64,
+    activity: NetworkActivity,
+}
+
+#[derive(Deserialize)]
+pub(super) struct NetworkSnapshotBody {
+    seq: u64,
+    activities: Vec<NetworkActivity>,
+}
+
+impl From<NetworkActivityBody> for NetworkActivityReport {
+    fn from(NetworkActivityBody { seq, activity }: NetworkActivityBody) -> Self {
+        Self { seq, sessions: vec![activity.session()] }
+    }
+}
+
+impl From<NetworkSnapshotBody> for NetworkActivityReport {
+    fn from(NetworkSnapshotBody { seq, activities }: NetworkSnapshotBody) -> Self {
+        Self { seq, sessions: activities.into_iter().map(NetworkActivity::session).collect() }
+    }
+}
+
+/// Whether the report was taken (`NetworkActivityReply`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NetworkActivityReply {
+    pub seq: u64,
+    pub ok: bool,
+}
+
+/// Tells the extension under which generation the host knows its engine. It asks for nothing that
+/// depends on a session before it was told.
+#[derive(Serialize)]
+pub(super) struct NetworkAttachedMessage {
+    #[serde(rename = "type")]
+    pub message_type: &'static str,
+    pub generation: u64,
+}
+
+// ── credentials ─────────────────────────────────────────────────────────────────────────────
+
+/// The credentials that count now, for an engine that loads its configuration (`credentials` with an
+/// `id`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialsReply {
+    Current(CredentialsTable),
+    /// They cannot be told. The engine then loads without any, never with those it had before.
+    Unavailable,
+}
+
+/// Named like a pushed table; its `id` tells the two apart.
+#[derive(Serialize)]
+pub(super) struct CredentialsReplyMessage<'a> {
+    #[serde(rename = "type")]
+    message_type: ControlType,
+    id: u64,
+    #[serde(flatten)]
+    body: CredentialsReplyBody<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CredentialsReplyBody<'a> {
+    Current { credentials: &'a CredentialsTable },
+    Unavailable { error: &'static str },
+}
+
+impl CredentialsReply {
+    pub(super) fn message(&self, id: u64) -> CredentialsReplyMessage<'_> {
+        let body = match self {
+            Self::Current(credentials) => CredentialsReplyBody::Current { credentials },
+            Self::Unavailable => CredentialsReplyBody::Unavailable { error: "credential table unavailable" },
+        };
+        CredentialsReplyMessage { message_type: ControlType::Credentials, id, body }
+    }
+}
+
+/// The extension works by a table that was pushed: that one and every earlier one are settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct CredentialsPublished {
+    pub revision: u64,
+}
+
+/// Asks the engine to load its configuration again as soon as nothing runs in it (`ReloadRequestMessage`
+/// of origin `credential-recovery`), after it had to load without credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialReload {
+    /// Names the request. The extension takes two of one name for the same.
+    pub generation: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct ReloadRequestMessage {
+    #[serde(rename = "type")]
+    message_type: &'static str,
+    generation: u64,
+    origin: &'static str,
+    scope: &'static str,
+    items: [(); 0],
+    reason: &'static str,
+}
+
+impl CredentialReload {
+    pub(super) fn message(self) -> ReloadRequestMessage {
+        ReloadRequestMessage {
+            message_type: kind::RELOAD_REQUEST,
+            generation: self.generation,
+            origin: "credential-recovery",
+            scope: "global",
+            items: [],
+            reason: "credential recovery",
+        }
+    }
+}
+
+// ── the user's tool settings ────────────────────────────────────────────────────────────────
+
+/// The extension wants the user's tool settings written, which it cannot do from inside the fence
+/// (`ToolPolicyWriteRequest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolPolicyWriteRequest {
+    /// All records of one document, which takes the place of the one there is.
+    Save { partition: ToolPolicyPartition, records: Vec<ToolPolicyRecord> },
+    /// Puts a broken document aside, so that the defaults count again.
+    Reset { partition: ToolPolicyPartition },
+    /// Nothing the extension could read again. It is told so, and nothing is written.
+    Malformed,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub(super) enum ToolPolicyWriteBody {
+    Save { partition: ToolPolicyPartition, records: Vec<ToolPolicyRecord> },
+    Reset { partition: ToolPolicyPartition },
+}
+
+impl From<ToolPolicyWriteBody> for ToolPolicyWriteRequest {
+    fn from(body: ToolPolicyWriteBody) -> Self {
+        match body {
+            ToolPolicyWriteBody::Save { partition, records } => Self::Save { partition, records },
+            ToolPolicyWriteBody::Reset { partition } => Self::Reset { partition },
+        }
+    }
+}
+
+/// What became of a [`ToolPolicyWriteRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ToolPolicyWriteReply {
+    Written {
+        ok: bool,
+        /// Where a broken document was put.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup: Option<String>,
+    },
+    /// The document there was still counts.
+    Failed { error: String },
+}
+
+impl ToolPolicyWriteReply {
+    pub const fn written(backup: Option<String>) -> Self {
+        Self::Written { ok: true, backup }
+    }
+
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self::Failed { error: error.into() }
+    }
+}

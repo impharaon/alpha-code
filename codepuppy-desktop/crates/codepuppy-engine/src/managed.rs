@@ -35,18 +35,22 @@ use crate::client::wire::lock;
 use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
-    BootstrapInput, CodePuppyBootstrap, CredentialsTable, EngineHeartbeat, EngineLaunch, FatalStartupError,
-    FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand, StartCommandInput, UnattendedSession, WireError,
+    BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
+    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand,
+    StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
+mod tool_policy;
 
 pub use self::link::{
-    EngineStreamChannel, PendingReply, PublishedUnattended, SidecarCall, SidecarReply, StreamEnded, UnattendedDelivery,
+    EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, RevisionDelivery, SidecarCall,
+    SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
+pub use self::tool_policy::write_tool_policy;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
 /// disk that could be changed.
@@ -436,7 +440,18 @@ impl ManagedEngineProcess {
         self.running.link.output()
     }
 
-    /// Tells the engine something it does not answer.
+    /// Fences everything the engine starts from now on by a new profile. What it runs already goes on as
+    /// it is, and so does everything else until it confirmed the revision ([`PushedRevision::wait`]).
+    pub fn revise_fence(&self, revision: FenceRevision) -> Result<PushedRevision, WireError> {
+        self.running.link.revise_fence(revision)
+    }
+
+    /// Gives the engine new credentials. It confirms them once its extension works by them.
+    pub fn push_credentials(&self, snapshot: CredentialsSnapshot) -> Result<PushedRevision, WireError> {
+        self.running.link.push_credentials(snapshot)
+    }
+
+    /// Tells the engine something nobody waits for an answer to.
     pub fn notify(&self, notice: &HostNotice) -> Result<(), WireError> {
         self.running.link.notify(notice)
     }

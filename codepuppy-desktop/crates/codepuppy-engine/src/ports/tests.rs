@@ -109,6 +109,55 @@ fn count(server: &LoopbackServer, line: &str) -> usize {
     server.lines().iter().filter(|known| known.as_str() == line).count()
 }
 
+// ── whom a session works for ────────────────────────────────────────────────────────────────
+
+/// Whoever is asked for a decision about a subagent goes by the chat it works for, so a chain that the
+/// engine does not name whole and in one folder is none.
+#[test]
+fn a_session_is_followed_up_to_the_chat_it_works_for() {
+    let server = LoopbackServer::start(|request| {
+        let stored = |id: &str, parent: Value, directory: &str| {
+            ok(json!({ "id": id, "parentID": parent, "location": { "directory": directory } }))
+        };
+        match request.target.trim_start_matches("/api/session/") {
+            "ses_chat" => ok(json!({ "id": "ses_chat", "location": { "directory": "/work/repo" } })),
+            "ses_child" => stored("ses_child", json!("ses_chat"), "/work/repo"),
+            "ses_grandchild" => stored("ses_grandchild", json!("ses_child"), "/work/repo/"),
+            "ses_elsewhere" => stored("ses_elsewhere", Value::Null, "/work/other"),
+            "ses_stray" => stored("ses_stray", json!("ses_elsewhere"), "/work/repo"),
+            "ses_orphan" => stored("ses_orphan", json!("ses_gone"), "/work/repo"),
+            "ses_circle" => stored("ses_circle", json!("ses_round"), "/work/repo"),
+            "ses_round" => stored("ses_round", json!("ses_circle"), "/work/repo"),
+            "ses_nameless" => ok(json!({ "location": { "directory": "/work/repo" } })),
+            "ses_placeless" => ok(json!({ "id": "ses_placeless" })),
+            "ses_mute" => Reply::Hang,
+            _ => error(404, "SessionNotFoundError"),
+        }
+    });
+    let engine = external(&server);
+    let lineage = |id: &str| {
+        let found = engine.session_lineage(&SessionId::new(id).unwrap(), "/work/repo")?;
+        Some(found.iter().map(|session| session.as_str().to_owned()).collect::<Vec<_>>())
+    };
+    assert_eq!(lineage("ses_chat").unwrap(), ["ses_chat"]);
+    assert_eq!(lineage("ses_grandchild").unwrap(), ["ses_grandchild", "ses_child", "ses_chat"]);
+    let none = [
+        "ses_unknown",
+        "ses_elsewhere",
+        "ses_stray",
+        "ses_orphan",
+        "ses_circle",
+        "ses_nameless",
+        "ses_placeless",
+        "ses_mute",
+    ];
+    for id in none {
+        assert_eq!(lineage(id), None, "{id}");
+    }
+    drop(server);
+    assert_eq!(lineage("ses_chat"), None, "an engine that is gone says nothing");
+}
+
 // ── sending ─────────────────────────────────────────────────────────────────────────────────
 
 #[test]

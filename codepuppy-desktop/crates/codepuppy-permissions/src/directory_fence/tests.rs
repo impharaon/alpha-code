@@ -122,7 +122,8 @@ fn decide(
     let decision = decision(id);
     let fence = fence(1);
     let choice = DirectoryWriteDecision { request: &request, decision: &decision, facts, scope, fence: &fence };
-    let protected = ProtectedRoots::new(vec![dir("/Users/a/Library/Application Support/com.tide.codepuppy")]);
+    let data_root = dir("/Users/a/Library/Application Support/com.tide.codepuppy");
+    let protected = ProtectedRoots::new(vec![data_root]).with_home(&dir("/Users/a"));
     service.decide_directory_write(&choice, &protected, &world.engine, world, &clock())
 }
 
@@ -207,7 +208,9 @@ fn protected_locations_are_refused_whatever_the_scope() {
         target("/work/repo/.git", "/work/repo/.git", 1, 1),
         target("/work/repo/.git/config", "/work/repo/.git", 1, 1),
         target("/Users/a/data", "/Users/a/Library/Application Support/com.tide.codepuppy/state", 1, 1),
-        target("/Users/a", "/Users/a", 1, 1),
+        target("/Users/a/.config/opencode", "/Users/a/.config/opencode", 1, 1),
+        target("/Users/a/plugins", "/Users/a/.opencode/plugins", 1, 1),
+        target("/", "/", 1, 1),
         DirectoryTargetIdentity { is_protected_subpath: true, ..shown_target() },
     ];
     for shown in protected {
@@ -223,8 +226,11 @@ fn protected_locations_are_refused_whatever_the_scope() {
             assert!(world.calls().is_empty(), "{shown:?}: refused before any port call");
         }
     }
-    // Look-alikes are ordinary directories.
+    // Look-alikes are ordinary directories, and so is a folder that only holds a protected one.
     for shown in [
+        target("/Users/a", "/Users/a", 1, 1),
+        target("/Users/a/.config", "/Users/a/.config", 1, 1),
+        target("/Users/a/Library", "/Users/a/Library", 1, 1),
         target("/work/repo/.github", "/work/repo/.github", 1, 1),
         target("/work/repo/.git-old", "/work/repo/.git-old", 1, 1),
     ] {
@@ -232,26 +238,6 @@ fn protected_locations_are_refused_whatever_the_scope() {
         let world = World::new(&shown);
         let mut service = asked(&facts, &world);
         assert!(decide(&mut service, &world, &facts, &project(), "dec_1").is_ok(), "{shown:?}");
-    }
-}
-
-#[test]
-fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
-    let protected = ProtectedRoots::new(vec![dir("/Users/a/data")]);
-    let writable = [dir("/Users/a/work"), dir("/Users/a/data/scratch")];
-    for (path, standing) in [
-        ("/Users/a/work", WriteStanding::Writable),
-        ("/Users/a/work/src/new.rs", WriteStanding::Writable),
-        ("/Users/a/data/scratch/x", WriteStanding::Writable),
-        ("/Users/a/data", WriteStanding::Protected),
-        ("/Users/a/data/state/x", WriteStanding::Protected),
-        ("/Users/a/work/.git/hooks", WriteStanding::Protected),
-        ("/Users/a", WriteStanding::AroundProtected),
-        ("/", WriteStanding::AroundProtected),
-        ("/Users/a/workshop", WriteStanding::Outside),
-        ("/Users/ab", WriteStanding::Outside),
-    ] {
-        assert_eq!(protected.standing(path, &writable), standing, "{path}");
     }
 }
 

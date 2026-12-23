@@ -26,9 +26,9 @@ use crate::multiplexer::{
     DiagnosticRing, InboundControl, MultiplexerLimits, MuxEvent, PipeMultiplexer, RequestOutcome,
 };
 use crate::sidecar_wire::{
-    EngineHeartbeat, FatalStartupError, HostNotice, HostReply, InboundRequestLedger, ReplyTicket, SidecarInbound,
-    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
-    send_reply,
+    CredentialsReply, CredentialsSnapshot, EngineHeartbeat, FatalStartupError, FenceRevision, HostNotice, HostReply,
+    InboundRequestLedger, ReplyTicket, SidecarInbound, SidecarReady, StartCommand, UnattendedAckError,
+    UnattendedLedger, UnattendedSession, WireError, decode_inbound, send_reply,
 };
 
 use self::stream::Inbox;
@@ -65,6 +65,9 @@ impl SidecarReply {
     /// Refused when the answer is of another kind than the request, or the engine that asked is
     /// gone.
     pub fn send(self, reply: &HostReply) -> Result<(), WireError> {
+        if let HostReply::Credentials(CredentialsReply::Current(credentials)) = reply {
+            self.shared.keep_out(credentials.secrets());
+        }
         let mut state = self.shared.state();
         let State { mux, ledger, .. } = &mut *state;
         let frame = send_reply(mux, ledger, self.ticket, reply)?;
@@ -151,6 +154,65 @@ impl Drop for PublishedUnattended {
     }
 }
 
+/// What became of a new fence or new credentials that were pushed to an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionDelivery {
+    /// The engine works by them.
+    Applied,
+    /// It goes on with what it had. Its output says why.
+    Refused,
+    /// It said neither in time, and may still do either.
+    Unanswered,
+    /// The engine ended before it said so.
+    NotDelivered,
+}
+
+/// What an engine confirms by the revision it was sent with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Revised {
+    Fence,
+    Credentials,
+}
+
+/// A pushed revision. Dropping it gives up the wait, not the revision.
+#[derive(Debug)]
+pub struct PushedRevision {
+    shared: Arc<Shared>,
+    key: (Revised, u64),
+}
+
+impl PushedRevision {
+    pub const fn revision(&self) -> u64 {
+        self.key.1
+    }
+
+    /// Waits up to `limit` for the engine to say what it made of the revision. Never on a thread that
+    /// [`super::SidecarHost`] is called on: the answer comes over the same pipe.
+    pub fn wait(&self, limit: Duration) -> RevisionDelivery {
+        let deadline = Instant::now() + limit;
+        let mut state = self.shared.state();
+        loop {
+            if let Some(said) = state.revisions.get(&self.key).copied().flatten() {
+                return said;
+            }
+            if state.ended {
+                return RevisionDelivery::NotDelivered;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return RevisionDelivery::Unanswered;
+            }
+            state = self.shared.wait(state, left);
+        }
+    }
+}
+
+impl Drop for PushedRevision {
+    fn drop(&mut self) {
+        self.shared.state().revisions.remove(&self.key);
+    }
+}
+
 /// Where the engine's start stands, as far as the pipe tells.
 #[derive(Clone, Debug)]
 pub(super) enum Startup {
@@ -168,6 +230,8 @@ struct State {
     ledger: InboundRequestLedger,
     /// The lists of unattended sessions the extension was told and has not confirmed.
     unattended: UnattendedLedger,
+    /// What the engine said to each revision someone waits for.
+    revisions: HashMap<(Revised, u64), Option<RevisionDelivery>>,
     /// `None` once nothing more may be written; the engine then reads the end of its input.
     writer: Option<Sender<Vec<u8>>>,
     calls: Option<Sender<Arrival>>,
@@ -290,6 +354,28 @@ impl Shared {
                     Err(error) => self.note(&format!("an unattended list was not confirmed: {error}")),
                 };
             }
+            SidecarInbound::FenceRevised(answer) => {
+                let said = match &answer.failure {
+                    None => RevisionDelivery::Applied,
+                    Some(detail) => {
+                        self.note(&format!("fence revision {} was not taken: {detail}", answer.revision));
+                        RevisionDelivery::Refused
+                    }
+                };
+                if let Some(waiting) = state.revisions.get_mut(&(Revised::Fence, answer.revision)) {
+                    *waiting = Some(said);
+                }
+                return;
+            }
+            SidecarInbound::CredentialsPublished(published) => {
+                for ((revised, revision), waiting) in &mut state.revisions {
+                    // The table of a later revision holds everything the earlier one had to bring.
+                    if *revised == Revised::Credentials && *revision <= published.revision {
+                        *waiting = Some(RevisionDelivery::Applied);
+                    }
+                }
+                return;
+            }
             message if message.method().is_some() => match state.ledger.admit(&inbound) {
                 Ok(ticket) => Some(SidecarReply { shared: Arc::clone(self), ticket }),
                 Err(error) => return self.note(&format!("an engine request was not taken: {error}")),
@@ -411,6 +497,7 @@ impl Link {
                 mux,
                 ledger,
                 unattended: UnattendedLedger::default(),
+                revisions: HashMap::new(),
                 writer: Some(writer),
                 calls: Some(calls),
                 started: Startup::Waiting,
@@ -490,6 +577,24 @@ impl Link {
         let frame = notice.encode(&mut state.mux)?;
         state.queue(&frame);
         Ok(())
+    }
+
+    /// [`Self::notify`] with a new fence.
+    pub fn revise_fence(&self, revision: FenceRevision) -> Result<PushedRevision, WireError> {
+        self.push((Revised::Fence, revision.revision), &HostNotice::FenceRevision(revision))
+    }
+
+    /// [`Self::notify`] with a new table of credentials.
+    pub fn push_credentials(&self, snapshot: CredentialsSnapshot) -> Result<PushedRevision, WireError> {
+        self.push((Revised::Credentials, snapshot.revision), &HostNotice::Credentials(snapshot))
+    }
+
+    fn push(&self, key: (Revised, u64), notice: &HostNotice) -> Result<PushedRevision, WireError> {
+        self.shared.state().revisions.insert(key, None);
+        // From here on dropped with its entry, also when nothing could be sent.
+        let pushed = PushedRevision { shared: Arc::clone(&self.shared), key };
+        self.notify(notice)?;
+        Ok(pushed)
     }
 
     /// Asks the engine something; it is sent once.

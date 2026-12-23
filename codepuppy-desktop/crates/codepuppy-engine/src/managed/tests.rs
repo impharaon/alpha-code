@@ -18,6 +18,7 @@ use codepuppy_contracts::session::{
     DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
 };
 use codepuppy_models::RegistrationSource;
+use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::{ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
@@ -31,9 +32,11 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsSnapshot, ExtPluginPaths,
-    HostCodeBeginReply, HostReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, SidecarInbound,
-    UnattendedSession, kind,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
+    CredentialsSnapshot, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView, HubViewReply,
+    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease, PackageManagerReply,
+    ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
+    UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -94,12 +97,41 @@ struct Host {
     received: Mutex<Vec<SidecarInbound>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
     lost: Mutex<Vec<EngineLost>>,
+    /// The credentials that count now.
+    table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
     fn receive(&self, call: SidecarCall) {
-        let reply = call.reply.expect("only requests are expected");
+        let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
+            SidecarInbound::Credentials => HostReply::Credentials(
+                lock(&self.table).clone().map_or(CredentialsReply::Unavailable, CredentialsReply::Current),
+            ),
+            SidecarInbound::Unfence(request) => HostReply::Unfence(UnfenceReply(if request.call_id == "call_1" {
+                Ok(())
+            } else {
+                Err(UnfenceRefusal::Undeclared)
+            })),
+            SidecarInbound::NetworkActivity(report) => {
+                HostReply::NetworkActivity(NetworkActivityReply { seq: report.seq, ok: true })
+            }
+            SidecarInbound::HubInstall(_) => HostReply::HubInstall(HubInstallReply::ACCEPTED),
+            SidecarInbound::SkillConsent(_) => {
+                HostReply::SkillConsent(SkillConsentReply::failed(SkillConsentFailure::StoreUnavailable))
+            }
+            SidecarInbound::VideoUnderstand(_) => {
+                HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable"))
+            }
+            SidecarInbound::PackageManager(_) => {
+                HostReply::PackageManager(PackageManagerReply::leased(PackageManagerLease {
+                    execution_id: "e".into(),
+                    nodes: Vec::new(),
+                    helper_service: "helper".into(),
+                    execution_source: "run".into(),
+                    shell_private_input: ShellPrivateInput::new(3, &[0, 255, 65]).unwrap(),
+                }))
+            }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
             }),
@@ -517,6 +549,7 @@ fn requesters_that_all_count_from_one_each_get_their_own_answer() {
     let bench = Bench::new("requests");
     let StartedEngine { process, connection, .. } = bench.start();
     let renewed = CredentialsSnapshot { revision: 1, credentials: credentials("second-key") };
+    *lock(&bench.host.table) = Some(renewed.credentials.clone());
     process.notify(&HostNotice::Credentials(renewed)).unwrap();
     let printed = || process.output().iter().filter(|line| *line == "keys [REDACTED]").count();
     eventually("the engine has the renewed credential", || printed() == 2);
@@ -541,13 +574,165 @@ fn requesters_that_all_count_from_one_each_get_their_own_answer() {
     let current = json!({ "/u/key": { "value": "second-key", "use": { "kind": "inline" } } });
     assert_eq!(of("credentials"), json!({ "type": "credentials", "id": 1, "credentials": current }));
     assert_eq!(of("package-manager-environment.result")["id"], 1);
-    assert_eq!(lock(&bench.host.received).len(), 3, "the engine's own copies answered the other two");
+    assert_eq!(lock(&bench.host.received).len(), 4, "what cannot change is answered beside the engine");
 
     let probe = json!({ "directory": "/work/repo", "targetPath": "/work/repo" });
     let pending = process.request(kind::WRITE_PROBE, kind::WRITE_PROBE_RESULT, &probe).unwrap();
     let Some(RequestOutcome::Replied { payload }) = pending.wait(SOON) else { panic!("no answer") };
     let answer: Value = serde_json::from_slice(&payload).unwrap();
     assert_eq!((&answer["outcome"], &answer["detail"]), (&json!("writable"), &json!("/work/repo")));
+}
+
+/// What the engine printed after `said `, in order.
+fn said(process: &ManagedEngineProcess) -> Vec<Value> {
+    let lines = process.output();
+    lines.iter().filter_map(|line| line.strip_prefix("said ")).map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// The pull of an engine that loads its configuration again reaches the host, whatever was pushed before.
+#[test]
+fn an_engine_that_loads_again_gets_the_credentials_that_count_then_and_never_a_copy() {
+    let bench = Bench::new("pull");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "let asked = 0
+         port.on('message', ({ data }) => {
+           if (data.type !== 'credentials' || data.id === undefined) return
+           const value = data.credentials?.['/u/key'].value
+           console.log('said', JSON.stringify([data.id, value?.length, data.error, Object.keys(data).sort().join()]))
+         })
+         told('load', () => port.postMessage({ type: 'credentials.request', id: ++asked }))
+         told('gave up', () => port.postMessage({ type: 'credentials.unavailable', id: asked }))",
+    );
+    // The host's table moved on and no push said so: `first-key` came with the start.
+    *lock(&bench.host.table) = Some(credentials("a-newer-key"));
+    tell(&process, "load", None);
+    eventually("the first load", || said(&process).len() == 1);
+    // A host that cannot tell says so, and the engine is not handed what it had.
+    *lock(&bench.host.table) = None;
+    tell(&process, "load", None);
+    eventually("the second load", || said(&process).len() == 2);
+    assert_eq!(
+        said(&process),
+        [
+            json!([1, "a-newer-key".len(), null, "credentials,id,type"]),
+            json!([2, null, "credential table unavailable", "error,id,type"]),
+        ]
+    );
+    // What a pull hands over is as secret as what is pushed.
+    assert!(!process.output().iter().any(|line| line.contains("a-newer-key")), "{:?}", process.output());
+
+    bench.host.holds.store(true, Ordering::SeqCst);
+    tell(&process, "load", None);
+    tell(&process, "gave up", None);
+    let gave_up = || lock(&bench.host.received).last() == Some(&SidecarInbound::CredentialsUnavailable);
+    eventually("the host hears that a load went without", gave_up);
+    assert_eq!(process.state(), RuntimeState::Ready, "and nobody ended the engine for it");
+}
+
+#[test]
+fn a_pushed_revision_counts_once_the_engine_said_so() {
+    let bench = Bench::new("revisions");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "port.on('message', ({ data }) => {
+           const { type, revision } = data
+           if (type === 'credentials' && revision === 2) port.postMessage({ type: 'credentials.published', revision })
+           if (type !== 'fence-revision') return
+           console.log('said', JSON.stringify(data))
+           if (data.profile === 'good') port.postMessage({ type: 'fence-revision-ack', revision })
+           if (data.profile === 'bad') port.postMessage({ type: 'fence-revision-failed', revision, detail: 'the probe wrote' })
+         })",
+    );
+    let granted = vec![CanonicalDirectory::new("/w").unwrap()];
+    let fence = |revision, profile: &str| FenceRevision { revision, profile: profile.into(), granted: granted.clone() };
+    let good = process.revise_fence(fence(1, "good")).unwrap();
+    let bad = process.revise_fence(fence(2, "bad")).unwrap();
+    let silent = process.revise_fence(fence(3, "silent")).unwrap();
+    let first = [good.wait(SOON), bad.wait(SOON)];
+    assert_eq!(first, [RevisionDelivery::Applied, RevisionDelivery::Refused], "{:?}", process.output());
+    assert_eq!(silent.wait(Duration::from_millis(100)), RevisionDelivery::Unanswered);
+    assert_eq!(
+        said(&process)[0],
+        json!({ "type": "fence-revision", "revision": 1, "profile": "good", "granted": ["/w"] })
+    );
+    assert!(printed(&process, "fence revision 2 was not taken: the probe wrote") == 1, "{:?}", process.output());
+
+    let table = |revision| CredentialsSnapshot { revision, credentials: credentials("next-key") };
+    let first = process.push_credentials(table(1)).unwrap();
+    let second = process.push_credentials(table(2)).unwrap();
+    // The engine takes the newer table and says nothing about the older one.
+    assert_eq!([second.wait(SOON), first.wait(SOON)], [RevisionDelivery::Applied; 2]);
+    let third = process.push_credentials(table(3)).unwrap();
+    assert_eq!(third.wait(Duration::from_millis(50)), RevisionDelivery::Unanswered);
+
+    assert!(bench.supervisor.stop(EnginePurpose::Interactive).unwrap().is_released());
+    assert_eq!([silent.wait(SOON), third.wait(SOON)], [RevisionDelivery::NotDelivered; 2]);
+    assert!(process.revise_fence(fence(4, "good")).is_err() && process.push_credentials(table(4)).is_err());
+}
+
+/// Messages whose members are named like the envelope's, that correlate by a string or that carry bytes.
+#[test]
+fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() {
+    let bench = Bench::new("names");
+    let process = start_with(
+        &bench,
+        &bench.supervisor,
+        "port.on('message', ({ data }) => {
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.']
+           if (!kinds.some((kind) => data.type?.includes(kind))) return
+           const bytes = data.result?.lease?.shellPrivateInput.data
+           console.log('said', JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data))
+         })
+         const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
+         const call = { directory: '/w', sessionID: 'ses_1', agent: 'build', callID: 'c', messageID: 'msg_1' }
+         const skill = { scope: { kind: 'global' }, serverKey: 'docs', uri: 'skill://a' }
+         const entry = { uri: 'skill://a', frontmatter: { name: 'a', description: '' }, resources: 'dynamic' }
+         const install = { directory: '/w', sessionID: 'ses_1', agent: 'build', ref: { kind: 'id', id: 'x' }, scope: 'this-project' }
+         const unfence = (id, callID) => port.postMessage({
+           type: 'codepuppy.execution.unfence', id, session, messageID: 'msg_1', callID, tool: 'shell',
+         })
+         told('ask', () => {
+           unfence('question-a', 'call_1')
+           unfence('question-b', 'call_2')
+           port.postMessage({ type: 'codepuppy.network.snapshot', id: 1, generation: 1, seq: 4, activities: [] })
+           port.postMessage({ type: 'codepuppy.hub.install.request', id: 1, requestId: 'install_0001', ...install })
+           port.postMessage({ type: 'codepuppy.skill-consent.request', id: 1, command: {
+             action: 'observe', ref: skill, serverName: 'Docs', observation: { entry, skillMdBytes: new Uint8Array([0, 255, 65]) } } })
+           port.postMessage({ type: 'codepuppy.video.understand', id: 1, call, action: 'query', requestId: 'vid_1' })
+           port.postMessage({ type: 'codepuppy.package-manager.request', id: 1, request: { op: 'finish', executionID: 'e' } })
+         })",
+    );
+    tell(&process, "ask", None);
+    eventually("every answer", || said(&process).len() == 7);
+    assert_eq!(
+        said(&process),
+        [
+            json!({ "type": "codepuppy.execution.unfence.reply", "id": "question-a", "granted": true }),
+            json!({ "type": "codepuppy.execution.unfence.reply", "id": "question-b", "granted": false, "reason": "undeclared" }),
+            json!({ "type": "codepuppy.network.activity.reply", "id": 1, "seq": 4, "ok": true }),
+            json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
+            json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
+            json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
+            json!(["codepuppy.package-manager.reply", 1, true, [0, 255, 65]]),
+        ]
+    );
+    let observed = lock(&bench.host.received).iter().find_map(|message| match message {
+        SidecarInbound::SkillConsent(request) => request.command.clone(),
+        _ => None,
+    });
+    let Some(SkillConsentCommand::Observe { observation, .. }) = observed else { panic!("{observed:?}") };
+    assert_eq!(observation.skill_md_bytes.map(|bytes| bytes.0), Some(vec![0, 255, 65]));
+
+    process.notify(&HostNotice::NetworkAttached).unwrap();
+    process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
+    eventually("both notices", || said(&process).len() == 9);
+    let notices = said(&process).split_off(7);
+    // Exactly these members: the extension drops a notice with one more.
+    assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
+    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────
@@ -656,7 +841,7 @@ fn a_new_generation_starts_after_the_old_one_is_gone_and_refuses_what_the_old_on
         let connection = old.connection.clone();
         move || connection.send(&EngineRequest::get(&["test", "host"])).is_err()
     });
-    eventually("three requests wait", || lock(&bench.host.held).len() == 3);
+    eventually("four requests wait", || lock(&bench.host.held).len() == 4);
 
     let newer = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
     let new = bench.supervisor.start(&newer).unwrap();
@@ -1215,6 +1400,11 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let lists = [vec![running("ses_a")], vec![running("ses_a"), running("ses_b")], Vec::new()];
     let lists = lists.map(|sessions| process.publish_unattended(sessions).unwrap());
     assert_eq!(lists.map(|list| list.wait(SOON)), [UnattendedDelivery::Acknowledged; 3], "{:?}", process.output());
+    // Nor does it take a table without saying so. The one it gets when it loads a folder is the same.
+    *lock(&bench.host.table) = Some(spec.credentials.clone());
+    let table = CredentialsSnapshot { revision: 1, credentials: spec.credentials.clone() };
+    let pushed = process.push_credentials(table).unwrap();
+    assert_eq!(pushed.wait(SOON), RevisionDelivery::Applied, "{:?}", process.output());
     let registered = LiveEngineRegistrationSource::new(engine.clone(), Some(directory.clone())).snapshot().unwrap();
     let selected =
         EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("m").unwrap() };

@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
-    StagedPromptRef,
+    AccountEpoch, ApprovalRequestId, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner,
+    SessionId, StagedPromptRef,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
@@ -30,7 +30,8 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::telemetry::StartupMilestone;
-use codepuppy_engine::sidecar_wire::UnattendedSession;
+use codepuppy_engine::managed::RevisionDelivery;
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineLiveNotification, EngineReadError, UnattendedDelivery,
 };
@@ -122,7 +123,49 @@ pub trait EngineLivePort: Send + Sync {
     fn publish_unattended(&self, _sessions: Vec<UnattendedSession>, _limit: Duration) -> UnattendedDelivery {
         UnattendedDelivery::NotDelivered
     }
+    /// Opens `directory` in the fence of the running engine and waits up to `limit` for it to say so.
+    /// Whatever runs in it goes on, under the fence it was started with. Never on the UI thread.
+    fn open_directory(&self, _directory: &CanonicalDirectory, _limit: Duration) -> DirectoryOpened {
+        DirectoryOpened::NoFence
+    }
+    /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
+    /// by them, which whoever saved one of them may need to know. Never on the UI thread.
+    fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
+        RevisionDelivery::NotDelivered
+    }
+    /// Tells the engine's extension that the user opened a file, for the language server of its project.
+    /// Returns whether it was sent; nothing answers it.
+    fn package_file_opened(&self, _open: PackageLanguageOpen) -> bool {
+        false
+    }
 }
+
+/// What became of a folder that was to be opened in the fence of a running engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryOpened {
+    /// The engine writes there from now on.
+    Opened,
+    /// The engine goes on with the fence it had.
+    Refused,
+    /// It did not say which of the two in time.
+    Unconfirmed,
+    /// There is no fence to open the folder in: no such engine runs, or this system gives it none.
+    NoFence,
+}
+
+/// The credentials of the connectors, as whoever keeps them hands them out for the one table an engine
+/// gets. The account keeps the others, and neither of the two reads what the other has.
+pub trait ConnectorCredentials: Send + Sync {
+    /// Those that count now for the account of `epoch`, each under the path a connector names it by. Also
+    /// asked for on the UI thread, so they come from memory.
+    fn entries(&self, epoch: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable>;
+}
+
+/// The credentials of the connectors cannot be told now. An engine that loads a folder is then told of
+/// none at all, rather than of a table that lacks them; one that starts gets these later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the credentials of the connectors cannot be told now")]
+pub struct ConnectorCredentialsUnavailable;
 
 /// How long ago an engine was seen to be ready. Ages, because its adapter need not share the clock of
 /// whoever asks; both are told at the same moment.
@@ -171,6 +214,9 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Hands over the account its engines call models as, once, before the first start. An activator
     /// that does not configure its engines has no use for it.
     fn call_models_as(&self, _account: Arc<AccountLink>) {}
+    /// Hands over the credentials of the connectors its engines run, once, before the first start. An
+    /// activator that does not configure its engines has no use for them.
+    fn connect_with(&self, _connectors: Arc<dyn ConnectorCredentials>) {}
     /// Brings a running engine up to date with what its account calls models with now, as far as it
     /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
     /// would call them that way throughout. An engine this activator does not configure is always up
@@ -1039,6 +1085,54 @@ impl LazyEngine {
         let held = running.and_then(|(engine, ..)| self.join(engine, LeaseOwner::Application, demand));
         let told = held.map(|held| self.try_using(held, |engine| engine.live.publish_unattended(sessions, limit)));
         told.and_then(Result::ok).unwrap_or(UnattendedDelivery::NotDelivered)
+    }
+
+    /// Runs `call` on what the engine of `generation` says and takes by itself, for a hook of the host.
+    /// `None` once that engine is gone: none is started in its place.
+    fn on_live_of<T>(
+        &self,
+        generation: EngineGeneration,
+        subject: &'static str,
+        call: impl FnOnce(&dyn EngineLivePort) -> T,
+    ) -> Option<T> {
+        let demand = EngineDemand {
+            policy: ActivationPolicy::OnEvent,
+            reason: ActivationReason::RequiredHook,
+            ..EngineDemand::user(subject)
+        };
+        let held = self.join(generation, LeaseOwner::Application, demand)?;
+        self.try_using(held, |engine| call(engine.live.as_ref())).ok()
+    }
+
+    /// Opens `directory` in the fence of the engine of `generation`. See
+    /// [`EngineLivePort::open_directory`].
+    pub fn open_directory(
+        &self,
+        generation: EngineGeneration,
+        directory: &CanonicalDirectory,
+        limit: Duration,
+    ) -> DirectoryOpened {
+        self.on_live_of(generation, "permissions.directory", |live| live.open_directory(directory, limit))
+            .unwrap_or(DirectoryOpened::NoFence)
+    }
+
+    /// Gives the running engine of `purpose` the credentials that count now. See
+    /// [`EngineLivePort::push_credentials`]. One started later gets them as it starts.
+    pub fn push_credentials(&self, purpose: EnginePurpose, limit: Duration) -> RevisionDelivery {
+        let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
+        let pushed = running.and_then(|(engine, ..)| {
+            self.on_live_of(engine, "extensions.credentials", |live| live.push_credentials(limit))
+        });
+        pushed.unwrap_or(RevisionDelivery::NotDelivered)
+    }
+
+    /// Tells the interactive engine, if one runs, that the user opened a file. See
+    /// [`EngineLivePort::package_file_opened`].
+    pub fn package_file_opened(&self, open: PackageLanguageOpen) -> bool {
+        let running = self.running_generation();
+        let told = running
+            .and_then(|engine| self.on_live_of(engine, "extensions.language", |live| live.package_file_opened(open)));
+        told.unwrap_or(false)
     }
 
     /// Reads the history of `session`, which an automation run had. Only the engine of those runs has

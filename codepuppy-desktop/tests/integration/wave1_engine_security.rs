@@ -1244,12 +1244,23 @@ mod approvals {
             (format!("{work}/.git/hooks/pre-commit"), Probe::Denied, Scope::Protected),
             (format!("{work}/link/state/x.json"), Probe::Denied, Scope::Protected),
             (format!("{data}/state/x.json"), Probe::Denied, Scope::Protected),
-            (format!("{around}/new.txt"), Probe::Denied, Scope::Ineligible),
+            // It holds the data root: the folder may be approved, and the data root stays closed in it.
+            (format!("{around}/new.txt"), Probe::Denied, Scope::NeedsApproval),
+            (String::from("/new.txt"), Probe::Denied, Scope::Ineligible),
             (format!("{work}/file.txt/below"), Probe::Unknown, Scope::Ineligible),
         ] {
             assert_eq!(probe(&path, Some(&fence)), probed, "{path}");
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
+        }
+        let granted = WriteFence { revision: 4, writable: vec![CanonicalDirectory::new(around.clone()).unwrap()] };
+        let policy = format!("{data}/opencode/data/opencode/codepuppy-tool-policy/x.json");
+        for (path, probed) in [
+            (format!("{around}/new.txt"), Probe::Writable),
+            (format!("{data}/state/x.json"), Probe::Denied),
+            (policy, Probe::Denied),
+        ] {
+            assert_eq!(probe(&path, Some(&granted)), probed, "{path}");
         }
         // The folder an approval would open is the real one.
         assert_eq!(scope(&format!("{work}/src/../../other/new.txt"), Some(&fence)).1.real_directory, other);
@@ -1741,6 +1752,79 @@ mod launch_inputs {
         assert!(!ManagedEngineConfig::bundled(&layout).memory_inject_disabled, "nobody was asked");
     }
 
+    /// The profile of a start, in the kernel, once the whole home and a protected folder are in the list
+    /// of granted ones: what a card may open is open, what is protected in it is not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_granted_home_opens_without_what_is_protected_in_it() {
+        let bench = Bench::new("s3a1-home");
+        let home = bench.app.join("home");
+        let own = [".config", ".zsh_sessions", "dotfiles/opencode", "projects"];
+        for folder in own {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        // As many keep it: the folder of settings is a link into a repository of the user.
+        std::os::unix::fs::symlink(home.join("dotfiles/opencode"), home.join(".config/opencode")).unwrap();
+        let granted = [home.clone(), home.join("dotfiles/opencode")].map(|folder| {
+            let path = folder.to_str().unwrap().to_owned();
+            json!({ "sourcePath": path, "targetPath": path, "kind": "directory" })
+        });
+        bench.write(LayoutKey::WriteLocations, &json!({ "v": 1, "entries": granted }).to_string());
+        let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+        let run = |script: String| {
+            let command = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "/bin/sh", "-c", &script])
+                .output();
+            command.unwrap()
+        };
+        let probe = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .status();
+        if !probe.is_ok_and(|status| status.success()) {
+            return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+        }
+        let root = std::fs::canonicalize(&bench.root.path).unwrap();
+        let writes = |path: &Path| {
+            let ran = run(format!("mkdir -p \"$(dirname '{0}')\" && echo x > '{0}'", path.display()));
+            assert_eq!(ran.status.success(), path.exists(), "{path:?}: {ran:?}");
+            ran.status.success()
+        };
+        for open in ["notes.md", ".config/git/ignore", ".zsh_history", "projects/new/file.txt", "dotfiles/zshrc"] {
+            assert!(writes(&home.join(open)), "{open}");
+        }
+        let storage = root.join("opencode/data/opencode");
+        assert!(writes(&storage.join("opencode.db")), "the engine's own storage");
+        let in_home = [
+            ".config/opencode/opencode.json",
+            "dotfiles/opencode/opencode.json",
+            ".opencode/plugins/x.js",
+            "opencode.json",
+            "opencode.jsonc",
+            ".zsh_sessions/x.session",
+            ".zcompdump",
+            ".zcompdump-mac-5.9.zwc",
+        ];
+        for closed in in_home {
+            assert!(!writes(&home.join(closed)), "{closed}");
+        }
+        let layout = bench.layout();
+        let below = |key| root.join(below(&layout, layout.path(key)));
+        assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
+        assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
+        for store in [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad].map(below) {
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(store.join("token"), "c5-secret").unwrap();
+            assert!(!run(format!("echo x > '{}/new'", store.display())).status.success(), "{store:?}");
+            for read in ["cat", "cp", "ls"] {
+                let to = if read == "cp" { format!("'{}/copy'", home.display()) } else { String::new() };
+                let ran = run(format!("{read} '{}/token' {to}", store.display()));
+                assert!(!ran.status.success() && ran.stdout.is_empty(), "{read} {store:?}: {ran:?}");
+            }
+            let moved = run(format!("mv '{}' '{}/stolen'", store.display(), home.display()));
+            assert!(!moved.status.success(), "{store:?}");
+        }
+    }
+
     fn project() -> ApprovalScope {
         ApprovalScope::Project { project_id: ProjectId::new("prj_1").unwrap(), workspace_key: String::from("ws") }
     }
@@ -1936,6 +2020,633 @@ mod launch_inputs {
             let told: Vec<_> = output.iter().filter(|line| line.starts_with("unattended")).collect();
             assert_eq!(told, ["unattended ses_a ses_b", "unattended"]);
             engine.give_back(held);
+        }
+    }
+
+    /// A rule for a project is kept where the engine looks for it, for the account that is signed in and
+    /// no other. What is allowed in a folder the engine has no project for is not allowed everywhere.
+    #[test]
+    fn a_rule_of_a_project_is_kept_where_the_engine_looks_for_it() {
+        use codepuppy_contracts::entities::CanonicalDirectory;
+        use codepuppy_desktop::composition::local::{
+            LocalDirectoryApprovals, ProjectDirectoryApprovals, engine_project,
+        };
+        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+        use codepuppy_permissions::rules::{
+            CapabilityGrant, CapabilityRule, CapabilityRulesDocument, PolicySelector, RuleEffect, SavedAt,
+        };
+        use codepuppy_storage::PolicyDocument;
+
+        let place = TempRoot::new("s3a1-project", BuildChannel::Dev);
+        std::fs::create_dir_all(&place.path).unwrap();
+        let root = std::fs::canonicalize(&place.path).unwrap();
+        let folder = |name: &str| {
+            std::fs::create_dir_all(root.join(name).join("inside")).unwrap();
+            CanonicalDirectory::new(root.join(name).join("inside").to_str().unwrap()).unwrap()
+        };
+        let git = |name: &str, arguments: &[&str]| {
+            let user = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"];
+            let ran =
+                std::process::Command::new("git").current_dir(root.join(name)).args(user).args(arguments).output();
+            let ran = ran.unwrap();
+            assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+            String::from_utf8(ran.stdout).unwrap().trim().to_owned()
+        };
+        let named =
+            |directory: &CanonicalDirectory| engine_project(directory).map(|project| project.as_str().to_owned());
+
+        let plain = folder("plain");
+        let sha1 = "console.log(crypto.createHash('sha1').update(process.argv[1]).digest('hex'))";
+        let hashed = std::process::Command::new(on_path("node"))
+            .args(["-e", sha1, &format!("directory:{}", plain.as_str())])
+            .output()
+            .unwrap();
+        assert_eq!(named(&plain).as_deref(), Some(String::from_utf8(hashed.stdout).unwrap().trim()));
+        let repository = folder("repository");
+        git("repository", &["init", "--quiet"]);
+        assert_eq!(named(&repository), None, "nothing tells this repository from another");
+        git("repository", &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+        git("repository", &["commit", "--quiet", "--allow-empty", "-m", "second"]);
+        let first = git("repository", &["rev-list", "--max-parents=0", "HEAD"]);
+        assert_eq!(named(&repository), Some(first));
+        std::fs::write(root.join("repository/.git/opencode"), "kept-before\n").unwrap();
+        assert_eq!(named(&repository).as_deref(), Some("kept-before"));
+        git("repository", &["worktree", "add", "--quiet", "../beside"]);
+        assert_eq!(named(&folder("beside")).as_deref(), Some("kept-before"), "a worktree is of its repository");
+        // `remoteID("github.com/owner/repo")` of `packages/core/test/project.test.ts`.
+        git("repository", &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+        assert_eq!(named(&repository), Some("b00635c341dc9efd562030331b5ef18a77e1ac56".to_owned()));
+
+        let data = TempRoot::new("s3a1-rules", BuildChannel::Dev);
+        let stores = data.compose().policy;
+        let (one, other) = (AccountId::new("one").unwrap(), AccountId::new("other").unwrap());
+        let scope =
+            ApprovalScope::Project { project_id: ProjectId::new("prj_1").unwrap(), workspace_key: String::new() };
+        let (action, resource) = ("shell".to_owned(), "echo one".to_owned());
+        let saved_at = SavedAt::parse("2026-12-23").unwrap();
+        let grant = CapabilityGrant { action, resource, exact: true, saved_at };
+        let selector = PolicySelector::Capability(grant);
+        let rule = CapabilityRule { selector, effect: RuleEffect::Allow, binding_evidence_digest: None };
+        let approvals = ProjectDirectoryApprovals {
+            local: LocalDirectoryApprovals { stores: &stores, account: Some(one.clone()) },
+            project: Some(repository.clone()),
+            engine: None,
+        };
+        approvals.persist_folder_rule(&scope, &rule).unwrap();
+        let bytes = std::fs::read(stores.path(PolicyDocument::CapabilityRules)).unwrap();
+        let document = CapabilityRulesDocument::decode(&bytes).unwrap();
+        let kept = |account: Option<&AccountId>, project: &str| {
+            let project_id = ProjectId::new(project).unwrap();
+            let scope = ApprovalScope::Project { project_id, workspace_key: String::new() };
+            document.rules_for(&partition_of(&scope, account).unwrap()).len()
+        };
+        let engines = named(&repository).unwrap();
+        assert_eq!([kept(Some(&one), "prj_1"), kept(Some(&one), &engines)], [1, 1]);
+        for account in [Some(&other), None] {
+            assert_eq!([kept(account, "prj_1"), kept(account, &engines)], [0, 0], "{account:?}");
+        }
+        for account in [Some(&one), Some(&other), None] {
+            let everywhere = partition_of(&ApprovalScope::User, account).unwrap();
+            assert!(document.rules_for(&everywhere).is_empty(), "{account:?}");
+        }
+    }
+
+    /// What a running engine asks its host about the fence, the credentials and the tool settings, and
+    /// what the host tells it without being asked.
+    mod at_work {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
+        use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
+        use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
+        use codepuppy_desktop::composition::engine::{
+            ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened,
+        };
+        use codepuppy_desktop::composition::local::{
+            LocalDirectoryApprovals, ProjectDirectoryApprovals, identify_directory,
+        };
+        use codepuppy_engine::managed::RevisionDelivery;
+        use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse, PackageLanguageOpen};
+        use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, FenceGrantFailure};
+        use codepuppy_permissions::tool_policy::ToolPolicyPartition;
+        use codepuppy_permissions::unfence::UNSANDBOXED_AGENT;
+        use codepuppy_storage::PolicyDocument;
+
+        use super::*;
+
+        /// The extension of an engine under test. It sends what its test puts beside it, notes what its
+        /// host says, works by new credentials at once and by a new fence as `verdict` says.
+        const EXTENSION: &str = r#"
+            import { appendFileSync, readdirSync, unlinkSync } from "node:fs"
+            const here = import.meta.dirname
+            const post = (message) => process.parentPort.postMessage(message)
+            const verdict = () => (existsSync(`${here}/verdict`) ? readFileSync(`${here}/verdict`, "utf8") : "ack")
+            let start
+            process.parentPort.on("message", ({ data }) => {
+              const { type, revision, credentials } = data
+              if (type === "start") start = data
+              appendFileSync(`${here}/heard`, `${JSON.stringify(type === "start" ? { type, credentials } : data)}\n`)
+              if (type === "credentials" && revision) post({ type: "credentials.published", revision })
+              if (type !== "fence-revision" || verdict() === "silence") return
+              post({ type: `fence-revision-${verdict()}`, revision, detail: "as the test wants it" })
+            })
+            const request = async ({ method, path, body }) => {
+              const headers = { authorization: `Basic ${btoa(`opencode:${start.password}`)}` }
+              const answer = await fetch(`http://127.0.0.1:${start.port}${path}`, { method, headers, body })
+              appendFileSync(`${here}/heard`, `${JSON.stringify({ type: "answered", path, status: answer.status })}\n`)
+            }
+            setInterval(() => {
+              for (const name of readdirSync(here).filter((name) => name.endsWith(".ask")).sort()) {
+                const message = JSON.parse(readFileSync(`${here}/${name}`, "utf8"))
+                unlinkSync(`${here}/${name}`)
+                if (message.path) request(message)
+                else post(message)
+              }
+            }, 5).unref()
+        "#;
+
+        /// The side of the extension, as the test plays it.
+        struct Extension<'a> {
+            app: &'a Path,
+            asked: Cell<u32>,
+        }
+
+        impl<'a> Extension<'a> {
+            fn of(bench: &'a Bench) -> Self {
+                let entry = bench.app.join("engine.mjs");
+                let engine = std::fs::read_to_string(&entry).unwrap();
+                std::fs::write(&entry, format!("{engine}\n{EXTENSION}")).unwrap();
+                Self { app: &bench.app, asked: Cell::new(0) }
+            }
+
+            /// Everything of `kind` it was told so far.
+            fn heard(&self, kind: &str) -> Vec<Value> {
+                let heard = std::fs::read_to_string(self.app.join("heard")).unwrap_or_default();
+                let lines = heard.split_inclusive('\n').filter(|line| line.ends_with('\n'));
+                lines
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .filter(|heard: &Value| heard["type"] == kind)
+                    .collect()
+            }
+
+            /// The first of `kind` that `wanted` takes, once it was told so.
+            fn hears(&self, kind: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+                let deadline = Instant::now() + SOON;
+                loop {
+                    if let Some(found) = self.heard(kind).into_iter().find(&wanted) {
+                        return found;
+                    }
+                    assert!(Instant::now() < deadline, "no such {kind} in {:?}", self.heard(kind));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+
+            fn say(&self, message: &Value) {
+                let number = self.asked.replace(self.asked.get() + 1);
+                let (written, asked) = (self.app.join("ask"), self.app.join(format!("{number:04}.ask")));
+                std::fs::write(&written, message.to_string()).unwrap();
+                std::fs::rename(written, asked).unwrap();
+            }
+
+            /// Asks `message` under an id of its own and gives the answer of `kind`.
+            fn ask(&self, mut message: Value, kind: &str) -> Value {
+                let id = json!(self.asked.get() + 1);
+                message["id"] = id.clone();
+                self.say(&message);
+                self.hears(kind, |answer| answer["id"] == id)
+            }
+
+            /// Sends the engine a request of its own.
+            fn request(&self, method: &str, path: &str, body: Value) {
+                let before = self.heard("answered").len();
+                let body = (!body.is_null()).then(|| body.to_string());
+                self.say(&json!({ "method": method, "path": path, "body": body }));
+                self.hears("answered", |answer| {
+                    self.heard("answered").len() > before && answer["path"] == path && answer["status"] == 200
+                });
+            }
+
+            fn takes_fences(&self, verdict: &str) {
+                std::fs::write(self.app.join("verdict"), verdict).unwrap();
+            }
+
+            /// Whether the call of `tool` in `session` may leave the fence, and why not.
+            fn unfence(&self, generation: u64, session: &str, directory: &str, tool: &str) -> (bool, Option<String>) {
+                let id = format!("6f1c1c1e-0000-4000-8000-{:012}", self.asked.get());
+                self.say(&json!({
+                    "type": "codepuppy.execution.unfence", "id": id, "messageID": "msg_1", "callID": "call_1", "tool": tool,
+                    "session": { "generation": generation, "sessionID": session, "directory": directory },
+                }));
+                let answer = self.hears("codepuppy.execution.unfence.reply", |answer| answer["id"] == *id);
+                (answer["granted"].as_bool().unwrap(), answer["reason"].as_str().map(str::to_owned))
+            }
+
+            /// The values of the credentials it would get if it loaded a folder now, in order; `None`
+            /// when it is told of none.
+            fn pull(&self) -> Option<Vec<String>> {
+                let answer = self.ask(json!({ "type": "credentials.request" }), "credentials");
+                assert!(answer.get("error").is_some() != answer.get("credentials").is_some(), "{answer}");
+                answer.get("credentials").map(values)
+            }
+        }
+
+        /// The values of a table, in the order of their paths.
+        fn values(table: &Value) -> Vec<String> {
+            table.as_object().unwrap().values().map(|entry| entry["value"].as_str().unwrap().to_owned()).collect()
+        }
+
+        fn prompt(session: &str, agent: Option<&str>) -> PromptSubmissionSnapshot {
+            PromptSubmissionSnapshot {
+                message_id: MessageId::new(format!("msg_{session}")).unwrap(),
+                session_id: Some(SessionId::new(session).unwrap()),
+                directory: CanonicalDirectory::new("/work/repo").unwrap(),
+                delivery: PromptDelivery::Queue,
+                text: String::from("hello"),
+                parts: Vec::new(),
+                agent: agent.map(str::to_owned),
+                model: None,
+                variant: None,
+            }
+        }
+
+        fn no(reason: &str) -> (bool, Option<String>) {
+            (false, Some(reason.to_owned()))
+        }
+
+        const YES: (bool, Option<String>) = (true, None);
+
+        #[test]
+        fn a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it() {
+            let (bench, outside) = (Bench::new("s3a1-unfence"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            let attached = extension.hears("codepuppy.network.attached", |_| true);
+            assert_eq!(attached["generation"], engine.generation.get());
+
+            for (session, agent) in [("ses_open", Some(UNSANDBOXED_AGENT)), ("ses_fenced", Some("codepuppy-ask"))] {
+                assert_eq!(engine.prompts.submit(&prompt(session, agent)), PromptAdmission::Admitted);
+            }
+            for (child, parent) in [("ses_child", "ses_open"), ("ses_other", "ses_fenced"), ("ses_lost", "ses_gone")] {
+                let body = json!({ "id": child, "parentID": parent, "location": { "directory": "/work/repo" } });
+                extension.request("POST", "/api/session", body);
+            }
+            let now = engine.generation.get();
+            let asks = |session: &str, tool: &str| extension.unfence(now, session, "/work/repo", tool);
+            for tool in ["shell", "read", "write", "edit", "patch", "glob", "grep"] {
+                assert_eq!(asks("ses_open", tool), YES, "{tool}");
+            }
+            assert_eq!(asks("ses_child", "shell"), YES, "a subagent works for its chat");
+            for (session, tool, refused) in [
+                ("ses_open", "webfetch", (false, None)),
+                ("ses_open", "mcp_notes_read", (false, None)),
+                ("ses_fenced", "shell", no("undeclared")),
+                ("ses_other", "shell", no("undeclared")),
+                ("ses_lost", "shell", no("unknown-session")),
+                ("ses_gone", "shell", no("unknown-session")),
+            ] {
+                assert_eq!(asks(session, tool), refused, "{session} {tool}");
+            }
+            for generation in [0, now + 1] {
+                let refused = extension.unfence(generation, "ses_open", "/work/repo", "shell");
+                assert_eq!(refused, no("unknown-session"), "no engine of generation {generation} asks");
+            }
+            assert_eq!(extension.unfence(now, "ses_open", "/work/other", "shell"), no("unknown-session"));
+
+            // The same chat once nobody watches it, and once somebody does again.
+            let publish = |sessions| engine.live.publish_unattended(sessions, SOON);
+            assert_eq!(publish(vec![unattended("ses_open")]), UnattendedDelivery::Acknowledged);
+            assert_eq!((asks("ses_open", "shell"), asks("ses_child", "shell")), (no("automation"), no("automation")));
+            assert_eq!(publish(Vec::new()), UnattendedDelivery::Acknowledged);
+            assert_eq!(asks("ses_open", "shell"), YES);
+
+            // Nobody waits any more for an answer that took this long, so it is no yes.
+            extension.request("GET", "/test/slow-sessions", Value::Null);
+            assert_eq!(asks("ses_open", "shell"), no("unknown-session"));
+            bench.stop(&engine);
+        }
+
+        #[test]
+        fn no_automation_and_no_engine_without_its_host_leaves_the_fence() {
+            for (name, automation) in [("s3a1-automation", true), ("s3a1-hostless", false)] {
+                let (bench, outside) = (Bench::new(name), Outside::new(CountingEngine::managed()));
+                let extension = Extension::of(&bench);
+                let host = automation.then(|| bench.host(&outside));
+                let epoch = host.as_ref().map_or(EPOCH, |host| host.account_snapshot().unwrap().epoch);
+                let purpose = if automation { EnginePurpose::Automation } else { EnginePurpose::Interactive };
+                let engine = bench.activator.activate_engine(&EngineStart { purpose, ..bench.start(epoch) }).unwrap();
+                let declared = prompt("ses_open", Some(UNSANDBOXED_AGENT));
+                assert_eq!(engine.prompts.submit(&declared), PromptAdmission::Admitted);
+                let refused = extension.unfence(engine.generation.get(), "ses_open", "/work/repo", "shell");
+                assert_eq!(refused, no(if automation { "automation" } else { "unknown-session" }));
+                bench.stop(&engine);
+            }
+        }
+
+        /// The connectors of a test, whose credentials it changes; `None` while they cannot be told.
+        struct Connectors(Mutex<Option<&'static str>>);
+
+        impl Connectors {
+            fn new(value: Option<&'static str>) -> Arc<Self> {
+                Arc::new(Self(Mutex::new(value)))
+            }
+
+            fn have(&self, value: Option<&'static str>) {
+                *self.0.lock().unwrap() = value;
+            }
+        }
+
+        impl ConnectorCredentials for Connectors {
+            fn entries(&self, _: AccountEpoch) -> Result<Vec<CredentialRefEntry>, ConnectorCredentialsUnavailable> {
+                let value = self.0.lock().unwrap().ok_or(ConnectorCredentialsUnavailable)?;
+                let value = Redacted::new(value.to_owned());
+                Ok(vec![CredentialRefEntry::new("/connectors/notes", value, CredentialUse::Inline).unwrap()])
+            }
+        }
+
+        #[test]
+        fn a_folder_is_loaded_with_the_credentials_that_count_then_and_never_with_older_ones() {
+            let (bench, outside) = (Bench::new("s3a1-credentials"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let connectors = Connectors::new(Some("one"));
+            bench.activator.connect_with(connectors.clone());
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+            sign_in(&host, &outside, window, "user-7");
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+
+            // One table of both owners, in which the platform's credential stays the same throughout.
+            let started = values(&extension.heard("start")[0]["credentials"]);
+            let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
+            let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
+            assert!(started == with("one") && !platform.is_empty());
+            let pushed = || extension.heard("credentials").iter().filter(|told| told.get("revision").is_some()).count();
+
+            connectors.have(Some("two"));
+            assert!(extension.pull() == Some(with("two")), "nobody told the engine before it asked");
+            assert_eq!(pushed(), 0);
+            assert!(bench.activator.refresh_models(engine.instance));
+            assert_eq!(pushed(), 0, "it has them");
+            connectors.have(Some("three"));
+            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::Applied);
+            connectors.have(Some("four"));
+            assert!(bench.activator.refresh_models(engine.instance), "a connector is no reason for another engine");
+            let four = extension.hears("credentials", |told| told["revision"] == 2);
+            assert!(values(&four["credentials"]) == with("four"));
+
+            // They cannot be told: it is given none, not the ones of before, and the current ones as soon as
+            // there are any. Then it loads once more, and stays the engine it is.
+            connectors.have(None);
+            assert_eq!((extension.pull(), extension.pull()), (None, None));
+            assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::NotDelivered);
+            assert!(extension.heard("codepuppy.reload.request").is_empty());
+            connectors.have(Some("five"));
+            let reload = extension.hears("codepuppy.reload.request", |_| true);
+            assert_eq!(reload["origin"], "credential-recovery");
+            let five = extension.hears("credentials", |told| told["revision"] == reload["generation"]);
+            assert!(values(&five["credentials"]) == with("five"));
+
+            // The engine waited in vain for an answer.
+            extension.say(&json!({ "type": "credentials.unavailable", "id": 900 }));
+            let next = reload["generation"].as_u64().unwrap() + 1;
+            extension.hears("codepuppy.reload.request", |reload| reload["generation"] == next);
+            assert_eq!(extension.heard("start").len(), 1, "it was never started again");
+            let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
+            assert!(!["five", platform].iter().any(|secret| says(&output, secret)), "a credential in the log");
+            bench.stop(&engine);
+        }
+
+        #[test]
+        fn an_engine_that_starts_while_the_connectors_cannot_tell_gets_their_credentials_later() {
+            let bench = Bench::new("s3a1-late");
+            let extension = Extension::of(&bench);
+            let connectors = Connectors::new(None);
+            bench.activator.connect_with(connectors.clone());
+            let engine = bench.run(EPOCH);
+            assert_eq!(extension.heard("start")[0]["credentials"], json!({}));
+            connectors.have(Some("late"));
+            let reload = extension.hears("codepuppy.reload.request", |_| true);
+            let late = extension.hears("credentials", |told| told["revision"] == reload["generation"]);
+            assert_eq!(values(&late["credentials"]), ["late"]);
+
+            let open = PackageLanguageOpen::new("/work/repo", "file:///work/repo/a.rs").unwrap();
+            assert!(engine.live.package_file_opened(open));
+            extension.hears("codepuppy.package.lsp.open", |told| told["fileUri"] == "file:///work/repo/a.rs");
+            bench.stop(&engine);
+        }
+
+        #[test]
+        fn the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were() {
+            const KIND: &str = "codepuppy.tool-policy.write.request";
+            let (bench, outside) = (Bench::new("s3a1-policy"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            let partition = json!({ "account": "global", "workspace": "prj_1" });
+            let record = |canonical: &str, state: &str| json!({ "selector": { "level": "tool", "canonical": canonical }, "state": state });
+            let ask = |op: &str, records: Value| {
+                let message = json!({ "type": KIND, "op": op, "partition": partition, "records": records });
+                let mut answer = extension.ask(message, "codepuppy.tool-policy.write.reply");
+                answer.as_object_mut().unwrap().retain(|known, _| known != "type" && known != "id");
+                answer
+            };
+            let folder = bench.root.path.join("opencode/data/opencode/codepuppy-tool-policy");
+            let named = ToolPolicyPartition::new("global", "prj_1").unwrap().file_name();
+            let saved = || serde_json::from_slice::<Value>(&std::fs::read(folder.join(&named)).unwrap()).unwrap();
+
+            let records = json!([record("mcp:notes:read", "disabled"), record("builtin::shell", "ask")]);
+            assert_eq!(ask("save", records.clone()), json!({ "ok": true }));
+            let first = json!({ "version": 1, "partition": partition, "records": records });
+            assert_eq!(saved(), first);
+
+            let twice = json!([record("builtin::shell", "ask"), record("builtin::shell", "disabled")]);
+            for refused in [twice, json!([{ "selector": {}, "state": "ask" }]), Value::Null] {
+                let answer = ask("save", refused.clone());
+                assert!(answer["error"].is_string() && answer.get("ok").is_none(), "{refused}: {answer}");
+                assert_eq!(saved(), first, "{refused}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let writable = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+                writable(0o500);
+                let (saving, resetting) = (ask("save", json!([])), ask("reset", Value::Null));
+                writable(0o700);
+                for answer in [saving, resetting] {
+                    assert!(answer["error"].is_string(), "{answer}");
+                }
+                assert_eq!(saved(), first);
+                assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "and nothing half written beside it");
+            }
+
+            let put_aside = ask("reset", Value::Null);
+            let backup = put_aside["backup"].as_str().unwrap();
+            assert!(put_aside["ok"] == true && !folder.join(&named).exists());
+            assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(backup).unwrap()).unwrap(), first);
+            assert_eq!(ask("reset", Value::Null), json!({ "ok": true }), "there is nothing left to put aside");
+            bench.stop(&engine);
+        }
+
+        /// Folders of the user for one test. The temporary folder is no place for them: every engine
+        /// writes there.
+        #[cfg(target_os = "macos")]
+        struct Folders(PathBuf);
+
+        #[cfg(target_os = "macos")]
+        impl Folders {
+            fn of(test: &str) -> Self {
+                Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}-{}", std::process::id())))
+            }
+
+            fn make(&self, name: &str) -> CanonicalDirectory {
+                let path = self.0.join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                CanonicalDirectory::new(std::fs::canonicalize(path).unwrap().to_str().unwrap()).unwrap()
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        impl Drop for Folders {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Whether a process under `profile` writes into `folder`; `None` where no sandbox can be entered.
+        #[cfg(target_os = "macos")]
+        fn writes_under(profile: &str, folder: &CanonicalDirectory) -> Option<bool> {
+            let run = |profile: &str, script: &str| {
+                let mut sandbox = std::process::Command::new("/usr/bin/sandbox-exec");
+                sandbox.args(["-p", profile, "/bin/sh", "-c", script]).output().unwrap().status.success()
+            };
+            let written = format!("{}/written", folder.as_str());
+            let ran = run(profile, &format!("echo x > '{written}'"));
+            assert_eq!(ran, Path::new(&written).exists());
+            std::fs::remove_file(&written).ok();
+            run("(version 1)(allow default)", "true").then_some(ran)
+        }
+
+        /// The folders of the fence truth, for the engines to come.
+        #[cfg(target_os = "macos")]
+        fn on_record(bench: &Bench) -> Vec<String> {
+            let truth = bench.root.compose().policy.path(PolicyDocument::WriteLocations).to_path_buf();
+            let truth = std::fs::read(truth).map_or(Value::Null, |bytes| serde_json::from_slice(&bytes).unwrap());
+            let entries = truth["entries"].as_array().cloned().unwrap_or_default();
+            entries.iter().map(|entry| entry["targetPath"].as_str().unwrap().to_owned()).collect()
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_folder_the_user_opens_reaches_the_engine_that_runs_and_is_kept_only_then() {
+            let bench = Bench::new("s3a1-live");
+            let extension = Extension::of(&bench);
+            let first_profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+            let (engine, _) = lazy(bench.activator.clone(), Arc::new(SystemClock::new()));
+            let engine = Arc::new(engine);
+            let held = engine.request_blocking(LeaseOwner::Application, EngineDemand::user("test")).unwrap();
+            let generation = engine.running_generation().unwrap();
+            let stores = bench.root.compose().policy;
+            let approvals = ProjectDirectoryApprovals {
+                local: LocalDirectoryApprovals { stores: &stores, account: None },
+                project: None,
+                engine: Some(Arc::clone(&engine)),
+            };
+            let fence_of =
+                |engine_generation| EpochFence { account_epoch: EPOCH, engine_generation, workspace_id: None };
+            let grant = |folder| approvals.grant_fence_directory(folder, &fence_of(generation));
+            let told = || extension.heard("fence-revision");
+            let folders = Folders::of("s3a1-live");
+            let (one, two) = (folders.make("one"), folders.make("two"));
+            let allowed = |profile: &Value| writes_under(profile["profile"].as_str().unwrap(), &one);
+            let Some(before) = writes_under(&first_profile, &one) else {
+                return eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+            };
+            assert!(!before);
+
+            // The engine goes on with the fence it had, or never says: nothing was granted then.
+            extension.takes_fences("failed");
+            assert_eq!(grant(&one), Err(MutationFailure::definite(FenceGrantFailure::Refused)));
+            extension.takes_fences("silence");
+            let unconfirmed = |outcome: &Result<(), MutationFailure<FenceGrantFailure>>| {
+                matches!(outcome, Err(MutationFailure::Ambiguous { cause: AmbiguousCause::Timeout, .. }))
+            };
+            let waited = Instant::now();
+            assert!(unconfirmed(&grant(&one)));
+            assert!(waited.elapsed() < Duration::from_secs(8));
+            assert_eq!((told().len(), on_record(&bench).len()), (2, 0));
+
+            // The same answer given again.
+            extension.takes_fences("ack");
+            assert_eq!((grant(&one), on_record(&bench)), (Ok(()), vec![one.as_str().to_owned()]));
+            assert_eq!(grant(&one), Ok(()), "it is open already");
+            let within = folders.make("one/within");
+            assert_eq!(engine.open_directory(generation, &within, SOON), DirectoryOpened::Opened);
+            assert_eq!(grant(&two), Ok(()));
+            let revisions = told();
+            let named = |revision: &Value| (revision["revision"].as_u64().unwrap(), revision["granted"].clone());
+            let expected = [(1, json!([one])), (2, json!([one])), (3, json!([one])), (4, json!([one, two]))];
+            assert_eq!(revisions.iter().map(named).collect::<Vec<_>>(), expected);
+            assert_eq!(allowed(&revisions[3]), Some(true), "the kernel lets the next process write there");
+            assert_eq!(on_record(&bench), [one.as_str(), two.as_str()]);
+
+            // What is protected opens for no answer, and an engine that is gone is told nothing.
+            let data_root = std::fs::canonicalize(&bench.root.path).unwrap();
+            let data_root = CanonicalDirectory::new(data_root.to_str().unwrap()).unwrap();
+            assert_eq!(grant(&data_root), Err(MutationFailure::definite(FenceGrantFailure::Refused)));
+            let gone = EngineGeneration::new(generation.get() + 7);
+            assert_eq!(engine.open_directory(gone, &data_root, SOON), DirectoryOpened::NoFence);
+            assert_eq!((told().len(), on_record(&bench).len()), (4, 2));
+            assert_eq!(extension.heard("start").len(), 1, "nothing was started again");
+            assert_eq!(engine.running_generation(), Some(generation));
+            engine.give_back(held);
+        }
+
+        /// The same through the card of a chat: the host opens the folder in the engine that asks before it
+        /// answers the engine.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn an_approved_card_opens_its_folder_in_the_engine_that_asks() {
+            use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalToolId, ToolOrigin};
+            use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+            use feature_conversation::ApprovalAnswer;
+
+            let (bench, outside) = (Bench::new("s3a1-card"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            let host = bench.host(&outside);
+            let (window, mut rt) = open_drawn(&host, Surface::Conversation);
+            poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+            let session = SessionId::new("ses_card").unwrap();
+            host.open_chat_session(window, Some(session.clone())).unwrap();
+            poll_until(&host, "the engine", |_| !extension.heard("codepuppy.network.attached").is_empty());
+            let directory = host.chat(window).unwrap().directory;
+            let body = json!({ "id": "ses_card", "location": { "directory": directory } });
+            extension.request("POST", "/api/session", body);
+            // The engine waits for an answer; what its request is about is said below.
+            extension.request("GET", "/test/ask", Value::Null);
+            poll_until(&host, "the request", |host| !host.pending_approvals().is_empty());
+
+            let folders = Folders::of("s3a1-card");
+            let opened = folders.make("opened");
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new("builtin:write").unwrap(),
+                origin: ToolOrigin::Builtin,
+                namespace: None,
+                action: ApprovalAction::Write,
+                normalized_resources: vec![format!("{}/*", opened.as_str())],
+                binding_evidence_digest: None,
+                workspace_directory: Some(directory),
+                target_identity: Some(identify_directory(opened.as_str()).unwrap()),
+            };
+            host.approval_asked(ApprovalRequestId::new("per_1").unwrap(), session, facts, "write").unwrap();
+            refresh(&mut rt);
+            let receipt = host.answer_approval(window, ApprovalAnswer::AllowOnce).unwrap();
+            assert!(receipt.is_some(), "the engine has its answer");
+            let revision = extension.hears("fence-revision", |_| true);
+            assert_eq!((&revision["revision"], &revision["granted"]), (&json!(1), &json!([opened])));
+            assert_eq!(on_record(&bench), [opened.as_str()]);
         }
     }
 }

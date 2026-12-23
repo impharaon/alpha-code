@@ -61,7 +61,9 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
-use crate::composition::local::{is_remembered, partition_of, passes_unasked, persist_rules};
+use crate::composition::local::{
+    is_remembered, partition_of, partitions_of, passes_unasked, persist_rules_in, protected_for_user,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -497,8 +499,10 @@ impl ApprovalDesk {
         let Some(origin) = &pending.origin else { return };
         let workspace_key = origin.workspace.as_str().to_owned();
         let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
-        pending.remembered =
-            partition_of(&scope, account).is_some_and(|partition| is_remembered(policy, &partition, &pending.facts));
+        // Under both names of the project, or it was taken back under one of them.
+        let partitions = partitions_of(&scope, account, Some(&origin.directory));
+        pending.remembered = !partitions.is_empty()
+            && partitions.iter().all(|partition| is_remembered(policy, partition, &pending.facts));
     }
 
     /// Looks up whether the pending `request` runs without a card while permissions are approved
@@ -511,7 +515,8 @@ impl ApprovalDesk {
         protected: &ProtectedRoots,
     ) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
-            pending.passes_unasked = passes_without_card(pending, account, policy, protected);
+            let protected = protected_for_user(protected.clone());
+            pending.passes_unasked = passes_without_card(pending, account, policy, &protected);
         }
     }
 
@@ -567,6 +572,7 @@ impl ApprovalDesk {
         let ports = DeskPorts {
             stores: stores.policy,
             facts: pending.facts.clone(),
+            directory: pending.origin.as_ref().map(|origin| origin.directory.clone()),
             fingerprint: pending.fingerprint,
             account: context.account.clone(),
             saved_at: SavedAt::from_utc(clock.now_utc()),
@@ -728,6 +734,8 @@ fn writes_in_workspace(facts: &ApprovalFacts, protected: &ProtectedRoots) -> boo
 struct DeskPorts<'a> {
     stores: &'a PolicyJsonStores,
     facts: ApprovalFacts,
+    /// The open workspace the call came from.
+    directory: Option<CanonicalDirectory>,
     fingerprint: PermissionFingerprint,
     account: Option<AccountId>,
     saved_at: SavedAt,
@@ -751,12 +759,15 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
             return egress.remember(destination, self.saved_at.clone());
         }
-        let Some(partition) = partition_of(scope, self.account.as_ref()) else { return Ok(()) };
+        let partitions = partitions_of(scope, self.account.as_ref(), self.directory.as_ref());
+        if partitions.is_empty() {
+            return Ok(());
+        }
         // Only what V1 can state is saved: a shell command as its exact command line. A call the
         // document cannot hold is refused rather than widened to the whole tool.
         let rules = persistable_rules_for_call(&self.facts, self.saved_at.clone())
             .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        persist_rules(self.stores, &partition, rules)
+        persist_rules_in(self.stores, &partitions, rules)
     }
 
     fn reply_once(
@@ -1024,11 +1035,11 @@ impl SidecarWrites {
                 (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
                     WriteStanding::Writable => WriteScopeOutcome::Writable,
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
-                    WriteStanding::AroundProtected => WriteScopeOutcome::Ineligible,
-                    WriteStanding::Outside => match protected.standing(directory, &fence.writable) {
-                        WriteStanding::AroundProtected | WriteStanding::Protected => WriteScopeOutcome::Ineligible,
-                        WriteStanding::Writable | WriteStanding::Outside => WriteScopeOutcome::NeedsApproval,
-                    },
+                    // The card opens the folder. One that holds a protected location opens without it.
+                    WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
+                        WriteScopeOutcome::NeedsApproval
+                    }
+                    WriteStanding::AroundProtected | WriteStanding::Outside => WriteScopeOutcome::Ineligible,
                 },
                 // A path that cannot be resolved cannot be granted either.
                 (Some(_), ..) => WriteScopeOutcome::Ineligible,

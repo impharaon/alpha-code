@@ -688,6 +688,57 @@ fn a_call_allowed_for_good_allows_no_other_split_or_order_of_the_same_words() {
     }
 }
 
+/// A line may reach the policy whole, or with a redirection in one of its commands. The `*` of a
+/// pattern stands for the arguments of the command it names, never for an operator and what follows.
+#[test]
+fn a_pattern_allows_no_second_command_redirection_or_substitution() {
+    let decide = |effect: RuleEffect, pattern: &str, line: &str| {
+        let rules = [CapabilityRule { effect, ..grant("shell", pattern, false) }];
+        Case { session: &rules, ..Case::new(TierMode::RequestApproval) }.verdict(&shell(&[line]))
+    };
+    let allows =
+        |pattern: &str, line: &str| matches!(decide(RuleEffect::Allow, pattern, line), PolicyVerdict::Allow(_));
+    for simple in [
+        "git status",
+        "git status --short",
+        "git status 'a && b; c | d > e $(f)'",
+        "git status \"a && b; c | d > e\"",
+        "git status a\\ b",
+        "git status $HOME",
+    ] {
+        assert!(allows("git status *", simple), "{simple}");
+    }
+    for operator in ["&&", "||", "|", ";", "&", "|&", "\n", "\r\n", ">", ">>", "<", "<<<", "2>&1 |", "&>"] {
+        for spaced in [format!(" {operator} "), operator.to_owned()] {
+            let line = format!("git status{spaced}rm -rf /tmp/x");
+            assert!(!allows("git status*", &line), "{line:?}");
+            assert!(!allows("git status *", &format!("git status x{spaced}sh")), "{line:?}");
+            assert!(matches!(decide(RuleEffect::Deny, "*rm -rf*", &line), PolicyVerdict::Deny(_)), "{line:?}");
+        }
+    }
+    for hidden in [
+        "ls $(rm -rf x)",
+        "ls `rm -rf x`",
+        "ls \"$(rm -rf x)\"",
+        "ls \"`rm -rf x`\"",
+        "ls <(rm -rf x)",
+        "ls ${x:-$(rm -rf x)}",
+        "ls (rm)",
+        "ls $'\\'' ; rm -rf '$x'",
+        "ls 'a'\\'' ; rm -rf x '",
+        "ls \\& rm -rf x",
+        "ls 'never closed ; rm -rf x",
+        "ls \"never closed ; rm -rf x",
+    ] {
+        assert!(!allows("ls *", hidden), "{hidden}");
+        assert!(!allows("ls*", hidden), "{hidden}");
+    }
+    assert!(!allows("ls", "ls | sh") && !allows("ls *", "ls | sh") && !allows("git status", "git status && rm -rf x"));
+    // Named whole, a line is allowed as it stands.
+    assert!(allows("cargo test && cargo fmt", "cargo test && cargo fmt"));
+    assert!(!allows("cargo test && *", "cargo test && rm -rf x"));
+}
+
 /// `capabilityRulesAllow` in `packages/ext/src/policy/store.ts` asks the same of every resource.
 #[test]
 fn a_pattern_speaks_for_each_command_of_a_line_and_not_for_the_line() {

@@ -21,6 +21,9 @@ let events = 0
 let password
 
 const data = (value) => [200, { data: value }]
+/** How long this engine takes to say what it knows of a session, after `/test/slow-sessions`. */
+let sessionLookup = 0
+const SLOW_SESSION_MS = 4_300
 /** How long an engine in `slow-events` keeps whoever wants its events waiting. */
 const SLOW_EVENTS_MS = 400
 const refused = (status, tag) => [status, { _tag: tag, message: "said by the engine" }]
@@ -56,8 +59,17 @@ function prompt(session, body) {
 function inSession(method, session, [part, id, action], query, body) {
   switch (`${method} ${part ?? ""}`) {
     case "GET ":
-      return data({ id: session.id, location: session.location, ...(session.model && { model: session.model }) })
-    // `session.switchModel` in packages/protocol/src/groups/session.ts.
+      return data({
+        id: session.id,
+        location: session.location,
+        ...(session.parentID && { parentID: session.parentID }),
+        ...(session.agent && { agent: session.agent }),
+        ...(session.model && { model: session.model }),
+      })
+    // `session.switchAgent` and `session.switchModel` in packages/protocol/src/groups/session.ts.
+    case "POST agent":
+      session.agent = body.agent
+      return [204]
     case "POST model":
       session.model = body.model
       return [204]
@@ -92,7 +104,8 @@ function answer(method, path, query, body) {
   const [, area, id, ...rest] = path
   if (area === "info") return [200, { version: "2.2.5", channel: "latest" }]
   if (area === "session" && method === "POST" && !id) {
-    const session = sessions.get(body.id) ?? { id: body.id, location: body.location, inbox: [], messages: [] }
+    const { id, location, parentID } = body
+    const session = sessions.get(id) ?? { id, location, parentID, inbox: [], messages: [] }
     sessions.set(session.id, session)
     return data({ id: session.id, location: session.location })
   }
@@ -115,6 +128,7 @@ async function inTest(route) {
     const session = [...sessions.values()][0]
     publish("permission.asked", { id: "per_1", sessionID: session.id, action: "bash", resources: ["ls"] }, session)
   }
+  if (route === "slow-sessions") sessionLookup = SLOW_SESSION_MS
   if (route === "cut") for (const stream of streams) stream.destroy()
   if (route === "host") return [200, await askHost()]
   if (route === "exit") process.exit(3)
@@ -143,6 +157,9 @@ const server = http.createServer(async (request, response) => {
     response.on("close", () => streams.delete(response))
     response.writeHead(200, { "content-type": "text/event-stream" })
     return response.write(`data: ${JSON.stringify({ id: `evt_${++events}`, type: "server.connected", data: {} })}\n\n`)
+  }
+  if (sessionLookup > 0 && request.method === "GET" && path[1] === "session" && path.length === 3) {
+    await new Promise((done) => setTimeout(done, sessionLookup))
   }
   const answered = answer(request.method, path, url.searchParams, body)
   if (!answered) return request.socket.destroy()
@@ -215,7 +232,7 @@ if (port) {
         port.postMessage({ type: "engine.heartbeat", refusals: [] })
       })
     }
-    if (message.revision) printKeys(message.credentials)
+    if (message.type === "credentials" && message.revision) printKeys(message.credentials)
     const round = waiting[0]
     if (!round) return
     round.received.push(message)

@@ -5,6 +5,7 @@
 
 use codepuppy_contracts::entities::{I18nKey, RiskClassification};
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, SelectedInvalidReason, SendBlockReason};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::{AmbiguousCause, MoneyMinor};
 use codepuppy_contracts::session::{DefiniteSendError, PromptDelivery};
 use codepuppy_contracts::settings::SettingsWriteError;
@@ -167,6 +168,12 @@ messages! {
     ModelsCustomUrlLabel = "models.custom.url.label" { zh: "接口地址", en: "Base URL" }
     ModelsCustomModelLabel = "models.custom.model.label" { zh: "模型标识", en: "Model ID" }
     ModelsCustomKeyLabel = "models.custom.key.label" { zh: "访问密钥", en: "API key" }
+    ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
+    ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }
+    ModelsByokNotConfigured = "models.byok.not-configured" { zh: "未配置", en: "Not configured" }
+    ModelsByokKeyPlaceholder = "models.byok.key.placeholder" { zh: "输入 API 密钥", en: "Enter an API key" }
+    ModelsByokSave = "models.byok.save" { zh: "保存密钥", en: "Save key" }
+    ModelsByokRemove = "models.byok.remove" { zh: "删除密钥", en: "Remove key" }
 
     // ── settings ────────────────────────────────────────────────────────────────────────
     SettingsTitle = "settings.title" { zh: "设置", en: "Settings" }
@@ -323,6 +330,7 @@ messages! {
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
     WorkspaceClose = "workspace.close" { zh: "关闭工作目录", en: "Close folder" }
+    WorkspaceSwitchFolder = "workspace.switch-folder" { zh: "切换文件夹", en: "Switch folder" }
     WorkspacePathLabel = "workspace.path.label" { zh: "工作目录路径", en: "Workspace folder path" }
     WorkspaceOpenPath = "workspace.open-path" { zh: "打开目录", en: "Open folder" }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
@@ -361,6 +369,9 @@ messages! {
     WorkspaceTerminalClose = "workspace.terminal.close" { zh: "关闭终端", en: "Close terminal" }
     WorkspaceFileDirty = "workspace.file.dirty" { zh: "未保存", en: "Unsaved" }
     WorkspaceFileProtected = "workspace.file.protected" { zh: "受保护", en: "Protected" }
+    WorkspaceFileEdit = "workspace.file.edit" { zh: "编辑文件", en: "Edit file" }
+    WorkspaceFileSave = "workspace.file.save" { zh: "保存文件", en: "Save file" }
+    WorkspaceFileDiscard = "workspace.file.discard" { zh: "放弃修改", en: "Discard changes" }
     WorkspaceAutoSaveOff = "workspace.auto-save.off" { zh: "自动保存已关闭", en: "Auto-save is off" }
     WorkspaceAutoSaveSaving = "workspace.auto-save.saving" { zh: "正在保存…", en: "Saving…" }
     WorkspaceAutoSaveSaved = "workspace.auto-save.saved" { zh: "已保存", en: "Saved" }
@@ -445,6 +456,11 @@ messages! {
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
     CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
+    CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
+    CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
+    CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
+    CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
+    CustomizationInstallDecline = "customization.install.decline" { zh: "拒绝安装", en: "Decline install" }
 
     // ── automation ──────────────────────────────────────────────────────────────────────
     AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
@@ -462,6 +478,9 @@ messages! {
     AutomationCloudProgress = "automation.cloud.progress" { zh: "云端执行进度", en: "Cloud task progress" }
     AutomationEnabledLabel = "automation.enabled.label" { zh: "启用任务", en: "Enable task" }
     AutomationViewReport = "automation.view-report" { zh: "查看报告", en: "View report" }
+    AutomationEdit = "automation.edit" { zh: "编辑任务", en: "Edit task" }
+    AutomationSave = "automation.save" { zh: "保存任务", en: "Save task" }
+    AutomationDelete = "automation.delete" { zh: "删除任务", en: "Delete task" }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
         en: "Viewing a report doesn’t run the task again."
@@ -547,6 +566,12 @@ messages! {
     ConversationToolError = "conversation.tool.error" { zh: "出错", en: "Error" }
     ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
     ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
+    ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
+    ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
+    ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
+    ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
+    ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
+    ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
     ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
     ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
     ToolProvenanceConnector = "tool.provenance.connector" { zh: "连接器", en: "Connector" }
@@ -563,6 +588,36 @@ messages! {
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
+
+    // ── permission tiers ────────────────────────────────────────────────────────────────
+    PermissionTierLabel = "permission.tier.label" { zh: "会话权限", en: "Session permissions" }
+    PermissionTierReadOnly = "permission.tier.read-only" { zh: "只读", en: "Read-only" }
+    PermissionTierReadOnlyHint = "permission.tier.read-only.hint" {
+        zh: "只看文件，不改文件、不运行命令。",
+        en: "View files without changes or commands."
+    }
+    PermissionTierAsk = "permission.tier.ask" { zh: "请求审批", en: "Ask approval" }
+    PermissionTierAskHint = "permission.tier.ask.hint" {
+        zh: "改文件、运行命令前先问你。",
+        en: "Ask before changing files or running commands."
+    }
+    PermissionTierAuto = "permission.tier.auto" { zh: "自动", en: "Auto" }
+    PermissionTierAutoHint = "permission.tier.auto.hint" {
+        zh: "项目内自动执行，项目外操作仍需批准。",
+        en: "Run automatically inside the project; outside operations still need approval."
+    }
+    PermissionTierUnsandboxed = "permission.tier.unsandboxed" {
+        zh: "全部批准（无沙盒）",
+        en: "Approve all (unsandboxed)"
+    }
+    PermissionTierUnsandboxedHint = "permission.tier.unsandboxed.hint" {
+        zh: "命令和文件修改直接执行、可能联网，不再询问。",
+        en: "Commands and file changes run directly and may access the network, without asking."
+    }
+    PermissionNoOsSandbox = "permission.no-os-sandbox" {
+        zh: "当前系统未启用操作系统文件和网络沙盒；操作按所选权限档位执行，并保留您的系统代理设置。",
+        en: "This system has no operating system file or network sandbox. Actions follow the permission level you choose, and your system proxy settings are kept."
+    }
 
     // ── commands ────────────────────────────────────────────────────────────────────────
     CommandThemeToggle = "command.theme.toggle" { zh: "切换浅色与深色", en: "Toggle light and dark" }
@@ -637,6 +692,26 @@ impl Message {
             RiskClassification::Low => Self::RiskLow,
             RiskClassification::Mid => Self::RiskMid,
             RiskClassification::High => Self::RiskHigh,
+        }
+    }
+
+    /// The name of a permission tier.
+    pub const fn permission_tier(tier: PermissionTier) -> Message {
+        match tier {
+            PermissionTier::ReadOnly => Self::PermissionTierReadOnly,
+            PermissionTier::Ask => Self::PermissionTierAsk,
+            PermissionTier::Auto => Self::PermissionTierAuto,
+            PermissionTier::FullUnsandboxed => Self::PermissionTierUnsandboxed,
+        }
+    }
+
+    /// What a permission tier lets the agent do.
+    pub const fn permission_tier_hint(tier: PermissionTier) -> Message {
+        match tier {
+            PermissionTier::ReadOnly => Self::PermissionTierReadOnlyHint,
+            PermissionTier::Ask => Self::PermissionTierAskHint,
+            PermissionTier::Auto => Self::PermissionTierAutoHint,
+            PermissionTier::FullUnsandboxed => Self::PermissionTierUnsandboxedHint,
         }
     }
 
@@ -788,7 +863,12 @@ impl I18nCatalog {
             }
         };
         match node {
-            Node::Column { .. } | Node::Row { .. } | Node::Text { .. } | Node::ApprovalBanner { .. } => {}
+            Node::Column { .. }
+            | Node::Row { .. }
+            | Node::Text { .. }
+            | Node::Code { .. }
+            | Node::RasterImage { .. }
+            | Node::ApprovalBanner { .. } => {}
             Node::Heading { message, .. }
             | Node::Notice { message, .. }
             | Node::Alert { message, .. }
@@ -859,6 +939,67 @@ mod tests {
                     assert!(!text.contains(path), "{message:?} {locale:?} names {path}");
                 }
             }
+        }
+    }
+
+    /// The approved words of Stage 4, in Chinese and English.
+    #[test]
+    fn the_stage_four_pages_have_their_words_in_both_locales() {
+        let words = [
+            (Message::permission_tier(PermissionTier::ReadOnly), "只读", "Read-only"),
+            (Message::permission_tier(PermissionTier::Ask), "请求审批", "Ask approval"),
+            (Message::permission_tier(PermissionTier::Auto), "自动", "Auto"),
+            (
+                Message::permission_tier(PermissionTier::FullUnsandboxed),
+                "全部批准（无沙盒）",
+                "Approve all (unsandboxed)",
+            ),
+            (Message::ModelsByokLabel, "内置服务商密钥", "Built-in provider keys"),
+            (Message::ModelsByokConfigured, "已配置", "Configured"),
+            (Message::ModelsByokNotConfigured, "未配置", "Not configured"),
+            (Message::ModelsByokSave, "保存密钥", "Save key"),
+            (Message::ModelsByokRemove, "删除密钥", "Remove key"),
+            (Message::ModelsByokKeyPlaceholder, "输入 API 密钥", "Enter an API key"),
+            (Message::ConversationNew, "新建对话", "New chat"),
+            (Message::ConversationSessionsLabel, "历史对话", "Past chats"),
+            (Message::ConversationSessionsSearch, "搜索对话", "Search chats"),
+            (Message::ElicitationSubmit, "提交回答", "Submit answer"),
+            (Message::ElicitationCancel, "取消提问", "Cancel question"),
+            (Message::ElicitationTimedOut, "提问已超时", "The question timed out"),
+            (Message::WorkspaceSwitchFolder, "切换文件夹", "Switch folder"),
+            (Message::WorkspaceFileEdit, "编辑文件", "Edit file"),
+            (Message::WorkspaceFileSave, "保存文件", "Save file"),
+            (Message::WorkspaceFileDiscard, "放弃修改", "Discard changes"),
+            (Message::CustomizationImport, "导入外部配置", "Import external configuration"),
+            (Message::CustomizationOptionsLabel, "扩展选项", "Extension options"),
+            (Message::CustomizationOptionsSave, "保存选项", "Save options"),
+            (Message::CustomizationInstallConfirm, "确认安装", "Confirm install"),
+            (Message::CustomizationInstallDecline, "拒绝安装", "Decline install"),
+            (Message::AutomationEdit, "编辑任务", "Edit task"),
+            (Message::AutomationSave, "保存任务", "Save task"),
+            (Message::AutomationDelete, "删除任务", "Delete task"),
+        ];
+        let (zh, en) = (I18nCatalog::new(Locale::ZhCn), I18nCatalog::new(Locale::EnUs));
+        for (message, chinese, english) in words {
+            assert_eq!((zh.text(message), en.text(message)), (chinese, english), "{message:?}");
+        }
+        let hints: BTreeSet<_> = PermissionTier::ALL.map(|tier| zh.text(Message::permission_tier_hint(tier))).into();
+        assert_eq!(hints.len(), PermissionTier::ALL.len(), "each tier says what it does");
+    }
+
+    /// EP-13: without a sandbox of the operating system the page says so, and that the tier decides.
+    #[test]
+    fn the_notice_of_a_system_without_a_sandbox_claims_no_protection() {
+        let [zh, en] = Locale::ALL.map(|locale| {
+            let text = I18nCatalog::new(locale).text(Message::PermissionNoOsSandbox);
+            (locale, text)
+        });
+        assert_eq!(
+            zh,
+            (Locale::ZhCn, "当前系统未启用操作系统文件和网络沙盒；操作按所选权限档位执行，并保留您的系统代理设置。")
+        );
+        for said in ["no operating system file or network sandbox", "permission level", "proxy settings are kept"] {
+            assert!(en.1.contains(said), "{said}");
         }
     }
 

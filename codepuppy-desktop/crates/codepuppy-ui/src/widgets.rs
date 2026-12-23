@@ -329,13 +329,23 @@ fn edit_scope_key(key: &str) -> String {
     format!("{key}:edit")
 }
 
+/// Rune's text input keyed `key` with `content` in it, all of it selected or none.
+fn published_input(key: &str, content: &str, selected: bool, theme: &DesktopTheme) -> El {
+    let font = theme.typography.regular(theme.typography.body);
+    if selected {
+        let mut edit = TextEdit::new(content);
+        edit.set_selection(0, content.len());
+        text_input(&edit, font).key(key)
+    } else {
+        text_input(&TextEdit::new(content), font).key(key)
+    }
+}
+
 /// The text box keyed `key` as a screen reader finds it, over what the field draws. Rune publishes
 /// `Role::TextInput` for its own text input only, and an ordinary element with `role="textbox"` as a
 /// group; the field draws its text itself, so this one's is not seen.
-fn published_text(key: &str, label: &str, content: &str, theme: &DesktopTheme) -> El {
-    let type_scale = &theme.typography;
-    text_input(&TextEdit::new(content), type_scale.regular(type_scale.body))
-        .key(key)
+fn published_text(key: &str, label: &str, content: &str, selected: bool, theme: &DesktopTheme) -> El {
+    published_input(key, content, selected, theme)
         .label(label)
         .single_line()
         .color(Color::TRANSPARENT)
@@ -359,13 +369,15 @@ fn text_frame(key: &str, theme: &DesktopTheme) -> El {
 /// An editable text box (`role="textbox"`) the application edits itself: it shows the committed
 /// `content` (or the muted `placeholder`), then the input method's open composition, then a caret
 /// that holds the window's input method, so typed text, dead keys and CJK composition reach
-/// `App::on_ime`. Its accessible value is the committed content only.
+/// `App::on_ime`. Its accessible value is the committed content only. While `selected`, all of the
+/// content is highlighted and reads as selected.
 pub fn composer_box<S: 'static>(
     key: &str,
     label: &str,
     content: &str,
     preedit: Option<&str>,
     placeholder: &str,
+    selected: bool,
     theme: &DesktopTheme,
 ) -> El {
     let palette = &theme.palette;
@@ -376,16 +388,16 @@ pub fn composer_box<S: 'static>(
     } else {
         (content, palette.text_primary)
     };
+    let selected = selected && !content.is_empty();
+    let drawn = text(shown.to_owned())
+        .key(preview_text_key(key))
+        .font(type_scale.regular(type_scale.body))
+        .color(paint(ink))
+        .shrink()
+        .wrap()
+        .a11y_hidden();
     // Text wider than the field wraps in it, with the caret on its last line.
-    let mut line = row().items_end().child(
-        text(shown.to_owned())
-            .key(preview_text_key(key))
-            .font(type_scale.regular(type_scale.body))
-            .color(paint(ink))
-            .shrink()
-            .wrap()
-            .a11y_hidden(),
-    );
+    let mut line = row().items_end().child(if selected { drawn.fill(paint(palette.accent_subtle)) } else { drawn });
     if let Some(composition) = composing {
         // A composition too long to follow the text goes under it, and wraps inside the field.
         line = line.flex_wrap().child(
@@ -410,7 +422,7 @@ pub fn composer_box<S: 'static>(
     // at. An assistive edit is declined, for the application takes text only as it is typed.
     let scope = edit_scope_key(key);
     let (inside, field) = (scope.clone(), key.to_owned());
-    let input = published_text(key, label, content, theme)
+    let input = published_text(key, label, content, selected, theme)
         .tab_index(-1)
         .a11y_text_actions(&[Action::ReplaceSelectedText])
         .on_a11y_text_action(|_: &mut S, _, _| false)
@@ -440,7 +452,7 @@ pub fn text_preview_box(key: &str, label: &str, content: &str, placeholder: &str
         if content.is_empty() { (placeholder, palette.text_muted) } else { (content, palette.text_primary) };
     text_frame(key, theme)
         .padding(theme.space(3))
-        .child(published_text(key, label, content, theme).read_only(true))
+        .child(published_text(key, label, content, false, theme).read_only(true))
         .child(
             text(shown.to_owned())
                 .key(preview_text_key(key))

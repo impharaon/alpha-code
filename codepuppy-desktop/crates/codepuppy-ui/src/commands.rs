@@ -325,6 +325,25 @@ impl CommandRegistry {
     }
 }
 
+/// What a chord asks of the text field that has the focus. The chords are those of the platform and
+/// are not the user's to bind; Rune itself reads the clipboard for the paste chord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EditChord {
+    SelectAll,
+    Undo,
+}
+
+impl EditChord {
+    /// The edit `event` asks for on `platform`, if any.
+    pub fn of(event: &KeyEvent, platform: KeyPlatform) -> Option<EditChord> {
+        match event.edit_command_on(platform)? {
+            'a' => Some(Self::SelectAll),
+            'z' if !event.mods.shift => Some(Self::Undo),
+            _ => None,
+        }
+    }
+}
+
 /// A menu of the native menu bar (E4). Its entries can only be closed [`Command`]s, so the menu does
 /// nothing a button or a shortcut could not. The Edit and Window menus of macOS are Rune's own
 /// (`App::standard_menus`): undo, cut and paste belong to the field that has focus, not to the desktop.
@@ -451,6 +470,19 @@ mod tests {
 
     fn press(key: Key, mods: Mods) -> KeyEvent {
         KeyEvent { key, mods }
+    }
+
+    #[test]
+    fn the_edit_chords_are_the_ones_of_each_platform() {
+        let of = |key: Key, mods, platform| EditChord::of(&press(key, mods), platform);
+        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert_eq!(of(Key::Command('a'), Mods::CMD, platform), Some(EditChord::SelectAll), "{platform:?}");
+            assert_eq!(of(Key::Command('z'), Mods::CMD, platform), Some(EditChord::Undo), "{platform:?}");
+            // Redo, paste and plain typing are none of them.
+            assert_eq!(of(Key::Command('z'), Mods { shift: true, ..Mods::CMD }, platform), None, "{platform:?}");
+            assert_eq!(of(Key::Command('v'), Mods::CMD, platform), None, "{platform:?}");
+            assert_eq!(of(Key::Text(String::from("a")), Mods::NONE, platform), None, "{platform:?}");
+        }
     }
 
     #[test]

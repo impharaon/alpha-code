@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "status": "passed",
-  "checkedAt": "2026-12-23T06:20:32Z",
-  "sourceCommit": "d3fc86359f79c21acd1174e173df0a8b0520d471",
+  "checkedAt": "2026-12-23T07:17:10Z",
+  "sourceCommit": "86c1c2f9ea10e16918d2fcffaf7e9dc40096dbd9",
   "baseCommit": "5ecc903e408ba7a0edc600ac09477f6e543f7471",
   "command": "cargo test --manifest-path codepuppy-desktop/Cargo.toml --locked --offline -p codepuppy-desktop --test foundation_proof_c5 -- --nocapture",
   "environment": {
@@ -15,9 +15,9 @@
     "window": "headless Rune"
   },
   "result": {
-    "passed": 8,
+    "passed": 10,
     "failed": 0,
-    "seconds": 13.98
+    "seconds": 18.84
   },
   "scenarios": {
     "a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start": {
@@ -37,9 +37,9 @@
       "historyReads": 2,
       "frameWaits": 0,
       "childrenLeft": 0,
-      "pressMs": 3.7,
-      "firstReplyMs": 1967,
-      "endMs": 156
+      "pressMs": 4.6,
+      "firstReplyMs": 2003,
+      "endMs": 166
     },
     "a_turn_holds_the_engine_of_this_repository_and_its_end_lets_it_go": {
       "result": "passed"
@@ -117,8 +117,40 @@
         }
       ]
     },
+    "a_memory_removed_in_another_program_is_not_told_to_the_model_again": {
+      "result": "passed",
+      "engineStarts": 1,
+      "engineProcessChanged": false,
+      "frameWaits": 0,
+      "refreshedByHand": false,
+      "followedAfterMs": [
+        437,
+        438
+      ],
+      "memoryInRequests": [
+        {
+          "turn": 1,
+          "memory": [
+            "The user reads Welsh"
+          ]
+        },
+        {
+          "turn": 2,
+          "editedOutside": "the last entry of user-private.md deleted, a file of the project written",
+          "memory": [
+            "This project is built with Bazel"
+          ]
+        },
+        {
+          "turn": 3,
+          "editedOutside": "the file of the project removed",
+          "memory": null
+        }
+      ]
+    },
     "reasoning_and_approvals_of_a_running_conversation_follow_the_switches_of_the_settings_page": {
       "result": "passed",
+      "asksBecause": "the tier (agent codepuppy-ask), the user has no config.jsonc",
       "engineStarts": 1,
       "frameWaits": 0,
       "reasoningRowShown": {
@@ -154,6 +186,36 @@
         {
           "call": "shell",
           "autoApprove": false,
+          "heldForTheUser": true,
+          "reply": "once"
+        }
+      ],
+      "capabilityRulesFileWritten": false
+    },
+    "a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on": {
+      "result": "passed",
+      "engineStarts": 1,
+      "frameWaits": 0,
+      "autoApprove": true,
+      "tier": "codepuppy-ask",
+      "approvals": [
+        {
+          "config": "permission.shell.\"*\" = ask",
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "config": "permissions: shell, this command, ask",
+          "heldForTheUser": true,
+          "reply": "once"
+        },
+        {
+          "config": "permissions: shell, another command, ask",
+          "heldForTheUser": false,
+          "reply": "once"
+        },
+        {
+          "config": "not readable",
           "heldForTheUser": true,
           "reply": "once"
         }
@@ -209,6 +271,16 @@
       "change": "rules are saved under the raw account id, as assembled at a11c894021",
       "scenario": "what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
       "observed": "the partition is acct_user_1, the engine is told acct:<sha256>"
+    },
+    {
+      "change": "the application and its crates as at a7547fcf6d",
+      "scenario": "a_rule_of_the_user_to_be_asked_is_kept_with_automatic_approval_on",
+      "observed": "the first command runs without a card"
+    },
+    {
+      "change": "the application and its crates as at a7547fcf6d",
+      "scenario": "a_memory_removed_in_another_program_is_not_told_to_the_model_again",
+      "observed": "the files the engine reads still hold the deleted memory after 60 s"
     }
   ],
   "redThenGreen": [
@@ -226,6 +298,16 @@
       "red": "29d7974cbe",
       "green": "2086a4a9fa",
       "subject": "automatic approval"
+    },
+    {
+      "red": "a7547fcf6d",
+      "green": "13ef488fa6",
+      "subject": "rules of the user, tool identity and the managed document in automatic approval"
+    },
+    {
+      "red": "cf96101ecb",
+      "green": "ef3d37e045",
+      "subject": "memory files edited outside the application"
     }
   ],
   "settingsConsumption": {
